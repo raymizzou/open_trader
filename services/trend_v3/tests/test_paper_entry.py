@@ -2340,14 +2340,17 @@ def test_daily_cli_native_hk_futures_prices_one_multiplier_per_contract(
         ("CN", "CNY", "CNH", "SH.600000"),
     ],
 )
+@pytest.mark.parametrize("power", [None, 0, -1, 1, 750, 100000, "NaN"])
 def test_futu_native_stock_account_funds_are_cash_limited(
     market,
     currency,
     api_currency,
     symbol,
+    power,
 ):
     class NativeStockFunds(PlanningOpenD):
         reported_currency = "N/A"
+        funds_override = {}
 
         def accinfo_query(self, **params):
             assert params["currency"] == api_currency
@@ -2362,7 +2365,8 @@ def test_futu_native_stock_account_funds_are_cash_limited(
                         "total_assets": 100000,
                         "cash": 1100,
                         "frozen_cash": 100,
-                        "power": 750,
+                        **({"power": power} if power is not None else {}),
+                        **self.funds_override,
                     }
                 ],
             )
@@ -2391,12 +2395,31 @@ def test_futu_native_stock_account_funds_are_cash_limited(
     assert (funds["currency"], funds["net_value"], funds["available"]) == (
         currency,
         100000,
-        750,
+        1000,
     )
     assert funds["positions"][0]["currency"] == currency
     opend.reported_currency = "JPY"
     with pytest.raises(BrokerUnavailable, match="simulation account balance currency"):
         broker.snapshot()
+    opend.reported_currency = "N/A"
+    # Invalid cash/holds remain unknown; overdrawn cash cannot become credit.
+    for override in (
+        {"cash": None}, {"cash": "NaN"}, {"cash": "Infinity"},
+        {"frozen_cash": None}, {"frozen_cash": "NaN"},
+        {"frozen_cash": "Infinity"}, {"frozen_cash": -1},
+    ):
+        opend.funds_override = override
+        with pytest.raises(BrokerUnavailable, match="usable cash is unverified"):
+            broker.snapshot()
+    for override in ({"cash": -1}, {"frozen_cash": 1200}):
+        opend.funds_override = override
+        assert broker.snapshot()["paper-us"]["available"] == 0
+    # Explicit denominated balances keep their existing, separate meanings.
+    opend.reported_currency = currency
+    opend.funds_override = {"available_funds": 123, "power": 0}
+    assert broker.snapshot()["paper-us"]["available"] == 123
+    opend.funds_override = {"net_cash_power": 456, "power": 0}
+    assert broker.snapshot()["paper-us"]["available"] == 456
     assert opend.writes == []
 
 
@@ -5058,6 +5081,81 @@ def test_daily_cn_plan_and_execution_with_zero_value_us_position(
     assert invoke("cycle", plan["id"]) == 0
     capsys.readouterr()
     assert sdk.positions in sdk.position_reads
+    [placed] = sdk.writes
+    assert (placed["code"], placed["qty"], placed["trd_env"], placed["acc_id"]) == (
+        "SH.600001", 100, "SIMULATE", 42,
+    )
+    sdk.history = [{
+        **placed, "order_id": "paper-a", "order_status": "FILLED_ALL",
+        "dealt_qty": 100, "dealt_avg_price": "20",
+    }]
+    assert invoke("reconcile", plan["id"]) == 0
+    [result] = json.loads(capsys.readouterr().out)["results"]
+    assert (result["state"], result["filled"], result["remaining"]) == (
+        "filled", 100, 0,
+    )
+    assert invoke("cycle", plan["id"]) == 0
+    assert sdk.writes == [placed]
+
+
+@pytest.mark.parametrize(
+    ("power", "fresh_capacity"),
+    [(None, 1000), (0, 1000), (-1, 1000), (1, 1000), (750, 1000),
+     (100000, 1000), (0, 99), (0, 0), (0, None)],
+)
+def test_daily_native_cash_order_ignores_account_power(
+    tmp_path, monkeypatch, capsys, power, fresh_capacity,
+):
+    _, live, now, _, _ = frozen_bridge(
+        tmp_path, [("600001.SH", "CN", "qualified")],
+    )
+
+    class NativeCashOpenD(BridgeOpenD):
+        cash_capacity = 1000
+
+        def accinfo_query(self, **params):
+            assert params["currency"] == "CNH"
+            return self.query("funds", params, [{
+                "currency": "N/A", "available_funds": "N/A",
+                "net_cash_power": "N/A", "total_assets": 150000,
+                "cash": 10100, "frozen_cash": 100,
+                **({"power": power} if power is not None else {}),
+            }])
+
+        def acctradinginfo_query(self, **params):
+            assert params["code"] == "SH.600001"
+            return self.query("capacity", params, [{
+                "max_cash_buy": self.cash_capacity,
+            }])
+
+    sdk = NativeCashOpenD()
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
+    plan = json.loads(capsys.readouterr().out)
+    # 150,000 CNY * 2% = 3,000 CNY; /20 = 150 shares -> one 100-share lot.
+    # Usable cash is 10,000 CNY; generic account power has no role.
+    assert [(row["code"], row["quantity"], row["notional"], row["currency"])
+            for row in plan["lines"]] == [("SH.600001", 100, "2000", "CNY")]
+    assert sdk.writes == []
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
+    clock.at += timedelta(seconds=1)
+    assert invoke("cycle", plan["id"]) == 2
+    assert sdk.writes == []
+    capsys.readouterr()
+    sdk.cash_capacity = fresh_capacity
+    sdk.calls.clear()
+    tab_record(tmp_path, "user", "只确认第1项", clock.at)
+    assert invoke("cycle", plan["id"]) == 0
+    output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    [result] = next(row["results"] for row in output if row.get("results"))
+    assert any(kind == "funds" for kind, _ in sdk.calls)
+    assert any(kind == "capacity" for kind, _ in sdk.calls)
+    if fresh_capacity != 1000:
+        assert (result["state"], result["reason"]) == (
+            "skipped", "approved_size_unavailable",
+        )
+        assert sdk.writes == []
+        return
     [placed] = sdk.writes
     assert (placed["code"], placed["qty"], placed["trd_env"], placed["acc_id"]) == (
         "SH.600001", 100, "SIMULATE", 42,

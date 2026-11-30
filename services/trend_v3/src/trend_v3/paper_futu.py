@@ -341,7 +341,8 @@ class FutuPaperBroker:
                 available = decimal(funds.get("net_cash_power"))
             return available
         # Funds for the verified single-market stock sim accounts omit the
-        # denomination. Only cash after holds is usable. Power can narrow it.
+        # denomination. Only validated cash after holds is usable. The generic
+        # account power does not describe instrument-specific cash capacity.
         if (
             currency != "N/A"
             or not cls.native_stock_account(account)
@@ -351,10 +352,9 @@ class FutuPaperBroker:
             raise BrokerUnavailable("simulation account balance currency is unverified")
         cash = decimal(funds.get("cash"))
         held = decimal(funds.get("frozen_cash"))
-        power = decimal(funds.get("power"))
-        if cash is None or held is None or held < 0 or power is None or power < 0:
+        if cash is None or held is None or held < 0:
             raise BrokerUnavailable("simulation account usable cash is unverified")
-        return max(Decimal(0), min(cash - held, power))
+        return max(Decimal(0), cash - held)
 
     @classmethod
     def exposure_currency(cls, row, account):
