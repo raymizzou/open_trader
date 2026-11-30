@@ -210,6 +210,38 @@ def test_scheduled_prompt_requires_visual_board_before_api(launch_prompt):
     assert "never authorizes automatic catch-up" in prompt
 
 
+def test_scheduled_prompt_requires_in_tab_consent_for_visual_fallback(launch_prompt):
+    prompt = launch_prompt(smoke=False)
+
+    # This observes the dispatched operator instructions, not live API egress.
+    visual = prompt.index("record the actual attempt or applicable prohibition")
+    proposal = prompt.index("Before ANY official API fallback call")
+    consent = prompt.index("clear reply such as 可以")
+    resume = prompt.index("later same-day reply")
+    assert visual < proposal < consent < resume
+    for stage in ("board", "directional signal", "membership"):
+        assert stage in prompt[proposal:consent]
+    for detail in ("blocking step", "missing fields", "endpoints", "max calls",
+                   "estimated cost", "unknown", "original same-day daily tab"):
+        assert detail in prompt[proposal:consent]
+    assert "even free calls and online pricing" in prompt
+    assert "available local price evidence first" in prompt
+    assert "free price-only lookup" in prompt
+    assert "price-only consent does not authorize data" in prompt
+    assert "new billable cost" in prompt and "ask again" in prompt
+    assert "Refusal or silence means no fallback calls" in prompt
+    assert "other tabs, prior days, the schedule or paper-order replies" in prompt
+    assert "No separate approval record or second confirmation" in prompt
+    assert "08:30 full HTML from available evidence without waiting" in prompt
+    assert "separate commentary" in prompt and "report-link-only delivery" in prompt
+    assert "release locks before asking or waiting" in prompt
+    assert "re-read existing evidence" in prompt[resume:]
+    assert "resume only missing fields" in prompt[resume:]
+    assert "existing same-day revision workflow" in prompt[resume:]
+    assert "UNKNOWN no-replay" in prompt
+    assert "zero board-data API calls" in prompt
+
+
 def test_smoke_prompt_preserves_offline_mode(launch_prompt):
     prompt = launch_prompt(smoke=True)
 
