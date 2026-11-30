@@ -44,7 +44,7 @@ PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli --session "$
 PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli --session "$session_id" --report-date "$report_day" reconcile "$plan"
 ```
 
-`plan`、批准、执行与对账后自动刷新同一完整日报 HTML 的模拟盘部分。`cycle` 在每组开盘后读匹配回执并刷新，之后每 30 秒只对账已有委托，直至没有活动或待核委托或原交易时段结束；绝不因刷新重试。内部结果继续保留方向、申请/批准数量、实成、剩余、部分成交及原委托身份，供审批和核查；正常阅读件按 holdings.md 的四列真实持仓契约展示，不输出这些委托字段。
+`plan`、批准、执行与对账后自动刷新本地同一完整日报 HTML 的模拟盘部分；主机按日报技能将变化后的完整字节发布到新的云端版本文件，保留旧链接。云端文件名变化不改变原交接绑定，不重复创建计划或委托。`cycle` 在每组开盘后读匹配回执并刷新，之后每 30 秒只对账已有委托，直至没有活动或待核委托或原交易时段结束；绝不因刷新重试。内部结果继续保留方向、申请/批准数量、实成、剩余、部分成交及原委托身份，供审批和核查；正常阅读件按 holdings.md 的四列真实持仓契约展示，不输出这些委托字段。
 
 `status` 和 `rehearse` 保持只读，不刷新、不启动等待器或券商读取。原报告、投影、selection、费用及 verification 原件保持不可变，原 HTML 保存在同版 `reader-original.html`；`paper-display.json` 单独记录来源摘要和展示摘要。正式主机同步器由同一不可变发布的 `host/` 候选更新后，从原证据及私有状态重新计算展示，沿用原共享身份、文件保护与上传读回，不信任展示文件自称的摘要。`host/prepare.py` 只准备安装候选，校验发布目录名、Git HEAD 和干净状态；安装、更改主机 pin/SOP、重新加载服务仍需单独批准。部署前同步器和启动器必须同 pin；旧 SOP pin 不匹配时启动器拒绝。没有有效原交付回执不得执行。普通刷新不读取券商、重新计划或生成授权。
 

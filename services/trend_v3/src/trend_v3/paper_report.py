@@ -257,6 +257,25 @@ def refresh_report(root, report_day, release, now):
             "display_sha256": sha256(output).hexdigest(),
             "as_of": now.isoformat(),
         }
+        # Preserve authenticated evidence when this evaluation changes nothing.
+        # Validate even when the reader equals the frozen original: source-only
+        # verification intentionally does not authenticate a display manifest.
+        try:
+            previous = read_json(evidence / "paper-display.json")
+            evaluated_at = instant(previous.get("as_of"))
+            if (
+                evaluated_at is not None
+                and evaluated_at <= now
+                and previous == manifest | {"as_of": previous["as_of"]}
+                and private_bytes(reader) == output
+                and verified_display(root, info) == output
+                and stored_status(root, report_day, evaluated_at, info) == paper
+            ):
+                return previous
+        except (OSError, ValueError, KeyError, TypeError):
+            # Regenerate missing/stale/tampered evidence from verified frozen
+            # source and the current evaluated durable state.
+            pass
         atomic_private(evidence / "paper-display.json", encode(manifest).encode())
         atomic_private(reader, output)
         return manifest
