@@ -214,7 +214,7 @@ def test_scheduled_prompt_requires_visual_board_before_api(launch_prompt):
     assert "cannot authorize the current paper plan" in prompt
 
 
-def test_scheduled_prompt_distinguishes_free_and_chargeable_visual_fallback(
+def test_scheduled_prompt_uses_report_day_consent_for_chargeable_fallback(
     launch_prompt,
 ):
     prompt = launch_prompt(smoke=False)
@@ -227,7 +227,7 @@ def test_scheduled_prompt_distinguishes_free_and_chargeable_visual_fallback(
     assert visual < proposal < consent < resume
     for stage in ("board", "directional signal", "membership"):
         assert stage in prompt[proposal:consent]
-    for detail in ("blocking step", "missing fields", "endpoints", "max calls",
+    for detail in ("blocking step", "missing fields", "endpoints",
                    "estimated cost", "unknown", "original same-day daily tab"):
         assert detail in prompt[proposal:consent]
     assert "Verified entirely free data and known-free online pricing" in prompt
@@ -239,15 +239,35 @@ def test_scheduled_prompt_distinguishes_free_and_chargeable_visual_fallback(
     assert "metadata alone does not prove a pricing lookup is free" in prompt
     assert "paid, possibly paid or still-unknown-cost call" in prompt
     assert "before sending" in prompt[proposal:consent]
-    assert "new billable cost" in prompt and "ask again" in prompt
+    assert "Before the first paid, possibly paid or still-unknown-cost call" in prompt
+    assert "ask once for this report day" in prompt[proposal:consent]
+    assert "May I use paid or unknown-cost official API calls" in prompt
+    assert f"for the {DAY} report" in prompt
+    for work in ("boards", "components", "signals", "snapshots", "pagination",
+                 "gaps", "same-day reruns"):
+        assert work in prompt[proposal:consent]
+    assert "that whole report day" in prompt[consent:]
+    assert "without asking again for each endpoint" in prompt
+    assert "request list or ordinary cost change" in prompt
+    assert "A new report day in its new daily tab needs its own approval" in prompt
+    assert "user-specified monetary, call-count and target limits" in prompt
+    assert "limits remain binding" in prompt
+    assert "stop at those limits" in prompt
+    assert "limited earlier yes never becomes unlimited permission" in prompt
+    assert "no default budget" in prompt
+    assert "For extra paid scope or cost" not in prompt
+    assert "new billable cost, ask again" not in prompt
     assert "Refusal or silence blocks only those affected calls" in prompt
     assert "continue other authorized free operations" in prompt
     assert "free extras within the allowed data scope need no question" in prompt
     assert "independent user scope limits" in prompt
     assert "even free calls and online pricing" not in prompt
     assert "Before ANY official API fallback call" not in prompt
-    assert "other tabs, prior days, the schedule or paper-order replies" in prompt
+    for source in ("other tabs", "prior days", "the schedule",
+                   "assistant or host messages", "paper-order replies"):
+        assert source in prompt
     assert "No separate approval record or second confirmation" in prompt
+    assert "pre-send intent" in prompt
     assert "08:30 full HTML from available evidence without waiting" in prompt
     assert "separate commentary" in prompt and "report-link-only delivery" in prompt
     assert "release locks before asking or waiting" in prompt
