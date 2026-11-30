@@ -6223,3 +6223,101 @@ def test_versioned_report_serializes_delivery_reservations(
     assert collisions == [f"{DAY}-v2.html"] and result["uploaded"] is True
     assert original.read_bytes() == old and Path(result["path"]).read_bytes() == new
     assert len(list(boundary.cloud.glob("*.html"))) == 2
+
+
+@pytest.mark.parametrize("original_is_display", [False, True])
+def test_repeated_host_sync_keeps_unchanged_paper_display_stable(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    delivery_host,
+    original_is_display,
+):
+    home = tmp_path.resolve()
+    root, live, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
+    sdk = PlanningOpenD()
+    with monkeypatch.context() as tab:
+        assert run_daily_plan(home, sdk, PREOPEN, live, tab) == 0
+    plan = json.loads(capsys.readouterr().out)
+    tab_record(home, "assistant", plan["display"], PREOPEN, phase="final_answer")
+    reader = root / "reports" / f"{DAY}.html"
+    evidence = root / "reports/_evidence" / DAY / "v02"
+    if original_is_display:
+        # Freeze an original whose simulation section already has the exact
+        # current display. Equality with the source must not bypass authentication.
+        info = json.loads((evidence / "report-verification.json").read_bytes())
+        info["report_sha256"] = sha256(reader.read_bytes()).hexdigest()
+        private_input(evidence, "report-verification.json", info)
+        (evidence / "reader-original.html").write_bytes(reader.read_bytes())
+    clock = SimpleNamespace(at=PREOPEN + timedelta(seconds=1))
+
+    class HostClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.at.astimezone(tz)
+
+    monkeypatch.setattr(sys.modules["daily_paper"], "datetime", HostClock)
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, clock.at.timestamp())
+    assert first["uploaded"] is True and Path(first["path"]).name != f"{DAY}.html"
+    assert (
+        reader.read_bytes() == (evidence / "reader-original.html").read_bytes()
+    ) == original_is_display
+
+    def monitors():
+        # The real retirement monitor covers all JSON artifacts, not just HTML.
+        paths = [*evidence.parent.glob("*.json"), *evidence.glob("*.json")]
+        return {str(p): p.read_bytes() for p in paths}
+
+    before = monitors()
+    body = reader.read_bytes()
+    manifest = evidence / "paper-display.json"
+    inode = manifest.stat().st_ino, reader.stat().st_ino
+    clock.at += timedelta(seconds=2)
+    second = delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, clock.at.timestamp()
+    )
+    assert second["path"] == first["path"] and second["uploaded"] is True
+    assert monitors() == before
+    assert (manifest.stat().st_ino, reader.stat().st_ino) == inode
+    # Crossing a business deadline changes the evaluated paper status even if
+    # the holdings-only reader remains identical. Do not retain its old as_of.
+    clock.at = OPEN + timedelta(seconds=1)
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, clock.at.timestamp())
+    assert manifest.read_bytes() != before[str(manifest)]
+    assert (
+        datetime.fromisoformat(json.loads(manifest.read_bytes())["as_of"]) == clock.at
+    )
+    assert reader.read_bytes() == body
+    later = manifest.read_bytes()
+    # A clock rollback must evaluate the earlier state, not reuse the later one.
+    clock.at = PREOPEN + timedelta(seconds=4)
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, clock.at.timestamp())
+    assert manifest.read_bytes() != later
+    assert (
+        datetime.fromisoformat(json.loads(manifest.read_bytes())["as_of"]) == clock.at
+    )
+    assert sdk.writes == []
+
+    # A hash or source claim cannot make a tampered manifest reusable, including
+    # the source-equals-display case above. Existing refresh repairs it normally.
+    from trend_v3.paper_report import verified_display
+
+    info = json.loads((evidence / "report-verification.json").read_bytes())
+    forged = json.loads(manifest.read_bytes()) | {"source_sha256": "f" * 64}
+    private_input(evidence, "paper-display.json", forged)
+    with pytest.raises(ValueError, match="source binding"):
+        verified_display(root, info)
+    clock.at += timedelta(seconds=1)
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, clock.at.timestamp())
+    assert verified_display(root, info) == reader.read_bytes()
+    assert json.loads(manifest.read_bytes())["source_sha256"] == info["report_sha256"]
+    # Broken frozen source cannot be repaired from a display claim.
+    original = evidence / "reader-original.html"
+    original.write_bytes(b"tampered frozen source")
+    cloud_before = {p.name: p.read_bytes() for p in boundary.cloud.glob("*.html")}
+    with pytest.raises(ValueError):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, clock.at.timestamp())
+    assert {
+        p.name: p.read_bytes() for p in boundary.cloud.glob("*.html")
+    } == cloud_before
