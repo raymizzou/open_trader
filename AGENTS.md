@@ -34,8 +34,10 @@ revisions, go in the existing `trend_v3` iCloud Drive folder. Deliver each
 official report, revision, or correction as one complete daily HTML file and
 link to the actual file in that folder in the delivering session. Cloud deliveries preserve every old path and byte: first `YYYY-MM-DD.html`, then `YYYY-MM-DD-v2.html`, `-v3.html`, and so on. Use the trusted sync reader’s actual `path`; never construct a mutable latest link or overwrite an earlier delivery. Development
 mock files and files prepared for Ray's acceptance, including full HTML copies
-and previews, go in the `trend_v3_mock` iCloud Drive folder. Link to the actual
-file in the correct folder. Keep internal evidence, raw ledgers, and
+and previews, go in the `trend_v3_mock` iCloud Drive folder. In the handoff,
+give the report file's full absolute filesystem path, including all directories,
+the filename, and its extension, as plain text on its own line. Omit clickable
+file links from that handoff. Keep internal evidence, raw ledgers, and
 credentials private.
 
 All data, HTML, previews, acceptance artifacts, reruns, corrections, revisions,
