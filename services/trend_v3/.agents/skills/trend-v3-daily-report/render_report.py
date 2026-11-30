@@ -14,6 +14,7 @@ from collection import (
     dated_projection,
     load_report,
     reconciled_instruments,
+    recorded_instrument_heat,
     report_date,
     strength_fields,
 )
@@ -122,7 +123,7 @@ def special_signal(asset):
     return display_text("，".join(dict.fromkeys(names)), "无")
 
 
-def render_card(pattern, asset, favorite_heat, favorite_target_days):
+def render_card(pattern, asset, favorite_heat, favorite_target_days, instrument_heat):
     lookup = asset.get("lookup")
     if lookup is None:
         trend = asset_metric(asset.get("trend"))
@@ -137,17 +138,28 @@ def render_card(pattern, asset, favorite_heat, favorite_target_days):
         trend = strength = local_strength = status
         signal = "待查" if "_signal_pending" in asset else "无"
     strength_label, local_strength_label = "全局强度", "同品种强度"
-    if favorite_heat and lookup is None:
-        from trend_v3.favorite_heat import HEAT_LABELS, display_values, instrument_key
+    if lookup is None and (favorite_heat or instrument_heat):
+        from trend_v3.favorite_heat import (
+            HEAT_LABELS,
+            display_values,
+            instrument_key,
+            platform_id,
+        )
 
+        key = instrument_key(asset)
+        own = (instrument_heat or {}).get(
+            (key, platform_id(asset), asset.get("data_date"))
+        )
         readings = display_values(asset, favorite_heat)
-        if readings is not None:
+        if readings is not None or own is not None:
             strength_label, local_strength_label = HEAT_LABELS
-            strength, local_strength = readings
-            if favorite_target_days is not None:
-                expected = favorite_target_days.get(instrument_key(asset))
+            strength, local_strength = readings or ("待核", "待核")
+            if readings is not None and favorite_target_days is not None:
+                expected = favorite_target_days.get(key)
                 if expected is None or asset.get("data_date") != expected:
                     strength = local_strength = "待核"
+            if own is not None:
+                local_strength = own if local_strength in ("待核", own) else "待核"
     # These flags are supplied only after evidence selection. Neither list
     # placement nor a displayed event establishes membership or eligibility.
     markers = []
@@ -176,7 +188,13 @@ def render_card(pattern, asset, favorite_heat, favorite_target_days):
 
 
 def render_assets(
-    fragments, assets, note, favorite_heat, eligible_paths, favorite_target_days
+    fragments,
+    assets,
+    note,
+    favorite_heat,
+    eligible_paths,
+    favorite_target_days,
+    instrument_heat,
 ):
     if not assets:
         return fragments["empty_note"].substitute(note=note)
@@ -189,6 +207,7 @@ def render_assets(
             or eligible_paths.intersection(asset["_source_paths"])
             else None,
             favorite_target_days,
+            instrument_heat,
         )
         for asset in assets
     ]
@@ -251,6 +270,7 @@ def render_direction(
     fragments, groups, direction, *, threshold=False, favorite_heat=None,
     favorite_card_paths=None,
     favorite_target_days=None,
+    instrument_heat=None,
 ):
     if not isinstance(groups, list):
         raise ValueError("Direction rows must be arrays")
@@ -289,6 +309,7 @@ def render_direction(
                     favorite_heat,
                     eligible_paths,
                     favorite_target_days,
+                    instrument_heat,
                 ),
                 searchable=render_assets(
                     fragments,
@@ -297,6 +318,7 @@ def render_direction(
                     favorite_heat,
                     eligible_paths,
                     favorite_target_days,
+                    instrument_heat,
                 ),
                 related=render_assets(
                     fragments,
@@ -305,6 +327,7 @@ def render_direction(
                     favorite_heat,
                     eligible_paths,
                     favorite_target_days,
+                    instrument_heat,
                 ),
             )
         )
@@ -330,6 +353,7 @@ def render(
     favorite_heat=None,
     favorite_card_paths=None,
     favorite_target_days=None,
+    instrument_heat=None,
 ):
     assessment = assess(report)
     paper = report.get("paper_entry")
@@ -366,6 +390,7 @@ def render(
             favorite_heat=favorite_heat,
             favorite_card_paths=favorite_card_paths,
             favorite_target_days=favorite_target_days,
+            instrument_heat=instrument_heat,
         ),
         long_rows=render_direction(
             fragments,
@@ -375,6 +400,7 @@ def render(
             favorite_heat=favorite_heat,
             favorite_card_paths=favorite_card_paths,
             favorite_target_days=favorite_target_days,
+            instrument_heat=instrument_heat,
         ),
     )
 
@@ -394,6 +420,11 @@ def main():
         html = render(
             report, TEMPLATE_PATH.read_text(encoding="utf-8"),
             report_revision=args.report_revision,
+            instrument_heat=(
+                recorded_instrument_heat(args.input, report)
+                if args.report_revision in (None, report.get("revision"))
+                else None
+            ),
         )
         fd = os.open(args.output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as output:

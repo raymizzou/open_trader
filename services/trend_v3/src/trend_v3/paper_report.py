@@ -15,7 +15,12 @@ from .paper_authority import (
     strict_json,
 )
 from .paper_entry import encode
-from .paper_evidence import BRIDGE_REPORT_SCHEMA, REPORT_SCHEMA, TAIPEI, day, instant
+from .paper_evidence import (
+    BRIDGE_REPORT_SCHEMA,
+    REPORT_SCHEMA,
+    day,
+    instant,
+)
 
 
 def normalize_field_sources(selection, report_day):
@@ -88,10 +93,26 @@ def prepare_report_evidence(
     if "daily_bridge" in draft or draft.get("schema") == BRIDGE_REPORT_SCHEMA:
         raise ValueError("an observation handoff must be built from the report sources")
     cutoff = instant(draft.get("cutoff"))
-    if cutoff is None or cutoff.astimezone(TAIPEI).date().isoformat() != report_day:
+    if cutoff is None:
         raise ValueError("frozen report cutoff is unavailable")
     selection = normalize_field_sources(draft, report_day)
-    selection = {key: value for key, value in selection.items() if key != "date"}
+    selection = {
+        key: value
+        for key, value in selection.items()
+        if key not in {"date", "instrument_heat_observations"}
+    }
+    for field in ("sources", "source_sha256"):
+        if any(
+            key in selection.get(field, {})
+            for key in ("instrument_heat", "instrument_heat_dates")
+        ):
+            keep = {
+                key: value
+                for key, value in selection.pop(field).items()
+                if key not in {"instrument_heat", "instrument_heat_dates"}
+            }
+            if keep:
+                selection[field] = keep
     selection.update(
         schema=REPORT_SCHEMA,
         report_date=report_day,

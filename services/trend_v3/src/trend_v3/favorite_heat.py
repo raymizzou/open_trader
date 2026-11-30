@@ -7,7 +7,6 @@ from hashlib import sha256
 
 from .paper_evidence import (
     BRIDGE_MARKETS,
-    TAIPEI,
     a_share_symbol,
     day,
     instant,
@@ -270,15 +269,20 @@ def source_filename(name):
     )
 
 
-def retained_source(record, read_frame):
-    source = record.get("source")
+def retained_payload(source, read_frame):
     if not isinstance(source, dict) or not source_filename(source.get("path")):
-        return False
+        return None
     try:
         payload = read_frame(source["path"])
     except (OSError, ValueError):
-        return False
-    return bool(payload and sha256(payload).hexdigest() == source.get("sha256"))
+        return None
+    if payload and sha256(payload).hexdigest() == source.get("sha256"):
+        return payload
+    return None
+
+
+def retained_source(record, read_frame):
+    return retained_payload(record.get("source"), read_frame) is not None
 
 
 def heat_field(record):
@@ -317,7 +321,7 @@ def read_heat(
         or snapshot_at is None
         or (publication_cutoff is not None and snapshot_at <= acquisition_cutoff)
         or snapshot_at > cutoff
-        or snapshot_at.astimezone(TAIPEI).date().isoformat() != scope["date"]
+        or day(scope.get("date")) is None
         or not collection.snapshot_is_fresh(evidence["snapshot_at"])
         or not isinstance(records, list)
     ):
@@ -376,6 +380,111 @@ def read_heat(
             next(iter(instrument)) if len(instrument) == 1 else None,
         )
     return result
+
+
+def read_retained_heat(evidence, targets, target_days, read_frame):
+    """Project only preexisting, read-only favorites from original row receipts."""
+    from .paper_authority import strict_json
+
+    cutoff = instant(evidence.get("cutoff"))
+    documents = evidence.get("retained_rows")
+    if cutoff is None or not isinstance(documents, list):
+        return {}
+    scores = {}
+    identities = {}
+    for source in documents:
+        try:
+            raw = retained_payload(source, read_frame)
+            row = strict_json(raw) if raw else None
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or any(
+            row.get(field, evidence[scope]) != evidence[scope]
+            for field, scope in (
+                ("report_date", "date"),
+                ("revision", "edition"),
+                ("edition", "edition"),
+                ("cutoff", "cutoff"),
+            )
+        ):
+            continue
+        at = instant(row.get("observed_at"))
+        path = row.get("path")
+        parts = (
+            [item.strip() for item in path.split("/")] if isinstance(path, str) else []
+        )
+        if (
+            row.get("app") != "趋势动物 Pro"
+            or len(parts) != 3
+            or parts[:2] != ["收藏夹", "全部"]
+            or row.get("confirmed_existing_favorite") is not True
+            or type(row.get("write_attempts")) is not int
+            or row["write_attempts"] != 0
+            or at is None
+            or at > cutoff
+            or not retained_payload(
+                {"path": row.get("frame"), "sha256": row.get("sha256")}, read_frame
+            )
+        ):
+            continue
+        group = parts[2]
+        header = row.get("header_date")
+        data_day = day(header.replace("/", "-")) if isinstance(header, str) else None
+        group_day = row.get("group_date")
+        if (
+            data_day is None
+            or row.get("data_date", data_day.isoformat()) != data_day.isoformat()
+            or group_day
+            not in (f"{data_day.month}/{data_day.day}", data_day.strftime("%m/%d"))
+        ):
+            continue
+        identity = platform_id(row)
+        if identity == UNKNOWN_IDENTITY:
+            continue
+        code = row.get("code")
+        matches = [
+            key
+            for key, known in targets.items()
+            if known != UNKNOWN_IDENTITY
+            and (identity is None or known is None or identity == known)
+            and official_group(key) == group
+            and day(target_days.get(key)) == data_day
+            and (
+                instrument_key({"code": code, "market": key[0], "product": key[1]})
+                == key
+                or (
+                    code is None
+                    and identity == known
+                    and identity
+                    and identity.isdecimal()
+                )
+            )
+        ]
+        if len(matches) != 1:
+            continue
+        (key,) = matches
+        if identity is not None:
+            identities.setdefault(key, set()).add(identity)
+        relative, own = scores.setdefault(key, (set(), set()))
+        value = row.get("relative_heat")
+        if type(value) is int and 0 <= value <= 100:
+            relative.add(value)
+        value = row.get("instrument_heat")
+        label = row.get("under_label")
+        if (
+            type(value) is int
+            and 0 <= value <= 100
+            and isinstance(label, str)
+            and "".join(label.split()) == f"{group}内{value}"
+        ):
+            own.add(value)
+    return {
+        key: tuple(
+            next(iter(values)) if len(values) == 1 else None for values in fields
+        )
+        for key, fields in scores.items()
+        if len(identities.get(key, ())) <= 1
+    }
 
 
 HEAT_LABELS = ("相对热度", "标的热度")

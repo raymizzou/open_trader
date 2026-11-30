@@ -164,6 +164,156 @@ def load_report(path, *, parse_float=float):
     return report
 
 
+
+def recorded_instrument_heat(path, report, *, frame_aliases=None):
+    """Read display-only official own heat from the retained visual receipt."""
+    directory = Path(path).absolute().parent
+    if Path(path).name != "reader-projection.json":
+        return {}
+    draft_path = directory / "selection-draft.json"
+    if (
+        not draft_path.is_file()
+        or not (directory / "observed-candidates.json").is_file()
+    ):
+        return {}
+
+    from trend_v3.favorite_heat import instrument_key, platform_id
+    from trend_v3.paper_authority import private_bytes, strict_json
+    from trend_v3.paper_evidence import instant
+
+    def bound_json(draft, key, name):
+        if draft.get("sources", {}).get(key) != name:
+            return None
+        try:
+            raw = private_bytes(directory / name)
+            if hashlib.sha256(raw).hexdigest() == draft.get("source_sha256", {}).get(
+                key
+            ):
+                return strict_json(raw)
+        except (OSError, ValueError):
+            pass
+        return None
+
+    try:
+        draft = strict_json(private_bytes(draft_path))
+        scope = (report.get("date"), report.get("revision"), report.get("cutoff"))
+        if (
+            scope
+            != (
+                draft.get("report_date", draft.get("date")),
+                draft.get("revision"),
+                draft.get("cutoff"),
+            )
+            or (directory.parent.name, directory.name) != scope[:2]
+        ):
+            return {}
+        cutoff = instant(scope[2])
+        if cutoff is None or not valid_date(scope[0]):
+            return {}
+        rows = bound_json(draft, "instrument_heat", "observed-candidates.json")
+        bindings = draft.get("instrument_heat_observations")
+        if not isinstance(rows, list) or not isinstance(bindings, list):
+            return {}
+        dates = bound_json(draft, "instrument_heat_dates", "date-fallback.json")
+    except (AttributeError, OSError, TypeError, ValueError):
+        return {}
+
+    market_days = verified_market_days(report)
+
+    def has_date_proof(row, key, identity, data_day):
+        if row.get("date_source") == row.get("detail"):
+            return True  # The same retained frame supplies the visible quote date.
+        if (
+            row.get("date_source") != "date-fallback.json"
+            or not isinstance(dates, dict)
+            or dates.get("report_date") != scope[0]
+        ):
+            return False
+        confirmed = set()
+        for request in dates.get("requests", ()):
+            if not isinstance(request, dict):
+                continue
+            stamp = instant(request.get("receipt", {}).get("received_at"))
+            sent = instant(request.get("sent_at"))
+            if (
+                request.get("endpoint") != "getTickerSnapshot"
+                or request.get("status") != "received"
+                or request.get("receipt", {}).get("http_status") != 200
+                or stamp is None
+                or sent is None
+                or not sent <= stamp <= cutoff
+            ):
+                continue
+            for fact in request.get("rows", ()):
+                if not isinstance(fact, dict):
+                    continue
+                subject = {
+                    "code": fact.get("tickerSymbol"),
+                    "market": fact.get("asset"),
+                    "instrument_type": key[1],
+                    "tmId": fact.get("tmId"),
+                }
+                if instrument_key(subject) == key and platform_id(subject) == identity:
+                    confirmed.add(fact.get("asOfDate"))
+        return confirmed == {data_day}
+
+    values = {}
+    for binding in bindings:
+        if not isinstance(binding, dict):
+            continue
+        i = binding.get("record")
+        observed = instant(binding.get("observed_at"))
+        if (
+            type(i) is not int
+            or not 0 <= i < len(rows)
+            or not isinstance(rows[i], dict)
+            or observed is None
+            or observed > cutoff
+        ):
+            continue
+        row = rows[i]
+        if any(
+            row.get(field, expected) != expected
+            for field, expected in zip(
+                ("report_date", "revision", "cutoff"), scope, strict=True
+            )
+        ):
+            continue
+        if "observed_at" in row and instant(row["observed_at"]) != observed:
+            continue
+        key, identity = instrument_key(row), platform_id(row)
+        data_day = valid_date(row.get("data_date"))
+        score, frame = row.get("display_market_relative"), row.get("detail")
+        if (
+            not key
+            or not identity
+            or not data_day
+            or market_days.get(key[0]) != data_day
+            or row.get("state") != "verified"
+            or row.get("verified") is False
+            or type(score) is not int
+            or not 0 <= score <= 100
+            or not isinstance(frame, str)
+            or not re.fullmatch(r"frames/[A-Za-z0-9][A-Za-z0-9._-]*", frame)
+        ):
+            continue
+        try:
+            raw = private_bytes(
+                directory.parent / (frame_aliases or {}).get(frame, frame)
+            )
+            if hashlib.sha256(raw).hexdigest() != binding.get("detail_sha256"):
+                continue
+            if not has_date_proof(row, key, identity, data_day):
+                continue
+        except (AttributeError, OSError, TypeError, ValueError):
+            continue
+        values.setdefault((key, identity, data_day), set()).add(score)
+    return {
+        key: str(next(iter(scores))) if len(scores) == 1 else "待核"
+        for key, scores in values.items()
+    }
+
+
 def valid_date(value):
     try:
         return (
@@ -1486,6 +1636,35 @@ def validate_targets(day, collection, require_proof=()):
             raise ValueError("Target does not match original-day calendar proof")
 
 
+def verified_market_days(report):
+    """Return verified applicable dates by canonical market."""
+    from trend_v3.favorite_heat import canonical_market
+
+    collection = report.get("collection", {})
+    market_days = {}
+    for label, target in collection.get("targets", {}).items():
+        market = canonical_market(label)
+        if market is None:
+            continue
+        try:
+            validate_targets(
+                report["date"],
+                {
+                    "targets": {label: target},
+                    "target_evidence": collection.get("target_evidence", {}),
+                },
+                require_proof=(label,),
+            )
+        except (TypeError, ValueError):
+            target = None
+        market_days.setdefault(market, set()).add(target)
+
+    return {
+        market: next(iter(days)) if len(days) == 1 else None
+        for market, days in market_days.items()
+    }
+
+
 def check_parent_resolution(state, report):
     old = state.get("parent_board")
     new = report.get("collection", {}).get("parent_board")
@@ -1631,12 +1810,14 @@ def claim_round(path, report, now):
         return result
 
 
-def render_html(report, *, report_revision=None):
+def render_html(report, *, report_revision=None, source_path=None):
     """Use the official public renderer, including its exact pinned template."""
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
-        source, output = root / "input.json", root / "report.html"
-        source.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+        source, output = source_path, root / "report.html"
+        if source is None:
+            source = root / "input.json"
+            source.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
         command = [
             sys.executable,
             str(Path(__file__).with_name("render_report.py")),
@@ -1649,12 +1830,16 @@ def render_html(report, *, report_revision=None):
         return output.read_text(encoding="utf-8")
 
 
-def confirm_publication(path, report, local, delivered, *, report_revision=None):
+def confirm_publication(
+    path, report, local, delivered, *, report_revision=None, source_path=None
+):
     """Stop only after current complete HTML is published and read back exactly."""
     path = Path(path)
     if not assess(report)["complete"]:
         raise ValueError("Report evidence is incomplete")
-    expected = render_html(report, report_revision=report_revision).encode("utf-8")
+    expected = render_html(
+        report, report_revision=report_revision, source_path=source_path
+    ).encode("utf-8")
     if Path(local).read_bytes() != expected or Path(delivered).read_bytes() != expected:
         raise ValueError("Current HTML publication readback mismatch")
     with state_lock(path):
@@ -2319,9 +2504,9 @@ def favorite_control(args):
     inventory = strict_json(raw)
     scope = inventory["scope"]
     if not (
-        now
-        and instant(scope["cutoff"])
-        and now.astimezone(ZoneInfo("Asia/Taipei")).date().isoformat() == scope["date"]
+        now is not None
+        and instant(scope["cutoff"]) is not None
+        and valid_date(scope["date"])
     ):
         return {"action": "pending"}
     digest = hashlib.sha256(raw).hexdigest()
@@ -2359,8 +2544,6 @@ def favorite_control(args):
                     all(observation.get(k) == v for k, v in scope.items())
                     and at
                     and at <= now
-                    and at.astimezone(ZoneInfo("Asia/Taipei")).date().isoformat()
-                    == scope["date"]
                     and retained_source(
                         observation,
                         lambda name: private_bytes(
@@ -2449,7 +2632,7 @@ def main():
                     raise ValueError("--local and --delivered are required")
                 confirm_publication(
                     args.state, report, args.local, args.delivered,
-                    report_revision=args.report_revision,
+                    report_revision=args.report_revision, source_path=args.input,
                 )
                 value = {"publication_verified": True}
         print(json.dumps(value, ensure_ascii=False))
