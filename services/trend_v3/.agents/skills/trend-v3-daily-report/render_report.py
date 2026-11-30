@@ -122,7 +122,7 @@ def special_signal(asset):
     return display_text("，".join(dict.fromkeys(names)), "无")
 
 
-def render_card(pattern, asset):
+def render_card(pattern, asset, favorite_heat, favorite_target_days):
     lookup = asset.get("lookup")
     if lookup is None:
         trend = asset_metric(asset.get("trend"))
@@ -136,6 +136,18 @@ def render_card(pattern, asset):
         status = LOOKUP_LABELS[lookup]
         trend = strength = local_strength = status
         signal = "待查" if "_signal_pending" in asset else "无"
+    strength_label, local_strength_label = "全局强度", "同品种强度"
+    if favorite_heat and lookup is None:
+        from trend_v3.favorite_heat import HEAT_LABELS, display_values, instrument_key
+
+        readings = display_values(asset, favorite_heat)
+        if readings is not None:
+            strength_label, local_strength_label = HEAT_LABELS
+            strength, local_strength = readings
+            if favorite_target_days is not None:
+                expected = favorite_target_days.get(instrument_key(asset))
+                if expected is None or asset.get("data_date") != expected:
+                    strength = local_strength = "待核"
     # These flags are supplied only after evidence selection. Neither list
     # placement nor a displayed event establishes membership or eligibility.
     markers = []
@@ -156,15 +168,30 @@ def render_card(pattern, asset):
         name=display_text(asset["name"]),
         trend=trend,
         signal=signal,
+        strength_label=strength_label,
+        local_strength_label=local_strength_label,
         strength=strength,
         local_strength=local_strength,
     )
 
 
-def render_assets(fragments, assets, note):
+def render_assets(
+    fragments, assets, note, favorite_heat, eligible_paths, favorite_target_days
+):
     if not assets:
         return fragments["empty_note"].substitute(note=note)
-    cards = [render_card(fragments["asset_card"], asset) for asset in assets]
+    cards = [
+        render_card(
+            fragments["asset_card"],
+            asset,
+            favorite_heat
+            if eligible_paths is None
+            or eligible_paths.intersection(asset["_source_paths"])
+            else None,
+            favorite_target_days,
+        )
+        for asset in assets
+    ]
     return fragments["asset_list"].substitute(cards="\n".join(cards))
 
 
@@ -220,7 +247,11 @@ def _verify_recorded_cards(markup, group, chosen):
                 )
 
 
-def render_direction(fragments, groups, direction, *, threshold=False):
+def render_direction(
+    fragments, groups, direction, *, threshold=False, favorite_heat=None,
+    favorite_card_paths=None,
+    favorite_target_days=None,
+):
     if not isinstance(groups, list):
         raise ValueError("Direction rows must be arrays")
     rows = []
@@ -234,6 +265,13 @@ def render_direction(fragments, groups, direction, *, threshold=False):
         seen_seats.add(seat)
         code = group.get("code")
         direct, searchable, related = instrument_sections(group, direction)
+        eligible_paths = None
+        if favorite_card_paths is not None:
+            prefix = f"/{direction}/{index}/"
+            eligible_paths = {
+                path.removeprefix(prefix) for path in favorite_card_paths
+                if path.startswith(prefix)
+            }
         rows.append(
             fragments["class_row"].substitute(
                 date_note=display_text(group.get("_date_note"), "大类数据日期待核"),
@@ -244,11 +282,30 @@ def render_direction(fragments, groups, direction, *, threshold=False):
                 else "",
                 seat=f"{seat:02}",
                 board_strength=display_text(group.get("board_strength")),
-                direct=render_assets(fragments, direct, "暂无已核实的直属成员。"),
-                searchable=render_assets(
-                    fragments, searchable, "暂无已核实的平台精确匹配标的。"
+                direct=render_assets(
+                    fragments,
+                    direct,
+                    "暂无已核实的直属成员。",
+                    favorite_heat,
+                    eligible_paths,
+                    favorite_target_days,
                 ),
-                related=render_assets(fragments, related, "暂无其他有据关联的标的。"),
+                searchable=render_assets(
+                    fragments,
+                    searchable,
+                    "暂无已核实的平台精确匹配标的。",
+                    favorite_heat,
+                    eligible_paths,
+                    favorite_target_days,
+                ),
+                related=render_assets(
+                    fragments,
+                    related,
+                    "暂无其他有据关联的标的。",
+                    favorite_heat,
+                    eligible_paths,
+                    favorite_target_days,
+                ),
             )
         )
 
@@ -265,14 +322,24 @@ def render_direction(fragments, groups, direction, *, threshold=False):
 
 
 
-def render(report, template, *, report_revision=None):
+def render(
+    report,
+    template,
+    *,
+    report_revision=None,
+    favorite_heat=None,
+    favorite_card_paths=None,
+    favorite_target_days=None,
+):
     assessment = assess(report)
     paper = report.get("paper_entry")
     report, _ = dated_projection(report)
     day = report_date(report["date"])
     template = template.replace(
         PAPER_PLACEHOLDER + "<!-- paper-entry -->",
-        render_simulation(paper, day, report_revision).replace("$", "$$"),
+        render_simulation(
+            paper, day, report_revision, favorite_heat=favorite_heat
+        ).replace("$", "$$"),
         1,
     )
     fragments = {name: Template(markup) for name, markup in FRAGMENT.findall(template)}
@@ -296,12 +363,18 @@ def render(report, template, *, report_revision=None):
             report.get("short", []),
             "short",
             threshold=report.get("selection_mode") == "threshold-v1",
+            favorite_heat=favorite_heat,
+            favorite_card_paths=favorite_card_paths,
+            favorite_target_days=favorite_target_days,
         ),
         long_rows=render_direction(
             fragments,
             report.get("long", []),
             "long",
             threshold=report.get("selection_mode") == "threshold-v1",
+            favorite_heat=favorite_heat,
+            favorite_card_paths=favorite_card_paths,
+            favorite_target_days=favorite_target_days,
         ),
     )
 

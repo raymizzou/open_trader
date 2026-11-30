@@ -119,13 +119,15 @@ def prepare_report_evidence(
     }
 
 
-def simulation_section(paper, report_day, revision):
+def simulation_section(paper, report_day, revision, favorite_heat=None):
     """Use the exact same allowlist as the scheduled reader."""
     from datetime import date
 
     from .paper_public import render_simulation
 
-    return render_simulation(paper, date.fromisoformat(report_day), revision)
+    return render_simulation(
+        paper, date.fromisoformat(report_day), revision, favorite_heat=favorite_heat
+    )
 
 
 def atomic_private(path, raw):
@@ -140,7 +142,7 @@ def atomic_private(path, raw):
             temporary.unlink(missing_ok=True)
 
 
-def display_bytes(original, paper, report_day, revision):
+def display_bytes(original, paper, report_day, revision, *, favorite_heat=None):
     import re
 
     pattern = r'(<section id="simulation"[^>]*>\s*<h2[^>]*>.*?</h2>).*?(</section>)'
@@ -148,7 +150,7 @@ def display_bytes(original, paper, report_day, revision):
         pattern,
         lambda match: match[1]
         + "\n"
-        + simulation_section(paper, report_day, revision)
+        + simulation_section(paper, report_day, revision, favorite_heat)
         + "\n      "
         + match[2],
         original.decode("utf-8"),
@@ -196,6 +198,23 @@ def stored_status(root, report_day, now, info=None):
     return PaperEntry(database, broker, scope).status(now=now)
 
 
+def read_favorite_display(directory, info):
+    """Read the display-only snapshot bound to this verified revision."""
+    digest = info.get("favorite_display_sha256")
+    if digest is None:
+        return None
+    raw = private_bytes(directory / "favorite-display.json")
+    document = strict_json(raw)
+    if (
+        sha256(raw).hexdigest() != digest
+        or document.get("date") != info["report_date"]
+        or document.get("revision") != info["revision"]
+        or document.get("cutoff") != info["cutoff"]
+    ):
+        raise ValueError("daily favorites display binding does not match")
+    return {tuple(key.split("|")): value for key, value in document["heat"].items()}
+
+
 def verified_display(root, info):
     """Recompute the display from immutable source and current durable paper state."""
     report_day, revision = info["report_date"], info["revision"]
@@ -214,7 +233,10 @@ def verified_display(root, info):
     paper = stored_status(root, report_day, instant(manifest["as_of"]), info)
     if paper is None or paper["report_version"] != revision:
         raise ValueError("daily display state does not match")
-    expected = display_bytes(original, paper, report_day, revision)
+    expected = display_bytes(
+        original, paper, report_day, revision,
+        favorite_heat=read_favorite_display(evidence, info),
+    )
     if sha256(expected).hexdigest() != manifest.get("display_sha256"):
         raise ValueError("daily display state does not match")
     return expected
@@ -248,7 +270,10 @@ def refresh_report(root, report_day, release, now):
         original = private_bytes(original_path)
         if sha256(original).hexdigest() != info["report_sha256"]:
             raise ValueError("daily report artifact digest does not match")
-        output = display_bytes(original, paper, report_day, info["revision"])
+        output = display_bytes(
+            original, paper, report_day, info["revision"],
+            favorite_heat=read_favorite_display(evidence, info),
+        )
         manifest = {
             "report_date": report_day,
             "revision": info["revision"],

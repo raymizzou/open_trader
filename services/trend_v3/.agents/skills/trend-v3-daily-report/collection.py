@@ -2297,13 +2297,95 @@ def search_plan(payload):
     return result
 
 
+def favorite_control(args):
+    from trend_v3.favorite_heat import Favorites, retained_source, source_filename
+    from trend_v3.paper_authority import private_bytes, require_private_dir, strict_json
+    from trend_v3.paper_evidence import instant
+
+    if not args.scheduled_visual:
+        return {"action": "pending"}
+    inventory_path = args.input.absolute()
+    directory = inventory_path.parent
+    require_private_dir(directory)
+    state_path = directory / "favorite-control.json"
+    if (
+        inventory_path.name != "favorite-targets.json"
+        or args.state is None
+        or args.state.absolute() != state_path
+    ):
+        raise ValueError("favorites control requires the bound private capture paths")
+    now = instant(args.now)
+    raw = private_bytes(inventory_path)
+    inventory = strict_json(raw)
+    scope = inventory["scope"]
+    if not (
+        now
+        and instant(scope["cutoff"])
+        and now.astimezone(ZoneInfo("Asia/Taipei")).date().isoformat() == scope["date"]
+    ):
+        return {"action": "pending"}
+    digest = hashlib.sha256(raw).hexdigest()
+    targets = {
+        tuple(key.split("|")): identity
+        for key, identity in inventory["targets"].items()
+    }
+
+    with state_lock(state_path):
+        try:
+            control = strict_json(private_bytes(state_path))
+        except FileNotFoundError:
+            control = {"inventory_sha256": digest, "state": None}
+        if control.get("inventory_sha256") != digest:
+            raise ValueError("favorites control belongs to a different inventory")
+        run = Favorites(targets, control["state"])
+        if args.action == "favorite-seal":
+            if not run.seal(args.now, allow_pending=args.allow_pending):
+                return {"action": "pending"}
+            action = "refresh-all"
+        else:
+            key = tuple((args.target or "").split("|"))
+            if key not in targets:
+                return {"action": "pending"}
+            observation = None
+            if args.observation is not None:
+                source = args.observation.absolute()
+                if source.parent != directory:
+                    raise ValueError(
+                        "favorites membership observation must belong to the capture"
+                    )
+                observation = strict_json(private_bytes(source))
+                at = instant(observation.get("observed_at"))
+                if not (
+                    all(observation.get(k) == v for k, v in scope.items())
+                    and at
+                    and at <= now
+                    and at.astimezone(ZoneInfo("Asia/Taipei")).date().isoformat()
+                    == scope["date"]
+                    and retained_source(
+                        observation,
+                        lambda name: private_bytes(
+                            directory / "favorite-sources" / name
+                        )
+                        if source_filename(name)
+                        else None,
+                    )
+                ):
+                    return {"action": "pending"}
+            action, _ = run.next_action(
+                key, observation, live=args.scheduled_visual, now=args.now
+            )
+        if run.state != control["state"]:
+            save(state_path, control | {"state": run.state})
+        return {"action": action}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
         choices=(
             "targets", "init", "claim", "assess", "confirm", "search-plan", "closeout",
-            "component-observations",
+            "component-observations", "favorite-membership", "favorite-seal",
         ),
     )
     parser.add_argument(
@@ -2324,8 +2406,15 @@ def main():
     parser.add_argument("--proof", type=Path, help="Private board acquisition record")
     parser.add_argument("--reuse-sha256", help="Pre-launch verified-reuse digest")
     parser.add_argument("--reuse-revision", help="Pre-launch verified-reuse revision")
+    parser.add_argument("--scheduled-visual", action="store_true")
+    parser.add_argument("--allow-pending", action="store_true")
+    parser.add_argument("--target")
+    parser.add_argument("--observation", type=Path)
     args = parser.parse_args()
     try:
+        if args.action in {"favorite-membership", "favorite-seal"}:
+            print(json.dumps(favorite_control(args), ensure_ascii=False))
+            return
         if args.action == "component-observations":
             if args.state is None or args.state.resolve() == args.input.resolve():
                 raise ValueError("Component observations require a private output path")

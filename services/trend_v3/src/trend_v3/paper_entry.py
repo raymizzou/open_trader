@@ -14,7 +14,7 @@ from .paper_risk import (
     existing_reservations,
     unit_notional,
 )
-from .paper_store import transaction
+from .paper_store import project_holdings, transaction
 
 OPEN_WAKE_SLACK = timedelta(seconds=2)
 OPEN_DISPATCH_SLACK = timedelta(seconds=30)
@@ -1425,37 +1425,12 @@ class PaperEntry:
         return True
 
     def holdings_projection(self, store, plan, now):
-        fields = (
-            "code",
-            "market",
-            "product",
-            "currency",
-            "quantity",
-            "average_entry",
-            "unrealized_pnl",
+        return project_holdings(
+            store.execute("SELECT * FROM position_history"),
+            plan["date"],
+            plan["report_version"],
+            now,
         )
-        latest = {}
-        for row in store.execute("SELECT * FROM position_history"):
-            body = json.loads(row["body"])
-            at = instant(body["as_of"])
-            if at <= now and (
-                row["identity"] not in latest
-                or at >= instant(latest[row["identity"]]["as_of"])
-            ):
-                latest[row["identity"]] = body
-        values = list(latest.values())
-        return {
-            "schema": "trend-v3-paper-holdings.v1",
-            "date": plan["date"],
-            "report_version": plan["report_version"],
-            "verified_flat": bool(values)
-            and all(row.get("quantity") == "0" for row in values),
-            "positions": [
-                {field: row.get(field) for field in fields}
-                for row in values
-                if row.get("quantity") != "0"
-            ],
-        }
 
     def unsubmitted_status(self, store, plan_id, line, now):
         approved = store.execute(
