@@ -4144,13 +4144,19 @@ def test_published_order_refresh_preserves_report_binding(
     old_copied = copied
     copied = destination / f"{DAY}-v2.html"
     copy = sync.VersionedCopy(
-        reader, destination,
+        reader,
+        destination,
         lambda: sync.verified_report(root, DAY, "v02")[1]
         == sha256(reader_before).hexdigest(),
         lambda path: path.read_bytes() == reader_before,
-        {"basename": copied.name, "sha256": sha256(reader_before).hexdigest(),
-         "status": "reserved"},
+        {
+            "basename": copied.name,
+            "sha256": sha256(reader_before).hexdigest(),
+            "status": "reserved",
+        },
         lambda: None,
+        staging_path=tmp_path / "private.stage",
+        history={},
     )
     assert copy.copy_verified() == sha256(reader_before).hexdigest()
     assert copy.upload(sha256(reader_before).hexdigest())
@@ -6421,3 +6427,238 @@ def test_unbound_legacy_upload_never_authenticates_replaced_inode(
     assert len(list(boundary.cloud.glob("*.html"))) == 2
     archived = json.loads((state / f"{DAY}.legacy-upload.json").read_bytes())
     assert archived == legacy  # historical record retained, never upgraded to ownership
+
+
+@pytest.mark.parametrize(
+    "point", ["reserved", "created", "partial", "flushed", "published"]
+)
+@pytest.mark.parametrize("supersede", [False, True])
+def test_host_crash_before_staging_identity_leaves_no_shared_copy(
+    tmp_path,
+    monkeypatch,
+    delivery_host,
+    point,
+    supersede,
+):
+    import multiprocessing
+    import stat
+
+    home = tmp_path.resolve()
+    root, _, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
+    original = boundary.cloud / f"{DAY}.html"
+    old = original.read_bytes()
+    new, _ = versioned_edition(root)
+    candidate_bytes = new
+    state = home / ".config/trend-animals/daily-state"
+    handoff = state / f"{DAY}.paper-handoff.json"
+    handoff_before = handoff.read_bytes()
+    context = multiprocessing.get_context("fork")
+    real_open, real_fdopen, real_fsync, real_link = (
+        os.open,
+        os.fdopen,
+        os.fsync,
+        os.link,
+    )
+
+    real_replace = os.replace
+
+    def crash():
+        stage_fds = set()
+
+        def replace(src, dst, **kwargs):
+            real_replace(src, dst, **kwargs)
+            if point == "reserved" and str(dst).endswith(".deliveries.json"):
+                os._exit(74)
+
+        def opening(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            name = str(path)
+            if flags & (os.O_WRONLY | os.O_RDWR) and (
+                ".trend-sync-" in name or name.endswith(".stage")
+            ):
+                stage_fds.add(fd)
+                if point == "created":
+                    os._exit(74)
+            return fd
+
+        class Partial:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return self.stream.__exit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self.stream, name)
+
+            def write(self, body):
+                self.stream.write(body[: len(body) // 2])
+                self.stream.flush()
+                real_fsync(self.stream.fileno())
+                os._exit(74)
+
+        def fdopen(fd, *args, **kwargs):
+            stream = real_fdopen(fd, *args, **kwargs)
+            return Partial(stream) if fd in stage_fds and point == "partial" else stream
+
+        def fsync(fd):
+            real_fsync(fd)
+            if (
+                point == "flushed"
+                and fd in stage_fds
+                and stat.S_ISREG(os.fstat(fd).st_mode)
+            ):
+                os._exit(74)
+
+        def link(*args, **kwargs):
+            real_link(*args, **kwargs)
+            if point == "published":
+                os._exit(74)
+
+        os.open, os.fdopen, os.fsync, os.link = opening, fdopen, fsync, link
+        os.replace = replace
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 1)
+
+    for _ in range(1 if point == "published" else 2):
+        process = context.Process(target=crash)
+        process.start()
+        process.join(15)
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+            pytest.fail("staging crash process did not finish")
+        assert process.exitcode == 74
+        assert original.read_bytes() == old
+        files = {p.name: p.read_bytes() for p in boundary.cloud.iterdir()}
+        allowed = {original.name: old}
+        if point == "published":
+            allowed[f"{DAY}-v2.html"] = new
+        assert files == allowed
+        stages = list(state.glob("*.stage"))
+        assert len(stages) <= 1
+        if stages and stages[0].stat().st_size:
+            journal = json.loads((state / f"{DAY}.deliveries.json").read_bytes())
+            assert journal["staging"]["identity"] == [
+                stages[0].stat().st_dev,
+                stages[0].stat().st_ino,
+            ]
+        assert read_delivery(delivery_host, home, "v03", monkeypatch)["path"] == str(
+            original
+        )
+        assert handoff.read_bytes() == handoff_before
+    if supersede:
+        new, _ = versioned_edition(root, revision="v04", body=new + b"<!--new-->")
+    ok, result = restarted_versioned_sync(home, PREOPEN.timestamp() + 2)
+    assert ok, result
+    assert result["uploaded"] is True and Path(result["path"]).read_bytes() == new
+    expected = f"{DAY}-v3.html" if supersede else f"{DAY}-v2.html"
+    assert Path(result["path"]).name == expected
+    ok, retry = restarted_versioned_sync(home, PREOPEN.timestamp() + 3)
+    assert ok and retry["path"] == result["path"]
+    assert original.read_bytes() == old
+    assert not list(boundary.cloud.glob(".trend-sync-*"))
+    assert not list((home / ".config/trend-animals/daily-state").glob("*.stage"))
+    expected_files = {original.name: old, expected: new}
+    if supersede and point == "published":
+        expected_files[f"{DAY}-v2.html"] = candidate_bytes
+    assert {p.name: p.read_bytes() for p in boundary.cloud.iterdir()} == expected_files
+    assert first["path"] == str(original)
+
+
+@pytest.mark.parametrize(
+    "intrusion", ["private-file", "private-symlink", "unbound", "final"]
+)
+def test_private_staging_rejects_foreign_files_without_sweeping(
+    tmp_path,
+    monkeypatch,
+    delivery_host,
+    intrusion,
+):
+    import multiprocessing
+
+    home = tmp_path.resolve()
+    root, _, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
+    original = boundary.cloud / f"{DAY}.html"
+    old = original.read_bytes()
+    new, _ = versioned_edition(root)
+    stage = home / f".config/trend-animals/daily-state/{DAY}.stage"
+    final = boundary.cloud / f"{DAY}-v2.html"
+    foreign = home / "foreign"
+    foreign.write_bytes(new)
+    if intrusion == "unbound":
+        stage.write_bytes(new)
+    else:
+
+        def crash(*args, **kwargs):
+            os._exit(74)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(os, "link", crash)
+            proc = multiprocessing.get_context("fork").Process(
+                target=delivery_host.host_sync_once,
+                args=(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 1),
+            )
+            proc.start()
+            proc.join(15)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+                pytest.fail("staging crash did not finish")
+            assert proc.exitcode == 74
+        if intrusion == "private-file":
+            stage.rename(stage.with_suffix(".retained"))
+            os.replace(foreign, stage)
+        elif intrusion == "private-symlink":
+            stage.rename(stage.with_suffix(".retained"))
+            stage.symlink_to(foreign)
+        else:
+            final.write_bytes(new)
+    before = stage.lstat()
+    ok, _ = restarted_versioned_sync(home, PREOPEN.timestamp() + 2)
+    assert ok is False
+    if intrusion != "final":
+        assert stage.lstat().st_ino == before.st_ino and stage.read_bytes() == new
+    else:
+        assert final.read_bytes() == new
+    assert original.read_bytes() == old
+    assert not list(boundary.cloud.glob(".trend-sync-*"))
+
+
+def test_private_staging_refuses_cross_volume_without_copy_fallback(
+    tmp_path,
+    monkeypatch,
+    delivery_host,
+):
+    home = tmp_path.resolve()
+    root, _, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
+    original = boundary.cloud / f"{DAY}.html"
+    old = original.read_bytes()
+    versioned_edition(root)
+    state = home / ".config/trend-animals/daily-state"
+    state_inode = state.stat().st_ino
+    real_stat = os.fstat
+
+    def other_volume(fd):
+        result = real_stat(fd)
+        if result.st_ino == state_inode:
+            fields = list(result)
+            fields[2] += 1  # st_dev is the filesystem boundary, not a copied file.
+            return os.stat_result(fields)
+        return result
+
+    with monkeypatch.context() as volume:
+        volume.setattr(os, "fstat", other_volume)
+        with pytest.raises(ValueError, match="target volume"):
+            delivery_host.host_sync_once(
+                home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 1
+            )
+    assert {p.name: p.read_bytes() for p in boundary.cloud.iterdir()} == {
+        original.name: old
+    }
+    assert not list(state.glob("*.stage"))

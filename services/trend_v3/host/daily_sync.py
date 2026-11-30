@@ -8,7 +8,6 @@ import re
 import stat
 import subprocess
 import time
-import uuid
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -315,11 +314,56 @@ def reserve_delivery(home, folder, history, binding):
 class VersionedCopy:
     """Publish a complete file with an atomic no-clobber link, never replace."""
 
-    def __init__(self, source, folder, authorize, uploaded, entry, remember):
+    def __init__(
+        self,
+        source,
+        folder,
+        authorize,
+        uploaded,
+        entry,
+        remember,
+        *,
+        staging_path,
+        history,
+    ):
         self.source, self.dest = source, folder / entry["basename"]
         self.authorize, self.uploaded = authorize, uploaded
         self.expected = entry["sha256"]
         self.entry, self.remember = entry, remember
+        self.stage, self.history = staging_path, history
+
+    def clear_stage(self, fd):
+        """Remove only the recorded private inode; never scan the shared folder."""
+        intent = self.history.get("staging")
+        try:
+            st = os.stat(self.stage.name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            if intent is not None:
+                self.history.pop("staging")
+                self.remember()
+            return
+        if (
+            intent is None
+            or not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or st.st_mode & 0o077
+            or st.st_nlink not in (1, 2)
+        ):
+            raise SyncDenied("private staging file is not host-owned")
+        identity = intent.get("identity")
+        if identity is None:
+            # A reserved, owner-private zero-byte slot may survive creation before
+            # inode journaling. No bytes were written without a durable identity.
+            # Keep this bounded empty slot; do not unlink or adopt foreign content.
+            if st.st_size != 0 or st.st_nlink != 1:
+                raise SyncDenied("unbound staging file has content or links")
+            return
+        if identity != [st.st_dev, st.st_ino]:
+            raise SyncDenied("private staging identity changed")
+        os.unlink(self.stage.name, dir_fd=fd)
+        os.fsync(fd)
+        self.history.pop("staging")
+        self.remember()
 
     def copy_verified(self):
         if not self.authorize():
@@ -327,57 +371,76 @@ class VersionedCopy:
         body = read_file(self.source)
         if hashlib.sha256(body).hexdigest() != self.expected:
             raise ValueError("report changed after verification")
-        with directory(self.dest.parent) as fd:
-            temporary = self.entry.get("temporary")
-            if temporary is not None:
-                if not re.fullmatch(r"\.trend-sync-[0-9a-f]{32}", temporary):
-                    raise ValueError("invalid host temporary basename")
-                try:
-                    st = os.stat(temporary, dir_fd=fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    pass
-                else:
-                    if [st.st_dev, st.st_ino] != self.entry.get("file_identity"):
-                        raise SyncDenied("temporary file identity changed")
-                    os.unlink(temporary, dir_fd=fd)
+        with directory(self.dest.parent) as fd, directory(self.stage.parent) as private:
+            owner = os.fstat(private)
+            if (
+                owner.st_uid != os.geteuid()
+                or owner.st_mode & 0o022
+                or owner.st_dev != os.fstat(fd).st_dev
+            ):
+                raise SyncDenied(
+                    "private staging must be owner-controlled on target volume"
+                )
+            self.clear_stage(private)
             try:
                 os.stat(self.dest.name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
                 if self.entry["status"] != "reserved":
                     raise SyncDenied("published host file is missing") from None
-                temporary = ".trend-sync-" + uuid.uuid4().hex
-                handle = os.open(
-                    temporary,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    0o600,
-                    dir_fd=fd,
-                )
+                self.history["staging"] = {"basename": self.entry["basename"]}
+                self.remember()  # reserve the controlled private slot before creation
                 try:
-                    with os.fdopen(handle, "wb") as stream:
+                    handle = os.open(
+                        self.stage.name,
+                        os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=private,
+                    )
+                except FileExistsError:
+                    handle = os.open(
+                        self.stage.name,
+                        os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        dir_fd=private,
+                    )
+                with os.fdopen(handle, "wb") as stream:
+                    st = os.fstat(stream.fileno())
+                    if (
+                        not stat.S_ISREG(st.st_mode)
+                        or st.st_nlink != 1
+                        or st.st_uid != os.geteuid()
+                        or st.st_mode & 0o077
+                        or st.st_size != 0
+                    ):
+                        raise SyncDenied("reserved staging slot is not empty/private")
+                    self.entry["file_identity"] = [st.st_dev, st.st_ino]
+                    self.history["staging"]["identity"] = [st.st_dev, st.st_ino]
+                    self.remember()  # durable inode BEFORE any report bytes
+                    os.fsync(private)
+                    try:
                         stream.write(body)
                         stream.flush()
                         os.fsync(stream.fileno())
-                        st = os.fstat(stream.fileno())
-                        self.entry.update(
-                            file_identity=[st.st_dev, st.st_ino], temporary=temporary
+                        if not self.authorize() or read_file(self.source) != body:
+                            raise SyncDenied("source/folder changed before publication")
+                        with directory(self.dest.parent) as current:
+                            a, b = os.fstat(fd), os.fstat(current)
+                            if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+                                raise SyncDenied("folder changed before publication")
+                        named = os.stat(
+                            self.stage.name, dir_fd=private, follow_symlinks=False
                         )
-                        self.remember()
-                    if not self.authorize() or read_file(self.source) != body:
-                        raise SyncDenied("source/folder changed before publication")
-                    with directory(self.dest.parent) as current:
-                        a, b = os.fstat(fd), os.fstat(current)
-                        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
-                            raise SyncDenied("folder changed before publication")
-                    os.link(
-                        temporary,
-                        self.dest.name,
-                        src_dir_fd=fd,
-                        dst_dir_fd=fd,
-                        follow_symlinks=False,
-                    )
-                    os.fsync(fd)
-                finally:
-                    os.unlink(temporary, dir_fd=fd)
+                        if (named.st_dev, named.st_ino) != (st.st_dev, st.st_ino):
+                            raise SyncDenied("staging file changed before publication")
+                        os.link(
+                            self.stage.name,
+                            self.dest.name,
+                            src_dir_fd=private,
+                            dst_dir_fd=fd,
+                            follow_symlinks=False,
+                        )
+                        os.fsync(fd)
+                    finally:
+                        self.clear_stage(private)
         if (
             not target_matches(self.dest.parent, self.entry)
             or read_file(self.source) != body

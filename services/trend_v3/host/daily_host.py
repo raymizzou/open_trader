@@ -116,6 +116,8 @@ def host_sync_once(home, day, launch, now=None):
                     uploaded,
                     entry,
                     lambda: save_history(home, history),
+                    staging_path=state / f"{day}.stage",
+                    history=history,
                 ),
                 sleep=time.sleep,
             )

@@ -38,9 +38,17 @@ name. No previous cloud file is overwritten, moved or backed up during delivery.
 The private host-owned `daily-state/YYYY-MM-DD.deliveries.json` retains each
 reservation, stable folder identity, launch, release, revision, frozen source
 hash, display hash, actual file identity and last successful upload time. Exact
-binding-and-byte retries reuse the reserved name after restart. Atomic no-clobber
-links publish only complete files and protect the check/create race on macOS and
-Linux. Files with no ownership proof are skipped when selecting a new name;
+binding-and-byte retries reuse the reserved name after restart. One deterministic `daily-state/DATE.stage` slot holds private bytes on the
+same volume as the target folder. The host journals its reserved binding before
+creation and its inode before writing any report bytes. A pre-identity crash
+leaves at most one empty reserved private slot; nonempty unbound or replaced
+staging files and symlinks are rejected. Known private inodes are reclaimed on
+retry, including a superseding source binding. Atomic no-clobber links publish
+only complete files; the private link is then removed before upload proof. A
+cross-volume layout fails safely before writing bytes, with no copy fallback.
+The shared folder receives no staging files, and no unknown old shared residue
+is scanned or deleted. These operations protect the check/create race on macOS
+and Linux. Files with no ownership proof are skipped when selecting a new name;
 a collision at an already reserved name fails safely, including identical bytes.
 Legacy receipts did not record the original target file identity. They cannot
 prove continuity, even if current name, bytes, timestamps and folder match.
