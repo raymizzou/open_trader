@@ -19,8 +19,9 @@ The caller owns calendar decisions and all other opening conditions.
   single-item correction.
 - Development mock files and files prepared for Ray's acceptance, including
   full HTML copies and previews, go in the `trend_v3_mock` iCloud Drive
-  folder. In the handoff, give the exact filename, including its extension,
-  as plain text. Omit clickable file links from that handoff.
+  folder. In the handoff, give the report file's full absolute filesystem
+  path, including all directories, the filename, and its extension, as plain
+  text on its own line. Omit clickable file links from that handoff.
 - Keep internal evidence, raw ledgers, and credentials private.
 - Produce every Trend V3 output shown or delivered to Ray, including previews,
   acceptance reruns, corrections, revisions and final reports, through the
