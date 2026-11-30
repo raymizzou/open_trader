@@ -4996,6 +4996,139 @@ def test_approved_item_from_delivered_rerun_submits_once(
     assert sdk.writes == [placed]
 
 
+class ZeroValueUSOpenD(BridgeOpenD):
+    """Two SDK stock accounts, including a nonempty US position ledger."""
+
+    def __init__(self):
+        super().__init__()
+        self.positions = [{
+            "acc_id": 43, "code": "US.ZERO", "currency": "USD",
+            "qty": 7, "market_val": 0,
+        }]
+        self.position_reads = []
+
+    def get_acc_list(self):
+        status, rows = super().get_acc_list()
+        return status, rows + [{**rows[0], "acc_id": 43, "trdmarket_auth": ["US"]}]
+
+    def query(self, kind, params, rows):
+        assert params.get("trd_env") == "SIMULATE"
+        assert params.get("acc_id") in {42, 43}
+        self.calls.append((kind, params))
+        return 0, rows
+
+    def accinfo_query(self, **params):
+        if params["acc_id"] == 43:
+            return self.query("funds", params, [{
+                "currency": "USD", "total_assets": "100000",
+                "available_funds": "100000",
+            }])
+        return super().accinfo_query(**params)
+
+    def position_list_query(self, **params):
+        rows = [row for row in self.positions if row["acc_id"] == params["acc_id"]]
+        self.position_reads.append(deepcopy(rows))
+        return self.query("positions", params, rows)
+
+
+def test_daily_cn_plan_and_execution_with_zero_value_us_position(
+    tmp_path, monkeypatch, capsys,
+):
+    _, live, now, _, _ = frozen_bridge(
+        tmp_path, [("600001.SH", "CN", "qualified")],
+    )
+    sdk = ZeroValueUSOpenD()
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
+    plan = json.loads(capsys.readouterr().out)
+    # CNY 100,000 * 2% / CNY 20 = 100 shares, one round lot.
+    assert [(row["code"], row["quantity"], row["notional"])
+            for row in plan["lines"]] == [("SH.600001", 100, "2000")]
+    assert sdk.positions in sdk.position_reads
+    assert "SH.600001" in plan["display"]
+    assert "数量 100 | 参考价 20 | 估算 2000 CNY" in plan["display"]
+    assert sdk.writes == []
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
+    clock.at += timedelta(seconds=1)
+    assert invoke("cycle", plan["id"]) == 2
+    assert sdk.writes == []
+    capsys.readouterr()
+    sdk.position_reads.clear()
+    tab_record(tmp_path, "user", "只确认第1项", clock.at)
+    assert invoke("cycle", plan["id"]) == 0
+    capsys.readouterr()
+    assert sdk.positions in sdk.position_reads
+    [placed] = sdk.writes
+    assert (placed["code"], placed["qty"], placed["trd_env"], placed["acc_id"]) == (
+        "SH.600001", 100, "SIMULATE", 42,
+    )
+    sdk.history = [{
+        **placed, "order_id": "paper-a", "order_status": "FILLED_ALL",
+        "dealt_qty": 100, "dealt_avg_price": "20",
+    }]
+    assert invoke("reconcile", plan["id"]) == 0
+    [result] = json.loads(capsys.readouterr().out)["results"]
+    assert (result["state"], result["filled"], result["remaining"]) == (
+        "filled", 100, 0,
+    )
+    assert invoke("cycle", plan["id"]) == 0
+    assert sdk.writes == [placed]
+
+
+@pytest.mark.parametrize("stage", ["plan", "submit"])
+@pytest.mark.parametrize(
+    "valuation", ["held-zero", "missing", "malformed", "nan", "infinity"],
+)
+def test_zero_value_position_keeps_holding_and_unknown_valuation_guard(
+    tmp_path, monkeypatch, capsys, stage, valuation,
+):
+    _, live, now, _, _ = frozen_bridge(
+        tmp_path, [("600001.SH", "CN", "qualified")],
+    )
+    sdk = ZeroValueUSOpenD()
+    position = deepcopy(sdk.positions[0])
+    if valuation == "held-zero":
+        position.update(acc_id=42, code="SH.600001", currency="CNY")
+    elif valuation == "missing":
+        del position["market_val"]
+    else:
+        position["market_val"] = {
+            "malformed": "N/A", "nan": "NaN", "infinity": "Infinity",
+        }[valuation]
+    reason = ("instrument_position" if valuation == "held-zero"
+              else "portfolio_exposure_unverified")
+    if stage == "plan":
+        sdk.positions = [position]
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
+    plan = json.loads(capsys.readouterr().out)
+    if stage == "plan":
+        assert plan["lines"] == []
+        assert {item["reason"] for item in plan["skipped"]} == {reason}
+    else:
+        assert [(row["code"], row["quantity"]) for row in plan["lines"]] == [
+            ("SH.600001", 100),
+        ]
+        clock.at += timedelta(seconds=1)
+        tab_record(
+            tmp_path, "assistant", plan["display"], clock.at, phase="final_answer",
+        )
+        clock.at = datetime.fromisoformat(f"{DAY}T10:00:00+08:00")
+        sdk.snapshot_time = f"{DAY} 09:59:00"
+        sdk.positions = [position]
+        sdk.position_reads.clear()
+        tab_record(tmp_path, "user", "只确认第1项", clock.at)
+        assert invoke("cycle", plan["id"]) == 0
+        output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        [result] = next(row["results"] for row in output if row.get("results"))
+        assert (result["state"], result["reason"]) == (
+            "skipped", reason if valuation == "held-zero"
+            else "execution_conditions_unverified",
+        )
+    assert [position] in sdk.position_reads
+    assert position["qty"] == 7
+    assert sdk.writes == []
+
+
 def test_daily_bridge_preflights_seven_qualified_items_outside_legacy_seats(
     tmp_path,
     monkeypatch,
