@@ -69,7 +69,8 @@ class Portfolio:
         token, order = item.get("token"), item.get("id")
         if currency != self.accounts[name]["currency"]:
             self.currency_gaps.add(name)
-        elif value is not None and value > 0:
+        elif value is not None and (value > 0 or (kind == "positions" and value == 0)):
+            # A known zero valuation contributes no exposure but remains a holding.
             self.gross[name] += value
         elif kind == "orders" and text(token) and text(order):
             key = (name, order, code, token)
