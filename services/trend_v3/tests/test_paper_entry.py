@@ -1218,7 +1218,15 @@ def daily_files(home, data, *, supplemental=None):
             "day": DAY,
             "launch": NATIVE_LAUNCH,
             "revision": "v02",
+            # Projection of the current versioned host receipt. Legacy unbound
+            # receipts are covered by the explicit upgrade-negative regression.
             "uploaded": True,
+            "basename": f"{DAY}.html",
+            "path": str(
+                home
+                / "Library/Mobile Documents/com~apple~CloudDocs/trend_v3"
+                / f"{DAY}.html"
+            ),
             "sha256": verification["report_sha256"],
         },
     )
@@ -5987,13 +5995,15 @@ def test_versioned_report_retry_and_display_refresh(
         private_input(state, f"{DAY}.upload.json", first)
         (state / f"{DAY}.deliveries.json").unlink()
     ok, replay = restarted_versioned_sync(home, PREOPEN.timestamp() + 1)
-    assert ok and replay["path"] == str(original)
-    assert len(list(boundary.cloud.glob("*.html"))) == 1
+    offset = 1 if legacy else 0
+    published = boundary.cloud / (f"{DAY}-v2.html" if legacy else f"{DAY}.html")
+    assert ok and replay["path"] == str(published)
+    assert len(list(boundary.cloud.glob("*.html"))) == 1 + offset
     # Loss of a fresh upload acknowledgement must not erase historical success.
     boundary.uploaded = False
     delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 1)
     assert read_delivery(delivery_host, home, "v02", monkeypatch)["path"] == str(
-        original
+        published
     )
     boundary.uploaded = True
     delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2)
@@ -6009,7 +6019,7 @@ def test_versioned_report_retry_and_display_refresh(
     pending = delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2
     )
-    second = boundary.cloud / f"{DAY}-v2.html"
+    second = boundary.cloud / f"{DAY}-v{2 + offset}.html"
     assert pending["path"] == str(second) and pending["uploaded"] is False
     assert second.read_bytes() == displayed and original.read_bytes() == old
     before = sorted(boundary.cloud.glob("*.html"))
@@ -6029,7 +6039,7 @@ def test_versioned_report_retry_and_display_refresh(
     third = delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2
     )
-    assert third["path"] == str(boundary.cloud / f"{DAY}-v3.html")
+    assert third["path"] == str(boundary.cloud / f"{DAY}-v{3 + offset}.html")
     assert third["last_confirmed_path"] == third["path"]
     assert original.read_bytes() == old and second.read_bytes() == displayed
     assert Path(third["path"]).read_bytes() == displayed
@@ -6321,3 +6331,93 @@ def test_repeated_host_sync_keeps_unchanged_paper_display_stable(
     assert {
         p.name: p.read_bytes() for p in boundary.cloud.glob("*.html")
     } == cloud_before
+
+
+@pytest.mark.parametrize("target", ["original", "replaced", "different-bytes"])
+@pytest.mark.parametrize("attempt", ["pending", "source-failure", "identity-failure"])
+def test_unbound_legacy_upload_never_authenticates_replaced_inode(
+    tmp_path,
+    monkeypatch,
+    delivery_host,
+    target,
+    attempt,
+):
+    home = tmp_path.resolve()
+    root, _, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
+    state = home / ".config/trend-animals/daily-state"
+    original = boundary.cloud / f"{DAY}.html"
+    retained = boundary.cloud / "retained-original"
+    old = original.read_bytes()
+    original_stat = original.stat()
+    # Exactly the prior host format: successful upload with directory identity,
+    # frozen/display hashes and time, but no original target file identity.
+    legacy = {
+        key: value
+        for key, value in first.items()
+        if key not in ("basename", "path", "last_confirmed_path", "release")
+    }
+    (state / f"{DAY}.deliveries.json").unlink()
+    if target != "original":
+        original.rename(retained)
+        original.write_bytes(old if target == "replaced" else b"external changed bytes")
+        os.utime(original, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        assert original.stat().st_ino != original_stat.st_ino
+    private_input(state, f"{DAY}.upload.json", legacy)
+    sync = sys.modules["daily_sync"]
+    monkeypatch.setattr(sync.time, "time", lambda: PREOPEN.timestamp())
+    # Every direct reader must refuse unbound current proof, even before upgrade.
+    with pytest.raises((ValueError, OSError)):
+        sync.receipt_destination(home, DAY, NATIVE_LAUNCH, legacy)
+    with pytest.raises((ValueError, OSError)):
+        read_delivery(delivery_host, home, "v02", monkeypatch)
+    info_path = root / "reports/_evidence" / DAY / "v02/report-verification.json"
+    info = json.loads(info_path.read_bytes())
+    handoff = state / f"{DAY}.paper-handoff.json"
+    handoff.unlink(missing_ok=True)
+    owner = json.loads((state / f"{DAY}.launch.json").read_bytes())
+    sys.modules["daily_handoff"].check_handoff(
+        home, root, owner, legacy, info, lambda: True
+    )
+    assert not handoff.exists()
+    with pytest.raises(ValueError, match="upload receipt"):
+        paper_authority.upload_receipt(
+            home, {"date": DAY, "launch": NATIVE_LAUNCH}, info
+        )
+    boundary.uploaded = False
+    if attempt == "source-failure":
+        raw = info_path.read_bytes()
+        info_path.write_bytes(b"broken")
+        with pytest.raises(ValueError):
+            delivery_host.host_sync_once(
+                home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 1
+            )
+        info_path.write_bytes(raw)
+    elif attempt == "identity-failure":
+        with monkeypatch.context() as denied:
+            denied.setattr(
+                delivery_host, "folder_identity", lambda _: {"permission": "read-only"}
+            )
+            with pytest.raises(ValueError):
+                delivery_host.host_sync_once(
+                    home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 1
+                )
+    pending = delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2
+    )
+    assert pending["uploaded"] is False and pending["last_confirmed_path"] is None
+    assert pending["path"] == str(boundary.cloud / f"{DAY}-v2.html")
+    before = original.read_bytes()
+    history = json.loads((state / f"{DAY}.deliveries.json").read_bytes())
+    assert [row["basename"] for row in history["entries"]] == [f"{DAY}-v2.html"]
+    assert read_delivery(delivery_host, home, "v02", monkeypatch)["path"] is None
+    assert not boundary.wakes[1:]
+    boundary.uploaded = True
+    ok, success = restarted_versioned_sync(home, PREOPEN.timestamp() + 2)
+    assert ok and success["uploaded"] is True and success["path"] == pending["path"]
+    ok, replay = restarted_versioned_sync(home, PREOPEN.timestamp() + 2)
+    assert ok and replay["path"] == success["path"]
+    assert original.read_bytes() == before
+    assert len(list(boundary.cloud.glob("*.html"))) == 2
+    archived = json.loads((state / f"{DAY}.legacy-upload.json").read_bytes())
+    assert archived == legacy  # historical record retained, never upgraded to ownership

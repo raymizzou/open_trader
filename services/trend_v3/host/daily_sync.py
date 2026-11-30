@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import math
 import os
 import re
 import stat
@@ -257,79 +256,32 @@ def previous_delivery(folder, history):
     return None
 
 
-def legacy_delivery(home, root, folder, history):
-    """Only an authentic successful host receipt can seed legacy ownership."""
-    from trend_v3.paper_authority import latest_report as frozen_report
+def retain_legacy_receipt(home, day, launch):
+    """Archive historical evidence only; it cannot prove a target file's identity."""
+    from daily_lifecycle import atomic_json
+
     from trend_v3.paper_authority import read_json
 
-    if history["entries"]:
+    state = home / ".config/trend-animals/daily-state"
+    archive = state / f"{day}.legacy-upload.json"
+    if archive.exists():
         return
-    path = home / ".config/trend-animals/daily-state" / f"{history['day']}.upload.json"
     try:
-        old = read_json(path)
-        if (
-            old.get("day") != history["day"]
-            or old.get("launch") != history["launch"]
-            or old.get("uploaded") is not True
-            or old.get("bytes_verified") is not True
-            or "basename" in old
-            or "path" in old
-            or old.get("source") != "host Foundation"
-            or stable_identity(old.get("identity", {})) != history["identity"]
-        ):
-            return
-        revision = old["revision"]
-        if not re.fullmatch(r"v[0-9]{2,}", revision):
-            return
-        info = read_json(
-            root
-            / "reports/_evidence"
-            / history["day"]
-            / revision
-            / "report-verification.json"
-        )
-        release = info["source"]["commit"]
-        frozen_report(
-            root, history["day"], release, frozen_revision=revision, source_only=True
-        )
-        if (
-            old.get("source_sha256", old.get("sha256")) != info["report_sha256"]
-            or old.get("release", release) != release
-        ):
-            return
-        stamp = old.get("timestamp")
-        if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp < 0:
-            return
-        name = delivery_name(history["day"], 1)
-        with directory(folder) as fd:
-            body = read_at(fd, name)
-            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if hashlib.sha256(body).hexdigest() != old.get("sha256"):
-            return
-        history["entries"].append(
-            dict(
-                basename=name,
-                revision=revision,
-                release=release,
-                source_sha256=info["report_sha256"],
-                sha256=old["sha256"],
-                file_identity=[st.st_dev, st.st_ino],
-                origin="host Foundation",
-                status="uploaded",
-                timestamp=old["timestamp"],
-                confirmed_at=old["timestamp"],
-            )
-        )
-        history["entries"][-1].update(
-            {
-                key: info[key]
-                for key in ("projection_sha256", "selection_sha256", "fees_sha256")
-            }
-        )
-        history["last_confirmed"] = name
-        save_history(home, history)
-    except (OSError, ValueError, KeyError, TypeError):
+        old = read_json(state / f"{day}.upload.json")
+    except (OSError, ValueError):
         return
+    if (
+        old.get("day") == day
+        and old.get("launch") == launch
+        and old.get("uploaded") is True
+        and old.get("bytes_verified") is True
+        and old.get("source") == "host Foundation"
+        and "basename" not in old
+        and "path" not in old
+    ):
+        atomic_json(archive, old)
+        with directory(state) as fd:
+            os.fsync(fd)
 
 
 def reserve_delivery(home, folder, history, binding):
@@ -473,11 +425,7 @@ def receipt_destination(home, day, launch, receipt):
     ):
         raise SyncDenied("current host delivery receipt mismatch")
     if "basename" not in receipt:
-        # Backward-compatible successful legacy host receipt only.
-        path = folder / f"{day}.html"
-        if "path" in receipt or hashlib.sha256(read_file(path)).hexdigest() != digest:
-            raise SyncDenied("legacy destination changed")
-        return path
+        raise SyncDenied("legacy receipt has no original target file identity")
     history = delivery_history(home, day, launch, identity)
     name = receipt["basename"]
     delivery_number(day, name)

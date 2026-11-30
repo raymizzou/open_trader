@@ -21,11 +21,11 @@ from daily_sync import (
     delivery_history,
     folder_identity,
     latest_report,
-    legacy_delivery,
     metadata,
     previous_delivery,
     read_file,
     reserve_delivery,
+    retain_legacy_receipt,
     save_history,
 )
 
@@ -41,6 +41,7 @@ def host_sync_once(home, day, launch, now=None):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / f"{day}.sync.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        retain_legacy_receipt(home, day, launch)
         try:
             if not (root / "reports" / f"{day}.html").is_file():
                 raise ValueError("daily report is unavailable")
@@ -63,7 +64,6 @@ def host_sync_once(home, day, launch, now=None):
                 atomic_json(pinned, {k: identity[k] for k in keys})
 
             history = delivery_history(home, day, launch, identity)
-            legacy_delivery(home, root, folder, history)
             refresh_display(root, day)
             source, digest, revision = latest_report(root, day)
 

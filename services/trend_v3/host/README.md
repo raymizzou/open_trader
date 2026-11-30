@@ -42,8 +42,13 @@ binding-and-byte retries reuse the reserved name after restart. Atomic no-clobbe
 links publish only complete files and protect the check/create race on macOS and
 Linux. Files with no ownership proof are skipped when selecting a new name;
 a collision at an already reserved name fails safely, including identical bytes.
-An authentic successful legacy host receipt can seed ownership of the original
-name. Missing, false, malformed, wrong-scope or permissive evidence cannot.
+Legacy receipts did not record the original target file identity. They cannot
+prove continuity, even if current name, bytes, timestamps and folder match.
+The host preserves a valid old receipt in `DATE.legacy-upload.json` as historical
+evidence only, never as target ownership or a confirmed link. The first upgrade
+creates a fresh verified file (normally `-v2`); pending/failure returns no newly
+certified old link. Already distributed URLs and old file bytes remain readable.
+Only current versioned host receipts support planning, handoff and retirement.
 
 `upload.json` still describes only the current attempt. The reader returns the
 actual verified delivery `path`; callers must use it rather than construct a cloud

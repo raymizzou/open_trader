@@ -592,7 +592,17 @@ def upload_receipt(home, scope, verification):
     root = home / ".config/trend-animals/daily-state"
     upload = read_json(root / f"{scope['date']}.upload.json")
     if (
-        upload.get("day") != scope["date"]
+        not re.fullmatch(
+            re.escape(scope["date"]) + r"(?:-v(?:[2-9]|[1-9][0-9]+))?\.html",
+            upload.get("basename", ""),
+        )
+        or upload.get("path")
+        != str(
+            home
+            / "Library/Mobile Documents/com~apple~CloudDocs/trend_v3"
+            / upload["basename"]
+        )
+        or upload.get("day") != scope["date"]
         or upload.get("launch") != scope["launch"]
         or upload.get("revision") != verification["revision"]
         or upload.get("source_sha256", upload.get("sha256"))

@@ -77,6 +77,12 @@ def original_owner(home, root, launch):
 
 def check_handoff(home, root, launch, upload, verification, authorize):
     """Record actual native display independently of upload and wake results."""
+    if (
+        upload.get("uploaded") is not True
+        or "basename" not in upload
+        or "path" not in upload
+    ):
+        return
     day, revision = upload["day"], upload["revision"]
     state = home / ".config/trend-animals/daily-state"
     path = state / f"{day}.paper-handoff.json"
