@@ -210,12 +210,14 @@ def test_scheduled_prompt_requires_visual_board_before_api(launch_prompt):
     assert "never authorizes automatic catch-up" in prompt
 
 
-def test_scheduled_prompt_requires_in_tab_consent_for_visual_fallback(launch_prompt):
+def test_scheduled_prompt_distinguishes_free_and_chargeable_visual_fallback(
+    launch_prompt,
+):
     prompt = launch_prompt(smoke=False)
 
     # This observes the dispatched operator instructions, not live API egress.
     visual = prompt.index("record the actual attempt or applicable prohibition")
-    proposal = prompt.index("Before ANY official API fallback call")
+    proposal = prompt.index("For official API fallback")
     consent = prompt.index("clear reply such as 可以")
     resume = prompt.index("later same-day reply")
     assert visual < proposal < consent < resume
@@ -224,12 +226,22 @@ def test_scheduled_prompt_requires_in_tab_consent_for_visual_fallback(launch_pro
     for detail in ("blocking step", "missing fields", "endpoints", "max calls",
                    "estimated cost", "unknown", "original same-day daily tab"):
         assert detail in prompt[proposal:consent]
-    assert "even free calls and online pricing" in prompt
+    assert "Verified entirely free data and known-free online pricing" in prompt
+    assert "without asking" in prompt
+    assert "base fee, all requested fields and applicable row fees are zero" in prompt
+    assert "cache expectation alone is insufficient" in prompt
     assert "available local price evidence first" in prompt
-    assert "free price-only lookup" in prompt
-    assert "price-only consent does not authorize data" in prompt
+    assert "If price is unknown, use known-free pricing automatically" in prompt
+    assert "metadata alone does not prove a pricing lookup is free" in prompt
+    assert "paid, possibly paid or still-unknown-cost call" in prompt
+    assert "before sending" in prompt[proposal:consent]
     assert "new billable cost" in prompt and "ask again" in prompt
-    assert "Refusal or silence means no fallback calls" in prompt
+    assert "Refusal or silence blocks only those affected calls" in prompt
+    assert "continue other authorized free operations" in prompt
+    assert "free extras within the allowed data scope need no question" in prompt
+    assert "independent user scope limits" in prompt
+    assert "even free calls and online pricing" not in prompt
+    assert "Before ANY official API fallback call" not in prompt
     assert "other tabs, prior days, the schedule or paper-order replies" in prompt
     assert "No separate approval record or second confirmation" in prompt
     assert "08:30 full HTML from available evidence without waiting" in prompt
