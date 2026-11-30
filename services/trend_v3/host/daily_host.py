@@ -17,11 +17,16 @@ from daily_paper import continuing, refresh_display
 from daily_support import SyncDenied, retry_sync, sync_allowed
 from daily_sync import (
     PIN,
-    VerifiedCopy,
+    VersionedCopy,
+    delivery_history,
     folder_identity,
     latest_report,
+    legacy_delivery,
     metadata,
+    previous_delivery,
     read_file,
+    reserve_delivery,
+    save_history,
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -37,8 +42,8 @@ def host_sync_once(home, day, launch, now=None):
     with (state / f"{day}.sync.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            refresh_display(root, day)
-            source, digest, revision = latest_report(root, day)
+            if not (root / "reports" / f"{day}.html").is_file():
+                raise ValueError("daily report is unavailable")
             folder = home / "Library/Mobile Documents/com~apple~CloudDocs/trend_v3"
             identity = folder_identity(folder)
             if not sync_allowed(identity, None, day, launch):
@@ -56,6 +61,11 @@ def host_sync_once(home, day, launch, now=None):
                 raise SyncDenied("approved share identity changed")
             if not pinned.exists():
                 atomic_json(pinned, {k: identity[k] for k in keys})
+
+            history = delivery_history(home, day, launch, identity)
+            legacy_delivery(home, root, folder, history)
+            refresh_display(root, day)
+            source, digest, revision = latest_report(root, day)
 
             def authorize():
                 current = folder_identity(folder)
@@ -76,31 +86,6 @@ def host_sync_once(home, day, launch, now=None):
                     and value.get("upload_error") is False
                 )
 
-            allowed = set()
-            prior = state / f"{day}.upload.json"
-            if prior.exists():
-                previous = json.loads(read_file(prior))
-                if previous.get("day") == day and previous.get("identity") == identity:
-                    allowed.add(previous.get("sha256"))
-            # Known historical verified report hashes are safe replacement predecessors.
-            for p in (root / "reports/_evidence" / day).glob(
-                "v*/report-verification.json"
-            ):
-                v = json.loads(read_file(p))
-                if (
-                    v.get("report_date") == day
-                    and v.get("status") == "reader_verified"
-                    and v.get("source", {}).get("commit") == PIN
-                ):
-                    allowed.add(v.get("report_sha256"))
-            result = retry_sync(
-                VerifiedCopy(
-                    source, folder / source.name, authorize, uploaded, digest, allowed
-                ),
-                sleep=time.sleep,
-            )
-            if not authorize():
-                raise ValueError("report/share changed after upload check")
             verification = json.loads(
                 read_file(
                     root
@@ -110,7 +95,45 @@ def host_sync_once(home, day, launch, now=None):
                     / "report-verification.json"
                 )
             )
+            binding = dict(
+                revision=revision,
+                release=PIN,
+                source_sha256=verification["report_sha256"],
+                sha256=digest,
+            )
+            binding.update(
+                {
+                    key: verification[key]
+                    for key in ("projection_sha256", "selection_sha256", "fees_sha256")
+                }
+            )
+            entry = reserve_delivery(home, folder, history, binding)
+            result = retry_sync(
+                VersionedCopy(
+                    source,
+                    folder,
+                    authorize,
+                    uploaded,
+                    entry,
+                    lambda: save_history(home, history),
+                ),
+                sleep=time.sleep,
+            )
+            if not authorize():
+                raise ValueError("report/share changed after upload check")
+            if result["uploaded"]:
+                entry["status"] = "uploaded"
+                history["last_confirmed"] = entry["basename"]
+                entry["confirmed_at"] = time.time() if now is None else now
+            elif entry["status"] != "uploaded":
+                entry["status"] = "pending"
+            entry["timestamp"] = time.time() if now is None else now
+            save_history(home, history)
             result.update(
+                release=PIN,
+                basename=entry["basename"],
+                path=str(folder / entry["basename"]),
+                last_confirmed_path=previous_delivery(folder, history),
                 source_sha256=verification["report_sha256"],
                 day=day,
                 launch=launch,
@@ -143,7 +166,10 @@ def host_sync_once(home, day, launch, now=None):
                             home, root, owner, result, verification, authorize
                         )
                 except (
-                    KeyError, OSError, TypeError, ValueError,
+                    KeyError,
+                    OSError,
+                    TypeError,
+                    ValueError,
                     subprocess.SubprocessError,
                 ):
                     # Native notification and upload have independent outcomes.
