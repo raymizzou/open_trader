@@ -208,6 +208,10 @@ def test_scheduled_prompt_requires_visual_board_before_api(launch_prompt):
     assert "Preopen approvals wait for their opening" in prompt
     assert "Fresh approvals after opening may submit" in prompt
     assert "never authorizes automatic catch-up" in prompt
+    assert "Use the returned actual path for delivery" in prompt
+    assert "DATE-v2.html, DATE-v3.html" in prompt
+    assert "Never overwrite an old cloud path" in prompt
+    assert "cannot authorize the current paper plan" in prompt
 
 
 def test_scheduled_prompt_uses_report_day_consent_for_chargeable_fallback(

@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import hashlib
 import os
 import re
 import stat
@@ -77,7 +78,33 @@ def installed_space(config):
     return assignments[0]
 
 
-def prepare(release, output):
+LIFECYCLE_BASE = "3bbb8a9123e1698d50930c095defa34233bb5356826aaf772c1b9559333b798f"
+LIFECYCLE_OLD = (
+    "    cloud = home/'Library/Mobile Documents/"
+    "com~apple~CloudDocs/trend_v3'/report.name"
+)
+LIFECYCLE_NEW = (
+    "    cloud = __import__('daily_sync').receipt_destination("
+    "home, receipt['day'], receipt['launch'], host_receipt)"
+)
+
+
+def lifecycle_candidate(config):
+    path = config / "daily_lifecycle.py"
+    trusted_config_tree(path)
+    raw = path.read_bytes()
+    # Recognize the exact audited baseline or its one-line compatibility patch.
+    old = raw.replace(LIFECYCLE_NEW.encode(), LIFECYCLE_OLD.encode())
+    if hashlib.sha256(old).hexdigest() != LIFECYCLE_BASE:
+        raise ValueError("installed lifecycle source differs from audited baseline")
+    if old.count(LIFECYCLE_OLD.encode()) != 1:
+        raise ValueError("lifecycle destination seam is ambiguous")
+    candidate = old.replace(LIFECYCLE_OLD.encode(), LIFECYCLE_NEW.encode())
+    ast.parse(candidate)
+    return candidate
+
+
+def prepare(release, output, *, with_lifecycle=False):
     release = release.resolve(strict=True)
     pin = release.name
     if not re.fullmatch(r"[0-9a-f]{40}", pin):
@@ -96,7 +123,14 @@ def prepare(release, output):
         raise ValueError("selected host release is not a clean exact-SHA checkout")
     service = release / "services/trend_v3"
     space = installed_space(Path.home() / ".config/trend-animals")
+    lifecycle = (
+        lifecycle_candidate(Path.home() / ".config/trend-animals")
+        if with_lifecycle
+        else None
+    )
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if lifecycle is not None:
+        (output / "daily_lifecycle.py").write_bytes(lifecycle)
     for name in SOURCES:
         (output / name).write_bytes((service / "host" / name).read_bytes())
     (output / "daily_release.py").write_text(
@@ -113,5 +147,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--with-lifecycle", action="store_true")
     args = parser.parse_args()
-    print(prepare(args.release, args.output))
+    print(prepare(args.release, args.output, with_lifecycle=args.with_lifecycle))

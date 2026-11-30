@@ -17,7 +17,7 @@ The caller owns calendar decisions and all other opening conditions.
   that folder in the delivering session. Development mock files and files
   prepared for Ray's acceptance, including full HTML copies and previews, go
   in the `trend_v3_mock` iCloud Drive folder. Link to the actual file in the
-  correct folder. Keep internal evidence, raw ledgers, and credentials private.
+  correct folder. Keep internal evidence, raw ledgers, and credentials private. Cloud deliveries keep old paths and bytes: `YYYY-MM-DD.html`, then `YYYY-MM-DD-v2.html`, `-v3.html`, and so on. Link the trusted sync reader’s actual `path`; do not construct or overwrite a cloud filename.
   Use the official report link as the sole report delivery, even for a
   single-item correction.
 - Produce every Trend V3 output shown or delivered to Ray, including previews,
