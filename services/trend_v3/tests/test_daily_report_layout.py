@@ -3615,3 +3615,353 @@ def test_holdings_group_by_market_show_only_four_columns(tmp_path):
     assert "+US$80.00" in section and "−HK$350.00" in section and "¥0.00" in section
     assert "—" in section and "申请数量" not in section and "记录 1" not in section
     assert "#simulation .holdings" in html
+
+
+def test_openable_and_holding_heat_in_published_report(monkeypatch):
+    monkeypatch.syspath_prepend(str(SKILL))
+    from render_report import render as render_candidate
+
+    day, edition = "2026-11-30", "v01"
+    openable = {
+        "code": "300628.SZ",
+        "name": "亿联网络",
+        "instrument_id": "307745",
+        "market": "CN",
+        "instrument_type": "stock",
+        "trend": "热",
+        "strength": 89,
+        "local_strength": 77,
+        "direct_verified": True,
+    }
+    other = openable | {
+        "code": "300555.SZ",
+        "name": "观察样例",
+        "instrument_id": "2",
+        "strength": 93,
+    }
+    holdings = {
+        "schema": "trend-v3-paper-holdings.v1",
+        "date": day,
+        "report_version": edition,
+        "positions": [
+            {
+                "code": "SZ.300333",
+                "market": "CN",
+                "product": "stock",
+                "currency": "CNY",
+                "quantity": "-2",
+                "average_entry": "20",
+                "unrealized_pnl": "0",
+            }
+        ],
+    }
+    projection = {
+        "date": day,
+        "long": [{"name": "合成类", "seat": 1, "direct": [openable, other]}],
+        "paper_entry": {
+            "schema": "trend-v3-paper-entry.v1",
+            "date": day,
+            "report_version": edition,
+            "results": [],
+            "skipped": [],
+            "holdings": holdings,
+        },
+    }
+    heat = {
+        ("CN", "stock", "300628.SZ"): ("307745", 84, 99),
+        ("CN", "stock", "300333.SZ"): (None, None, 0),
+    }
+    html = render_candidate(
+        projection,
+        TEMPLATE.read_text(),
+        report_revision=edition,
+        favorite_heat=heat,
+        favorite_card_paths={"/long/0/direct/0"},
+    )
+    assert re.findall(r'<h4 class="reader-name">(\S+)', html) == [
+        "300555.SZ",
+        "300628.SZ",
+    ]
+    other_card, target = re.findall(
+        r'<li class="asset reader-card">.*?</li>', html, re.S
+    )
+    assert "<dt>全局强度</dt><dd>93 / 100</dd>" in other_card
+    assert "<dt>同品种强度</dt><dd>77 / 100</dd>" in other_card
+    assert "<dt>相对热度</dt><dd>84</dd>" in target
+    assert "<dt>标的热度</dt><dd>99</dd>" in target
+    assert "<dt>当前趋势</dt><dd>热</dd>" in target
+    assert "全局强度" not in target
+    simulation = html.split('id="simulation"', 1)[1].split('id="kelly"', 1)[0]
+    assert re.findall(r"<th\b[^>]*>(.*?)</th>", simulation) == [
+        "标的",
+        "持仓数量",
+        "开仓均价",
+        "持仓盈亏",
+    ]
+    assert re.search(r"<td>300333<br>.*?相对热度 待核.*?标的热度 0.*?</td>", simulation)
+    assert "−2 股" in simulation
+
+
+def test_heat_matches_verified_market_aliases(monkeypatch):
+    monkeypatch.syspath_prepend(str(SKILL))
+    from render_report import render as render_candidate
+
+    cn = {
+        "code": "300628.SZ",
+        "name": "沪深样例",
+        "market": "A股",
+        "instrument_type": "stock",
+        "instrument_id": 307745,
+        "trend": "热",
+        "data_date": "2026-11-30",
+        "strength": 89,
+        "local_strength": 71,
+        "direct_verified": True,
+    }
+    hk = cn | {
+        "code": "0700.HK",
+        "name": "港股样例",
+        "market": "港股",
+        "instrument_id": "12345",
+    }
+    us = cn | {
+        "code": "BRK.B.US",
+        "name": "美股样例",
+        "market": "美国股票",
+        "instrument_id": "67890",
+    }
+    foreign = cn | {"code": "600001.SZ", "name": "交易所冲突", "instrument_id": "42"}
+    other = cn | {"code": "000001.SZ", "name": "身份冲突", "instrument_id": "999"}
+    bad_market = hk | {"code": "0701.US", "name": "市场冲突", "instrument_id": "27"}
+    stale = us | {"code": "AAPL.US", "instrument_id": "12", "data_date": "2026-11-27"}
+    unknown = us | {"code": "MSFT.US", "instrument_id": "13", "data_date": None}
+    report = {
+        "date": "2026-12-01",
+        "long": [
+            {
+                "name": "合成类",
+                "seat": 1,
+                "direct": [cn, hk, us, foreign, other, bad_market, stale, unknown],
+            }
+        ],
+    }
+    heat = {
+        ("CN", "stock", "300628.SZ"): ("307745", 84, 99),
+        ("HK", "stock", "00700"): ("12345", None, 57),
+        ("US", "stock", "BRK.B"): ("67890", 0, None),
+        ("CN", "stock", "600001.SZ"): ("42", 80, 70),
+        ("CN", "stock", "000001.SZ"): ("101", 66, 67),
+        ("HK", "stock", "00701"): ("27", 60, 68),
+        ("US", "stock", "AAPL"): ("12", 74, 89),
+        ("US", "stock", "MSFT"): ("13", 71, 85),
+    }
+    applicable = {key: "2026-11-30" for key in heat}
+    html = render_candidate(
+        report,
+        TEMPLATE.read_text(),
+        favorite_heat=heat,
+        favorite_target_days=applicable,
+    )
+    cards = {
+        re.search(r'<h4 class="reader-name">(\S+)', card)[1]: card
+        for card in re.findall(r'<li class="asset reader-card">.*?</li>', html, re.S)
+    }
+    assert "<dt>相对热度</dt><dd>84</dd>" in cards["300628.SZ"]
+    assert "<dt>标的热度</dt><dd>99</dd>" in cards["300628.SZ"]
+    assert "<dt>相对热度</dt><dd>待核</dd>" in cards["0700.HK"]
+    assert "<dt>标的热度</dt><dd>57</dd>" in cards["0700.HK"]
+    assert "<dt>相对热度</dt><dd>0</dd>" in cards["BRK.B.US"]
+    for code in ("AAPL.US", "MSFT.US"):
+        assert "<dt>相对热度</dt><dd>待核</dd>" in cards[code]
+        assert "<dt>标的热度</dt><dd>待核</dd>" in cards[code]
+    for code in ("600001.SZ", "000001.SZ", "0701.US"):
+        assert "<dt>全局强度</dt>" in cards[code]
+        assert "相对热度" not in cards[code]
+
+
+@pytest.mark.parametrize(
+    "report_day,data_day,basis_day",
+    [
+        ("2026-12-01", "2026-11-30", "2026-11-30"),
+        ("2026-11-30", "2026-11-27", "2026-11-29"),
+    ],
+    ids=["previous-evening", "friday-to-monday"],
+)
+def test_previous_evening_report_displays_verified_instrument_heat(
+    tmp_path,
+    report_day,
+    data_day,
+    basis_day,
+):
+    edition = "v01"
+    cutoff = f"{data_day}T19:11:55+08:00"
+    capture = tmp_path / report_day / edition
+    capture.mkdir(parents=True, mode=0o700)
+    frames = capture.parent / "frames"
+    frames.mkdir(mode=0o700)
+    frame = frames / "official-row.png"
+    frame.write_bytes(b"retained fixture row showing market-relative value")
+    frame.chmod(0o600)
+
+    def write(path, document):
+        path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+        path.chmod(0o600)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def instrument(code, identity):
+        return {
+            "code": code,
+            "name": code,
+            "market": "港股",
+            "instrument_type": "stock",
+            "instrument_id": identity,
+            "data_date": data_day,
+            "watch_eligible": False,
+        }
+
+    cards = [
+        instrument(code, identity)
+        for code, identity in (
+            ("2020.HK", 101),
+            ("0700.HK", 102),
+            ("2331.HK", 103),
+            ("0999.HK", 104),
+        )
+    ]
+    report = {
+        "date": report_day,
+        "cutoff": cutoff,
+        "revision": edition,
+        "long": [{"name": "合成类", "seat": 1, "direct": cards}],
+        "collection": {
+            "targets": {"港股": data_day},
+            "target_evidence": {
+                "港股": {
+                    "state": "verified",
+                    "kind": "equity",
+                    "report_date": report_day,
+                    "basis_date": basis_day,
+                    "sessions": [data_day],
+                    "covered_through": basis_day,
+                    "source": "retained test exchange calendar",
+                }
+            },
+        },
+    }
+    raw = []
+    for asset, score in (
+        (cards[0], 97),
+        (cards[1], 67),
+        (cards[1], 68),
+        (cards[2] | {"instrument_id": 51}, 77),
+        (cards[3], 44),
+    ):
+        date_source = (
+            "date-fallback.json" if asset == cards[0] else "frames/official-row.png"
+        )
+        raw.append(
+            asset
+            | {
+                "state": "verified",
+                "display_market_relative": score,
+                "detail": "frames/official-row.png",
+                "date_source": date_source,
+            }
+        )
+    digest = write(capture / "observed-candidates.json", raw)
+    dates_digest = write(
+        capture / "date-fallback.json",
+        {
+            "report_date": report_day,
+            "requests": [
+                {
+                    "endpoint": "getTickerSnapshot",
+                    "status": "received",
+                    "sent_at": f"{data_day}T19:09:00+08:00",
+                    "receipt": {
+                        "http_status": 200,
+                        "received_at": f"{data_day}T19:10:00+08:00",
+                    },
+                    "rows": [
+                        {
+                            "tickerSymbol": "2020.HK",
+                            "tmId": 101,
+                            "asset": "港股",
+                            "asOfDate": data_day,
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    frame_digest = hashlib.sha256(frame.read_bytes()).hexdigest()
+    write(
+        capture / "selection-draft.json",
+        {
+            "report_date": report_day,
+            "revision": edition,
+            "cutoff": cutoff,
+            "sources": {
+                "instrument_heat": "observed-candidates.json",
+                "instrument_heat_dates": "date-fallback.json",
+            },
+            "source_sha256": {
+                "instrument_heat": digest,
+                "instrument_heat_dates": dates_digest,
+            },
+            "instrument_heat_observations": [
+                {
+                    "record": idx,
+                    "observed_at": f"{data_day}T19:{minute}:00+08:00",
+                    "detail_sha256": frame_digest,
+                }
+                for idx, minute in enumerate(("05", "06", "07", "08", "12"))
+            ],
+        },
+    )
+    path = capture / "reader-projection.json"
+    write(path, report)
+    output = tmp_path / "report.html"
+    run = subprocess.run(
+        [
+            sys.executable,
+            str(RENDERER),
+            str(path),
+            str(output),
+            "--report-revision",
+            edition,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert run.returncode == 0, run.stderr
+    html = output.read_text()
+    results = {
+        re.search(r'<h4 class="reader-name">(\S+)', card)[1]: card
+        for card in re.findall(r'<li class="asset reader-card">.*?</li>', html, re.S)
+    }
+    assert "<dt>相对热度</dt><dd>待核</dd>" in results["2020.HK"]
+    assert "<dt>标的热度</dt><dd>97</dd>" in results["2020.HK"]
+    assert "<dt>标的热度</dt><dd>待核</dd>" in results["0700.HK"]
+    for code in ("2331.HK", "0999.HK"):
+        assert "<dt>同品种强度</dt><dd>待核</dd>" in results[code]
+        assert "标的热度" not in results[code]
+    assert "应建观察仓" not in html and "可开仓" not in html
+    assert frame.name not in html and "observed-candidates" not in html
+    wrong = tmp_path / "wrong-edition.html"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(RENDERER),
+            str(path),
+            str(wrong),
+            "--report-revision",
+            "v02",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "标的热度" not in wrong.read_text()

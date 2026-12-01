@@ -295,7 +295,9 @@ def run_daily(args):
                 root, report_day, pin, source_only=True
             )
             upload_receipt(home, scope, info)
-            retained_bridge(report, selection, info, root / "reports/_evidence")
+            retained_bridge(
+                report, selection, info, root / "reports/_evidence", for_paper=True
+            )
             digest = sha256(
                 (info["projection_sha256"] + info["selection_sha256"]).encode()
             )
@@ -326,7 +328,7 @@ def run_daily(args):
                 or not 0 <= now.timestamp() - upload.get("timestamp", 0) <= 300
             ):
                 raise ValueError("matching host planning notice is unavailable")
-            retained_bridge(*artifacts, root / "reports/_evidence")
+            retained_bridge(*artifacts, root / "reports/_evidence", for_paper=True)
             plan, _ = handoff_plan(state / "state.sqlite3", scope, artifacts[2])
             if plan is not None:
                 emit(public_plan(plan))

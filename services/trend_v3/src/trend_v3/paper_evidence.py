@@ -70,12 +70,13 @@ def bridge_observations(report, selection, info):
         return None
     payload = selection.get("daily_bridge")
     cutoff = instant(info.get("cutoff"))
+    report_day = day(report.get("date"))
     if (
         selection.get("schema") != BRIDGE_REPORT_SCHEMA
         or not isinstance(payload, dict)
         or payload.get("schema") != BRIDGE_SCHEMA
         or cutoff is None
-        or cutoff.astimezone(TAIPEI).date() != day(report.get("date"))
+        or report_day is None
         or instant(report.get("cutoff")) != cutoff
         or any(
             payload.get(key) != info.get(key) or payload.get(key) != selection.get(key)
@@ -111,10 +112,10 @@ def bridge_observations(report, selection, info):
         market, kind = row.get("market"), row.get("instrument_type")
         owner = identity(row.get("identity"))
         date = day(row.get("target_day"))
-        latest_allowed = cutoff.astimezone(TAIPEI).date() - timedelta(days=1)
+        latest_allowed = report_day - timedelta(days=1)
         collection = report.get("collection") or {}
         market_day = collection.get("targets", {}).get(asset.get("market"))
-        expected = target(collection, asset.get("market"), day(report["date"]))
+        expected = target(collection, asset.get("market"), report_day)
         before, after, event = SIGNALS[direction]
         own_facts = row["facts"]
         previous = own_facts.get("previous", {}).get("value")
