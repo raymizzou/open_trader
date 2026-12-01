@@ -1077,79 +1077,86 @@ class PaperEntry:
     def status(self, *, now):
         """Read the current and prior-order summaries for the scheduled report."""
         with transaction(self.database) as store:
-            plan = self.latest_plan(store)
-            if plan is None:
-                return None
-            results = []
-            pending_codes = set()
-            replaced = set()
-            verified = self.check_plan is None or self.check_plan(plan)
-            for line in plan["lines"]:
-                attempt = self.attempt(store, line)
-                if attempt is not None:
-                    if not (
-                        self.first_not_submitted(attempt) and late_trade_date(line, now)
-                    ):
-                        continue
-                    replaced.add(attempt["token"])
-                result = self.decision(store, plan["id"], line)
-                if not verified:
-                    result = self.outcome(
-                        line, "skipped", reason="report_revised_or_unverified"
-                    )
-                elif result is None or late_trade_date(line, now):
-                    result = self.unsubmitted_status(store, plan["id"], line, now)
-                approval = store.execute(
-                    "SELECT quantity FROM approvals WHERE plan=? AND item=?",
-                    (plan["id"], line["item"]),
-                ).fetchone()
-                result["approved"] = approval["quantity"] if approval else None
-                results.append(self.public_outcome(result))
-                pending_codes.add(line["code"])
-            history = store.execute(
-                """SELECT attempts.*, plans.body FROM attempts
-                   JOIN plans ON plans.id = attempts.plan
-                   WHERE plans.report_day = ? ORDER BY plans.created, attempts.rowid""",
-                (self.session["date"],),
-            )
-            for ordinal, attempt in enumerate(history, 1):
-                if attempt["token"] in replaced:
+            return self.read_status(store, now)
+
+    def read_status(self, store, now, *, has_position_history=True):
+        """Project status from an already-open state snapshot."""
+        plan = self.latest_plan(store)
+        if plan is None:
+            return None
+        results = []
+        pending_codes = set()
+        replaced = set()
+        verified = self.check_plan is None or self.check_plan(plan)
+        for line in plan["lines"]:
+            attempt = self.attempt(store, line)
+            if attempt is not None:
+                if not (
+                    self.first_not_submitted(attempt) and late_trade_date(line, now)
+                ):
                     continue
-                old_plan = json.loads(attempt["body"])
-                line = next(
-                    line
-                    for line in old_plan["lines"]
-                    if line["item"] == attempt["item"]
-                )
-                # Each row is one actual order, not cumulative fills collapsed by code.
+                replaced.add(attempt["token"])
+            result = self.decision(store, plan["id"], line)
+            if not verified:
                 result = self.outcome(
-                    line, attempt["state"], attempt["filled"], attempt["reason"]
+                    line, "skipped", reason="report_revised_or_unverified"
                 )
-                result["quantity"] = attempt["quantity"]
-                result["approved"] = attempt["quantity"]
-                if attempt["filled"] is not None:
-                    result["remaining"] = attempt["quantity"] - attempt["filled"]
-                results.append(
-                    self.public_outcome(result)
-                    | {
-                        "record": ordinal,
-                        "report_version": old_plan["report_version"],
-                        "session_date": line["session_date"],
-                    }
-                )
-                pending_codes.add(line["code"])
-            return {
-                "schema": "trend-v3-paper-entry.v1",
-                "date": plan["date"],
-                "report_version": plan["report_version"],
-                "holdings": self.holdings_projection(store, plan, now),
-                "results": results,
-                "skipped": [
-                    item
-                    for item in plan["skipped"]
-                    if item.get("code") not in pending_codes
-                ],
-            }
+            elif result is None or late_trade_date(line, now):
+                result = self.unsubmitted_status(store, plan["id"], line, now)
+            approval = store.execute(
+                "SELECT quantity FROM approvals WHERE plan=? AND item=?",
+                (plan["id"], line["item"]),
+            ).fetchone()
+            result["approved"] = approval["quantity"] if approval else None
+            results.append(self.public_outcome(result))
+            pending_codes.add(line["code"])
+        history = store.execute(
+            """SELECT attempts.*, plans.body FROM attempts
+               JOIN plans ON plans.id = attempts.plan
+               WHERE plans.report_day = ? ORDER BY plans.created, attempts.rowid""",
+            (self.session["date"],),
+        )
+        for ordinal, attempt in enumerate(history, 1):
+            if attempt["token"] in replaced:
+                continue
+            old_plan = json.loads(attempt["body"])
+            line = next(
+                line
+                for line in old_plan["lines"]
+                if line["item"] == attempt["item"]
+            )
+            # Each row is one actual order, not cumulative fills collapsed by code.
+            result = self.outcome(
+                line, attempt["state"], attempt["filled"], attempt["reason"]
+            )
+            result["quantity"] = attempt["quantity"]
+            result["approved"] = attempt["quantity"]
+            if attempt["filled"] is not None:
+                result["remaining"] = attempt["quantity"] - attempt["filled"]
+            results.append(
+                self.public_outcome(result)
+                | {
+                    "record": ordinal,
+                    "report_version": old_plan["report_version"],
+                    "session_date": line["session_date"],
+                }
+            )
+            pending_codes.add(line["code"])
+        return {
+            "schema": "trend-v3-paper-entry.v1",
+            "date": plan["date"],
+            "report_version": plan["report_version"],
+            "holdings": (
+                self.holdings_projection(store, plan, now) if has_position_history
+                else project_holdings([], plan["date"], plan["report_version"], now)
+            ),
+            "results": results,
+            "skipped": [
+                item
+                for item in plan["skipped"]
+                if item.get("code") not in pending_codes
+            ],
+        }
 
     def freeze_positions(self, now):
         """Freeze attributed net positions from existing simulation account reads."""

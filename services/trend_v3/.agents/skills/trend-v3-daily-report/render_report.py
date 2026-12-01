@@ -1,9 +1,12 @@
 """Render the V1 reader from a verified, display-only JSON projection."""
 
 import argparse
+import json
 import os
 import re
+import sys
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 from html import escape
 from pathlib import Path
 from string import Template
@@ -18,7 +21,12 @@ from collection import (
     report_date,
     strength_fields,
 )
-from paper_public import PAPER_PLACEHOLDER, render_simulation
+from paper_public import (
+    KELLY_PLACEHOLDER,
+    PAPER_PLACEHOLDER,
+    render_kelly,
+    render_simulation,
+)
 
 TEMPLATE_PATH = Path(__file__).resolve().parent / "assets/report.html"
 FRAGMENT = re.compile(r'\n  <template id="([a-z_]+)">\n(.*?)\n  </template>', re.DOTALL)
@@ -354,6 +362,7 @@ def render(
     favorite_card_paths=None,
     favorite_target_days=None,
     instrument_heat=None,
+    kelly=None,
 ):
     assessment = assess(report)
     paper = report.get("paper_entry")
@@ -364,6 +373,11 @@ def render(
         render_simulation(
             paper, day, report_revision, favorite_heat=favorite_heat
         ).replace("$", "$$"),
+        1,
+    )
+    template = template.replace(
+        KELLY_PLACEHOLDER + "<!-- paper-kelly -->",
+        render_kelly(kelly, day.isoformat(), report_revision).replace("$", "$$"),
         1,
     )
     fragments = {name: Template(markup) for name, markup in FRAGMENT.findall(template)}
@@ -414,20 +428,16 @@ def main():
     parser.add_argument(
         "--report-revision", help="Independently verified report revision"
     )
+    parser.add_argument(
+        "--verified-reader", action="store_true",
+        help="Use the authenticated full grouped reader for this frozen revision",
+    )
     args = parser.parse_args()
     try:
-        report = load_report(args.input, parse_float=Decimal)
-        html = render(
-            report, TEMPLATE_PATH.read_text(encoding="utf-8"),
-            report_revision=args.report_revision,
-            instrument_heat=(
-                recorded_instrument_heat(args.input, report)
-                if args.report_revision in (None, report.get("revision"))
-                else None
-            ),
-        )
+        raw = args.input.read_bytes()
+        html = render_input(args, raw)
         fd = os.open(args.output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
+        with os.fdopen(fd, "wb") as output:
             output.write(html)
     except (
         AttributeError,
@@ -438,6 +448,34 @@ def main():
         ValueError,
     ) as error:
         parser.exit(2, f"Render failed: {error}\n")
+
+
+def render_input(args, raw):
+    kelly = None
+    if args.verified_reader or (
+        args.report_revision and args.input.name == "reader-projection.json"
+    ):
+        sys.path.insert(0, str(TEMPLATE_PATH.parents[4] / "src"))
+        from trend_v3.kelly_report import offline_kelly, offline_verified_reader
+
+        evidence = (
+            args.input.absolute(), json.loads(raw)["date"], args.report_revision,
+            sha256(raw).hexdigest(),
+        )
+        if args.verified_reader:
+            return offline_verified_reader(*evidence)
+        kelly = offline_kelly(*evidence)
+    report = load_report(args.input, parse_float=Decimal, raw=raw)
+    return render(
+        report, TEMPLATE_PATH.read_text(encoding="utf-8"),
+        report_revision=args.report_revision,
+        kelly=kelly,
+        instrument_heat=(
+            recorded_instrument_heat(args.input, report)
+            if args.report_revision in (None, report.get("revision"))
+            else None
+        ),
+    ).encode("utf-8")
 
 
 if __name__ == "__main__":

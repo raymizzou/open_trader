@@ -4604,7 +4604,9 @@ BRIDGE_SELECTION = "trend-v3-paper-evidence/v2"
 PRIVATE_RELEASE = "a" * 64
 
 
-def frozen_bridge(home, specifications, *, late=False):
+def frozen_bridge(
+    home, specifications, *, late=False, instrument_names=None, group_name=None,
+):
     """Retain synthetic report artifacts at the ordinary CLI's real file seam."""
     codes = [item[0] for item in specifications]
     data, _ = report(*codes)
@@ -4616,6 +4618,8 @@ def frozen_bridge(home, specifications, *, late=False):
     verification = json.loads((revision / "report-verification.json").read_bytes())
     group = data["long"][0]
     group.update(seat=4, board_strength=87, coverage={"state": "pending"})
+    if group_name is not None:
+        group["name"] = group_name
     data.update(
         board_date=None, cutoff=current.isoformat(), selection_mode="threshold-v1"
     )
@@ -4636,6 +4640,8 @@ def frozen_bridge(home, specifications, *, late=False):
             watch_eligible=False,
             instrument_id=f"exact-{market}-{code}",
         )
+        if instrument_names and code in instrument_names:
+            asset["name"] = instrument_names[code]
         data["collection"]["targets"][market] = DATA_DAY
         data["collection"]["target_evidence"][market] = deepcopy(
             data["collection"]["target_evidence"]["US"]
@@ -4727,6 +4733,241 @@ def frozen_bridge(home, specifications, *, late=False):
     private_input(revision, "report-verification.json", verification)
     update_selection(revision, selection)
     return root, live, current, revision, selection
+
+
+def kelly_report_capture(tmp_path, monkeypatch, capsys, *, ambiguous=False, minute=45):
+    """Create a synthetic opening, then freeze a different day's reader board."""
+    specifications = [("309987.SZ", "CN", "qualified")]
+    if ambiguous:
+        specifications *= 2
+    root, live, now, prior, selection = frozen_bridge(
+        tmp_path, specifications,
+        instrument_names={"309987.SZ": "虚构样本科技"},
+        group_name="合成制造类",
+    )
+    if ambiguous:
+        projection = json.loads((prior / "reader-projection.json").read_bytes())
+        (first,) = projection["long"]
+        projection["long"].append(first | {
+            "name": "Verified board group",
+            "seat": 5,
+            "direct": [first["direct"].pop()],
+        })
+        raw = private_input(prior, "reader-projection.json", projection).read_bytes()
+        digest = sha256(raw).hexdigest()
+        selection["projection_sha256"] = digest
+        bridge = selection["daily_bridge"]
+        bridge["projection_sha256"] = digest
+        bridge["observations"][1].update(
+            group="Verified board group", projection_path="/long/1/direct/0",
+        )
+        info = json.loads((prior / "report-verification.json").read_bytes())
+        private_input(
+            prior, "report-verification.json", info | {"projection_sha256": digest},
+        )
+        update_selection(prior, selection)
+
+    class CashOpenD(BridgeOpenD):
+        def accinfo_query(self, **params):
+            return self.query("funds", params, [{
+                "currency": "CNY", "total_assets": "700000",
+                "available_funds": "700000",
+            }])
+
+    sdk = CashOpenD()
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
+    plan = json.loads(capsys.readouterr().out)
+    assert [(line["code"], line["quantity"]) for line in plan["lines"]] == [
+        ("SZ.309987", 700),
+    ]
+    clock.at += timedelta(seconds=1)
+    show_plan(tmp_path, plan, clock.at)
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "user", "只确认第1项", clock.at)
+    assert invoke("cycle", plan["id"]) == 0
+    capsys.readouterr()
+    [placed] = sdk.writes
+    sdk.history = [{
+        **placed, "order_id": "paper-a", "order_status": "FILLED_ALL",
+        "dealt_qty": 700, "dealt_avg_price": "27.35",
+    }]
+    sdk.positions = [{
+        "acc_id": 42, "code": "SZ.309987", "currency": "CNY", "qty": 700,
+        "market_val": "19740", "nominal_price": "28.20",
+        "cost_price": "27.35", "cost_price_valid": True,
+    }]
+    clock.at += timedelta(seconds=1)
+    assert invoke("reconcile", plan["id"]) == 0
+    [result] = json.loads(capsys.readouterr().out)["results"]
+    assert (result["state"], result["filled"]) == ("filled", 700)
+
+    shown = (now + timedelta(days=1)).replace(hour=8, minute=minute)
+    report_day = shown.date().isoformat()
+    edition = root / "reports/_evidence" / report_day / "v01"
+    edition.mkdir(mode=0o700, parents=True)
+    projection = {
+        "date": report_day, "revision": "v01",
+        "cutoff": shown.isoformat(), "board_date": None, "board_version": "08:32",
+        "collection": {}, "short": [], "long": [],
+    }
+    input_file = private_input(edition, "reader-projection.json", projection)
+    board = private_input(edition, "board-acquisition.json", {
+        "report_date": report_day, "mode": "fresh", "attempted": True,
+        "group": "金融资产", "app": "趋势动物Pro", "page": "大类资产",
+        "observed_at": shown.replace(minute=32).isoformat(),
+        "coverage": "complete", "header_count": 3, "tail_seen": True,
+        "head_evidence": "fixed-head", "tail_evidence": "fixed-tail",
+        "page_timestamp": "08:32", "board_api_calls": 0,
+        "rows": [
+            {"name": "合成制造类", "strength": "87", "row_date": DAY},
+            {"name": "Verified board group", "strength": "60", "row_date": DATA_DAY},
+            {"name": "Empty class", "strength": "0", "row_date": DAY},
+        ],
+    })
+    selection = {
+        "schema": "trend-v3-paper-evidence/v1",
+        "report_date": report_day, "revision": "v01",
+        "cutoff": shown.isoformat(), "source": {"commit": RELEASE},
+        "projection_sha256": sha256(input_file.read_bytes()).hexdigest(),
+        "board": {
+            "scope": "金融资产", "coverage": "complete_visual",
+            "state": "partial", "uniform_data_date": None,
+        },
+        "sources": {"parent_board": board.name},
+        "source_sha256": {"parent_board": sha256(board.read_bytes()).hexdigest()},
+    }
+    selected = private_input(edition, "selection-evidence.json", selection)
+    fees = private_input(edition, "fees.json", {})
+    reader = root / "reports" / f"{report_day}.html"
+    reader.write_text('<section id="long"><h2>做多</h2>'
+                      '<div class="entry-positive"><h3>可开仓</h3></div>'
+                      '<div class="entry-watch"><h3>观察中</h3></div></section>'
+                      '<section id="simulation"><h2>模拟盘持仓情况</h2>'
+                      '<table><tr><td>309987</td><td>700 股</td></tr></table></section>'
+                      '<section id="kelly"><h2>当前凯利胜率</h2>'
+                      '<dl><div><dt>模拟盘</dt><dd>未接入</dd></div></dl></section>')
+    reader.chmod(0o600)
+    private_input(edition, "report-verification.json", {
+        "report_date": report_day, "revision": "v01", "cutoff": shown.isoformat(),
+        "source": {"commit": RELEASE}, "status": "reader_verified",
+        "checks": dict.fromkeys(
+            ("template", "privacy", "allowlist", "evidence_consistency"), True,
+        ),
+        "projection_sha256": selection["projection_sha256"],
+        "selection_sha256": sha256(selected.read_bytes()).hexdigest(),
+        "fees_sha256": sha256(fees.read_bytes()).hexdigest(),
+        "report_sha256": sha256(reader.read_bytes()).hexdigest(),
+    })
+    return root, edition, reader, shown, sdk, clock, invoke, plan
+
+
+@pytest.mark.parametrize("evidence", ["ambiguous", "unknown", "flat", "reopened"])
+def test_report_kelly_omits_unverified_or_flat_opening(
+    tmp_path, monkeypatch, capsys, evidence,
+):
+    from test_daily_report_layout import RENDERER
+
+    _, edition, _, shown, sdk, clock, invoke, plan = kelly_report_capture(
+        tmp_path, monkeypatch, capsys, ambiguous=evidence == "ambiguous",
+    )
+    if evidence != "ambiguous":
+        holding = sdk.positions[0]
+        sdk.positions = [holding | {"qty": 800}] if evidence == "unknown" else []
+        # Keep the original owner/day for the reconciliation that creates the
+        # observation. The next day's reader must use the later retained fact.
+        clock.at += timedelta(minutes=10)
+        assert clock.at < shown
+        assert invoke("reconcile", plan["id"]) == 0
+        capsys.readouterr()
+        if evidence == "reopened":
+            sdk.positions = [holding]
+            clock.at += timedelta(minutes=1)
+            assert invoke("reconcile", plan["id"]) == 0
+            capsys.readouterr()
+    output = tmp_path / "negative-kelly.html"
+    result = subprocess.run(
+        [sys.executable, str(RENDERER), str(edition / "reader-projection.json"),
+         str(output), "--report-revision", "v01"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    kelly = output.read_text().split('<section id="kelly"', 1)[1].split(
+        "</section>", 1,
+    )[0]
+    assert "<summary>合成制造类</summary>" in kelly
+    assert "309987.SZ" not in kelly and "完整样本：—" in kelly
+    assert "此范围无交易轮次" not in kelly
+    assert len(sdk.writes) == 1
+
+
+def test_report_kelly_refresh_reuses_verified_open_trade(
+    tmp_path, monkeypatch, capsys,
+):
+    from test_daily_report_layout import RENDERER
+
+    from trend_v3.kelly_ledger import Fill, KellyLedger, RoundIdentity
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.paper_report import refresh_report, verified_display
+
+    root, edition, reader, cutoff, sdk, clock, _, plan = kelly_report_capture(
+        tmp_path, monkeypatch, capsys, minute=30,
+    )
+    report_day = cutoff.date().isoformat()
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    prior_reader = root / "reports" / f"{DAY}.html"
+    historical = prior_reader.read_bytes()
+    frozen = reader.read_bytes()
+    info = json.loads((edition / "report-verification.json").read_bytes())
+    before = database.read_bytes()
+    ledger_path = root / "kelly-paper/paper-kelly.sqlite"
+    ledger_path.parent.mkdir(mode=0o700)
+    ledger = KellyLedger.create(ledger_path)
+
+    assert refresh_report(root, report_day, RELEASE, cutoff) is None
+    assert reader.read_bytes() == frozen
+    after_observation = cutoff + timedelta(minutes=15)
+    first = refresh_report(root, report_day, RELEASE, after_observation)
+    assert first is not None
+    display = reader.read_bytes()
+    assert display.count("虚构样本科技（309987.SZ）".encode()) == 1
+    assert verified_display(root, info) == display
+
+    origin = frozen_report(root, DAY, "v02", RELEASE)
+    with paper_entry.transaction(database) as store:
+        [body] = store.execute("SELECT body FROM plans WHERE id=?", (plan["id"],))
+        [line] = json.loads(body["body"])["lines"]
+    account = line["account_identity"]
+    receipt = "futu-order/" + paper_entry.fingerprint([account, "paper-a"])
+    ledger.record_fill(
+        RoundIdentity(account, "SIMULATE", "SZ.309987", "long",
+                      "合成制造类", origin.ref, "CNY"),
+        Fill("fixture-fill", clock.at.isoformat(), "buy", "700", "19145.00", receipt),
+    )
+    imported = ledger_path.read_bytes()
+    second = refresh_report(
+        root, report_day, RELEASE, after_observation + timedelta(seconds=1),
+    )
+    assert second == first and second["revision"] == "v01"
+    assert reader.read_bytes() == verified_display(root, info) == display
+    assert (edition / "reader-original.html").read_bytes() == frozen
+    assert prior_reader.read_bytes() == historical
+    assert database.read_bytes() == before and ledger_path.read_bytes() == imported
+    assert len(sdk.writes) == 1
+    assert paper_authority.latest_report(
+        root, report_day, RELEASE, expected_reader=display,
+    )[2] == info
+    grouped = tmp_path / "verified-grouped-reader.html"
+    result = subprocess.run(
+        [sys.executable, str(RENDERER), str(edition / "reader-projection.json"),
+         str(grouped), "--report-revision", "v01", "--verified-reader"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert grouped.read_bytes() == display
+    assert "可开仓" in grouped.read_text() and "观察中" in grouped.read_text()
+    assert "<td>309987</td><td>700 股</td>" in grouped.read_text()
+    assert refresh_report(root, report_day, RELEASE, cutoff)["revision"] == "v01"
+    assert reader.read_bytes() == verified_display(root, info) == frozen
 
 
 class BridgeOpenD(PlanningOpenD):

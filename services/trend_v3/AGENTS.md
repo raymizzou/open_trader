@@ -84,7 +84,16 @@ The caller owns calendar decisions and all other opening conditions.
   Lookup-only cards mask both strengths; invalid dates or identity resolution
   must never restore stale quotes, strengths, events or watch eligibility. Keep
   both
-  direction panels when evidence is missing. The live reserved block and both Kelly values retain `未接入`.
+  direction panels when evidence is missing. Keep the live reserved block and
+  the live Kelly value at `未接入`. The simulated Kelly block lists every class
+  from the edition's complete verified financial-assets board in directly
+  accessible, initially closed disclosures. Show verified simulated openings
+  that remain open as of the edition cutoff or its trusted display refresh,
+  including the original report date and revision. Keep open rounds out of
+  completed samples. Count settled samples only within the authenticated
+  simulation ledger's frozen report scope and through the applicable instant.
+  Use `—` when the count cannot be verified. Without a verified complete board,
+  show `未接入`.
   The simulation section also retains that placeholder for old reports and
   reports without verified paper-entry status. The official scheduled tab can
   display the current redacted output of the same-version

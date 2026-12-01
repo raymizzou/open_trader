@@ -15,7 +15,7 @@ TEMPLATE = SKILL / "assets/report.html"
 RENDERER = SKILL / "render_report.py"
 
 # Capture the approved reference independently of the shipping template.
-APPROVED_CSS = "fbeb823b2adba84a553833218129e5725935a2d91de6c62f291735d4da211f2f"
+APPROVED_CSS = "9b44c32b63ec8de7d5b34462fa256a77a149b661c48b3485c54e142dd80030ae"
 APPROVED_SHELL = "6387569e7dff66bef16ce2aed1b459e9f0433a59c0b87c4a3dd3d2bab87081ab"
 APPROVED_CLASS_ROW = "b215fe8afb44d74c144d7d11fc04a4993b04567c786a98ed622d724ffa4af523"
 FORMAL_RECORDS = {
@@ -178,7 +178,13 @@ def test_renders_approved_shell_across_dates(tmp_path):
     # no executable renderer in that revision.
     template = TEMPLATE.read_text(encoding="utf-8")
     assert digest(stylesheet(template)) == APPROVED_CSS
-    unchanged_css = stylesheet(template).split("/* Approved reader cards:")[0] + "\n  "
+    unchanged_css = re.sub(
+        r"    /\* Simulated Kelly disclosures \*/.*?"
+        r"/\* End simulated Kelly disclosures \*/\n",
+        "",
+        stylesheet(template).split("/* Approved reader cards:")[0],
+        flags=re.S,
+    ) + "\n  "
     assert digest(unchanged_css) == (
         "ed5b22e5391d937e99574300ff08c2c939f04489540cb2cda1956419add69d52"
     )
@@ -3036,6 +3042,95 @@ def test_verified_paper_status_is_current_and_redacted(tmp_path):
     assert_formal_records(
         render(tmp_path, report, "paper-stale", report_revision="v02")
     )
+
+
+@pytest.mark.parametrize("complete_samples", [0, 1, None])
+def test_simulated_kelly_class_expands_prior_day_open_trade(
+    tmp_path, monkeypatch, capsys, complete_samples,
+):
+    from datetime import timedelta
+
+    from test_paper_entry import RELEASE, kelly_report_capture
+
+    from trend_v3.kelly_ledger import Fill, KellyLedger, RoundIdentity
+    from trend_v3.kelly_paper_source import frozen_report
+
+    root, edition, _, cutoff, _, _, _, _ = kelly_report_capture(
+        tmp_path, monkeypatch, capsys,
+    )
+    if complete_samples is not None:
+        path = root / "kelly-paper/paper-kelly.sqlite"
+        path.parent.mkdir(mode=0o700)
+        ledger = KellyLedger.create(path)
+        date = cutoff.date().isoformat()
+        origin = frozen_report(root, date, "v01", RELEASE)
+
+        def settle(instrument, report_ref, at):
+            identity = RoundIdentity(
+                "fixture-verified-account", "SIMULATE", instrument, "long",
+                "合成制造类", report_ref, "CNY",
+            )
+            ledger.record_fill(identity, Fill(
+                f"{instrument}-open", (cutoff - timedelta(minutes=5)).isoformat(),
+                "buy", "100", "1200", "fixture-entry-receipt",
+            ))
+            round_id = ledger.record_fill(identity, Fill(
+                f"{instrument}-close", (cutoff - timedelta(minutes=3)).isoformat(),
+                "sell", "100", "1200", "fixture-exit-receipt",
+            ))
+            ledger.settle(
+                round_id, event_key=f"{instrument}-settle", occurred_at=at.isoformat(),
+                receipt_ref="fixture-settlement-receipt",
+            )
+
+        # Filled and closed before cutoff, but settlement remains in the future.
+        settle("SZ.309981", origin.ref, cutoff + timedelta(seconds=1))
+        # A settled round from a different frozen report is outside the scope.
+        settle("SZ.309982", f"{date}/v02/" + "e" * 64, cutoff)
+        if complete_samples:
+            settle("SZ.309983", origin.ref, cutoff)
+    source = edition / "reader-projection.json"
+    output = tmp_path / "daily-reader.html"
+    result = subprocess.run(
+        [sys.executable, str(RENDERER), str(source), str(output),
+         "--report-revision", "v01"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    kelly = output.read_text().split('<section id="kelly"', 1)[1].split(
+        "</section>", 1,
+    )[0]
+    assert "<div><dt>实盘</dt><dd>未接入</dd></div>" in kelly
+    rows = re.findall(r"<details([^>]*)>\s*<summary>([^<]*)</summary>(.*?)</details>",
+                      kelly, re.S)
+    assert [name for _, name, _ in rows] == [
+        "合成制造类", "Verified board group", "Empty class",
+    ]
+    assert all(
+        "open" not in attrs and "<details" not in body for attrs, _, body in rows
+    )
+    assert kelly.count("<details") == kelly.count("</details>") == 3
+    first, *empty = [body for _, _, body in rows]
+    expected = (
+        "虚构样本科技（309987.SZ）", "700 股", "¥27.35", "未结算", "2026-11-24", "v02",
+    )
+    for value in expected:
+        assert value in first
+        assert all(value not in body for body in empty)
+    count = "—" if complete_samples is None else complete_samples
+    assert f"完整样本：{count}" in kelly and "胜率：—" in kelly and "Kelly：—" in kelly
+    assert "此范围无交易轮次" not in kelly
+    assert not any(
+        secret in kelly for secret in ("paper-a", "scheduled-tab", "_evidence")
+    )
+    mismatched = tmp_path / "mismatched-reader.html"
+    result = subprocess.run(
+        [sys.executable, str(RENDERER), str(source), str(mismatched),
+         "--report-revision", "v02"],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "<div><dt>模拟盘</dt><dd>未接入</dd></div>" in mismatched.read_text()
 
 
 def test_simulation_requires_matching_current_report_revision(tmp_path):

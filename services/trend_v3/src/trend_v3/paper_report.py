@@ -163,60 +163,80 @@ def atomic_private(path, raw):
             temporary.unlink(missing_ok=True)
 
 
-def display_bytes(original, paper, report_day, revision, *, favorite_heat=None):
+def display_bytes(
+    original, paper, report_day, revision, *, favorite_heat=None,
+    with_kelly=False, kelly=None,
+):
     import re
 
-    pattern = r'(<section id="simulation"[^>]*>\s*<h2[^>]*>.*?</h2>).*?(</section>)'
-    result, count = re.subn(
-        pattern,
-        lambda match: match[1]
-        + "\n"
-        + simulation_section(paper, report_day, revision, favorite_heat)
-        + "\n      "
-        + match[2],
-        original.decode("utf-8"),
-        count=1,
-        flags=re.S,
-    )
-    if count != 1:
-        raise ValueError("daily reader simulation section unavailable")
+    result = original.decode("utf-8")
+    if paper is not None:
+        heading = r'(<section id="simulation"[^>]*>\s*<h2[^>]*>.*?</h2>)'
+        result, count = re.subn(
+            heading + r'.*?(</section>)',
+            lambda match: match[1]
+            + "\n"
+            + simulation_section(paper, report_day, revision, favorite_heat)
+            + "\n      "
+            + match[2],
+            result,
+            count=1,
+            flags=re.S,
+        )
+        if count != 1:
+            raise ValueError("daily reader simulation section unavailable")
+    if with_kelly:
+        from .paper_public import render_kelly
+
+        result, count = re.subn(
+            r'(<section id="kelly"[^>]*>(?:(?!</section>).)*?)'
+            r'<div><dt>模拟盘</dt><dd>.*?</dd></div>(?:<!-- paper-kelly -->)?',
+            lambda match: match[1] + render_kelly(kelly, report_day, revision),
+            result,
+            count=1,
+            flags=re.S,
+        )
+        if count != 1:
+            raise ValueError("daily reader Kelly section unavailable")
     return result.encode("utf-8")
 
 
 def stored_status(root, report_day, now, info=None):
+    from .kelly_paper_source import has_position_history, read_execution
     from .paper_entry import PaperEntry
-    from .paper_store import transaction
 
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
     if not database.exists():
         return None
-    with transaction(database) as store:
+    with read_execution(database) as (store, schema):
         row = store.execute(
             "SELECT body FROM plans JOIN current_plan ON plans.id=current_plan.id "
             "WHERE current_plan.report_day=?",
             (report_day,),
         ).fetchone()
-    if row is None:
-        return None
-    plan = strict_json(row["body"])
-    if info is not None and plan["report_version"] != info["revision"]:
-        return None
-    if info is not None and (
-        plan["date"] != report_day
-        or plan["report_hash"]
-        != sha256(
-            (info["projection_sha256"] + info["selection_sha256"]).encode()
-        ).hexdigest()
-    ):
-        raise ValueError("daily display evidence binding does not match")
-    scope = {
-        "owner": plan["owner"],
-        "id": plan["session"],
-        "date": report_day,
-        "kind": "scheduled",
-    }
-    broker = type("ReadOnly", (), {"environment": "SIMULATE"})()
-    return PaperEntry(database, broker, scope).status(now=now)
+        if row is None:
+            return None
+        plan = strict_json(row["body"])
+        if info is not None and plan["report_version"] != info["revision"]:
+            return None
+        if info is not None and (
+            plan["date"] != report_day
+            or plan["report_hash"]
+            != sha256(
+                (info["projection_sha256"] + info["selection_sha256"]).encode()
+            ).hexdigest()
+        ):
+            raise ValueError("daily display evidence binding does not match")
+        scope = {
+            "owner": plan["owner"],
+            "id": plan["session"],
+            "date": report_day,
+            "kind": "scheduled",
+        }
+        broker = type("ReadOnly", (), {"environment": "SIMULATE"})()
+        return PaperEntry(database, broker, scope).read_status(
+            store, now, has_position_history=has_position_history(schema),
+        )
 
 
 def read_favorite_display(directory, info):
@@ -236,11 +256,15 @@ def read_favorite_display(directory, info):
     return {tuple(key.split("|")): value for key, value in document["heat"].items()}
 
 
-def verified_display(root, info):
+def verified_display(root, info, *, manifest=None):
     """Recompute the display from immutable source and current durable paper state."""
+    from .kelly_paper_source import frozen_report
+    from .kelly_report import report_kelly
+
     report_day, revision = info["report_date"], info["revision"]
     evidence = root / "reports/_evidence" / report_day / revision
-    manifest = read_json(evidence / "paper-display.json")
+    if manifest is None:
+        manifest = read_json(evidence / "paper-display.json")
     original = private_bytes(evidence / "reader-original.html")
     if (
         sha256(original).hexdigest() != info["report_sha256"]
@@ -251,12 +275,21 @@ def verified_display(root, info):
         or instant(manifest.get("as_of")) is None
     ):
         raise ValueError("daily display source binding does not match")
-    paper = stored_status(root, report_day, instant(manifest["as_of"]), info)
-    if paper is None or paper["report_version"] != revision:
+    as_of = instant(manifest["as_of"])
+    paper = stored_status(root, report_day, as_of, info)
+    with_kelly = manifest.get("kelly") is True
+    kelly = None
+    if with_kelly:
+        source = frozen_report(root, report_day, revision, info["source"]["commit"])
+        if source.info != info:
+            raise ValueError("daily display source binding does not match")
+        kelly = report_kelly(root, evidence, source, as_of)
+    if paper is None and not with_kelly:
         raise ValueError("daily display state does not match")
     expected = display_bytes(
         original, paper, report_day, revision,
         favorite_heat=read_favorite_display(evidence, info),
+        with_kelly=with_kelly, kelly=kelly,
     )
     if sha256(expected).hexdigest() != manifest.get("display_sha256"):
         raise ValueError("daily display state does not match")
@@ -267,18 +300,34 @@ def refresh_report(root, report_day, release, now):
     """Update only the display; preserve every original report evidence byte."""
     import fcntl
 
+    from .kelly_paper_source import FrozenReport
+    from .kelly_report import report_kelly
     from .paper_authority import latest_report
 
     lock_path = root / "reports/_evidence/.paper-entry/display.lock"
+    if not lock_path.parent.is_dir():
+        return None
     with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        _, _, info = latest_report(root, report_day, release, source_only=True)
+        source = FrozenReport(
+            *latest_report(root, report_day, release, source_only=True)
+        )
+        info = source.info
         paper = stored_status(root, report_day, now, info)
-        if paper is None or paper["report_version"] != info["revision"]:
-            return None
         reader = root / "reports" / f"{report_day}.html"
         evidence = root / "reports/_evidence" / report_day / info["revision"]
+        kelly = report_kelly(root, evidence, source, now)
         original_path = evidence / "reader-original.html"
+        previous = None
+        try:
+            previous = read_json(evidence / "paper-display.json")
+        except (OSError, ValueError):
+            pass
+        with_kelly = kelly is not None or (
+            previous is not None and previous.get("kelly") is True
+        )
+        if paper is None and not with_kelly:
+            return None
         if not original_path.exists():
             original = private_bytes(reader)
             if sha256(original).hexdigest() != info["report_sha256"]:
@@ -291,9 +340,12 @@ def refresh_report(root, report_day, release, now):
         original = private_bytes(original_path)
         if sha256(original).hexdigest() != info["report_sha256"]:
             raise ValueError("daily report artifact digest does not match")
+        with_kelly |= b'class="kelly-class"' in original
         output = display_bytes(
             original, paper, report_day, info["revision"],
             favorite_heat=read_favorite_display(evidence, info),
+            with_kelly=with_kelly,
+            kelly=kelly,
         )
         manifest = {
             "report_date": report_day,
@@ -303,12 +355,13 @@ def refresh_report(root, report_day, release, now):
             "display_sha256": sha256(output).hexdigest(),
             "as_of": now.isoformat(),
         }
+        if with_kelly:
+            manifest["kelly"] = True
         # Preserve authenticated evidence when this evaluation changes nothing.
         # Validate even when the reader equals the frozen original: source-only
         # verification intentionally does not authenticate a display manifest.
         try:
-            previous = read_json(evidence / "paper-display.json")
-            evaluated_at = instant(previous.get("as_of"))
+            evaluated_at = instant(previous.get("as_of")) if previous else None
             if (
                 evaluated_at is not None
                 and evaluated_at <= now

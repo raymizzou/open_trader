@@ -1,0 +1,481 @@
+"""Project the verified open simulation rounds for a daily reader."""
+
+import sqlite3
+from collections import defaultdict
+from contextlib import ExitStack
+from hashlib import sha256
+
+from .kelly_ledger import KellyLedger
+from .kelly_paper_receipts import require_formal_ledger
+from .kelly_paper_source import (
+    authorized_attempt,
+    frozen_report,
+    has_position_history,
+    opening_group,
+    read_execution,
+    report_catalog,
+    report_execution,
+)
+from .paper_authority import (
+    REVISION,
+    latest_report,
+    private_bytes,
+    read_json,
+    strict_json,
+)
+from .paper_entry import fingerprint
+from .paper_evidence import (
+    BRIDGE_MARKETS,
+    TAIPEI,
+    a_share_symbol,
+    day,
+    decimal,
+    identity,
+    instant,
+    paper_report_projection,
+    product_for,
+    text,
+)
+from .paper_facts import retained_bridge
+
+_POSITION_FIELDS = ("code", "market", "product", "currency")
+_UNVERIFIED = (AttributeError, KeyError, OSError, TypeError, ValueError, sqlite3.Error)
+
+
+def catalog(report, directory, as_of):
+    """Verify the complete board independently of trade or seat eligibility."""
+    selection = report.selection
+    sources = selection.get("sources", {})
+    parent = report.projection.get("collection", {}).get("parent_board", {})
+    if "parent_board" in sources:
+        source_key = "parent_board"
+        board = selection.get("board", {})
+        if (
+            board.get("coverage") != "complete_visual"
+            or board.get("scope") != "金融资产"
+        ):
+            return None
+    elif sources.get("board") == parent.get("source") == "board-acquisition.json":
+        source_key = "board"
+        if parent.get("state") != "verified" or parent.get("complete") is not True:
+            return None
+    else:
+        observed = instant(parent.get("observed_at"))
+        if observed is not None and observed <= as_of:
+            return report_catalog(report)["groups"]
+        return None
+
+    source = sources[source_key]
+    if source != "board-acquisition.json":
+        return None
+    raw = private_bytes(directory / source)
+    if sha256(raw).hexdigest() != selection["source_sha256"][source_key]:
+        return None
+    proof = strict_json(raw)
+    report_day = report.info["report_date"]
+    observed = instant(proof.get("observed_at"))
+    version = proof.get("board_version", proof.get("page_timestamp"))
+    rows = proof.get("rows")
+    size = proof.get("header_count")
+    if not (
+        proof.get("mode") == "fresh"
+        and proof.get("report_date") == report_day
+        and proof.get("attempted") is True
+        and (proof.get("app"), proof.get("page"), proof.get("group"))
+        == ("趋势动物Pro", "大类资产", "金融资产")
+        and proof.get("coverage") == "complete"
+        and proof.get("tail_seen") is True
+        and type(proof.get("board_api_calls")) is int
+        and proof["board_api_calls"] == 0
+        and all(text(proof.get(key)) for key in (
+            "head_evidence", "tail_evidence", "page_timestamp",
+        ))
+        and text(version)
+        and report.projection.get("board_version") == version
+        and observed is not None
+        and observed.astimezone(TAIPEI).date().isoformat() == report_day
+        and observed <= as_of
+        and isinstance(rows, list)
+        and type(size) is int
+        and len(rows) == size > 0
+    ):
+        return None
+    if source_key == "board" and (
+        parent.get("version") != version
+        or instant(parent.get("observed_at")) != observed
+        or parent.get("row_count") != size
+        or [{k: row[k] for k in ("name", "strength", "row_date")} for row in rows]
+        != [
+            {k: row[k] for k in ("name", "strength", "row_date")}
+            for row in parent["groups"]
+        ]
+    ):
+        return None
+    groups = []
+    for row in rows:
+        name, strength, row_day = (
+            row.get("name"), decimal(row.get("strength")), day(row.get("row_date")),
+        )
+        if (
+            not text(name)
+            or name != name.strip()
+            or strength is None
+            or not 0 <= strength <= 100
+            or row_day is None
+            or row_day > day(report_day)
+        ):
+            return None
+        groups.append(name)
+    return groups if len(set(groups)) == size else None
+
+
+def _opening_label(report, line, evidence_root):
+    rows = retained_bridge(
+        report.projection, report.selection, report.info, evidence_root,
+    )
+    if rows is None:
+        group = opening_group(report, line)
+        projection = paper_report_projection(
+            report.projection, report.selection, report.info,
+        )
+        assets = [
+            asset
+            for seat in projection[line["direction"]]
+            if seat["name"] == group
+            for asset in seat["direct"]
+            if identity(asset["instrument_id"]) == line["instrument_id"]
+        ]
+        (asset,) = assets
+        return group, asset["name"], asset["code"]
+
+    matching = [
+        row for row in rows
+        if identity(row.get("identity")) == line["instrument_id"]
+    ]
+    if any(row["state"] == "conflict" for row in matching):
+        raise ValueError("opening source is conflicted")
+    (row,) = [row for row in matching if row["state"] == "qualified"]
+    code = row["code"]
+    market = BRIDGE_MARKETS.get(row["market"], row["market"])
+    if market in {"CN", "SH", "SZ"}:
+        exchange, symbol = a_share_symbol(market, code, explicit=True)
+        order_code = f"{exchange}.{symbol}"
+        code = f"{symbol}.{exchange}"
+    elif line["product"] == "future":
+        order_code = (
+            line["code"] if line["economic_instrument"] == code.upper() else None
+        )
+    else:
+        order_code = f"{'CC' if market == 'CRYPTO' else market}.{code}"
+    if (
+        line.get("observation_paths") != [row["projection_path"]]
+        or row["section"] != "大类直属"
+        or row["direction"] != line["direction"]
+        or row["actual_day"] != line["signal_date"]
+        or row["currency"] != line["currency"]
+        or market != BRIDGE_MARKETS.get(line["market"], line["market"])
+        or product_for(row["instrument_type"], market) != line["product"]
+        or order_code != line["code"]
+    ):
+        raise ValueError("opening source is unverified")
+    return row["group"], row["name"], code
+
+
+def _open_positions(db, as_of):
+    result = {}
+    for row in db.execute("SELECT * FROM position_history"):
+        at = instant(row["as_of"])
+        if at is None:
+            raise ValueError("position observation time is unverified")
+        key = row["identity"]
+        previous = result.get(key)
+        if at > as_of or previous is not None and at < previous[0]:
+            continue
+        position = strict_json(row["body"])
+        if instant(position.get("as_of")) != at:
+            raise ValueError("position observation identity is unverified")
+        if previous is not None and at == previous[0] and previous[1] != position:
+            position = None
+        result[key] = (at, position)
+    return {
+        key: (at, position)
+        for key, (at, position) in result.items()
+        if position is not None
+        and position.get("source") is None and decimal(position.get("quantity"))
+        # Legacy unattributed reads can carry forward quantity and cost, but
+        # remove the only independent broker valuation. Do not revive that row.
+        and decimal(position.get("unrealized_pnl")) is not None
+    }
+
+
+def _position_attempts(db, positions, as_of):
+    candidates = defaultdict(list)
+    for row in db.execute(
+        "SELECT attempts.*, plans.body, plans.created FROM attempts "
+        "JOIN plans ON attempts.plan = plans.id"
+    ):
+        if not row["filled"] and row["state"] not in {"active", "unknown"}:
+            continue
+        created = instant(row["created"])
+        if created is None:
+            raise ValueError("opening plan creation time is unverified")
+        if created > as_of:
+            continue
+        plan = strict_json(row["body"])
+        (line,) = [line for line in plan["lines"] if line["item"] == row["item"]]
+        key = fingerprint([line["account_identity"]] + [
+            line[field] for field in (*_POSITION_FIELDS, "multiplier")
+        ])
+        if key in positions:
+            _, position = positions[key]
+            if not row["filled"] or row["filled"] > position["flat_attempts"].get(
+                row["token"], 0
+            ):
+                candidates[key].append((row["token"], plan))
+    return candidates
+
+
+def _ledger_agrees(ledger, source, group, line, attempt, as_of):
+    if ledger is None:
+        return True
+    account = line["account_identity"]
+    receipt = "futu-order/" + fingerprint([account, attempt["order_id"]])
+    rounds = ledger.execute(
+        """SELECT DISTINCT rounds.* FROM rounds
+        JOIN trade_events USING (round_id)
+        WHERE receipt_ref=? AND event_type IN ('buy', 'sell')""",
+        (receipt,),
+    ).fetchall()
+    if not rounds:
+        return True
+    (row,) = rounds
+    closed = instant(row["closed_at"])
+    return (
+        (row["account_key"], row["environment"], row["instrument_key"],
+         row["direction"], row["source_group"], row["report_ref"], row["currency"])
+        == (account, "SIMULATE", line["code"],
+            line["direction"], group, source.ref, line["currency"])
+        and (row["closed_at"] is None or closed is not None and as_of < closed)
+    )
+
+
+def _open_trades(root, as_of, groups, ledger):
+    evidence_root = root / "reports/_evidence"
+    database = evidence_root / ".paper-entry/state.sqlite3"
+    if not database.exists():
+        return []
+    trades, sources, snapshots = [], {}, {}
+    with read_execution(database) as (db, schema):
+        if not has_position_history(schema):
+            return []
+        positions = _open_positions(db, as_of)
+        for key, candidates in _position_attempts(db, positions, as_of).items():
+            if len(candidates) != 1:
+                continue
+            [(token, plan)] = candidates
+            position_at, position = positions[key]
+            try:
+                date, revision = plan["date"], plan["report_version"]
+                if position["flat_attempts"].get(token, 0):
+                    continue
+                if (date, revision) not in sources:
+                    path = evidence_root / date / revision / "report-verification.json"
+                    if day(date) is None or not REVISION.fullmatch(revision):
+                        continue
+                    info = read_json(path)
+                    source = frozen_report(
+                        root, date, revision, info["source"]["commit"],
+                    )
+                    source_cutoff = instant(source.info["cutoff"])
+                    if source_cutoff is None or source_cutoff > as_of:
+                        continue
+                    sources[date, revision] = source
+                    snapshots[date, revision] = report_execution(db, schema, source)
+                source = sources[date, revision]
+                attempt, line, _, earliest = authorized_attempt(
+                    token, snapshots[date, revision],
+                )
+                reconciled = instant(attempt["reconciled"])
+                shares = attempt["filled"]
+                multiplier = decimal(line["multiplier"])
+                cost = decimal(attempt["filled_notional"])
+                if (
+                    reconciled is None
+                    or not earliest <= reconciled <= position_at
+                    or type(shares) is not int
+                    or not 0 < shares <= attempt["quantity"]
+                    or multiplier is None or multiplier <= 0
+                    or cost is None or cost <= 0
+                    or line["direction"] not in {"long", "short"}
+                    or any(
+                        position.get(field) != line[field] for field in _POSITION_FIELDS
+                    )
+                    or decimal(position["quantity"]) != (
+                        shares if line["direction"] == "long" else -shares
+                    )
+                ):
+                    continue
+                price = cost / shares / multiplier
+                if decimal(position["average_entry"]) != price:
+                    continue
+                group, name, code = _opening_label(source, line, evidence_root)
+                if group not in groups or not text(name) or not text(code):
+                    continue
+                if not _ledger_agrees(ledger, source, group, line, attempt, as_of):
+                    continue
+            except _UNVERIFIED:
+                continue
+            trades.append({
+                "group": group, "name": name, "code": code,
+                "quantity": shares, "price": format(price, "f"),
+                "currency": line["currency"], "product": line["product"],
+                "date": date, "revision": revision, "state": attempt["state"],
+            })
+    return sorted(trades, key=lambda row: (
+        row["group"], row["code"], row["date"], row["revision"], row["quantity"],
+        row["price"],
+    ))
+
+
+def _settled_count(ledger, report, groups, as_of):
+    """Count the same frozen simulation scope as the formal Kelly preview."""
+    if ledger is None:
+        return None
+    count = 0
+    rows = ledger.execute(
+        """SELECT r.source_group, r.closed_at, r.net_pnl, MIN(e.occurred_at)
+        FROM rounds AS r LEFT JOIN trade_events AS e
+            ON e.round_id=r.round_id AND e.event_type='settle'
+        WHERE r.environment='SIMULATE' AND r.report_ref=? AND r.net_pnl IS NOT NULL
+        GROUP BY r.round_id""",
+        (report.ref,),
+    )
+    for group, closed_at, net_pnl, settled_at in rows:
+        if group not in groups:
+            continue
+        closed, settled = instant(closed_at), instant(settled_at)
+        if (
+            closed is None or settled is None or settled < closed
+            or decimal(net_pnl) is None
+        ):
+            return None
+        count += settled <= as_of
+    return count
+
+
+def report_kelly(root, directory, report, as_of):
+    """Return only allowlisted facts from the selected report and read-only store."""
+    cutoff = instant(report.info.get("cutoff"))
+    report_day = report.info["report_date"]
+    if (
+        cutoff is None
+        or cutoff != instant(report.projection.get("cutoff"))
+        or cutoff != instant(report.selection.get("cutoff"))
+        or as_of < cutoff
+    ):
+        return None
+    try:
+        groups = catalog(report, directory, as_of)
+    except _UNVERIFIED:
+        return None
+    if not groups:
+        return None
+    samples, trades = None, []
+    path = root / "kelly-paper/paper-kelly.sqlite"
+    with ExitStack() as stack:
+        try:
+            ledger = (
+                stack.enter_context(KellyLedger(path).read()) if path.exists() else None
+            )
+            if ledger is not None:
+                require_formal_ledger(ledger)
+            samples = _settled_count(ledger, report, groups, as_of)
+            trades = _open_trades(root, as_of, groups, ledger)
+        except _UNVERIFIED:
+            pass
+    return {
+        "date": report_day,
+        "revision": report.info["revision"],
+        "groups": groups,
+        "trades": trades,
+        "complete_samples": samples,
+    }
+
+
+def _offline_report(path, report_day, revision, input_sha256):
+    """Capture the exact projection and a reader authenticated for its edition."""
+    from .paper_report import verified_display
+
+    if (
+        not isinstance(revision, str) or not REVISION.fullmatch(revision)
+        or day(report_day) is None
+        or path.name != "reader-projection.json"
+        or tuple(path.parts[-5:-1]) != ("reports", "_evidence", report_day, revision)
+    ):
+        return None
+    directory = path.parent
+    root = path.parents[4]
+    try:
+        info = read_json(directory / "report-verification.json")
+        if info.get("projection_sha256") != input_sha256:
+            return None
+        report = frozen_report(root, report_day, revision, info["source"]["commit"])
+        if report.info != info:
+            return None
+        as_of = instant(info["cutoff"])
+        if as_of is None:
+            return None
+        reader_path = root / "reports" / f"{report_day}.html"
+        try:
+            current = private_bytes(reader_path)
+            manifest = read_json(directory / "paper-display.json")
+            displayed_at = instant(manifest["as_of"])
+            if (
+                displayed_at is not None and displayed_at >= as_of
+                and latest_report(
+                    root, report_day, info["source"]["commit"], source_only=True,
+                    expected_reader=current,
+                )[2] == info
+                and verified_display(root, info, manifest=manifest) == current
+            ):
+                return root, report, displayed_at, current
+        except _UNVERIFIED:
+            pass
+        for frozen in (
+            directory / "reader-original.html",
+            directory / "history" / reader_path.name,
+            reader_path,
+        ):
+            try:
+                reader = private_bytes(frozen)
+            except _UNVERIFIED:
+                continue
+            if sha256(reader).hexdigest() == info["report_sha256"]:
+                return root, report, as_of, reader
+    except _UNVERIFIED:
+        pass
+    return None
+
+
+def offline_kelly(path, report_day, revision, input_sha256):
+    captured = _offline_report(path, report_day, revision, input_sha256)
+    if captured is None:
+        return None
+    root, report, as_of, _ = captured
+    return report_kelly(root, path.parent, report, as_of)
+
+
+def offline_verified_reader(path, report_day, revision, input_sha256):
+    """Read the full grouped reader and project Kelly through the host formatter."""
+    from .paper_report import display_bytes
+
+    captured = _offline_report(path, report_day, revision, input_sha256)
+    if captured is None:
+        raise ValueError("verified full reader is unavailable")
+    root, report, as_of, reader = captured
+    kelly = report_kelly(root, path.parent, report, as_of)
+    if kelly is None and b'class="kelly-class"' not in reader:
+        return reader
+    return display_bytes(
+        reader, None, report_day, revision, with_kelly=True, kelly=kelly,
+    )

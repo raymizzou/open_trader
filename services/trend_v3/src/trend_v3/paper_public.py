@@ -110,6 +110,43 @@ PAPER_REASONS = {
 }
 PAPER_CODE = re.compile(r"[A-Z0-9][A-Z0-9_.-]{0,39}", re.IGNORECASE | re.ASCII)
 PAPER_PLACEHOLDER = '        <p class="positions-note">未接入</p>'
+KELLY_PLACEHOLDER = "<div><dt>模拟盘</dt><dd>未接入</dd></div>"
+
+
+def render_kelly(kelly, report_day, revision):
+    if (
+        kelly is None or kelly["date"] != report_day or kelly["revision"] != revision
+    ):
+        return KELLY_PLACEHOLDER
+    trades = {}
+    for row in kelly["trades"]:
+        trades.setdefault(row["group"], []).append(row)
+    count = kelly["complete_samples"]
+    complete = str(count) if count is not None else "—"
+    parts = [
+        "<div><dt>模拟盘</dt><dd>",
+        f'<p class="positions-note">完整样本：{complete} · 胜率：— · Kelly：—</p>',
+    ]
+    for group in kelly["groups"]:
+        parts.append(f'<details class="kelly-class"><summary>{escape(group)}</summary>')
+        for row in trades.get(group, []):
+            title = f'{row["name"]}（{row["code"]}）'
+            unit = {"stock": "股", "etf": "股", "future": "手"}.get(row["product"], "")
+            price = row["price"]
+            if row["currency"] == "CNY":
+                price = "¥" + price
+            else:
+                price += " " + row["currency"]
+            parts.append(
+                f'<p><strong>{escape(title)}</strong> · 未结算<br>'
+                f'{PAPER_STATES[row["state"]]} · {row["quantity"]} {unit} · '
+                f'{escape(price)}<br>'
+                f'{escape(row["date"])} {escape(row["revision"])}</p>'
+            )
+        if group not in trades:
+            parts.append('<p class="positions-note">—</p>')
+        parts.append("</details>")
+    return "\n".join([*parts, "</dd></div>"])
 
 
 def reason_label(reason):

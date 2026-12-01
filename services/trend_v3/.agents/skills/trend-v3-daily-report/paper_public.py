@@ -10,4 +10,6 @@ _spec = importlib.util.spec_from_file_location("_pinned_paper_public", _path)
 _module = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_module)
 PAPER_PLACEHOLDER = _module.PAPER_PLACEHOLDER
+KELLY_PLACEHOLDER = _module.KELLY_PLACEHOLDER
 render_simulation = _module.render_simulation
+render_kelly = _module.render_kelly

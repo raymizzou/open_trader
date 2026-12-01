@@ -254,6 +254,24 @@
     .kelly-values > div + div { border-inline-start: 1px solid var(--rule); }
     .kelly-values dt { font-weight: 650; font-size: .88rem; }
     .kelly-values dd { min-block-size: 1.7rem; }
+    /* Simulated Kelly disclosures */
+    .kelly-class { border-block-start: 1px solid var(--rule); }
+    .kelly-class summary {
+      min-block-size: 44px;
+      padding-block: .65rem;
+      padding-inline: .3rem;
+      cursor: pointer;
+      overflow-wrap: anywhere;
+    }
+    .kelly-class p { margin: 0 .3rem .65rem; overflow-wrap: anywhere; }
+    @media (max-width: 460px) {
+      .kelly-values:has(.kelly-class) { grid-template-columns: 1fr; }
+      .kelly-values:has(.kelly-class) > div + div {
+        border-inline-start: 0;
+        border-block-start: 1px solid var(--rule);
+      }
+    }
+    /* End simulated Kelly disclosures */
 
     @media (min-width: 46rem) {
       .sheet { inline-size: min(calc(100% - 4rem), 70rem); }
@@ -377,7 +395,7 @@ ${long_rows}
         <h2 id="kelly-title" class="section-title">当前凯利胜率</h2>
         <dl class="kelly-values">
           <div><dt>实盘</dt><dd>未接入</dd></div>
-          <div><dt>模拟盘</dt><dd>未接入</dd></div>
+          <div><dt>模拟盘</dt><dd>未接入</dd></div><!-- paper-kelly -->
         </dl>
       </section>
     </main>
