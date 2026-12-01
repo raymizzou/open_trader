@@ -112,7 +112,7 @@ PAPER_CODE = re.compile(r"[A-Z0-9][A-Z0-9_.-]{0,39}", re.IGNORECASE | re.ASCII)
 PAPER_PLACEHOLDER = '        <p class="positions-note">未接入</p>'
 KELLY_PLACEHOLDER = '<p class="positions-note">未接入</p>'
 LEGACY_KELLY_PLACEHOLDER = "<div><dt>模拟盘</dt><dd>未接入</dd></div>"
-KELLY_STYLE = """<style>
+_KELLY_STYLE_OPEN = """<style>
 #kelly .kelly-label{color:var(--muted);font-size:.8rem;margin-block:.3rem .8rem}
 #kelly .kelly-scroll{max-inline-size:100%;overflow-x:auto;
   overscroll-behavior-x:contain;background:var(--paper);
@@ -125,6 +125,13 @@ KELLY_STYLE = """<style>
 #kelly th:first-child,#kelly td:first-child{text-align:start}
 #kelly tbody tr:last-child :is(th,td){border-block-end:0}
 #kelly .kelly-note{color:var(--muted);font-size:.8rem;margin-block:.65rem 1rem}
+"""
+_KELLY_STYLE_CLOSE = """\
+#kelly .kelly-stats .kelly-meta{max-inline-size:13rem;white-space:normal}
+#kelly .kelly-scroll:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+</style>"""
+# Preserve the exact stylesheet used by previously verified display manifests.
+KELLY_STYLE_V1 = _KELLY_STYLE_OPEN + """\
 #kelly details{border-block-start:1px solid var(--rule)}
 #kelly summary{cursor:pointer;min-block-size:44px;padding:.65rem .3rem;font-size:.88rem;
   font-weight:650;overflow-wrap:anywhere}
@@ -132,9 +139,20 @@ KELLY_STYLE = """<style>
 #kelly .kelly-meta p{margin-block:.25rem}
 #kelly .kelly-stats tbody th{color:inherit;font-weight:400;vertical-align:top}
 #kelly .kelly-stats tbody td{vertical-align:top}
-#kelly .kelly-stats .kelly-meta{max-inline-size:13rem;white-space:normal}
-#kelly .kelly-scroll:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
-</style>"""
+""" + _KELLY_STYLE_CLOSE
+KELLY_STYLE = _KELLY_STYLE_OPEN + """\
+#kelly .kelly-stats tbody th{color:inherit;font:inherit;padding:0}
+#kelly .kelly-class summary{cursor:pointer;min-block-size:43px;padding:.65rem .8rem;
+  align-content:center;list-style:none;overflow-wrap:anywhere;position:relative}
+#kelly .kelly-class summary::-webkit-details-marker{display:none}
+#kelly .kelly-class summary::before{content:"";position:absolute;
+  inset-inline-start:.25rem;inset-block-start:50%;transform:translateY(-50%);
+  border-block:.22em solid transparent;border-inline-start:.32em solid currentColor}
+#kelly .kelly-class[open] summary::before{transform:translateY(-50%) rotate(90deg)}
+#kelly .kelly-class summary:focus-visible{outline-offset:-2px}
+#kelly .kelly-meta{font-size:.8rem;padding:.3rem .8rem .8rem;overflow-wrap:anywhere}
+#kelly .kelly-meta p{margin-block:.25rem}
+""" + _KELLY_STYLE_CLOSE
 KELLY_COLUMNS = (
     "资产大类", "确认轮次", "有效收益", "胜率", "平均收益率", "盈亏比", "Kelly",
 )
@@ -197,7 +215,7 @@ def render_legacy_kelly(kelly, report_day, revision):
     return "\n".join([*parts, "</dd></div>"])
 
 
-def render_kelly(kelly, report_day, revision):
+def render_kelly(kelly, report_day, revision, *, legacy_table_style=False):
     if not _kelly_matches(kelly, report_day, revision):
         return KELLY_PLACEHOLDER
     label = f"模拟盘 · 日报 {report_day} {revision}"
@@ -207,7 +225,7 @@ def render_kelly(kelly, report_day, revision):
         label += f" · 母榜 {board}"
     trades = _kelly_trades(kelly)
     parts = [
-        KELLY_STYLE,
+        KELLY_STYLE_V1 if legacy_table_style else KELLY_STYLE,
         f'<p class="kelly-label">{escape(label)}</p>',
         '<div class="kelly-scroll" tabindex="0" role="region" '
         'aria-label="资产大类统计，可横向滚动"><table class="kelly-stats"><thead><tr>',

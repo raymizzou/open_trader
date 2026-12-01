@@ -40,7 +40,9 @@ _KELLY_SLOT = re.compile(
 )
 _KELLY_LABEL = re.compile(r'<dt\b[^>]*>\s*模拟盘\s*</dt>', re.I)
 _KELLY_HEADING = re.compile(r'\s*<h2\b[^<>]*>[^<>]+</h2>')
-KELLY_PRESENTATION = "kelly-table-v1"
+KELLY_PRESENTATION = "kelly-table-v2"
+_KELLY_PRESENTATION_V1 = "kelly-table-v1"
+_KELLY_TABLE_PRESENTATIONS = (_KELLY_PRESENTATION_V1, KELLY_PRESENTATION)
 
 
 def normalize_field_sources(selection, report_day):
@@ -220,9 +222,18 @@ def kelly_display_slot(reader):
     raise ValueError("daily reader Kelly section unavailable")
 
 
-def _present_reader(reader, report_day, revision, kelly):
-    from .paper_public import KELLY_NOTE, KELLY_PLACEHOLDER, KELLY_STYLE, render_kelly
+def _present_reader(reader, report_day, revision, kelly, *, legacy_table_style):
+    from .paper_public import (
+        KELLY_NOTE,
+        KELLY_PLACEHOLDER,
+        KELLY_STYLE,
+        KELLY_STYLE_V1,
+        render_kelly,
+    )
 
+    content = render_kelly(
+        kelly, report_day, revision, legacy_table_style=legacy_table_style,
+    )
     markup, section = _kelly_section(reader)
     if section is not None:
         start, end = section.span("body")
@@ -232,16 +243,14 @@ def _present_reader(reader, report_day, revision, kelly):
         start = heading.end()
         body = reader[start:end].strip()
         if body != KELLY_PLACEHOLDER and not (
-            body.startswith(KELLY_STYLE)
+            body.startswith((KELLY_STYLE, KELLY_STYLE_V1))
             and body.count('<table class="kelly-stats">') == 1
             and body.count("</table>") == 1
             and body.endswith(f'<p class="kelly-note">{KELLY_NOTE}</p>')
         ):
             kelly_display_slot(reader)
-        content = render_kelly(kelly, report_day, revision)
         reader = reader[:start] + f"\n        {content}\n      " + reader[end:]
     elif '<main id="report"' in reader and reader.count("</main>") == 1:
-        content = render_kelly(kelly, report_day, revision)
         reader = reader.replace(
             '</main>',
             '<section id="kelly" class="record" aria-labelledby="kelly-title">'
@@ -295,8 +304,11 @@ def display_bytes(
         )
         if count != 1:
             raise ValueError("daily reader simulation section unavailable")
-    if presentation == KELLY_PRESENTATION:
-        result = _present_reader(result, report_day, revision, kelly)
+    if presentation in _KELLY_TABLE_PRESENTATIONS:
+        result = _present_reader(
+            result, report_day, revision, kelly,
+            legacy_table_style=presentation == _KELLY_PRESENTATION_V1,
+        )
     elif with_kelly:
         from .paper_public import render_legacy_kelly
 
@@ -389,7 +401,7 @@ def verified_display(root, info, *, manifest=None):
     paper = stored_status(root, report_day, as_of, info)
     with_kelly = manifest.get("kelly") is True
     presentation = manifest.get("presentation")
-    if presentation not in (None, KELLY_PRESENTATION):
+    if presentation is not None and presentation not in _KELLY_TABLE_PRESENTATIONS:
         raise ValueError("daily display presentation is unavailable")
     kelly = None
     if with_kelly:
@@ -404,7 +416,7 @@ def verified_display(root, info, *, manifest=None):
         favorite_heat=read_favorite_display(evidence, info),
         with_kelly=with_kelly, kelly=kelly, presentation=presentation,
     )
-    if presentation == KELLY_PRESENTATION and with_kelly != (
+    if presentation in _KELLY_TABLE_PRESENTATIONS and with_kelly != (
         b'<table class="kelly-stats">' in expected
     ):
         raise ValueError("daily display state does not match")

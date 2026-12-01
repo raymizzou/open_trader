@@ -3070,13 +3070,15 @@ def test_kelly_matches_accepted_mock_table(tmp_path, monkeypatch, capsys):
     assert re.findall(r"<details[^>]*>", kelly) == ['<details class="kelly-class">'] * 3
     assert all(rule in kelly for rule in (
         "inline-size:100%", "overflow-x:auto", "font-variant-numeric:tabular-nums",
-        "padding:.65rem .8rem", "text-align:end", "min-block-size:44px",
+        "padding:.65rem .8rem", "text-align:end", "min-block-size:43px",
     ))
     assert "未结算" in kelly and "确认轮次含零收益" in kelly
     assert_no_live_ui(html)
 
 
-@pytest.mark.parametrize("legacy_kelly", ["absent", "placeholder", "prior-display"])
+@pytest.mark.parametrize(
+    "legacy_kelly", ["absent", "placeholder", "prior-display", "prior-table"],
+)
 def test_verified_historical_reader_uses_current_kelly_table(
     tmp_path, monkeypatch, capsys, legacy_kelly,
 ):
@@ -3118,22 +3120,28 @@ def test_verified_historical_reader_uses_current_kelly_table(
     info = json.loads(info_path.read_bytes()) | {"report_sha256": digest}
     private_input(edition, info_path.name, info)
     refresh_at = cutoff + timedelta(minutes=15)
-    if legacy_kelly == "prior-display":
+    if legacy_kelly in ("prior-display", "prior-table"):
+        presentation = {}
+        if legacy_kelly == "prior-table":
+            presentation["presentation"] = "kelly-table-v1"
         original = edition / "reader-original.html"
         original.write_bytes(historical)
         original.chmod(0o600)
         source = frozen_report(root, report_day, "v01", RELEASE)
         previous = display_bytes(
             historical, None, report_day, "v01", with_kelly=True,
-            kelly=report_kelly(root, edition, source, refresh_at),
+            kelly=report_kelly(root, edition, source, refresh_at), **presentation,
         )
-        assert b"<table class=\"kelly-stats\">" not in previous
+        assert (b'<table class="kelly-stats">' in previous) == bool(presentation)
+        if presentation:
+            old_separator = b"#kelly details{border-block-start:1px solid var(--rule)}"
+            assert old_separator in previous
         reader.write_bytes(previous)
         private_input(edition, "paper-display.json", {
             "report_date": report_day, "revision": "v01", "source": info["source"],
             "source_sha256": digest,
             "display_sha256": hashlib.sha256(previous).hexdigest(),
-            "as_of": refresh_at.isoformat(), "kelly": True,
+            "as_of": refresh_at.isoformat(), "kelly": True, **presentation,
         })
         assert verified_display(root, info) == previous
         migrated = render_kelly_capture(
@@ -3142,9 +3150,11 @@ def test_verified_historical_reader_uses_current_kelly_table(
         assert_no_live_ui(migrated)
         assert '<table class="kelly-stats">' in migrated
         assert '<td>309987</td><td>700 股</td>' in migrated
+        assert "min-block-size:43px" in migrated
 
     result = refresh_report(root, report_day, RELEASE, refresh_at)
     assert result["kelly"] is True
+    assert result["presentation"] == "kelly-table-v2"
     updated = reader.read_bytes()
     assert refresh_report(root, report_day, RELEASE, refresh_at) == result
     assert updated == reader.read_bytes() == verified_display(root, info)
