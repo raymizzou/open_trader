@@ -17,11 +17,11 @@ managed branch and tag protections.
 ## Identity and coverage
 
 `trend_v3` checks out and verifies `github.sha`, the PR's synthetic merge
-candidate or the selected main commit. It runs on `ubuntu-24.04` with a
-three-minute job limit. It installs the independent package and its development
-dependencies in a virtual environment, runs Ruff on source and tests, then
-runs pytest for the service. The checkout action is commit-pinned, the token has
-`contents: read`, and checkout does not persist credentials.
+candidate or the selected main commit. It runs on `ubuntu-24.04` and uses the
+GitHub Actions default job timeout. It installs the independent package and
+its development dependencies in a virtual environment, runs Ruff on source and
+tests, then runs pytest for the service. The checkout action is commit-pinned,
+the token has `contents: read`, and checkout does not persist credentials.
 
 The fixed `required` job depends only on `trend_v3`. It evaluates a failed,
 cancelled, skipped or missing dependency result as failure whenever the gate
