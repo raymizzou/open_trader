@@ -3064,7 +3064,7 @@ def test_kelly_matches_accepted_mock_table(tmp_path, monkeypatch, capsys):
     ]
     assert kelly.count("<table") == 1
     assert 'tabindex="0" role="region" aria-label="资产大类统计，可横向滚动"' in kelly
-    assert re.findall(r'<tr><th scope="row"><details[^>]*><summary>([^<]+)', kelly) == [
+    assert re.findall(r'<summary aria-controls="[^"]+">([^<]+)', kelly) == [
         "合成制造类", "Verified board group", "Empty class",
     ]
     assert re.findall(r"<details[^>]*>", kelly) == ['<details class="kelly-class">'] * 3
@@ -3076,8 +3076,52 @@ def test_kelly_matches_accepted_mock_table(tmp_path, monkeypatch, capsys):
     assert_no_live_ui(html)
 
 
+def test_kelly_order_detail_is_separate_from_group_metrics(
+    tmp_path, monkeypatch, capsys,
+):
+    from test_paper_entry import kelly_report_capture
+
+    _, edition, _, _, _, _, _, _ = kelly_report_capture(tmp_path, monkeypatch, capsys)
+    html = render_kelly_capture(tmp_path, edition, "order-detail-rows")
+    kelly = html.split('<section id="kelly"', 1)[1].split('</section>', 1)[0]
+    assert re.findall(r'<th scope="col">([^<]+)</th>', kelly) == [
+        "资产大类", "确认轮次", "有效收益", "胜率", "平均收益率", "盈亏比", "Kelly",
+    ]
+    groups = re.findall(r'<tbody>(.*?)</tbody>', kelly, re.S)
+    assert len(groups) == 3
+    ids = set()
+    names = ("合成制造类", "Verified board group", "Empty class")
+    for group, name in zip(groups, names):
+        parent, detail = re.findall(r'(<tr\b.*?</tr>)', group, re.S)
+        heading_id, detail_id, heading = re.search(
+            r'<th scope="row" id="([^"]+)"><details class="kelly-class">'
+            r'<summary aria-controls="([^"]+)">([^<]+)</summary></details></th>',
+            parent,
+        ).groups()
+        assert len({heading_id, detail_id}) == 2
+        assert not ids.intersection((heading_id, detail_id))
+        ids.update((heading_id, detail_id))
+        assert heading == name
+        assert re.findall(r'<td>([^<]+)</td>', parent) == ["—"] * 6
+        assert "模拟单明细" not in parent and "309987.SZ" not in parent
+        assert f'id="{detail_id}"' in detail
+        assert f'<td colspan="7" headers="{heading_id}">' in detail
+        assert detail.count("<td ") == 1 and "模拟单明细" in detail
+        if name == "合成制造类":
+            assert all(value in detail for value in (
+                "虚构样本科技（309987.SZ）", "未结算", "全部成交", "700 股",
+                "均价 ¥27.35", "来源 2026-11-24 v02",
+            ))
+        else:
+            assert "309987.SZ" not in detail and "未结算" not in detail
+            assert "—" in detail
+    assert kelly.count("309987.SZ") == 1
+    assert_no_live_ui(html)
+
+
 @pytest.mark.parametrize(
-    "legacy_kelly", ["absent", "placeholder", "prior-display", "prior-table"],
+    "legacy_kelly",
+    ["absent", "placeholder", "prior-display", "prior-table", "prior-v2"],
 )
 def test_verified_historical_reader_uses_current_kelly_table(
     tmp_path, monkeypatch, capsys, legacy_kelly,
@@ -3120,10 +3164,11 @@ def test_verified_historical_reader_uses_current_kelly_table(
     info = json.loads(info_path.read_bytes()) | {"report_sha256": digest}
     private_input(edition, info_path.name, info)
     refresh_at = cutoff + timedelta(minutes=15)
-    if legacy_kelly in ("prior-display", "prior-table"):
-        presentation = {}
-        if legacy_kelly == "prior-table":
-            presentation["presentation"] = "kelly-table-v1"
+    if legacy_kelly in ("prior-display", "prior-table", "prior-v2"):
+        version = {
+            "prior-table": "kelly-table-v1", "prior-v2": "kelly-table-v2",
+        }.get(legacy_kelly)
+        presentation = {"presentation": version} if version else {}
         original = edition / "reader-original.html"
         original.write_bytes(historical)
         original.chmod(0o600)
@@ -3133,17 +3178,32 @@ def test_verified_historical_reader_uses_current_kelly_table(
             kelly=report_kelly(root, edition, source, refresh_at), **presentation,
         )
         assert (b'<table class="kelly-stats">' in previous) == bool(presentation)
-        if presentation:
+        if legacy_kelly == "prior-table":
             old_separator = b"#kelly details{border-block-start:1px solid var(--rule)}"
             assert old_separator in previous
+        if legacy_kelly == "prior-v2":
+            # Full synthetic display emitted by 6e8fa136, including the prior CSS.
+            assert hashlib.sha256(previous).hexdigest() == (
+                "42bfdf4236d0b73cfdbd7e437e4d5d5573ad191b78d2c3e3eec2c75579f7e15b"
+            )
         reader.write_bytes(previous)
-        private_input(edition, "paper-display.json", {
+        manifest = {
             "report_date": report_day, "revision": "v01", "source": info["source"],
             "source_sha256": digest,
             "display_sha256": hashlib.sha256(previous).hexdigest(),
             "as_of": refresh_at.isoformat(), "kelly": True, **presentation,
-        })
+        }
+        private_input(edition, "paper-display.json", manifest)
         assert verified_display(root, info) == previous
+        if legacy_kelly == "prior-v2":
+            for updates, error in (
+                ({"presentation": "kelly-table-v3"}, "state does not match"),
+                ({"presentation": "kelly-table-v99"}, "presentation is unavailable"),
+                ({"display_sha256": "0" * 64}, "state does not match"),
+                ({"source_sha256": "0" * 64}, "source binding does not match"),
+            ):
+                with pytest.raises(ValueError, match=error):
+                    verified_display(root, info, manifest=manifest | updates)
         migrated = render_kelly_capture(
             tmp_path, edition, "before-refresh", verified_reader=True,
         )
@@ -3151,10 +3211,11 @@ def test_verified_historical_reader_uses_current_kelly_table(
         assert '<table class="kelly-stats">' in migrated
         assert '<td>309987</td><td>700 股</td>' in migrated
         assert "min-block-size:43px" in migrated
+        assert 'class="kelly-order-row"' in migrated
 
     result = refresh_report(root, report_day, RELEASE, refresh_at)
     assert result["kelly"] is True
-    assert result["presentation"] == "kelly-table-v2"
+    assert result["presentation"] == "kelly-table-v3"
     updated = reader.read_bytes()
     assert refresh_report(root, report_day, RELEASE, refresh_at) == result
     assert updated == reader.read_bytes() == verified_display(root, info)
@@ -3211,7 +3272,8 @@ def test_kelly_group_metrics_exclude_unsettled(tmp_path, monkeypatch, capsys):
             )
     html = render_kelly_capture(tmp_path, edition, "kelly-metrics")
     rows = dict(re.findall(
-        r'<summary>([^<]+)</summary>.*?</details></th>((?:<td>[^<]*</td>){6})',
+        r'<summary aria-controls="[^"]+">([^<]+)</summary></details></th>'
+        r'((?:<td>[^<]*</td>){6})',
         html, re.S,
     ))
     assert re.findall(r"<td>([^<]+)</td>", rows["合成制造类"]) == [
@@ -3280,8 +3342,11 @@ def test_simulated_kelly_class_expands_prior_day_open_trade(
         "</section>", 1,
     )[0]
     assert_no_live_ui(output.read_text())
-    rows = re.findall(r"<details([^>]*)>\s*<summary>([^<]*)</summary>(.*?)</details>",
-                      kelly, re.S)
+    rows = re.findall(
+        r'<details([^>]*)><summary aria-controls="[^"]+">([^<]+)</summary>'
+        r'</details></th>(?:<td>[^<]*</td>){6}</tr><tr\b[^>]*>(.*?)</tr>',
+        kelly, re.S,
+    )
     assert [name for _, name, _ in rows] == [
         "合成制造类", "Verified board group", "Empty class",
     ]

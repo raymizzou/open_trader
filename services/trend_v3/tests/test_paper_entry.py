@@ -3,6 +3,7 @@
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -4894,7 +4895,7 @@ def test_report_kelly_omits_unverified_or_flat_opening(
     kelly = output.read_text().split('<section id="kelly"', 1)[1].split(
         "</section>", 1,
     )[0]
-    assert "<summary>合成制造类</summary>" in kelly
+    assert re.search(r'<summary aria-controls="[^"]+">合成制造类</summary>', kelly)
     assert "309987.SZ" not in kelly and ("<td>—</td>" * 6) in kelly
     assert "此范围无交易轮次" not in kelly
     assert len(sdk.writes) == 1

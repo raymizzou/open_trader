@@ -40,9 +40,10 @@ _KELLY_SLOT = re.compile(
 )
 _KELLY_LABEL = re.compile(r'<dt\b[^>]*>\s*模拟盘\s*</dt>', re.I)
 _KELLY_HEADING = re.compile(r'\s*<h2\b[^<>]*>[^<>]+</h2>')
-KELLY_PRESENTATION = "kelly-table-v2"
-_KELLY_PRESENTATION_V1 = "kelly-table-v1"
-_KELLY_TABLE_PRESENTATIONS = (_KELLY_PRESENTATION_V1, KELLY_PRESENTATION)
+KELLY_PRESENTATION = "kelly-table-v3"
+_KELLY_TABLE_VERSIONS = {
+    "kelly-table-v1": 1, "kelly-table-v2": 2, KELLY_PRESENTATION: 3,
+}
 
 
 def normalize_field_sources(selection, report_day):
@@ -222,17 +223,16 @@ def kelly_display_slot(reader):
     raise ValueError("daily reader Kelly section unavailable")
 
 
-def _present_reader(reader, report_day, revision, kelly, *, legacy_table_style):
+def _present_reader(reader, report_day, revision, kelly, *, table_version):
     from .paper_public import (
         KELLY_NOTE,
         KELLY_PLACEHOLDER,
-        KELLY_STYLE,
-        KELLY_STYLE_V1,
+        KELLY_TABLE_STYLES,
         render_kelly,
     )
 
     content = render_kelly(
-        kelly, report_day, revision, legacy_table_style=legacy_table_style,
+        kelly, report_day, revision, table_version=table_version,
     )
     markup, section = _kelly_section(reader)
     if section is not None:
@@ -243,7 +243,7 @@ def _present_reader(reader, report_day, revision, kelly, *, legacy_table_style):
         start = heading.end()
         body = reader[start:end].strip()
         if body != KELLY_PLACEHOLDER and not (
-            body.startswith((KELLY_STYLE, KELLY_STYLE_V1))
+            body.startswith(tuple(KELLY_TABLE_STYLES.values()))
             and body.count('<table class="kelly-stats">') == 1
             and body.count("</table>") == 1
             and body.endswith(f'<p class="kelly-note">{KELLY_NOTE}</p>')
@@ -304,10 +304,10 @@ def display_bytes(
         )
         if count != 1:
             raise ValueError("daily reader simulation section unavailable")
-    if presentation in _KELLY_TABLE_PRESENTATIONS:
+    if isinstance(presentation, str) and presentation in _KELLY_TABLE_VERSIONS:
         result = _present_reader(
             result, report_day, revision, kelly,
-            legacy_table_style=presentation == _KELLY_PRESENTATION_V1,
+            table_version=_KELLY_TABLE_VERSIONS[presentation],
         )
     elif with_kelly:
         from .paper_public import render_legacy_kelly
@@ -401,7 +401,9 @@ def verified_display(root, info, *, manifest=None):
     paper = stored_status(root, report_day, as_of, info)
     with_kelly = manifest.get("kelly") is True
     presentation = manifest.get("presentation")
-    if presentation is not None and presentation not in _KELLY_TABLE_PRESENTATIONS:
+    if presentation is not None and (
+        not isinstance(presentation, str) or presentation not in _KELLY_TABLE_VERSIONS
+    ):
         raise ValueError("daily display presentation is unavailable")
     kelly = None
     if with_kelly:
@@ -416,7 +418,7 @@ def verified_display(root, info, *, manifest=None):
         favorite_heat=read_favorite_display(evidence, info),
         with_kelly=with_kelly, kelly=kelly, presentation=presentation,
     )
-    if presentation in _KELLY_TABLE_PRESENTATIONS and with_kelly != (
+    if presentation in _KELLY_TABLE_VERSIONS and with_kelly != (
         b'<table class="kelly-stats">' in expected
     ):
         raise ValueError("daily display state does not match")
