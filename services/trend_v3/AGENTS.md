@@ -14,7 +14,11 @@ The caller owns calendar decisions and all other opening conditions.
   officially delivered corrections and revisions, go in the existing
   `trend_v3` iCloud Drive folder. Deliver each official report, revision, or
   correction as one complete daily HTML file and link to the actual file in
-  that folder in the delivering session. Cloud deliveries keep old paths and bytes: `YYYY-MM-DD.html`, then `YYYY-MM-DD-v2.html`, `-v3.html`, and so on. Link the trusted sync reader’s actual `path`; do not construct or overwrite a cloud filename.
+  that folder in the delivering session. The first formal delivery uses
+  `YYYY-MM-DD.html`. New formal revisions use `YYYY-MM-DD-v2.html`,
+  `YYYY-MM-DD-v3.html`, and so on. A holdings refresh updates only the latest
+  host-verified path for the same frozen revision. Earlier paths and bytes
+  are preserved. Link the trusted sync reader’s actual `path`.
   Use the official report link as the sole report delivery, even for a
   single-item correction.
 - Development mock files and files prepared for Ray's acceptance, including

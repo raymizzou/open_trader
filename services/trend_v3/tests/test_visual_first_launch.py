@@ -210,7 +210,12 @@ def test_scheduled_prompt_requires_visual_board_before_api(launch_prompt):
     assert "never authorizes automatic catch-up" in prompt
     assert "Use the returned actual path for delivery" in prompt
     assert "DATE-v2.html, DATE-v3.html" in prompt
-    assert "Never overwrite an old cloud path" in prompt
+    assert "for new formal revisions" in prompt
+    assert (
+        "updates only the latest verified path for the same frozen revision" in prompt
+    )
+    assert "Earlier paths and bytes stay intact" in prompt
+    assert "An occupied name without ownership proof is a sync conflict" in prompt
     assert "cannot authorize the current paper plan" in prompt
 
 

@@ -1,12 +1,14 @@
 """Fixed private sync helper; install in config, outside daily workspace/add-dir."""
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
 import re
 import stat
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from datetime import date
@@ -145,13 +147,15 @@ def delivery_name(day, number):
     return f"{day}.html" if number == 1 else f"{day}-v{number}.html"
 
 
+def delivery_pattern(day):
+    return re.escape(day) + r"(?:-v([2-9]|[1-9][0-9]+))?\.html"
+
+
 def delivery_number(day, name):
-    if name == f"{day}.html":
-        return 1
-    match = re.fullmatch(re.escape(day) + r"-v([2-9]|[1-9][0-9]+)\.html", name or "")
+    match = re.fullmatch(delivery_pattern(day), name or "")
     if not match:
         raise ValueError("invalid host delivery basename")
-    return int(match[1])
+    return int(match[1] or "1")
 
 
 def delivery_history(home, day, launch, identity):
@@ -217,32 +221,68 @@ def save_history(home, history):
         os.fsync(fd)
 
 
+def file_identity(info):
+    return [info.st_dev, info.st_ino]
+
+
+def named_identity(fd, name):
+    return file_identity(os.stat(name, dir_fd=fd, follow_symlinks=False))
+
+
+def target_matches_at(fd, name, entry):
+    try:
+        handle = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
+        )
+        with os.fdopen(handle, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_nlink != 1
+                or st.st_uid != os.geteuid()
+                or st.st_mode & 0o022
+                or entry.get("file_identity") != file_identity(st)
+            ):
+                return False
+            digest = hashlib.sha256(stream.read()).hexdigest()
+            current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            return (
+                digest == entry["sha256"]
+                and file_identity(st) == file_identity(current)
+                and st.st_nlink == current.st_nlink
+                and st.st_ctime_ns == current.st_ctime_ns
+                and st.st_mtime_ns == current.st_mtime_ns
+            )
+    except (OSError, ValueError):
+        return False
+
+
 def target_matches(folder, entry):
     try:
         with directory(folder) as fd:
-            handle = os.open(
-                entry["basename"],
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                dir_fd=fd,
-            )
-            with os.fdopen(handle, "rb") as stream:
-                st = os.fstat(stream.fileno())
-                if (
-                    not stat.S_ISREG(st.st_mode)
-                    or st.st_nlink != 1
-                    or st.st_uid != os.geteuid()
-                    or st.st_mode & 0o022
-                    or entry.get("file_identity") != [st.st_dev, st.st_ino]
-                ):
-                    return False
-                digest = hashlib.sha256(stream.read()).hexdigest()
-                current = os.stat(entry["basename"], dir_fd=fd, follow_symlinks=False)
-                return digest == entry["sha256"] and (st.st_dev, st.st_ino) == (
-                    current.st_dev,
-                    current.st_ino,
-                )
+            return target_matches_at(fd, entry["basename"], entry)
     except (OSError, ValueError):
         return False
+
+
+def exchange_files(private, stage, shared, target):
+    """Exchange names atomically and retain both inodes for verification."""
+    library = ctypes.CDLL(None, use_errno=True)
+    symbol = {"darwin": "renameatx_np", "linux": "renameat2"}.get(sys.platform)
+    exchange = getattr(library, symbol, None) if symbol else None
+    if exchange is None:
+        raise SyncDenied("atomic report exchange is unavailable")
+    exchange.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    # RENAME_SWAP on macOS and RENAME_EXCHANGE on Linux both have value 2.
+    if exchange(private, os.fsencode(stage), shared, os.fsencode(target), 2) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
 
 
 def previous_delivery(folder, history):
@@ -283,28 +323,103 @@ def retain_legacy_receipt(home, day, launch):
             os.fsync(fd)
 
 
-def reserve_delivery(home, folder, history, binding):
-    for entry in reversed(history["entries"]):
-        if all(entry.get(key) == value for key, value in binding.items()):
-            return entry
-    number = (
-        max(
-            (
-                delivery_number(history["day"], e["basename"])
-                for e in history["entries"]
-            ),
-            default=0,
+def legacy_source_revision(home, history):
+    """A pre-ledger receipt can corroborate an older frozen source only."""
+    from trend_v3.paper_authority import latest_report as frozen_report
+    from trend_v3.paper_authority import read_json
+
+    day = history["day"]
+    state = home / ".config/trend-animals/daily-state"
+    root = home / ".local/share/trend-animals"
+    try:
+        receipt = read_json(state / f"{day}.legacy-upload.json")
+        revision = receipt["revision"]
+        if (
+            not re.fullmatch(r"v[0-9]{2,}", revision)
+            or receipt.get("day") != day
+            or receipt.get("launch") != history["launch"]
+            or receipt.get("source") != "host Foundation"
+            or receipt.get("bytes_verified") is not True
+            or receipt.get("uploaded") is not True
+            or "basename" in receipt
+            or "path" in receipt
+            or stable_identity(receipt["identity"]) != history["identity"]
+        ):
+            return None
+        verification = read_json(
+            root / "reports/_evidence" / day / revision / "report-verification.json"
         )
-        + 1
+        release = verification["source"]["commit"]
+        _, _, frozen = frozen_report(
+            root, day, release, frozen_revision=revision, source_only=True
+        )
+        if (
+            frozen == verification
+            and receipt.get("release", release) == release
+            and receipt.get("source_sha256", receipt["sha256"])
+            == verification["report_sha256"]
+        ):
+            return int(revision[1:])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
+def current_delivery(history, revision):
+    related = [entry for entry in history["entries"] if entry["revision"] == revision]
+    if not related:
+        return None
+    # Legacy ledgers may include a later unconfirmed duplicate. Once our
+    # chosen file changes bytes, it stays current while awaiting upload again.
+    return max(
+        related,
+        key=lambda entry: (
+            entry["status"] == "uploaded" or entry.get("holdings_refreshed") is True,
+            delivery_number(history["day"], entry["basename"]),
+        ),
     )
+
+
+def reserve_delivery(home, folder, history, binding):
+    entries = history["entries"]
+    revision = int(binding["revision"][1:])
+    if any(int(entry["revision"][1:]) > revision for entry in entries):
+        raise SyncDenied("report revision is older than host delivery history")
+    entry = current_delivery(history, binding["revision"])
+    if entry is not None:
+        if any(
+            entry.get(key) != value
+            for key, value in binding.items()
+            if key != "sha256"
+        ):
+            raise SyncDenied("frozen report binding changed within a revision")
+        return entry
     with directory(folder) as fd:
-        while True:
-            name = delivery_name(history["day"], number)
-            try:
-                os.stat(name, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
-                break
-            number += 1
+        if entries:
+            number = max(
+                delivery_number(history["day"], entry["basename"]) for entry in entries
+            ) + 1
+        else:
+            legacy = legacy_source_revision(home, history)
+            occupied = [
+                name for name in os.listdir(fd)
+                if re.fullmatch(delivery_pattern(history["day"]), name)
+            ]
+            if legacy is None and not occupied:
+                number = 1
+            elif legacy is not None and legacy < revision and all(
+                name == delivery_name(history["day"], 1) for name in occupied
+            ):
+                number = 2
+            else:
+                raise SyncDenied("no trusted destination or evidence of a new revision")
+        name = delivery_name(history["day"], number)
+        try:
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise SyncDenied("formal report destination is already occupied")
     entry = dict(binding, basename=name, origin="host Foundation", status="reserved")
     history["entries"].append(entry)
     save_history(home, history)
@@ -312,7 +427,7 @@ def reserve_delivery(home, folder, history, binding):
 
 
 class VersionedCopy:
-    """Publish a complete file with an atomic no-clobber link, never replace."""
+    """Publish complete files from a private journaled staging slot."""
 
     def __init__(
         self,
@@ -325,10 +440,13 @@ class VersionedCopy:
         *,
         staging_path,
         history,
+        expected,
+        invalidate_receipt,
     ):
         self.source, self.dest = source, folder / entry["basename"]
         self.authorize, self.uploaded = authorize, uploaded
-        self.expected = entry["sha256"]
+        self.expected = expected
+        self.invalidate_receipt = invalidate_receipt
         self.entry, self.remember = entry, remember
         self.stage, self.history = staging_path, history
 
@@ -346,7 +464,7 @@ class VersionedCopy:
             intent is None
             or not stat.S_ISREG(st.st_mode)
             or st.st_uid != os.geteuid()
-            or st.st_mode & 0o077
+            or st.st_mode & (0o022 if intent.get("displaced") is True else 0o077)
             or st.st_nlink not in (1, 2)
         ):
             raise SyncDenied("private staging file is not host-owned")
@@ -365,6 +483,157 @@ class VersionedCopy:
         self.history.pop("staging")
         self.remember()
 
+    def check_source(self, fd, body):
+        if not self.authorize() or read_file(self.source) != body:
+            raise SyncDenied("source/folder changed before publication")
+        with directory(self.dest.parent) as current:
+            if file_identity(os.fstat(fd)) != file_identity(os.fstat(current)):
+                raise SyncDenied("folder changed before publication")
+
+    def recover_exchange(self, fd, private, body):
+        intent = self.history.get("staging")
+        if intent is None or "refresh_sha256" not in intent:
+            return
+        name = intent["basename"]
+        [prior] = [e for e in self.history["entries"] if e["basename"] == name]
+        incoming = prior | {
+            "file_identity": intent["identity"],
+            "sha256": intent["refresh_sha256"],
+        }
+        if target_matches_at(private, self.stage.name, incoming):
+            # Before the exchange, or after a completed rollback.
+            return
+        if not target_matches_at(fd, name, incoming):
+            raise SyncDenied("cannot verify interrupted report exchange")
+
+        current = self.entry is prior and self.expected == incoming["sha256"]
+        retained = target_matches_at(private, self.stage.name, prior)
+        if current and retained:
+            try:
+                self.check_source(fd, body)
+            except (OSError, ValueError, KeyError, TypeError):
+                self.restore_exchange(fd, private, name, incoming)
+                raise
+            os.fsync(fd)
+            os.fsync(private)
+            if not (
+                target_matches_at(fd, name, incoming)
+                and target_matches_at(private, self.stage.name, prior)
+            ):
+                raise SyncDenied("report exchange lost its verified files")
+            old = prior.copy()
+            self.history["staging"] = {
+                "basename": name,
+                "identity": old["file_identity"],
+                "displaced": True,
+            }
+            prior.update(
+                sha256=incoming["sha256"],
+                file_identity=incoming["file_identity"],
+                status="pending",
+                holdings_refreshed=True,
+            )
+            try:
+                self.remember()
+            except Exception:
+                # Preserve the displaced bytes if the durable ledger update
+                # failed or its outcome is uncertain.
+                self.history["staging"] = intent
+                prior.update(old)
+                if "holdings_refreshed" not in old:
+                    prior.pop("holdings_refreshed")
+                raise
+            return
+
+        # The exchange retains even a racing foreign inode. Restore it rather
+        # than accepting it as the previous delivery or deleting it.
+        self.restore_exchange(fd, private, name, incoming)
+        if not retained:
+            raise SyncDenied("destination changed during report exchange")
+
+    def restore_exchange(self, fd, private, name, incoming):
+        displaced = named_identity(private, self.stage.name)
+        if (
+            not target_matches_at(fd, name, incoming)
+            or named_identity(private, self.stage.name) != displaced
+        ):
+            raise SyncDenied("cannot restore interrupted report exchange")
+        exchange_files(private, self.stage.name, fd, name)
+        os.fsync(fd)
+        os.fsync(private)
+        if (
+            named_identity(fd, name) != displaced
+            or not target_matches_at(private, self.stage.name, incoming)
+        ):
+            raise SyncDenied("destination changed during exchange recovery")
+
+    def publish(self, fd, private, body, refresh):
+        self.history["staging"] = {"basename": self.entry["basename"]}
+        self.remember()  # reserve the controlled private slot before creation
+        try:
+            handle = os.open(
+                self.stage.name,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=private,
+            )
+        except FileExistsError:
+            handle = os.open(
+                self.stage.name,
+                os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=private,
+            )
+        with os.fdopen(handle, "wb") as stream:
+            st = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_nlink != 1
+                or st.st_uid != os.geteuid()
+                or st.st_mode & 0o077
+                or st.st_size != 0
+            ):
+                raise SyncDenied("reserved staging slot is not empty/private")
+            identity = file_identity(st)
+            intent = self.history["staging"]
+            intent["identity"] = identity
+            if not refresh:
+                self.entry["file_identity"] = identity
+            self.remember()  # durable inode before writing any report bytes
+            os.fsync(private)
+            try:
+                stream.write(body)
+                stream.flush()
+                os.fsync(stream.fileno())
+                self.check_source(fd, body)
+                if named_identity(private, self.stage.name) != identity:
+                    raise SyncDenied("staging file changed before publication")
+                if refresh:
+                    self.invalidate_receipt()
+                    intent["refresh_sha256"] = self.expected
+                    self.remember()
+                    self.check_source(fd, body)
+                    if not target_matches_at(fd, self.dest.name, self.entry):
+                        raise SyncDenied("cannot prove current report destination")
+                    exchange_files(private, self.stage.name, fd, self.dest.name)
+                    self.recover_exchange(fd, private, body)
+                else:
+                    os.link(
+                        self.stage.name,
+                        self.dest.name,
+                        src_dir_fd=private,
+                        dst_dir_fd=fd,
+                        follow_symlinks=False,
+                    )
+                    os.fsync(fd)
+            finally:
+                current = self.history["staging"]
+                if "refresh_sha256" not in current or target_matches_at(
+                    private,
+                    self.stage.name,
+                    {"file_identity": identity, "sha256": self.expected},
+                ):
+                    self.clear_stage(private)
+
     def copy_verified(self):
         if not self.authorize():
             raise SyncDenied("folder identity/permission denied")
@@ -381,66 +650,20 @@ class VersionedCopy:
                 raise SyncDenied(
                     "private staging must be owner-controlled on target volume"
                 )
+            self.recover_exchange(fd, private, body)
             self.clear_stage(private)
-            try:
-                os.stat(self.dest.name, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
-                if self.entry["status"] != "reserved":
-                    raise SyncDenied("published host file is missing") from None
-                self.history["staging"] = {"basename": self.entry["basename"]}
-                self.remember()  # reserve the controlled private slot before creation
+            refresh = self.expected != self.entry["sha256"]
+            if refresh:
+                if not target_matches_at(fd, self.dest.name, self.entry):
+                    raise SyncDenied("cannot prove current report destination")
+                self.publish(fd, private, body, refresh=True)
+            else:
                 try:
-                    handle = os.open(
-                        self.stage.name,
-                        os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                        0o600,
-                        dir_fd=private,
-                    )
-                except FileExistsError:
-                    handle = os.open(
-                        self.stage.name,
-                        os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
-                        dir_fd=private,
-                    )
-                with os.fdopen(handle, "wb") as stream:
-                    st = os.fstat(stream.fileno())
-                    if (
-                        not stat.S_ISREG(st.st_mode)
-                        or st.st_nlink != 1
-                        or st.st_uid != os.geteuid()
-                        or st.st_mode & 0o077
-                        or st.st_size != 0
-                    ):
-                        raise SyncDenied("reserved staging slot is not empty/private")
-                    self.entry["file_identity"] = [st.st_dev, st.st_ino]
-                    self.history["staging"]["identity"] = [st.st_dev, st.st_ino]
-                    self.remember()  # durable inode BEFORE any report bytes
-                    os.fsync(private)
-                    try:
-                        stream.write(body)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                        if not self.authorize() or read_file(self.source) != body:
-                            raise SyncDenied("source/folder changed before publication")
-                        with directory(self.dest.parent) as current:
-                            a, b = os.fstat(fd), os.fstat(current)
-                            if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
-                                raise SyncDenied("folder changed before publication")
-                        named = os.stat(
-                            self.stage.name, dir_fd=private, follow_symlinks=False
-                        )
-                        if (named.st_dev, named.st_ino) != (st.st_dev, st.st_ino):
-                            raise SyncDenied("staging file changed before publication")
-                        os.link(
-                            self.stage.name,
-                            self.dest.name,
-                            src_dir_fd=private,
-                            dst_dir_fd=fd,
-                            follow_symlinks=False,
-                        )
-                        os.fsync(fd)
-                    finally:
-                        self.clear_stage(private)
+                    os.stat(self.dest.name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    if self.entry["status"] != "reserved":
+                        raise SyncDenied("published host file is missing") from None
+                    self.publish(fd, private, body, refresh=False)
         if (
             not target_matches(self.dest.parent, self.entry)
             or read_file(self.source) != body
@@ -492,16 +715,17 @@ def receipt_destination(home, day, launch, receipt):
     history = delivery_history(home, day, launch, identity)
     name = receipt["basename"]
     delivery_number(day, name)
-    matches = [entry for entry in history["entries"] if entry["basename"] == name]
+    entry = current_delivery(history, latest)
     if (
-        len(matches) != 1
-        or matches[0]["status"] != "uploaded"
-        or matches[0]["revision"] != latest
-        or matches[0]["sha256"] != digest
-        or matches[0]["source_sha256"] != receipt.get("source_sha256")
-        or matches[0]["release"] != receipt.get("release")
+        entry is None
+        or entry["basename"] != name
+        or entry["status"] != "uploaded"
+        or entry["sha256"] != digest
+        or entry["source_sha256"] != receipt.get("source_sha256")
+        or entry["release"] != receipt.get("release")
         or receipt.get("path") != str(folder / name)
-        or not target_matches(folder, matches[0])
+        or not target_matches(folder, entry)
+        or read_json(state / f"{day}.upload.json") != receipt
     ):
         raise SyncDenied("current host destination changed")
     return folder / name
@@ -569,10 +793,9 @@ def sync_report(home, day, revision, proof, launch):
         return pending
     name = receipt.get("basename")
     delivery_number(day, name)
-    matches = [e for e in history["entries"] if e["basename"] == name]
-    if len(matches) != 1:
-        raise SyncDenied("unrecognized host delivery")
-    entry = matches[0]
+    entry = current_delivery(history, latest)
+    if entry is None or entry["basename"] != name:
+        raise SyncDenied("unrecognized current host delivery")
     info = json.loads(
         read_file(
             root / "reports/_evidence" / day / latest / "report-verification.json"
@@ -597,6 +820,8 @@ def sync_report(home, day, revision, proof, launch):
         or not target_matches(folder, entry)
     ):
         raise SyncDenied("current delivery changed")
+    if read_json(receipt_path) != receipt:
+        return pending | {"path": None, "last_confirmed_path": None}
     return dict(
         bytes_verified=True,
         uploaded=True,

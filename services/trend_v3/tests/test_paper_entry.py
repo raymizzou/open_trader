@@ -4156,7 +4156,9 @@ def test_published_order_refresh_preserves_report_binding(
         },
         lambda: None,
         staging_path=tmp_path / "private.stage",
-        history={},
+        history={"entries": []},
+        expected=sha256(reader_before).hexdigest(),
+        invalidate_receipt=lambda: None,
     )
     assert copy.copy_verified() == sha256(reader_before).hexdigest()
     assert copy.upload(sha256(reader_before).hexdigest())
@@ -5979,6 +5981,49 @@ def restarted_versioned_sync(home, at):
         receiver.close()
 
 
+def report_content(body):
+    before, simulation = body.split(b'<section id="simulation">', 1)
+    simulation, after = simulation.split(b"</section>", 1)
+    return (before, after), simulation
+
+
+def record_test_holdings(home, sdk, live, monkeypatch, revision, quantity, at):
+    snapshot = {
+        "schema": "trend-v3-manual-holdings.v1",
+        "strategy": "trend-v3",
+        "environment": "SIMULATE",
+        "date": DAY,
+        "report_version": revision,
+        "account": "manual-crypto",
+        "positions": [{
+            "code": "BTC", "market": "CRYPTO", "product": "crypto",
+            "currency": "USD", "quantity": quantity,
+            "average_entry": "64000", "unrealized_pnl": None,
+        }],
+    }
+    path = private_input(home, "manual.json", snapshot)
+    tab_record(home, "user", "模拟持仓 " + paper_entry.encode(snapshot), at)
+    with monkeypatch.context() as tab:
+        assert run_daily_plan(
+            home, sdk, at, live, tab, command=("manual-holdings", str(path))
+        ) == 0
+
+
+def followup_planning_edition(root, prior, revision, body, cutoff):
+    _, info = versioned_edition(root, revision=revision, body=body)
+    edition = root / "reports/_evidence" / DAY / revision
+    for key, filename in (
+        ("projection_sha256", "reader-projection.json"),
+        ("selection_sha256", "selection-evidence.json"),
+    ):
+        retained = json.loads((edition.with_name(prior) / filename).read_bytes())
+        if filename == "reader-projection.json":
+            retained["cutoff"] = cutoff.isoformat()
+        path = private_input(edition, filename, retained)
+        info[key] = sha256(path.read_bytes()).hexdigest()
+    private_input(edition, "report-verification.json", info)
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_versioned_report_retry_and_display_refresh(
     tmp_path,
@@ -5993,6 +6038,9 @@ def test_versioned_report_retry_and_display_refresh(
     first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
     old = original.read_bytes()
     state = home / ".config/trend-animals/daily-state"
+    current = "v03" if legacy else "v02"
+    following = "v04" if legacy else "v03"
+    original_wakes = 2 if legacy else 1
     if legacy:
         # The authentic historical receipt format has no release or path field.
         for key in ("release", "path", "basename", "last_confirmed_path"):
@@ -6000,56 +6048,487 @@ def test_versioned_report_retry_and_display_refresh(
         first["identity"]["uploaded"] = False  # transient flags are not identity
         private_input(state, f"{DAY}.upload.json", first)
         (state / f"{DAY}.deliveries.json").unlink()
+        with pytest.raises(ValueError, match="no trusted destination"):
+            delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
+        archived = root / "reports/_evidence" / DAY / "v02/reader-original.html"
+        archived.write_bytes(old)
+        archived.chmod(0o600)
+        followup_planning_edition(root, "v02", current, old, PREOPEN)
+        upgraded = delivery_host.host_sync_once(
+            home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp()
+        )
+        assert upgraded["uploaded"] and upgraded["revision"] == current
     ok, replay = restarted_versioned_sync(home, PREOPEN.timestamp() + 1)
-    offset = 1 if legacy else 0
     published = boundary.cloud / (f"{DAY}-v2.html" if legacy else f"{DAY}.html")
+    first_names = {original.name, published.name}
     assert ok and replay["path"] == str(published)
-    assert len(list(boundary.cloud.glob("*.html"))) == 1 + offset
-    # Loss of a fresh upload acknowledgement must not erase historical success.
+    assert {p.name for p in boundary.cloud.glob("*.html")} == first_names
+
+    # Loss of a fresh upload acknowledgement must not erase unchanged success.
     boundary.uploaded = False
     delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 1)
-    assert read_delivery(delivery_host, home, "v02", monkeypatch)["path"] == str(
+    assert read_delivery(delivery_host, home, current, monkeypatch)["path"] == str(
         published
     )
     boundary.uploaded = True
     delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2)
+
     sdk = PlanningOpenD()
     with monkeypatch.context() as tab:
         assert run_daily_plan(home, sdk, PREOPEN, live, tab) == 0
     plan = json.loads(capsys.readouterr().out)
+    tab_record(home, "assistant", plan["display"], PREOPEN, phase="final_answer")
     old_handoff = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())
-    # Normal paper_cli plan refreshed this same report revision's display bytes.
-    displayed = (root / "reports" / f"{DAY}.html").read_bytes()
-    assert displayed != old
+    record_test_holdings(
+        home, sdk, live, monkeypatch, current, "0.025", PREOPEN + timedelta(seconds=1)
+    )
+    capsys.readouterr()
+    reader = root / "reports" / f"{DAY}.html"
+    displayed = reader.read_bytes()
+    before, simulation = report_content(displayed)
+    assert before == report_content(old)[0] and b"0.025 BTC" in simulation
+
     boundary.uploaded = False
     pending = delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2
     )
-    second = boundary.cloud / f"{DAY}-v{2 + offset}.html"
-    assert pending["path"] == str(second) and pending["uploaded"] is False
-    assert second.read_bytes() == displayed and original.read_bytes() == old
-    before = sorted(boundary.cloud.glob("*.html"))
+    assert pending["path"] == str(published) and pending["uploaded"] is False
+    assert published.read_bytes() == displayed
+    assert {p.name for p in boundary.cloud.glob("*.html")} == first_names
+    assert read_delivery(delivery_host, home, current, monkeypatch)["uploaded"] is False
     ok, retry = restarted_versioned_sync(home, PREOPEN.timestamp() + 2)
-    assert ok and retry["path"] == str(second) and retry["uploaded"] is False
-    assert sorted(boundary.cloud.glob("*.html")) == before
+    assert ok and retry["path"] == str(published) and retry["uploaded"] is False
+    assert {p.name for p in boundary.cloud.glob("*.html")} == first_names
+
     boundary.uploaded = True
     confirmed = delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2
     )
     assert confirmed["source_sha256"] == first["source_sha256"]
     assert confirmed["sha256"] == sha256(displayed).hexdigest()
+    assert read_delivery(delivery_host, home, current, monkeypatch)["path"] == str(
+        published
+    )
     handoff = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())
-    assert handoff["token"] == old_handoff["token"]
+    assert handoff["token"] == old_handoff["token"] and handoff["status"] == "displayed"
+    assert len(boundary.wakes) == original_wakes
+
     # A new report binding with identical bytes still needs a separate delivery.
-    versioned_edition(root, body=displayed)
-    third = delivery_host.host_sync_once(
+    followup_planning_edition(
+        root, current, following, displayed, PREOPEN + timedelta(seconds=1)
+    )
+    next_report = boundary.cloud / (f"{DAY}-v3.html" if legacy else f"{DAY}-v2.html")
+    rerun = delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2
     )
-    assert third["path"] == str(boundary.cloud / f"{DAY}-v{3 + offset}.html")
-    assert third["last_confirmed_path"] == third["path"]
-    assert original.read_bytes() == old and second.read_bytes() == displayed
-    assert Path(third["path"]).read_bytes() == displayed
+    assert rerun["path"] == rerun["last_confirmed_path"] == str(next_report)
+    assert next_report.read_bytes() == published.read_bytes() == displayed
+    ok, replay = restarted_versioned_sync(home, PREOPEN.timestamp() + 2)
+    assert ok and replay["path"] == str(next_report)
+    assert {p.name for p in boundary.cloud.glob("*.html")} == first_names | {
+        next_report.name
+    }
+    assert len(boundary.wakes) == original_wakes + 1
+
+    later = PREOPEN + timedelta(seconds=2)
+    with monkeypatch.context() as tab:
+        assert run_daily_plan(home, sdk, later, live, tab) == 0
+    new_plan = json.loads(capsys.readouterr().out)
+    assert new_plan["report_version"] == following
+    tab_record(home, "assistant", new_plan["display"], later, phase="final_answer")
+    record_test_holdings(home, sdk, live, monkeypatch, following, "0.05", later)
+    capsys.readouterr()
+    latest = delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2
+    )
+    assert latest["path"] == str(next_report) and latest["uploaded"]
+    received = read_delivery(delivery_host, home, following, monkeypatch)
+    assert received["uploaded"] and received["path"] == str(next_report)
+    assert next_report.read_bytes() == reader.read_bytes()
+    before, simulation = report_content(next_report.read_bytes())
+    assert before == report_content(old)[0]
+    assert b"0.05 BTC" in simulation and b"0.025 BTC" not in simulation
+    assert published.read_bytes() == displayed
+    if legacy:
+        assert original.read_bytes() == old
+    assert {p.name for p in boundary.cloud.glob("*.html")} == first_names | {
+        next_report.name
+    }
+    assert len(boundary.wakes) == original_wakes + 1
+    refreshed = next_report.read_bytes()
+    third_revision = "v05" if legacy else "v04"
+    candidate, _ = versioned_edition(root, revision=third_revision)
+    later_report = boundary.cloud / (f"{DAY}-v4.html" if legacy else f"{DAY}-v3.html")
+    third = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, later.timestamp())
+    assert third["uploaded"] and third["path"] == str(later_report)
+    assert later_report.read_bytes() == candidate
+    assert next_report.read_bytes() == refreshed and published.read_bytes() == displayed
+    assert {p.name for p in boundary.cloud.iterdir()} == first_names | {
+        next_report.name, later_report.name,
+    }
+    assert len(boundary.wakes) == original_wakes + 2
     assert sdk.writes == [] and plan["execution"] == "awaiting_scheduled_tab_approval"
+
+
+
+def test_legacy_display_refresh_updates_latest_trusted_delivery_only(
+    tmp_path, monkeypatch, capsys, delivery_host
+):
+    home = tmp_path.resolve()
+    root, live, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    current = delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp()
+    )
+    old_path = Path(current["path"])
+    old_bytes = old_path.read_bytes()
+    sdk = PlanningOpenD()
+    with monkeypatch.context() as tab:
+        assert run_daily_plan(home, sdk, PREOPEN, live, tab) == 0
+    plan = json.loads(capsys.readouterr().out)
+    tab_record(home, "assistant", plan["display"], PREOPEN, phase="final_answer")
+    at = PREOPEN + timedelta(seconds=1)
+    record_test_holdings(home, sdk, live, monkeypatch, "v02", "0.025", at)
+    capsys.readouterr()
+    reader = root / "reports" / f"{DAY}.html"
+
+    # Recreate the earlier host ledger with two uploads for the same revision.
+    state = home / ".config/trend-animals/daily-state"
+    ledger_path = state / f"{DAY}.deliveries.json"
+    ledger = json.loads(ledger_path.read_bytes())
+    latest = boundary.cloud / f"{DAY}-v2.html"
+    earlier_display = reader.read_bytes()
+    latest.write_bytes(earlier_display)
+    latest.chmod(0o600)
+    st = latest.stat()
+    ledger["entries"].append(
+        ledger["entries"][0] | {
+            "basename": latest.name,
+            "sha256": sha256(earlier_display).hexdigest(),
+            "file_identity": [st.st_dev, st.st_ino],
+            "confirmed_at": at.timestamp(),
+        }
+    )
+    ledger["last_confirmed"] = latest.name
+    private_input(state, ledger_path.name, ledger)
+    os.utime(old_path, (at.timestamp() + 60, at.timestamp() + 60))
+
+    at += timedelta(seconds=1)
+    record_test_holdings(home, sdk, live, monkeypatch, "v02", "0.05", at)
+    capsys.readouterr()
+    result = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+    assert result["uploaded"] and result["path"] == str(latest)
+    expected = reader.read_bytes()
+    assert latest.read_bytes() == expected
+    assert b"0.05 BTC" in report_content(expected)[1]
+    assert old_path.read_bytes() == old_bytes
+    assert read_delivery(delivery_host, home, "v02", monkeypatch)["path"] == str(latest)
+    with monkeypatch.context() as expired:
+        expired.setattr("daily_sync.time.time", lambda: at.timestamp() + 301)
+        historical = sys.modules["daily_sync"].sync_report(
+            home, DAY, "v02", None, NATIVE_LAUNCH
+        )
+    assert historical["uploaded"] is False and historical["path"] == str(latest)
+
+    # A delayed prior receipt cannot speak for the latest file's new bytes.
+    private_input(state, f"{DAY}.upload.json", current)
+    assert read_delivery(delivery_host, home, "v02", monkeypatch)["uploaded"] is False
+    sync = sys.modules["daily_sync"]
+    with pytest.raises(ValueError):
+        sync.receipt_destination(home, DAY, NATIVE_LAUNCH, current)
+    private_input(state, f"{DAY}.upload.json", result)
+
+    # Same bytes with a different inode are foreign, even with a good old ledger.
+    record_test_holdings(home, sdk, live, monkeypatch, "v02", "0.075", at)
+    capsys.readouterr()
+    foreign = boundary.cloud / "foreign"
+    foreign.write_bytes(expected)
+    foreign.replace(latest)
+    foreign_inode = latest.stat().st_ino
+    with pytest.raises(ValueError):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+    assert latest.stat().st_ino == foreign_inode and latest.read_bytes() == expected
+    assert old_path.read_bytes() == old_bytes
+
+    # A pre-ledger receipt alone is historical, including a receipt marked uploaded.
+    ledger_path.unlink()
+    legacy = {
+        key: value for key, value in result.items()
+        if key not in ("basename", "path", "last_confirmed_path", "release")
+    }
+    private_input(state, f"{DAY}.upload.json", legacy)
+    with pytest.raises(ValueError):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+    assert {p.name: p.read_bytes() for p in boundary.cloud.iterdir()} == {
+        old_path.name: old_bytes, latest.name: expected,
+    }
+    assert len(boundary.wakes) == 1 and sdk.writes == []
+
+
+
+
+def test_ordinary_sync_of_existing_source_cannot_increment_version(
+    tmp_path, monkeypatch, capsys, delivery_host
+):
+    home = tmp_path.resolve()
+    root, live, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    original = boundary.cloud / f"{DAY}.html"
+    source = root / "reports" / original.name
+    original_bytes = source.read_bytes()
+    original.write_bytes(original_bytes)
+    foreign_inode = original.stat().st_ino
+    with pytest.raises(ValueError, match="destination"):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
+    assert original.stat().st_ino == foreign_inode
+    assert original.read_bytes() == original_bytes
+    assert list(boundary.cloud.iterdir()) == [original] and boundary.wakes == []
+
+    original.unlink()  # Test owns the synthetic file and clears the collision.
+    initial = delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp()
+    )
+    initial_inode = original.stat().st_ino
+    state = home / ".config/trend-animals/daily-state"
+    ledger = state / f"{DAY}.deliveries.json"
+    upload = state / f"{DAY}.upload.json"
+    ledger.unlink()
+    legacy = {
+        key: value for key, value in initial.items()
+        if key not in ("basename", "path", "last_confirmed_path", "release")
+    }
+    private_input(state, upload.name, legacy)
+    # The source revision and bytes are unchanged. No old inode can be adopted.
+    assert initial["sha256"] == initial["source_sha256"]
+    with pytest.raises(ValueError, match="destination"):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
+    ok, _ = restarted_versioned_sync(home, PREOPEN.timestamp() + 1)
+    assert not ok
+    assert original.read_bytes() == original_bytes
+    assert original.stat().st_ino == initial_inode
+    assert list(boundary.cloud.iterdir()) == [original]
+    assert not ledger.exists()
+    assert json.loads(upload.read_bytes())["uploaded"] is False
+    sdk = PlanningOpenD()
+    with monkeypatch.context() as tab, pytest.raises(SystemExit) as denied:
+        run_daily_plan(home, sdk, PREOPEN, live, tab)
+    assert denied.value.code == 2 and sdk.calls == sdk.writes == []
+    assert "upload receipt is unavailable" in capsys.readouterr().err
+    assert len(boundary.wakes) == 1
+
+    # A distinct formal revision can advance the sequence even when the earlier
+    # source is known only from the pre-ledger receipt and frozen evidence.
+    prior = root / "reports/_evidence" / DAY / "v02/reader-original.html"
+    prior.write_bytes(original_bytes)
+    prior.chmod(0o600)
+    versioned_edition(root, body=original_bytes)
+    published = delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2
+    )
+    rerun = boundary.cloud / f"{DAY}-v2.html"
+    assert published["uploaded"] and published["path"] == str(rerun)
+    assert rerun.read_bytes() == original_bytes
+    assert original.stat().st_ino == initial_inode
+    assert {p.name for p in boundary.cloud.iterdir()} == {original.name, rerun.name}
+    assert read_delivery(delivery_host, home, "v03", monkeypatch)["path"] == str(rerun)
+    assert len(boundary.wakes) == 2 and sdk.writes == []
+
+
+def test_interrupted_first_reservation_refuses_changed_display_without_new_path(
+    tmp_path, monkeypatch, capsys, delivery_host
+):
+    home = tmp_path.resolve()
+    data, _ = report("ABC")
+    root, live, _ = daily_files(home, data)
+    state = home / ".config/trend-animals/daily-state"
+    upload = state / f"{DAY}.upload.json"
+    planning_fixture = json.loads(upload.read_bytes())
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+
+    def stop_before_link(*args, **kwargs):
+        raise OSError("interrupted before first link")
+
+    with monkeypatch.context() as interruption:
+        interruption.setattr(os, "link", stop_before_link)
+        with pytest.raises(OSError, match="interrupted before first link"):
+            delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
+    assert list(boundary.cloud.iterdir()) == [] and not boundary.wakes
+
+    # Supply the original isolated tab fixture to produce a valid changed
+    # display while the first reservation still has no proven target.
+    private_input(state, upload.name, planning_fixture)
+    sdk = PlanningOpenD()
+    with monkeypatch.context() as tab:
+        assert run_daily_plan(home, sdk, PREOPEN, live, tab) == 0
+    capsys.readouterr()
+    at = PREOPEN + timedelta(seconds=1)
+    record_test_holdings(home, sdk, live, monkeypatch, "v02", "0.025", at)
+    capsys.readouterr()
+    reader = root / "reports" / f"{DAY}.html"
+    assert b"0.025 BTC" in report_content(reader.read_bytes())[1]
+
+    with pytest.raises(ValueError, match="cannot prove current report destination"):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+    assert not read_delivery(delivery_host, home, "v02", monkeypatch)["uploaded"]
+    assert not list(boundary.cloud.iterdir())
+    ledger = json.loads((state / f"{DAY}.deliveries.json").read_bytes())
+    assert [entry["basename"] for entry in ledger["entries"]] == [f"{DAY}.html"]
+    assert not boundary.wakes and not sdk.writes
+
+
+def test_interrupted_holdings_refresh_keeps_version_and_verifies_upload(
+    tmp_path, monkeypatch, capsys, delivery_host
+):
+    import multiprocessing
+
+    home = tmp_path.resolve()
+    root, live, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    at = PREOPEN + timedelta(seconds=121)
+    initial = delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp()
+    )
+    target = Path(initial["path"])
+    initial_bytes = target.read_bytes()
+    sdk = PlanningOpenD()
+    with monkeypatch.context() as tab:
+        assert run_daily_plan(home, sdk, PREOPEN, live, tab) == 0
+    plan = json.loads(capsys.readouterr().out)
+    record_test_holdings(home, sdk, live, monkeypatch, "v02", "0.025", at)
+    capsys.readouterr()
+    reader = root / "reports" / f"{DAY}.html"
+    new_bytes = reader.read_bytes()
+    assert b"0.025 BTC" in report_content(new_bytes)[1]
+    assert report_content(new_bytes)[0] == report_content(initial_bytes)[0]
+
+    sync = sys.modules["daily_sync"]
+    exchange = sync.exchange_files
+
+    def crash_after_exchange(*args):
+        exchange(*args)
+        os._exit(23)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(sync, "exchange_files", crash_after_exchange)
+        process = multiprocessing.get_context("fork").Process(
+            target=delivery_host.host_sync_once,
+            args=(home, DAY, NATIVE_LAUNCH, at.timestamp()),
+        )
+        process.start()
+        try:
+            process.join(15)
+            assert process.exitcode == 23, "host did not reach the exchange boundary"
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+    assert list(boundary.cloud.iterdir()) == [target]
+    assert target.read_bytes() == new_bytes
+    pending = read_delivery(delivery_host, home, "v02", monkeypatch)
+    assert pending["uploaded"] is False and pending["path"] is None
+    calls = list(sdk.calls)
+    with monkeypatch.context() as tab, pytest.raises(SystemExit) as denied:
+        run_daily_plan(home, sdk, at, live, tab)
+    assert denied.value.code == 2
+    message = capsys.readouterr().err
+    assert "matching host report upload receipt is unavailable" in message
+    assert sdk.calls == calls and sdk.writes == []
+
+    boundary.uploaded = False
+    ok, restored = restarted_versioned_sync(home, at.timestamp())
+    assert ok and not restored["uploaded"] and restored["path"] == str(target)
+    assert list(boundary.cloud.iterdir()) == [target]
+    assert target.read_bytes() == new_bytes
+    assert read_delivery(delivery_host, home, "v02", monkeypatch)["path"] is None
+
+    boundary.uploaded = True
+    at += timedelta(seconds=1)
+    confirmed = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+    assert confirmed["uploaded"] and confirmed["path"] == str(target)
+    assert confirmed["sha256"] == sha256(new_bytes).hexdigest()
+    assert sync.receipt_destination(home, DAY, NATIVE_LAUNCH, confirmed) == target
+    assert len(boundary.wakes) == 1
+    tab_record(home, "assistant", plan["display"], at, phase="final_answer")
+
+    record_test_holdings(home, sdk, live, monkeypatch, "v02", "0.05", at)
+    capsys.readouterr()
+    previous_reader = reader.read_bytes()
+    assert previous_reader != new_bytes
+    # Even a last-moment name replacement must leave the foreign inode intact.
+    retained = home / "retained-owned.html"
+    foreign = home / "foreign.html"
+    foreign.write_bytes(b"concurrent reader-owned bytes")
+    foreign_inode = foreign.stat().st_ino
+
+    with monkeypatch.context() as collided:
+        def replace_during_exchange(*args):
+            collided.setattr(sync, "exchange_files", exchange)
+            target.rename(retained)
+            foreign.rename(target)
+            exchange(*args)
+
+        collided.setattr(sync, "exchange_files", replace_during_exchange)
+        with pytest.raises(ValueError, match="destination changed during report"):
+            delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+    assert target.stat().st_ino == foreign_inode
+    assert target.read_bytes() == b"concurrent reader-owned bytes"
+    assert list(boundary.cloud.iterdir()) == [target]
+    # Put the known host inode back to exercise the next independent race.
+    retained.replace(target)
+
+    new_edition = (
+        b'<html>Later report<section id="simulation"><h2>paper</h2></section></html>'
+    )
+
+    def publish_revision_during_exchange(*args):
+        exchange(*args)
+        assert target.read_bytes() == previous_reader
+        with pytest.raises(BlockingIOError):
+            delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+        versioned_edition(root, body=new_edition)
+
+    with monkeypatch.context() as interleaved:
+        def exchange_once(*args):
+            interleaved.setattr(sync, "exchange_files", exchange)
+            publish_revision_during_exchange(*args)
+
+        interleaved.setattr(sync, "exchange_files", exchange_once)
+        with pytest.raises(ValueError):
+            delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+    assert target.read_bytes() == new_bytes
+    assert list(boundary.cloud.iterdir()) == [target]
+    rerun = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+    latest = boundary.cloud / f"{DAY}-v2.html"
+    assert rerun["uploaded"] and rerun["path"] == str(latest)
+    assert target.read_bytes() == new_bytes and latest.read_bytes() == new_edition
+
+    # The source may still be verified when a shared-file actor replaces the
+    # target after Foundation's positive upload observation.
+    metadata = sync.metadata
+    folder_probes = -1
+
+    def change_after_upload(path):
+        nonlocal folder_probes
+        if path == latest:
+            folder_probes = 0
+        elif path == boundary.cloud and folder_probes >= 0:
+            folder_probes += 1
+            if folder_probes == 2:
+                foreign = home / "foreign"
+                foreign.write_bytes(new_edition)
+                foreign.replace(latest)
+        return metadata(path)
+
+    with monkeypatch.context() as raced:
+        raced.setattr(sync, "metadata", change_after_upload)
+        raced.setattr(delivery_host, "metadata", change_after_upload)
+        with pytest.raises(ValueError):
+            delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+    assert folder_probes >= 2
+    assert {p.name: p.read_bytes() for p in boundary.cloud.iterdir()} == {
+        target.name: new_bytes, latest.name: new_edition,
+    }
+    receipt_path = home / f".config/trend-animals/daily-state/{DAY}.upload.json"
+    assert json.loads(receipt_path.read_bytes())["uploaded"] is False
+    assert not sync.sync_report(home, DAY, "v03", None, NATIVE_LAUNCH)["uploaded"]
+    assert len(boundary.wakes) == 2 and sdk.writes == []
 
 
 @pytest.mark.parametrize(
@@ -6065,15 +6544,13 @@ def test_versioned_report_refuses_foreign_destination(
     home = tmp_path.resolve()
     root, _, boundary = versioned_setup(home, delivery_host, monkeypatch)
     original = boundary.cloud / f"{DAY}.html"
-    # A pre-existing same-content file has no host ownership proof: skip it.
-    old = (root / "reports" / f"{DAY}.html").read_bytes()
-    original.write_bytes(old)
     first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
-    assert first["path"] == str(boundary.cloud / f"{DAY}-v2.html")
+    assert first["path"] == str(original)
+    old = original.read_bytes()
     new, _ = versioned_edition(root)
     boundary.uploaded = False
     delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 1)
-    candidate = boundary.cloud / f"{DAY}-v3.html"
+    candidate = boundary.cloud / f"{DAY}-v2.html"
     assert candidate.read_bytes() == new
     state = home / ".config/trend-animals/daily-state"
     if intrusion in ("same-bytes", "changed-bytes"):
@@ -6185,6 +6662,8 @@ def test_versioned_report_does_not_adopt_untrusted_legacy_receipt(
     first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
     original = boundary.cloud / f"{DAY}.html"
     old = original.read_bytes()
+    original_inode = original.stat().st_ino
+    wakes = list(boundary.wakes)
     state = home / ".config/trend-animals/daily-state"
     (state / f"{DAY}.deliveries.json").unlink()
     for key in ("release", "basename", "path", "last_confirmed_path"):
@@ -6200,13 +6679,14 @@ def test_versioned_report_does_not_adopt_untrusted_legacy_receipt(
         path.write_bytes(b"broken")
     elif invalid == "permissions":
         path.chmod(0o644)
-    ok, result = restarted_versioned_sync(home, PREOPEN.timestamp() + 1)
-    assert ok, result
-    assert result["path"] == str(boundary.cloud / f"{DAY}-v2.html")
-    assert original.read_bytes() == old and Path(result["path"]).read_bytes() == old
-    assert (
-        read_delivery(delivery_host, home, "v02", monkeypatch)["path"] == result["path"]
-    )
+    ok, _ = restarted_versioned_sync(home, PREOPEN.timestamp() + 1)
+    assert not ok
+    assert original.read_bytes() == old and original.stat().st_ino == original_inode
+    assert list(boundary.cloud.iterdir()) == [original]
+    assert not (state / f"{DAY}.deliveries.json").exists()
+    with pytest.raises((OSError, ValueError)):
+        read_delivery(delivery_host, home, "v02", monkeypatch)
+    assert boundary.wakes == wakes
 
 
 def test_versioned_report_serializes_delivery_reservations(
@@ -6251,21 +6731,24 @@ def test_repeated_host_sync_keeps_unchanged_paper_display_stable(
 ):
     home = tmp_path.resolve()
     root, live, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    reader = root / "reports" / f"{DAY}.html"
+    evidence = root / "reports/_evidence" / DAY / "v02"
+    if original_is_display:
+        # Freeze this content before the initial upload and plan. The real
+        # refresh authenticates it even when the two digests are equal.
+        reader.write_text(reader.read_text().replace(
+            "<p>未接入</p>",
+            '\n<p class="positions-note">持仓证据待核</p>\n      ',
+        ))
+        info = json.loads((evidence / "report-verification.json").read_bytes())
+        info["report_sha256"] = sha256(reader.read_bytes()).hexdigest()
+        private_input(evidence, "report-verification.json", info)
     delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
     sdk = PlanningOpenD()
     with monkeypatch.context() as tab:
         assert run_daily_plan(home, sdk, PREOPEN, live, tab) == 0
     plan = json.loads(capsys.readouterr().out)
     tab_record(home, "assistant", plan["display"], PREOPEN, phase="final_answer")
-    reader = root / "reports" / f"{DAY}.html"
-    evidence = root / "reports/_evidence" / DAY / "v02"
-    if original_is_display:
-        # Freeze an original whose simulation section already has the exact
-        # current display. Equality with the source must not bypass authentication.
-        info = json.loads((evidence / "report-verification.json").read_bytes())
-        info["report_sha256"] = sha256(reader.read_bytes()).hexdigest()
-        private_input(evidence, "report-verification.json", info)
-        (evidence / "reader-original.html").write_bytes(reader.read_bytes())
     clock = SimpleNamespace(at=PREOPEN + timedelta(seconds=1))
 
     class HostClock(datetime):
@@ -6275,7 +6758,7 @@ def test_repeated_host_sync_keeps_unchanged_paper_display_stable(
 
     monkeypatch.setattr(sys.modules["daily_paper"], "datetime", HostClock)
     first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, clock.at.timestamp())
-    assert first["uploaded"] is True and Path(first["path"]).name != f"{DAY}.html"
+    assert first["uploaded"] is True and Path(first["path"]).name == f"{DAY}.html"
     assert (
         reader.read_bytes() == (evidence / "reader-original.html").read_bytes()
     ) == original_is_display
@@ -6408,22 +6891,36 @@ def test_unbound_legacy_upload_never_authenticates_replaced_inode(
                 delivery_host.host_sync_once(
                     home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 1
                 )
+    with pytest.raises(ValueError, match="no trusted destination"):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2)
+    before = original.read_bytes()
+    before_inode = original.stat().st_ino
+    assert list(boundary.cloud.glob("*.html")) == [original]
+    assert not (state / f"{DAY}.deliveries.json").exists()
+    assert not boundary.wakes[1:]
+
+    # The previous receipt proves source history only. A genuinely newer
+    # verified revision can now reserve -v2 without adopting the old target.
+    prior = info_path.with_name("reader-original.html")
+    prior.write_bytes(old)
+    prior.chmod(0o600)
+    newer, _ = versioned_edition(root)
     pending = delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2
     )
     assert pending["uploaded"] is False and pending["last_confirmed_path"] is None
     assert pending["path"] == str(boundary.cloud / f"{DAY}-v2.html")
-    before = original.read_bytes()
     history = json.loads((state / f"{DAY}.deliveries.json").read_bytes())
     assert [row["basename"] for row in history["entries"]] == [f"{DAY}-v2.html"]
-    assert read_delivery(delivery_host, home, "v02", monkeypatch)["path"] is None
+    assert read_delivery(delivery_host, home, "v03", monkeypatch)["path"] is None
     assert not boundary.wakes[1:]
     boundary.uploaded = True
     ok, success = restarted_versioned_sync(home, PREOPEN.timestamp() + 2)
     assert ok and success["uploaded"] is True and success["path"] == pending["path"]
     ok, replay = restarted_versioned_sync(home, PREOPEN.timestamp() + 2)
     assert ok and replay["path"] == success["path"]
-    assert original.read_bytes() == before
+    assert original.read_bytes() == before and original.stat().st_ino == before_inode
+    assert Path(success["path"]).read_bytes() == newer
     assert len(list(boundary.cloud.glob("*.html"))) == 2
     archived = json.loads((state / f"{DAY}.legacy-upload.json").read_bytes())
     assert archived == legacy  # historical record retained, never upgraded to ownership
