@@ -110,6 +110,216 @@ PAPER_REASONS = {
 }
 PAPER_CODE = re.compile(r"[A-Z0-9][A-Z0-9_.-]{0,39}", re.IGNORECASE | re.ASCII)
 PAPER_PLACEHOLDER = '        <p class="positions-note">未接入</p>'
+KELLY_PLACEHOLDER = '<p class="positions-note">未接入</p>'
+LEGACY_KELLY_PLACEHOLDER = "<div><dt>模拟盘</dt><dd>未接入</dd></div>"
+_KELLY_STYLE_OPEN = """<style>
+#kelly .kelly-label{color:var(--muted);font-size:.8rem;margin-block:.3rem .8rem}
+#kelly .kelly-scroll{max-inline-size:100%;overflow-x:auto;
+  overscroll-behavior-x:contain;background:var(--paper);
+  border-block:1px solid var(--rule)}
+#kelly table{border-collapse:collapse;inline-size:100%;white-space:nowrap;
+  font-size:.875rem;font-variant-numeric:tabular-nums}
+#kelly th,#kelly td{padding:.65rem .8rem;text-align:end;
+  border-block-end:1px solid var(--soft-rule)}
+#kelly th{color:var(--muted);font-size:.8rem;font-weight:650}
+#kelly th:first-child,#kelly td:first-child{text-align:start}
+"""
+_KELLY_LEGACY_STYLE_OPEN = _KELLY_STYLE_OPEN + """\
+#kelly tbody tr:last-child :is(th,td){border-block-end:0}
+#kelly .kelly-note{color:var(--muted);font-size:.8rem;margin-block:.65rem 1rem}
+"""
+_KELLY_STYLE_CLOSE = """\
+#kelly .kelly-stats .kelly-meta{max-inline-size:13rem;white-space:normal}
+#kelly .kelly-scroll:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+</style>"""
+# Preserve the exact stylesheet used by previously verified display manifests.
+_KELLY_STYLE_V1 = _KELLY_LEGACY_STYLE_OPEN + """\
+#kelly details{border-block-start:1px solid var(--rule)}
+#kelly summary{cursor:pointer;min-block-size:44px;padding:.65rem .3rem;font-size:.88rem;
+  font-weight:650;overflow-wrap:anywhere}
+#kelly .kelly-meta{font-size:.8rem;padding:.3rem .5rem .8rem;overflow-wrap:anywhere}
+#kelly .kelly-meta p{margin-block:.25rem}
+#kelly .kelly-stats tbody th{color:inherit;font-weight:400;vertical-align:top}
+#kelly .kelly-stats tbody td{vertical-align:top}
+""" + _KELLY_STYLE_CLOSE
+_KELLY_STYLE_V2 = _KELLY_LEGACY_STYLE_OPEN + """\
+#kelly .kelly-stats tbody th{color:inherit;font:inherit;padding:0}
+#kelly .kelly-class summary{cursor:pointer;min-block-size:43px;padding:.65rem .8rem;
+  align-content:center;list-style:none;overflow-wrap:anywhere;position:relative}
+#kelly .kelly-class summary::-webkit-details-marker{display:none}
+#kelly .kelly-class summary::before{content:"";position:absolute;
+  inset-inline-start:.25rem;inset-block-start:50%;transform:translateY(-50%);
+  border-block:.22em solid transparent;border-inline-start:.32em solid currentColor}
+#kelly .kelly-class[open] summary::before{transform:translateY(-50%) rotate(90deg)}
+#kelly .kelly-class summary:focus-visible{outline-offset:-2px}
+#kelly .kelly-meta{font-size:.8rem;padding:.3rem .8rem .8rem;overflow-wrap:anywhere}
+#kelly .kelly-meta p{margin-block:.25rem}
+""" + _KELLY_STYLE_CLOSE
+_KELLY_STYLE_V3 = _KELLY_STYLE_OPEN + """\
+#kelly .kelly-note{color:var(--muted);font-size:.8rem;margin-block:.65rem 1rem}
+#kelly .kelly-group-row > th{color:inherit;font:inherit;padding:0}
+#kelly .kelly-group-row > :is(th,td){vertical-align:middle}
+#kelly .kelly-class summary{cursor:pointer;min-block-size:43px;padding:.65rem .8rem
+  .65rem 1.5rem;display:flex;align-items:center;list-style:none;position:relative}
+#kelly .kelly-class summary::-webkit-details-marker{display:none}
+#kelly .kelly-class summary::before{content:"";position:absolute;
+  inset-inline-start:.7rem;inset-block-start:50%;transform:translateY(-50%);
+  border-block:.22em solid transparent;border-inline-start:.32em solid currentColor}
+#kelly .kelly-class[open] summary::before{transform:translateY(-50%) rotate(90deg)}
+#kelly :is(.kelly-class summary,.kelly-scroll):focus-visible{
+  outline:2px solid #285e4e;outline-offset:-2px}
+#kelly .kelly-order-row{display:none}
+#kelly tbody:has(> .kelly-group-row details[open]) > .kelly-order-row{display:table-row}
+#kelly .kelly-group-row:has(details[open]) > :is(th,td){
+  border-block-end-color:var(--rule)}
+#kelly .kelly-order-row > td{padding:0;text-align:start;white-space:normal;
+  background:#f3f2e9}
+#kelly .kelly-stats > tbody:last-child > .kelly-order-row > td{border-block-end:0}
+#kelly .kelly-order-detail{max-inline-size:calc(100vw - 2rem);
+  margin:.6rem 0 .7rem 1.45rem;padding:.05rem .85rem .05rem .75rem;
+  border-inline-start:2px solid #9daca0;overflow-wrap:anywhere}
+#kelly .kelly-order-detail p{margin:0}
+#kelly .kelly-detail-label{font-size:.75rem;font-weight:600;color:var(--muted)}
+#kelly .kelly-order-asset,#kelly .kelly-order-facts{display:flex;
+  align-items:baseline;flex-wrap:wrap}
+#kelly .kelly-order-asset{gap:.7rem;padding-block:.12rem}
+#kelly .kelly-order-asset strong{font-size:.9rem}
+#kelly :is(.kelly-order-status,.kelly-order-facts,.kelly-order-empty){
+  font-size:.8rem;color:var(--muted)}
+#kelly .kelly-order-facts{gap:.12rem 0}
+#kelly .kelly-order-facts span:not(:last-child)::after{content:"·";padding:0 .5rem}
+#kelly .kelly-order-empty{display:flex;gap:.65rem}
+@media(max-width:600px){#kelly .kelly-order-detail{
+  max-inline-size:calc(100vw - 60px);margin-inline-start:1.25rem}}
+</style>"""
+KELLY_TABLE_STYLES = {1: _KELLY_STYLE_V1, 2: _KELLY_STYLE_V2, 3: _KELLY_STYLE_V3}
+KELLY_COLUMNS = (
+    "资产大类", "确认轮次", "有效收益", "胜率", "平均收益率", "盈亏比", "Kelly",
+)
+KELLY_NOTE = (
+    '确认轮次含零收益；有效收益须有正且已知的收益基数。'
+    '盈亏比为正收益率均值与负收益率绝对值均值之比；Kelly 仅用有效且非零收益。'
+    '单边或无样本显示 —。部分平仓及费用未确认轮次不计入统计。'
+)
+
+
+
+def _kelly_matches(kelly, report_day, revision):
+    return (
+        kelly is not None
+        and kelly["date"] == report_day
+        and kelly["revision"] == revision
+    )
+
+
+def _kelly_trades(kelly):
+    trades = {}
+    for row in kelly["trades"]:
+        trades.setdefault(row["group"], []).append(row)
+    return trades
+
+
+def _kelly_trade(row, *, order_detail=False):
+    title = f'{row["name"]}（{row["code"]}）'
+    unit = {"stock": "股", "etf": "股", "future": "手"}.get(row["product"], "")
+    price = row["price"]
+    if row["currency"] == "CNY":
+        price = "¥" + price
+    else:
+        price += " " + row["currency"]
+    if order_detail:
+        return (
+            f'<p class="kelly-order-asset"><strong>{escape(title)}</strong>'
+            '<span class="kelly-order-status">未结算</span></p>'
+            f'<p class="kelly-order-facts"><span>{PAPER_STATES[row["state"]]}</span>'
+            f'<span>{row["quantity"]} {unit}</span><span>均价 {escape(price)}</span>'
+            f'<span>来源 {escape(row["date"])} {escape(row["revision"])}</span></p>'
+        )
+    return (
+        f'<p><strong>{escape(title)}</strong> · 未结算<br>'
+        f'{PAPER_STATES[row["state"]]} · {row["quantity"]} {unit} · '
+        f'{escape(price)}<br>'
+        f'{escape(row["date"])} {escape(row["revision"])}</p>'
+    )
+
+
+def render_legacy_kelly(kelly, report_day, revision):
+    """Reproduce prior display manifests for digest verification only."""
+    if not _kelly_matches(kelly, report_day, revision):
+        return LEGACY_KELLY_PLACEHOLDER
+    trades = _kelly_trades(kelly)
+    count = kelly["complete_samples"]
+    complete = str(count) if count is not None else "—"
+    parts = [
+        "<div><dt>模拟盘</dt><dd>",
+        f'<p class="positions-note">完整样本：{complete} · 胜率：— · Kelly：—</p>',
+    ]
+    for group in kelly["groups"]:
+        parts.append(f'<details class="kelly-class"><summary>{escape(group)}</summary>')
+        parts.extend(_kelly_trade(row) for row in trades.get(group, []))
+        if group not in trades:
+            parts.append('<p class="positions-note">—</p>')
+        parts.append("</details>")
+    return "\n".join([*parts, "</dd></div>"])
+
+
+def _kelly_group_rows(index, group, metrics, trades):
+    detail = "".join(_kelly_trade(row, order_detail=True) for row in trades)
+    label = '<p class="kelly-detail-label">模拟单明细</p>'
+    if not detail:
+        label = (
+            '<p class="kelly-order-empty"><span class="kelly-detail-label">'
+            '模拟单明细</span><span>—</span></p>'
+        )
+    return (
+        f'<tbody><tr class="kelly-group-row"><th scope="row" id="kelly-group-{index}">'
+        f'<details class="kelly-class"><summary aria-controls="kelly-orders-{index}">'
+        f'{escape(group)}</summary></details></th>{metrics}</tr>'
+        f'<tr class="kelly-order-row" id="kelly-orders-{index}">'
+        f'<td colspan="7" headers="kelly-group-{index}">'
+        f'<div class="kelly-order-detail">{label}{detail}</div></td></tr></tbody>'
+    )
+
+
+def render_kelly(kelly, report_day, revision, *, table_version=3):
+    if not _kelly_matches(kelly, report_day, revision):
+        return KELLY_PLACEHOLDER
+    label = f"模拟盘 · 日报 {report_day} {revision}"
+    board_date, board_version = kelly.get("board_date"), kelly.get("board_version")
+    board = " ".join(dict.fromkeys(filter(None, (board_date, board_version))))
+    if board:
+        label += f" · 母榜 {board}"
+    trades = _kelly_trades(kelly)
+    parts = [
+        KELLY_TABLE_STYLES[table_version],
+        f'<p class="kelly-label">{escape(label)}</p>',
+        '<div class="kelly-scroll" tabindex="0" role="region" '
+        'aria-label="资产大类统计，可横向滚动"><table class="kelly-stats"><thead><tr>',
+        "".join(f'<th scope="col">{column}</th>' for column in KELLY_COLUMNS),
+        "</tr></thead>",
+    ]
+    if table_version < 3:
+        parts.append("<tbody>")
+    for index, group in enumerate(kelly["groups"], start=1):
+        values = kelly.get("metrics", {}).get(group, ("—",) * 6)
+        metrics = "".join(f"<td>{escape(str(value))}</td>" for value in values)
+        orders = trades.get(group, [])
+        if table_version == 3:
+            parts.append(_kelly_group_rows(index, group, metrics, orders))
+            continue
+        details = "".join(_kelly_trade(row) for row in orders)
+        parts.extend((
+            f'<tr><th scope="row"><details class="kelly-class">'
+            f'<summary>{escape(group)}</summary><div class="kelly-meta">',
+            details or "<p>—</p>",
+            "</div></details></th>",
+            metrics,
+            "</tr>",
+        ))
+    if table_version < 3:
+        parts.append("</tbody>")
+    parts.append(f'</table></div><p class="kelly-note">{KELLY_NOTE}</p>')
+    return "".join(parts)
 
 
 def reason_label(reason):

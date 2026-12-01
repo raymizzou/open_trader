@@ -1,6 +1,7 @@
 """Retain the daily report's selection evidence before verifying its publication."""
 
 import os
+import re
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -21,6 +22,28 @@ from .paper_evidence import (
     day,
     instant,
 )
+
+_KELLY_ID = re.compile(
+    r"""<[a-z][\w:-]*(?=[\s/>])[^<>]*\s+id\s*=\s*"""
+    r"""(?:"kelly"|'kelly'|kelly(?=[\s/>]))""",
+    re.I,
+)
+_KELLY_SECTION = re.compile(
+    r'(?P<opening><section id="kelly"(?=[\s>])[^<>]*>)'
+    r'(?P<body>(?:(?!</?section\b).)*)</section>',
+    re.S,
+)
+_KELLY_SLOT = re.compile(
+    r'<div><dt>模拟盘</dt><dd>(?:(?!</?d[dt]\b).)*</dd></div>'
+    r'(?:<!-- paper-kelly -->)?',
+    re.S,
+)
+_KELLY_LABEL = re.compile(r'<dt\b[^>]*>\s*模拟盘\s*</dt>', re.I)
+_KELLY_HEADING = re.compile(r'\s*<h2\b[^<>]*>[^<>]+</h2>')
+KELLY_PRESENTATION = "kelly-table-v3"
+_KELLY_TABLE_VERSIONS = {
+    "kelly-table-v1": 1, "kelly-table-v2": 2, KELLY_PRESENTATION: 3,
+}
 
 
 def normalize_field_sources(selection, report_day):
@@ -163,60 +186,179 @@ def atomic_private(path, raw):
             temporary.unlink(missing_ok=True)
 
 
-def display_bytes(original, paper, report_day, revision, *, favorite_heat=None):
-    import re
-
-    pattern = r'(<section id="simulation"[^>]*>\s*<h2[^>]*>.*?</h2>).*?(</section>)'
-    result, count = re.subn(
-        pattern,
-        lambda match: match[1]
-        + "\n"
-        + simulation_section(paper, report_day, revision, favorite_heat)
-        + "\n      "
-        + match[2],
-        original.decode("utf-8"),
-        count=1,
+def _kelly_section(reader):
+    # Keep character offsets for splicing the original reader.
+    markup = re.sub(
+        r'<!--(?! paper-kelly -->).*?(?:-->|\Z)',
+        lambda comment: " " * len(comment[0]),
+        reader,
         flags=re.S,
     )
-    if count != 1:
-        raise ValueError("daily reader simulation section unavailable")
+    declarations = list(_KELLY_ID.finditer(markup))
+    if (
+        not declarations
+        and '<!-- paper-kelly -->' not in markup
+        and 'class="kelly-class"' not in markup
+    ):
+        return markup, None
+    if (
+        len(declarations) == 1
+        and (section := _KELLY_SECTION.search(markup))
+        and len(re.findall(r'\s+id\s*=', section["opening"], re.I)) == 1
+    ):
+        return markup, section
+    raise ValueError("daily reader Kelly section unavailable")
+
+
+def kelly_display_slot(reader):
+    """Locate the one supported historical slot when verifying its display."""
+    markup, section = _kelly_section(reader)
+    if section is None:
+        return None
+    start, end = section.span("body")
+    slots = list(_KELLY_SLOT.finditer(markup, start, end))
+    labels = list(_KELLY_LABEL.finditer(markup, start, end))
+    if len(slots) == len(labels) == 1:
+        return slots[0]
+    raise ValueError("daily reader Kelly section unavailable")
+
+
+def _present_reader(reader, report_day, revision, kelly, *, table_version):
+    from .paper_public import (
+        KELLY_NOTE,
+        KELLY_PLACEHOLDER,
+        KELLY_TABLE_STYLES,
+        render_kelly,
+    )
+
+    content = render_kelly(
+        kelly, report_day, revision, table_version=table_version,
+    )
+    markup, section = _kelly_section(reader)
+    if section is not None:
+        start, end = section.span("body")
+        heading = _KELLY_HEADING.match(markup, start, end)
+        if heading is None:
+            raise ValueError("daily reader Kelly section unavailable")
+        start = heading.end()
+        body = reader[start:end].strip()
+        if body != KELLY_PLACEHOLDER and not (
+            body.startswith(tuple(KELLY_TABLE_STYLES.values()))
+            and body.count('<table class="kelly-stats">') == 1
+            and body.count("</table>") == 1
+            and body.endswith(f'<p class="kelly-note">{KELLY_NOTE}</p>')
+        ):
+            kelly_display_slot(reader)
+        reader = reader[:start] + f"\n        {content}\n      " + reader[end:]
+    elif '<main id="report"' in reader and reader.count("</main>") == 1:
+        reader = reader.replace(
+            '</main>',
+            '<section id="kelly" class="record" aria-labelledby="kelly-title">'
+            '<h2 id="kelly-title" class="section-title">当前凯利胜率</h2>'
+            f"\n        {content}\n      </section>\n    </main>",
+            1,
+        )
+        if '<a href="#kelly">' not in reader:
+            reader, count = re.subn(
+                r'(<nav\b[^<>]*class="contents"[^<>]*>(?:(?!</nav>).)*)</nav>',
+                r'\1<a href="#kelly">凯利胜率</a></nav>',
+                reader, count=1, flags=re.S,
+            )
+            if not count:
+                raise ValueError("daily reader navigation unavailable")
+    reader = re.sub(r'[ \t]*<a href="#live">实盘</a>\n?', "", reader)
+    reader = re.sub(
+        r'[ \t]*<section id="live"[^<>]*>(?:(?!</?section\b).)*</section>\n*',
+        "", reader, flags=re.S,
+    )
+    if re.search(
+        r"""\s(?:id|href|aria-labelledby)\s*=\s*["'](?:live|#live|live-title)["']""",
+        reader,
+    ):
+        raise ValueError("daily reader live section is unavailable for migration")
+    return re.sub(
+        r'^ *\.(?:reserved|kelly-values)\b[^{}]*\{[^{}]*\}\n'
+        r'|^ */\* Simulated Kelly disclosures \*/[\s\S]*?'
+        r'/\* End simulated Kelly disclosures \*/\n',
+        "", reader, flags=re.M,
+    )
+
+
+def display_bytes(
+    original, paper, report_day, revision, *, favorite_heat=None,
+    with_kelly=False, kelly=None, presentation=None,
+):
+    result = original.decode("utf-8")
+    if paper is not None:
+        heading = r'(<section id="simulation"[^>]*>\s*<h2[^>]*>.*?</h2>)'
+        result, count = re.subn(
+            heading + r'.*?(</section>)',
+            lambda match: match[1]
+            + "\n"
+            + simulation_section(paper, report_day, revision, favorite_heat)
+            + "\n      "
+            + match[2],
+            result,
+            count=1,
+            flags=re.S,
+        )
+        if count != 1:
+            raise ValueError("daily reader simulation section unavailable")
+    if isinstance(presentation, str) and presentation in _KELLY_TABLE_VERSIONS:
+        result = _present_reader(
+            result, report_day, revision, kelly,
+            table_version=_KELLY_TABLE_VERSIONS[presentation],
+        )
+    elif with_kelly:
+        from .paper_public import render_legacy_kelly
+
+        slot = kelly_display_slot(result)
+        if slot is None:
+            raise ValueError("daily reader Kelly section unavailable")
+        result = (
+            result[:slot.start()]
+            + render_legacy_kelly(kelly, report_day, revision)
+            + result[slot.end():]
+        )
     return result.encode("utf-8")
 
 
 def stored_status(root, report_day, now, info=None):
+    from .kelly_paper_source import has_position_history, read_execution
     from .paper_entry import PaperEntry
-    from .paper_store import transaction
 
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
     if not database.exists():
         return None
-    with transaction(database) as store:
+    with read_execution(database) as (store, schema):
         row = store.execute(
             "SELECT body FROM plans JOIN current_plan ON plans.id=current_plan.id "
             "WHERE current_plan.report_day=?",
             (report_day,),
         ).fetchone()
-    if row is None:
-        return None
-    plan = strict_json(row["body"])
-    if info is not None and plan["report_version"] != info["revision"]:
-        return None
-    if info is not None and (
-        plan["date"] != report_day
-        or plan["report_hash"]
-        != sha256(
-            (info["projection_sha256"] + info["selection_sha256"]).encode()
-        ).hexdigest()
-    ):
-        raise ValueError("daily display evidence binding does not match")
-    scope = {
-        "owner": plan["owner"],
-        "id": plan["session"],
-        "date": report_day,
-        "kind": "scheduled",
-    }
-    broker = type("ReadOnly", (), {"environment": "SIMULATE"})()
-    return PaperEntry(database, broker, scope).status(now=now)
+        if row is None:
+            return None
+        plan = strict_json(row["body"])
+        if info is not None and plan["report_version"] != info["revision"]:
+            return None
+        if info is not None and (
+            plan["date"] != report_day
+            or plan["report_hash"]
+            != sha256(
+                (info["projection_sha256"] + info["selection_sha256"]).encode()
+            ).hexdigest()
+        ):
+            raise ValueError("daily display evidence binding does not match")
+        scope = {
+            "owner": plan["owner"],
+            "id": plan["session"],
+            "date": report_day,
+            "kind": "scheduled",
+        }
+        broker = type("ReadOnly", (), {"environment": "SIMULATE"})()
+        return PaperEntry(database, broker, scope).read_status(
+            store, now, has_position_history=has_position_history(schema),
+        )
 
 
 def read_favorite_display(directory, info):
@@ -236,11 +378,15 @@ def read_favorite_display(directory, info):
     return {tuple(key.split("|")): value for key, value in document["heat"].items()}
 
 
-def verified_display(root, info):
+def verified_display(root, info, *, manifest=None):
     """Recompute the display from immutable source and current durable paper state."""
+    from .kelly_paper_source import frozen_report
+    from .kelly_report import report_kelly
+
     report_day, revision = info["report_date"], info["revision"]
     evidence = root / "reports/_evidence" / report_day / revision
-    manifest = read_json(evidence / "paper-display.json")
+    if manifest is None:
+        manifest = read_json(evidence / "paper-display.json")
     original = private_bytes(evidence / "reader-original.html")
     if (
         sha256(original).hexdigest() != info["report_sha256"]
@@ -251,13 +397,31 @@ def verified_display(root, info):
         or instant(manifest.get("as_of")) is None
     ):
         raise ValueError("daily display source binding does not match")
-    paper = stored_status(root, report_day, instant(manifest["as_of"]), info)
-    if paper is None or paper["report_version"] != revision:
+    as_of = instant(manifest["as_of"])
+    paper = stored_status(root, report_day, as_of, info)
+    with_kelly = manifest.get("kelly") is True
+    presentation = manifest.get("presentation")
+    if presentation is not None and (
+        not isinstance(presentation, str) or presentation not in _KELLY_TABLE_VERSIONS
+    ):
+        raise ValueError("daily display presentation is unavailable")
+    kelly = None
+    if with_kelly:
+        source = frozen_report(root, report_day, revision, info["source"]["commit"])
+        if source.info != info:
+            raise ValueError("daily display source binding does not match")
+        kelly = report_kelly(root, evidence, source, as_of)
+    if paper is None and not with_kelly and presentation is None:
         raise ValueError("daily display state does not match")
     expected = display_bytes(
         original, paper, report_day, revision,
         favorite_heat=read_favorite_display(evidence, info),
+        with_kelly=with_kelly, kelly=kelly, presentation=presentation,
     )
+    if presentation in _KELLY_TABLE_VERSIONS and with_kelly != (
+        b'<table class="kelly-stats">' in expected
+    ):
+        raise ValueError("daily display state does not match")
     if sha256(expected).hexdigest() != manifest.get("display_sha256"):
         raise ValueError("daily display state does not match")
     return expected
@@ -267,34 +431,47 @@ def refresh_report(root, report_day, release, now):
     """Update only the display; preserve every original report evidence byte."""
     import fcntl
 
+    from .kelly_paper_source import FrozenReport
+    from .kelly_report import report_kelly
     from .paper_authority import latest_report
 
     lock_path = root / "reports/_evidence/.paper-entry/display.lock"
+    if not lock_path.parent.is_dir():
+        return None
     with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        _, _, info = latest_report(root, report_day, release, source_only=True)
+        source = FrozenReport(
+            *latest_report(root, report_day, release, source_only=True)
+        )
+        info = source.info
         paper = stored_status(root, report_day, now, info)
-        if paper is None or paper["report_version"] != info["revision"]:
-            return None
         reader = root / "reports" / f"{report_day}.html"
         evidence = root / "reports/_evidence" / report_day / info["revision"]
+        kelly = report_kelly(root, evidence, source, now)
         original_path = evidence / "reader-original.html"
-        if not original_path.exists():
-            original = private_bytes(reader)
-            if sha256(original).hexdigest() != info["report_sha256"]:
-                raise ValueError("daily report artifact digest does not match")
-            with NamedTemporaryFile(dir=evidence, prefix=".original-") as stream:
-                stream.write(original)
-                stream.flush()
-                os.fsync(stream.fileno())
-                os.link(stream.name, original_path)
-        original = private_bytes(original_path)
+        previous = None
+        try:
+            previous = read_json(evidence / "paper-display.json")
+        except (OSError, ValueError):
+            pass
+        archived = original_path.exists()
+        original = private_bytes(original_path if archived else reader)
         if sha256(original).hexdigest() != info["report_sha256"]:
             raise ValueError("daily report artifact digest does not match")
         output = display_bytes(
             original, paper, report_day, info["revision"],
             favorite_heat=read_favorite_display(evidence, info),
+            kelly=kelly,
+            presentation=KELLY_PRESENTATION,
         )
+        if paper is None and output == original and previous is None:
+            return None
+        if not archived:
+            with NamedTemporaryFile(dir=evidence, prefix=".original-") as stream:
+                stream.write(original)
+                stream.flush()
+                os.fsync(stream.fileno())
+                os.link(stream.name, original_path)
         manifest = {
             "report_date": report_day,
             "revision": info["revision"],
@@ -302,13 +479,15 @@ def refresh_report(root, report_day, release, now):
             "source_sha256": info["report_sha256"],
             "display_sha256": sha256(output).hexdigest(),
             "as_of": now.isoformat(),
+            "presentation": KELLY_PRESENTATION,
         }
+        if b'<table class="kelly-stats">' in output:
+            manifest["kelly"] = True
         # Preserve authenticated evidence when this evaluation changes nothing.
         # Validate even when the reader equals the frozen original: source-only
         # verification intentionally does not authenticate a display manifest.
         try:
-            previous = read_json(evidence / "paper-display.json")
-            evaluated_at = instant(previous.get("as_of"))
+            evaluated_at = instant(previous.get("as_of")) if previous else None
             if (
                 evaluated_at is not None
                 and evaluated_at <= now

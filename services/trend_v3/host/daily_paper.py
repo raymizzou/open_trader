@@ -40,10 +40,7 @@ def display_digest(root, day, revision, verification, body):
 
 
 def refresh_display(root, day):
-    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
-    if database.exists():
-        return refresh_report(root, day, PIN, datetime.now(UTC))
-    return None
+    return refresh_report(root, day, PIN, datetime.now(UTC))
 
 
 def continuing(root, day, now):

@@ -3,12 +3,12 @@
 import os
 import sqlite3
 import stat
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
-from .paper_authority import latest_report, strict_json
+from .paper_authority import latest_report, require_private_dir, strict_json
 from .paper_entry import PaperEntry, fingerprint, late_deadline, late_trade_date
 from .paper_evidence import (
     board_seat_verified,
@@ -49,6 +49,10 @@ _LEGACY_SCHEMA = frozenset(
         "retries",
     }
 )
+
+
+def has_position_history(schema):
+    return schema in (_CURRENT_SCHEMA, _HOLDINGS_SCHEMA)
 
 
 @dataclass(frozen=True)
@@ -110,8 +114,10 @@ class ExecutionSnapshot:
     dispatches: dict
 
 
-def execution_snapshot(path: Path, report: FrozenReport):
+@contextmanager
+def read_execution(path: Path):
     path = path.absolute()
+    require_private_dir(path.parent)
     _private_database(path)
     for suffix in ("-journal", "-wal", "-shm"):
         try:
@@ -128,66 +134,75 @@ def execution_snapshot(path: Path, report: FrozenReport):
         }
         if schemas not in (_CURRENT_SCHEMA, _HOLDINGS_SCHEMA, _LEGACY_SCHEMA):
             raise ValueError("expected the canonical paper execution schema")
-        plans = {}
-        for row in db.execute(
-            "SELECT * FROM plans WHERE report_day = ?", (report.info["report_date"],)
-        ):
-            body = strict_json(row["body"])
-            if (
-                body["id"] != row["id"]
-                or body["date"] != row["report_day"]
-                or (
-                    fingerprint(
-                        {
-                            k: v
-                            for k, v in body.items()
-                            if k not in {"id", "content_hash"}
-                        }
-                    )
-                    != body["content_hash"]
-                )
-            ):
-                raise ValueError("invalid paper plan identity")
-            if report.matches(body):
-                plans[row["id"]] = body | {"created": row["created"]}
-        attempts = []
-        orders = {}
-        order_plans = {}
-        for row in db.execute("SELECT * FROM attempts"):
-            if row["plan"] in plans:
-                attempts.append(dict(row))
-            if row["order_id"]:
-                if row["plan"] not in order_plans:
-                    (body,) = db.execute(
-                        "SELECT body FROM plans WHERE id=?", (row["plan"],)
-                    ).fetchone()
-                    order_plans[row["plan"]] = {
-                        line["item"]: line["account_identity"]
-                        for line in strict_json(body)["lines"]
+        yield db, schemas
+
+
+def execution_snapshot(path: Path, report: FrozenReport):
+    with read_execution(path) as (db, schemas):
+        return report_execution(db, schemas, report)
+
+
+def report_execution(db, schemas, report):
+    plans = {}
+    for row in db.execute(
+        "SELECT * FROM plans WHERE report_day = ?", (report.info["report_date"],)
+    ):
+        body = strict_json(row["body"])
+        if (
+            body["id"] != row["id"]
+            or body["date"] != row["report_day"]
+            or (
+                fingerprint(
+                    {
+                        k: v
+                        for k, v in body.items()
+                        if k not in {"id", "content_hash"}
                     }
-                key = (order_plans[row["plan"]][row["item"]], row["order_id"])
-                orders.setdefault(key, []).append(row["token"])
-        approvals = {
-            (row["plan"], row["item"]): dict(row)
-            for row in db.execute("SELECT * FROM approvals")
-            if row["plan"] in plans
+                )
+                != body["content_hash"]
+            )
+        ):
+            raise ValueError("invalid paper plan identity")
+        if report.matches(body):
+            plans[row["id"]] = body | {"created": row["created"]}
+    attempts = []
+    orders = {}
+    order_plans = {}
+    for row in db.execute("SELECT * FROM attempts"):
+        if row["plan"] in plans:
+            attempts.append(dict(row))
+        if row["order_id"]:
+            if row["plan"] not in order_plans:
+                (body,) = db.execute(
+                    "SELECT body FROM plans WHERE id=?", (row["plan"],)
+                ).fetchone()
+                order_plans[row["plan"]] = {
+                    line["item"]: line["account_identity"]
+                    for line in strict_json(body)["lines"]
+                }
+            key = (order_plans[row["plan"]][row["item"]], row["order_id"])
+            orders.setdefault(key, []).append(row["token"])
+    approvals = {
+        (row["plan"], row["item"]): dict(row)
+        for row in db.execute("SELECT * FROM approvals")
+        if row["plan"] in plans
+    }
+    retries = {
+        row["token"]: dict(row) for row in db.execute("SELECT * FROM retries")
+    }
+    replies = [
+        (row["plan"], row["event_id"], strict_json(row["body"]))
+        for row in db.execute("SELECT * FROM replies")
+        if row["plan"] in plans
+    ]
+    dispatches = (
+        {
+            row["token"]: dict(row)
+            for row in db.execute("SELECT * FROM attempt_dispatches")
         }
-        retries = {
-            row["token"]: dict(row) for row in db.execute("SELECT * FROM retries")
-        }
-        replies = [
-            (row["plan"], row["event_id"], strict_json(row["body"]))
-            for row in db.execute("SELECT * FROM replies")
-            if row["plan"] in plans
-        ]
-        dispatches = (
-            {
-                row["token"]: dict(row)
-                for row in db.execute("SELECT * FROM attempt_dispatches")
-            }
-            if schemas == _CURRENT_SCHEMA
-            else {}
-        )
+        if schemas == _CURRENT_SCHEMA
+        else {}
+    )
     return ExecutionSnapshot(
         plans, attempts, approvals, retries, replies, orders, dispatches
     )

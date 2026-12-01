@@ -17,14 +17,16 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 
-def load_report(path, *, parse_float=float):
+def load_report(path, *, parse_float=float, raw=None):
     """Reconcile owned recorded events from fixed revision siblings, offline only.
 
     Standalone/historical projections remain valid inputs. Source strings are
     identifiers, never filesystem paths to open.
     """
     path = Path(path)
-    report = json.loads(path.read_text(encoding="utf-8"), parse_float=parse_float)
+    if raw is None:
+        raw = path.read_bytes()
+    report = json.loads(raw, parse_float=parse_float)
     for direction in ("long", "short"):
         for group in report.get(direction, []):
             for section in ("direct", "searchable", "related"):

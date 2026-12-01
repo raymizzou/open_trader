@@ -48,7 +48,7 @@ The caller owns calendar decisions and all other opening conditions.
   entry points. Show the report date once in the heading and only overall status plus the next check or confirmation time in the header. Keep pending information on its affected class or card.
 - Use the selected revision's [V1 report renderer](.agents/skills/trend-v3-daily-report/render_report.py)
   for scheduled, manual, offline, and revision work. The dated masthead links
-  to the short, long, live, simulation, and Kelly sections in that order.
+  to the short, long, simulation, and Kelly sections in that order.
   For threshold-v1 reports, keep every verified class with strength ≤20
   (short) or ≥80 (long), including zero and boundary values, checked against
   an independently frozen complete financial-assets board. Legacy reports
@@ -84,7 +84,14 @@ The caller owns calendar decisions and all other opening conditions.
   Lookup-only cards mask both strengths; invalid dates or identity resolution
   must never restore stale quotes, strengths, events or watch eligibility. Keep
   both
-  direction panels when evidence is missing. The live reserved block and both Kelly values retain `未接入`.
+  direction panels when evidence is missing. Remove the live navigation link,
+  holdings block and Kelly placeholder from the reader. Match the accepted
+  full-width seven-column Kelly table for simulation. Show every class from the
+  edition's complete verified financial-assets board. The class in the first
+  cell opens directly and starts closed. Keep verified open trades with their
+  original date and revision. Compute metrics by class from settled rounds and
+  costs effective through the authenticated display instant. Use `—` for
+  unavailable metrics and `未接入` when the board lacks complete verification.
   The simulation section also retains that placeholder for old reports and
   reports without verified paper-entry status. The official scheduled tab can
   display the current redacted output of the same-version
