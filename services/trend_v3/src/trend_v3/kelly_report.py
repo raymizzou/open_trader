@@ -467,12 +467,14 @@ def offline_kelly(path, report_day, revision, input_sha256):
 
 def offline_verified_reader(path, report_day, revision, input_sha256):
     """Read the full grouped reader and project Kelly through the host formatter."""
-    from .paper_report import display_bytes
+    from .paper_report import display_bytes, kelly_display_slot
 
     captured = _offline_report(path, report_day, revision, input_sha256)
     if captured is None:
         raise ValueError("verified full reader is unavailable")
     root, report, as_of, reader = captured
+    if kelly_display_slot(reader.decode("utf-8")) is None:
+        return reader
     kelly = report_kelly(root, path.parent, report, as_of)
     if kelly is None and b'class="kelly-class"' not in reader:
         return reader

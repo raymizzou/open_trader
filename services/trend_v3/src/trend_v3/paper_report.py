@@ -1,6 +1,7 @@
 """Retain the daily report's selection evidence before verifying its publication."""
 
 import os
+import re
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -21,6 +22,23 @@ from .paper_evidence import (
     day,
     instant,
 )
+
+_KELLY_ID = re.compile(
+    r"""<[a-z][\w:-]*(?=[\s/>])[^<>]*\s+id\s*=\s*"""
+    r"""(?:"kelly"|'kelly'|kelly(?=[\s/>]))""",
+    re.I,
+)
+_KELLY_SECTION = re.compile(
+    r'(?P<opening><section id="kelly"(?=[\s>])[^<>]*>)'
+    r'(?P<body>(?:(?!</?section\b).)*)</section>',
+    re.S,
+)
+_KELLY_SLOT = re.compile(
+    r'<div><dt>模拟盘</dt><dd>(?:(?!</?d[dt]\b).)*</dd></div>'
+    r'(?:<!-- paper-kelly -->)?',
+    re.S,
+)
+_KELLY_LABEL = re.compile(r'<dt\b[^>]*>\s*模拟盘\s*</dt>', re.I)
 
 
 def normalize_field_sources(selection, report_day):
@@ -163,12 +181,39 @@ def atomic_private(path, raw):
             temporary.unlink(missing_ok=True)
 
 
+def kelly_display_slot(reader):
+    """Locate the one supported Kelly slot, or recognize an older reader."""
+    # Keep character offsets for splicing the original reader.
+    markup = re.sub(
+        r'<!--(?! paper-kelly -->).*?(?:-->|\Z)',
+        lambda comment: " " * len(comment[0]),
+        reader,
+        flags=re.S,
+    )
+    declarations = list(_KELLY_ID.finditer(markup))
+    if (
+        not declarations
+        and '<!-- paper-kelly -->' not in markup
+        and 'class="kelly-class"' not in markup
+    ):
+        return None
+    if (
+        len(declarations) == 1
+        and (section := _KELLY_SECTION.search(markup))
+        and len(re.findall(r'\s+id\s*=', section["opening"], re.I)) == 1
+    ):
+        start, end = section.span("body")
+        slots = list(_KELLY_SLOT.finditer(markup, start, end))
+        labels = list(_KELLY_LABEL.finditer(markup, start, end))
+        if len(slots) == len(labels) == 1:
+            return slots[0]
+    raise ValueError("daily reader Kelly section unavailable")
+
+
 def display_bytes(
     original, paper, report_day, revision, *, favorite_heat=None,
     with_kelly=False, kelly=None,
 ):
-    import re
-
     result = original.decode("utf-8")
     if paper is not None:
         heading = r'(<section id="simulation"[^>]*>\s*<h2[^>]*>.*?</h2>)'
@@ -188,16 +233,14 @@ def display_bytes(
     if with_kelly:
         from .paper_public import render_kelly
 
-        result, count = re.subn(
-            r'(<section id="kelly"[^>]*>(?:(?!</section>).)*?)'
-            r'<div><dt>模拟盘</dt><dd>.*?</dd></div>(?:<!-- paper-kelly -->)?',
-            lambda match: match[1] + render_kelly(kelly, report_day, revision),
-            result,
-            count=1,
-            flags=re.S,
-        )
-        if count != 1:
+        slot = kelly_display_slot(result)
+        if slot is None:
             raise ValueError("daily reader Kelly section unavailable")
+        result = (
+            result[:slot.start()]
+            + render_kelly(kelly, report_day, revision)
+            + result[slot.end():]
+        )
     return result.encode("utf-8")
 
 
@@ -323,24 +366,27 @@ def refresh_report(root, report_day, release, now):
             previous = read_json(evidence / "paper-display.json")
         except (OSError, ValueError):
             pass
-        with_kelly = kelly is not None or (
+        wants_kelly = kelly is not None or (
             previous is not None and previous.get("kelly") is True
+        )
+        if paper is None and not wants_kelly:
+            return None
+        archived = original_path.exists()
+        original = private_bytes(original_path if archived else reader)
+        if sha256(original).hexdigest() != info["report_sha256"]:
+            raise ValueError("daily report artifact digest does not match")
+        slot = kelly_display_slot(original.decode("utf-8"))
+        with_kelly = slot is not None and (
+            wants_kelly or b'class="kelly-class"' in original
         )
         if paper is None and not with_kelly:
             return None
-        if not original_path.exists():
-            original = private_bytes(reader)
-            if sha256(original).hexdigest() != info["report_sha256"]:
-                raise ValueError("daily report artifact digest does not match")
+        if not archived:
             with NamedTemporaryFile(dir=evidence, prefix=".original-") as stream:
                 stream.write(original)
                 stream.flush()
                 os.fsync(stream.fileno())
                 os.link(stream.name, original_path)
-        original = private_bytes(original_path)
-        if sha256(original).hexdigest() != info["report_sha256"]:
-            raise ValueError("daily report artifact digest does not match")
-        with_kelly |= b'class="kelly-class"' in original
         output = display_bytes(
             original, paper, report_day, info["revision"],
             favorite_heat=read_favorite_display(evidence, info),

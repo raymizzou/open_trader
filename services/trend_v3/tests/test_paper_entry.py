@@ -4970,6 +4970,66 @@ def test_report_kelly_refresh_reuses_verified_open_trade(
     assert reader.read_bytes() == verified_display(root, info) == frozen
 
 
+@pytest.mark.parametrize("target", [
+    "absent", "malformed", "commented-slot", "duplicate", "two-sections", "two-ids",
+])
+def test_report_kelly_validates_target_in_frozen_reader(
+    tmp_path, monkeypatch, capsys, target,
+):
+    from test_daily_report_layout import RENDERER
+
+    from trend_v3.paper_report import refresh_report, verified_display
+
+    root, edition, reader, cutoff, _, _, _, _ = kelly_report_capture(
+        tmp_path, monkeypatch, capsys,
+    )
+    day = cutoff.date().isoformat()
+    legacy, opening, section = reader.read_text().partition('<section id="kelly">')
+    slot = "<div><dt>模拟盘</dt><dd>未接入</dd></div>"
+    assert opening and section.count(slot) == 1
+    body = {
+        "absent": legacy,
+        "malformed": legacy + opening + section.replace("</dd>", ""),
+        "commented-slot": legacy + opening + section.replace(slot, f"<!-- {slot} -->"),
+        "duplicate": legacy + opening + section.replace(slot, slot + slot),
+        "two-sections": legacy + (opening + section) * 2,
+        "two-ids": legacy + '<section id="kelly" id="other">' + section,
+    }[target]
+    reader.write_text(body)
+    path = edition / "report-verification.json"
+    digest = sha256(reader.read_bytes()).hexdigest()
+    info = json.loads(path.read_bytes()) | {"report_sha256": digest}
+    private_input(edition, path.name, info)
+
+    output = tmp_path / "checked-reader.html"
+    command = [
+        sys.executable, str(RENDERER), str(edition / "reader-projection.json"),
+        str(output), "--report-revision", "v01", "--verified-reader",
+    ]
+    if target == "absent":
+        assert refresh_report(root, day, RELEASE, cutoff) is None
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        assert output.read_text() == legacy
+        (edition / "reader-original.html").write_bytes(reader.read_bytes())
+        (edition / "reader-original.html").chmod(0o600)
+        with pytest.raises(ValueError, match="daily reader Kelly section"):
+            verified_display(root, info, manifest={
+                "report_date": day, "revision": "v01", "source": info["source"],
+                "source_sha256": digest, "display_sha256": digest,
+                "as_of": cutoff.isoformat(), "kelly": True,
+            })
+    else:
+        with pytest.raises(ValueError, match="daily reader Kelly section"):
+            refresh_report(root, day, RELEASE, cutoff)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 2
+        assert "daily reader Kelly section" in result.stderr
+        assert not output.exists()
+    assert reader.read_text() == body
+    assert not (edition / "paper-display.json").exists()
+
+
 class BridgeOpenD(PlanningOpenD):
     def __init__(self, *, halted=None):
         super().__init__(market="CN", lot=100)
