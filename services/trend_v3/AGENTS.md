@@ -59,8 +59,11 @@ The caller owns calendar decisions and all other opening conditions.
   placement. Never infer membership or an exact match from legacy
   list placement, class identity, or a missing strength/date.
   Show the verified direction seat and board strength with the class. Show both
-  global and same-asset-category strengths side by side on every
-  instrument card, preserving source precision and zero. Select both fields for
+  global and same-asset-category strengths on ordinary cards, preserving source
+  precision and zero. In the scheduled favorites step, use the final openable
+  instruments and verified nonzero positions. Show their two independently
+  verified heat fields. In holdings, place them beneath the symbol in the
+  existing first column. Select both underlying strength fields for
   every exact platform match, independently of opening signals or comparison
   groups. Reuse each verified applicable-version cache field separately and merge
   missing fields into authorized requests under the shared ledger rules. A

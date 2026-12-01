@@ -662,7 +662,9 @@ def produce(report, selection, info, evidence_root, broker, now, *, allow_late=F
         "coverage_gaps": [],
         "daily_evidence_hash": digest,
     }
-    observations = retained_bridge(report, selection, info, evidence_root)
+    observations = retained_bridge(
+        report, selection, info, evidence_root, for_paper=True
+    )
     if observations is not None:
         if now < instant(info["cutoff"]):
             raise ValueError("daily observation evidence unverified")
@@ -869,12 +871,15 @@ def bridge_coverage_gap(report, observations):
     return None
 
 
-def retained_bridge(report, selection, info, root):
+def retained_bridge(report, selection, info, root, *, for_paper=False):
     """Recheck the raw sources before using the frozen decision."""
     try:
         rows = bridge_observations(report, selection, info)
         if rows is None:
             return None
+        cutoff = instant(info["cutoff"])
+        if for_paper and cutoff.astimezone(TAIPEI).date() != day(report["date"]):
+            raise ValueError("daily observation evidence unverified")
         checked = {}
         originals, documents = {}, {}
         for row in rows:

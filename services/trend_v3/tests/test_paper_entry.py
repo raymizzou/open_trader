@@ -6662,3 +6662,34 @@ def test_private_staging_refuses_cross_volume_without_copy_fallback(
         original.name: old
     }
     assert not list(state.glob("*.stage"))
+
+
+def test_previous_evening_display_does_not_authorize_order(
+    tmp_path, monkeypatch, capsys
+):
+    from trend_v3.paper_authority import latest_report
+
+    root, live, now, revision, selection = frozen_bridge(
+        tmp_path, [("600001.SH", "CN", "qualified")]
+    )
+    cutoff = f"{DATA_DAY}T19:11:55+08:00"
+    projection_path = revision / "reader-projection.json"
+    projection = json.loads(projection_path.read_bytes()) | {"cutoff": cutoff}
+    source = private_input(revision, projection_path.name, projection)
+    digest = sha256(source.read_bytes()).hexdigest()
+    binding = {"projection_sha256": digest, "cutoff": cutoff}
+    selection.update(binding)
+    selection["daily_bridge"].update(binding)
+    info_path = revision / "report-verification.json"
+    info = json.loads(info_path.read_bytes()) | binding
+    private_input(revision, info_path.name, info)
+    update_selection(revision, selection)
+
+    # It remains a valid reader revision, including its one verified signal.
+    _, frozen, _ = latest_report(root, DAY, RELEASE)
+    assert frozen["daily_bridge"]["observations"][0]["state"] == "qualified"
+    sdk = BridgeOpenD()
+    with pytest.raises(SystemExit, match="2"):
+        run_daily_plan(tmp_path, sdk, now, live, monkeypatch)
+    assert "daily observation evidence unverified" in capsys.readouterr().err
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []

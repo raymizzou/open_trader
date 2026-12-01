@@ -116,7 +116,7 @@ def reason_label(reason):
     return PAPER_REASONS.get(reason) if isinstance(reason, str) else None
 
 
-def render_simulation(paper, report_day, report_revision):
+def render_simulation(paper, report_day, report_revision, *, favorite_heat=None):
     if (
         not isinstance(report_revision, str)
         or not re.fullmatch(r"v[0-9]{2,}", report_revision)
@@ -129,7 +129,9 @@ def render_simulation(paper, report_day, report_revision):
     ):
         return PAPER_PLACEHOLDER
     if "holdings" in paper:
-        return render_holdings(paper["holdings"], report_day, report_revision)
+        return render_holdings(
+            paper["holdings"], report_day, report_revision, favorite_heat=favorite_heat
+        )
     rows = []
     for record in paper["results"] + paper["skipped"]:
         if not isinstance(record, dict):
@@ -260,7 +262,7 @@ def holding_number(value):
         return None
 
 
-def render_holdings(holdings, report_day, revision):
+def render_holdings(holdings, report_day, revision, *, favorite_heat=None):
     if (
         not isinstance(holdings, dict)
         or holdings.get("schema") != "trend-v3-paper-holdings.v1"
@@ -349,9 +351,21 @@ def render_holdings(holdings, report_day, revision):
             label = {"HK": "香港期货", "US": "美国期货", "JP": "日本期货"}.get(
                 market, label + "期货"
             )
+        symbol = escape(code.split(".", 1)[-1])
+        if favorite_heat is not None and qty is not None:
+            from trend_v3.favorite_heat import HEAT_LABELS, display_values
+
+            readings = display_values(row, favorite_heat, holding=True)
+            if readings is None:
+                readings = ("待核", "待核")
+            text = " · ".join(
+                f"{label} {value}"
+                for label, value in zip(HEAT_LABELS, readings, strict=True)
+            )
+            symbol += "<br><small>" + escape(text) + "</small>"
         groups.setdefault(label, []).append(
             "<tr><td>"
-            + escape(code.split(".", 1)[-1])
+            + symbol
             + "</td><td>"
             + escape(quantity)
             + "</td><td>"

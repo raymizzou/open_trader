@@ -1,5 +1,6 @@
 """Private durable paper plans, replies, and submission attempts."""
 
+import json
 import os
 import sqlite3
 import stat
@@ -119,3 +120,59 @@ def transaction(path):
         connection.commit()
     finally:
         connection.close()
+
+
+def project_holdings(rows, report_day, revision, now):
+    """Project the latest durable position at or before the given instant."""
+    fields = (
+        "code",
+        "market",
+        "product",
+        "currency",
+        "quantity",
+        "average_entry",
+        "unrealized_pnl",
+    )
+    latest = {}
+    for row in rows:
+        body = json.loads(row["body"])
+        at = instant(body["as_of"])
+        if at <= now and (
+            row["identity"] not in latest
+            or at >= instant(latest[row["identity"]]["as_of"])
+        ):
+            latest[row["identity"]] = body
+    values = list(latest.values())
+    return {
+        "schema": "trend-v3-paper-holdings.v1",
+        "date": report_day,
+        "report_version": revision,
+        "verified_flat": bool(values)
+        and all(row.get("quantity") == "0" for row in values),
+        "positions": [
+            {field: row.get(field) for field in fields}
+            for row in values
+            if row.get("quantity") != "0"
+        ],
+    }
+
+
+def retained_holdings(root, report_day, revision, cutoff):
+    """Read the verified position observations as of the report cutoff."""
+    path = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    require_private_dir(path.parent)
+    if (
+        path.resolve() != path or not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_mode & 0o077
+    ):
+        raise PermissionError("paper state must be owned by the caller and private")
+    connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)
+    with closing(connection) as db:
+        db.row_factory = sqlite3.Row
+        return project_holdings(
+            db.execute("SELECT * FROM position_history"), report_day, revision, cutoff
+        )
