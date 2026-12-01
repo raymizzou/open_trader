@@ -19,6 +19,7 @@ from daily_sync import (
     PIN,
     VersionedCopy,
     delivery_history,
+    directory,
     folder_identity,
     latest_report,
     metadata,
@@ -27,6 +28,7 @@ from daily_sync import (
     reserve_delivery,
     retain_legacy_receipt,
     save_history,
+    target_matches,
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -108,6 +110,15 @@ def host_sync_once(home, day, launch, now=None):
                 }
             )
             entry = reserve_delivery(home, folder, history, binding)
+
+            def invalidate_receipt():
+                atomic_json(
+                    state / f"{day}.upload.json",
+                    dict(day=day, launch=launch, uploaded=False),
+                )
+                with directory(state) as fd:
+                    os.fsync(fd)
+
             result = retry_sync(
                 VersionedCopy(
                     source,
@@ -118,11 +129,13 @@ def host_sync_once(home, day, launch, now=None):
                     lambda: save_history(home, history),
                     staging_path=state / f"{day}.stage",
                     history=history,
+                    expected=digest,
+                    invalidate_receipt=invalidate_receipt,
                 ),
                 sleep=time.sleep,
             )
-            if not authorize():
-                raise ValueError("report/share changed after upload check")
+            if not authorize() or not target_matches(folder, entry):
+                raise SyncDenied("report/share/destination changed after upload check")
             if result["uploaded"]:
                 entry["status"] = "uploaded"
                 history["last_confirmed"] = entry["basename"]
@@ -165,7 +178,13 @@ def host_sync_once(home, day, launch, now=None):
                     owner = scheduled_launch(home, root, day)
                     if owner["launch"] == launch:
                         check_handoff(
-                            home, root, owner, result, verification, authorize
+                            home,
+                            root,
+                            owner,
+                            result,
+                            verification,
+                            lambda: authorize() and target_matches(folder, entry),
+                            wake=entry.get("holdings_refreshed") is not True,
                         )
                 except (
                     KeyError,

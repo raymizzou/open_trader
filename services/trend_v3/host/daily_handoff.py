@@ -75,8 +75,8 @@ def original_owner(home, root, launch):
     return session, info
 
 
-def check_handoff(home, root, launch, upload, verification, authorize):
-    """Record actual native display independently of upload and wake results."""
+def check_handoff(home, root, launch, upload, verification, authorize, *, wake=True):
+    """Record verified display and optionally request the formal plan handoff."""
     if (
         upload.get("uploaded") is not True
         or "basename" not in upload
@@ -128,7 +128,11 @@ def check_handoff(home, root, launch, upload, verification, authorize):
                     },
                 )
                 return
-        if info["status"]["state"] not in ("idle", "done") or not authorize():
+        if (
+            not wake
+            or info["status"]["state"] not in ("idle", "done")
+            or not authorize()
+        ):
             return
         if stamp - previous.get("requested_at", stamp - 120) < 120:
             return
