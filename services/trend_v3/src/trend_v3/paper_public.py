@@ -110,17 +110,78 @@ PAPER_REASONS = {
 }
 PAPER_CODE = re.compile(r"[A-Z0-9][A-Z0-9_.-]{0,39}", re.IGNORECASE | re.ASCII)
 PAPER_PLACEHOLDER = '        <p class="positions-note">未接入</p>'
-KELLY_PLACEHOLDER = "<div><dt>模拟盘</dt><dd>未接入</dd></div>"
+KELLY_PLACEHOLDER = '<p class="positions-note">未接入</p>'
+LEGACY_KELLY_PLACEHOLDER = "<div><dt>模拟盘</dt><dd>未接入</dd></div>"
+KELLY_STYLE = """<style>
+#kelly .kelly-label{color:var(--muted);font-size:.8rem;margin-block:.3rem .8rem}
+#kelly .kelly-scroll{max-inline-size:100%;overflow-x:auto;
+  overscroll-behavior-x:contain;background:var(--paper);
+  border-block:1px solid var(--rule)}
+#kelly table{border-collapse:collapse;inline-size:100%;white-space:nowrap;
+  font-size:.875rem;font-variant-numeric:tabular-nums}
+#kelly th,#kelly td{padding:.65rem .8rem;text-align:end;
+  border-block-end:1px solid var(--soft-rule)}
+#kelly th{color:var(--muted);font-size:.8rem;font-weight:650}
+#kelly th:first-child,#kelly td:first-child{text-align:start}
+#kelly tbody tr:last-child :is(th,td){border-block-end:0}
+#kelly .kelly-note{color:var(--muted);font-size:.8rem;margin-block:.65rem 1rem}
+#kelly details{border-block-start:1px solid var(--rule)}
+#kelly summary{cursor:pointer;min-block-size:44px;padding:.65rem .3rem;font-size:.88rem;
+  font-weight:650;overflow-wrap:anywhere}
+#kelly .kelly-meta{font-size:.8rem;padding:.3rem .5rem .8rem;overflow-wrap:anywhere}
+#kelly .kelly-meta p{margin-block:.25rem}
+#kelly .kelly-stats tbody th{color:inherit;font-weight:400;vertical-align:top}
+#kelly .kelly-stats tbody td{vertical-align:top}
+#kelly .kelly-stats .kelly-meta{max-inline-size:13rem;white-space:normal}
+#kelly .kelly-scroll:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+</style>"""
+KELLY_COLUMNS = (
+    "资产大类", "确认轮次", "有效收益", "胜率", "平均收益率", "盈亏比", "Kelly",
+)
+KELLY_NOTE = (
+    '确认轮次含零收益；有效收益须有正且已知的收益基数。'
+    '盈亏比为正收益率均值与负收益率绝对值均值之比；Kelly 仅用有效且非零收益。'
+    '单边或无样本显示 —。部分平仓及费用未确认轮次不计入统计。'
+)
 
 
-def render_kelly(kelly, report_day, revision):
-    if (
-        kelly is None or kelly["date"] != report_day or kelly["revision"] != revision
-    ):
-        return KELLY_PLACEHOLDER
+
+def _kelly_matches(kelly, report_day, revision):
+    return (
+        kelly is not None
+        and kelly["date"] == report_day
+        and kelly["revision"] == revision
+    )
+
+
+def _kelly_trades(kelly):
     trades = {}
     for row in kelly["trades"]:
         trades.setdefault(row["group"], []).append(row)
+    return trades
+
+
+def _kelly_trade(row):
+    title = f'{row["name"]}（{row["code"]}）'
+    unit = {"stock": "股", "etf": "股", "future": "手"}.get(row["product"], "")
+    price = row["price"]
+    if row["currency"] == "CNY":
+        price = "¥" + price
+    else:
+        price += " " + row["currency"]
+    return (
+        f'<p><strong>{escape(title)}</strong> · 未结算<br>'
+        f'{PAPER_STATES[row["state"]]} · {row["quantity"]} {unit} · '
+        f'{escape(price)}<br>'
+        f'{escape(row["date"])} {escape(row["revision"])}</p>'
+    )
+
+
+def render_legacy_kelly(kelly, report_day, revision):
+    """Reproduce prior display manifests for digest verification only."""
+    if not _kelly_matches(kelly, report_day, revision):
+        return LEGACY_KELLY_PLACEHOLDER
+    trades = _kelly_trades(kelly)
     count = kelly["complete_samples"]
     complete = str(count) if count is not None else "—"
     parts = [
@@ -129,24 +190,43 @@ def render_kelly(kelly, report_day, revision):
     ]
     for group in kelly["groups"]:
         parts.append(f'<details class="kelly-class"><summary>{escape(group)}</summary>')
-        for row in trades.get(group, []):
-            title = f'{row["name"]}（{row["code"]}）'
-            unit = {"stock": "股", "etf": "股", "future": "手"}.get(row["product"], "")
-            price = row["price"]
-            if row["currency"] == "CNY":
-                price = "¥" + price
-            else:
-                price += " " + row["currency"]
-            parts.append(
-                f'<p><strong>{escape(title)}</strong> · 未结算<br>'
-                f'{PAPER_STATES[row["state"]]} · {row["quantity"]} {unit} · '
-                f'{escape(price)}<br>'
-                f'{escape(row["date"])} {escape(row["revision"])}</p>'
-            )
+        parts.extend(_kelly_trade(row) for row in trades.get(group, []))
         if group not in trades:
             parts.append('<p class="positions-note">—</p>')
         parts.append("</details>")
     return "\n".join([*parts, "</dd></div>"])
+
+
+def render_kelly(kelly, report_day, revision):
+    if not _kelly_matches(kelly, report_day, revision):
+        return KELLY_PLACEHOLDER
+    label = f"模拟盘 · 日报 {report_day} {revision}"
+    board_date, board_version = kelly.get("board_date"), kelly.get("board_version")
+    board = " ".join(dict.fromkeys(filter(None, (board_date, board_version))))
+    if board:
+        label += f" · 母榜 {board}"
+    trades = _kelly_trades(kelly)
+    parts = [
+        KELLY_STYLE,
+        f'<p class="kelly-label">{escape(label)}</p>',
+        '<div class="kelly-scroll" tabindex="0" role="region" '
+        'aria-label="资产大类统计，可横向滚动"><table class="kelly-stats"><thead><tr>',
+        "".join(f'<th scope="col">{column}</th>' for column in KELLY_COLUMNS),
+        "</tr></thead><tbody>",
+    ]
+    for group in kelly["groups"]:
+        values = kelly.get("metrics", {}).get(group, ("—",) * 6)
+        details = "".join(_kelly_trade(row) for row in trades.get(group, []))
+        parts.extend((
+            f'<tr><th scope="row"><details class="kelly-class">'
+            f'<summary>{escape(group)}</summary><div class="kelly-meta">',
+            details or "<p>—</p>",
+            "</div></details></th>",
+            "".join(f"<td>{escape(str(value))}</td>" for value in values),
+            "</tr>",
+        ))
+    parts.append(f'</tbody></table></div><p class="kelly-note">{KELLY_NOTE}</p>')
+    return "".join(parts)
 
 
 def reason_label(reason):

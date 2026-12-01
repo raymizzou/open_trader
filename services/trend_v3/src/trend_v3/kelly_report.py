@@ -3,6 +3,7 @@
 import sqlite3
 from collections import defaultdict
 from contextlib import ExitStack
+from decimal import Decimal, localcontext
 from hashlib import sha256
 
 from .kelly_ledger import KellyLedger
@@ -363,6 +364,75 @@ def _settled_count(ledger, report, groups, as_of):
     return count
 
 
+def _group_metrics(rounds):
+    """The accepted mock's statistics for confirmed rounds in a single class."""
+    valid = [net / base for net, base in rounds if base is not None and base > 0]
+    wins = [value for value in valid if value > 0]
+    losses = [-value for value in valid if value < 0]
+    payoff = None
+    kelly = None
+    if wins and losses:
+        payoff = (sum(wins) / len(wins)) / (sum(losses) / len(losses))
+        chance = Decimal(len(wins)) / (len(wins) + len(losses))
+        kelly = chance - (1 - chance) / payoff
+    return (
+        len(rounds),
+        len(valid),
+        f"{Decimal(sum(net > 0 for net, _ in rounds)) / len(rounds):.2%}"
+        if rounds else "—",
+        f"{sum(valid) / len(valid):.2%}" if valid else "—",
+        format(payoff, ".5f").rstrip("0").rstrip(".") if payoff is not None else "—",
+        format(kelly, ".5f").rstrip("0").rstrip(".") if kelly is not None else "—",
+    )
+
+
+def _scoped_metrics(ledger, report, groups, as_of):
+    if ledger is None:
+        return {}
+    confirmed = {group: [] for group in groups}
+    unverified = set()
+    rounds = ledger.execute(
+        """SELECT r.round_id, r.source_group, r.closed_at, r.net_pnl, r.return_base,
+                  MIN(e.occurred_at) AS settled_at
+        FROM rounds AS r LEFT JOIN trade_events AS e
+            ON e.round_id=r.round_id AND e.event_type='settle'
+        WHERE r.environment='SIMULATE' AND r.report_ref=? AND r.net_pnl IS NOT NULL
+        GROUP BY r.round_id""",
+        (report.ref,),
+    )
+    with localcontext(prec=64):
+        for row in rounds:
+            group = row["source_group"]
+            if group not in confirmed:
+                continue
+            closed, settled = instant(row["closed_at"]), instant(row["settled_at"])
+            net, base = decimal(row["net_pnl"]), decimal(row["return_base"])
+            if closed is None or settled is None or settled < closed or net is None:
+                unverified.add(group)
+                continue
+            if settled > as_of:
+                continue
+            adjustments = ledger.execute(
+                """SELECT occurred_at, cash_adjustment FROM trade_events
+                   WHERE round_id=? AND event_type='adjustment'""",
+                (row["round_id"],),
+            )
+            # The durable net includes later adjustments to this closed round.
+            # For a historical report, remove amounts outside its verified cutoff.
+            for event_at, amount in adjustments:
+                at, cash = instant(event_at), decimal(amount)
+                if at is None or cash is None:
+                    unverified.add(group)
+                    break
+                if at > as_of:
+                    net -= cash
+            confirmed[group].append((net, base))
+        return {
+            group: _group_metrics(rows)
+            for group, rows in confirmed.items() if group not in unverified
+        }
+
+
 def report_kelly(root, directory, report, as_of):
     """Return only allowlisted facts from the selected report and read-only store."""
     cutoff = instant(report.info.get("cutoff"))
@@ -380,7 +450,7 @@ def report_kelly(root, directory, report, as_of):
         return None
     if not groups:
         return None
-    samples, trades = None, []
+    samples, trades, metrics = None, [], {}
     path = root / "kelly-paper/paper-kelly.sqlite"
     with ExitStack() as stack:
         try:
@@ -390,6 +460,7 @@ def report_kelly(root, directory, report, as_of):
             if ledger is not None:
                 require_formal_ledger(ledger)
             samples = _settled_count(ledger, report, groups, as_of)
+            metrics = _scoped_metrics(ledger, report, groups, as_of)
             trades = _open_trades(root, as_of, groups, ledger)
         except _UNVERIFIED:
             pass
@@ -399,6 +470,9 @@ def report_kelly(root, directory, report, as_of):
         "groups": groups,
         "trades": trades,
         "complete_samples": samples,
+        "metrics": metrics,
+        "board_date": report.projection.get("board_date"),
+        "board_version": report.projection.get("board_version"),
     }
 
 
@@ -467,17 +541,14 @@ def offline_kelly(path, report_day, revision, input_sha256):
 
 def offline_verified_reader(path, report_day, revision, input_sha256):
     """Read the full grouped reader and project Kelly through the host formatter."""
-    from .paper_report import display_bytes, kelly_display_slot
+    from .paper_report import KELLY_PRESENTATION, display_bytes
 
     captured = _offline_report(path, report_day, revision, input_sha256)
     if captured is None:
         raise ValueError("verified full reader is unavailable")
     root, report, as_of, reader = captured
-    if kelly_display_slot(reader.decode("utf-8")) is None:
-        return reader
     kelly = report_kelly(root, path.parent, report, as_of)
-    if kelly is None and b'class="kelly-class"' not in reader:
-        return reader
     return display_bytes(
-        reader, None, report_day, revision, with_kelly=True, kelly=kelly,
+        reader, None, report_day, revision,
+        kelly=kelly, presentation=KELLY_PRESENTATION,
     )

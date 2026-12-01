@@ -214,11 +214,6 @@
       padding-block: .65rem;
       border-block-start: 2px solid var(--ink);
     }
-    .reserved {
-      min-block-size: 4.5rem;
-      border-block: 1px solid var(--soft-rule);
-      background: var(--paper);
-    }
     .positions-note {
       margin-block: 0 .65rem;
       color: var(--muted);
@@ -244,34 +239,6 @@
     .position .direction-label, .pnl { font-weight: 720; }
     .position .short-label, .pnl.loss { color: var(--short); }
     .position .long-label, .pnl.gain { color: var(--long); }
-    .kelly-values {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      border-block: 1px solid var(--rule);
-      background: var(--paper);
-    }
-    .kelly-values > div { padding: .65rem .85rem .85rem; }
-    .kelly-values > div + div { border-inline-start: 1px solid var(--rule); }
-    .kelly-values dt { font-weight: 650; font-size: .88rem; }
-    .kelly-values dd { min-block-size: 1.7rem; }
-    /* Simulated Kelly disclosures */
-    .kelly-class { border-block-start: 1px solid var(--rule); }
-    .kelly-class summary {
-      min-block-size: 44px;
-      padding-block: .65rem;
-      padding-inline: .3rem;
-      cursor: pointer;
-      overflow-wrap: anywhere;
-    }
-    .kelly-class p { margin: 0 .3rem .65rem; overflow-wrap: anywhere; }
-    @media (max-width: 460px) {
-      .kelly-values:has(.kelly-class) { grid-template-columns: 1fr; }
-      .kelly-values:has(.kelly-class) > div + div {
-        border-inline-start: 0;
-        border-block-start: 1px solid var(--rule);
-      }
-    }
-    /* End simulated Kelly disclosures */
 
     @media (min-width: 46rem) {
       .sheet { inline-size: min(calc(100% - 4rem), 70rem); }
@@ -358,7 +325,6 @@
       <nav class="contents" aria-label="报告目录">
         <a href="#short">做空</a>
         <a href="#long">做多</a>
-        <a href="#live">实盘</a>
         <a href="#simulation">模拟盘</a>
         <a href="#kelly">凯利胜率</a>
       </nav>
@@ -381,11 +347,6 @@ ${long_rows}
         </section>
       </div>
 
-      <section id="live" class="record" aria-labelledby="live-title">
-        <h2 id="live-title" class="section-title">当前实盘持仓</h2>
-        <div class="reserved"><p class="positions-note">未接入</p></div>
-      </section>
-
       <section id="simulation" class="record" aria-labelledby="simulation-title">
         <h2 id="simulation-title" class="section-title">模拟盘持仓情况</h2>
         <p class="positions-note">未接入</p><!-- paper-entry -->
@@ -393,10 +354,7 @@ ${long_rows}
 
       <section id="kelly" class="record" aria-labelledby="kelly-title">
         <h2 id="kelly-title" class="section-title">当前凯利胜率</h2>
-        <dl class="kelly-values">
-          <div><dt>实盘</dt><dd>未接入</dd></div>
-          <div><dt>模拟盘</dt><dd>未接入</dd></div><!-- paper-kelly -->
-        </dl>
+        <p class="positions-note">未接入</p><!-- paper-kelly -->
       </section>
     </main>
   </div>

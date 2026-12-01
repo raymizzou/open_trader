@@ -15,24 +15,17 @@ TEMPLATE = SKILL / "assets/report.html"
 RENDERER = SKILL / "render_report.py"
 
 # Capture the approved reference independently of the shipping template.
-APPROVED_CSS = "9b44c32b63ec8de7d5b34462fa256a77a149b661c48b3485c54e142dd80030ae"
-APPROVED_SHELL = "6387569e7dff66bef16ce2aed1b459e9f0433a59c0b87c4a3dd3d2bab87081ab"
+APPROVED_CSS = "aaee8d0856a3badc4d3ae4e619c986f929504bbb65491d205844ad6dda963f3b"
+APPROVED_SHELL = "244c52b06936dfb53562008bf5b2a983d8156afb4b0965e2a488c14b78ed83eb"
 APPROVED_CLASS_ROW = "b215fe8afb44d74c144d7d11fc04a4993b04567c786a98ed622d724ffa4af523"
 FORMAL_RECORDS = {
-    "live": (
-        '<h2 id="live-title" class="section-title">当前实盘持仓</h2>',
-        '<div class="reserved"><p class="positions-note">未接入</p></div>',
-    ),
     "simulation": (
         '<h2 id="simulation-title" class="section-title">模拟盘持仓情况</h2>',
         '<p class="positions-note">未接入</p>',
     ),
     "kelly": (
         '<h2 id="kelly-title" class="section-title">当前凯利胜率</h2>',
-        '<dl class="kelly-values">',
-        "<div><dt>实盘</dt><dd>未接入</dd></div>",
-        "<div><dt>模拟盘</dt><dd>未接入</dd></div>",
-        "</dl>",
+        '<p class="positions-note">未接入</p>',
     ),
 }
 
@@ -89,7 +82,8 @@ def assert_formal_records(html):
         body = re.search(rf'<section id="{section}"[^>]*>(.*?)</section>', html, re.S)
         assert body is not None, section
         assert tuple(line.strip() for line in body[1].strip().splitlines()) == expected
-    assert html.count("未接入") == 4
+    assert_no_live_ui(html)
+    assert html.count("未接入") == 2
 
 
 def class_row_digest(row):
@@ -178,15 +172,9 @@ def test_renders_approved_shell_across_dates(tmp_path):
     # no executable renderer in that revision.
     template = TEMPLATE.read_text(encoding="utf-8")
     assert digest(stylesheet(template)) == APPROVED_CSS
-    unchanged_css = re.sub(
-        r"    /\* Simulated Kelly disclosures \*/.*?"
-        r"/\* End simulated Kelly disclosures \*/\n",
-        "",
-        stylesheet(template).split("/* Approved reader cards:")[0],
-        flags=re.S,
-    ) + "\n  "
+    unchanged_css = stylesheet(template).split("/* Approved reader cards:")[0] + "\n  "
     assert digest(unchanged_css) == (
-        "ed5b22e5391d937e99574300ff08c2c939f04489540cb2cda1956419add69d52"
+        "9d7508bf43e41dd431990c43fd9a86d60fd4ac9583ef96979061308d821fb4d5"
     )
     assert shell_digest(template) == APPROVED_SHELL
 
@@ -264,7 +252,6 @@ def test_renders_approved_shell_across_dates(tmp_path):
         assert re.findall(r'<a href="#([^"]+)"', rendered) == [
             "short",
             "long",
-            "live",
             "simulation",
             "kelly",
         ]
@@ -3036,12 +3023,194 @@ def test_verified_paper_status_is_current_and_redacted(tmp_path):
     assert "600003.SH · 已跳过 · 委托状态待核，需对账" in simulation
     hidden = ("private-id", "private-order", "<script>")
     assert all(value not in html for value in hidden)
-    assert html.count("未接入") == 3
+    assert html.count("未接入") == 1
+    assert_no_live_ui(html)
 
     report["paper_entry"]["date"] = "2039-12-31"
     assert_formal_records(
         render(tmp_path, report, "paper-stale", report_revision="v02")
     )
+
+
+def render_kelly_capture(tmp_path, edition, name, *, verified_reader=False):
+    output = tmp_path / f"{name}.html"
+    args = ["--verified-reader"] if verified_reader else []
+    result = subprocess.run(
+        [sys.executable, str(RENDERER), str(edition / "reader-projection.json"),
+         str(output), "--report-revision", "v01", *args],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    return output.read_text()
+
+
+def assert_no_live_ui(html):
+    assert all(value not in html for value in (
+        "实盘", 'id="live"', "#live", "live-title", "kelly-values", ".reserved",
+        'class="reserved"',
+    ))
+
+
+def test_kelly_matches_accepted_mock_table(tmp_path, monkeypatch, capsys):
+    from test_paper_entry import kelly_report_capture
+
+    _, edition, _, _, _, _, _, _ = kelly_report_capture(
+        tmp_path, monkeypatch, capsys,
+    )
+    html = render_kelly_capture(tmp_path, edition, "mock-table")
+    kelly = html.split('<section id="kelly"', 1)[1].split("</section>", 1)[0]
+    assert re.findall(r'<th scope="col">([^<]+)</th>', kelly) == [
+        "资产大类", "确认轮次", "有效收益", "胜率", "平均收益率", "盈亏比", "Kelly",
+    ]
+    assert kelly.count("<table") == 1
+    assert 'tabindex="0" role="region" aria-label="资产大类统计，可横向滚动"' in kelly
+    assert re.findall(r'<tr><th scope="row"><details[^>]*><summary>([^<]+)', kelly) == [
+        "合成制造类", "Verified board group", "Empty class",
+    ]
+    assert re.findall(r"<details[^>]*>", kelly) == ['<details class="kelly-class">'] * 3
+    assert all(rule in kelly for rule in (
+        "inline-size:100%", "overflow-x:auto", "font-variant-numeric:tabular-nums",
+        "padding:.65rem .8rem", "text-align:end", "min-block-size:44px",
+    ))
+    assert "未结算" in kelly and "确认轮次含零收益" in kelly
+    assert_no_live_ui(html)
+
+
+@pytest.mark.parametrize("legacy_kelly", ["absent", "placeholder", "prior-display"])
+def test_verified_historical_reader_uses_current_kelly_table(
+    tmp_path, monkeypatch, capsys, legacy_kelly,
+):
+    from datetime import timedelta
+
+    from test_paper_entry import RELEASE, kelly_report_capture, private_input
+
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+    from trend_v3.paper_report import display_bytes, refresh_report, verified_display
+
+    root, edition, reader, cutoff, _, _, _, _ = kelly_report_capture(
+        tmp_path, monkeypatch, capsys, minute=30,
+    )
+    report_day = cutoff.date().isoformat()
+    preserved, section, body = reader.read_text().partition('<section id="kelly">')
+    assert section
+    navigation = (
+        '<nav class="contents"><a href="#short">做空</a><a href="#long">做多</a>'
+        '<a href="#live">实盘</a><a href="#simulation">模拟盘</a>'
+        '<a href="#kelly">凯利胜率</a></nav>'
+    )
+    former_live = (
+        '<section id="live" aria-labelledby="live-title">'
+        '<h2 id="live-title">当前实盘持仓</h2><div class="reserved">未接入</div>'
+        '</section>'
+    )
+    style = (
+        "<style>\n.reserved {min-block-size:4.5rem}\n"
+        ".kelly-values {display:grid}\n</style>"
+    )
+    historical = (
+        style + navigation + '<main id="report">' + former_live + preserved
+        + (section + body if legacy_kelly != "absent" else "") + "</main>"
+    ).encode()
+    reader.write_bytes(historical)
+    info_path = edition / "report-verification.json"
+    digest = hashlib.sha256(historical).hexdigest()
+    info = json.loads(info_path.read_bytes()) | {"report_sha256": digest}
+    private_input(edition, info_path.name, info)
+    refresh_at = cutoff + timedelta(minutes=15)
+    if legacy_kelly == "prior-display":
+        original = edition / "reader-original.html"
+        original.write_bytes(historical)
+        original.chmod(0o600)
+        source = frozen_report(root, report_day, "v01", RELEASE)
+        previous = display_bytes(
+            historical, None, report_day, "v01", with_kelly=True,
+            kelly=report_kelly(root, edition, source, refresh_at),
+        )
+        assert b"<table class=\"kelly-stats\">" not in previous
+        reader.write_bytes(previous)
+        private_input(edition, "paper-display.json", {
+            "report_date": report_day, "revision": "v01", "source": info["source"],
+            "source_sha256": digest,
+            "display_sha256": hashlib.sha256(previous).hexdigest(),
+            "as_of": refresh_at.isoformat(), "kelly": True,
+        })
+        assert verified_display(root, info) == previous
+        migrated = render_kelly_capture(
+            tmp_path, edition, "before-refresh", verified_reader=True,
+        )
+        assert_no_live_ui(migrated)
+        assert '<table class="kelly-stats">' in migrated
+        assert '<td>309987</td><td>700 股</td>' in migrated
+
+    result = refresh_report(root, report_day, RELEASE, refresh_at)
+    assert result["kelly"] is True
+    updated = reader.read_bytes()
+    assert refresh_report(root, report_day, RELEASE, refresh_at) == result
+    assert updated == reader.read_bytes() == verified_display(root, info)
+    assert (edition / "reader-original.html").read_bytes() == historical
+    html = render_kelly_capture(
+        tmp_path, edition, "after-refresh", verified_reader=True,
+    )
+    assert html.encode() == updated
+    assert '"#short"' in html and '"#long"' in html and "#simulation" in html
+    assert_no_live_ui(html)
+    assert "可开仓" in html and "观察中" in html
+    assert "<td>309987</td><td>700 股</td>" in html
+    assert '<table class="kelly-stats">' in html and "padding:.65rem .8rem" in html
+
+
+def test_kelly_group_metrics_exclude_unsettled(tmp_path, monkeypatch, capsys):
+    from datetime import timedelta
+
+    from test_paper_entry import RELEASE, kelly_report_capture
+
+    from trend_v3.kelly_ledger import Fill, KellyLedger, RoundIdentity
+    from trend_v3.kelly_paper_source import frozen_report
+
+    root, edition, _, cutoff, _, _, _, _ = kelly_report_capture(
+        tmp_path, monkeypatch, capsys,
+    )
+    path = root / "kelly-paper/paper-kelly.sqlite"
+    path.parent.mkdir(mode=0o700)
+    ledger = KellyLedger.create(path)
+    report = frozen_report(root, cutoff.date().isoformat(), "v01", RELEASE)
+    for index, proceeds in enumerate(("1100", "950", "1000", "2000")):
+        instrument = RoundIdentity(
+            "synthetic-account", "SIMULATE", f"SZ.30996{index}", "long",
+            "合成制造类", report.ref, "CNY",
+        )
+        ledger.record_fill(instrument, Fill(
+            f"entry-{index}", (cutoff - timedelta(minutes=5)).isoformat(),
+            "buy", "10", "1000", "synthetic-entry",
+        ))
+        round_id = ledger.record_fill(instrument, Fill(
+            f"exit-{index}", (cutoff - timedelta(minutes=2)).isoformat(),
+            "sell", "10", proceeds, "synthetic-exit",
+        ))
+        settled = cutoff + timedelta(seconds=1) if index == 3 else cutoff
+        ledger.settle(
+            round_id, event_key=f"settle-{index}", occurred_at=settled.isoformat(),
+            receipt_ref="synthetic-settlement",
+        )
+        if index == 0:
+            ledger.record_adjustment(
+                round_id, event_key="later-cost", cash_adjustment="-400",
+                occurred_at=(cutoff + timedelta(seconds=2)).isoformat(),
+                receipt_ref="synthetic-cost",
+            )
+    html = render_kelly_capture(tmp_path, edition, "kelly-metrics")
+    rows = dict(re.findall(
+        r'<summary>([^<]+)</summary>.*?</details></th>((?:<td>[^<]*</td>){6})',
+        html, re.S,
+    ))
+    assert re.findall(r"<td>([^<]+)</td>", rows["合成制造类"]) == [
+        "3", "3", "33.33%", "1.67%", "2", "0.25",
+    ]
+    assert re.findall(r"<td>([^<]+)</td>", rows["Empty class"]) == [
+        "0", "0", "—", "—", "—", "—",
+    ]
+    assert "虚构样本科技（309987.SZ）" in html and "未结算" in html
 
 
 @pytest.mark.parametrize("complete_samples", [0, 1, None])
@@ -3100,7 +3269,7 @@ def test_simulated_kelly_class_expands_prior_day_open_trade(
     kelly = output.read_text().split('<section id="kelly"', 1)[1].split(
         "</section>", 1,
     )[0]
-    assert "<div><dt>实盘</dt><dd>未接入</dd></div>" in kelly
+    assert_no_live_ui(output.read_text())
     rows = re.findall(r"<details([^>]*)>\s*<summary>([^<]*)</summary>(.*?)</details>",
                       kelly, re.S)
     assert [name for _, name, _ in rows] == [
@@ -3117,8 +3286,15 @@ def test_simulated_kelly_class_expands_prior_day_open_trade(
     for value in expected:
         assert value in first
         assert all(value not in body for body in empty)
-    count = "—" if complete_samples is None else complete_samples
-    assert f"完整样本：{count}" in kelly and "胜率：—" in kelly and "Kelly：—" in kelly
+    selected_cells = re.search(r"</details></th>((?:<td>[^<]*</td>){6})", kelly)
+    assert selected_cells is not None
+    cells = re.findall(r"<td>([^<]+)</td>", selected_cells[1])
+    expected_metrics = {
+        None: ["—"] * 6,
+        0: ["0", "0", "—", "—", "—", "—"],
+        1: ["1", "1", "0.00%", "0.00%", "—", "—"],
+    }
+    assert cells == expected_metrics[complete_samples]
     assert "此范围无交易轮次" not in kelly
     assert not any(
         secret in kelly for secret in ("paper-a", "scheduled-tab", "_evidence")
@@ -3130,7 +3306,9 @@ def test_simulated_kelly_class_expands_prior_day_open_trade(
         capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
-    assert "<div><dt>模拟盘</dt><dd>未接入</dd></div>" in mismatched.read_text()
+    mismatched_html = mismatched.read_text()
+    assert "<table class=\"kelly-stats\">" not in mismatched_html
+    assert_formal_records(mismatched_html)
 
 
 def test_simulation_requires_matching_current_report_revision(tmp_path):

@@ -39,6 +39,8 @@ _KELLY_SLOT = re.compile(
     re.S,
 )
 _KELLY_LABEL = re.compile(r'<dt\b[^>]*>\s*模拟盘\s*</dt>', re.I)
+_KELLY_HEADING = re.compile(r'\s*<h2\b[^<>]*>[^<>]+</h2>')
+KELLY_PRESENTATION = "kelly-table-v1"
 
 
 def normalize_field_sources(selection, report_day):
@@ -181,8 +183,7 @@ def atomic_private(path, raw):
             temporary.unlink(missing_ok=True)
 
 
-def kelly_display_slot(reader):
-    """Locate the one supported Kelly slot, or recognize an older reader."""
+def _kelly_section(reader):
     # Keep character offsets for splicing the original reader.
     markup = re.sub(
         r'<!--(?! paper-kelly -->).*?(?:-->|\Z)',
@@ -196,23 +197,87 @@ def kelly_display_slot(reader):
         and '<!-- paper-kelly -->' not in markup
         and 'class="kelly-class"' not in markup
     ):
-        return None
+        return markup, None
     if (
         len(declarations) == 1
         and (section := _KELLY_SECTION.search(markup))
         and len(re.findall(r'\s+id\s*=', section["opening"], re.I)) == 1
     ):
-        start, end = section.span("body")
-        slots = list(_KELLY_SLOT.finditer(markup, start, end))
-        labels = list(_KELLY_LABEL.finditer(markup, start, end))
-        if len(slots) == len(labels) == 1:
-            return slots[0]
+        return markup, section
     raise ValueError("daily reader Kelly section unavailable")
+
+
+def kelly_display_slot(reader):
+    """Locate the one supported historical slot when verifying its display."""
+    markup, section = _kelly_section(reader)
+    if section is None:
+        return None
+    start, end = section.span("body")
+    slots = list(_KELLY_SLOT.finditer(markup, start, end))
+    labels = list(_KELLY_LABEL.finditer(markup, start, end))
+    if len(slots) == len(labels) == 1:
+        return slots[0]
+    raise ValueError("daily reader Kelly section unavailable")
+
+
+def _present_reader(reader, report_day, revision, kelly):
+    from .paper_public import KELLY_NOTE, KELLY_PLACEHOLDER, KELLY_STYLE, render_kelly
+
+    markup, section = _kelly_section(reader)
+    if section is not None:
+        start, end = section.span("body")
+        heading = _KELLY_HEADING.match(markup, start, end)
+        if heading is None:
+            raise ValueError("daily reader Kelly section unavailable")
+        start = heading.end()
+        body = reader[start:end].strip()
+        if body != KELLY_PLACEHOLDER and not (
+            body.startswith(KELLY_STYLE)
+            and body.count('<table class="kelly-stats">') == 1
+            and body.count("</table>") == 1
+            and body.endswith(f'<p class="kelly-note">{KELLY_NOTE}</p>')
+        ):
+            kelly_display_slot(reader)
+        content = render_kelly(kelly, report_day, revision)
+        reader = reader[:start] + f"\n        {content}\n      " + reader[end:]
+    elif '<main id="report"' in reader and reader.count("</main>") == 1:
+        content = render_kelly(kelly, report_day, revision)
+        reader = reader.replace(
+            '</main>',
+            '<section id="kelly" class="record" aria-labelledby="kelly-title">'
+            '<h2 id="kelly-title" class="section-title">当前凯利胜率</h2>'
+            f"\n        {content}\n      </section>\n    </main>",
+            1,
+        )
+        if '<a href="#kelly">' not in reader:
+            reader, count = re.subn(
+                r'(<nav\b[^<>]*class="contents"[^<>]*>(?:(?!</nav>).)*)</nav>',
+                r'\1<a href="#kelly">凯利胜率</a></nav>',
+                reader, count=1, flags=re.S,
+            )
+            if not count:
+                raise ValueError("daily reader navigation unavailable")
+    reader = re.sub(r'[ \t]*<a href="#live">实盘</a>\n?', "", reader)
+    reader = re.sub(
+        r'[ \t]*<section id="live"[^<>]*>(?:(?!</?section\b).)*</section>\n*',
+        "", reader, flags=re.S,
+    )
+    if re.search(
+        r"""\s(?:id|href|aria-labelledby)\s*=\s*["'](?:live|#live|live-title)["']""",
+        reader,
+    ):
+        raise ValueError("daily reader live section is unavailable for migration")
+    return re.sub(
+        r'^ *\.(?:reserved|kelly-values)\b[^{}]*\{[^{}]*\}\n'
+        r'|^ */\* Simulated Kelly disclosures \*/[\s\S]*?'
+        r'/\* End simulated Kelly disclosures \*/\n',
+        "", reader, flags=re.M,
+    )
 
 
 def display_bytes(
     original, paper, report_day, revision, *, favorite_heat=None,
-    with_kelly=False, kelly=None,
+    with_kelly=False, kelly=None, presentation=None,
 ):
     result = original.decode("utf-8")
     if paper is not None:
@@ -230,15 +295,17 @@ def display_bytes(
         )
         if count != 1:
             raise ValueError("daily reader simulation section unavailable")
-    if with_kelly:
-        from .paper_public import render_kelly
+    if presentation == KELLY_PRESENTATION:
+        result = _present_reader(result, report_day, revision, kelly)
+    elif with_kelly:
+        from .paper_public import render_legacy_kelly
 
         slot = kelly_display_slot(result)
         if slot is None:
             raise ValueError("daily reader Kelly section unavailable")
         result = (
             result[:slot.start()]
-            + render_kelly(kelly, report_day, revision)
+            + render_legacy_kelly(kelly, report_day, revision)
             + result[slot.end():]
         )
     return result.encode("utf-8")
@@ -321,19 +388,26 @@ def verified_display(root, info, *, manifest=None):
     as_of = instant(manifest["as_of"])
     paper = stored_status(root, report_day, as_of, info)
     with_kelly = manifest.get("kelly") is True
+    presentation = manifest.get("presentation")
+    if presentation not in (None, KELLY_PRESENTATION):
+        raise ValueError("daily display presentation is unavailable")
     kelly = None
     if with_kelly:
         source = frozen_report(root, report_day, revision, info["source"]["commit"])
         if source.info != info:
             raise ValueError("daily display source binding does not match")
         kelly = report_kelly(root, evidence, source, as_of)
-    if paper is None and not with_kelly:
+    if paper is None and not with_kelly and presentation is None:
         raise ValueError("daily display state does not match")
     expected = display_bytes(
         original, paper, report_day, revision,
         favorite_heat=read_favorite_display(evidence, info),
-        with_kelly=with_kelly, kelly=kelly,
+        with_kelly=with_kelly, kelly=kelly, presentation=presentation,
     )
+    if presentation == KELLY_PRESENTATION and with_kelly != (
+        b'<table class="kelly-stats">' in expected
+    ):
+        raise ValueError("daily display state does not match")
     if sha256(expected).hexdigest() != manifest.get("display_sha256"):
         raise ValueError("daily display state does not match")
     return expected
@@ -366,20 +440,17 @@ def refresh_report(root, report_day, release, now):
             previous = read_json(evidence / "paper-display.json")
         except (OSError, ValueError):
             pass
-        wants_kelly = kelly is not None or (
-            previous is not None and previous.get("kelly") is True
-        )
-        if paper is None and not wants_kelly:
-            return None
         archived = original_path.exists()
         original = private_bytes(original_path if archived else reader)
         if sha256(original).hexdigest() != info["report_sha256"]:
             raise ValueError("daily report artifact digest does not match")
-        slot = kelly_display_slot(original.decode("utf-8"))
-        with_kelly = slot is not None and (
-            wants_kelly or b'class="kelly-class"' in original
+        output = display_bytes(
+            original, paper, report_day, info["revision"],
+            favorite_heat=read_favorite_display(evidence, info),
+            kelly=kelly,
+            presentation=KELLY_PRESENTATION,
         )
-        if paper is None and not with_kelly:
+        if paper is None and output == original and previous is None:
             return None
         if not archived:
             with NamedTemporaryFile(dir=evidence, prefix=".original-") as stream:
@@ -387,12 +458,6 @@ def refresh_report(root, report_day, release, now):
                 stream.flush()
                 os.fsync(stream.fileno())
                 os.link(stream.name, original_path)
-        output = display_bytes(
-            original, paper, report_day, info["revision"],
-            favorite_heat=read_favorite_display(evidence, info),
-            with_kelly=with_kelly,
-            kelly=kelly,
-        )
         manifest = {
             "report_date": report_day,
             "revision": info["revision"],
@@ -400,8 +465,9 @@ def refresh_report(root, report_day, release, now):
             "source_sha256": info["report_sha256"],
             "display_sha256": sha256(output).hexdigest(),
             "as_of": now.isoformat(),
+            "presentation": KELLY_PRESENTATION,
         }
-        if with_kelly:
+        if b'<table class="kelly-stats">' in output:
             manifest["kelly"] = True
         # Preserve authenticated evidence when this evaluation changes nothing.
         # Validate even when the reader equals the frozen original: source-only

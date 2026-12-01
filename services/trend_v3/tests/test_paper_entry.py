@@ -4895,7 +4895,7 @@ def test_report_kelly_omits_unverified_or_flat_opening(
         "</section>", 1,
     )[0]
     assert "<summary>合成制造类</summary>" in kelly
-    assert "309987.SZ" not in kelly and "完整样本：—" in kelly
+    assert "309987.SZ" not in kelly and ("<td>—</td>" * 6) in kelly
     assert "此范围无交易轮次" not in kelly
     assert len(sdk.writes) == 1
 
@@ -4923,8 +4923,10 @@ def test_report_kelly_refresh_reuses_verified_open_trade(
     ledger_path.parent.mkdir(mode=0o700)
     ledger = KellyLedger.create(ledger_path)
 
-    assert refresh_report(root, report_day, RELEASE, cutoff) is None
-    assert reader.read_bytes() == frozen
+    initial = refresh_report(root, report_day, RELEASE, cutoff)
+    assert initial["revision"] == "v01" and "kelly" not in initial
+    assert '<table class="kelly-stats">' not in reader.read_text()
+    assert (edition / "reader-original.html").read_bytes() == frozen
     after_observation = cutoff + timedelta(minutes=15)
     first = refresh_report(root, report_day, RELEASE, after_observation)
     assert first is not None
@@ -4967,7 +4969,10 @@ def test_report_kelly_refresh_reuses_verified_open_trade(
     assert "可开仓" in grouped.read_text() and "观察中" in grouped.read_text()
     assert "<td>309987</td><td>700 股</td>" in grouped.read_text()
     assert refresh_report(root, report_day, RELEASE, cutoff)["revision"] == "v01"
-    assert reader.read_bytes() == verified_display(root, info) == frozen
+    assert reader.read_bytes() == verified_display(root, info)
+    assert '<p class="positions-note">未接入</p>' in reader.read_text()
+    assert '<table class="kelly-stats">' not in reader.read_text()
+    assert (edition / "reader-original.html").read_bytes() == frozen
 
 
 @pytest.mark.parametrize("target", [
