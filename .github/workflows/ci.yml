@@ -14,7 +14,6 @@ jobs:
   trend_v3:
     if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
     defaults:
       run:
         working-directory: services/trend_v3

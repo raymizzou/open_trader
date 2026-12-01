@@ -33,7 +33,10 @@ class WorkflowTests(unittest.TestCase):
             workflow,
         )
         self.assertEqual(workflow.count('runs-on: ubuntu-24.04'), 2)
-        self.assertEqual(workflow.count('timeout-minutes:'), 2)
+        self.assertEqual(
+            re.findall(r'^    timeout-minutes:.*$', workflow, re.M),
+            ['    timeout-minutes: 1'],
+        )
         self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', workflow)
 
     def test_fixed_required_check_and_all_service_results(self):
@@ -41,7 +44,7 @@ class WorkflowTests(unittest.TestCase):
         jobs = workflow.split('\njobs:\n', 1)[1]
         self.assertEqual(re.findall(r'^  (\w+):$', jobs, re.M), ['trend_v3', 'required'])
         trend, required = jobs.split('  required:\n', 1)
-        self.assertIn('timeout-minutes: 3', trend)
+        self.assertNotIn('timeout-minutes:', trend)
         self.assertIn('working-directory: services/trend_v3', trend)
         for command in (
             "python3 -m venv .venv",
@@ -51,6 +54,7 @@ class WorkflowTests(unittest.TestCase):
         ):
             self.assertIn(command, trend)
         self.assertIn('name: required', required)
+        self.assertIn('    timeout-minutes: 1\n', required)
         self.assertIn('if: always()', required)
         self.assertIn('needs: [trend_v3]', required)
         self.assertIn('TREND_V3_RESULT: ${{ needs.trend_v3.result }}', required)
