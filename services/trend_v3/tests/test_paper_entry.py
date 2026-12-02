@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from textwrap import indent
-from threading import Event
+from threading import Event, current_thread
 from types import SimpleNamespace
 
 import pytest
@@ -3975,6 +3975,133 @@ def test_daily_cycle_submits_verified_entry_once(tmp_path, monkeypatch, capsys):
         ("US.ABC", 100, "SIMULATE")
     ]
     assert clock.at >= OPEN
+    assert invoke("cycle", plan["id"]) == 0
+    assert len(sdk.writes) == 1
+
+
+@pytest.mark.parametrize(
+    "during_read", [False, True], ids=["before-open", "during-read"],
+)
+def test_same_revision_refresh_preserves_pre_submit_plan(
+    tmp_path, monkeypatch, capsys, during_read,
+):
+    root, live, now, _, _ = frozen_bridge(
+        tmp_path, [("309987.SZ", "CN", "qualified")],
+    )
+
+    class CashOpenD(BridgeOpenD):
+        def accinfo_query(self, **params):
+            return self.query("funds", params, [{
+                "currency": "CNY", "total_assets": "700000",
+                "available_funds": "700000",
+            }])
+
+    sdk = CashOpenD()
+    clock, invoke = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
+    plan = json.loads(capsys.readouterr().out)
+    (line,) = plan["lines"]
+    assert (plan["report_version"], line["code"], line["quantity"]) == (
+        "v02", "SZ.309987", 700,
+    )
+    opening = datetime.fromisoformat(line["opens_at"])
+    closing = opening.replace(hour=15, minute=0)
+    holdings = {
+        "schema": "trend-v3-manual-holdings.v1", "strategy": "trend-v3",
+        "environment": "SIMULATE", "date": DAY, "report_version": "v02",
+        "account": "manual-crypto",
+        "positions": [{
+            "code": "BTC", "market": "CRYPTO", "product": "crypto",
+            "currency": "USD", "quantity": "0.25", "average_entry": "64000",
+            "unrealized_pnl": None,
+        }],
+    }
+    snapshot = private_input(tmp_path, "manual.json", holdings)
+    tab_record(tmp_path, "user", "模拟持仓 " + paper_entry.encode(holdings), now)
+    show_plan(tmp_path, plan, now + timedelta(seconds=1))
+    tab_record(tmp_path, "user", "只确认第1项", now + timedelta(seconds=2))
+    clock.at = opening - timedelta(seconds=1)
+
+    reader = root / "reports" / f"{DAY}.html"
+    database = reader.parent / "_evidence/.paper-entry/state.sqlite3"
+    prior_display = reader.read_bytes()
+    directory_inode = reader.parent.stat().st_ino
+    publication_ready, release_publication, observer_started = Event(), Event(), Event()
+    dispatched_reads = 0
+    receipt_observer = None
+    placement = current_thread()
+    open_file, replace_file = os.open, os.replace
+
+    def coordinate_publication(source, destination):
+        if destination != reader or publication_ready.is_set():
+            return replace_file(source, destination)
+        publication_ready.set()
+        assert release_publication.wait(5), "publisher did not get released"
+        replace_file(source, destination)
+
+    def coordinate_reader(path, flags, *args, dir_fd=None, **kwargs):
+        nonlocal dispatched_reads, receipt_observer
+        fd = open_file(path, flags, *args, dir_fd=dir_fd, **kwargs)
+        if (
+            path == database and current_thread() is not placement
+            and publication_ready.is_set()
+        ):
+            receipt_observer = current_thread()
+            observer_started.set()
+        if (
+            during_read and current_thread() is placement and clock.at == opening
+            and path == reader.name and dir_fd is not None
+            and os.fstat(dir_fd).st_ino == directory_inode
+        ):
+            dispatched_reads += 1
+            if dispatched_reads == 2:
+                # The CLI checks the report once before reserving and again before
+                # sending. Let the publisher finish replacing this open file.
+                release_publication.set()
+                try:
+                    assert publisher.result(timeout=5) == 0
+                except BaseException:
+                    os.close(fd)
+                    raise
+        return fd
+
+    def advance_clock(_seconds):
+        if clock.at >= opening:
+            clock.at = closing
+            return
+        assert observer_started.wait(5), "receipt observer did not start"
+        if not during_read:
+            release_publication.set()
+            assert publisher.result(timeout=5) == 0
+        clock.at = opening
+
+    with monkeypatch.context() as hooks:
+        hooks.setattr(os, "open", coordinate_reader)
+        hooks.setattr(os, "replace", coordinate_publication)
+        hooks.setattr(paper_cli, "sleep_open", advance_clock)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            publisher = executor.submit(invoke, "manual-holdings", str(snapshot))
+            try:
+                assert publication_ready.wait(5), "holdings refresh was not ready"
+                assert invoke("cycle", plan["id"]) == 0
+            finally:
+                release_publication.set()
+                if receipt_observer is not None:
+                    receipt_observer.join(timeout=5)
+                    assert not receipt_observer.is_alive(), "observer did not exit"
+            assert publisher.result(timeout=5) == 0
+
+    records = [json.loads(record) for record in capsys.readouterr().out.splitlines()]
+    assert {"recorded": True} in records
+    display = reader.read_bytes()
+    assert display != prior_display and b"<td>0.25 BTC</td>" in display
+    assert any(
+        record.get("plan") == plan["id"] and result["item"] == line["item"]
+        and result["state"] == "active"
+        for record in records for result in record.get("results", [])
+    ), records
+    assert [(row["code"], row["qty"], row["trd_env"]) for row in sdk.writes] == [
+        ("SZ.309987", 700, "SIMULATE"),
+    ]
     assert invoke("cycle", plan["id"]) == 0
     assert len(sdk.writes) == 1
 

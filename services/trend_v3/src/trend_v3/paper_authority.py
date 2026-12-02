@@ -45,11 +45,11 @@ def strict_json(value):
     )
 
 
-def private_bytes(path, *, limit=16_000_000):
-    return _owned_bytes(path, limit=limit)
+def private_bytes(path, *, limit=16_000_000, reopen_unlinked=False):
+    return _owned_bytes(path, limit=limit, reopen_unlinked=reopen_unlinked)
 
 
-def _owned_bytes(path, *, limit, transcript_root=None):
+def _owned_bytes(path, *, limit, transcript_root=None, reopen_unlinked=False):
     path = Path(path)
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("paper input path is not canonical")
@@ -70,26 +70,31 @@ def _owned_bytes(path, *, limit, transcript_root=None):
                     raise PermissionError(
                         "native transcript directory is not owner-controlled"
                     )
-        fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent_fd)
+        for can_reopen in (reopen_unlinked, False):
+            fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent_fd)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                # An atomic display refresh can unlink the open inode. Discard
+                # it and apply every check to a fresh descriptor for the name.
+                if can_reopen and info.st_nlink == 0:
+                    continue
+                forbidden_mode = 0o077 if transcript_root is None else 0o022
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1
+                    or info.st_mode & forbidden_mode
+                    or info.st_size > limit
+                ):
+                    raise PermissionError(
+                        "paper input ownership, type or permissions do not match"
+                    )
+                raw = stream.read(limit + 1)
+                if len(raw) > limit:
+                    raise ValueError("paper input exceeds the supported size")
+                return raw
     finally:
         os.close(parent_fd)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        forbidden_mode = 0o077 if transcript_root is None else 0o022
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or info.st_nlink != 1
-            or info.st_mode & forbidden_mode
-            or info.st_size > limit
-        ):
-            raise PermissionError(
-                "paper input ownership, type or permissions do not match"
-            )
-        raw = stream.read(limit + 1)
-        if len(raw) > limit:
-            raise ValueError("paper input exceeds the supported size")
-        return raw
 
 
 def read_json(path):
@@ -682,7 +687,14 @@ def latest_report(
     ):
         raise ValueError("daily report revision does not match its verification")
     reader = root / "reports" / f"{report_day}.html"
-    current = private_bytes(reader) if reader.exists() else b""
+    current = b""
+    if reader.exists():
+        current = private_bytes(
+            reader,
+            reopen_unlinked=(
+                source_only and frozen_revision is None and expected_reader is None
+            ),
+        )
     if expected_reader is not None and current != expected_reader:
         raise ValueError("daily report artifact digest does not match")
     if (
