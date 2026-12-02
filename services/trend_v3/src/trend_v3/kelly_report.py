@@ -1,12 +1,13 @@
-"""Project the verified open simulation rounds for a daily reader."""
+"""Project verified simulated trades and settlement cohorts for a daily reader."""
 
+import re
 import sqlite3
 from collections import defaultdict
 from contextlib import ExitStack
 from decimal import Decimal, localcontext
 from hashlib import sha256
 
-from .kelly_ledger import KellyLedger
+from .kelly_ledger import KellyLedger, has_held_exit_rounds
 from .kelly_paper_receipts import require_formal_ledger
 from .kelly_paper_source import (
     authorized_attempt,
@@ -18,6 +19,8 @@ from .kelly_paper_source import (
     report_execution,
 )
 from .paper_authority import (
+    HEX_DIGEST,
+    HEX_SHA,
     REVISION,
     latest_report,
     private_bytes,
@@ -38,6 +41,9 @@ from .paper_evidence import (
     text,
 )
 from .paper_facts import retained_bridge
+
+HELD_EXIT_KELLY = "trend-v3-held-exit-kelly/v1"
+_DISCIPLINE_VERSION = re.compile(r"v[0-9]+(?:\.[0-9]+)*")
 
 _POSITION_FIELDS = ("code", "market", "product", "currency")
 _UNVERIFIED = (AttributeError, KeyError, OSError, TypeError, ValueError, sqlite3.Error)
@@ -182,7 +188,7 @@ def _opening_label(report, line, evidence_root):
     return row["group"], row["name"], code
 
 
-def _open_positions(db, as_of):
+def _open_positions(db, as_of, *, include_unvalued=False):
     result = {}
     for row in db.execute("SELECT * FROM position_history"):
         at = instant(row["as_of"])
@@ -205,7 +211,10 @@ def _open_positions(db, as_of):
         and position.get("source") is None and decimal(position.get("quantity"))
         # Legacy unattributed reads can carry forward quantity and cost, but
         # remove the only independent broker valuation. Do not revive that row.
-        and decimal(position.get("unrealized_pnl")) is not None
+        and (
+            decimal(position.get("unrealized_pnl")) is not None
+            or include_unvalued and position.get("attribution_verified") is True
+        )
     }
 
 
@@ -338,18 +347,119 @@ def _open_trades(root, as_of, groups, ledger):
     ))
 
 
-def _settled_count(ledger, report, groups, as_of):
+def _held_exit_cohort(report):
+    """Read the publication-bound rule, leaving previous editions unchanged."""
+    marker = report.selection.get("held_exit_kelly")
+    if marker is None:
+        return False, None
+    if not isinstance(marker, dict) or marker.get("schema") != HELD_EXIT_KELLY:
+        raise ValueError("invalid held exit history policy")
+    rule = marker.get("discipline")
+    if rule is None:
+        return True, None
+    if (
+        rule["release"] != report.info["source"]["commit"]
+        or not HEX_DIGEST.fullmatch(rule["sha256"])
+        or not _DISCIPLINE_VERSION.fullmatch(rule["version"])
+    ):
+        raise ValueError("unverified held exit history discipline")
+    return True, rule["version"]
+
+
+def _settled_held_exits(ledger, as_of):
+    """Read only imported, fee-settled official held exits."""
+    if ledger is None or not has_held_exit_rounds(ledger):
+        return []
+    rows = ledger.execute(
+        """SELECT r.round_id, r.instrument_key, r.source_group, r.report_ref,
+                  r.currency, r.closed_at, r.net_pnl, r.return_base,
+                  h.discipline_version, h.discipline_release, h.discipline_sha256,
+                  MIN(e.occurred_at) AS settled_at
+           FROM held_exit_rounds h JOIN rounds r USING (round_id)
+           JOIN trade_events e USING (round_id)
+           WHERE r.environment='SIMULATE' AND r.direction='long'
+             AND e.event_type='settle' AND r.net_pnl IS NOT NULL
+           GROUP BY r.round_id
+           ORDER BY r.closed_at, r.instrument_key, r.round_id"""
+    )
+    settled = []
+    with localcontext(prec=64):
+        for row in rows:
+            closed, confirmed = instant(row["closed_at"]), instant(row["settled_at"])
+            if confirmed is not None and confirmed > as_of:
+                continue
+            net, base = decimal(row["net_pnl"]), decimal(row["return_base"])
+            date, revision, digest = row["report_ref"].split("/")
+            version = row["discipline_version"]
+            if (
+                closed is None or confirmed is None or confirmed < closed or net is None
+                or day(date) is None or not REVISION.fullmatch(revision)
+                or not HEX_DIGEST.fullmatch(digest) or not text(row["source_group"])
+                or not _DISCIPLINE_VERSION.fullmatch(version)
+                or not HEX_SHA.fullmatch(row["discipline_release"])
+                or not HEX_DIGEST.fullmatch(row["discipline_sha256"])
+                or row["currency"] not in {"USD", "HKD", "CNY"}
+            ):
+                raise ValueError("unverified held exit settlement")
+            net = _net_as_of(ledger, row["round_id"], net, as_of)
+            settled.append({
+                "group": row["source_group"], "discipline": version,
+                "code": row["instrument_key"], "currency": row["currency"],
+                "net": net, "base": base, "date": date, "revision": revision,
+                "closed_at": closed.astimezone(TAIPEI).date().isoformat(),
+            })
+    return settled
+
+
+def _net_as_of(ledger, round_id, net, as_of):
+    # A later fee adjustment must not change an authenticated earlier reader.
+    for event_at, amount in ledger.execute(
+        """SELECT occurred_at, cash_adjustment FROM trade_events
+           WHERE round_id=? AND event_type='adjustment'""",
+        (round_id,),
+    ):
+        at, cash = instant(event_at), decimal(amount)
+        if at is None or cash is None:
+            raise ValueError("unverified cash adjustment")
+        if at > as_of:
+            net -= cash
+    return net
+
+
+def _cohort_details(settled):
+    cohorts = {}
+    for row in settled:
+        key = (row["group"], row["discipline"])
+        cohorts.setdefault(key, []).append(row)
+    result = {}
+    for (group, version), rows in sorted(cohorts.items()):
+        with localcontext(prec=64):
+            metrics = _group_metrics([(row["net"], row["base"]) for row in rows])
+        result.setdefault(group, []).append({
+            "discipline": version,
+            "metrics": metrics,
+            "trades": [
+                {key: row[key] for key in (
+                    "code", "currency", "date", "revision", "closed_at",
+                )} | {"net_pnl": format(row["net"], "f")} for row in rows
+            ],
+        })
+    return result
+
+
+def _settled_count(ledger, report, groups, as_of, held=()):
     """Count the same frozen simulation scope as the formal Kelly preview."""
     if ledger is None:
         return None
-    count = 0
+    count = len(held)
+    scope, params = _sample_scope(ledger, report)
     rows = ledger.execute(
-        """SELECT r.source_group, r.closed_at, r.net_pnl, MIN(e.occurred_at)
+        f"""SELECT r.source_group, r.closed_at, r.net_pnl, MIN(e.occurred_at)
         FROM rounds AS r LEFT JOIN trade_events AS e
             ON e.round_id=r.round_id AND e.event_type='settle'
-        WHERE r.environment='SIMULATE' AND r.report_ref=? AND r.net_pnl IS NOT NULL
+        WHERE r.environment='SIMULATE' AND ({scope}) AND r.net_pnl IS NOT NULL
         GROUP BY r.round_id""",
-        (report.ref,),
+        params,
     )
     for group, closed_at, net_pnl, settled_at in rows:
         if group not in groups:
@@ -362,6 +472,22 @@ def _settled_count(ledger, report, groups, as_of):
             return None
         count += settled <= as_of
     return count
+
+
+def _sample_scope(ledger, report):
+    if report.selection.get("held_exit_kelly") and has_held_exit_rounds(ledger):
+        return (
+            "r.report_ref=? AND NOT EXISTS (SELECT 1 FROM held_exit_rounds h "
+            "WHERE h.round_id=r.round_id)",
+            (report.ref,),
+        )
+    if "held_exits" in report.selection and has_held_exit_rounds(ledger):
+        return (
+            "r.report_ref=? OR EXISTS (SELECT 1 FROM held_exit_rounds h "
+            "WHERE h.round_id=r.round_id AND h.exit_report_ref=?)",
+            (report.ref, report.ref),
+        )
+    return "r.report_ref=?", (report.ref,)
 
 
 def _group_metrics(rounds):
@@ -386,19 +512,22 @@ def _group_metrics(rounds):
     )
 
 
-def _scoped_metrics(ledger, report, groups, as_of):
+def _scoped_metrics(ledger, report, groups, as_of, held=()):
     if ledger is None:
         return {}
     confirmed = {group: [] for group in groups}
+    for row in held:
+        confirmed[row["group"]].append((row["net"], row["base"]))
     unverified = set()
+    scope, params = _sample_scope(ledger, report)
     rounds = ledger.execute(
-        """SELECT r.round_id, r.source_group, r.closed_at, r.net_pnl, r.return_base,
+        f"""SELECT r.round_id, r.source_group, r.closed_at, r.net_pnl, r.return_base,
                   MIN(e.occurred_at) AS settled_at
         FROM rounds AS r LEFT JOIN trade_events AS e
             ON e.round_id=r.round_id AND e.event_type='settle'
-        WHERE r.environment='SIMULATE' AND r.report_ref=? AND r.net_pnl IS NOT NULL
+        WHERE r.environment='SIMULATE' AND ({scope}) AND r.net_pnl IS NOT NULL
         GROUP BY r.round_id""",
-        (report.ref,),
+        params,
     )
     with localcontext(prec=64):
         for row in rounds:
@@ -412,20 +541,11 @@ def _scoped_metrics(ledger, report, groups, as_of):
                 continue
             if settled > as_of:
                 continue
-            adjustments = ledger.execute(
-                """SELECT occurred_at, cash_adjustment FROM trade_events
-                   WHERE round_id=? AND event_type='adjustment'""",
-                (row["round_id"],),
-            )
-            # The durable net includes later adjustments to this closed round.
-            # For a historical report, remove amounts outside its verified cutoff.
-            for event_at, amount in adjustments:
-                at, cash = instant(event_at), decimal(amount)
-                if at is None or cash is None:
-                    unverified.add(group)
-                    break
-                if at > as_of:
-                    net -= cash
+            try:
+                net = _net_as_of(ledger, row["round_id"], net, as_of)
+            except ValueError:
+                unverified.add(group)
+                continue
             confirmed[group].append((net, base))
         return {
             group: _group_metrics(rows)
@@ -450,7 +570,7 @@ def report_kelly(root, directory, report, as_of):
         return None
     if not groups:
         return None
-    samples, trades, metrics = None, [], {}
+    samples, trades, metrics, cohorts, rule = None, [], {}, {}, None
     path = root / "kelly-paper/paper-kelly.sqlite"
     with ExitStack() as stack:
         try:
@@ -459,9 +579,33 @@ def report_kelly(root, directory, report, as_of):
             )
             if ledger is not None:
                 require_formal_ledger(ledger)
-            samples = _settled_count(ledger, report, groups, as_of)
-            metrics = _scoped_metrics(ledger, report, groups, as_of)
+            cumulative, rule = _held_exit_cohort(report)
+            settled = _settled_held_exits(ledger, as_of) if cumulative else []
+            cohorts = _cohort_details(settled)
+            historical_groups = sorted(cohorts.keys() - set(groups))
+            current = [row for row in settled if row["discipline"] == rule]
+            samples = _settled_count(ledger, report, groups, as_of, current)
+            metrics = _scoped_metrics(
+                ledger, report, groups, as_of,
+                [row for row in current if row["group"] in groups],
+            )
             trades = _open_trades(root, as_of, groups, ledger)
+            if rule is None and cohorts:
+                samples = None
+                metrics = {
+                    group: values for group, values in metrics.items()
+                    if group not in cohorts
+                }
+            else:
+                for group in historical_groups:
+                    metrics[group] = next(
+                        (
+                            cohort["metrics"] for cohort in cohorts[group]
+                            if cohort["discipline"] == rule
+                        ),
+                        _group_metrics(()),
+                    )
+            groups = [*groups, *historical_groups]
         except _UNVERIFIED:
             pass
     return {
@@ -471,6 +615,8 @@ def report_kelly(root, directory, report, as_of):
         "trades": trades,
         "complete_samples": samples,
         "metrics": metrics,
+        "held_exit_cohorts": cohorts,
+        "held_exit_discipline": rule,
         "board_date": report.projection.get("board_date"),
         "board_version": report.projection.get("board_version"),
     }

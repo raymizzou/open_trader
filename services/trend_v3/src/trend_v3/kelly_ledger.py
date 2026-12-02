@@ -50,6 +50,43 @@ CREATE INDEX events_by_round ON trade_events (round_id);
 _SCHEMA_DEFINITIONS = frozenset(
     sql.strip() for sql in _SCHEMA.split(";") if sql.strip()
 )
+_HELD_EXIT_ROUND = """CREATE TABLE held_exit_rounds (
+    round_id TEXT PRIMARY KEY NOT NULL REFERENCES rounds (round_id),
+    exit_report_ref TEXT NOT NULL,
+    origin_attempt TEXT NOT NULL,
+    exit_attempt TEXT NOT NULL UNIQUE,
+    discipline_version TEXT NOT NULL,
+    discipline_release TEXT NOT NULL,
+    discipline_sha256 TEXT NOT NULL
+) STRICT"""
+_HELD_EXIT_DEFINITIONS = _SCHEMA_DEFINITIONS | {_HELD_EXIT_ROUND}
+
+
+def has_held_exit_rounds(db):
+    (version,) = db.execute("PRAGMA user_version").fetchone()
+    return version == 2
+
+
+def bind_held_exit_round(db, round_id, line, exit_attempt, exit_report):
+    if not has_held_exit_rounds(db):
+        db.execute(_HELD_EXIT_ROUND)
+        db.execute("PRAGMA user_version = 2")
+    origin = line["origin"]
+    discipline = origin["discipline"]
+    values = (
+        round_id, exit_report, origin["attempt"], exit_attempt,
+        discipline["version"], discipline["release"], discipline["sha256"],
+    )
+    db.execute(
+        "INSERT OR IGNORE INTO held_exit_rounds VALUES (?, ?, ?, ?, ?, ?, ?)", values
+    )
+    saved = db.execute(
+        "SELECT * FROM held_exit_rounds WHERE round_id=?", (round_id,)
+    ).fetchone()
+    if saved is None or tuple(saved) != values:
+        raise ValueError("held exit round identity is immutable")
+
+
 _ISO_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})"
@@ -310,10 +347,9 @@ class KellyLedger:
                 )
         except sqlite3.DatabaseError as exc:
             raise ValueError("not a Kelly ledger database") from exc
-        if (application_id, version, definitions) != (
-            _APPLICATION_ID,
-            _SCHEMA_VERSION,
-            _SCHEMA_DEFINITIONS,
+        if application_id != _APPLICATION_ID or (version, definitions) not in (
+            (_SCHEMA_VERSION, _SCHEMA_DEFINITIONS),
+            (2, _HELD_EXIT_DEFINITIONS),
         ):
             raise ValueError("not a Kelly ledger database")
 

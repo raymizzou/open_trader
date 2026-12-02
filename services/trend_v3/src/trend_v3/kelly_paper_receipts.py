@@ -14,6 +14,7 @@ from .kelly_ledger import (
     _decimal_text,
     _Event,
     _timestamp,
+    bind_held_exit_round,
 )
 from .kelly_paper_source import authorized_attempt, opening_group
 from .paper_authority import private_bytes, strict_json
@@ -220,7 +221,7 @@ def _bind_order(order, snapshot):
     return attempt, line, earliest
 
 
-def _round_events(db, report, snapshot, orders, anchor, observed_at):
+def _round_events(db, report, snapshot, orders, anchor, observed_at, evidence_root):
     root = orders[anchor]
     attempt, line, _ = _bind_order(root, snapshot)
     earlier = {
@@ -236,12 +237,27 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at):
         raise ValueError(
             "opening receipt must cover the first filled authorized attempt"
         )
+    exit_bindings = (snapshot.exits or {})
+    links = [
+        exit_bindings[order.data["attempt"]]
+        for order in orders.values() if order.data.get("attempt") in exit_bindings
+    ]
+    if links:
+        from .kelly_report import _opening_label
+
+        documented = {order.data.get("attempt") for order in orders.values()}
+        for _, exit_line, *_ in links:
+            if not exit_line["origin"]["open_fills"].keys() <= documented:
+                raise ValueError("held exit needs all verified opening fills")
+        group, _, _ = _opening_label(report, line, evidence_root)
+    else:
+        group = opening_group(report, line)
     identity = RoundIdentity(
         root.account,
         "SIMULATE",
         line["code"],
         line["direction"],
-        opening_group(report, line),
+        group,
         report.ref,
         line["currency"],
     )
@@ -250,7 +266,27 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at):
     for order in orders.values():
         order.require_position(identity, line)
         fills = order.deals(_amount(line["multiplier"]), observed_at)
-        if "attempt" in order.data:
+        exit_binding = exit_bindings.get(order.data.get("attempt"))
+        if exit_binding is not None:
+            other, exit_line, scope, earliest, _, _ = exit_binding
+            origin = exit_line["origin"]
+            if (
+                origin["report"] != report.ref or origin["plan"] != attempt["plan"]
+                or origin["attempt"] != attempt["token"] or origin["order"] != anchor
+                or origin["group"] != group or order.anchor != anchor
+                or other["order_id"] != order.id or other["state"] != order.state
+                or other["quantity"] != order.quantity
+                or other["filled"] != order.filled
+                or _amount(other["filled_notional"] or "0") != order.notional
+                or order.side != "sell" or scope["identity"] != order.account
+                or order.data["account_market"] != scope["market"]
+                or any(
+                    not _timestamp(earliest.isoformat()) <= f.occurred_at
+                    <= _timestamp(exit_line["closes_at"]) for f in fills
+                )
+            ):
+                raise ValueError("official exit receipt does not match the opening")
+        elif "attempt" in order.data:
             other, other_line, earliest = _bind_order(order, snapshot)
             if (
                 other_line != line
@@ -283,7 +319,7 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at):
         if fills:
             entries.append((fills[0].occurred_at, order, fills))
     if pending:
-        return identity, [], True
+        return identity, [], True, links
     entries.sort(key=lambda item: item[0])
     if entries and entries[0][1] != root:
         raise ValueError("first deal does not belong to the opening order")
@@ -316,7 +352,7 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at):
             raise ValueError("reused deal or stale order history")
         seen.update(keys)
         position = after
-    return identity, entries, False
+    return identity, entries, False, links
 
 
 def _settle(db, ledger, round_id, identity, orders, settlement, anchor, observed_at):
@@ -462,7 +498,7 @@ def _verified_fee(order_id, fee, settlement, directory, checked):
     return charge, (source, target, _decimal_text(amount), _decimal_text(rate))
 
 
-def sync_receipts(ledger, report, snapshot, payload, directory):
+def sync_receipts(ledger, report, snapshot, payload, directory, *, evidence_root=None):
     if (
         set(payload) != {"schema", "orders", "settlements"}
         or payload["schema"] != RECEIPT_SCHEMA
@@ -519,19 +555,19 @@ def sync_receipts(ledger, report, snapshot, payload, directory):
         require_formal_ledger(db)
         prepared = []
         for anchor, orders in rounds.items():
-            identity, entries, missing = _round_events(
-                db, report, snapshot, orders, anchor, observed_at
+            identity, entries, missing, links = _round_events(
+                db, report, snapshot, orders, anchor, observed_at, evidence_root
             )
             if missing:
                 if anchor in settlements:
                     raise ValueError("settlement requires confirmed deals")
                 pending += 1
             if entries:
-                prepared.append((entries[0][0], anchor, identity, entries))
+                prepared.append((entries[0][0], anchor, identity, entries, links))
             elif anchor in settlements:
                 raise ValueError("settlement requires a confirmed round")
         prepared.sort(key=lambda item: (item[0], item[1]))
-        for _, anchor, identity, entries in prepared:
+        for _, anchor, identity, entries, links in prepared:
             round_id = None
             for _, _, fills in entries:
                 for fill in fills:
@@ -550,6 +586,15 @@ def sync_receipts(ledger, report, snapshot, payload, directory):
                 raise ValueError(
                     "package omits previously imported deals for this round"
                 )
+            if links:
+                (attempt, line, _, _, flat_at, exit_report), = links
+                bind_held_exit_round(db, round_id, line, attempt["token"], exit_report)
+                if anchor in settlements and (
+                    flat_at is None
+                    or _timestamp(flat_at.isoformat())
+                    > _timestamp(settlements[anchor]["confirmed_at"])
+                ):
+                    raise ValueError("held exit requires verified flat inventory")
             if anchor in settlements:
                 _settle(
                     db,

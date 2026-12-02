@@ -10,6 +10,12 @@ from hashlib import sha256
 from .paper_authority import require_private_dir, strict_json
 from .paper_evidence import instant
 
+EXIT_RECEIPTS = """CREATE TABLE IF NOT EXISTS exit_receipts (
+    token TEXT NOT NULL REFERENCES attempts(token),
+    at TEXT NOT NULL, body TEXT NOT NULL,
+    PRIMARY KEY (token, at, body)
+)"""
+
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS position_history (identity TEXT, as_of TEXT,
         body TEXT NOT NULL, PRIMARY KEY(identity, as_of))""",
@@ -175,4 +181,33 @@ def retained_holdings(root, report_day, revision, cutoff):
         db.row_factory = sqlite3.Row
         return project_holdings(
             db.execute("SELECT * FROM position_history"), report_day, revision, cutoff
+        )
+
+
+def exit_receipt(store, token, now):
+    """Earliest published attempts and later reconciliations retain event time."""
+    if store.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='exit_receipts'"
+    ).fetchone() is None:
+        return None
+    found = None
+    for row in store.execute(
+        "SELECT at, body FROM exit_receipts WHERE token=? ORDER BY rowid", (token,)
+    ):
+        at = instant(row["at"])
+        if at <= now and (found is None or found[0] <= at):
+            found = (at, json.loads(row["body"]))
+    return found[1] if found else None
+
+
+def save_exit_receipt(store, token, now):
+    store.execute(EXIT_RECEIPTS)
+    current = dict(store.execute(
+        "SELECT state, order_id, quantity, filled, filled_notional, reason "
+        "FROM attempts WHERE token=?", (token,)
+    ).fetchone())
+    if exit_receipt(store, token, now) != current:
+        store.execute(
+            "INSERT OR IGNORE INTO exit_receipts VALUES (?, ?, ?)",
+            (token, now.isoformat(), json.dumps(current, sort_keys=True)),
         )
