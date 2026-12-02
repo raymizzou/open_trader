@@ -7,7 +7,7 @@ description: Plan first paper entries and verified held-stock long exits from th
 
 当天正式日报的原定时交互 tab 在每次修订交付核验后使用此入口。用与日报相同的不可变发布版本和原 Codex 会话 UUID。按主机规划通知传 `plan --handoff TOKEN`。程序核对当前修订、通知、上传回执、本机启动回执、原启动消息与 native 终端身份。只在该 tab 回报。手工读取和历史报告不走正式入口。
 
-本期模拟盘以原定时 tab 中实际收到的明确用户回复为授权。会话记录证明回复来自该 tab；本期采用 tab 级信任。交付计划后等用户本人回复。禁止代发授权、用引述代替授权或从其他 tab 接收授权。
+开仓和单独「右侧结束」以原定时 tab 中实际收到的明确用户回复为授权。持仓「危险信号」按下文的独立策略授权执行。会话记录证明回复来自该 tab；本期采用 tab 级信任。交付计划后，需确认的项目等用户本人回复。禁止代发授权、用引述代替授权或从其他 tab 接收授权。
 
 加密模拟盘走下文「加密模拟盘手工开仓」，由 Ray 在 Futu App 操作并回原 tab 说明结果。以下自动计划、编号、批准、开盘提交与回执命令继续用于其他受支持市场，不用于加密手工项目。
 
@@ -23,9 +23,9 @@ description: Plan first paper entries and verified held-stock long exits from th
 
 ## 已持股票模拟多头清仓
 
-同版 `plan --handoff TOKEN` 从当前已认证、已上传的报告读退出证明，定位原开仓计划、成交轮次、来源大类与纪律版本。旧开仓按原版认证证据回查，证据不足则退出待核。退出使用独立平多项目，与当期新开仓编号同卡展示；明确标出理由、模拟市场、市价卖出及可确认全量。退出须在原日报 tab 逐字展示后由 Ray 明确选择对应项目，任何数据费、部署、开发或过往批准均不授权这次订单。
+同版 `plan --handoff TOKEN` 从当前已认证、已上传的报告读退出证明，定位原开仓计划、成交轮次、来源大类与纪律版本。旧开仓按原版认证证据回查，证据不足则退出待核。退出使用独立平多项目，与当期新开仓编号同卡展示；明确标出理由、模拟市场、市价卖出及可确认全量。仅当前认证报告中已归属模拟股票多头的明确「危险信号」可由原定时 tab 无人值守执行，两项标签同现只处理一次。单独「右侧结束」仍须在原日报 tab 逐字展示后由 Ray 明确选择对应项目。开仓（包括混合计划）、做空和手工加密仍沿用各自授权。
 
-通过原 tab `cycle` 处理本次批准。执行前复核原回复、当期版次、原计划、同一 SIMULATE 账户、归属余额和券商精确可卖数。仅在同市场可交易时段、正常且未停牌、没有限制、未结或未知委托、实证可全量卖出时提交一笔 DAY/RTH MARKET SELL。到账余额高于或低于可归属量、可卖数不明、证据失效或错过有效提交窗口时待核，保留退出理由。在后续适用市场时段重新核查，并取得原 tab 新的明确决定才可继续。禁止自动补单、卖出他人仓位、借券或以开空替代平多。没有有效批准的读回不发委托。沪深市场在已核实可用市价卖出的情况下，按券商实证可卖全量提交。最佳买价显示的数量可能小于委托量，成交和剩余以实际回执核对。当前场所或券商已知限制时保留待核。流程沿用现有行情权限。
+按主机通知在原 tab 用同版 `scheduled-danger --handoff TOKEN` 执行策略退出。盘前在受监督句柄中等市场开放。策略授权以当前冻结报告、信号证明、固定发布、原持仓回合和退出委托为凭据。命令尝试后立即读回原委托。仍在途或待核时用 `reconcile` 继续读原计划，重启或更新报告也只对账已有或未知委托。明确回复仍通过原 tab 的 `cycle` 处理。执行前复核适用授权、当期版次、原计划、同一 SIMULATE 账户、归属余额和券商精确可卖数。仅在同市场可交易时段、正常且未停牌、没有限制、未结或未知委托、实证可全量卖出时提交一笔 DAY/RTH MARKET SELL。到账余额高于或低于可归属量、可卖数不明、证据失效或错过有效提交窗口时待核，保留退出理由。过期策略授权不重放。单独「右侧结束」如需继续，原 tab 须重新核查并取得新的明确决定。禁止自动补单、卖出他人仓位、借券或以开空替代平多。普通读取、同步、状态和历史演练均不发委托。沪深市场在已核实可用市价卖出的情况下，按券商实证可卖全量提交。最佳买价显示的数量可能小于委托量，成交和剩余以实际回执核对。当前场所或券商已知限制时保留待核。流程沿用现有行情权限。
 
 按原委托身份跟踪实收、部分成交、剩余、拒绝、取消与待核。重连、重启、重复批准及刷新均不重报。未知或未结时只对账，已受理订单只用原委托继续追踪。已确认拒绝或取消的清仓保留未成交数量，由原 tab 核对实际结果。本入口没有清仓重试命令。实证归零后仍按同版 [模拟回执与费用入口](../../../kelly_paper_receipts.md) 核实原开仓与清仓成交、最终归零及全部费用，再给原大类和纪律版本记录一次净结果。原账本没有开仓行时，先用原开仓报告与匹配的执行凭据定位回合。原纪律版本从原报告发布 SHA 的受信目录读取并留存摘要。旧纪录缺原版纪律、同版证据或明确的单一开仓归属时保留待核。部分或费用未核实不计已结算样本，净零须有真实结算证明。新版日报的历日结算明细继续显示原大类、纪律版本及净结果。母榜汇总将平多样本按已核实的当期纪律版本计算。
 
@@ -46,6 +46,7 @@ description: Plan first paper entries and verified held-stock long exits from th
 
 ```sh
 PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli --session "$session_id" --report-date "$report_day" plan --handoff "$token"
+PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli --session "$session_id" --report-date "$report_day" scheduled-danger --handoff "$token"
 PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli --session "$session_id" --report-date "$report_day" approve "$plan"
 PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli --session "$session_id" --report-date "$report_day" cycle "$plan"
 PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli --session "$session_id" --report-date "$report_day" status

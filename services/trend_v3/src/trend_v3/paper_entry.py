@@ -21,13 +21,26 @@ from .paper_risk import (
     existing_reservations,
     unit_notional,
 )
-from .paper_store import exit_receipt, project_holdings, save_exit_receipt, transaction
+from .paper_store import (
+    DANGER_AUTHORIZATIONS,
+    exit_receipt,
+    has_danger_authorizations,
+    project_holdings,
+    save_exit_receipt,
+    transaction,
+)
 
 OPEN_WAKE_SLACK = timedelta(seconds=2)
 OPEN_DISPATCH_SLACK = timedelta(seconds=30)
 LATE_DISPATCH_SLACK = timedelta(seconds=30)
 RETRY_EXPIRY = timedelta(minutes=1)
 RETRYABLE = {"rejected", "cancelled"}
+
+
+class DangerAuthorizationExpired(Exception):
+    """The original handoff changed before scheduled dispatch."""
+
+
 FIRST_NOT_SUBMITTED = {
     "open_dispatch_deadline",
     "late_dispatch_deadline",
@@ -754,6 +767,38 @@ class PaperEntry:
             late_reply=late_reply,
         )
 
+    def submit_danger(self, plan_id, item, verify_policy, *, now):
+        with transaction(self.database) as store:
+            plan, _ = self.current(store, plan_id)
+            if plan is None:
+                return None
+            (line,) = [line for line in plan["lines"] if line["item"] == item]
+            proof = verify_policy(plan, line)
+            if proof is None:
+                return self.outcome(line, "skipped", reason="exit_policy_unverified")
+            attempt = self.attempt(store, line)
+            if attempt:
+                return self.attempt_outcome(store, line, attempt)
+            if not late_trade_date(line, now):
+                return self.outcome(line, "skipped", reason="market_not_open")
+            key = self.economic_key(line)
+            token = "TV3" + fingerprint([key, 1])[:25]
+            store.execute(
+                """INSERT INTO attempts
+                   (token, economic_key, plan, item, quantity, number, state, reason)
+                   VALUES (?, ?, ?, ?, ?, 1, 'unknown', 'awaiting_broker_receipt')""",
+                (token, key, plan_id, item, line["quantity"]),
+            )
+            store.execute(DANGER_AUTHORIZATIONS)
+            store.execute(
+                "INSERT INTO danger_authorizations VALUES (?, ?, NULL)",
+                (token, encode(proof | {"authorized_at": now.isoformat()})),
+            )
+        return self.send(
+            plan_id, line, token, line["quantity"], late_deadline(line, now),
+            now=now, mode="danger", late_reply=None, verify_policy=verify_policy,
+        )
+
     def opening_event(self, store, plan_id, line, approved_at):
         for row in store.execute("SELECT * FROM replies WHERE plan=?", (plan_id,)):
             reply = json.loads(row["body"])
@@ -834,7 +879,10 @@ class PaperEntry:
                 return approved
         return None
 
-    def send(self, plan_id, line, token, quantity, deadline, *, now, mode, late_reply):
+    def send(
+        self, plan_id, line, token, quantity, deadline, *, now, mode, late_reply,
+        verify_policy=None,
+    ):
         # The committed reservation survives process death. The second transaction
         # serializes dispatch against plan withdrawal and broker reconciliation.
         with transaction(self.database) as store:
@@ -850,17 +898,24 @@ class PaperEntry:
                 "opening": "open_dispatch_deadline",
                 "late": "late_dispatch_deadline",
                 "retry": "retry_deadline",
+                "danger": "exit_policy_dispatch_deadline",
             }[mode]
             retry = mode == "retry"
             approval = None
-            if not retry:
+            if not retry and verify_policy is None:
                 approval = store.execute(
                     "SELECT quantity, at FROM approvals WHERE plan = ? AND item = ?",
                     (plan_id, line["item"]),
                 ).fetchone()
             if current is None:
                 result = ("skipped", None, 0, "plan_superseded")
-            elif not retry and (approval is None or approval["quantity"] != quantity):
+            elif verify_policy is not None and not self.current_danger(
+                store, current, line, token, now, verify_policy
+            ):
+                result = ("skipped", None, 0, "exit_policy_unverified")
+            elif verify_policy is None and not retry and (
+                approval is None or approval["quantity"] != quantity
+            ):
                 result = ("denied", None, 0, "ray_denied")
             elif late_reply is not None and (
                 instant(approval["at"]) != instant(late_reply["at"])
@@ -879,13 +934,27 @@ class PaperEntry:
             else:
 
                 def mark_submission(at=None):
-                    store.execute(
-                        "UPDATE attempt_dispatches SET submitted_at=? WHERE token=?",
-                        (
-                            (at or (self.clock() if self.clock else now)).isoformat(),
-                            token,
-                        ),
-                    )
+                    stamped = (at or (self.clock() if self.clock else now)).isoformat()
+                    if verify_policy is None:
+                        store.execute(
+                            "UPDATE attempt_dispatches SET submitted_at=? "
+                            "WHERE token=?",
+                            (stamped, token),
+                        )
+                    else:
+                        if not self.current_danger(
+                            store, current, line, token, now, verify_policy
+                        ):
+                            raise DangerAuthorizationExpired
+                        verified_at = self.clock() if self.clock else now
+                        if verified_at >= deadline:
+                            raise MissedOpening
+                        stamped = verified_at.isoformat()
+                        store.execute(
+                            "UPDATE danger_authorizations SET submitted_at=? "
+                            "WHERE token=?",
+                            (stamped, token),
+                        )
 
                 try:
                     response = self.broker.place_market(
@@ -896,6 +965,8 @@ class PaperEntry:
                         on_submit=mark_submission,
                     )
                     result = self.broker_result(response, quantity)
+                except DangerAuthorizationExpired:
+                    result = ("skipped", None, 0, "exit_policy_unverified")
                 except MissedOpening:
                     result = ("skipped", None, 0, expired)
                 except TimeoutError:
@@ -918,6 +989,20 @@ class PaperEntry:
                 save_exit_receipt(store, token, self.clock() if self.clock else now)
             return self.attempt_outcome(store, line, self.attempt(store, line))
 
+    def current_danger(self, store, plan, line, token, now, verify_policy):
+        proof = verify_policy(plan, line)
+        row = store.execute(
+            "SELECT body, submitted_at FROM danger_authorizations WHERE token=?",
+            (token,),
+        ).fetchone()
+        return (
+            proof is not None
+            and row is not None
+            and row["submitted_at"] is None
+            and row["body"] == encode(proof | {"authorized_at": now.isoformat()})
+            and late_trade_date(line, self.clock() if self.clock else now)
+        )
+
     def exit_blocker(self, store, plan, line, token, now):
         if not same_round_available(store, line, reservation=token):
             return "exit_origin_or_order_unverified"
@@ -939,7 +1024,35 @@ class PaperEntry:
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
             return "execution_conditions_unverified"
 
-    def reconcile(self, plan_id, *, now, pending_only=False):
+    def reconcile_danger(self, *, now):
+        """Follow the original policy attempts across same-day plan revisions."""
+        pending = {}
+        with transaction(self.database) as store:
+            if not has_danger_authorizations(store):
+                return []
+            rows = store.execute(
+                """SELECT attempts.plan, attempts.item FROM danger_authorizations
+                   JOIN attempts USING (token) JOIN plans ON plans.id=attempts.plan
+                   WHERE plans.report_day=?
+                   AND attempts.state IN ('active', 'unknown')""",
+                (self.session["date"],),
+            )
+            for row in rows:
+                pending.setdefault(row["plan"], set()).add(row["item"])
+            tracked = [
+                (plan, items)
+                for plan_id, items in pending.items()
+                if (plan := self.stored_plan(store, plan_id)[0]) is not None
+            ]
+        results = []
+        for plan, items in tracked:
+            self.broker.restore_scope(plan["account_scope"])
+            results.extend(
+                self.reconcile(plan["id"], now=now, pending_only=True, items=items)
+            )
+        return results
+
+    def reconcile(self, plan_id, *, now, pending_only=False, items=None):
         # Receipt I/O must never hold the SQLite placement lock. Keep a snapshot
         # and discard a late response if another observer/retry changed it.
         with transaction(self.database) as store:
@@ -948,6 +1061,8 @@ class PaperEntry:
                 return []
             pending = []
             for line in plan["lines"]:
+                if items is not None and line["item"] not in items:
+                    continue
                 attempt = self.attempt(store, line)
                 if attempt is None or attempt["plan"] != plan_id:
                     continue
@@ -981,6 +1096,7 @@ class PaperEntry:
                 for line in plan["lines"]
                 if (attempt := self.attempt(store, line)) is not None
                 and attempt["plan"] == plan_id
+                and (items is None or line["item"] in items)
             ]
 
     def reconcile_attempt(self, store, line, attempt, now, response):
@@ -1190,6 +1306,7 @@ class PaperEntry:
             result["approved"] = approval["quantity"] if approval else None
             results.append(self.public_outcome(result))
             pending_codes.add(line["code"])
+        has_danger = has_danger_authorizations(store)
         history = store.execute(
             """SELECT attempts.*, plans.body FROM attempts
                JOIN plans ON plans.id = attempts.plan
@@ -1210,7 +1327,10 @@ class PaperEntry:
                 line, attempt["state"], attempt["filled"], attempt["reason"]
             )
             result["quantity"] = attempt["quantity"]
-            result["approved"] = attempt["quantity"]
+            policy = has_danger and store.execute(
+                "SELECT 1 FROM danger_authorizations WHERE token=?", (attempt["token"],)
+            ).fetchone()
+            result["approved"] = None if policy else attempt["quantity"]
             if attempt["filled"] is not None:
                 result["remaining"] = attempt["quantity"] - attempt["filled"]
             results.append(

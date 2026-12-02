@@ -384,6 +384,8 @@ def render_exits(rows):
             if isinstance(labels, list) else []
         )
         details = [code, states[state], "、".join(reasons)]
+        if row.get("reason") == "exit_market_calendar_unverified":
+            details.append("缺市场日历")
         quantities = (("sellable", "可卖"), ("filled", "已成交"), ("remaining", "剩余"))
         if state == "due" and row.get("sellable") is None:
             quantities = (("quantity", "归属"),)

@@ -647,11 +647,29 @@ def test_late_board_and_sync_status_are_reported_separately(host):
     late = host.diagnostics("2026-12-02", uploaded=True)
     assert "08:32" in late["board"] and "晚于" in late["board"]
     assert "登录" not in late["board"] and "sync" not in late
-    notice = host.actions.events[-1][1]
-    assert late["board"] in notice
-    assert "紧邻" in notice and "单独" in notice
-    assert "show its exact display" in notice
-    assert "grants no approval and asks for no order or cycle" in notice
+    terminal, notice = host.actions.events[-1]
+    assert terminal == "t1"
+    instruction, placement, detail = notice.splitlines()
+    assert detail == late["board"]
+    assert "在卡片前紧邻的一条普通中文消息单独说明" in placement
+    assert "独立最终回复逐字显示正式计划卡" in placement
+    receipt = host.config / "daily-state/2026-12-02.paper-handoff.json"
+    token = json.loads(receipt.read_bytes())["token"]
+    plan_command = f"paper_cli plan --handoff {token}"
+    policy_command = f"paper_cli scheduled-danger --handoff {token}"
+    assert instruction.index(plan_command) < instruction.index(policy_command)
+    assert (
+        "only for authenticated danger signals on attributed simulated stock longs"
+        in instruction
+    )
+    assert "show the exact plan display by itself in a final reply" in instruction
+    assert (
+        "Openings and right-side-only exits still require an explicit "
+        "original-tab user decision"
+    ) in instruction
+    assert "Only an explicit original-tab reply permits" in formal
+    assert "follow the host's scoped scheduled-danger instructions" in formal
+    assert "Wait for Ray on openings and right-side-only exits" in formal
 
 
 @pytest.mark.parametrize(
