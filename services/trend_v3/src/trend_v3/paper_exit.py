@@ -7,6 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from .paper_authority import HEX_DIGEST, HEX_SHA, private_bytes, read_json, strict_json
+from .paper_calendar import frozen_calendars
 from .paper_evidence import TAIPEI, day, decimal, identity, instant, target
 
 OBSERVATIONS = "held-exit-observations.json"
@@ -76,6 +77,10 @@ def frame_reference(row):
 
 def _observations(directory, document, projection, cutoff):
     observed = {}
+    collection = projection.get("collection", {})
+    calendar_ref = collection.get("held_market_calendar")
+    target_evidence = collection.get("target_evidence", {})
+    calendars = frozen_calendars(directory, projection, cutoff) if calendar_ref else {}
     for path, digest in observation_refs(document).items():
         try:
             raw = private_bytes(directory / path)
@@ -88,11 +93,9 @@ def _observations(directory, document, projection, cutoff):
             owner = identity(row["instrument_id"])
             market = row["market"]
             code = row["code"]
-            expected = target(
-                projection.get("collection", {}),
-                "CN" if market in {"SH", "SZ"} else market,
-                day(projection["date"]),
-            )
+            calendar_market = "CN" if market in {"SH", "SZ"} else market
+            expected = target(collection, calendar_market, day(projection["date"]))
+            calendar = calendars.get(calendar_market)
             timestamp = instant(row["observed_at"])
             actual = day(row["data_date"])
             labels = row["labels"]
@@ -113,6 +116,14 @@ def _observations(directory, document, projection, cutoff):
                 and timestamp <= cutoff
                 and timestamp.date() >= actual
                 and timestamp.astimezone(TAIPEI).date() == day(projection["date"])
+                and (
+                    not calendar_ref
+                    or (
+                        calendar is not None
+                        and calendar == target_evidence.get(calendar_market)
+                        and instant(calendar["acquired_at"]) <= timestamp
+                    )
+                )
             )
             observed.setdefault(key, []).append(
                 {
@@ -123,6 +134,10 @@ def _observations(directory, document, projection, cutoff):
                     "sha256": digest,
                     "frame": image,
                     "frame_sha256": digest_image,
+                    **(
+                        {"calendar_sha256": calendar_ref["sha256"]}
+                        if calendar_ref else {}
+                    ),
                 }
                 if valid
                 else None
@@ -245,9 +260,21 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
         return None
     cutoff = instant(projection["cutoff"])
     rows = stock_origins(root, cutoff)
+    formal_capture = capture is not None
     capture = capture or {"revision": revision, "source_release": release}
     if not rows and not path.exists():
         return None
+    collection = projection.get("collection", {})
+    calendar_ref = collection.get("held_market_calendar")
+    target_evidence = collection.get("target_evidence", {})
+    calendars = frozen_calendars(directory, projection, cutoff) if calendar_ref else {}
+    for row in rows:
+        market = "CN" if row["market"] in {"SH", "SZ"} else row["market"]
+        calendar = calendars.get(market)
+        if (calendar_ref or (formal_capture and market == "CN")) and (
+            not calendar or calendar != target_evidence.get(market)
+        ):
+            row["reason"] = "exit_market_calendar_unverified"
     if path.exists():
         try:
             document = read_json(path)
@@ -264,7 +291,10 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
         for row in rows:
             key = (row["code"], row["market"], row.get("instrument_id"))
             values = observations.get(key, ())
-            if len(values) == 1 and values[0] is not None and "origin" in row:
+            if (
+                len(values) == 1 and values[0] is not None
+                and "origin" in row and "reason" not in row
+            ):
                 proof = values[0]
                 row.update(proof=proof, state="due" if proof["labels"] else "clear")
     return {
@@ -327,6 +357,45 @@ def matches_frozen_exit(row, line):
     )
 
 
+def danger_authorization(plan, line, row, info, launch):
+    """Identity of the policy decision, derived solely from frozen evidence."""
+    if (
+        row["state"] != "due"
+        or line.get("action") != "exit-long"
+        or line["direction"] != "long"
+        or line["product"] != "stock"
+        or line["order_type"] != "MARKET"
+        or line["session_date"] != plan["date"]
+        or not matches_frozen_exit(row, line)
+        or line["account_identity"] != line["origin"]["account_identity"]
+        or plan["account_scope"].get(line["account"]) != line["origin"]["account_scope"]
+        or "危险信号" not in row["proof"]["labels"]
+        or line["market"] in {"CN", "SH", "SZ"}
+        and not row["proof"].get("calendar_sha256")
+    ):
+        return None
+    return {
+        "policy": "trend-v3-held-stock-danger/v1",
+        "report_date": plan["date"],
+        "revision": plan["report_version"],
+        "release": info["source"]["commit"],
+        "reader": info["report_sha256"],
+        "report_hash": plan["report_hash"],
+        "launch": launch,
+        "owner": plan["owner"],
+        "session": plan["session"],
+        "plan": plan["id"],
+        "item": line["item"],
+        "account_identity": line["account_identity"],
+        "position": line["position_key"],
+        "origin_attempt": line["origin"]["attempt"],
+        "proof": row["proof"],
+        "session_date": line["session_date"],
+        "quantity": line["quantity"],
+    }
+
+
+
 def public_exits(rows, *, include_position=False):
     return [
         {
@@ -335,6 +404,7 @@ def public_exits(rows, *, include_position=False):
             **({"position": row["position"]} if include_position else {}),
             "labels": row.get("proof", {}).get("labels", []),
             "quantity": row.get("quantity") if row["state"] == "due" else None,
+            **({"reason": row["reason"]} if "reason" in row else {}),
         }
         for row in rows
         if row["state"] != "clear"
@@ -425,7 +495,20 @@ def exit_line(broker, row, report_day, now):
         }
         available, _ = broker.exit_inventory(line)
         line["sellable"] = available
-        return line if available == quantity else None
+        if available == quantity:
+            return line
+        if (
+            now < instant(session["opens_at"])
+            and "危险信号" in row["proof"]["labels"]
+            and (
+                row["market"] not in {"CN", "SH", "SZ"}
+                or row["proof"].get("calendar_sha256")
+            )
+        ):
+            # Broker sellable quantity may not be available in the premarket.
+            # The scheduled policy rechecks the full current inventory at dispatch.
+            return line
+        return None
     except (BrokerUnavailable, FactsMissing, KeyError, OSError, TypeError, ValueError):
         return None
 

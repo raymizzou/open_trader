@@ -220,11 +220,14 @@ def check_handoff(home, root, launch, upload, verification, authorize, *, wake=T
         token = binding["token"]
         message = (
             f"Trend V3 host delivery {day} {revision} {token}. "
-            "This is a host planning notice. Open the pinned daily report skill's "
+            "Open the pinned daily report skill's "
             "original-tab handoff section. Verify the latest revision and host "
-            f"receipt, then run paper_cli plan --handoff {token} and show its exact "
-            "display here. "
-            "This notice grants no approval and asks for no order or cycle."
+            f"receipt, then run paper_cli plan --handoff {token}. In this original "
+            f"tab start paper_cli scheduled-danger --handoff {token} as a supervised "
+            "command only for authenticated danger signals on attributed simulated "
+            "stock longs. Then show the exact plan display by itself in a final reply. "
+            "Openings and right-side-only exits still require an explicit original-tab "
+            "user decision."
         )
         diagnostics = delivery_diagnostics(root, launch, session, upload)
         if diagnostics:

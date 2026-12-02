@@ -5237,6 +5237,12 @@ def cn_bridge(home):
 
 @pytest.fixture
 def delivery_host(monkeypatch):
+    with synthetic_delivery_host(monkeypatch) as host:
+        yield host
+
+
+@contextmanager
+def synthetic_delivery_host(monkeypatch):
     from trend_v3.paper_report import atomic_private
 
     service = Path(__file__).resolve().parents[1]
