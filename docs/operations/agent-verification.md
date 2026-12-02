@@ -308,6 +308,33 @@ they do not change the scope-specific verification routes above.
   controlled time must not replace that evidence. Fake clocks are not required
   for tests that do not benefit from them.
 
+### Keep tests efficient without losing evidence
+
+- Cover a data matrix at the smallest observable behavior entry point that
+  protects its contract. Keep real CLI, storage, renderer and external-boundary
+  cases for integration, failures and side effects. Do not repeat expensive
+  setup merely to check another pure input combination.
+- Fast-forward business time only across intervals with no scheduled input or
+  required observation. Retain observable transitions and meaningful boundary
+  instants. Leave trading-window, timeout, cancellation and thread-synchronization
+  tests at their intended boundaries.
+- Share immutable inputs when useful. Isolate writable state and clock overrides
+  where test order or concurrency could otherwise affect the result.
+- Compare the same cases, interpreter, instrumentation and isolation before and
+  after a speed change. Report statuses, per-case and total timings, and work
+  counts separately from profiled time. Verify that existing independent
+  assertions still reject representative wrong behavior; retain failed logs.
+  There is no universal seconds threshold.
+
+For example, the native-cash entry and single-item Kelly fixtures in
+`services/trend_v3/tests/test_paper_entry.py` retain real submission, pending
+reconciliation and display refresh before advancing empty waits to the stored
+plan close. The cash tests retain the CLI and SQLite path through fill and
+no-replay checks. Historical Kelly coverage also retains the renderer CLI and
+reader binding checks. A mixed-market opening test must retain the complete schedule:
+jumping to the first order's close could skip another market's submission or
+approval deadline. Do not apply that shortcut to the shared default clock.
+
 ### Diagnose and verify repairs
 
 1. Keep the original failure, exact SHA, command, environment, worker count,
