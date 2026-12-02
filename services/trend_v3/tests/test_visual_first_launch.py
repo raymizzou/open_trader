@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -40,19 +41,38 @@ def test_host_prepare_loads_the_installed_space_and_packages_handoff(
     if launcher_form == "imported":
         (config / "daily_release.py").write_text(f"SPACE_ID = {SPACE!r}\n")
     initial = {p.name: p.read_bytes() for p in config.glob("*.py")}
+    prior_job = home / "Library/LaunchAgents/com.ray.trend507-daily.plist"
+    prior_job.parent.mkdir(parents=True)
+    prior = {
+        "Label": "com.ray.trend507-daily",
+        "ProgramArguments": [str(existing)],
+        "StartCalendarInterval": {"Hour": 8, "Minute": 30},
+        "StandardErrorPath": str(home / "prior-daily.err"),
+    }
+    prior_job.write_bytes(plistlib.dumps(prior))
+    original_plist = prior_job.read_bytes()
     output = tmp_path / "candidate"
     monkeypatch.setattr(Path, "home", classmethod(lambda _: home))
     monkeypatch.setattr(
         subprocess, "check_output",
         lambda command, **_: f"{PIN}\n" if "rev-parse" in command else "",
     )
-    assert prepare.prepare(release, output) == PIN
+    assert prepare.prepare(release, output, with_schedule=True) == PIN
     assert {p.name for p in output.iterdir()} == {
         "daily_host.py", "daily_sync.py", "daily_paper.py", "daily_handoff.py",
-        "daily_release.py", "run-daily.py",
+        "daily_release.py", "run-daily.py", prior_job.name,
+    }
+    assert prior_job.read_bytes() == original_plist
+    assert plistlib.loads((output / prior_job.name).read_bytes()) == prior | {
+        "StartCalendarInterval": [{"Minute": 0}, {"Hour": 8, "Minute": 30}],
+        "StartInterval": 120,
     }
     assert {p.name: p.read_bytes() for p in config.glob("*.py")} == initial
     assert f"SPACE_ID = {SPACE!r}" in (output / "daily_release.py").read_text()
+    prior_job.write_bytes(plistlib.dumps(prior | {"RunAtLoad": True}))
+    with pytest.raises(ValueError, match="daily job identity or trigger"):
+        prepare.prepare(release, tmp_path / "unsafe-candidate", with_schedule=True)
+    assert not (tmp_path / "unsafe-candidate").exists()
 
     # Only the prepared files and unchanged synthetic host dependencies are visible.
     install_home = tmp_path.resolve() / "candidate-home"
@@ -65,7 +85,7 @@ def test_host_prepare_loads_the_installed_space_and_packages_handoff(
         "class SyncDenied(ValueError): pass\nretry_sync = sync_allowed = None\n"
     )
     environment = {"HOME": str(install_home), "PATH": os.defpath}
-    for script in ("daily_host.py", "run-daily.py"):
+    for script in ("daily_host.py", "run-daily.py", "daily_handoff.py"):
         result = subprocess.run(
             [sys.executable, "-B", str(install / script), "--help"],
             capture_output=True, text=True, env=environment, timeout=10,
@@ -246,10 +266,8 @@ def test_scheduled_prompt_uses_report_day_consent_for_chargeable_fallback(
     assert "before sending" in prompt[proposal:consent]
     assert "Before the first paid, possibly paid or still-unknown-cost call" in prompt
     assert "ask once for this report day" in prompt[proposal:consent]
-    assert "May I use paid or unknown-cost official API calls" in prompt
-    assert f"for the {DAY} report" in prompt
-    for work in ("boards", "components", "signals", "snapshots", "pagination",
-                 "gaps", "same-day reruns"):
+    assert f"可否在 {DAY} 日报中使用收费或费用未知的官方行情 API" in prompt
+    for work in ("榜图", "成分", "信号", "快照", "分页", "补缺", "重跑"):
         assert work in prompt[proposal:consent]
     assert "that whole report day" in prompt[consent:]
     assert "without asking again for each endpoint" in prompt

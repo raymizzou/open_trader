@@ -1,0 +1,435 @@
+"""Apply a single scheduled tab's visual evidence without accessing WeChat or APIs."""
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from collection import board_text, save, state_lock, strength_value, valid_date
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+from trend_v3.paper_authority import read_json, scheduled_launch  # noqa: E402
+
+TAIPEI = ZoneInfo("Asia/Taipei")
+LOGIN_NOTICE = (
+    "微信出现登录或安全验证，趋势动物读榜已暂停。"
+    "请在官方微信手动处理，恢复后在原日报 tab 告知。"
+)
+
+
+def instant(value):
+    try:
+        observed = datetime.fromisoformat(value)
+        return observed.astimezone(TAIPEI) if observed.utcoffset() is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def visual_scope(board):
+    return (
+        (board.get("app"), board.get("page"), board.get("group"))
+        == ("趋势动物Pro", "大类资产", "金融资产")
+        and board_text(
+            board.get("source") or board.get("page_evidence")
+            or board.get("head_evidence")
+        )
+    )
+
+
+def update_status(indicator, today):
+    if not today:
+        return "stale"
+    if indicator == "green":
+        return "updated"
+    if indicator == "flashing_yellow":
+        return "updating"
+    return "unknown"
+
+
+def page_time(board):
+    displayed = board.get("page_timestamp")
+    clock = instant(displayed)
+    normalized = board.get("page_time_iso")
+    if normalized is None:
+        return clock
+    full = instant(normalized)
+    if clock is not None:
+        return clock if clock == full else None
+    if full is not None and isinstance(displayed, str):
+        short = re.fullmatch(r"(?:(?:更新日期|更新时间)[:：]\s*)?(\d\d/\d\d \d\d:\d\d)",
+                             displayed.strip())
+        if short and short[1] == full.strftime("%m/%d %H:%M"):
+            return full
+    return None
+
+
+def full_board_rows(board):
+    rows = board.get("rows")
+    if (
+        isinstance(rows, list) and rows
+        and type(board.get("header_count")) is int
+        and board["header_count"] == len(rows)
+        and board.get("tail_seen") is True and board_text(board.get("tail_evidence"))
+        and all(
+            isinstance(row, dict) and board_text(row.get("name"))
+            and row["name"] == row["name"].strip()
+            for row in rows
+        )
+        and len({row["name"] for row in rows}) == len(rows)
+    ):
+        return rows
+    return []
+
+
+def board_observation(state, args, board, observed):
+    empty = {"candidates": []}
+    if not visual_scope(board):
+        return empty | {"status": "unverified"}
+    updated = page_time(board)
+    if updated is None or updated > observed:
+        return empty | {"status": "unknown_version"}
+    current = updated.isoformat()
+    today = updated.date() == observed.date()
+    empty.update(
+        page_timestamp=current,
+        page_timestamp_display=board.get("page_timestamp"),
+        page_update=update_status(board.get("page_indicator"), today),
+    )
+    previous = state.get("page_timestamp")
+    if previous and current < previous:
+        return empty | {"status": "older_version"}
+    rows = full_board_rows(board)
+    if not rows:
+        return empty | {"status": "partial"}
+    old_versions = state.get("class_versions", {})
+    if previous is None:
+        baseline = max(
+            (value for value in daily_boards(args.state, args.day, observed)
+             if full_board_rows(value) and page_time(value) <= updated),
+            key=page_time,
+            default=None,
+        )
+        if baseline is not None:
+            previous = page_time(baseline).isoformat()
+            old_versions = {
+                row["name"]: row["version"] for row in full_board_rows(baseline)
+                if board_text(row.get("source")) and board_text(row.get("version"))
+            }
+            # The daily proof can supply a watermark but cannot itself claim
+            # any member read for the current version.
+            state.update(
+                page_timestamp=previous, advanced=False, class_versions=old_versions,
+                prior_classes={}, completed={},
+            )
+    if current != previous:
+        state.update(
+            page_timestamp=current, advanced=previous is not None,
+            prior_classes=old_versions, class_versions={}, completed={},
+        )
+    candidates, classes = {}, []
+    for row in rows:
+        name = row["name"]
+        row_date = valid_date(row.get("row_date"))
+        update = update_status(row.get("indicator"), today)
+        classes.append({"name": name, "update": update, "data_date": row_date})
+        version = row.get("version")
+        if not (board_text(version) and board_text(row.get("source"))):
+            version = None
+        if version is not None and row.get("indicator") == "green":
+            state["class_versions"][name] = version
+        previous_class = state["prior_classes"].get(name)
+        # An opaque class version and the page clock belong to distinct domains.
+        key = ["class", version] if version is not None else ["page", current]
+        completed = state["completed"].get(name)
+        strength = strength_value(row.get("strength"))
+        if (
+            state["advanced"]
+            and strength is not None
+            and (Decimal(strength) >= 80 or Decimal(strength) < 20)
+            and update == "updated"
+            and board_text(row.get("source"))
+            and (version is None or version != previous_class)
+            and completed != key and (version is not None or completed is None)
+            and row_date and row_date <= updated.date().isoformat()
+        ):
+            candidates[name] = {"version": key, "row_date": row_date}
+    state["active"] = dict(
+        slot=args.slot, launch=args.launch, day=args.day,
+        observed_at=observed.isoformat(), candidates=candidates, page_timestamp=current,
+    )
+    return empty | {
+        "status": "current" if state["advanced"] else "baseline",
+        "classes": classes, "candidates": list(candidates),
+    }
+
+
+IDENTITY = ("market", "instrument_type", "instrument_id")
+FIELDS = ("temperature", "strength", "signals")
+
+
+def verified_members(proof, row_date):
+    members = proof.get("members")
+    if (
+        not isinstance(members, list) or proof.get("page") != "class_components"
+        or not board_text(proof.get("source"))
+    ):
+        return {}, False
+    facts = {}
+    conflicting = set()
+    for row in members:
+        if not (
+            isinstance(row, dict)
+            and all(board_text(row.get(field)) for field in (*IDENTITY, "source"))
+            and row.get("data_date") == row_date
+            and type(row.get("removed")) is bool
+        ):
+            continue
+        identity = tuple(row[field] for field in IDENTITY)
+        if identity in facts:
+            conflicting.add(identity)
+        if row["removed"]:
+            facts[identity] = {"removed": True}
+            continue
+        strength = strength_value(row.get("strength"))
+        signals = row.get("signals")
+        if (
+            board_text(row.get("temperature")) and strength is not None
+            and isinstance(signals, list)
+            and all(board_text(signal) for signal in signals)
+        ):
+            facts[identity] = {
+                "temperature": row["temperature"], "strength": strength,
+                "signals": sorted(set(signals)), "removed": False,
+            }
+    facts = {key: fact for key, fact in facts.items() if key not in conflicting}
+    complete = (
+        type(proof.get("member_count")) is int
+        and proof["member_count"] == len(facts) == len(members)
+        and proof.get("tail_seen") is True and board_text(proof.get("tail_evidence"))
+    )
+    return facts, complete
+
+
+def daily_boards(state_path, day, before):
+    for report_day in (day, (date.fromisoformat(day) - timedelta(days=1)).isoformat()):
+        path = state_path.parent / report_day / "board-acquisition.json"
+        if not path.is_file():
+            continue
+        try:
+            raw = path.read_bytes()
+            value = json.loads(raw)
+            receipt_path = path.with_name("daily-completion.json")
+            completion = json.loads(receipt_path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(value, dict) or not isinstance(completion, dict):
+            continue
+        acquisition = completion.get("acquisition")
+        if not (
+            isinstance(acquisition, dict)
+            and acquisition.get("visual_status") in {"partial", "complete"}
+            and acquisition.get("proof_sha256") == hashlib.sha256(raw).hexdigest()
+            and completion.get("report_date") == report_day
+            and board_text(value.get("launch"))
+            and completion.get("launch") == value["launch"]
+        ):
+            continue
+        observed = instant(value.get("observed_at"))
+        timestamp = page_time(value)
+        if (
+            visual_scope(value) and value.get("mode") == "fresh"
+            and value.get("report_date") == report_day
+            and value.get("attempted") is True
+            and observed is not None and timestamp is not None
+            and timestamp <= observed < before
+            and isinstance(value.get("rows"), list)
+        ):
+            yield value
+
+
+def prior_members(args, name, candidate, observed):
+    matching = []
+    for board in daily_boards(args.state, args.day, observed):
+        dates = [
+            valid_date(row.get("row_date"))
+            for row in board["rows"]
+            if isinstance(row, dict) and row.get("name") == name
+        ]
+        if len(dates) != 1 or dates[0] is None or dates[0] > candidate["row_date"]:
+            continue
+        lists = board.get("hourly_comparison_members", [])
+        if not isinstance(lists, list):
+            continue
+        for proof in lists:
+            if not isinstance(proof, dict) or proof.get("group") != name:
+                continue
+            at = instant(proof.get("observed_at"))
+            if at and instant(board["observed_at"]) <= at < observed:
+                matching.append((at, verified_members(proof, dates[0])))
+    if not matching:
+        return {}, False
+    return max(matching, key=lambda item: item[0])[1]
+
+
+def member_changes(current, complete, previous, previous_complete):
+    changes = []
+    for identity, actual in current.items():
+        old = previous.get(identity)
+        row = {"instrument_id": identity[-1], "kind": "current"}
+        if actual["removed"]:
+            row["kind"] = "removed"
+        elif old and not old["removed"]:
+            fields = [field for field in FIELDS if (
+                Decimal(actual[field]) != Decimal(old[field]) if field == "strength"
+                else actual[field] != old[field]
+            )]
+            if fields:
+                row.update(kind="changed", fields=fields)
+        elif old or complete and previous_complete:
+            row["kind"] = "added"
+        changes.append(row)
+    if complete and previous_complete:
+        changes.extend(
+            {"instrument_id": identity[-1], "kind": "removed"}
+            for identity, fact in previous.items()
+            if identity not in current and not fact["removed"]
+        )
+    return changes
+
+
+def members_observation(state, args, payload, observed):
+    active = state.get("active", {})
+    name = payload.get("group")
+    if (
+        (active.get("slot"), active.get("launch"), active.get("day"))
+        != (args.slot, args.launch, args.day)
+        or name not in active["candidates"]
+        or observed < instant(active["observed_at"])
+    ):
+        return {"status": "unverified", "complete": False}
+    candidate = active["candidates"][name]
+    proof_version = payload.get("class_version")
+    page_stamp = page_time(payload)
+    if (
+        page_stamp is None or page_stamp.isoformat() != active["page_timestamp"]
+        or (
+            candidate["version"][0] == "class"
+            and proof_version != candidate["version"][1]
+        )
+    ):
+        return {"status": "version_unverified", "complete": False}
+    facts, complete = verified_members(payload, candidate["row_date"])
+    previous, previous_complete = prior_members(args, name, candidate, observed)
+    if complete:
+        state["completed"][name] = candidate["version"]
+        del active["candidates"][name]
+    return {
+        "status": "complete" if complete else "partial", "complete": complete,
+        "changes": member_changes(facts, complete, previous, previous_complete),
+        "members": [
+            dict(zip(IDENTITY, identity), data_date=candidate["row_date"], **fact)
+            for identity, fact in facts.items()
+        ],
+    }
+
+
+def apply_observation(state, args, payload, slot, observed):
+    empty = {"candidates": [], "complete": False}
+    latest = instant(state.get("slot"))
+    if latest and slot < latest:
+        return empty | {"status": "stale_slot"}
+    if args.action == "recover":
+        updated = page_time(payload)
+        blocked_at = instant(state.get("blocked_at"))
+        if not (
+            state.get("login_blocked") is True
+            and blocked_at is not None and blocked_at < observed
+            and payload.get("manual_confirmation") is True
+            and visual_scope(payload)
+            and updated is not None and updated <= observed
+        ):
+            return empty | {"status": "recovery_unverified"}
+        state.update(login_blocked=False, slot=args.slot)
+        state.pop("active", None)
+        state.pop("blocked_at", None)
+        return empty | {"status": "recovered"}
+    if state.get("login_blocked"):
+        return empty | {"status": "login_security"}
+    if slot != latest:
+        state["slot"] = args.slot
+        state.pop("active", None)
+    if payload.get("blocker") == "login_security" and board_text(payload.get("source")):
+        state.update(login_blocked=True, blocked_at=observed.isoformat())
+        state.pop("active", None)
+        return empty | {"status": "login_security", "notice": LOGIN_NOTICE}
+    if args.action == "board":
+        if state.get("active"):
+            return empty | {"status": "board_already_observed"}
+        return board_observation(state, args, payload, observed)
+    return members_observation(state, args, payload, observed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--slot", required=True)
+    parser.add_argument("--day", required=True)
+    parser.add_argument("--launch", required=True)
+    parser.add_argument("--formal", action="store_true")
+    parser.add_argument("action", choices=("status", "board", "members", "recover"))
+    parser.add_argument("input", type=Path, nargs="?")
+    args = parser.parse_args()
+    slot = instant(args.slot)
+    try:
+        if slot is None:
+            raise ValueError("visual observation needs a timezone-aware slot")
+        wall = (slot.hour, slot.minute)
+        valid_slot = (8, 30) <= wall < (16, 0) if args.formal else slot.minute == 0
+        report_day = slot.date() + timedelta(days=int(slot.hour >= 16))
+        if (
+            not valid_slot or slot.second or slot.microsecond
+            or report_day.isoformat() != args.day
+            or not re.fullmatch(r"[0-9a-f]{32}", args.launch)
+        ):
+            raise ValueError("invalid original report day, slot or launch")
+        home = Path.home()
+        root = home / ".local/share/trend-animals"
+        if (
+            args.state != root / "reports/_evidence/.hourly-visual.json"
+            or scheduled_launch(home, root, args.day)["launch"] != args.launch
+        ):
+            raise ValueError("host launch receipt does not match this hourly command")
+        if args.action == "status":
+            state = read_json(args.state) if args.state.exists() else {}
+            print(json.dumps({
+                "status": "login_security" if state.get("login_blocked") else "ready"
+            }))
+            return 0
+        if args.input is None:
+            raise ValueError("visual evidence path is required")
+        payload = read_json(args.input)
+        observed = instant(payload.get("observed_at"))
+        duration = 25 if not args.formal and slot.hour == 8 else 60
+        if not (observed and slot <= observed < slot + timedelta(minutes=duration)):
+            raise ValueError("visual evidence is outside its slot")
+        if args.state.resolve() == args.input.resolve():
+            raise ValueError("visual input and state paths must differ")
+        args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with state_lock(args.state):
+            state = read_json(args.state) if args.state.exists() else {}
+            result = apply_observation(state, args, payload, slot, observed)
+            save(args.state, state)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        print(f"Hourly visual evidence rejected: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
