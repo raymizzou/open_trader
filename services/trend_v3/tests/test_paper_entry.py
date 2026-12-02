@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -5197,6 +5198,12 @@ def cn_bridge(home):
 
 @pytest.fixture
 def delivery_host(monkeypatch):
+    with synthetic_delivery_host(monkeypatch) as host:
+        yield host
+
+
+@contextmanager
+def synthetic_delivery_host(monkeypatch):
     from trend_v3.paper_report import atomic_private
 
     service = Path(__file__).resolve().parents[1]

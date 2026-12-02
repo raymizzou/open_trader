@@ -206,10 +206,11 @@ def delivery_card(plan, *, historical=False, include_observations=False):
     approvals = {}
     for number, line in enumerate(plan["lines"], 1):
         if line.get("action") == "exit-long":
+            sellable = "待核" if line["sellable"] is None else f'{line["sellable"]} 股'
             approvals[line["item"]] = (
                 f"第{number}项 | {line['item']} | {line['code']} | "
                 f"{line['signal']} 平多 | 全量 {line['quantity']} 股 | "
-                f"可卖 {line['sellable']} 股 | 市价卖出 "
+                f"可卖 {sellable} | 市价卖出 "
                 f"{line['opens_at']} {line['timezone']}"
             )
             continue
@@ -244,6 +245,8 @@ def delivery_card(plan, *, historical=False, include_observations=False):
             if row["state"] == "pending":
                 code = " ".join(row["code"].split())
                 labels = "、".join(row["labels"])
+                if row.get("reason") == "exit_market_calendar_unverified":
+                    labels = "、".join(filter(None, (labels, "缺市场日历")))
                 rows.append(f"{code} | 退出待核" + (f" | {labels}" if labels else ""))
     if not historical and plan["lines"]:
         if context:

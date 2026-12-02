@@ -16,6 +16,11 @@ EXIT_RECEIPTS = """CREATE TABLE IF NOT EXISTS exit_receipts (
     PRIMARY KEY (token, at, body)
 )"""
 
+DANGER_AUTHORIZATIONS = """CREATE TABLE IF NOT EXISTS danger_authorizations (
+    token TEXT PRIMARY KEY REFERENCES attempts(token) ON DELETE CASCADE,
+    body TEXT NOT NULL, submitted_at TEXT
+)"""
+
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS position_history (identity TEXT, as_of TEXT,
         body TEXT NOT NULL, PRIMARY KEY(identity, as_of))""",
@@ -62,6 +67,13 @@ SCHEMA = (
         reference_price TEXT NOT NULL
     )""",
 )
+
+
+def has_danger_authorizations(store):
+    return store.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='danger_authorizations'"
+    ).fetchone() is not None
+
 
 
 def handoff_plan(path, scope, verification):

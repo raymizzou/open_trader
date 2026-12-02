@@ -23,7 +23,7 @@ from .paper_evidence import (
     text,
 )
 from .paper_facts import verify_membership
-from .paper_store import EXIT_RECEIPTS, SCHEMA
+from .paper_store import DANGER_AUTHORIZATIONS, EXIT_RECEIPTS, SCHEMA
 
 _DISPATCH_SCHEMA = frozenset(
     " ".join(statement.replace(" IF NOT EXISTS", "").split()) for statement in SCHEMA
@@ -54,7 +54,11 @@ _LEGACY_SCHEMA = frozenset(
 )
 
 
+_DANGER_TABLE = " ".join(DANGER_AUTHORIZATIONS.replace(" IF NOT EXISTS", "").split())
+
+
 def has_position_history(schema):
+    schema = schema - {_DANGER_TABLE}
     return schema in (_CURRENT_SCHEMA, _DISPATCH_SCHEMA, _HOLDINGS_SCHEMA)
 
 
@@ -138,6 +142,7 @@ def read_execution(path: Path):
         }
         if schemas not in (
             _CURRENT_SCHEMA, _DISPATCH_SCHEMA, _HOLDINGS_SCHEMA, _LEGACY_SCHEMA,
+            _CURRENT_SCHEMA | {_DANGER_TABLE}, _DISPATCH_SCHEMA | {_DANGER_TABLE},
         ):
             raise ValueError("expected the canonical paper execution schema")
         yield db, schemas
@@ -213,7 +218,7 @@ def report_execution(db, schemas, report):
             row["token"]: dict(row)
             for row in db.execute("SELECT * FROM attempt_dispatches")
         }
-        if schemas in (_CURRENT_SCHEMA, _DISPATCH_SCHEMA)
+        if schemas - {_DANGER_TABLE} in (_CURRENT_SCHEMA, _DISPATCH_SCHEMA)
         else {}
     )
     return ExecutionSnapshot(
@@ -223,7 +228,12 @@ def report_execution(db, schemas, report):
 
 def held_exit_attempts(db, schemas, root, opening, tokens):
     """Follow only independently authorized exits pointing back to this opening."""
-    from .paper_exit import discipline_for_release, matches_frozen_exit, retained_exits
+    from .paper_exit import (
+        danger_authorization,
+        discipline_for_release,
+        matches_frozen_exit,
+        retained_exits,
+    )
 
     results = {}
     evidence = root / "reports/_evidence"
@@ -253,7 +263,47 @@ def held_exit_attempts(db, schemas, root, opening, tokens):
                 report, report_execution(db, schemas, report), applicable
             )
         report, snapshot, applicable = checked[date, revision]
-        attempt, bound, scope, earliest = authorized_attempt(row["token"], snapshot)
+        authorization = (
+            db.execute(
+                "SELECT body, submitted_at FROM danger_authorizations WHERE token=?",
+                (row["token"],),
+            ).fetchone()
+            if _DANGER_TABLE in schemas else None
+        )
+        if authorization is None:
+            attempt, bound, scope, earliest = authorized_attempt(row["token"], snapshot)
+        else:
+            stored = strict_json(authorization["body"])
+            at = instant(stored.get("authorized_at"))
+            earliest = instant(authorization["submitted_at"])
+            expected = [
+                proof for frozen in applicable
+                if (proof := danger_authorization(
+                    plan, line, frozen, report.info, stored.get("launch")
+                )) is not None
+            ]
+            if (
+                len(expected) != 1
+                or at is None
+                or earliest is None
+                or not isinstance(stored.get("launch"), str)
+                or len(stored["launch"]) != 32
+                or instant(snapshot.plans[plan["id"]]["created"]) > at
+                or at < instant(report.info["cutoff"])
+                or not late_trade_date(line, at)
+                or not at <= earliest < late_deadline(line, at)
+                or stored != expected[0] | {"authorized_at": at.isoformat()}
+                or row["number"] != 1
+                or row["quantity"] != line["quantity"]
+                or row["economic_key"] != PaperEntry.economic_key(line)
+                or row["token"] != "TV3" + fingerprint([row["economic_key"], 1])[:25]
+                or row["token"] in snapshot.dispatches
+                or snapshot.orders[(line["account_identity"], row["order_id"])]
+                != [row["token"]]
+            ):
+                raise ValueError("official danger authorization is unverified")
+            attempt, bound = dict(row), line
+            scope = plan["account_scope"][line["account"]]
         if (
             bound != line
             or scope != line["origin"]["account_scope"]

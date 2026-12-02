@@ -28,7 +28,7 @@ from .paper_authority import (
 )
 from .paper_entry import LATE_DISPATCH_SLACK, PaperEntry, encode
 from .paper_evidence import TAIPEI, instant
-from .paper_exit import matches_frozen_exit, retained_exits
+from .paper_exit import danger_authorization, matches_frozen_exit, retained_exits
 from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable, FutuPaperBroker
 from .paper_report import prepare_report_evidence, refresh_report
@@ -198,6 +198,11 @@ def parse_args(argv=None):
         "plan", help="plan from the scheduled tab's latest daily report"
     )
     plan.add_argument("--handoff", help="pending trusted host planning notice")
+    danger = commands.add_parser(
+        "scheduled-danger",
+        help="execute the authenticated scheduled danger-exit policy",
+    )
+    danger.add_argument("--handoff", required=True)
     manual = commands.add_parser(
         "manual-holdings", help="record the original user crypto position snapshot"
     )
@@ -338,27 +343,42 @@ def run_daily(args):
 
     artifacts = None
     state = root / "reports/_evidence/.paper-entry"
-    if args.command == "plan":
+
+    def verify_handoff(token, info, *, fresh):
+        binding = handoff_identity(report_day, scope["launch"], info)
+        path = home / ".config/trend-animals/daily-state" / (
+            f"{report_day}.paper-handoff.json"
+        )
+        notice = read_json(path)
+        upload = upload_receipt(home, scope, info)
+        checked_at = utc_now()
+        if (
+            token != binding["token"]
+            or any(notice.get(key) != value for key, value in binding.items())
+            or notice.get("session") != scope["id"]
+            or notice.get("status") not in {"requested", "displayed"}
+            or upload.get("source") != "host Foundation"
+            or not 0 <= checked_at.timestamp() - upload.get("timestamp", 0)
+            or (fresh and checked_at.timestamp() - upload["timestamp"] > 300)
+        ):
+            raise ValueError("matching host planning notice is unavailable")
+
+    if args.command in {"plan", "scheduled-danger"}:
         artifacts = latest_report(root, report_day, pin)
-        upload = upload_receipt(home, scope, artifacts[2])
+        upload_receipt(home, scope, artifacts[2])
         if args.handoff:
-            binding = handoff_identity(report_day, scope["launch"], artifacts[2])
-            path = home / ".config/trend-animals/daily-state" / (
-                f"{report_day}.paper-handoff.json"
-            )
-            notice = read_json(path)
-            if (
-                args.handoff != binding["token"]
-                or any(notice.get(key) != value for key, value in binding.items())
-                or notice.get("session") != scope["id"]
-                or notice.get("status") not in {"requested", "displayed"}
-                or upload.get("source") != "host Foundation"
-                or not 0 <= now.timestamp() - upload.get("timestamp", 0) <= 300
-            ):
-                raise ValueError("matching host planning notice is unavailable")
+            verify_handoff(args.handoff, artifacts[2], fresh=True)
             retained_bridge(*artifacts, root / "reports/_evidence", for_paper=True)
             plan, _ = handoff_plan(state / "state.sqlite3", scope, artifacts[2])
-            if plan is not None:
+            if args.command == "scheduled-danger" and (
+                report_day != today.isoformat()
+                or instant(artifacts[2].get("cutoff")) is None
+                or instant(artifacts[2]["cutoff"]) > now
+                or plan is None
+                or not check_plan(plan)
+            ):
+                raise ValueError("matching host planning notice is unavailable")
+            if args.command == "plan" and plan is not None:
                 emit(public_plan(plan))
                 return 0
     if args.command == "status":
@@ -448,6 +468,36 @@ def run_daily(args):
             emit(plan)
         elif args.command == "status":
             emit(service.status(now=now))
+        elif args.command == "scheduled-danger":
+            def verify_policy(current, line):
+                try:
+                    if scheduled_scope(home, root, report_day, args.session) != scope:
+                        return None
+                    report, selection, info = latest_report(
+                        root, report_day, pin, source_only=True
+                    )
+                    verify_handoff(
+                        args.handoff, info, fresh=utc_now() >= instant(line["opens_at"])
+                    )
+                    cutoff = instant(info.get("cutoff"))
+                    if cutoff is None or cutoff > utc_now() or not check_plan(current):
+                        return None
+                    edition = root / "reports/_evidence" / report_day / info["revision"]
+                    frozen = retained_exits(report, selection, info, edition)
+                    for row in frozen:
+                        proof = danger_authorization(
+                            current, line, row, info, scope["launch"]
+                        )
+                        if proof is not None:
+                            return proof
+                    return None
+                except (
+                    KeyError, OSError, TypeError, ValueError,
+                    subprocess.SubprocessError,
+                ):
+                    return None
+
+            return run_scheduled_danger(service, plan, verify_policy)
         elif args.command == "reconcile":
             emit(public_results(args.plan, service.reconcile(args.plan, now=now)))
         else:
@@ -476,6 +526,48 @@ def run_daily(args):
                 refresh_report(root, report_day, pin, utc_now())
         finally:
             broker.close()
+    return 0
+
+
+def run_scheduled_danger(service, plan, verify_policy):
+    eligible = [
+        line for line in plan["lines"]
+        if line.get("action") == "exit-long" and verify_policy(plan, line) is not None
+    ]
+    results = []
+    pending = eligible
+    while pending:
+        waiting = []
+        for line in pending:
+            now = utc_now()
+            opens, closes = instant(line["opens_at"]), instant(line["closes_at"])
+            if now >= closes:
+                results.append(
+                    service.outcome(line, "skipped", reason="market_not_open")
+                )
+                continue
+            if now < opens:
+                if verify_policy(plan, line) is not None:
+                    waiting.append((opens, line))
+                continue
+            outcome = service.submit_danger(
+                plan["id"], line["item"], verify_policy, now=now
+            )
+            if outcome is None:
+                continue
+            if outcome["reason"] == "market_not_open":
+                # The broker confirmed that this session is at a break or closed.
+                waiting.append((min(closes, now + timedelta(seconds=30)), line))
+            else:
+                results.append(outcome)
+        pending = [line for _, line in waiting]
+        if waiting:
+            wake = min(when for when, _ in waiting)
+            sleep_open(min(30, max(0, (wake - utc_now()).total_seconds())))
+    observed = service.reconcile_danger(now=utc_now())
+    by_item = {row["item"]: row for row in results}
+    by_item.update({row["item"]: row for row in observed})
+    emit(public_results(plan["id"], by_item.values()))
     return 0
 
 

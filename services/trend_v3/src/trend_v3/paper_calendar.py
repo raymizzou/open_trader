@@ -1,0 +1,158 @@
+"""Acquire and validate the held-market calendar in the daily capture."""
+
+import re
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+
+from .paper_authority import private_bytes, strict_json
+from .paper_evidence import TAIPEI, day, instant
+from .paper_futu import BrokerUnavailable
+
+CALENDAR_FILE = "held-market-calendar.json"
+CALENDAR_SCHEMA = "trend-v3-held-market-calendar/v1"
+SOURCE = "OpenD request_trading_days"
+LOOKBACK_DAYS = 31
+
+
+def market_for_code(code):
+    exchange = code.split(".", 1)[0]
+    return "CN" if exchange in {"SH", "SZ"} else exchange
+
+
+def acquire_calendar(broker, report_day, revision, release, holdings, *, clock=None):
+    from .paper_facts import EQUITIES
+
+    clock = clock or (lambda: datetime.now(UTC))
+    end = day(report_day) - timedelta(days=1)
+    start = end - timedelta(days=LOOKBACK_DAYS - 1)
+    codes = {}
+    for holding in holdings:
+        code = holding["code"]
+        exchange = code.split(".", 1)[0]
+        holding_market = holding["market"]
+        if holding_market in {"SH", "SZ"}:
+            holding_market = "CN"
+        if exchange in EQUITIES and market_for_code(code) == holding_market:
+            codes.setdefault(exchange, code)
+    receipts = []
+    for code in sorted(codes.values()):
+        try:
+            rows = broker.planning_quote(
+                "request_trading_days",
+                code=code,
+                start=start.isoformat(),
+                end=end.isoformat(),
+            )
+            days = [
+                {key: row[key] for key in ("time", "trade_date_type")} for row in rows
+            ]
+        except (BrokerUnavailable, KeyError, OSError, TypeError, ValueError):
+            days = None
+        receipts.append(
+            {
+                "code": code,
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "acquired_at": clock().isoformat(),
+                "rows": days,
+            }
+        )
+    return {
+        "schema": CALENDAR_SCHEMA,
+        "source": SOURCE,
+        "report_date": report_day,
+        "source_revision": revision,
+        "source_release": release,
+        "receipts": receipts,
+    }
+
+
+def verified_calendars(document, report_day, revision, release, cutoff):
+    """Return independent per-market targets or an unresolved entry for that market."""
+    from .paper_facts import EQUITIES
+
+    stamp = day(report_day)
+    if (
+        not isinstance(document, dict)
+        or document.get("schema") != CALENDAR_SCHEMA
+        or document.get("source") != SOURCE
+        or document.get("report_date") != report_day
+        or document.get("source_revision") != revision
+        or document.get("source_release") != release
+        or cutoff is None
+        or cutoff.astimezone(TAIPEI).date() != stamp
+    ):
+        return {}
+    basis = stamp - timedelta(days=1)
+    start = basis - timedelta(days=LOOKBACK_DAYS - 1)
+    markets = {}
+    exchanges = set()
+    for receipt in document["receipts"]:
+        code = receipt["code"]
+        exchange, _, symbol = code.partition(".")
+        if exchange not in EQUITIES or not re.fullmatch(r"[A-Z0-9.\-]+", symbol):
+            continue
+        market = market_for_code(code)
+        observed = instant(receipt["acquired_at"])
+        rows = receipt["rows"]
+        sessions = []
+        if (
+            exchange not in exchanges
+            and observed is not None
+            and observed <= cutoff
+            and observed.astimezone(TAIPEI).date() == stamp
+            and day(receipt["start"]) == start
+            and day(receipt["end"]) == basis
+            and isinstance(rows, list)
+        ):
+            for row in rows:
+                session = day(row["time"])
+                if (
+                    session is None
+                    or not start <= session <= basis
+                    or session in sessions
+                    or row["trade_date_type"]
+                    not in (
+                        {"WHOLE", "MORNING"} if EQUITIES[exchange][4] else {"WHOLE"}
+                    )
+                ):
+                    sessions = []
+                    break
+                sessions.append(session)
+        markets.setdefault(market, []).append(
+            (observed, tuple(sorted(sessions))) if sessions else None
+        )
+        exchanges.add(exchange)
+    return {
+        market: None
+        if None in candidates or len({row[1] for row in candidates}) != 1
+        else {
+            "state": "verified",
+            "kind": "equity",
+            "source": SOURCE,
+            "report_date": report_day,
+            "basis_date": basis.isoformat(),
+            "covered_through": basis.isoformat(),
+            "sessions": [value.isoformat() for value in candidates[0][1]],
+            "acquired_at": max(row[0] for row in candidates).isoformat(),
+        }
+        for market, candidates in markets.items()
+    }
+
+
+def frozen_calendars(directory, projection, cutoff):
+    reference = projection.get("collection", {}).get("held_market_calendar", {})
+    try:
+        raw = private_bytes(directory / CALENDAR_FILE)
+        digest = sha256(raw).hexdigest()
+        if digest != reference.get("sha256"):
+            return {}
+        return verified_calendars(
+            strict_json(raw),
+            projection["date"],
+            reference["source_revision"],
+            reference["source_release"],
+            cutoff,
+        )
+    except (KeyError, OSError, TypeError, ValueError):
+        return {}

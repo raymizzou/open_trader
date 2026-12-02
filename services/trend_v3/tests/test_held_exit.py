@@ -7,7 +7,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta
 from hashlib import sha256
+from shutil import copytree
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 import test_paper_entry
@@ -31,6 +33,8 @@ from test_paper_entry import (
 from trend_v3 import kelly_paper, paper_report
 from trend_v3.kelly_paper_source import frozen_report
 from trend_v3.kelly_report import offline_verified_reader, report_kelly
+from trend_v3.paper_calendar import CALENDAR_FILE, acquire_calendar, verified_calendars
+from trend_v3.paper_futu import FutuPaperBroker
 
 delivery_host = test_paper_entry.delivery_host
 
@@ -142,9 +146,15 @@ def publish_exit_edition(
     tags,
     host,
     monkeypatch,
+    *,
+    calendar_sdk=None,
+    opening_source=None,
+    revision="v03",
+    boundary=None,
     **changes,
 ):
-    boundary = delivery_boundaries(home, root, live, host, monkeypatch)
+    if boundary is None:
+        boundary = delivery_boundaries(home, root, live, host, monkeypatch)
     report_path = root / "reports" / f"{DAY}.html"
     original = report_path.read_bytes()
     day_dir = root / "reports/_evidence" / DAY
@@ -154,9 +164,10 @@ def publish_exit_edition(
         (old / "reader-original.html").chmod(0o600)
     _, info = versioned_edition(
         root,
+        revision=revision,
         body=(old / "reader-original.html").read_bytes(),
     )
-    edition = day_dir / "v03"
+    edition = day_dir / revision
     prior = json.loads((old / "reader-projection.json").read_bytes())
     projection = {
         "date": DAY,
@@ -167,6 +178,24 @@ def publish_exit_edition(
             key: prior["collection"][key] for key in ("targets", "target_evidence")
         },
     }
+    if calendar_sdk is not None:
+        broker = FutuPaperBroker({"port": 11111}, sdk=calendar_sdk)
+        try:
+            calendar = acquire_calendar(
+                broker, DAY, revision, RELEASE,
+                [{"code": changes["code"], "market": changes["market"]}],
+                clock=lambda: now - timedelta(seconds=2),
+            )
+        finally:
+            broker.close()
+        path = private_input(edition, CALENDAR_FILE, calendar)
+        projection["collection"]["held_market_calendar"] = {
+            "sha256": sha256(path.read_bytes()).hexdigest(),
+            "source_revision": revision, "source_release": RELEASE,
+        }
+        projection["collection"]["target_evidence"].update(
+            verified_calendars(calendar, DAY, revision, RELEASE, now)
+        )
     projection["board_date"] = DATA_DAY
     projection["board_version"] = "synthetic-board"
     projection["collection"]["parent_board"] = {
@@ -182,13 +211,21 @@ def publish_exit_edition(
             {"name": "Unrelated class", "strength": 32},
         ],
     }
+    if opening_source is not None:
+        other_projection = json.loads(
+            (opening_source / "reader-projection.json").read_bytes()
+        )
+        projection.update(
+            selection_mode=other_projection["selection_mode"],
+            long=other_projection["long"],
+        )
     private_input(edition, "reader-projection.json", projection)
     private_input(
         edition,
         "selection-draft.json",
         {
             "report_date": DAY,
-            "revision": "v03",
+            "revision": revision,
             "cutoff": now.isoformat(),
             "source": {"commit": RELEASE},
         },
@@ -218,7 +255,7 @@ def publish_exit_edition(
         {
             "schema": "trend-v3-held-exit-observations/v1",
             "report_date": DAY,
-            "revision": "v03",
+            "revision": revision,
             "cutoff": now.isoformat(),
             "source_release": RELEASE,
             "records": [
@@ -231,7 +268,7 @@ def publish_exit_edition(
     )
     (edition / "selection-evidence.json").unlink()
     (edition / "report-verification.json").unlink()
-    binding = paper_report.prepare_report_evidence(root, DAY, "v03", RELEASE)
+    binding = paper_report.prepare_report_evidence(root, DAY, revision, RELEASE)
     private_input(
         edition,
         "report-verification.json",
@@ -241,6 +278,23 @@ def publish_exit_edition(
             "cutoff": now.isoformat(),
         },
     )
+    if opening_source is not None:
+        raw = opening_source / "bridge-fixture-native.json"
+        copied = edition / raw.name
+        copied.write_bytes(raw.read_bytes())
+        copied.chmod(0o600)
+        original = json.loads((opening_source / "selection-evidence.json").read_bytes())
+        bridge = original["daily_bridge"]
+        bridge.update(revision=revision, cutoff=now.isoformat(), **{
+            "projection_sha256": binding["projection_sha256"],
+        })
+        for row in bridge["observations"]:
+            for proof in (*row["sources"], *row["facts"].values()):
+                key = "path" if "path" in proof else "source"
+                proof[key] = proof[key].replace("/v02/", f"/{revision}/")
+        frozen = json.loads((edition / "selection-evidence.json").read_bytes())
+        frozen.update(schema=original["schema"], daily_bridge=bridge)
+        test_paper_entry.update_selection(edition, frozen)
     host_time(monkeypatch, lambda: now)
     assert (
         host.host_sync_once(home, DAY, NATIVE_LAUNCH, now.timestamp())["uploaded"]
@@ -252,6 +306,294 @@ def publish_exit_edition(
         ).read_bytes()
     )
     return notice["token"], boundary
+
+
+def use_calendar_response(sdk, monkeypatch):
+    single_day = sdk.request_trading_days
+
+    def calendar(**query):
+        if query["start"] == query["end"]:
+            return single_day(**query)
+        return 0, [{"time": DATA_DAY, "trade_date_type": "WHOLE"}]
+
+    monkeypatch.setattr(sdk, "request_trading_days", calendar)
+
+
+@pytest.mark.parametrize(("tags", "mode"), [
+    (["危险信号"], "unknown"),
+    (["危险信号", "右侧结束"], "unknown"),
+    (["危险信号"], "settle"),
+    (["危险信号"], "premarket"),
+])
+def test_scheduled_danger_exit_sells_once_without_reply(
+    tmp_path, monkeypatch, capsys, delivery_host, tags, mode,
+):
+    if mode == "settle":
+        settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host, scheduled=True)
+        return
+    if mode == "premarket":
+        scheduled_premarket_exit(tmp_path, monkeypatch, capsys, delivery_host)
+        return
+    sdk = BridgeOpenD()
+    root, live, _, clock, call = open_stock(
+        tmp_path, monkeypatch, capsys, cn_sdk=sdk,
+    )
+    clock.at += timedelta(seconds=4)
+    use_calendar_response(sdk, monkeypatch)
+    token, boundary = publish_exit_edition(
+        tmp_path, root, live, clock.at, tags, delivery_host, monkeypatch,
+        calendar_sdk=sdk, code="SH.699998", market="CN",
+        instrument_id="exact-CN-699998.SH",
+    )
+    (notice,) = boundary.wakes
+    assert f"scheduled-danger --handoff {token}" in notice
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    (line,) = plan["lines"]
+    assert line["quantity"] == 100
+
+    def lose_receipt(**params):
+        sdk.writes.append(params)
+        raise TimeoutError("synthetic lost acknowledgment")
+
+    monkeypatch.setattr(sdk, "place_order", lose_receipt)
+    assert call("scheduled-danger", "--handoff", token) == 0
+    capsys.readouterr()
+    assert call("status") == 0
+    (outcome,) = json.loads(capsys.readouterr().out)["held_exits"]
+    assert outcome["state"] == "unknown"
+
+    buy, sell = sdk.writes
+    assert (sell["code"], sell["trd_side"], sell["order_type"], sell["qty"],
+            sell["trd_env"], sell["acc_id"]) == (
+        "SH.699998", "SELL", "MARKET", 100, "SIMULATE", 42,
+    )
+    sdk.history.append(sell | {
+        "order_id": "synthetic-danger-exit", "order_status": "FILLED_PART",
+        "dealt_qty": 40, "dealt_avg_price": "19",
+    })
+    sdk.positions[0].update(qty=60, can_sell_qty=0)
+    clock.at += timedelta(seconds=1)
+    assert call("scheduled-danger", "--handoff", token) == 0
+    capsys.readouterr()
+    assert call("status") == 0
+    (partial,) = json.loads(capsys.readouterr().out)["held_exits"]
+    assert (partial["state"], partial["filled"], partial["remaining"]) == (
+        "partial", 40, 60,
+    )
+    assert sdk.writes == [buy, sell]
+    clock.at += timedelta(seconds=1)
+    revised, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, tags, delivery_host, monkeypatch,
+        calendar_sdk=sdk, code="SH.699998", market="CN", boundary=boundary,
+        revision="v04", instrument_id="exact-CN-699998.SH",
+    )
+    with pytest.raises(SystemExit, match="2"):
+        call("scheduled-danger", "--handoff", token)
+    assert call("plan", "--handoff", revised) == 0
+    revised_plan = json.loads(capsys.readouterr().out)
+    assert revised_plan["lines"] == []
+    assert call("scheduled-danger", "--handoff", revised) == 0
+    pending = json.loads(capsys.readouterr().out)["results"]
+    assert [(row["filled"], row["remaining"]) for row in pending] == [(40, 60)]
+    assert sdk.writes == [buy, sell]
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    with closing(sqlite3.connect(database)) as db:
+        stored, submitted = db.execute(
+            "SELECT body, submitted_at FROM danger_authorizations"
+        ).fetchone()
+        assert submitted is not None
+        assert json.loads(stored)["revision"] == "v03"
+        assert db.execute("SELECT COUNT(*) FROM replies").fetchone() == (1,)
+
+
+def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host):
+    from trend_v3 import paper_cli
+
+    sdk = BridgeOpenD()
+    root, _, _, _, _ = open_stock(home, monkeypatch, capsys, cn_sdk=sdk)
+    today, yesterday = "2026-11-25", DAY
+    session = "10000000-0000-4000-8000-000000000001"
+    launch = "6" * 32
+    for module in (sys.modules[__name__], test_paper_entry):
+        monkeypatch.setattr(module, "DAY", today)
+        monkeypatch.setattr(module, "DATA_DAY", yesterday)
+        monkeypatch.setattr(module, "NATIVE_LAUNCH", launch)
+    monkeypatch.setattr(test_paper_entry, "NATIVE_SESSION", session)
+    preopen = datetime.fromisoformat(f"{today}T08:30:00+08:00")
+    opening = preopen.replace(hour=9, minute=30)
+    scratch = home / "next-launch-fixture"
+    source, live, *_ = frozen_bridge(scratch, [("699998.SH", "CN", "unknown")])
+    copytree(source / "reports/_evidence" / today, root / "reports/_evidence" / today)
+    (root / "reports" / f"{today}.html").write_bytes(
+        (source / "reports" / f"{today}.html").read_bytes()
+    )
+    (root / "reports" / f"{today}.html").chmod(0o600)
+    relative_state = ".config/trend-animals/daily-state"
+    for name in (f"{today}.upload.json", f"{today}.launch.json"):
+        body = json.loads(
+            (scratch / relative_state / name).read_text().replace(
+                str(scratch), str(home)
+            )
+        )
+        private_input(home / relative_state, name, body)
+    transcripts = home / ".codex/sessions"
+    (transcripts / "prior").mkdir()
+    (prior,) = transcripts.glob("*.jsonl")
+    prior.rename(transcripts / "prior" / prior.name)
+    (new_transcript,) = (scratch / ".codex/sessions").glob("*.jsonl")
+    current = transcripts / new_transcript.name
+    current.write_text(new_transcript.read_text().replace(str(source), str(root)))
+    current.chmod(0o600)
+    live["cwd"] = live["foreground"]["cwd"] = str(root)
+    live["argv"] = [arg.replace(str(source), str(root)) for arg in live["argv"]]
+    sdk.snapshot_time = f"{yesterday} 15:00:00"
+    sdk.positions[0]["can_sell_qty"] = 0
+    use_calendar_response(sdk, monkeypatch)
+    assert test_paper_entry.run_daily_plan(
+        home, sdk, preopen, live, monkeypatch, command=("status",),
+    ) == 0
+    capsys.readouterr()
+    clock = SimpleNamespace(at=preopen)
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
+
+    def invoke(*command):
+        return paper_cli.main(["--session", session, "--report-date", today, *command])
+
+    def wait(seconds):
+        assert [row["trd_side"] for row in sdk.writes] == ["BUY"]
+        clock.at += timedelta(seconds=seconds)
+        if clock.at == opening:
+            uploaded = delivery_host.host_sync_once(
+                home, today, launch, clock.at.timestamp()
+            )
+            assert uploaded["uploaded"]
+            sdk.positions[0]["can_sell_qty"] = 100
+            sdk.snapshot_time = f"{today} 09:30:00"
+
+    monkeypatch.setattr(paper_cli, "sleep_open", wait)
+    token, _ = publish_exit_edition(
+        home, root, live, clock.at, ["危险信号"], delivery_host, monkeypatch,
+        calendar_sdk=sdk, code="SH.699998", market="CN",
+        instrument_id="exact-CN-699998.SH",
+    )
+    assert invoke("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    (line,) = plan["lines"]
+    assert line["quantity"] == 100 and line["sellable"] is None
+    assert invoke("scheduled-danger", "--handoff", token) == 0
+    assert clock.at == opening
+    assert [(row["trd_side"], row["qty"]) for row in sdk.writes] == [
+        ("BUY", 100), ("SELL", 100),
+    ]
+
+
+@pytest.mark.parametrize("tag", ["危险信号", "右侧结束"])
+def test_scheduled_danger_exit_never_approves_mixed_openings(
+    tmp_path, monkeypatch, capsys, delivery_host, tag,
+):
+    _, _, _, opening, _ = frozen_bridge(
+        tmp_path / "unrelated-capture", [("698887.SH", "CN", "qualified")],
+    )
+    sdk = BridgeOpenD()
+    root, live, _, clock, call = open_stock(tmp_path, monkeypatch, capsys, cn_sdk=sdk)
+    use_calendar_response(sdk, monkeypatch)
+    clock.at += timedelta(seconds=4)
+    token, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, [tag], delivery_host, monkeypatch,
+        calendar_sdk=sdk, opening_source=opening, code="SH.699998",
+        market="CN", instrument_id="exact-CN-699998.SH",
+    )
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert {row["code"]: row.get("action") for row in plan["lines"]} == {
+        "SH.698887": None, "SH.699998": "exit-long",
+    }
+    assert call("scheduled-danger", "--handoff", token) == 0
+    capsys.readouterr()
+    assert [(row["code"], row["trd_side"]) for row in sdk.writes] == [
+        ("SH.699998", "BUY"),
+        *([("SH.699998", "SELL")] if tag == "危险信号" else []),
+    ]
+    assert call("cycle", plan["id"]) == 2
+    capsys.readouterr()
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "user", "只确认第1项", clock.at)
+    assert call("approve", plan["id"]) == 0
+    capsys.readouterr()
+    assert (sdk.writes[-1]["code"], sdk.writes[-1]["trd_side"]) == ("SH.698887", "BUY")
+
+
+@pytest.mark.parametrize("case", [
+    "wrong-session", "wrong-tab", "new-release", "calendar-tamper",
+    "future-observation",
+    "pending-sell", "insufficient", "wrong-account", "changed-rule", "stale-receipt",
+    "old-token", "reader",
+])
+def test_scheduled_danger_exit_requires_current_original_handoff(
+    tmp_path, monkeypatch, capsys, delivery_host, case,
+):
+    from trend_v3 import paper_cli
+
+    sdk = BridgeOpenD()
+    root, live, _, clock, call = open_stock(tmp_path, monkeypatch, capsys, cn_sdk=sdk)
+    use_calendar_response(sdk, monkeypatch)
+    clock.at += timedelta(seconds=4)
+    token, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, ["危险信号"], delivery_host, monkeypatch,
+        calendar_sdk=sdk, code="SH.699998", market="CN",
+        instrument_id="exact-CN-699998.SH",
+        **({"observed_at": (clock.at + timedelta(minutes=1)).isoformat()}
+           if case == "future-observation" else {}),
+    )
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert bool(plan["lines"]) == (case != "future-observation")
+    if case == "wrong-session":
+        with pytest.raises(SystemExit, match="2"):
+            paper_cli.main([
+                "--session", "11111111-1111-1111-1111-111111111111",
+                "--report-date", DAY, "scheduled-danger", "--handoff", token,
+            ])
+    elif case == "reader":
+        assert call("status") == 0
+        capsys.readouterr()
+        assert paper_cli.main(
+            ["rehearse", str(root), DAY, "v03", "--release", RELEASE]
+        ) == 0
+    else:
+        if case == "wrong-tab":
+            live["labels"]["herdr.tab"] = "unrelated-tab"
+        elif case == "new-release":
+            monkeypatch.setattr(paper_cli, "release_pin", lambda home: "a" * 40)
+        elif case == "calendar-tamper":
+            artifact = root / "reports/_evidence" / DAY / "v03" / CALENDAR_FILE
+            artifact.write_bytes(artifact.read_bytes() + b" ")
+        elif case == "pending-sell":
+            monkeypatch.setattr(sdk, "order_list_query", lambda **_: (0, [{
+                "code": "SH.699998", "trd_side": "SELL", "order_status": "SUBMITTED",
+            }]))
+        elif case == "insufficient":
+            sdk.positions[0]["can_sell_qty"] = 99
+        elif case == "wrong-account":
+            sdk.positions[0]["acc_id"] = 123
+        elif case == "changed-rule":
+            releases = tmp_path / ".config/trend-animals/skill-releases"
+            rule = releases / RELEASE / "纪律.md"
+            rule.write_text("# 趋势交易纪律 v9.9（合成）\n")
+        elif case == "stale-receipt":
+            clock.at += timedelta(minutes=6)
+        elif case == "old-token":
+            token = "0" * 64
+        if case in {"wrong-tab", "new-release", "calendar-tamper",
+                    "stale-receipt", "old-token"}:
+            with pytest.raises(SystemExit, match="2"):
+                call("scheduled-danger", "--handoff", token)
+        else:
+            assert call("scheduled-danger", "--handoff", token) == 0
+    assert [order["trd_side"] for order in sdk.writes] == ["BUY"]
 
 
 @pytest.mark.parametrize("tags", [["危险信号"], ["右侧结束"], ["危险信号", "右侧结束"]])
@@ -289,19 +631,29 @@ def test_published_long_exit_through_original_tab(
     assert call("cycle", plan["id"]) == 2
     assert len(sdk.writes) == 1
     capsys.readouterr()
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "user", "只确认第1项", clock.at)
+    if "危险信号" in tags:
+        command = ("scheduled-danger", "--handoff", token)
+        expected = [0, 0]
+    else:
+        assert call("scheduled-danger", "--handoff", token) == 0
+        assert len(sdk.writes) == 1
+        clock.at += timedelta(seconds=1)
+        tab_record(
+            tmp_path, "assistant", plan["display"], clock.at, phase="final_answer"
+        )
+        clock.at += timedelta(seconds=1)
+        tab_record(tmp_path, "user", "只确认第1项", clock.at)
+        command = ("approve", plan["id"])
+        expected = [0, 2]
     start = Barrier(2, timeout=5)
 
-    def confirm():
+    def process():
         start.wait()
-        return call("approve", plan["id"])
+        return call(*command)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(confirm) for _ in range(2)]
-        assert sorted(task.result(timeout=10) for task in futures) == [0, 2]
+        futures = [pool.submit(process) for _ in range(2)]
+        assert sorted(task.result(timeout=10) for task in futures) == expected
     buy, sell = sdk.writes
     assert (buy["trd_side"], sell["trd_side"], sell["order_type"], sell["qty"]) == (
         "BUY",
@@ -452,8 +804,18 @@ def test_unverified_exit_skips_broker(
     assert not (root / "kelly-paper/paper-kelly.sqlite").exists()
 
 
-def settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host, *, fee_delay=0):
-    root, live, sdk, clock, call = open_stock(tmp_path, monkeypatch, capsys)
+def settle_stock_exit(
+    tmp_path, monkeypatch, capsys, delivery_host, *, fee_delay=0, scheduled=False,
+):
+    root, live, sdk, clock, call = open_stock(
+        tmp_path, monkeypatch, capsys, cn_sdk=BridgeOpenD() if scheduled else None,
+    )
+    code, market, currency = (
+        ("SH.699998", "CN", "CNY") if scheduled else ("US.ABC", "US", "USD")
+    )
+    opening_time = clock.at.replace(hour=9, minute=30, second=1)
+    if scheduled:
+        use_calendar_response(sdk, monkeypatch)
     clock.at += timedelta(seconds=4)
     token, _ = publish_exit_edition(
         tmp_path,
@@ -463,6 +825,10 @@ def settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host, *, fee_delay
         ["危险信号"],
         delivery_host,
         monkeypatch,
+        **({
+            "calendar_sdk": sdk, "code": code, "market": market,
+            "instrument_id": "exact-CN-699998.SH",
+        } if scheduled else {}),
     )
     assert call("plan", "--handoff", token) == 0
     plan = json.loads(capsys.readouterr().out)
@@ -476,11 +842,16 @@ def settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host, *, fee_delay
         return status, rows
 
     monkeypatch.setattr(sdk, "place_order", place)
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "user", "只确认第1项", clock.at)
-    assert call("approve", plan["id"]) == 0
+    if scheduled:
+        assert call("scheduled-danger", "--handoff", token) == 0
+    else:
+        clock.at += timedelta(seconds=1)
+        tab_record(
+            tmp_path, "assistant", plan["display"], clock.at, phase="final_answer"
+        )
+        clock.at += timedelta(seconds=1)
+        tab_record(tmp_path, "user", "只确认第1项", clock.at)
+        assert call("approve", plan["id"]) == 0
     capsys.readouterr()
     buy, sell = sdk.writes
     first_sale = (clock.at + timedelta(seconds=1)).isoformat()
@@ -524,7 +895,9 @@ def settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host, *, fee_delay
         fills = [deal("exit-partial", first_sale, 40, 18)]
         if qty == 100:
             fills.append(deal("exit-final", last_sale, 60, 19))
-        identity = dict(account_id="42", code="US.ABC")
+        identity = dict(
+            account_id="42", code=code, account_market=market, currency=currency
+        )
         orders = [
             order(
                 "paper-a",
@@ -535,7 +908,7 @@ def settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host, *, fee_delay
                 [
                     deal(
                         "opening-fill",
-                        (OPEN + timedelta(seconds=1)).isoformat(),
+                        opening_time.isoformat(),
                         100,
                         20,
                     ),
@@ -561,8 +934,8 @@ def settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host, *, fee_delay
                     "broker": "Futu",
                     "environment": "SIMULATE",
                     "account_id": "42",
-                    "account_market": "US",
-                    "currency": "USD",
+                    "account_market": market,
+                    "currency": currency,
                     "confirmed_at": clock.at.isoformat(),
                     "fees": {"paper-a": "1", "paper-b": fee},
                 }
@@ -824,13 +1197,17 @@ def test_next_daily_report_keeps_settled_group_and_discipline(
     assert prior.read_bytes() == prior_bytes
 
 
-@pytest.mark.parametrize("displayed_shares", [40, 0])
+@pytest.mark.parametrize(
+    ("displayed_shares", "tags"),
+    [(40, ["危险信号", "右侧结束"]), (0, ["危险信号", "右侧结束"]), (0, ["右侧结束"])],
+)
 def test_a_share_published_exit_through_original_tab(
     tmp_path,
     monkeypatch,
     capsys,
     delivery_host,
     displayed_shares,
+    tags,
 ):
     sdk = BridgeOpenD()
     root, live, _, clock, call = open_stock(
@@ -847,15 +1224,17 @@ def test_a_share_published_exit_through_original_tab(
         return 0, depth | {"svr_recv_time_bid": clock.at.isoformat()}
 
     monkeypatch.setattr(sdk, "get_order_book", book, raising=False)
+    use_calendar_response(sdk, monkeypatch)
     clock.at += timedelta(seconds=4)
     token, boundary = publish_exit_edition(
         tmp_path,
         root,
         live,
         clock.at,
-        ["右侧结束", "危险信号"],
+        tags,
         delivery_host,
         monkeypatch,
+        calendar_sdk=sdk,
         code="SH.699998",
         market="CN",
         instrument_id="exact-CN-699998.SH",
@@ -869,7 +1248,7 @@ def test_a_share_published_exit_through_original_tab(
         "exit-long",
         100,
     )
-    assert "右侧结束" in plan["display"] and "危险信号" in plan["display"]
+    assert all(tag in plan["display"] for tag in tags)
     assert "开空" not in plan["display"]
     assert call("approve", plan["id"]) == 2
     capsys.readouterr()
@@ -879,36 +1258,42 @@ def test_a_share_published_exit_through_original_tab(
         raise TimeoutError("synthetic lost acknowledgment")
 
     monkeypatch.setattr(sdk, "place_order", send)
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "user", "只确认第1项", clock.at)
-    with monkeypatch.context() as market_break:
-        market_break.setattr(
-            sdk,
-            "get_market_state",
-            lambda *, code_list: (
-                0,
-                [{"code": code_list[0], "market_state": "CLOSED"}],
-            ),
+    if "危险信号" in tags:
+        assert call("scheduled-danger", "--handoff", token) == 0
+        capsys.readouterr()
+    else:
+        clock.at += timedelta(seconds=1)
+        tab_record(
+            tmp_path, "assistant", plan["display"], clock.at, phase="final_answer"
         )
+        clock.at += timedelta(seconds=1)
+        tab_record(tmp_path, "user", "只确认第1项", clock.at)
+        with monkeypatch.context() as market_break:
+            market_break.setattr(
+                sdk,
+                "get_market_state",
+                lambda *, code_list: (
+                    0,
+                    [{"code": code_list[0], "market_state": "CLOSED"}],
+                ),
+            )
+            assert call("approve", plan["id"]) == 0
+        closed = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+        assert any(
+            order["reason"] == "market_not_open"
+            for event in closed
+            for order in event.get("results", [])
+        )
+        assert len(sdk.writes) == 1
+        clock.at = clock.at.replace(hour=13, minute=1, second=0)
+        sdk.snapshot_time = f"{DAY} 13:01:00"
+        assert call("approve", plan["id"]) == 2
+        capsys.readouterr()
+        assert len(sdk.writes) == 1
+        clock.at += timedelta(seconds=1)
+        tab_record(tmp_path, "user", "只确认第1项", clock.at)
         assert call("approve", plan["id"]) == 0
-    closed = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
-    assert any(
-        order["reason"] == "market_not_open"
-        for event in closed
-        for order in event.get("results", [])
-    )
-    assert len(sdk.writes) == 1
-    clock.at = clock.at.replace(hour=13, minute=1, second=0)
-    sdk.snapshot_time = f"{DAY} 13:01:00"
-    assert call("approve", plan["id"]) == 2
-    capsys.readouterr()
-    assert len(sdk.writes) == 1
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "user", "只确认第1项", clock.at)
-    assert call("approve", plan["id"]) == 0
-    capsys.readouterr()
+        capsys.readouterr()
     assert [(row["trd_side"], row["qty"]) for row in sdk.writes] == [
         ("BUY", 100),
         ("SELL", 100),
