@@ -133,6 +133,9 @@ Main reads the actual code, tests and diff, verifies the evidence, and assigns
 in-scope corrections. Main owns acceptance, all Git writes and PR delivery.
 The worker uses Git read-only.
 
+For test scope, clock isolation and efficient coverage, follow the
+[test design and stability guide](../../docs/operations/agent-verification.md#test-design-and-stability).
+
 Run the service checks from this directory with Python 3.12:
 
 ```sh

@@ -4864,6 +4864,44 @@ def frozen_bridge(
     return root, live, current, revision, selection
 
 
+@contextmanager
+def single_order_idle_clock(monkeypatch, root, clock, sdk, plan):
+    """Skip only empty receipt waits in these single-order entry fixtures."""
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    with paper_entry.transaction(database) as store:
+        stored = json.loads(store.execute(
+            "SELECT body FROM plans WHERE id = ?", (plan["id"],),
+        ).fetchone()["body"])
+    [line] = stored["lines"]
+    opens = datetime.fromisoformat(line["opens_at"])
+    closes = datetime.fromisoformat(line["closes_at"])
+    ordinary_wait = paper_cli.sleep_open
+    observed_pending = False
+
+    def wait(seconds):
+        nonlocal observed_pending
+        if not sdk.writes or clock.at < opens:
+            ordinary_wait(seconds)
+            return
+        # The first receipt-loop sleep follows real reconciliation and refresh.
+        # Keep that wait too; no receipt or other fixture event arrives until
+        # the caller publishes it after cycle returns at the stored close.
+        assert len(sdk.writes) == 1 and not sdk.history
+        assert sdk.writes[0]["code"] == line["code"]
+        if observed_pending:
+            assert clock.at < closes
+            clock.at = closes
+        else:
+            observed_pending = True
+            ordinary_wait(seconds)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(paper_cli, "sleep_open", wait)
+        yield
+    assert observed_pending
+    assert clock.at == closes
+
+
 def kelly_report_capture(tmp_path, monkeypatch, capsys, *, ambiguous=False, minute=45):
     """Create a synthetic opening, then freeze a different day's reader board."""
     specifications = [("309987.SZ", "CN", "qualified")]
@@ -4913,7 +4951,8 @@ def kelly_report_capture(tmp_path, monkeypatch, capsys, *, ambiguous=False, minu
     show_plan(tmp_path, plan, clock.at)
     clock.at += timedelta(seconds=1)
     tab_record(tmp_path, "user", "只确认第1项", clock.at)
-    assert invoke("cycle", plan["id"]) == 0
+    with single_order_idle_clock(monkeypatch, root, clock, sdk, plan):
+        assert invoke("cycle", plan["id"]) == 0
     capsys.readouterr()
     [placed] = sdk.writes
     sdk.history = [{
@@ -5569,7 +5608,7 @@ def test_daily_cn_plan_and_execution_with_zero_value_us_position(
 def test_daily_native_cash_order_ignores_account_power(
     tmp_path, monkeypatch, capsys, power, fresh_capacity,
 ):
-    _, live, now, _, _ = frozen_bridge(
+    root, live, now, _, _ = frozen_bridge(
         tmp_path, [("600001.SH", "CN", "qualified")],
     )
 
@@ -5608,7 +5647,11 @@ def test_daily_native_cash_order_ignores_account_power(
     sdk.cash_capacity = fresh_capacity
     sdk.calls.clear()
     tab_record(tmp_path, "user", "只确认第1项", clock.at)
-    assert invoke("cycle", plan["id"]) == 0
+    if fresh_capacity == 1000:
+        with single_order_idle_clock(monkeypatch, root, clock, sdk, plan):
+            assert invoke("cycle", plan["id"]) == 0
+    else:
+        assert invoke("cycle", plan["id"]) == 0
     output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     [result] = next(row["results"] for row in output if row.get("results"))
     assert any(kind == "funds" for kind, _ in sdk.calls)

@@ -749,17 +749,18 @@ def test_late_board_and_sync_status_are_reported_separately(host):
     policy_command = f"paper_cli scheduled-danger --handoff {token}"
     assert instruction.index(plan_command) < instruction.index(policy_command)
     assert (
-        "only for authenticated danger signals on attributed simulated stock longs"
+        "for authenticated danger signals and verified right-side openings with "
+        "a current instrument temperature of 平 on attributed simulated stock longs"
         in instruction
     )
     assert "show the exact plan display by itself in a final reply" in instruction
     assert (
-        "Openings and right-side-only exits still require an explicit "
-        "original-tab user decision"
+        "Openings and exits based solely on the generic right-side-end tag still "
+        "require an explicit original-tab user decision"
     ) in instruction
     assert "Only an explicit original-tab reply permits" in formal
     assert "follow the host's scoped scheduled-danger instructions" in formal
-    assert "Wait for Ray on openings and right-side-only exits" in formal
+    assert "Wait for Ray on openings and exits based solely on the generic" in formal
 
 
 @pytest.mark.parametrize(
