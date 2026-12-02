@@ -6,7 +6,7 @@ from contextlib import ExitStack
 from decimal import Decimal, localcontext
 from hashlib import sha256
 
-from .kelly_ledger import KellyLedger
+from .kelly_ledger import KellyLedger, has_held_exit_rounds
 from .kelly_paper_receipts import require_formal_ledger
 from .kelly_paper_source import (
     authorized_attempt,
@@ -182,7 +182,7 @@ def _opening_label(report, line, evidence_root):
     return row["group"], row["name"], code
 
 
-def _open_positions(db, as_of):
+def _open_positions(db, as_of, *, include_unvalued=False):
     result = {}
     for row in db.execute("SELECT * FROM position_history"):
         at = instant(row["as_of"])
@@ -205,7 +205,10 @@ def _open_positions(db, as_of):
         and position.get("source") is None and decimal(position.get("quantity"))
         # Legacy unattributed reads can carry forward quantity and cost, but
         # remove the only independent broker valuation. Do not revive that row.
-        and decimal(position.get("unrealized_pnl")) is not None
+        and (
+            decimal(position.get("unrealized_pnl")) is not None
+            or include_unvalued and position.get("attribution_verified") is True
+        )
     }
 
 
@@ -343,13 +346,14 @@ def _settled_count(ledger, report, groups, as_of):
     if ledger is None:
         return None
     count = 0
+    scope, params = _sample_scope(ledger, report)
     rows = ledger.execute(
-        """SELECT r.source_group, r.closed_at, r.net_pnl, MIN(e.occurred_at)
+        f"""SELECT r.source_group, r.closed_at, r.net_pnl, MIN(e.occurred_at)
         FROM rounds AS r LEFT JOIN trade_events AS e
             ON e.round_id=r.round_id AND e.event_type='settle'
-        WHERE r.environment='SIMULATE' AND r.report_ref=? AND r.net_pnl IS NOT NULL
+        WHERE r.environment='SIMULATE' AND ({scope}) AND r.net_pnl IS NOT NULL
         GROUP BY r.round_id""",
-        (report.ref,),
+        params,
     )
     for group, closed_at, net_pnl, settled_at in rows:
         if group not in groups:
@@ -362,6 +366,16 @@ def _settled_count(ledger, report, groups, as_of):
             return None
         count += settled <= as_of
     return count
+
+
+def _sample_scope(ledger, report):
+    if "held_exits" in report.selection and has_held_exit_rounds(ledger):
+        return (
+            "r.report_ref=? OR EXISTS (SELECT 1 FROM held_exit_rounds h "
+            "WHERE h.round_id=r.round_id AND h.exit_report_ref=?)",
+            (report.ref, report.ref),
+        )
+    return "r.report_ref=?", (report.ref,)
 
 
 def _group_metrics(rounds):
@@ -391,14 +405,15 @@ def _scoped_metrics(ledger, report, groups, as_of):
         return {}
     confirmed = {group: [] for group in groups}
     unverified = set()
+    scope, params = _sample_scope(ledger, report)
     rounds = ledger.execute(
-        """SELECT r.round_id, r.source_group, r.closed_at, r.net_pnl, r.return_base,
+        f"""SELECT r.round_id, r.source_group, r.closed_at, r.net_pnl, r.return_base,
                   MIN(e.occurred_at) AS settled_at
         FROM rounds AS r LEFT JOIN trade_events AS e
             ON e.round_id=r.round_id AND e.event_type='settle'
-        WHERE r.environment='SIMULATE' AND r.report_ref=? AND r.net_pnl IS NOT NULL
+        WHERE r.environment='SIMULATE' AND ({scope}) AND r.net_pnl IS NOT NULL
         GROUP BY r.round_id""",
-        (report.ref,),
+        params,
     )
     with localcontext(prec=64):
         for row in rounds:

@@ -28,6 +28,7 @@ from .paper_authority import (
 )
 from .paper_entry import LATE_DISPATCH_SLACK, PaperEntry, encode
 from .paper_evidence import TAIPEI, instant
+from .paper_exit import matches_frozen_exit, retained_exits
 from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable, FutuPaperBroker
 from .paper_report import prepare_report_evidence, refresh_report
@@ -75,7 +76,9 @@ def public_plan(plan):
         "date": plan["date"],
         "report_version": plan["report_version"],
         "lines": [
-            {field: row[field] for field in public_fields} for row in plan["lines"]
+            {field: row[field] for field in public_fields}
+            | {field: row[field] for field in ("action", "sellable") if field in row}
+            for row in plan["lines"]
         ],
         "skipped": [
             {
@@ -101,12 +104,19 @@ def public_plan(plan):
             }
             for row in plan["manual"]
         ]
+    if "held_exits" in plan:
+        result["held_exits"] = [
+            {field: val for field, val in row.items() if field != "position"}
+            for row in plan["held_exits"]
+        ]
     result["display"] = plan_display(plan)
     if "observations" in plan:
         result["observations"] = plan["observations"]
     if not plan["lines"]:
         reasons = {row["reason"] for row in plan["skipped"]}
-        if reasons <= {"verified_no_signal"}:
+        if any(row["state"] == "pending" for row in plan.get("held_exits", ())):
+            execution = "evidence_incomplete"
+        elif reasons <= {"verified_no_signal"}:
             execution = "verified_no_candidates"
         elif any(
             reason.endswith(("_unverified", "_unavailable", "_conflict"))
@@ -146,6 +156,12 @@ def plan_report(
         now,
         allow_late=service.session["kind"] == "scheduled",
     )
+    if "held_exits" in selection and service.session["kind"] == "scheduled":
+        directory = evidence_dir / info["report_date"] / info["revision"]
+        facts["held_exits"] = retained_exits(artifacts[0], selection, info, directory)
+        facts["report_context"] = {
+            "release": info["source"]["commit"], "cutoff": info["cutoff"],
+        }
     return public_plan(
         service.plan(
             report, facts, now=clock() if clock else now, was_delivered=was_delivered
@@ -301,9 +317,21 @@ def run_daily(args):
             digest = sha256(
                 (info["projection_sha256"] + info["selection_sha256"]).encode()
             )
-            return (
-                plan["report_version"] == info["revision"]
-                and plan["report_hash"] == digest.hexdigest()
+            if (
+                plan["report_version"] != info["revision"]
+                or plan["report_hash"] != digest.hexdigest()
+            ):
+                return False
+            exits = [
+                line for line in plan["lines"] if line.get("action") == "exit-long"
+            ]
+            if not exits:
+                return True
+            evidence = root / "reports/_evidence" / report_day / info["revision"]
+            frozen = retained_exits(report, selection, info, evidence)
+            return all(
+                any(matches_frozen_exit(row, line) for row in frozen)
+                for line in exits
             )
         except (KeyError, OSError, TypeError, ValueError):
             return False
@@ -456,7 +484,8 @@ def public_results(plan_id, outcomes):
     for row in outcomes:
         result = PaperEntry.public_outcome(row) | {"item": row["item"]}
         if (
-            row["state"] in {"rejected", "cancelled"}
+            row.get("action") != "exit-long"
+            and row["state"] in {"rejected", "cancelled"}
             and row.get("reconciled")
             and row.get("remaining")
         ):

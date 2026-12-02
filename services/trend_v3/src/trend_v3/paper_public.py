@@ -14,6 +14,11 @@ PAPER_STATES = {
     "cancelled": "剩余撤销",
 }
 PAPER_REASONS = {
+    "exit_same_session": "当期已有平多委托",
+    "exit_liquidity_unverified": "当前可成交买盘待核",
+    "exit_inventory_unverified": "原模拟多头或全量可卖数待核",
+    "exit_order_pending": "同标的已有未结或待核委托",
+    "exit_origin_or_order_unverified": "原开仓归属或未结委托待核",
     "board_unverified": "榜单日期或版本证据待核",
     "verified_no_signal": "已核实无开仓信号",
     "board_seat_unverified": "榜单席位证据待核",
@@ -326,6 +331,53 @@ def reason_label(reason):
     return PAPER_REASONS.get(reason) if isinstance(reason, str) else None
 
 
+def render_exits(rows):
+    states = {
+        "due": "待平多", "pending": "退出待核", "active": "已受理",
+        "partial": "部分成交", "filled": "已成交", "cancelled": "已取消",
+        "unknown": "委托待核", "rejected": "委托被拒",
+    }
+    if not isinstance(rows, list):
+        return ""
+    displayed = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        code, state = row.get("code"), row.get("state")
+        if (
+            not isinstance(code, str) or not PAPER_CODE.fullmatch(code)
+            or not isinstance(state, str) or state not in states
+        ):
+            continue
+        labels = row.get("labels")
+        reasons = (
+            [tag for tag in ("右侧结束", "危险信号") if tag in labels]
+            if isinstance(labels, list) else []
+        )
+        details = [code, states[state], "、".join(reasons)]
+        quantities = (("sellable", "可卖"), ("filled", "已成交"), ("remaining", "剩余"))
+        if state == "due" and row.get("sellable") is None:
+            quantities = (("quantity", "归属"),)
+            details.append("可卖待核")
+        for field, caption in quantities:
+            number = holding_number(row.get(field))
+            if number is not None and number >= 0 and number == int(number):
+                details.append(f"{caption} {int(number)} 股")
+        if state == "filled":
+            net = holding_number(row.get("net_pnl"))
+            currency = row.get("currency")
+            if net is None or currency not in {"USD", "HKD", "CNY"}:
+                details.append("费用及净结果待结算")
+            else:
+                result = "盈利" if net > 0 else "亏损" if net < 0 else "持平"
+                details.append(f"已结算 {result} {net:f} {currency}")
+        summary = " · ".join(value for value in details if value)
+        displayed.append(f"<li>{summary}</li>")
+    if not displayed:
+        return ""
+    return '<ul class="paper-exits">' + "".join(displayed) + "</ul>"
+
+
 def render_simulation(paper, report_day, report_revision, *, favorite_heat=None):
     if (
         not isinstance(report_revision, str)
@@ -341,7 +393,7 @@ def render_simulation(paper, report_day, report_revision, *, favorite_heat=None)
     if "holdings" in paper:
         return render_holdings(
             paper["holdings"], report_day, report_revision, favorite_heat=favorite_heat
-        )
+        ) + render_exits(paper.get("held_exits"))
     rows = []
     for record in paper["results"] + paper["skipped"]:
         if not isinstance(record, dict):

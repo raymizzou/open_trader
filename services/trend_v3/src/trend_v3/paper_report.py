@@ -20,6 +20,7 @@ from .paper_evidence import (
     BRIDGE_REPORT_SCHEMA,
     REPORT_SCHEMA,
     day,
+    decimal,
     instant,
 )
 
@@ -95,6 +96,7 @@ def prepare_report_evidence(
     release,
     *,
     observation_builder=None,
+    exit_builder=None,
 ):
     """Write a private canonical selection for an unpublished report revision."""
     if (
@@ -151,6 +153,14 @@ def prepare_report_evidence(
         selection["schema"] = BRIDGE_REPORT_SCHEMA
         selection["daily_bridge"] = observation_builder(directory, report, selection)
         retained_bridge(report, selection, selection, directory.parents[1])
+    from .paper_exit import freeze_exits
+
+    exits = (
+        exit_builder(directory, report, revision, release) if exit_builder
+        else freeze_exits(root, directory, report, revision, release)
+    )
+    if exits is not None:
+        selection["held_exits"] = exits
     payload = encode(selection).encode()
     with NamedTemporaryFile(dir=directory, prefix=".selection-") as temporary:
         temporary.write(payload)
@@ -323,13 +333,28 @@ def display_bytes(
     return result.encode("utf-8")
 
 
-def stored_status(root, report_day, now, info=None):
+def stored_status(root, report_day, now, info=None, *, selection=None):
     from .kelly_paper_source import has_position_history, read_execution
     from .paper_entry import PaperEntry
+    from .paper_exit import public_exits
+    from .paper_store import retained_holdings
+
+    exits = public_exits((selection or {}).get("held_exits", {}).get("rows", []))
+
+    def frozen_status():
+        if not exits:
+            return None
+        revision = info["revision"]
+        return {
+            "schema": "trend-v3-paper-entry.v1",
+            "date": report_day, "report_version": revision,
+            "results": [], "skipped": [], "held_exits": exits,
+            "holdings": retained_holdings(root, report_day, revision, now),
+        }
 
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
     if not database.exists():
-        return None
+        return frozen_status()
     with read_execution(database) as (store, schema):
         row = store.execute(
             "SELECT body FROM plans JOIN current_plan ON plans.id=current_plan.id "
@@ -337,10 +362,10 @@ def stored_status(root, report_day, now, info=None):
             (report_day,),
         ).fetchone()
         if row is None:
-            return None
+            return frozen_status()
         plan = strict_json(row["body"])
         if info is not None and plan["report_version"] != info["revision"]:
-            return None
+            return frozen_status()
         if info is not None and (
             plan["date"] != report_day
             or plan["report_hash"]
@@ -356,9 +381,64 @@ def stored_status(root, report_day, now, info=None):
             "kind": "scheduled",
         }
         broker = type("ReadOnly", (), {"environment": "SIMULATE"})()
-        return PaperEntry(database, broker, scope).read_status(
+        status = PaperEntry(database, broker, scope).read_status(
             store, now, has_position_history=has_position_history(schema),
         )
+        if info is not None and status.get("held_exits"):
+            with_exit_results(root, info, status["held_exits"], now)
+        return status
+
+
+def with_exit_results(root, info, rows, now):
+    import sqlite3
+
+    from .kelly_ledger import KellyLedger, has_held_exit_rounds
+    from .kelly_paper_receipts import require_formal_ledger
+
+    ledger = root / "kelly-paper/paper-kelly.sqlite"
+    if not ledger.exists():
+        return
+    digest = sha256(
+        (info["projection_sha256"] + info["selection_sha256"]).encode()
+    ).hexdigest()
+    reference = f"{info['report_date']}/{info['revision']}/{digest}"
+    try:
+        with KellyLedger(ledger).read() as db:
+            require_formal_ledger(db)
+            if not has_held_exit_rounds(db):
+                return
+            values = {}
+            for record in db.execute(
+                """SELECT r.instrument_key, r.net_pnl, r.currency, r.source_group,
+                          r.round_id, MIN(e.occurred_at) AS settled
+                   FROM held_exit_rounds h JOIN rounds r USING (round_id)
+                   JOIN trade_events e USING (round_id)
+                   WHERE h.exit_report_ref=? AND e.event_type='settle'
+                   GROUP BY r.round_id""",
+                (reference,),
+            ):
+                settled = instant(record["settled"])
+                if settled is None or settled > now:
+                    continue
+                net = decimal(record["net_pnl"])
+                if net is None:
+                    continue
+                for event in db.execute(
+                    """SELECT occurred_at, cash_adjustment FROM trade_events
+                       WHERE round_id=? AND event_type='adjustment'""",
+                    (record["round_id"],),
+                ):
+                    if instant(event["occurred_at"]) > now:
+                        net -= decimal(event["cash_adjustment"])
+                values.setdefault(record["instrument_key"], []).append({
+                    "net_pnl": str(net), "currency": record["currency"],
+                })
+            for row in rows:
+                matches = values.get(row["code"], ())
+                if row["state"] == "filled" and len(matches) == 1:
+                    row.update(matches[0])
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return
 
 
 def read_favorite_display(directory, info):
@@ -398,7 +478,8 @@ def verified_display(root, info, *, manifest=None):
     ):
         raise ValueError("daily display source binding does not match")
     as_of = instant(manifest["as_of"])
-    paper = stored_status(root, report_day, as_of, info)
+    source = frozen_report(root, report_day, revision, info["source"]["commit"])
+    paper = stored_status(root, report_day, as_of, info, selection=source.selection)
     with_kelly = manifest.get("kelly") is True
     presentation = manifest.get("presentation")
     if presentation is not None and (
@@ -407,7 +488,6 @@ def verified_display(root, info, *, manifest=None):
         raise ValueError("daily display presentation is unavailable")
     kelly = None
     if with_kelly:
-        source = frozen_report(root, report_day, revision, info["source"]["commit"])
         if source.info != info:
             raise ValueError("daily display source binding does not match")
         kelly = report_kelly(root, evidence, source, as_of)
@@ -444,7 +524,7 @@ def refresh_report(root, report_day, release, now):
             *latest_report(root, report_day, release, source_only=True)
         )
         info = source.info
-        paper = stored_status(root, report_day, now, info)
+        paper = stored_status(root, report_day, now, info, selection=source.selection)
         reader = root / "reports" / f"{report_day}.html"
         evidence = root / "reports/_evidence" / report_day / info["revision"]
         kelly = report_kelly(root, evidence, source, now)
@@ -494,7 +574,9 @@ def refresh_report(root, report_day, release, now):
                 and previous == manifest | {"as_of": previous["as_of"]}
                 and private_bytes(reader) == output
                 and verified_display(root, info) == output
-                and stored_status(root, report_day, evaluated_at, info) == paper
+                and stored_status(
+                    root, report_day, evaluated_at, info, selection=source.selection
+                ) == paper
             ):
                 return previous
         except (OSError, ValueError, KeyError, TypeError):

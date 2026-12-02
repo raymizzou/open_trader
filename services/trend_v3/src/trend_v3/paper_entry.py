@@ -7,6 +7,13 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .paper_evidence import TAIPEI, candidate_gap, candidates, decimal, instant, text
+from .paper_exit import (
+    discipline_for_release,
+    exit_line,
+    placed_exit_codes,
+    public_exits,
+    same_round_available,
+)
 from .paper_futu import MissedOpening
 from .paper_risk import (
     Portfolio,
@@ -14,7 +21,7 @@ from .paper_risk import (
     existing_reservations,
     unit_notional,
 )
-from .paper_store import project_holdings, transaction
+from .paper_store import exit_receipt, project_holdings, save_exit_receipt, transaction
 
 OPEN_WAKE_SLACK = timedelta(seconds=2)
 OPEN_DISPATCH_SLACK = timedelta(seconds=30)
@@ -49,6 +56,7 @@ def late_trade_date(line, at):
     return (
         line["product"] in {"stock", "etf", "future"}
         and at >= instant(line["opens_at"])
+        and (line.get("action") != "exit-long" or at < instant(line["closes_at"]))
         and at.astimezone(ZoneInfo(line["timezone"])).date().isoformat()
         == line["session_date"]
     )
@@ -57,7 +65,10 @@ def late_trade_date(line, at):
 def late_deadline(line, at):
     zone = ZoneInfo(line["timezone"])
     tomorrow = at.astimezone(zone).date() + timedelta(days=1)
-    return min(at + LATE_DISPATCH_SLACK, datetime.combine(tomorrow, time(), zone))
+    deadline = min(at + LATE_DISPATCH_SLACK, datetime.combine(tomorrow, time(), zone))
+    if line.get("action") == "exit-long":
+        deadline = min(deadline, instant(line["closes_at"]))
+    return deadline
 
 
 def observation_status(related, lines, skipped, manual):
@@ -73,7 +84,7 @@ def observation_status(related, lines, skipped, manual):
                 "task_id": row["task_id"],
             }
     for number, row in enumerate(lines, 1):
-        for path in row["observation_paths"]:
+        for path in row.get("observation_paths", ()):
             by_path[path] = {
                 "state": "awaiting_approval", "item": row["item"], "number": number,
             }
@@ -168,6 +179,21 @@ class PaperEntry:
                 content["observations"] = observation_status(
                     facts["daily_bridge_routes"], lines, skipped, content["manual"]
                 )
+            if facts.get("held_exits"):
+                exit_lines = []
+                exits = []
+                for row in facts["held_exits"]:
+                    if row["state"] == "due":
+                        line = exit_line(self.broker, row, report["date"], now)
+                        if line is not None and same_round_available(store, line):
+                            exit_lines.append(line)
+                        else:
+                            row = row | {"state": "pending"}
+                    exits.append(row)
+                lines.extend(exit_lines)
+                content["held_exits"] = public_exits(exits, include_position=True)
+                content["report_context"] = facts["report_context"]
+                content["account_scope"] = self.broker.account_scope()
             content_hash = fingerprint(content)
             if previous and previous["content_hash"] == content_hash:
                 return previous
@@ -249,8 +275,12 @@ class PaperEntry:
             skipped.extend(candidate_gap(row, str(error)) for row in rows)
             return []
 
+        closed = placed_exit_codes(store, self.session["date"])
         lines = []
         for row in rows:
+            if row["code"] in closed:
+                skipped.append(candidate_gap(row, "exit_same_session"))
+                continue
             row["account_identity"] = portfolio.accounts.get(row["account"], {}).get(
                 "identity"
             )
@@ -302,6 +332,13 @@ class PaperEntry:
         if row is None:
             return None, None
         plan = json.loads(row["body"])
+        if "held_exits" in plan and (
+            plan["id"] != plan_id or plan["content_hash"] != fingerprint({
+                key: value for key, value in plan.items()
+                if key not in {"id", "content_hash"}
+            })
+        ):
+            return None, None
         if (plan["date"], plan["owner"], plan["session"]) != (
             self.session["date"],
             self.session["owner"],
@@ -499,7 +536,7 @@ class PaperEntry:
             return False
         (selected,) = reply["items"]
         line = items.get(selected.get("item"))
-        if line is None:
+        if line is None or line.get("action") == "exit-long":
             return False
         attempt = self.attempt(store, line)
         at = instant(reply["at"])
@@ -668,7 +705,7 @@ class PaperEntry:
                 )
             previous_fills = self.previous_fills(store, line) if attempt else 0
             execution_line = line
-            if late_reply is not None:
+            if late_reply is not None and line.get("action") != "exit-long":
                 execution_line, reason = (
                     self.recheck_late(line, self.clock() if self.clock else now)
                     if self.recheck_late is not None
@@ -676,16 +713,18 @@ class PaperEntry:
                 )
                 if reason:
                     return self.finalize(store, plan_id, line, reason)
-            reason = self.execution_blocker(
-                store,
-                execution_line,
-                quantity,
-                previous_fills,
-                current_portfolio,
-                late=late_reply is not None,
-                after_close=late_reply is not None
-                and now >= instant(line["closes_at"]),
-            )
+            reason = None
+            if line.get("action") != "exit-long":
+                reason = self.execution_blocker(
+                    store,
+                    execution_line,
+                    quantity,
+                    previous_fills,
+                    current_portfolio,
+                    late=late_reply is not None,
+                    after_close=late_reply is not None
+                    and now >= instant(line["closes_at"]),
+                )
             if reason:
                 if retry:
                     return self.outcome(line, "skipped", reason=reason)
@@ -779,7 +818,8 @@ class PaperEntry:
 
     def authorized_retry(self, store, plan, line, attempt, now, retry):
         if (
-            not retry
+            line.get("action") == "exit-long"
+            or not retry
             or attempt["plan"] != plan["id"]
             or attempt["state"] not in RETRYABLE
         ):
@@ -832,6 +872,10 @@ class PaperEntry:
                 result = ("skipped", None, 0, "report_revised_or_unverified")
             elif self.clock is not None and self.clock() >= deadline:
                 result = ("skipped", None, 0, expired)
+            elif line.get("action") == "exit-long" and (
+                exit_reason := self.exit_blocker(store, current, line, token, now)
+            ):
+                result = ("skipped", None, 0, exit_reason)
             else:
 
                 def mark_submission(at=None):
@@ -870,7 +914,36 @@ class PaperEntry:
                    filled_notional=? WHERE token=?""",
                 (*result, self.filled_notional(response, result[2]), token),
             )
+            if line.get("action") == "exit-long":
+                save_exit_receipt(store, token, self.clock() if self.clock else now)
             return self.attempt_outcome(store, line, self.attempt(store, line))
+
+    def exit_blocker(self, store, plan, line, token, now):
+        if not same_round_available(store, line, reservation=token):
+            return "exit_origin_or_order_unverified"
+        try:
+            discipline = line["origin"]["discipline"]
+            if discipline_for_release(discipline["release"]) != discipline:
+                return "exit_origin_or_order_unverified"
+            self.broker.restore_scope(plan["account_scope"])
+            terms, reason = (
+                self.recheck_late(line, self.clock() if self.clock else now)
+                if self.recheck_late else (None, "execution_conditions_unverified")
+            )
+            if reason or not terms:
+                return reason or "execution_conditions_unverified"
+            if not self.broker.market_open(line):
+                return "market_not_open"
+            _, reason = self.broker.exit_inventory(line)
+            if reason:
+                return reason
+            if not self.broker.executable_exit_book(
+                line, self.clock() if self.clock else now
+            ):
+                return "exit_liquidity_unverified"
+            return None
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            return "execution_conditions_unverified"
 
     def reconcile(self, plan_id, *, now, pending_only=False):
         # Receipt I/O must never hold the SQLite placement lock. Keep a snapshot
@@ -941,6 +1014,10 @@ class PaperEntry:
                 (attempt["token"],),
             )
             store.execute("DELETE FROM retries WHERE token=?", (attempt["token"],))
+            if line.get("action") == "exit-long":
+                save_exit_receipt(
+                    store, attempt["token"], self.clock() if self.clock else now
+                )
             return
         store.execute(
             """UPDATE attempts SET state=?, order_id=?, filled=?, reason=?,
@@ -959,6 +1036,10 @@ class PaperEntry:
                 attempt["token"],
             ),
         )
+        if line.get("action") == "exit-long":
+            save_exit_receipt(
+                store, attempt["token"], self.clock() if self.clock else now
+            )
 
     @staticmethod
     def broker_result(response, quantity):
@@ -988,6 +1069,10 @@ class PaperEntry:
 
     @staticmethod
     def economic_key(line):
+        if line.get("action") == "exit-long":
+            return encode(
+                ["exit-long", line["position_key"], line["origin"]["attempt"]]
+            )
         return encode(
             [
                 line["market"],
@@ -1038,6 +1123,7 @@ class PaperEntry:
             "item": line["item"],
             "code": line["code"],
             "direction": line["direction"],
+            **({"action": line["action"]} if "action" in line else {}),
             "quantity": line["quantity"],
             "state": state,
             "filled": filled,
@@ -1142,7 +1228,38 @@ class PaperEntry:
                 }
             )
             pending_codes.add(line["code"])
+        exits = [dict(row) for row in plan.get("held_exits", ())]
+        for line in plan["lines"]:
+            if line.get("action") != "exit-long":
+                continue
+            (detail,) = [
+                row for row in exits if row["position"] == line["position_key"]
+            ]
+            attempt = self.attempt(store, line)
+            decision = self.decision(store, plan["id"], line)
+            receipt = exit_receipt(store, attempt["token"], now) if attempt else None
+            if receipt is not None:
+                filled = receipt["filled"]
+                detail.update(
+                    state=(
+                        "partial" if receipt["state"] == "active" and filled
+                        else receipt["state"]
+                    ),
+                    filled=filled,
+                    remaining=(
+                        receipt["quantity"] - filled if filled is not None else None
+                    ),
+                )
+            elif attempt is not None and attempt["state"] == "unknown":
+                detail["state"] = "unknown"
+            elif decision is not None or not verified:
+                detail["state"] = "pending"
+            else:
+                detail["sellable"] = line["sellable"]
+        for row in exits:
+            row.pop("position", None)
         return {
+            **({"held_exits": exits} if exits else {}),
             "schema": "trend-v3-paper-entry.v1",
             "date": plan["date"],
             "report_version": plan["report_version"],
@@ -1192,7 +1309,10 @@ class PaperEntry:
                 ]
             )
             group = groups.setdefault(key, {"line": line, "attempts": []})
-            group["attempts"].append(dict(attempt) | {"direction": line["direction"]})
+            group["attempts"].append(
+                dict(attempt)
+                | {"direction": line["direction"], "action": line.get("action")}
+            )
         if not groups:
             return
         try:
@@ -1205,6 +1325,7 @@ class PaperEntry:
                 for key, old in previous.items():
                     if old.get("source") == "manual":
                         continue
+                    old["attribution_verified"] = False
                     old["unrealized_pnl"] = None
                     if old.get("quantity") == "0":
                         old["quantity"] = None
@@ -1224,9 +1345,12 @@ class PaperEntry:
             old = previous.get(key, {})
             flat = old.get("flat_attempts", {})
             quantity, cost, known_cost = 0, decimal(0), True
-            signed_quantity, directions = 0, set()
+            signed_quantity, reductions, directions = 0, 0, set()
             for attempt in attempts:
                 amount = max(0, attempt["filled"] - flat.get(attempt["token"], 0))
+                if attempt["action"] == "exit-long":
+                    reductions += amount
+                    continue
                 quantity += amount
                 if amount:
                     direction = -1 if attempt["direction"] == "short" else 1
@@ -1238,7 +1362,11 @@ class PaperEntry:
                         known_cost = False
                     else:
                         cost += notional
-            expected = decimal(signed_quantity) if len(directions) <= 1 else None
+            expected = (
+                decimal(signed_quantity - reductions)
+                if len(directions) <= 1 and (not reductions or directions == {1})
+                and (not reductions or signed_quantity >= reductions) else None
+            )
             account = accounts.get(line["account"], {})
             positions = account.get("positions")
             valid = (
@@ -1271,12 +1399,15 @@ class PaperEntry:
                 "average_entry": None,
                 "unrealized_pnl": None,
                 "flat_attempts": flat,
+                "attribution_verified": False,
                 "as_of": now.isoformat(),
             }
             if actual == 0:
+                body["attribution_verified"] = True
                 body["quantity"] = "0"
                 body["flat_attempts"] = {a["token"]: a["filled"] for a in attempts}
             elif actual is not None and actual == expected:
+                body["attribution_verified"] = True
                 body["quantity"] = str(actual)
                 multiplier = decimal(line["multiplier"])
                 average = (
@@ -1297,7 +1428,10 @@ class PaperEntry:
                 ):
                     # Equal net quantity alone cannot attribute an account position
                     # whose verified cost contradicts the V3 fill ledger.
-                    body.update(quantity=None, average_entry=None, unrealized_pnl=None)
+                    body.update(
+                        quantity=None, average_entry=None, unrealized_pnl=None,
+                        attribution_verified=False,
+                    )
                     updates[key] = body
                     continue
                 mark = decimal(position.get("mark"))
@@ -1459,6 +1593,6 @@ class PaperEntry:
         fields = ("code", "state", "filled", "remaining", "active", "reason")
         return {field: result[field] for field in fields} | {
             field: result[field]
-            for field in ("direction", "quantity", "approved")
+            for field in ("direction", "action", "quantity", "approved")
             if field in result
         }

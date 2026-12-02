@@ -393,7 +393,8 @@ def late_execution_terms(broker, line, now):
             zone,
             now,
             future=future,
-            live=True,
+            live=line.get("action") != "exit-long",
+            bridge=line.get("action") == "exit-long",
         )
         closes = instant(session["closes_at"])
         if future and expiry == trade_date:
