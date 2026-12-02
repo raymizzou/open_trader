@@ -382,7 +382,8 @@ def render_exits(rows):
             continue
         labels = row.get("labels")
         reasons = (
-            [tag for tag in ("右侧结束", "危险信号", FLAT_REASON) if tag in labels]
+            [tag for tag in ("右侧结束", "危险信号", FLAT_REASON, "当期个股温度为平")
+             if tag in labels]
             if isinstance(labels, list) else []
         )
         details = [code, states[state], "、".join(reasons)]

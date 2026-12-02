@@ -621,10 +621,14 @@ def test_late_board_and_sync_status_are_reported_separately(host):
     assert "ask once for this report day" in formal
     assert "Never infer paid or unknown-cost consent" in formal
 
-    host.closeout("2026-12-02", {
-        "observed_at": "2026-12-02T08:31+08:00",
-        "blocking_step": "WeChat login prompt", "blocking_kind": "login_security",
-    })
+    host.closeout(
+        "2026-12-02",
+        {
+            "observed_at": "2026-12-02T08:31+08:00",
+            "blocking_step": "WeChat login prompt",
+            "blocking_kind": "login_security",
+        },
+    )
     blocked = host.diagnostics("2026-12-02", uploaded=False)
     assert "登录或安全验证" in blocked["board"]
     assert "手动" in blocked["board"]
@@ -632,18 +636,30 @@ def test_late_board_and_sync_status_are_reported_separately(host):
     assert "上传" not in blocked["board"] and "母榜" not in blocked["sync"]
     assert len(host.actions.events) == 2
 
-    host.closeout("2026-12-02", board(
-        "2026-12-02T08:31:00", "2026-12-02T08:15+08:00", [group("美元")],
-        complete=False,
-    ) | {"page_evidence": "fixture/screen"})
+    host.closeout(
+        "2026-12-02",
+        board(
+            "2026-12-02T08:31:00",
+            "2026-12-02T08:15+08:00",
+            [group("美元")],
+            complete=False,
+        )
+        | {"page_evidence": "fixture/screen"},
+    )
     partial = host.diagnostics("2026-12-02", uploaded=False)
     assert "未核实完整" in partial["board"] and "登录" not in partial["board"]
     assert partial["sync"] == blocked["sync"]
     assert len(host.actions.events) == 2
 
-    host.closeout("2026-12-02", board(
-        "2026-12-02T08:32:00", "2026-12-02T08:15+08:00", [group("美元")],
-    ) | {"page_evidence": "fixture/screen"})
+    host.closeout(
+        "2026-12-02",
+        board(
+            "2026-12-02T08:32:00",
+            "2026-12-02T08:15+08:00",
+            [group("美元")],
+        )
+        | {"page_evidence": "fixture/screen"},
+    )
     late = host.diagnostics("2026-12-02", uploaded=True)
     assert "08:32" in late["board"] and "晚于" in late["board"]
     assert "登录" not in late["board"] and "sync" not in late
@@ -659,18 +675,17 @@ def test_late_board_and_sync_status_are_reported_separately(host):
     policy_command = f"paper_cli scheduled-danger --handoff {token}"
     assert instruction.index(plan_command) < instruction.index(policy_command)
     assert (
-        "for authenticated danger signals and verified right-side openings with "
-        "a current instrument temperature of 平 on attributed simulated stock longs"
+        "for authenticated danger signals, a current instrument temperature of 平, "
+        "or an explicit right-side-end on attributed simulated stock longs"
         in instruction
     )
     assert "show the exact plan display by itself in a final reply" in instruction
     assert (
-        "Openings and exits based solely on the generic right-side-end tag still "
-        "require an explicit original-tab user decision"
+        "Openings still require an explicit original-tab user decision"
     ) in instruction
     assert "Only an explicit original-tab reply permits" in formal
     assert "follow the host's scoped scheduled-danger instructions" in formal
-    assert "Wait for Ray on openings and exits based solely on the generic" in formal
+    assert "Wait for Ray on openings." in formal
 
 
 @pytest.mark.parametrize(
@@ -750,3 +765,37 @@ def test_recovery_accepts_current_verified_displayed_page_time(host):
     assert host.skill("recover", recovery, slot="2026-12-01T16:00+08:00")[
         "status"
     ] == "stale_slot"
+
+
+def test_held_pass_runs_once_on_first_eligible_report_day_wake(host):
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-01T16:00:10")
+    assert len(host.actions.tabs) == len(host.actions.events) == 1
+    prompt = host.actions.events[0][1]
+    assert "held-exit-targets" in prompt
+    assert "逐只等待持仓指标更新" in prompt
+    host.tick("2026-12-01T17:00:00")
+    host.tick("2026-12-01T17:00:10")
+    assert len(host.actions.events) == 2
+    assert "只补未解决标的" in host.actions.events[-1][1]
+    host.actions.status = "working"
+    host.tick("2026-12-01T18:00:00")
+    assert len(host.actions.events) == 2
+
+
+def test_held_pass_independent_of_board_and_0800(host):
+    host.tick("2026-12-01T16:00:00")
+    host.skill(
+        "board",
+        board(
+            "2026-12-01T16:01:00",
+            "2026-12-01T09:30+08:00",
+            [group("美元", strength=50, data_date="2026-11-30")],
+        ),
+    )
+    host.tick("2026-12-01T23:00:00")
+    host.tick("2026-12-02T00:00:00")
+    for _, prompt in host.actions.events:
+        assert "held-exit-targets" in prompt
+        assert "独立于母榜阈值" in prompt
+    assert len(host.actions.tabs) == 1

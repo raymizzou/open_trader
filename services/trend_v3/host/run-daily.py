@@ -187,7 +187,12 @@ def hourly_prompt(home, day, launch, at, *, opening=False):
         f"小时命令: {command}\n"
         "先在此命令后加 status；有暂停则停手。可读时加 board 和本轮画面 JSON。"
         "只下钻返回的类，"
-        "逐一提交 members 和同轮现场 JSON。正常结束不发可见日报。"
+        "逐一提交 members 和同轮现场 JSON。\n"
+        "另按同版 Skill「原 tab 逐只等待持仓指标更新」运行 SOP 的 "
+        "generate.py held-exit-targets；独立于母榜阈值、类更新与 08:00；"
+        "无持仓跳过，只补未解决标的，"
+        "复用同版已核实原件；旧日期仍 pending，登录暂停则停手。"
+        "正常结束不发可见日报。"
     )
 
 
@@ -202,8 +207,7 @@ def formal_prompt(home, day, launch, launched_at, report, reuse_identity, proof)
         "original tab to run the same-release paper_cli plan --handoff TOKEN. "
         "After planning, follow the host's scoped scheduled-danger instructions "
         "and show the exact plan display by itself in a final reply. "
-        "Wait for Ray on openings and exits based solely on the generic "
-        "right-side-end tag. "
+        "Wait for Ray on openings. "
         "Only an explicit original-tab reply "
         f"permits paper_cli --report-date {day} cycle PLAN. Keep the original "
         "plan IDs and quantities. Preopen approvals wait for their opening. "
@@ -306,17 +310,27 @@ def formal_prompt(home, day, launch, launched_at, report, reuse_identity, proof)
     helper = home / ".config/trend-animals/daily_sync.py"
     evidence = report.parent / "_evidence" / day
     pause_command = hourly_command(
-        report.parent.parent, day, launch, datetime.fromisoformat(launched_at),
+        report.parent.parent,
+        day,
+        launch,
+        datetime.fromisoformat(launched_at),
         formal=True,
     )
     closeout = [
         sys.executable,
         str(SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/collection.py"),
-        "closeout", str(evidence / "closeout-context.json"),
-        "--day", day, "--launch", launch,
-        "--launched-at", launched_at,
-        "--state", str(evidence / "daily-completion.json"),
-        "--proof", str(evidence / "board-acquisition.json"),
+        "closeout",
+        str(evidence / "closeout-context.json"),
+        "--day",
+        day,
+        "--launch",
+        launch,
+        "--launched-at",
+        launched_at,
+        "--state",
+        str(evidence / "daily-completion.json"),
+        "--proof",
+        str(evidence / "board-acquisition.json"),
     ]
     if reuse_identity:
         digest, revision = reuse_identity
