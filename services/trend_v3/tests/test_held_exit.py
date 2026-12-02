@@ -151,6 +151,7 @@ def publish_exit_edition(
     opening_source=None,
     revision="v03",
     boundary=None,
+    conflicts=False,
     **changes,
 ):
     if boundary is None:
@@ -249,6 +250,11 @@ def publish_exit_edition(
         "sha256": sha256(image.read_bytes()).hexdigest(),
     }
     source = private_input(edition, "held-exit-abc-original.json", observed)
+    sources = [source]
+    if conflicts:
+        sources.append(private_input(
+            edition, "held-exit-abc-conflicting.json", observed | {"temperature": "温"}
+        ))
     private_input(
         edition,
         "held-exit-observations.json",
@@ -263,6 +269,7 @@ def publish_exit_edition(
                     "path": source.name,
                     "sha256": sha256(source.read_bytes()).hexdigest(),
                 }
+                for source in sources
             ],
         },
     )
@@ -407,7 +414,7 @@ def test_scheduled_danger_exit_sells_once_without_reply(
         assert db.execute("SELECT COUNT(*) FROM replies").fetchone() == (1,)
 
 
-def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host):
+def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=False):
     from trend_v3 import paper_cli
 
     sdk = BridgeOpenD()
@@ -473,14 +480,18 @@ def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host):
 
     monkeypatch.setattr(paper_cli, "sleep_open", wait)
     token, _ = publish_exit_edition(
-        home, root, live, clock.at, ["危险信号"], delivery_host, monkeypatch,
+        home, root, live, clock.at, [] if flat else ["危险信号"],
+        delivery_host, monkeypatch,
         calendar_sdk=sdk, code="SH.699998", market="CN",
         instrument_id="exact-CN-699998.SH",
+        **({"temperature": "平"} if flat else {}),
     )
     assert invoke("plan", "--handoff", token) == 0
     plan = json.loads(capsys.readouterr().out)
     (line,) = plan["lines"]
     assert line["quantity"] == 100 and line["sellable"] is None
+    if flat:
+        assert line["signal"] == "原右侧开仓、当期温度为平"
     assert invoke("scheduled-danger", "--handoff", token) == 0
     assert clock.at == opening
     assert [(row["trd_side"], row["qty"]) for row in sdk.writes] == [
@@ -488,7 +499,7 @@ def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host):
     ]
 
 
-@pytest.mark.parametrize("tag", ["危险信号", "右侧结束"])
+@pytest.mark.parametrize("tag", ["危险信号", "右侧结束", None])
 def test_scheduled_danger_exit_never_approves_mixed_openings(
     tmp_path, monkeypatch, capsys, delivery_host, tag,
 ):
@@ -500,20 +511,30 @@ def test_scheduled_danger_exit_never_approves_mixed_openings(
     use_calendar_response(sdk, monkeypatch)
     clock.at += timedelta(seconds=4)
     token, _ = publish_exit_edition(
-        tmp_path, root, live, clock.at, [tag], delivery_host, monkeypatch,
+        tmp_path, root, live, clock.at, [tag] if tag is not None else [],
+        delivery_host, monkeypatch,
         calendar_sdk=sdk, opening_source=opening, code="SH.699998",
         market="CN", instrument_id="exact-CN-699998.SH",
+        **({"temperature": "平"} if tag is None else {}),
     )
     assert call("plan", "--handoff", token) == 0
     plan = json.loads(capsys.readouterr().out)
     assert {row["code"]: row.get("action") for row in plan["lines"]} == {
         "SH.698887": None, "SH.699998": "exit-long",
     }
+    place_order = sdk.place_order
+
+    def place(**params):
+        status, rows = place_order(**params)
+        rows[0]["order_id"] = f"synthetic-mixed-{len(sdk.writes)}"
+        return status, rows
+
+    monkeypatch.setattr(sdk, "place_order", place)
     assert call("scheduled-danger", "--handoff", token) == 0
     capsys.readouterr()
     assert [(row["code"], row["trd_side"]) for row in sdk.writes] == [
         ("SH.699998", "BUY"),
-        *([("SH.699998", "SELL")] if tag == "危险信号" else []),
+        *([("SH.699998", "SELL")] if tag != "右侧结束" else []),
     ]
     assert call("cycle", plan["id"]) == 2
     capsys.readouterr()
@@ -596,7 +617,9 @@ def test_scheduled_danger_exit_requires_current_original_handoff(
     assert [order["trd_side"] for order in sdk.writes] == ["BUY"]
 
 
-@pytest.mark.parametrize("tags", [["危险信号"], ["右侧结束"], ["危险信号", "右侧结束"]])
+@pytest.mark.parametrize(
+    "tags", [["危险信号"], ["右侧结束"], ["危险信号", "右侧结束"], None],
+)
 def test_published_long_exit_through_original_tab(
     tmp_path,
     monkeypatch,
@@ -611,9 +634,10 @@ def test_published_long_exit_through_original_tab(
         root,
         live,
         clock.at,
-        tags,
+        tags or [],
         delivery_host,
         monkeypatch,
+        **({"temperature": "平"} if tags is None else {}),
     )
     assert "待平多" in next(boundary.cloud.glob("*.html")).read_text()
     assert call("plan", "--handoff", token) == 0
@@ -624,14 +648,23 @@ def test_published_long_exit_through_original_tab(
         "exit-long",
         100,
     )
-    assert all(tag in plan["display"] for tag in tags)
+    expected_labels = tags if tags is not None else ["原右侧开仓、当期温度为平"]
+    assert all(tag in plan["display"] for tag in expected_labels)
     assert "平多" in plan["display"] and "开空" not in plan["display"]
     assert call("status") == 0
     capsys.readouterr()
     assert call("cycle", plan["id"]) == 2
     assert len(sdk.writes) == 1
     capsys.readouterr()
-    if "危险信号" in tags:
+    if tags is None or "危险信号" in tags:
+        place_order = sdk.place_order
+
+        def place(**params):
+            status, rows = place_order(**params)
+            rows[0]["order_id"] = "synthetic-us-sell"
+            return status, rows
+
+        monkeypatch.setattr(sdk, "place_order", place)
         command = ("scheduled-danger", "--handoff", token)
         expected = [0, 0]
     else:
@@ -806,6 +839,7 @@ def test_unverified_exit_skips_broker(
 
 def settle_stock_exit(
     tmp_path, monkeypatch, capsys, delivery_host, *, fee_delay=0, scheduled=False,
+    flat=False, lose_ack=False, with_danger=False, mid_session=False,
 ):
     root, live, sdk, clock, call = open_stock(
         tmp_path, monkeypatch, capsys, cn_sdk=BridgeOpenD() if scheduled else None,
@@ -817,14 +851,18 @@ def settle_stock_exit(
     if scheduled:
         use_calendar_response(sdk, monkeypatch)
     clock.at += timedelta(seconds=4)
-    token, _ = publish_exit_edition(
+    if mid_session:
+        clock.at = clock.at.replace(hour=10, minute=0, second=0)
+        sdk.snapshot_time = f"{DAY} 10:00:00"
+    token, boundary = publish_exit_edition(
         tmp_path,
         root,
         live,
         clock.at,
-        ["危险信号"],
+        [] if flat and not with_danger else ["危险信号"],
         delivery_host,
         monkeypatch,
+        **({"temperature": "平"} if flat else {}),
         **({
             "calendar_sdk": sdk, "code": code, "market": market,
             "instrument_id": "exact-CN-699998.SH",
@@ -833,12 +871,17 @@ def settle_stock_exit(
     assert call("plan", "--handoff", token) == 0
     plan = json.loads(capsys.readouterr().out)
     assert len(plan["lines"]) == 1
+    if flat and not with_danger:
+        assert plan["lines"][0]["signal"] == "原右侧开仓、当期温度为平"
+        assert "原右侧开仓、当期温度为平" in plan["display"]
     place_order = sdk.place_order
 
     def place(**params):
         status, rows = place_order(**params)
         if params["trd_side"] == "SELL":
             rows[0]["order_id"] = "paper-b"
+            if lose_ack:
+                raise TimeoutError("synthetic lost sell acknowledgment")
         return status, rows
 
     monkeypatch.setattr(sdk, "place_order", place)
@@ -852,8 +895,22 @@ def settle_stock_exit(
         clock.at += timedelta(seconds=1)
         tab_record(tmp_path, "user", "只确认第1项", clock.at)
         assert call("approve", plan["id"]) == 0
-    capsys.readouterr()
+    dispatch = capsys.readouterr().out
+    assert len(sdk.writes) == 2, dispatch
     buy, sell = sdk.writes
+    if flat:
+        assert (sell["code"], sell["trd_side"], sell["order_type"], sell["qty"],
+                sell["trd_env"], sell["acc_id"]) == (
+            code, "SELL", "MARKET", 100, "SIMULATE", 42,
+        )
+    if lose_ack:
+        assert json.loads(dispatch)["results"][0]["state"] == "unknown"
+        assert call("status") == 0
+        history = json.loads(capsys.readouterr().out)["held_exits"]
+        assert history[0]["state"] == "unknown"
+        assert call("scheduled-danger", "--handoff", token) == 0
+        capsys.readouterr()
+        assert sdk.writes == [buy, sell]
     first_sale = (clock.at + timedelta(seconds=1)).isoformat()
     last_sale = (clock.at + timedelta(seconds=5)).isoformat()
     clock.at += timedelta(seconds=2)
@@ -1001,6 +1058,11 @@ def settle_stock_exit(
     snapshot = read_fill(40, "18")
     assert [row["quantity"] for row in snapshot["holdings"]["positions"]] == ["60"]
     assert snapshot["held_exits"][0]["state"] == "partial"
+    if lose_ack:
+        assert call("scheduled-danger", "--handoff", token) == 0
+        (outcome,) = json.loads(capsys.readouterr().out)["results"]
+        assert (outcome["filled"], outcome["remaining"]) == (40, 60)
+        assert sdk.writes == [buy, sell]
     assert import_receipts(40)["open_rounds"] == 1
     clock.at += timedelta(seconds=1)
     assert read_fill(40, "18")["held_exits"] == snapshot["held_exits"]
@@ -1033,12 +1095,27 @@ def settle_stock_exit(
             "SELECT body FROM exit_receipts WHERE token=? ORDER BY rowid",
             (sell["remark"],),
         ).fetchall()
+        assert db.execute(
+            "SELECT order_id, state FROM attempts WHERE token=?", (sell["remark"],)
+        ).fetchone() == ("paper-b", "filled")
+        if flat:
+            (authorization,) = db.execute(
+                "SELECT body FROM danger_authorizations WHERE token=?",
+                (sell["remark"],),
+            ).fetchone()
+            authorization = json.loads(authorization)
+            expected = (
+                "trend-v3-held-stock-danger/v1" if with_danger
+                else "trend-v3-held-stock-flat/v1"
+            )
+            assert authorization["policy"] == expected
+            assert authorization["proof"]["temperature"] == "平"
     assert [
         (event["state"], event["filled"])
         for (body,) in events
         if (event := json.loads(body))
     ] == [
-        ("active", 0),
+        ("unknown", None) if lose_ack else ("active", 0),
         ("active", 40),
         ("filled", 100),
     ]
@@ -1049,8 +1126,146 @@ def settle_stock_exit(
     assert synced["uploaded"]
     html = (root / "reports" / f"{DAY}.html").read_text()
     assert "亏损" in html and "-143" in html
+    if flat and not with_danger:
+        assert "原右侧开仓、当期温度为平" in html
+        assert "paper-b" not in html
+    if lose_ack:
+        clock.at += timedelta(seconds=1)
+        revised, _ = publish_exit_edition(
+            tmp_path, root, live, clock.at, [] if with_danger else ["危险信号"],
+            delivery_host, monkeypatch,
+            calendar_sdk=sdk, code=code, market=market, boundary=boundary,
+            revision="v04", instrument_id="exact-CN-699998.SH", temperature="平",
+        )
+        assert call("plan", "--handoff", revised) == 0
+        assert json.loads(capsys.readouterr().out)["lines"] == []
+        assert call("scheduled-danger", "--handoff", revised) == 0
+        capsys.readouterr()
     assert len(sdk.writes) == 2
     return root, clock.at
+
+
+@pytest.mark.parametrize("phase", [
+    "preopen", "settlement", "mid-session", "closed", "wrong-report-date",
+])
+def test_flat_right_side_long_schedules_one_exit_without_danger(
+    tmp_path, monkeypatch, capsys, delivery_host, phase,
+):
+    if phase == "preopen":
+        scheduled_premarket_exit(
+            tmp_path, monkeypatch, capsys, delivery_host, flat=True,
+        )
+    elif phase in {"settlement", "mid-session"}:
+        settle_stock_exit(
+            tmp_path, monkeypatch, capsys, delivery_host, scheduled=True, flat=True,
+            mid_session=phase == "mid-session",
+        )
+    else:
+        sdk = BridgeOpenD()
+        root, live, _, clock, call = open_stock(
+            tmp_path, monkeypatch, capsys, cn_sdk=sdk,
+        )
+        clock.at += timedelta(seconds=4)
+        if phase == "closed":
+            clock.at = clock.at.replace(hour=15, minute=0, second=0)
+            sdk.snapshot_time = f"{DAY} 15:00:00"
+        use_calendar_response(sdk, monkeypatch)
+        token, _ = publish_exit_edition(
+            tmp_path, root, live, clock.at, [], delivery_host, monkeypatch,
+            calendar_sdk=sdk, code="SH.699998", market="CN",
+            instrument_id="exact-CN-699998.SH", temperature="平",
+        )
+        assert call("plan", "--handoff", token) == 0
+        plan = json.loads(capsys.readouterr().out)
+        if phase == "closed":
+            assert plan["lines"] == []
+            assert plan["held_exits"][0]["labels"] == ["原右侧开仓、当期温度为平"]
+            assert call("scheduled-danger", "--handoff", token) == 0
+        else:
+            assert plan["lines"][0]["signal"] == "原右侧开仓、当期温度为平"
+            clock.at += timedelta(days=1)
+            with pytest.raises(SystemExit, match="2"):
+                call("scheduled-danger", "--handoff", token)
+        assert [row["trd_side"] for row in sdk.writes] == ["BUY"]
+
+
+@pytest.mark.parametrize("case", [
+    "control", "stale", "future", "wrong-instrument", "class-only",
+    "malformed", "pullback", "fabricated-label", "lost-origin", "changed-frame",
+    "other-tab", "wrong-asset", "wrong-account", "conflicting", "non-right-side",
+    "missing-calendar",
+])
+def test_flat_exit_requires_verified_origin_and_current_instrument_temperature(
+    tmp_path, monkeypatch, capsys, delivery_host, case,
+):
+    sdk = BridgeOpenD()
+    root, live, _, clock, call = open_stock(tmp_path, monkeypatch, capsys, cn_sdk=sdk)
+    clock.at += timedelta(seconds=4)
+    if case == "non-right-side":
+        database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            (body,) = db.execute("SELECT body FROM plans").fetchone()
+            plan = json.loads(body)
+            plan["lines"][0]["signal"] = "普通回调"
+            plan["content_hash"] = test_paper_entry.paper_entry.fingerprint({
+                key: value for key, value in plan.items()
+                if key not in {"id", "content_hash"}
+            })
+            db.execute(
+                "UPDATE plans SET body=? WHERE id=?", (json.dumps(plan), plan["id"]),
+            )
+    use_calendar_response(sdk, monkeypatch)
+    observation = {"temperature": "平", "instrument_id": "exact-CN-699998.SH"}
+    observation.update({
+        "stale": {"data_date": "2026-11-19"},
+        "future": {"observed_at": (clock.at + timedelta(seconds=1)).isoformat()},
+        "wrong-instrument": {"instrument_id": "different-stock"},
+        "class-only": {"surface": "class-overview"},
+        "malformed": {"temperature": ["平"]},
+        "pullback": {"temperature": "温"},
+        "fabricated-label": {"temperature": "温"},
+        "wrong-asset": {"instrument_type": "etf"},
+    }.get(case, {}))
+    tags = ["原右侧开仓、当期温度为平"] if case == "fabricated-label" else []
+    token, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, tags, delivery_host, monkeypatch,
+        calendar_sdk=None if case == "missing-calendar" else sdk,
+        code="SH.699998", market="CN",
+        conflicts=case == "conflicting", **observation,
+    )
+    if case == "wrong-account":
+        sdk.positions[0]["acc_id"] = 43
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    edition = root / "reports/_evidence" / DAY
+    if case in {"lost-origin", "changed-frame", "other-tab"}:
+        assert plan["lines"][0]["signal"] == "原右侧开仓、当期温度为平"
+        if case == "other-tab":
+            monkeypatch.setattr(
+                test_paper_entry, "NATIVE_SESSION",
+                "10000000-0000-4000-8000-000000000009",
+            )
+        elif case == "lost-origin":
+            (edition / "v02/bridge-fixture-native.json").write_text("{}")
+        else:
+            (edition / "v03/held-exit-abc-fixture.png").write_bytes(b"changed")
+        with pytest.raises(SystemExit, match="2"):
+            call("scheduled-danger", "--handoff", token)
+    else:
+        assert call("scheduled-danger", "--handoff", token) == 0
+    assert [row["trd_side"] for row in sdk.writes] == (
+        ["BUY", "SELL"] if case == "control" else ["BUY"]
+    )
+
+
+@pytest.mark.parametrize("with_danger", [True, False], ids=["coincident", "flat-first"])
+def test_flat_and_danger_share_one_round_receipt(
+    tmp_path, monkeypatch, capsys, delivery_host, with_danger,
+):
+    settle_stock_exit(
+        tmp_path, monkeypatch, capsys, delivery_host, scheduled=True, flat=True,
+        lose_ack=True, with_danger=with_danger,
+    )
 
 
 def test_partial_to_fee_settled_loss_updates_original_group_once(

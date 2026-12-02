@@ -224,10 +224,11 @@ def check_handoff(home, root, launch, upload, verification, authorize, *, wake=T
             "original-tab handoff section. Verify the latest revision and host "
             f"receipt, then run paper_cli plan --handoff {token}. In this original "
             f"tab start paper_cli scheduled-danger --handoff {token} as a supervised "
-            "command only for authenticated danger signals on attributed simulated "
-            "stock longs. Then show the exact plan display by itself in a final reply. "
-            "Openings and right-side-only exits still require an explicit original-tab "
-            "user decision."
+            "command for authenticated danger signals and verified right-side "
+            "openings with a current instrument temperature of 平 on attributed "
+            "simulated stock longs. Then show the exact plan display by itself in a "
+            "final reply. Openings and exits based solely on the generic "
+            "right-side-end tag still require an explicit original-tab user decision."
         )
         diagnostics = delivery_diagnostics(root, launch, session, upload)
         if diagnostics:

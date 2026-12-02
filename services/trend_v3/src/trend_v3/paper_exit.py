@@ -8,11 +8,25 @@ from pathlib import Path
 
 from .paper_authority import HEX_DIGEST, HEX_SHA, private_bytes, read_json, strict_json
 from .paper_calendar import frozen_calendars
-from .paper_evidence import TAIPEI, day, decimal, identity, instant, target
+from .paper_evidence import (
+    SIGNALS,
+    TAIPEI,
+    bridge_projection,
+    day,
+    decimal,
+    identity,
+    instant,
+    native_signal,
+    observation_signal,
+    paper_report_projection,
+    target,
+)
+from .paper_public import FLAT_REASON
 
 OBSERVATIONS = "held-exit-observations.json"
 OBSERVATION_SCHEMA = "trend-v3-held-exit-observations/v1"
 SCHEMA = "trend-v3-held-exits/v1"
+CAPTURED_SCHEMA = "trend-v3-held-exits/v2"
 LABELS = ("右侧结束", "危险信号")
 SOURCE_NAME = re.compile(r"held-exit-[A-Za-z0-9][A-Za-z0-9._-]*\.json")
 FRAME_NAME = re.compile(r"held-exit-[A-Za-z0-9][A-Za-z0-9._-]*\.(?:png|jpg|jpeg)")
@@ -75,24 +89,38 @@ def frame_reference(row):
     return path, digest
 
 
-def _observations(directory, document, projection, cutoff):
+def _observations(
+    directory, document, projection, cutoff, *, capture_temperature=False,
+):
+    from .paper_facts import TEMPERATURES
+
     observed = {}
+    unverified = set()
+    complete = True
     collection = projection.get("collection", {})
     calendar_ref = collection.get("held_market_calendar")
     target_evidence = collection.get("target_evidence", {})
     calendars = frozen_calendars(directory, projection, cutoff) if calendar_ref else {}
     for path, digest in observation_refs(document).items():
+        key = None
         try:
             raw = private_bytes(directory / path)
             if sha256(raw).hexdigest() != digest:
-                continue
+                raise ValueError("held exit source digest mismatch")
             row = strict_json(raw)
-            image, digest_image = frame_reference(row)
-            if sha256(private_bytes(directory / image)).hexdigest() != digest_image:
-                continue
             owner = identity(row["instrument_id"])
             market = row["market"]
             code = row["code"]
+            if (
+                owner is None
+                or not isinstance(code, str)
+                or not isinstance(market, str)
+            ):
+                raise ValueError("held exit instrument identity is unverified")
+            key = (code, market, owner)
+            image, digest_image = frame_reference(row)
+            if sha256(private_bytes(directory / image)).hexdigest() != digest_image:
+                raise ValueError("held exit frame digest mismatch")
             calendar_market = "CN" if market in {"SH", "SZ"} else market
             expected = target(collection, calendar_market, day(projection["date"]))
             calendar = calendars.get(calendar_market)
@@ -100,15 +128,13 @@ def _observations(directory, document, projection, cutoff):
             actual = day(row["data_date"])
             labels = row["labels"]
             if (
-                owner is None
-                or row["instrument_type"] != "stock"
+                row["instrument_type"] != "stock"
                 or row["surface"] not in {"official-detail", "official-market-row"}
-                or not isinstance(code, str)
                 or not isinstance(labels, list)
                 or not all(isinstance(tag, str) for tag in labels)
             ):
-                continue
-            key = (code, market, owner)
+                raise ValueError("held exit observation is unverified")
+            temperature = row.get("temperature")
             valid = (
                 actual is not None
                 and actual == expected
@@ -135,6 +161,11 @@ def _observations(directory, document, projection, cutoff):
                     "frame": image,
                     "frame_sha256": digest_image,
                     **(
+                        {"temperature": temperature}
+                        if capture_temperature and temperature in TEMPERATURES
+                        else {}
+                    ),
+                    **(
                         {"calendar_sha256": calendar_ref["sha256"]}
                         if calendar_ref else {}
                     ),
@@ -143,11 +174,14 @@ def _observations(directory, document, projection, cutoff):
                 else None
             )
         except (KeyError, OSError, TypeError, ValueError):
-            continue
-    return observed
+            if key is None:
+                complete = False
+            else:
+                unverified.add(key)
+    return observed, complete, unverified
 
 
-def stock_origins(root, cutoff):
+def stock_origins(root, cutoff, *, flat_candidates=()):
     """Recover only single attributed economic origins from official execution."""
     from .kelly_paper_source import (
         authorized_attempt,
@@ -251,7 +285,160 @@ def stock_origins(root, cutoff):
                     "economic_instrument": line["economic_instrument"],
                 },
             )
+            instrument = (row["code"], row["market"], row["instrument_id"])
+            if (
+                instrument in flat_candidates
+                and scope.get("category") == "securities"
+                and right_side_opening(report, line, group, evidence)
+            ):
+                row["right_side"] = True
     return results
+
+
+def right_side_opening(report, line, group, evidence):
+    """Verify the original first observation against its own raw sources."""
+    from .paper_facts import RawEvidence, direct_selection, retained_bridge
+    from .paper_report import normalize_field_sources
+
+    if line["signal"] != SIGNALS["long"][2]:
+        return False
+    try:
+        bridge = retained_bridge(
+            report.projection, report.selection, report.info, evidence
+        )
+        if bridge is not None:
+            # The retained bridge has already checked the rule and raw own-row facts.
+            return any(
+                [row["projection_path"]] == line.get("observation_paths")
+                and row["state"] == "qualified"
+                for row in bridge
+            )
+        selection = normalize_field_sources(
+            report.selection, report.info["report_date"]
+        )
+        projection = paper_report_projection(report.projection, selection, report.info)
+        ((path, group_row, asset),) = [
+            (path, group_row, asset)
+            for path, direction, group_row, section, asset
+            in bridge_projection(projection)
+            if direction == "long" and section == "大类直属"
+            and group_row["name"] == group
+            and identity(asset.get("instrument_id")) == line["instrument_id"]
+        ]
+        signal = native_signal(
+            selection, asset, group_row, day(line["signal_date"]),
+            projection["collection"]["evidence"].get(path + "/trend"),
+        )
+        if signal is None:
+            return False
+        observation = direct_selection(selection, asset, group_row)
+        RawEvidence(evidence, selection).signal(observation)
+        return observation_signal(
+            "long", observation["previous"], observation["current"],
+            observation["labels"],
+        )
+    except (KeyError, IndexError, OSError, TypeError, ValueError):
+        return False
+
+
+def retained_right_side(root, row, cutoff):
+    """Recheck immutable opening evidence independently of later exit attempts."""
+    from .kelly_paper_source import (
+        authorized_attempt,
+        frozen_report,
+        read_execution,
+        report_execution,
+    )
+    from .kelly_report import _opening_label
+
+    evidence = root / "reports/_evidence"
+    try:
+        origin = row["origin"]
+        date, revision, _ = origin["report"].split("/")
+        discipline = origin["discipline"]
+        report = frozen_report(root, date, revision, discipline["release"])
+        if (
+            report.ref != origin["report"]
+            or instant(report.info["cutoff"]) > cutoff
+            or discipline_for_release(discipline["release"]) != discipline
+        ):
+            return False
+        with read_execution(evidence / ".paper-entry/state.sqlite3") as (db, schema):
+            snapshot = report_execution(db, schema, report)
+        first, line, scope, _ = authorized_attempt(origin["attempt"], snapshot)
+        if (
+            (first["plan"], first["order_id"]) != (origin["plan"], origin["order"])
+            or (line["code"], line["market"], line["instrument_id"])
+            != (row["code"], row["market"], row["instrument_id"])
+            or line["direction"] != "long"
+            or line["product"] != "stock"
+            or line.get("action") == "exit-long"
+            or line["account"] != origin["account"]
+            or scope != origin["account_scope"]
+            or scope["identity"] != origin["account_identity"]
+            or scope["category"] != "securities"
+        ):
+            return False
+        fills = origin["open_fills"]
+        if origin["attempt"] not in fills:
+            return False
+        for token, fill in fills.items():
+            attempt, terms, account, earliest = authorized_attempt(token, snapshot)
+            settled = instant(attempt["reconciled"])
+            if (
+                attempt["plan"] != origin["plan"]
+                or terms != line or account != scope
+                or attempt["state"] not in {"filled", "cancelled"}
+                or settled is None or not earliest <= settled <= cutoff
+                or (attempt["order_id"], attempt["filled"],
+                    decimal(attempt["filled_notional"]))
+                != (fill["order"], fill["quantity"], decimal(fill["notional"]))
+            ):
+                return False
+        group, _, _ = _opening_label(report, line, evidence)
+        return group == origin["group"] and right_side_opening(
+            report, line, group, evidence
+        )
+    except (KeyError, IndexError, OSError, TypeError, ValueError):
+        return False
+
+
+def exit_reasons(row):
+    labels = row["proof"]["labels"]
+    if row.get("flat_exit"):
+        return [*labels, FLAT_REASON]
+    return labels
+
+
+def scheduled_policy(row):
+    if row["market"] in {"CN", "SH", "SZ"} and not row["proof"].get("calendar_sha256"):
+        return None
+    if "危险信号" in row["proof"]["labels"]:
+        return "trend-v3-held-stock-danger/v1"
+    if row.get("flat_exit") is True and row["proof"].get("temperature") == "平":
+        return "trend-v3-held-stock-flat/v1"
+    return None
+
+
+def flat_candidates(observations, collection, complete, unverified):
+    if not complete:
+        return set()
+    return {
+        instrument
+        for instrument, values in observations.items()
+        if instrument not in unverified
+        and len(values) == 1
+        and (proof := values[0]) is not None
+        and proof.get("temperature") == "平"
+        and "危险信号" not in proof["labels"]
+        and (
+            proof.get("calendar_sha256")
+            if instrument[1] in {"CN", "SH", "SZ"}
+            else collection.get("target_evidence", {}).get(
+                instrument[1], {}
+            ).get("kind") == "equity"
+        )
+    }
 
 
 def freeze_exits(root, directory, projection, revision, release, *, capture=None):
@@ -259,22 +446,14 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
     if not path.exists() and capture is None:
         return None
     cutoff = instant(projection["cutoff"])
-    rows = stock_origins(root, cutoff)
     formal_capture = capture is not None
     capture = capture or {"revision": revision, "source_release": release}
-    if not rows and not path.exists():
-        return None
     collection = projection.get("collection", {})
     calendar_ref = collection.get("held_market_calendar")
     target_evidence = collection.get("target_evidence", {})
     calendars = frozen_calendars(directory, projection, cutoff) if calendar_ref else {}
-    for row in rows:
-        market = "CN" if row["market"] in {"SH", "SZ"} else row["market"]
-        calendar = calendars.get(market)
-        if (calendar_ref or (formal_capture and market == "CN")) and (
-            not calendar or calendar != target_evidence.get(market)
-        ):
-            row["reason"] = "exit_market_calendar_unverified"
+    observations, complete, unverified = {}, False, set()
+    references = None
     if path.exists():
         try:
             document = read_json(path)
@@ -285,25 +464,46 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
                 or instant(document.get("cutoff")) != cutoff
             ):
                 raise ValueError("held exit capture identity does not match")
-            observations = _observations(directory, document, projection, cutoff)
-        except (KeyError, OSError, TypeError, ValueError):
-            observations = {}
-        for row in rows:
-            key = (row["code"], row["market"], row.get("instrument_id"))
-            values = observations.get(key, ())
-            if (
-                len(values) == 1 and values[0] is not None
-                and "origin" in row and "reason" not in row
+            observations, complete, unverified = _observations(
+                directory, document, projection, cutoff, capture_temperature=True
+            )
+            if any(
+                proof is not None and "temperature" in proof
+                for values in observations.values() for proof in values
             ):
-                proof = values[0]
-                row.update(proof=proof, state="due" if proof["labels"] else "clear")
+                references = document["records"]
+        except (KeyError, OSError, TypeError, ValueError):
+            observations, complete, unverified = {}, False, set()
+    candidates = flat_candidates(observations, collection, complete, unverified)
+    rows = stock_origins(root, cutoff, flat_candidates=candidates)
+    if not rows and not path.exists():
+        return None
+    for row in rows:
+        market = "CN" if row["market"] in {"SH", "SZ"} else row["market"]
+        calendar = calendars.get(market)
+        if (calendar_ref or (formal_capture and market == "CN")) and (
+            not calendar or calendar != target_evidence.get(market)
+        ):
+            row["reason"] = "exit_market_calendar_unverified"
+        right_side = row.pop("right_side", False)
+        key = (row["code"], row["market"], row.get("instrument_id"))
+        values = observations.get(key, ())
+        if (
+            len(values) == 1 and values[0] is not None
+            and "origin" in row and "reason" not in row
+        ):
+            row["proof"] = values[0]
+            if right_side:
+                row["flat_exit"] = True
+            row["state"] = "due" if exit_reasons(row) else "clear"
     return {
-        "schema": SCHEMA,
+        "schema": CAPTURED_SCHEMA if references is not None else SCHEMA,
         "date": projection["date"],
         "revision": revision,
         "cutoff": projection["cutoff"],
         "release": release,
         "rows": rows,
+        **({"records": references} if references is not None else {}),
     }
 
 
@@ -312,7 +512,7 @@ def retained_exits(report, selection, info, directory):
     if document is None:
         return []
     if (
-        document["schema"] != SCHEMA
+        document["schema"] not in (SCHEMA, CAPTURED_SCHEMA)
         or document["date"] != info["report_date"]
         or document["revision"] != info["revision"]
         or document["release"] != info["source"]["commit"]
@@ -320,25 +520,42 @@ def retained_exits(report, selection, info, directory):
     ):
         raise ValueError("held exit evidence identity does not match")
     rows = document["rows"]
+    captured = document["schema"] == CAPTURED_SCHEMA
     proofs = {
         row["proof"]["source"]: row["proof"]["sha256"]
         for row in rows
         if row["state"] == "due"
     }
-    references = [{"path": path, "sha256": digest} for path, digest in proofs.items()]
+    references = (
+        document["records"] if captured
+        else [{"path": path, "sha256": digest} for path, digest in proofs.items()]
+    )
     if not references:
         return rows
-    observed = _observations(
+    cutoff = instant(info["cutoff"])
+    observed, complete, unverified = _observations(
         directory,
         {"schema": OBSERVATION_SCHEMA, "records": references},
         report,
-        instant(info["cutoff"]),
+        cutoff,
+        capture_temperature=captured,
+    )
+    candidates = flat_candidates(
+        observed, report.get("collection", {}), complete, unverified
     )
     result = []
     for row in rows:
         key = (row["code"], row["market"], row.get("instrument_id"))
         if row["state"] == "due" and observed.get(key) != [row["proof"]]:
             row = row | {"state": "pending"}
+        elif row.get("flat_exit"):
+            if (
+                not captured or key not in candidates
+                or not retained_right_side(directory.parents[3], row, cutoff)
+            ):
+                row = {key: value for key, value in row.items() if key != "flat_exit"}
+                if not row["proof"]["labels"]:
+                    row["state"] = "pending"
         result.append(row)
     return result
 
@@ -352,8 +569,9 @@ def matches_frozen_exit(row, line):
         and row["market"] == line["market"]
         and row["instrument_id"] == line["instrument_id"]
         and decimal(row["quantity"]) == line["quantity"]
+        and row.get("flat_exit") == line.get("flat_exit")
         and row["proof"]["data_date"] == line["signal_date"]
-        and "、".join(row["proof"]["labels"]) == line["signal"]
+        and "、".join(exit_reasons(row)) == line["signal"]
     )
 
 
@@ -369,13 +587,11 @@ def danger_authorization(plan, line, row, info, launch):
         or not matches_frozen_exit(row, line)
         or line["account_identity"] != line["origin"]["account_identity"]
         or plan["account_scope"].get(line["account"]) != line["origin"]["account_scope"]
-        or "危险信号" not in row["proof"]["labels"]
-        or line["market"] in {"CN", "SH", "SZ"}
-        and not row["proof"].get("calendar_sha256")
+        or (policy := scheduled_policy(row)) is None
     ):
         return None
     return {
-        "policy": "trend-v3-held-stock-danger/v1",
+        "policy": policy,
         "report_date": plan["date"],
         "revision": plan["report_version"],
         "release": info["source"]["commit"],
@@ -402,7 +618,7 @@ def public_exits(rows, *, include_position=False):
             "code": row["code"],
             "state": row["state"],
             **({"position": row["position"]} if include_position else {}),
-            "labels": row.get("proof", {}).get("labels", []),
+            "labels": exit_reasons(row) if "proof" in row else [],
             "quantity": row.get("quantity") if row["state"] == "due" else None,
             **({"reason": row["reason"]} if "reason" in row else {}),
         }
@@ -479,7 +695,7 @@ def exit_line(broker, row, report_day, now):
             "reference_price": str(price),
             "notional": str(price * quantity),
             "order_type": "MARKET",
-            "signal": "、".join(row["proof"]["labels"]),
+            "signal": "、".join(exit_reasons(row)),
             "signal_date": row["proof"]["data_date"],
             "multiplier": "1",
             "account": account,
@@ -492,6 +708,7 @@ def exit_line(broker, row, report_day, now):
             "lot": lot,
             "origin": origin,
             "position_key": row["position"],
+            **({"flat_exit": True} if row.get("flat_exit") else {}),
         }
         available, _ = broker.exit_inventory(line)
         line["sellable"] = available
@@ -499,11 +716,7 @@ def exit_line(broker, row, report_day, now):
             return line
         if (
             now < instant(session["opens_at"])
-            and "危险信号" in row["proof"]["labels"]
-            and (
-                row["market"] not in {"CN", "SH", "SZ"}
-                or row["proof"].get("calendar_sha256")
-            )
+            and scheduled_policy(row) is not None
         ):
             # Broker sellable quantity may not be available in the premarket.
             # The scheduled policy rechecks the full current inventory at dispatch.

@@ -3,6 +3,8 @@
 import re
 from html import escape
 
+FLAT_REASON = "原右侧开仓、当期温度为平"
+
 PAPER_STATES = {
     "pending": "待执行",
     "skipped": "已跳过",
@@ -380,7 +382,7 @@ def render_exits(rows):
             continue
         labels = row.get("labels")
         reasons = (
-            [tag for tag in ("右侧结束", "危险信号") if tag in labels]
+            [tag for tag in ("右侧结束", "危险信号", FLAT_REASON) if tag in labels]
             if isinstance(labels, list) else []
         )
         details = [code, states[state], "、".join(reasons)]
