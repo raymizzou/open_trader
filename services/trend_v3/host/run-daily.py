@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -153,7 +153,278 @@ def cloud_report_folder(home):
     return None
 
 
-def dispatch(home, root, day, tab_name, attempted, smoke):
+def hourly_state(root):
+    return root / "reports/_evidence/.hourly-visual.json"
+
+
+def hourly_command(root, day, launch, at, *, formal=False):
+    skill = SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/hourly_visual.py"
+    command = [
+        sys.executable, str(skill),
+        "--state", str(hourly_state(root)), "--day", day, "--launch", launch,
+        "--slot", at.isoformat(timespec="minutes"),
+    ]
+    if formal:
+        command.append("--formal")
+    return shlex.join(command)
+
+
+def hourly_prompt(home, day, launch, at, *, opening=False):
+    skill = SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/SKILL.md"
+    command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
+    origin = ""
+    if opening:
+        origin = (
+            f"Initialize the scheduled daily session for {day} (Asia/Taipei). "
+            f"Original immutable host launch ID: {launch}. "
+        )
+    return origin + (
+        f"Read {home / '.config/trend-animals/daily-report-sop.md'} and {skill}. "
+        f"小时视觉观察 {at.isoformat(timespec='minutes')}。"
+        "先读小时暂停状态。仅在允许时按同版日报技能的「小时视觉观察」，"
+        "读官方微信趋势动物Pro 的金融资产母榜，"
+        "核对版次基准。只做本轮视觉观察。08:30 等主机正式日报指令。\n"
+        f"小时命令: {command}\n"
+        "先在此命令后加 status；有暂停则停手。可读时加 board 和本轮画面 JSON。"
+        "只下钻返回的类，"
+        "逐一提交 members 和同轮现场 JSON。正常结束不发可见日报。"
+    )
+
+
+def formal_prompt(home, day, launch, launched_at, report, reuse_identity, proof):
+    sop = home / ".config/trend-animals/daily-report-sop.md"
+    prompt = (
+        f"Read {sop} and {SERVICE_ROOT}/.agents/skills/trend-v3-daily-"
+        f"report/SKILL.md. "
+        "Use the daily skill's formal publication command for every new "
+        "revision, including the first. Send only the verified report link in "
+        "the report turn. After trusted upload the host will notify this "
+        "original tab to run the same-release paper_cli plan --handoff TOKEN. "
+        "Use the exact display by itself in a final reply and wait for Ray. "
+        "Only an explicit original-tab reply "
+        f"permits paper_cli --report-date {day} cycle PLAN. Keep the original "
+        "plan IDs and quantities. Preopen approvals wait for their opening. "
+        "Fresh approvals after opening may submit during that item's verified "
+        "market trade date after current checks, using the original report date "
+        "across Taipei midnight. Keep independent confirmations available while "
+        "a supervised handle waits. Read actual broker receipts. "
+        "A missed preopen approval never authorizes automatic catch-up. "
+        "Never manufacture approval, run cycle from a host notice or repeat "
+        "planning on reader refresh/reconnect. "
+        f"Initialize the scheduled daily session for {day} (Asia/Taipei). "
+        "Ray's schedule here overrides all earlier scheduling text in the "
+        "pinned skill. "
+        "Keep the pinned data, evidence and reader rules. "
+        f"This tab owns today's report at {report}. "
+        "Start at 08:30 Asia/Taipei every calendar day, including weekends. "
+        "If a current verified skill-generated report for this date "
+        "already exists, "
+        "reuse it without opening WeChat, fetching data or regenerating it; "
+        "only the authorized iCloud copy may need recovery. "
+        "When fresh board data are needed, check the applicable permission "
+        "and use Computer Use in official WeChat to first "
+        "read a visible 趋势动物Pro mini-program page. If the main WeChat "
+        "window appears first, use Window → 趋势动物Pro. E17's bulk-history "
+        "stop does not block checking access for this single daily read. "
+        "Read within existing authorization and honor actual restrictions "
+        "on scheduled use. Stop for account warnings or login and security "
+        "prompts. Leave login to Ray. "
+        "Follow the pinned visual skill to 大类资产 → 金融资产. Use "
+        "overlapping scrolls to the group tail and record "
+        "every displayed class name and exact strength, including zero. "
+        "Keep the displayed update time, observation time and data date "
+        "separate. In private run evidence, record the actual attempt or "
+        "applicable prohibition, the specific blocking step if any, the "
+        "observed rows and scores, and whether coverage was complete, "
+        "partial or unavailable. "
+        "Before any board-data API fallback, preserve the verified visual "
+        "rows. Use fallback for only unreadable or missing board fields "
+        "after that attempt or prohibition. With a complete visual board, "
+        "make zero board-data API calls. Status and pricing metadata supply "
+        "no board rows. For official API fallback after visual failure, "
+        "incomplete read or applicable prohibition at the board, directional "
+        "signal or membership stage, use available local price evidence first. "
+        "Verified entirely free data and known-free online pricing may proceed "
+        "directly without asking, within independent user scope limits: verify "
+        "the base fee, all requested fields and applicable row fees are zero; "
+        "cache expectation alone is insufficient. If price is unknown, use "
+        "known-free pricing automatically when available; metadata alone does "
+        "not prove a pricing lookup is free. Before the first paid, possibly "
+        "paid or still-unknown-cost call, including a pricing lookup, explain "
+        "the blocking step, missing fields, needed endpoints, targets and "
+        "estimated cost (say unknown if unpriced) in the original same-day "
+        "daily tab. "
+        "In an ordinary visible Chinese message, ask once for this report day before "
+        "sending: "
+        f"可否在 {day} 日报中使用收费或费用未知的官方行情 API，"
+        "包括本报告日后续的榜图、成分、信号、快照、分页、补缺和重跑？ "
+        "A clear reply such as 可以 to this whole-day question covers that "
+        "whole report day "
+        "within the original data scope, without asking again for each "
+        "endpoint, request list or ordinary cost change. "
+        "Any user-specified monetary, call-count and target limits remain binding; "
+        "stop at those limits. A limited earlier yes never becomes unlimited "
+        "permission. "
+        "Use no default budget. A new report day in its new daily tab needs "
+        "its own approval "
+        "before its first chargeable call; free extras within the allowed "
+        "data scope need no question. "
+        "Refusal or silence blocks only those affected calls; continue other "
+        "authorized free operations. Never infer paid or unknown-cost consent "
+        "from other tabs, prior days, the schedule, assistant or host "
+        "messages, or paper-order replies. "
+        "No separate approval record or second confirmation of the same list "
+        "is required. Deliver the 08:30 full HTML from available evidence "
+        "without waiting, before asking or while approval is pending; put the "
+        "question in separate commentary and keep report-link-only delivery. "
+        "Always release locks before asking or waiting. On a later same-day "
+        "reply in this original tab, reacquire the existing locks, re-read "
+        "existing evidence and resume only missing fields through the existing "
+        "same-day revision workflow; do not replay the whole daily pass. "
+        "Keep existing identity, rate and pricing stop conditions, the shared "
+        "charge ledger, pre-send intent and UNKNOWN no-replay safeguards. "
+        "Independent explicitly authorized nonfallback queries keep their "
+        "existing rules; visual-only, offline and verified reuse do no API work. "
+        "If a fresh report is needed, run only one authorized daily pass "
+        "and render one full HTML from available evidence. "
+        "Missing markets or data do not trigger a coverage check, delay, "
+        "or hourly retry. "
+        "If the start was missed, run the pending daily pass once. Keep the original "
+        "08:30 Taipei report cutoff. Do not backdate any later visual evidence. Follow "
+        "the skill for per-instrument outcomes. "
+        "Keep the existing billing and no-replay safeguards. Release locks"
+        " while waiting. "
+        "Stay interactive for Ray. Read private inputs only as directed by"
+        " the SOP. Keep "
+        "local writes to reports and their evidence/cache. Return the link"
+        " to the verified iCloud HTML or report a file or sync error. "
+        "No other agents."
+    )
+    helper = home / ".config/trend-animals/daily_sync.py"
+    evidence = report.parent / "_evidence" / day
+    pause_command = hourly_command(
+        report.parent.parent, day, launch, datetime.fromisoformat(launched_at),
+        formal=True,
+    )
+    closeout = [
+        sys.executable,
+        str(SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/collection.py"),
+        "closeout", str(evidence / "closeout-context.json"),
+        "--day", day, "--launch", launch,
+        "--launched-at", launched_at,
+        "--state", str(evidence / "daily-completion.json"),
+        "--proof", str(evidence / "board-acquisition.json"),
+    ]
+    if reuse_identity:
+        digest, revision = reuse_identity
+        closeout.extend(("--reuse-sha256", digest, "--reuse-revision", revision))
+    prompt += (
+        f" Original immutable host launch ID: {launch}. Original host "
+        f"folder proof JSON: " + json.dumps(proof, sort_keys=True) + ". "
+        "The trusted host launchd job performs fixed upload and handoff "
+        "work on the host, "
+        "checks fresh Foundation identity/permission and latest verified "
+        "report hashes, and "
+        "publishes a date-bound uploaded receipt for the daily tab to "
+        "verify. Only the host job may write that receipt. Do not copy "
+        "on missing folder metadata or use expired proof to invent permission. "
+        f"After report verification use fixed Python 3.12 and {helper} "
+        f"--day {day} --revision <latest verified vNN> --launch {launch} "
+        f"--proof null. "
+        "This command only verifies the trusted host receipt and same "
+        "current destination bytes. Use the returned actual path for delivery: "
+        "first DATE.html, then DATE-v2.html, DATE-v3.html for new formal "
+        "revisions. A holdings refresh updates only the latest verified path "
+        "for the same frozen revision. Earlier paths and bytes stay intact. "
+        "An occupied name without ownership proof is a sync conflict. "
+        "A pending current upload may retain a still-verified historical "
+        "path for reading only. It cannot "
+        "authorize the current paper plan. "
+        "If pending, release locks and retry this receipt check after 60 "
+        "seconds, then 5 and "
+        "15 minutes at most. The fixed native host job retries "
+        "independently; no collection/render/fee replay, no new "
+        "daily tab. Report local bytes, host-confirmed cloud upload and "
+        "other-device receipt separately. "
+        f"Read {home / '.config/trend-animals/daily_handoff.py'} --day {day} "
+        "with fixed Python 3.12 for current private diagnostics. Use the returned "
+        "Chinese sync or board message as ordinary commentary, separate from HTML "
+        "and the exact paper display. "
+        "Current explicit read-only/changed identity always denies. Keep "
+        "local report; no alternate "
+        "folders, auxiliary cloud files or share links. No market "
+        "completeness gate. "
+        "For fresh acquisition, retain private board-acquisition.json using "
+        "the pinned skill's acquisition evidence contract. Prepare private "
+        "closeout-context.json with mode=fresh, or mode=verified_reuse "
+        "only when the verified reused report matches the host's pre-launch "
+        "source digest and revision. Record that original digest as "
+        "reused_sha256, separate from the current display digest. "
+        "Record independent lifecycle facts in the context: "
+        "session=current real Codex UUID, verified revision and sha256 if known, "
+        "recheck=complete or not_scheduled, pending=false only if no "
+        "tasks/timers remain, "
+        "sync=uploaded only after matching trusted host receipt, "
+        "next_check_execution=complete "
+        "only when no check remains, turn=expected completed hc turn (read"
+        " working n as n+1, done/idle n as n), last_user_at=latest actual "
+        "non-context role=user response_item (or legacy user_message) "
+        "timestamp from this session, and completed_at=ISO timestamp. "
+        "Run the pinned closeout command when the acquisition outcome is "
+        "known, even if render or sync is blocked. Refresh the context "
+        "and run the same command with the same acquisition proof when "
+        "later lifecycle facts settle. Run this command:\n"
+        f"{shlex.join(closeout)}\n"
+        "Only this command writes the receipt. Report workflow_failed or "
+        "a command error explicitly to Ray in this tab. Report partial or "
+        "unavailable coverage as such and keep the available HTML. "
+        "Acquisition status does not report trading opportunities or set "
+        "render, sync or paper results. A failed closeout never starts a replay. "
+        "Read your exact terminal ID from the trusted daily-state launch "
+        "receipt before reading "
+        "hc identity; do not infer it from inherited environment. Later "
+        "Ray work invalidates prior "
+        "completion until refreshed. Preserve all waiting checks, "
+        "especially existing 11/23. "
+        "Stay interactive for Ray; tomorrow's cleanup may close only "
+        "verified owned inactive tabs."
+    )
+    return prompt + (
+        "\n早报如实际遇到微信安全或登录提示，请在母榜证明填写 "
+        "blocking_kind=login_security 与真实 blocking_step，并调用下方命令加 board "
+        "和本轮暂停证据 JSON，让后续小时及交班保留停手状态。"
+        f"\n{pause_command}\n"
+        "只传观察时刻、阻断类型及私有证据引用，避免记录登录材料。"
+    )
+
+
+def initial_folder_proof(home, day, launch):
+    cloud = cloud_report_folder(home)
+    proof = None
+    if cloud is not None:
+        try:
+            identity = folder_identity(cloud)
+            if identity.get("permission") == "read-write" and sync_allowed(
+                identity, None, day, launch
+            ):
+                proof = dict(
+                    identity, day=day, launch=launch, timestamp=time.time()
+                )
+        except (OSError, ValueError, ConnectionError, subprocess.SubprocessError):
+            pass
+    return proof
+
+
+def verified_reuse_identity(root, day):
+    try:
+        _, _, verification = latest_report(root, day, PIN, source_only=True)
+        return verification["report_sha256"], verification["revision"]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def dispatch(home, root, day, tab_name, attempted, smoke, *, observation_at=None,
+             visual_pause="", formal_at=None):
     app = home / ".local/bin/herdr-app"
     codex = home / ".local/bin/codex"
     sop = home / ".config/trend-animals/daily-report-sop.md"
@@ -168,11 +439,8 @@ def dispatch(home, root, day, tab_name, attempted, smoke):
             raise DispatchError("report path is occupied by a non-regular file")
         if smoke:
             return "existing report; launch skipped"
-        try:
-            _, _, verification = latest_report(root, day, PIN, source_only=True)
-            reuse_identity = (verification["report_sha256"], verification["revision"])
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            pass
+        if observation_at is None:
+            reuse_identity = verified_reuse_identity(root, day)
 
     inventory = inventory_with_startup(app)
     space = verified_space(inventory, home)
@@ -219,212 +487,22 @@ def dispatch(home, root, day, tab_name, attempted, smoke):
             f"Use no remote resources. Atomically save it with mode 0600 to {report}. "
             "Reply with that path and stay interactive for Ray."
         )
-    else:
-        prompt = (
-            f"Read {sop} and {SERVICE_ROOT}/.agents/skills/trend-v3-daily-"
-            f"report/SKILL.md. "
-            "Use the daily skill's formal publication command for every new "
-            "revision, including the first. Send only the verified report link in "
-            "the report turn. After trusted upload the host will notify this "
-            "original tab to run the same-release paper_cli plan --handoff TOKEN. "
-            "Use the exact display by itself in a final reply and wait for Ray. "
-            "Only an explicit original-tab reply "
-            f"permits paper_cli --report-date {day} cycle PLAN. Keep the original "
-            "plan IDs and quantities. Preopen approvals wait for their opening. "
-            "Fresh approvals after opening may submit during that item's verified "
-            "market trade date after current checks, using the original report date "
-            "across Taipei midnight. Keep independent confirmations available while "
-            "a supervised handle waits. Read actual broker receipts. "
-            "A missed preopen approval never authorizes automatic catch-up. "
-            "Never manufacture approval, run cycle from a host notice or repeat "
-            "planning on reader refresh/reconnect. "
-            f"Initialize the scheduled daily session for {day} (Asia/Taipei). "
-            "Ray's schedule here overrides all earlier scheduling text in the "
-            "pinned skill. "
-            "Keep the pinned data, evidence and reader rules. "
-            f"This tab owns today's report at {report}. "
-            "Start at 08:30 Asia/Taipei every calendar day, including weekends. "
-            "If a current verified skill-generated report for this date "
-            "already exists, "
-            "reuse it without opening WeChat, fetching data or regenerating it; "
-            "only the authorized iCloud copy may need recovery. "
-            "When fresh board data are needed, check the applicable permission "
-            "and use Computer Use in official WeChat to first "
-            "read a visible 趋势动物Pro mini-program page. If the main WeChat "
-            "window appears first, use Window → 趋势动物Pro. E17's bulk-history "
-            "stop does not block checking access for this single daily read. "
-            "Read within existing authorization and honor actual restrictions "
-            "on scheduled use. Stop for account warnings or login and security "
-            "prompts. Leave login to Ray. "
-            "Follow the pinned visual skill to 大类资产 → 金融资产. Use "
-            "overlapping scrolls to the group tail and record "
-            "every displayed class name and exact strength, including zero. "
-            "Keep the displayed update time, observation time and data date "
-            "separate. In private run evidence, record the actual attempt or "
-            "applicable prohibition, the specific blocking step if any, the "
-            "observed rows and scores, and whether coverage was complete, "
-            "partial or unavailable. "
-            "Before any board-data API fallback, preserve the verified visual "
-            "rows. Use fallback for only unreadable or missing board fields "
-            "after that attempt or prohibition. With a complete visual board, "
-            "make zero board-data API calls. Status and pricing metadata supply "
-            "no board rows. For official API fallback after visual failure, "
-            "incomplete read or applicable prohibition at the board, directional "
-            "signal or membership stage, use available local price evidence first. "
-            "Verified entirely free data and known-free online pricing may proceed "
-            "directly without asking, within independent user scope limits: verify "
-            "the base fee, all requested fields and applicable row fees are zero; "
-            "cache expectation alone is insufficient. If price is unknown, use "
-            "known-free pricing automatically when available; metadata alone does "
-            "not prove a pricing lookup is free. Before the first paid, possibly "
-            "paid or still-unknown-cost call, including a pricing lookup, explain "
-            "the blocking step, missing fields, needed endpoints, targets and "
-            "estimated cost (say unknown if unpriced) in the original same-day "
-            "daily tab. "
-            "In an ordinary visible message, ask once for this report day before "
-            "sending: "
-            f"May I use paid or unknown-cost official API calls for the {day} report, "
-            "including later boards, components, signals, snapshots, pagination, "
-            "gaps and same-day reruns? "
-            "A clear reply such as 可以 to this whole-day question covers that "
-            "whole report day "
-            "within the original data scope, without asking again for each "
-            "endpoint, request list or ordinary cost change. "
-            "Any user-specified monetary, call-count and target limits remain binding; "
-            "stop at those limits. A limited earlier yes never becomes unlimited "
-            "permission. "
-            "Use no default budget. A new report day in its new daily tab needs "
-            "its own approval "
-            "before its first chargeable call; free extras within the allowed "
-            "data scope need no question. "
-            "Refusal or silence blocks only those affected calls; continue other "
-            "authorized free operations. Never infer paid or unknown-cost consent "
-            "from other tabs, prior days, the schedule, assistant or host "
-            "messages, or paper-order replies. "
-            "No separate approval record or second confirmation of the same list "
-            "is required. Deliver the 08:30 full HTML from available evidence "
-            "without waiting, before asking or while approval is pending; put the "
-            "question in separate commentary and keep report-link-only delivery. "
-            "Always release locks before asking or waiting. On a later same-day "
-            "reply in this original tab, reacquire the existing locks, re-read "
-            "existing evidence and resume only missing fields through the existing "
-            "same-day revision workflow; do not replay the whole daily pass. "
-            "Keep existing identity, rate and pricing stop conditions, the shared "
-            "charge ledger, pre-send intent and UNKNOWN no-replay safeguards. "
-            "Independent explicitly authorized nonfallback queries keep their "
-            "existing rules; visual-only, offline and verified reuse do no API work. "
-            "If a fresh report is needed, run only one authorized daily pass "
-            "and render one full HTML from available evidence. "
-            "Missing markets or data do not trigger a coverage check, delay, "
-            "or hourly retry. "
-            "If the start was missed, run the pending daily pass once. Follow "
-            "the skill for per-instrument outcomes. "
-            "Keep the existing billing and no-replay safeguards. Release locks"
-            " while waiting. "
-            "Stay interactive for Ray. Read private inputs only as directed by"
-            " the SOP. Keep "
-            "local writes to reports and their evidence/cache. Return the link"
-            " to the verified iCloud HTML or report a file or sync error. "
-            "No other agents."
-        )
-        cloud = cloud_report_folder(home)
+    elif observation_at is not None:
         proof = None
-        if cloud is not None:
-            try:
-                identity = folder_identity(cloud)
-                if identity.get("permission") == "read-write" and sync_allowed(
-                    identity, None, day, launch
-                ):
-                    proof = dict(
-                        identity, day=day, launch=launch, timestamp=time.time()
-                    )
-            except (OSError, ValueError, ConnectionError, subprocess.SubprocessError):
-                pass
-        helper = home / ".config/trend-animals/daily_sync.py"
-        evidence = report.parent / "_evidence" / day
-        launched_at = datetime.now(TAIPEI).isoformat()
-        closeout = [
-            sys.executable,
-            str(SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/collection.py"),
-            "closeout", str(evidence / "closeout-context.json"),
-            "--day", day, "--launch", launch,
-            "--launched-at", launched_at,
-            "--state", str(evidence / "daily-completion.json"),
-            "--proof", str(evidence / "board-acquisition.json"),
-        ]
-        if reuse_identity:
-            digest, revision = reuse_identity
-            closeout.extend(("--reuse-sha256", digest, "--reuse-revision", revision))
-        prompt += (
-            f" Original immutable host launch ID: {launch}. Original host "
-            f"folder proof JSON: " + json.dumps(proof, sort_keys=True) + ". "
-            "The trusted host launchd job performs fixed upload and handoff "
-            "work on the host, "
-            "checks fresh Foundation identity/permission and latest verified "
-            "report hashes, and "
-            "publishes a date-bound uploaded receipt for the daily tab to "
-            "verify. Only the host job may write that receipt. Do not copy "
-            "on missing folder metadata or use expired proof to invent permission. "
-            f"After report verification use fixed Python 3.12 and {helper} "
-            f"--day {day} --revision <latest verified vNN> --launch {launch} "
-            f"--proof null. "
-            "This command only verifies the trusted host receipt and same "
-            "current destination bytes. Use the returned actual path for delivery: "
-            "first DATE.html, then DATE-v2.html, DATE-v3.html for new formal "
-            "revisions. A holdings refresh updates only the latest verified path "
-            "for the same frozen revision. Earlier paths and bytes stay intact. "
-            "An occupied name without ownership proof is a sync conflict. "
-            "A pending current upload may retain a still-verified historical "
-            "path for reading only. It cannot "
-            "authorize the current paper plan. "
-            "If pending, release locks and retry this receipt check after 60 "
-            "seconds, then 5 and "
-            "15 minutes at most. The fixed native host job retries "
-            "independently; no collection/render/fee replay, no new "
-            "daily tab. Report local bytes, host-confirmed cloud upload and "
-            "other-device receipt separately. "
-            "Current explicit read-only/changed identity always denies. Keep "
-            "local report; no alternate "
-            "folders, auxiliary cloud files or share links. No market "
-            "completeness gate. "
-            "For fresh acquisition, retain private board-acquisition.json using "
-            "the pinned skill's acquisition evidence contract. Prepare private "
-            "closeout-context.json with mode=fresh, or mode=verified_reuse "
-            "only when the verified reused report matches the host's pre-launch "
-            "source digest and revision. Record that original digest as "
-            "reused_sha256, separate from the current display digest. "
-            "Record independent lifecycle facts in the context: "
-            "session=current real Codex UUID, verified revision and sha256 if known, "
-            "recheck=complete or not_scheduled, pending=false only if no "
-            "tasks/timers remain, "
-            "sync=uploaded only after matching trusted host receipt, "
-            "next_check_execution=complete "
-            "only when no check remains, turn=expected completed hc turn (read"
-            " working n as n+1, done/idle n as n), last_user_at=latest actual "
-            "non-context role=user response_item (or legacy user_message) "
-            "timestamp from this session, and completed_at=ISO timestamp. "
-            "Run the pinned closeout command when the acquisition outcome is "
-            "known, even if render or sync is blocked. Refresh the context "
-            "and run the same command with the same acquisition proof when "
-            "later lifecycle facts settle. Run this command:\n"
-            f"{shlex.join(closeout)}\n"
-            "Only this command writes the receipt. Report workflow_failed or "
-            "a command error explicitly to Ray in this tab. Report partial or "
-            "unavailable coverage as such and keep the available HTML. "
-            "Acquisition status does not report trading opportunities or set "
-            "render, sync or paper results. A failed closeout never starts a replay. "
-            "Read your exact terminal ID from the trusted daily-state launch "
-            "receipt before reading "
-            "hc identity; do not infer it from inherited environment. Later "
-            "Ray work invalidates prior "
-            "completion until refreshed. Preserve all waiting checks, "
-            "especially existing 11/23. "
-            "Stay interactive for Ray; tomorrow's cleanup may close only "
-            "verified owned inactive tabs."
+        prompt = hourly_prompt(home, day, launch, observation_at, opening=True)
+    else:
+        proof = initial_folder_proof(home, day, launch)
+        launched_at = formal_at or datetime.now(TAIPEI)
+        prompt = visual_pause + formal_prompt(
+            home, day, launch, launched_at.isoformat(), report,
+            reuse_identity, proof,
         )
     if not smoke:
         try:
-            cleanup_old_tabs(home, root, day, app, herdr, verified_space)
+            cleanup_day = (
+                day if observation_at is None else observation_at.date().isoformat()
+            )
+            cleanup_old_tabs(home, root, cleanup_day, app, herdr, verified_space)
         except Exception:
             # Cleanup must never suppress today's authorized single dispatch.
             pass
@@ -490,10 +568,14 @@ def dispatch(home, root, day, tab_name, attempted, smoke):
                 f"tab created; terminal={terminals[0]} "
                 "(ownership unverified; future cleanup disabled)"
             )
-    return f"tab created; terminal={terminals[0]} (report generation pending)"
+    pending = (
+        "hourly observation pending" if observation_at else "report generation pending"
+    )
+    return f"tab created; terminal={terminals[0]} ({pending})"
 
 
-def run(home, day, tab_name, smoke):
+def run(home, day, tab_name, smoke, *, observation_at=None, visual_pause="",
+        formal_at=None):
     root = home / ".local/share/trend-animals"
     state = root / ".dispatch"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -503,7 +585,151 @@ def run(home, day, tab_name, smoke):
         except BlockingIOError:
             return "dispatch already in progress; launch skipped"
         return dispatch(
-            home, root, day, tab_name, state / f"{tab_name}.attempted", smoke
+            home, root, day, tab_name, state / f"{tab_name}.attempted", smoke,
+            observation_at=observation_at, visual_pause=visual_pause,
+            formal_at=formal_at,
+        )
+
+
+def notify_original(home, root, launch, notice, *, morning_marker=None):
+    from daily_handoff import original_owner
+
+    from trend_v3.paper_authority import native_tab_matches, native_terminal
+
+    app = home / ".local/bin/herdr-app"
+    terminal = launch["terminal"]
+    _, info = original_owner(home, root, launch)
+    if (
+        morning_marker is not None
+        and "formal publication command" in launch["argv"][-1]
+    ):
+        # An already-started morning fallback (including the prior 08:30-only
+        # launcher) can be encountered during a same-day restart or activation.
+        reserve_slot(morning_marker, {"day": launch["day"]})
+        return "formal pass already launched in original tab"
+    status = info["status"]["state"]
+    if status not in ("idle", "done"):
+        return "original tab busy"
+    selection = herdr(app, "Herdr focused tab", "status")
+    if not selection.get("tab"):
+        return "Herdr focus unknown"
+    current = native_terminal(home, terminal)
+    if not native_tab_matches(current, launch) or any(
+        info.get(key) != current.get(key)
+        for key in ("address", "turn", "status", "foreground")
+    ):
+        return "original tab activity changed"
+    guards = ("--if", "idle") if status == "idle" else ()
+    if morning_marker is not None:
+        reserve_slot(morning_marker, {"day": launch["day"]})
+    try:
+        reply = herdr(
+            home / ".local/bin/hc", "scheduled notice", "send", "--json",
+            *guards, terminal, notice,
+        )
+    except HerdrNotExecuted:
+        if morning_marker is not None:
+            morning_marker.unlink()
+        return "notice was not sent"
+    except DispatchError:
+        return "notice outcome unknown; slot reserved"
+    if reply.get("started") is not True:
+        return "notice acceptance unverified; slot reserved"
+    return "scheduled notice submitted"
+
+
+def reserve_slot(path, value):
+    from daily_lifecycle import atomic_json
+
+    atomic_json(path, value)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def formal_due(home, at):
+    from trend_v3.paper_authority import read_json
+
+    if not (8, 30) <= (at.hour, at.minute) < (16, 0):
+        return False
+    path = home / ".config/trend-animals/daily-state/morning-slot.json"
+    try:
+        return read_json(path)["day"] < at.date().isoformat()
+    except FileNotFoundError:
+        return True
+
+
+def scheduled(home, now):
+    at = now.astimezone(TAIPEI)
+    if at.minute and not formal_due(home, at):
+        return "outside scheduled slot"
+    from trend_v3.paper_authority import read_json, scheduled_launch
+
+    day = (at.date() + timedelta(days=int(at.hour >= 16))).isoformat()
+    root = home / ".local/share/trend-animals"
+    state = home / ".config/trend-animals/daily-state"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state / "hourly.lock").open("a") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "slot already in progress"
+        morning = formal_due(home, at)
+        if at.minute == 0:
+            slot = at.isoformat(timespec="minutes")
+            marker = state / "scheduled-slot.json"
+            already_handled = marker.exists() and read_json(marker)["slot"] >= slot
+            if already_handled and not morning:
+                return "slot already handled"
+            if not already_handled:
+                # A missed hour is spent even if the formal pass takes priority.
+                reserve_slot(marker, {"slot": slot})
+        elif not morning:
+            return "outside scheduled slot"
+        if at.hour == 16:
+            return run(home, day, f"trend507-{day}", False, observation_at=at)
+
+        morning_marker = state / "morning-slot.json" if morning else None
+        try:
+            login_blocked = read_json(hourly_state(root)).get("login_blocked") is True
+            visual_pause = (
+                "微信曾出现登录或安全验证，禁止再次尝试登录或读屏。"
+                "保留原暂停。按可用、已获授权的证据完成 08:30 日报。\n"
+                if login_blocked else ""
+            )
+        except FileNotFoundError:
+            visual_pause = ""
+        except (OSError, ValueError):
+            visual_pause = (
+                "无法验证小时观察的暂停状态。暂停微信操作并用可用证据交付 08:30 日报。"
+                "请在原日报 tab 核对暂停回执。\n"
+            )
+        try:
+            launch = scheduled_launch(home, root, day)
+        except FileNotFoundError:
+            if morning:
+                result = run(
+                    home, day, f"trend507-{day}", False, visual_pause=visual_pause,
+                    formal_at=at,
+                )
+                if result.startswith("tab created;"):
+                    reserve_slot(morning_marker, {"day": day})
+                return result
+            return "no scheduled tab for this slot"
+        if morning:
+            notice = visual_pause + formal_prompt(
+                home, day, launch["launch"], at.isoformat(),
+                root / "reports" / f"{day}.html",
+                verified_reuse_identity(root, day), launch.get("cloud_identity"),
+            )
+        else:
+            if visual_pause:
+                return "visual checks paused"
+            notice = hourly_prompt(home, day, launch["launch"], at)
+        return notify_original(
+            home, root, launch, notice, morning_marker=morning_marker,
         )
 
 
@@ -573,15 +799,22 @@ def main():
     tab_name = f"trend507-smoke-{day}" if smoke else f"trend507-{day}"
     prefix = f"{started.isoformat(timespec='seconds')} {tab_name}"
     try:
-        result = (
-            run(Path.home(), day, tab_name, smoke)
-            if smoke or args.native_host
-            else native_dispatch(Path.home())
-        )
+        home = Path.home()
+        if smoke:
+            result = run(home, day, tab_name, smoke)
+        elif args.native_host:
+            result = scheduled(home, started)
+        elif started.minute == 0 or formal_due(home, started):
+            result = native_dispatch(home)
+        else:
+            result = "outside scheduled slot"
     except DispatchError as error:
         print(f"{prefix} ERROR {error}", file=sys.stderr)
         return 1
-    except (OSError, KeyError, TypeError, AttributeError) as error:
+    except (
+        OSError, ValueError, KeyError, TypeError, AttributeError,
+        subprocess.SubprocessError,
+    ) as error:
         print(
             f"{prefix} ERROR local I/O or unexpected inventory "
             f"({type(error).__name__})",

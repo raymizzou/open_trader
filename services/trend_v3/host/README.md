@@ -94,3 +94,55 @@ never creates another tab, replays a missed opening or installs a new scheduler.
 covers the host verifier, version publication, same-path refresh, foreign-file rejection,
 source/display binding and previous-day continuation. Actual installation,
 iCloud upload and broker acceptance require their own authorized verification.
+
+## Hourly original-tab schedule
+
+Prepare the schedule with
+`prepare.py RELEASE NEW_OUTPUT --with-lifecycle --with-schedule` after choosing
+the authorized clean release SHA. The optional schedule input is the installed
+owner-controlled `~/Library/LaunchAgents/com.ray.trend507-daily.plist`. Preparation
+checks the job label, trusted launcher argv, legacy 08:30 calendar or
+identical hourly candidate, and absence of competing launch triggers. The
+output keeps the installed job identity and settings and changes its calendar
+to every hour at minute 00 and a separate 08:30 entry. A 120-second interval
+only reconsiders an unsent morning before 16:00. The sync job keeps its existing
+interval. Compare the prior plist and candidate before activation
+and check them both with `plutil -lint`.
+
+The scheduled entry checks the local Taipei minute even after a delayed
+launchd wake. The host keeps one last reserved slot under trusted
+`daily-state`, including hours skipped for active or unverified originals.
+Both hourly and morning turns use native draft-aware sending in a selected,
+idle original, with the idle-status guard. A separate morning reservation is
+written immediately before submission to a verified existing tab.
+A busy original leaves the morning pending. A known-unsent morning or a late
+wake retries on an eligible host trigger before the 16:00 handover. A possibly
+submitted turn keeps its reservation after timeout. A genuinely absent original
+uses the existing one-time morning launch path. An unverifiable original or
+earlier launch reservation blocks creating a replacement. The first 16:00 action reads the shared
+hourly pause state before any access to the visible mini-program. The official
+08:30 path, iCloud verification and paper handoff keep their distinct evidence.
+A host notice cannot supply fee or paper approval. In the original tab use an
+explicit named reply when ordinary intervening conversation has interrupted the
+standalone card's immediate bare-reply offer.
+
+For authorized Mini activation, confirm the Mac's launchd local calendar zone
+is Asia/Taipei, the job is loaded in the expected user GUI domain and the
+trusted launch path and existing sync interval match. Back up the installed
+job plist and the candidate's host files and SOP together, including absence
+records and digests. Before loading the new calendar, unload the old daily
+label from the same GUI domain. Install the same approved pin throughout the
+host launcher, sync, handoff and SOP. Load the one verified candidate plist
+into the original domain and read back the label, launcher argv, both
+calendar entries and the 120-second pending-morning interval. Do not use kickstart to backfill missed slots. Check the
+first 16:00, the midnight ownership, actual original-tab 08:30 board and
+publication outcomes, and the subsequent 16:00 handover. A working tab or
+offline fixture does not establish longer login validity.
+
+If rolling back under the authorized plan, unload the candidate daily job
+from the same GUI domain, restore the saved prior job plist, host files and
+SOP as one release set, and reload that exact prior daily plist. Compare the
+loaded job and file hashes to the saved 08:30 configuration. Reconcile any
+possibly delivered notices and pending paper states before intervening in a
+report tab. Preserve the trusted launch, slot, upload, approval, fee and
+order receipts.

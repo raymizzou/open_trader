@@ -1,0 +1,733 @@
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from datetime import datetime
+from io import StringIO
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+SERVICE = Path(__file__).resolve().parents[1]
+PIN = "f" * 40
+SPACE = "sp1234"
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    home = tmp_path.resolve()
+    root = home / ".local/share/trend-animals"
+    config = home / ".config/trend-animals"
+    state = config / "daily-state"
+    state.mkdir(parents=True)
+    (config / "daily-report-sop.md").write_text(f"skill-releases/{PIN}/\n")
+    codex = home / ".local/bin/codex"
+    codex.parent.mkdir(parents=True)
+    codex.touch(mode=0o700)
+    tabs = []
+    launches = {}
+    events = []
+    actions = SimpleNamespace(
+        tabs=tabs, launches=launches, events=events, status="done",
+        focus="outside-tab", send_timeout=False, on_send=lambda: None,
+        native_wakes=[], send_args=[],
+    )
+
+    def write_private(path, value):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+
+    def record_launch(home, root, day, launch, tab, terminal, space, proof):
+        receipt = dict(
+            home=str(home), root=str(root), day=day, launch=launch, tab=tab["id"],
+            terminal=terminal, space=space, name=tab["name"], created_ms=123,
+            argv=launches[terminal], cloud_identity=proof,
+        )
+        write_private(state / f"{day}.launch.json", receipt)
+
+    monkeypatch.syspath_prepend(str(SERVICE / "host"))
+    for name in ("daily_handoff", "daily_paper", "daily_sync"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    for name, module in {
+        "daily_release": SimpleNamespace(PIN=PIN, SERVICE_ROOT=SERVICE, SPACE_ID=SPACE),
+        "daily_lifecycle": SimpleNamespace(
+            cleanup_old_tabs=lambda *_: None, record_launch=record_launch,
+            atomic_json=write_private,
+        ),
+        "daily_support": SimpleNamespace(
+            sync_allowed=lambda *_: False, SyncDenied=ValueError,
+        ),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    spec = importlib.util.spec_from_file_location(
+        "scheduled_daily_launcher", SERVICE / "host/run-daily.py",
+    )
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+
+    def external(argv, **_):
+        exe, *args = map(str, argv)
+        assert exe in {
+            str(home / ".local/bin/herdr-app"), str(home / ".local/bin/hc"),
+            "/usr/sbin/lsof",
+        }, (exe, args)
+        reply = {}
+        if exe.endswith("/herdr-app"):
+            if args == ["ls"]:
+                reply = {"spaces": [dict(
+                    id=SPACE, name="trend_v3", folder=str(root),
+                    machine=None, tabs=tabs,
+                )]}
+            elif args == ["status"]:
+                reply = {"tab": actions.focus}
+            else:
+                assert args[:2] == ["do", "tab.new"]
+                request = json.loads(args[2])
+                terminal = f"t{len(tabs) + 1}"
+                tab_id = f"tab-{terminal}"
+                tabs.append(dict(
+                    id=tab_id, name=request["name"],
+                    terminals=[{"terminal": terminal, "pane": f"pane-{terminal}"}],
+                ))
+                launches[terminal] = request["argv"]
+                events.append((terminal, request["argv"][-1]))
+                session = f"00000000-0000-0000-0000-{len(tabs):012d}"
+                target = home / f".codex/sessions/rollout-{session}.jsonl"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("\n".join(json.dumps(value) for value in (
+                    {"type": "session_meta", "payload": {
+                        "id": session, "cwd": str(root),
+                    }},
+                    {"type": "response_item", "payload": {"role": "user", "content": [
+                        {"text": request["argv"][-1]},
+                    ]}},
+                )))
+                tabs[-1]["session_path"] = target
+        elif exe.endswith("/hc"):
+            if args[0] == "exec":
+                assert args == [
+                    "exec", "--timeout", "50", "--cwd", str(config), "--",
+                    "/opt/homebrew/opt/python@3.12/libexec/bin/python3",
+                    str(config / "run-daily.py"), "--native-host",
+                ]
+                output = StringIO()
+                actions.native_wakes.append(launcher.datetime.now(launcher.TAIPEI))
+                with monkeypatch.context() as nested, redirect_stdout(output):
+                    nested.setattr(sys, "argv", args[-2:])
+                    code = launcher.main()
+                return subprocess.CompletedProcess(
+                    argv, code, stdout=output.getvalue().encode(),
+                )
+            elif args[0] == "get":
+                terminal = args[1]
+                tab = next(
+                    tab for tab in tabs if tab["terminals"][0]["terminal"] == terminal
+                )
+                reply = dict(
+                    state="live", status={"app": "codex", "state": actions.status},
+                    created_ms=123, cwd=str(root), argv=launches[terminal],
+                    address=terminal, turn=len(events),
+                    labels={"herdr.tab": tab["id"], "herdr.space": SPACE},
+                    foreground={
+                        "name": "codex", "cwd": str(root), "pid": int(terminal[1:]),
+                    },
+                )
+            else:
+                assert args[0] == "send"
+                actions.send_args.append(args)
+                terminal, message = args[-2:]
+                events.append((terminal, message))
+                actions.on_send()
+                if actions.send_timeout:
+                    raise subprocess.TimeoutExpired(argv, 8)
+                reply = {"started": True}
+        else:
+            index = int(args[2]) - 1
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=f"n{tabs[index]['session_path']}\n".encode(),
+            )
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps(reply, default=str).encode(),
+        )
+
+    offline = subprocess.run
+    last_board = {}
+    monkeypatch.setattr(subprocess, "run", external)
+
+    def skill(action, payload, *, slot=None):
+        _, prompt = events[-1]
+        entry = re.search(r"^小时命令: (.+)$", prompt, re.M)
+        assert entry is not None, prompt
+        if action == "board":
+            last_board.clear()
+            last_board.update(payload)
+        elif action == "members":
+            group_version = next(
+                (row.get("version") for row in last_board["rows"]
+                 if row["name"] == payload["group"]), None,
+            )
+            payload = {
+                "page_timestamp": last_board["page_timestamp"],
+                "class_version": group_version,
+            } | payload
+        evidence = root / "private-observation.json"
+        write_private(evidence, payload)
+        command = [*shlex.split(entry[1]), action, str(evidence)]
+        if slot:
+            command[command.index("--slot") + 1] = slot
+        result = offline(
+            command, capture_output=True, text=True, timeout=10,
+            env=os.environ | {"HOME": str(home)},
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    def tick(at):
+        return launcher.scheduled(home, datetime.fromisoformat(at + "+08:00"))
+
+    def native_tick(at, *, via_launchd=False):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, _zone):
+                return datetime.fromisoformat(at + "+08:00")
+
+        with monkeypatch.context() as native:
+            native.setattr(launcher, "datetime", Clock)
+            native.setattr(launcher, "__file__", str(config / "run-daily.py"))
+            argv = ["run-daily.py"]
+            if not via_launchd:
+                argv.append("--native-host")
+            native.setattr(sys, "argv", argv)
+            native.setattr(Path, "home", classmethod(lambda _: home))
+            native.setattr(launcher.os, "umask", lambda _: None)
+            assert launcher.main() == 0
+
+    def closeout(day, evidence):
+        launch = json.loads((state / f"{day}.launch.json").read_bytes())["launch"]
+        path = root / "reports/_evidence" / day
+        proof = path / "board-acquisition.json"
+        context = path / "closeout-context.json"
+        write_private(proof, evidence | {
+            "mode": "fresh", "report_date": day, "launch": launch,
+            "attempted": True, "board_api_calls": 0,
+        })
+        write_private(context, {
+            "mode": "fresh", "completed_at": f"{day}T23:59+08:00",
+            "session": "00000000-0000-0000-0000-000000000001",
+        })
+        result = offline([
+            sys.executable,
+            str(SERVICE / ".agents/skills/trend-v3-daily-report/collection.py"),
+            "closeout", str(context), "--proof", str(proof), "--day", day,
+            "--launch", launch, "--launched-at", f"{day}T08:30+08:00",
+            "--state", str(path / "daily-completion.json"),
+        ], capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+
+    def diagnostics(day, *, uploaded):
+        import daily_handoff
+
+        from trend_v3.paper_authority import scheduled_launch
+
+        launch = scheduled_launch(home, root, day)
+        session, _ = daily_handoff.original_owner(home, root, launch)
+        verification = {
+            "revision": "v01", "source": {"commit": PIN},
+            "report_sha256": "a" * 64, "projection_sha256": "b" * 64,
+            "selection_sha256": "c" * 64,
+        }
+        upload = dict(
+            day=day, launch=launch["launch"], uploaded=uploaded, revision="v01",
+            basename=f"{day}.html", path=f"/virtual/cloud/{day}.html",
+            source_sha256=verification["report_sha256"],
+            timestamp=datetime.fromisoformat(f"{day}T09:01+08:00").timestamp(),
+        )
+        result = daily_handoff.delivery_diagnostics(root, launch, session, upload)
+        daily_handoff.check_handoff(
+            home, root, launch, upload, verification, lambda: True,
+        )
+        return result
+
+    return SimpleNamespace(
+        tick=tick, native_tick=native_tick, root=root, config=config, actions=actions,
+        skill=skill, closeout=closeout, diagnostics=diagnostics,
+    )
+
+
+def test_previous_day_1600_opens_one_report_tab_and_sends_first_ui_action(host):
+    host.tick("2026-12-01T08:30:00")
+    before = len(host.actions.events)
+    host.tick("2026-12-01T15:59:00")
+    assert len(host.actions.events) == before
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-01T16:00:10")
+    [tab] = host.actions.tabs[1:]
+    assert tab["name"] == "trend507-2026-12-02"
+    assert tab["terminals"][0]["terminal"] == "t2"
+    [(terminal, first_action)] = host.actions.events[before:]
+    assert terminal == "t2"
+    assert "小时视觉观察" in first_action and "金融资产" in first_action
+    assert "核对版次基准" in first_action
+    assert all(term not in first_action for term in (
+        "paper_cli", "publish", "board-data API fallback",
+    ))
+    assert list(host.root.glob("reports/*.html")) == []
+
+
+def board(observed, updated, rows, *, complete=True, indicator="green"):
+    return {
+        "app": "趋势动物Pro", "page": "大类资产", "group": "金融资产",
+        "page_timestamp": updated, "page_indicator": indicator,
+        "observed_at": observed + "+08:00", "source": "fixture/visible-page",
+        "header_count": len(rows) + (not complete),
+        "tail_seen": complete, "tail_evidence": "fixture/tail" if complete else None,
+        "rows": rows,
+    }
+
+
+def group(name, *, strength=80, indicator="green", data_date="2026-12-01", **extra):
+    return dict(
+        name=name, indicator=indicator, strength=strength, row_date=data_date,
+        source=f"fixture/{name}", **extra,
+    )
+
+
+def member(code, *, data_date="2026-12-01", strength=83, **extra):
+    return dict(
+        instrument_id=code, market="US", instrument_type="ETF", data_date=data_date,
+        temperature="温", strength=strength, signals=[], removed=False,
+        source=f"fixture/{code}",
+    ) | extra
+
+
+def membership(name, observed, members, *, complete=True, **extra):
+    return dict(
+        group=name, page="class_components", observed_at=observed + "+08:00",
+        member_count=len(members) + (not complete), members=members,
+        source="fixture/members", tail_seen=complete,
+        tail_evidence="fixture/member-tail" if complete else None,
+    ) | extra
+
+
+def test_hourly_board_version_triggers_scoped_member_check_without_history(host):
+    host.tick("2026-12-01T16:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T09:30:00+08:00",
+        [group("美元", data_date="2026-11-30"),
+         group("英镑", data_date="2026-11-30", version="gbp-unchanged")],
+    ))["candidates"] == []
+    host.tick("2026-12-02T08:30:00")
+    host.tick("2026-12-02T11:00:00")
+    observed = board(
+        "2026-12-02T11:01:00", "2026-12-02T10:30:00+08:00",
+        [
+            group("美元"), group("油", indicator="flashing_yellow"),
+            group("黄金", version="v01"), group("日元"),
+            group("英镑", version="gbp-unchanged"),
+        ],
+    )
+    result = host.skill("board", observed)
+    assert result["candidates"] == ["美元", "黄金", "日元"]
+    assert host.skill("members", membership(
+        "美元", "2026-12-02T11:02:00", [member("UUP")],
+    ))["complete"] is True
+    assert host.skill("members", membership(
+        "日元", "2026-12-02T11:02:00", [member("FXY")], complete=False,
+    ))["complete"] is False
+    assert host.skill("members", membership(
+        "黄金", "2026-12-02T11:02:00", [member("GLD")], class_version="different",
+    ))["status"] == "version_unverified"
+    assert host.skill("members", membership(
+        "黄金", "2026-12-02T11:02:00", [member("GLD", data_date="2026-11-30")],
+    ))["complete"] is False
+    sent = len(host.actions.events)
+    host.tick("2026-12-02T11:00:10")
+    assert len(host.actions.events) == sent
+
+    host.tick("2026-12-02T12:00:00")
+    observed["observed_at"] = "2026-12-02T12:01:00+08:00"
+    observed["rows"][1]["indicator"] = "green"
+    assert host.skill("board", observed)["candidates"] == ["油", "黄金", "日元"]
+    host.tick("2026-12-02T13:00:00")
+    observed["observed_at"] = "2026-12-02T13:01:00+08:00"
+    observed["page_timestamp"] = "2026-12-02T09:30:00+08:00"
+    assert host.skill("board", observed)["candidates"] == []
+    host.tick("2026-12-02T14:00:00")
+    observed["observed_at"] = "2026-12-02T14:01:00+08:00"
+    observed["page_timestamp"] = "更新时刻不明"
+    assert host.skill("board", observed)["candidates"] == []
+    host.tick("2026-12-02T15:00:00")
+    observed["observed_at"] = "2026-12-02T15:01:00+08:00"
+    observed["page_timestamp"] = "2026-12-02T14:30+08:00"
+    observed["tail_seen"] = False
+    assert host.skill("board", observed)["status"] == "partial"
+    assert len(list(host.root.rglob("*hourly*.json"))) == 1
+
+
+def test_hourly_member_collection_respects_class_strength_boundaries(host):
+    host.tick("2026-12-01T16:00:00")
+    baseline = [group("美元", data_date="2026-11-30")]
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T09:30+08:00", baseline,
+    ))
+    host.tick("2026-12-02T08:30:00")
+    host.tick("2026-12-02T11:00:00")
+    rows = [
+        group("A", strength=82), group("B", strength=80), group("C", strength=19),
+        group("D", strength=0), group("E", strength=77), group("F", strength=20),
+        group("G", strength=None), group("H", strength=80, indicator="flashing_yellow"),
+    ]
+    result = host.skill("board", board(
+        "2026-12-02T11:01:00", "2026-12-02T10:30+08:00", rows,
+    ))
+    assert result["candidates"] == ["A", "B", "C", "D"]
+    for name in result["candidates"]:
+        assert host.skill("members", membership(
+            name, "2026-12-02T11:02:00", [member(name)],
+        ))["complete"] is True
+    for name in ("E", "F", "G", "H"):
+        assert host.skill("members", membership(
+            name, "2026-12-02T11:02:00", [member(name)],
+        ))["complete"] is False
+
+
+def test_member_changes_use_comparable_daily_evidence(host):
+    host.tick("2026-12-01T08:30:00")
+    host.closeout("2026-12-01", board(
+        "2026-12-01T15:14:00", "2026-12-01T09:30+08:00",
+        [group("美元", data_date="2026-11-30")],
+    ) | {
+        "page_evidence": "fixture/screen",
+        "hourly_comparison_members": [membership(
+            "美元", "2026-12-01T15:15:00",
+            [member("UUP", data_date="2026-11-30", strength=81),
+             member("UDN", data_date="2026-11-30")],
+        )],
+    })
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T09:30+08:00",
+        [group("美元", data_date="2026-11-30")],
+    ))
+    host.tick("2026-12-02T08:30:00")
+    host.tick("2026-12-02T11:00:00")
+    host.skill("board", board(
+        "2026-12-02T11:01:00", "2026-12-02T10:30+08:00", [group("美元")],
+    ))
+    partial = host.skill("members", membership(
+        "美元", "2026-12-02T11:02:00",
+        [member("UUP"), member("BIL")], complete=False,
+    ))
+    assert partial["changes"] == [
+        {"instrument_id": "UUP", "kind": "changed", "fields": ["strength"]},
+        {"instrument_id": "BIL", "kind": "current"},
+    ]
+    assert partial["complete"] is False
+    complete = host.skill("members", membership(
+        "美元", "2026-12-02T11:03:00", [member("UUP"), member("BIL")],
+    ))
+    assert complete["changes"] == [
+        {"instrument_id": "UUP", "kind": "changed", "fields": ["strength"]},
+        {"instrument_id": "BIL", "kind": "added"},
+        {"instrument_id": "UDN", "kind": "removed"},
+    ]
+    assert complete["complete"] is True
+
+
+def test_hourly_indicators_distinguish_page_update_class_update_and_row_date(host):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T09:30+08:00",
+        [group("美元", data_date="2026-11-30")],
+    ))
+    host.tick("2026-12-02T00:00:00")
+    stale = host.skill("board", board(
+        "2026-12-02T00:01:00", "2026-12-01T23:30+08:00",
+        [group("美元", data_date="2026-11-30")],
+    ))
+    assert stale["page_update"] == "stale"
+    assert stale["candidates"] == []
+    host.tick("2026-12-02T08:30:00")
+    host.tick("2026-12-02T10:00:00")
+    observed = host.skill("board", board(
+        "2026-12-02T10:01:00", "更新日期：12/02 09:30",
+        [group("美元"), group("黄金", indicator="flashing_yellow"),
+         group("油", indicator=None)],
+    ) | {"page_time_iso": "2026-12-02T09:30+08:00"})
+    assert observed["page_update"] == "updated"
+    assert observed["page_timestamp"] == "2026-12-02T09:30:00+08:00"
+    assert observed["page_timestamp_display"] == "更新日期：12/02 09:30"
+    assert observed["classes"] == [
+        {"name": "美元", "update": "updated", "data_date": "2026-12-01"},
+        {"name": "黄金", "update": "updating", "data_date": "2026-12-01"},
+        {"name": "油", "update": "unknown", "data_date": "2026-12-01"},
+    ]
+    assert observed["candidates"] == ["美元"]
+
+
+def test_midnight_and_next_1600_preserve_one_hourly_owner(host):
+    host.native_tick("2026-12-01T16:00:00")
+    host.native_tick("2026-12-01T23:00:00")
+    host.native_tick("2026-12-02T00:00:00")
+    host.native_tick("2026-12-02T16:00:00")
+    assert [tab["name"] for tab in host.actions.tabs] == [
+        "trend507-2026-12-02", "trend507-2026-12-03",
+    ]
+    assert [terminal for terminal, _ in host.actions.events] == ["t1", "t1", "t1", "t2"]
+
+
+def test_hourly_runs_in_selected_idle_original_tab_once(host):
+    host.native_tick("2026-12-01T16:00:00", via_launchd=True)
+    [tab] = host.actions.tabs
+    host.actions.focus = tab["id"]
+    host.actions.status = "idle"
+
+    host.native_tick("2026-12-01T17:00:00", via_launchd=True)
+    host.native_tick("2026-12-01T17:00:10", via_launchd=True)
+    host.native_tick("2026-12-01T18:00:00", via_launchd=True)
+    host.native_tick("2026-12-01T18:00:20", via_launchd=True)
+    assert host.actions.tabs == [tab]
+    assert [terminal for terminal, _ in host.actions.events] == ["t1", "t1", "t1"]
+    for hour, (_, prompt) in zip((17, 18), host.actions.events[1:], strict=True):
+        assert f"小时视觉观察 2026-12-01T{hour}:00+08:00" in prompt
+
+    host.actions.status = "working"
+    host.native_tick("2026-12-01T19:00:00", via_launchd=True)
+    host.actions.status = "idle"
+    host.native_tick("2026-12-01T19:00:10", via_launchd=True)
+    assert len(host.actions.events) == 3
+    assert [args[:-1] for args in host.actions.send_args] == [
+        ["send", "--json", "--if", "idle", "t1"],
+        ["send", "--json", "--if", "idle", "t1"],
+    ]
+
+
+def test_hourly_restart_skips_duplicate_busy_and_unknown_slots(host):
+    host.tick("2026-12-01T16:00:00")
+    entered = Event()
+    settle = Event()
+
+    def send_in_progress():
+        entered.set()
+        assert settle.wait(timeout=3)
+
+    host.actions.on_send = send_in_progress
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(host.tick, "2026-12-01T17:00:00")
+        try:
+            assert entered.wait(timeout=3)
+            host.tick("2026-12-01T17:00:01")
+            assert len(host.actions.events) == 2
+        finally:
+            settle.set()
+        first.result(timeout=3)
+    host.actions.on_send = lambda: None
+    host.tick("2026-12-01T17:00:11")
+    assert len(host.actions.events) == 2
+
+    host.actions.status = "working"
+    host.tick("2026-12-01T18:00:00")
+    host.actions.status = "done"
+    host.tick("2026-12-01T18:00:30")
+    host.actions.focus = None
+    host.tick("2026-12-01T19:00:00")
+    host.actions.focus = "outside-tab"
+    host.tick("2026-12-01T19:00:25")
+    host.tick("2026-12-01T20:07:00")
+    assert len(host.actions.events) == 2
+
+    host.actions.send_timeout = True
+    assert "unknown" in host.tick("2026-12-01T21:00:00")
+    host.actions.send_timeout = False
+    host.native_tick("2026-12-01T21:00:30")
+    host.native_tick("2026-12-01T20:00:00")
+    assert len(host.actions.events) == 3
+
+
+def test_0830_runs_report_once_in_original_tab(host):
+    host.tick("2026-12-01T08:30:00")
+    assert len(host.actions.tabs) == len(host.actions.events) == 1
+    assert host.actions.tabs[0]["name"] == "trend507-2026-12-01"
+    assert "formal publication command" in host.actions.events[0][1]
+
+    host.tick("2026-12-01T16:00:00")
+    before = len(host.actions.events)
+    launch = host.config / "daily-state/2026-12-02.launch.json"
+    origin_receipt = launch.read_bytes()
+    host.tick("2026-12-02T08:15:00")
+    assert len(host.actions.events) == before
+    host.tick("2026-12-02T08:30:00")
+    host.tick("2026-12-02T08:30:20")
+    assert len(host.actions.tabs) == len(host.actions.events) - 1 == 2
+    terminal, report = host.actions.events[-1]
+    assert terminal == "t2"
+    assert "formal publication command" in report and "2026-12-02.html" in report
+    assert json.loads(origin_receipt)["launch"] in report
+    assert launch.read_bytes() == origin_receipt
+    assert "closeout" in report
+    assert "paper_cli --report-date 2026-12-02 cycle PLAN" in report
+
+
+def test_login_stop_survives_handoff_and_reports_in_plain_chinese(host):
+    host.tick("2026-12-01T16:00:00")
+    blocked = host.skill("board", {
+        "observed_at": "2026-12-01T16:01+08:00",
+        "blocker": "login_security", "source": "fixture/actual-security-prompt",
+    })
+    assert blocked["status"] == "login_security" and blocked["candidates"] == []
+    assert blocked["notice"] == (
+        "微信出现登录或安全验证，趋势动物读榜已暂停。"
+        "请在官方微信手动处理，恢复后在原日报 tab 告知。"
+    )
+    host.tick("2026-12-01T17:00:00")
+    assert len(host.actions.events) == 1
+
+    host.tick("2026-12-02T08:30:00")
+    assert "formal publication command" in host.actions.events[-1][1]
+    assert "禁止再次尝试登录或读屏" in host.actions.events[-1][1]
+    assert "available evidence" in host.actions.events[-1][1]
+    host.tick("2026-12-02T16:00:00")
+    assert "先读小时暂停状态" in host.actions.events[-1][1]
+    again = host.skill("status", {})
+    assert again["status"] == "login_security" and "notice" not in again
+    host.tick("2026-12-02T17:00:00")
+    assert len(host.actions.events) == 3
+    recovery = board(
+        "2026-12-02T17:03:00", "2026-12-02T16:30+08:00", [group("美元")],
+    )
+    slot = "2026-12-02T17:00+08:00"
+    assert host.skill("recover", recovery, slot=slot)["status"] == "recovery_unverified"
+    assert host.skill("recover", recovery | {
+        "manual_confirmation": True,
+    }, slot=slot)["status"] == "recovered"
+    host.tick("2026-12-02T18:00:00")
+    assert len(host.actions.events) == 4
+
+
+def test_late_board_and_sync_status_are_reported_separately(host):
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-02T08:30:00")
+    formal = host.actions.events[-1][1]
+    assert "可否在 2026-12-02 日报中使用收费或费用未知的官方行情 API" in formal
+    assert "ask once for this report day" in formal
+    assert "Never infer paid or unknown-cost consent" in formal
+
+    host.closeout("2026-12-02", {
+        "observed_at": "2026-12-02T08:31+08:00",
+        "blocking_step": "WeChat login prompt", "blocking_kind": "login_security",
+    })
+    blocked = host.diagnostics("2026-12-02", uploaded=False)
+    assert "登录或安全验证" in blocked["board"]
+    assert "手动" in blocked["board"]
+    assert "上传待确认" in blocked["sync"]
+    assert "上传" not in blocked["board"] and "母榜" not in blocked["sync"]
+    assert len(host.actions.events) == 2
+
+    host.closeout("2026-12-02", board(
+        "2026-12-02T08:31:00", "2026-12-02T08:15+08:00", [group("美元")],
+        complete=False,
+    ) | {"page_evidence": "fixture/screen"})
+    partial = host.diagnostics("2026-12-02", uploaded=False)
+    assert "未核实完整" in partial["board"] and "登录" not in partial["board"]
+    assert partial["sync"] == blocked["sync"]
+    assert len(host.actions.events) == 2
+
+    host.closeout("2026-12-02", board(
+        "2026-12-02T08:32:00", "2026-12-02T08:15+08:00", [group("美元")],
+    ) | {"page_evidence": "fixture/screen"})
+    late = host.diagnostics("2026-12-02", uploaded=True)
+    assert "08:32" in late["board"] and "晚于" in late["board"]
+    assert "登录" not in late["board"] and "sync" not in late
+    notice = host.actions.events[-1][1]
+    assert late["board"] in notice
+    assert "紧邻" in notice and "单独" in notice
+    assert "show its exact display" in notice
+    assert "grants no approval and asks for no order or cycle" in notice
+
+
+@pytest.mark.parametrize(
+    "scenario", ["busy_then_free", "selected_idle", "late_wake", "unknown"],
+)
+def test_formal_report_resumes_once_after_known_unsent_morning(host, scenario):
+    def wake(at):
+        host.native_tick(at, via_launchd=True)
+
+    wake("2026-12-01T16:00:00")
+    tab = host.actions.tabs[0]
+    if scenario == "busy_then_free":
+        host.actions.status = "working"
+        wake("2026-12-02T08:30:00")
+        assert len(host.actions.events) == 1
+        host.actions.status = "done"
+        wake("2026-12-02T08:32:00")
+    elif scenario == "selected_idle":
+        host.actions.focus = tab["id"]
+        host.actions.status = "idle"
+        wake("2026-12-02T08:30:00")
+        assert host.actions.send_args[0][2:4] == ["--if", "idle"]
+    elif scenario == "unknown":
+        host.actions.send_timeout = True
+        wake("2026-12-02T08:30:00")
+        host.actions.send_timeout = False
+    else:
+        wake("2026-12-02T08:31:00")
+
+    wakes_used = len(host.actions.native_wakes)
+    wake("2026-12-02T08:34:00")
+    assert len(host.actions.native_wakes) == wakes_used
+    wake("2026-12-02T09:00:00")
+    assert host.actions.tabs == [tab]
+    formal = [
+        pair for pair in host.actions.events if "formal publication command" in pair[1]
+    ]
+    assert len(formal) == 1 and formal[0][0] == "t1"
+    assert "08:30" in formal[0][1]
+    attempted_hours = [
+        timestamp for _, prompt in host.actions.events
+        if (timestamp := re.search(r"小时视觉观察 ([^。]+)", prompt))
+    ]
+    assert [match[1] for match in attempted_hours] in (
+        ["2026-12-01T16:00+08:00"],
+        ["2026-12-01T16:00+08:00", "2026-12-02T09:00+08:00"],
+    )
+
+
+def test_recovery_accepts_current_verified_displayed_page_time(host):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", {
+        "observed_at": "2026-12-01T16:04+08:00",
+        "blocker": "login_security", "source": "fixture/actual-security-prompt",
+    })
+    recovery = board(
+        "2026-12-01T16:07:00", "12/01 09:30", [group("美元", data_date="2026-11-30")],
+    ) | {"page_time_iso": "2026-12-01T09:30+08:00", "manual_confirmation": True}
+    assert host.skill("recover", recovery | {
+        "manual_confirmation": False,
+    })["status"] == "recovery_unverified"
+    assert host.skill("recover", recovery | {
+        "group": "全国房产",
+    })["status"] == "recovery_unverified"
+    assert host.skill("recover", recovery | {
+        "page_time_iso": "2026-12-01T10:30+08:00",
+    })["status"] == "recovery_unverified"
+    assert host.skill("recover", recovery | {
+        "observed_at": "2026-12-01T16:03+08:00",
+    })["status"] == "recovery_unverified"
+    assert host.skill("recover", recovery)["status"] == "recovered"
+    host.tick("2026-12-01T17:00:00")
+    host.skill("board", board(
+        "2026-12-01T17:02:00", "2026-12-01T09:30+08:00",
+        [group("美元", data_date="2026-11-30")],
+    ))
+    assert host.skill("recover", recovery, slot="2026-12-01T16:00+08:00")[
+        "status"
+    ] == "stale_slot"
