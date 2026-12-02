@@ -117,10 +117,17 @@ idle original, with the idle-status guard. A separate morning reservation is
 written immediately before submission to a verified existing tab.
 A busy original leaves the morning pending. A known-unsent morning or a late
 wake retries on an eligible host trigger before the 16:00 handover. A possibly
-submitted turn keeps its reservation after timeout. A genuinely absent original
-uses the existing one-time morning launch path. An unverifiable original or
-earlier launch reservation blocks creating a replacement. The first 16:00 action reads the shared
-hourly pause state before any access to the visible mini-program. The official
+submitted turn keeps its reservation after timeout. If the 16:00 original was
+missed, the next eligible whole-hour wake before 08:30 creates it once: 16–23
+uses tomorrow's report date, and 00–08 uses today's date. Non-whole-hour wakes
+do not recover it. The new original observes only the actual wake slot; missed
+observations stay missing. At and after 08:30, a genuinely absent original uses
+the existing one-time morning launch path, with no new hourly recovery before
+16:00. An unverifiable original or earlier launch reservation blocks creating a
+replacement. Same-name inventory and dispatch locks remain in force. Both the
+16:00 action and a recovered original read the shared hourly pause state before
+any access to the visible mini-program. A paused or unreadable state prevents
+nightly recovery. The official
 08:30 path, iCloud verification and paper handoff keep their distinct evidence.
 A host notice cannot supply fee or paper approval. In the original tab use an
 explicit named reply when ordinary intervening conversation has interrupted the
