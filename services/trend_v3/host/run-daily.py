@@ -720,6 +720,13 @@ def scheduled(home, now):
                 if result.startswith("tab created;"):
                     reserve_slot(morning_marker, {"day": day})
                 return result
+            if at.hour >= 16 or (at.hour, at.minute) < (8, 30):
+                if visual_pause:
+                    return "visual checks paused"
+                # Recover only a genuinely absent original, using the same
+                # inventory, attempted-marker and dispatch-lock protections.
+                # Only this actual slot starts; missed observations stay spent.
+                return run(home, day, f"trend507-{day}", False, observation_at=at)
             return "no scheduled tab for this slot"
         if morning:
             notice = visual_pause + formal_prompt(
