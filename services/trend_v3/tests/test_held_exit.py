@@ -8,7 +8,6 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from hashlib import sha256
 from threading import Barrier
-from types import SimpleNamespace
 
 import pytest
 import test_paper_entry
@@ -19,6 +18,7 @@ from test_paper_entry import (
     NATIVE_LAUNCH,
     OPEN,
     RELEASE,
+    BridgeOpenD,
     PlanningOpenD,
     delivery_boundaries,
     frozen_bridge,
@@ -30,32 +30,38 @@ from test_paper_entry import (
 
 from trend_v3 import kelly_paper, paper_report
 from trend_v3.kelly_paper_source import frozen_report
-from trend_v3.kelly_report import report_kelly
-from trend_v3.paper_futu import FutuPaperBroker
+from trend_v3.kelly_report import offline_verified_reader, report_kelly
 
 delivery_host = test_paper_entry.delivery_host
 
 
-def open_stock(home, monkeypatch, capsys, *, retry_opening=False):
+def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None):
     release_dir = home / ".config/trend-animals/skill-releases" / RELEASE
     release_dir.mkdir(parents=True)
     discipline = release_dir / "纪律.md"
     discipline.write_text("# 趋势交易纪律 v3.3（合成）\n")
     discipline.chmod(0o644)
+    cn = cn_sdk is not None
+    stock, market, code, currency = (
+        ("699998.SH", "CN", "SH.699998", "CNY")
+        if cn
+        else ("ABC", "US", "US.ABC", "USD")
+    )
     root, live, now, _, _ = frozen_bridge(
         home,
-        [("ABC", "US", "qualified")],
-        late=True,
+        [(stock, market, "qualified")],
+        late=not cn,
     )
-    sdk = PlanningOpenD()
+    sdk = cn_sdk if cn else PlanningOpenD()
     clock, call = tab_cli(home, monkeypatch, sdk, live, start=now)
     plan = json.loads(capsys.readouterr().out)
     assert [(row["code"], row["quantity"]) for row in plan["lines"]] == [
-        ("US.ABC", 100),
+        (code, 100),
     ]
     clock.at += timedelta(seconds=1)
     tab_record(home, "assistant", plan["display"], clock.at, phase="final_answer")
-    clock.at = OPEN + timedelta(seconds=1)
+    market_open = now.replace(hour=9, minute=30) if cn else OPEN
+    clock.at = market_open + timedelta(seconds=1)
     sdk.snapshot_time = f"{DAY} 09:30:00"
     tab_record(home, "user", "只确认第1项", clock.at)
     assert call("approve", plan["id"]) == 0
@@ -73,8 +79,8 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False):
     sdk.positions = [
         {
             "acc_id": 42,
-            "code": "US.ABC",
-            "currency": "USD",
+            "code": code,
+            "currency": currency,
             "qty": 100,
             "can_sell_qty": 100,
             "market_val": "2100",
@@ -446,12 +452,7 @@ def test_unverified_exit_skips_broker(
     assert not (root / "kelly-paper/paper-kelly.sqlite").exists()
 
 
-def test_partial_to_fee_settled_loss_updates_original_group_once(
-    tmp_path,
-    monkeypatch,
-    capsys,
-    delivery_host,
-):
+def settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host, *, fee_delay=0):
     root, live, sdk, clock, call = open_stock(tmp_path, monkeypatch, capsys)
     clock.at += timedelta(seconds=4)
     token, _ = publish_exit_edition(
@@ -637,7 +638,7 @@ def test_partial_to_fee_settled_loss_updates_original_group_once(
     assert import_receipts(100)["closed_pending_costs"] == 1
     assert import_receipts(100)["confirmed_samples"] == 0
     assert "费用及净结果待结算" in (root / "reports" / f"{DAY}.html").read_text()
-    clock.at += timedelta(seconds=1)
+    clock.at += timedelta(seconds=1, hours=fee_delay)
     assert import_receipts(100, "2")["confirmed_samples"] == 1
     assert import_receipts(100, "2")["confirmed_samples"] == 1
     with closing(sqlite3.connect(ledger)) as db:
@@ -676,28 +677,279 @@ def test_partial_to_fee_settled_loss_updates_original_group_once(
     html = (root / "reports" / f"{DAY}.html").read_text()
     assert "亏损" in html and "-143" in html
     assert len(sdk.writes) == 2
+    return root, clock.at
 
 
-@pytest.mark.parametrize(
-    ("shares", "offset", "allowed"),
-    [(0, 0, False), (99, 0, False), (100, 35, False), (100, -1, False), (100, 0, True)],
-)
-def test_a_share_exit_requires_current_executable_full_bid(shares, offset, allowed):
-    now = datetime.fromisoformat(f"{DAY}T10:03:11+08:00")
-    quote_at = now - timedelta(seconds=offset)
-    broker = FutuPaperBroker({"port": 11111})
+def test_partial_to_fee_settled_loss_updates_original_group_once(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    delivery_host,
+):
+    settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host)
 
-    def read(code, *, num):
-        assert code == "SH.600001" and num == 1
-        return 0, {
-            "code": code,
-            "svr_recv_time_bid": quote_at.isoformat(),
-            "Bid": [(12.50, shares, 1, {})],
+
+def later_edition(home, root, when, release, rule):
+    report_day = when.date().isoformat()
+    edition = root / "reports/_evidence" / report_day / "v01"
+    edition.mkdir(mode=0o700, parents=True)
+    version = home / ".config/trend-animals/skill-releases" / release
+    version.mkdir(parents=True)
+    if rule is not None:
+        discipline = version / "纪律.md"
+        discipline.write_text(f"# 趋势交易纪律 {rule}（合成）\n")
+        discipline.chmod(0o644)
+    board_date = (when - timedelta(days=1)).date().isoformat()
+    projection = {
+        "date": report_day,
+        "cutoff": when.isoformat(),
+        "board_date": board_date,
+        "board_version": "later synthetic board",
+        "long": [],
+        "short": [],
+        "collection": {
+            "parent_board": {
+                "state": "verified",
+                "complete": True,
+                "source": "synthetic board export",
+                "data_date": board_date,
+                "version": "later synthetic board",
+                "row_count": 2,
+                "observed_at": when.isoformat(),
+                "groups": [
+                    {"name": "Verified board group", "strength": 55},
+                    {"name": "Unrelated class", "strength": 32},
+                ],
+            }
+        },
+    }
+    path = private_input(edition, "reader-projection.json", projection)
+    private_input(
+        edition,
+        "selection-draft.json",
+        {
+            "report_date": report_day,
+            "revision": "v01",
+            "cutoff": when.isoformat(),
+            "source": {"commit": release},
+        },
+    )
+    fees = private_input(edition, "fees.json", {})
+    binding = paper_report.prepare_report_evidence(root, report_day, "v01", release)
+    original = (
+        '<section id="simulation"><h2>模拟盘持仓</h2></section>'
+        '<section id="kelly"><h2>当前凯利胜率</h2><p class="positions-note">未接入</p>'
+        "</section>"
+    ).encode()
+    reader = root / "reports" / f"{report_day}.html"
+    paper_report.atomic_private(reader, original)
+    info = binding | {
+        "report_date": report_day,
+        "revision": "v01",
+        "cutoff": when.isoformat(),
+        "source": {"commit": release},
+        "status": "reader_verified",
+        "report_sha256": sha256(original).hexdigest(),
+        "fees_sha256": sha256(fees.read_bytes()).hexdigest(),
+        "checks": dict.fromkeys(
+            ("template", "privacy", "allowlist", "evidence_consistency"),
+            True,
+        ),
+    }
+    private_input(edition, "report-verification.json", info)
+    return path, reader, info
+
+
+def test_next_daily_report_keeps_settled_group_and_discipline(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    delivery_host,
+):
+    from zoneinfo import ZoneInfo
+
+    root, fee_at = settle_stock_exit(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        delivery_host,
+        fee_delay=4,
+    )
+    prior = root / "reports" / f"{DAY}.html"
+    prior_bytes = prior.read_bytes()
+    later = fee_at.astimezone(ZoneInfo("Asia/Taipei"))
+    before = later - timedelta(minutes=1)
+    release = "4" * 40
+    projection, reader, info = later_edition(tmp_path, root, before, release, "v3.3")
+    report_day = info["report_date"]
+    assert report_day != DAY
+    assert not (projection.parent / "held-exit-observations.json").exists()
+    assert paper_report.refresh_report(root, report_day, release, before)
+    older = paper_report.verified_display(root, info)
+    assert b"US.ABC" not in older and b"-143" not in older
+
+    after = later + timedelta(seconds=1)
+    assert paper_report.refresh_report(root, report_day, release, after)
+    display = paper_report.verified_display(root, info)
+    assert display == reader.read_bytes()
+    assert display.count(b"-143 USD") == 1
+    assert "纪律 v3.3" in display.decode()
+    assert b"<td>1</td><td>1</td><td>0.00%</td><td>-7.15%</td>" in display
+    assert b"<td>0</td><td>0</td>" in display
+    assert display == paper_report.verified_display(root, info)
+    assert (
+        offline_verified_reader(
+            projection, report_day, "v01", info["projection_sha256"]
+        )
+        == display
+    )
+    other = later + timedelta(days=1)
+    _, _, different = later_edition(tmp_path, root, other, "5" * 40, "v8.0")
+    assert paper_report.refresh_report(root, different["report_date"], "5" * 40, other)
+    separate = paper_report.verified_display(root, different)
+    assert b"<td>1</td><td>1</td><td>0.00%</td><td>-7.15%</td>" not in separate
+    assert "纪律 v3.3" in separate.decode() and separate.count(b"-143 USD") == 1
+
+    unknown_at = later + timedelta(days=2)
+    path, _, unknown = later_edition(tmp_path, root, unknown_at, "6" * 40, None)
+    unknown_day = unknown["report_date"]
+    manifest = paper_report.refresh_report(root, unknown_day, "6" * 40, unknown_at)
+    assert manifest
+    checked = paper_report.verified_display(root, unknown)
+    assert "平多统计纪律" not in checked.decode() and checked.count(b"-143 USD") == 1
+    unknown_report = frozen_report(root, unknown_day, "v01", "6" * 40)
+    unknown_stats = report_kelly(root, path.parent, unknown_report, unknown_at)
+    assert unknown_stats["complete_samples"] is None
+    assert "Verified board group" not in unknown_stats["metrics"]
+    assert prior.read_bytes() == prior_bytes
+
+
+@pytest.mark.parametrize("displayed_shares", [40, 0])
+def test_a_share_published_exit_through_original_tab(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    delivery_host,
+    displayed_shares,
+):
+    sdk = BridgeOpenD()
+    root, live, _, clock, call = open_stock(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        cn_sdk=sdk,
+    )
+    depth_requests = []
+    depth = {"code": "SH.699998", "Bid": [(19, displayed_shares, 1, {})]}
+
+    def book(code, *, num):
+        depth_requests.append((code, num))
+        return 0, depth | {"svr_recv_time_bid": clock.at.isoformat()}
+
+    monkeypatch.setattr(sdk, "get_order_book", book, raising=False)
+    clock.at += timedelta(seconds=4)
+    token, boundary = publish_exit_edition(
+        tmp_path,
+        root,
+        live,
+        clock.at,
+        ["右侧结束", "危险信号"],
+        delivery_host,
+        monkeypatch,
+        code="SH.699998",
+        market="CN",
+        instrument_id="exact-CN-699998.SH",
+    )
+    assert "待平多" in next(boundary.cloud.glob("*.html")).read_text()
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    (line,) = plan["lines"]
+    assert (line["code"], line["action"], line["sellable"]) == (
+        "SH.699998",
+        "exit-long",
+        100,
+    )
+    assert "右侧结束" in plan["display"] and "危险信号" in plan["display"]
+    assert "开空" not in plan["display"]
+    assert call("approve", plan["id"]) == 2
+    capsys.readouterr()
+
+    def send(**params):
+        sdk.writes.append(params)
+        raise TimeoutError("synthetic lost acknowledgment")
+
+    monkeypatch.setattr(sdk, "place_order", send)
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "user", "只确认第1项", clock.at)
+    with monkeypatch.context() as market_break:
+        market_break.setattr(
+            sdk,
+            "get_market_state",
+            lambda *, code_list: (
+                0,
+                [{"code": code_list[0], "market_state": "CLOSED"}],
+            ),
+        )
+        assert call("approve", plan["id"]) == 0
+    closed = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+    assert any(
+        order["reason"] == "market_not_open"
+        for event in closed
+        for order in event.get("results", [])
+    )
+    assert len(sdk.writes) == 1
+    clock.at = clock.at.replace(hour=13, minute=1, second=0)
+    sdk.snapshot_time = f"{DAY} 13:01:00"
+    assert call("approve", plan["id"]) == 2
+    capsys.readouterr()
+    assert len(sdk.writes) == 1
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "user", "只确认第1项", clock.at)
+    assert call("approve", plan["id"]) == 0
+    capsys.readouterr()
+    assert [(row["trd_side"], row["qty"]) for row in sdk.writes] == [
+        ("BUY", 100),
+        ("SELL", 100),
+    ]
+    sale = sdk.writes[1]
+    assert (sale["code"], sale["trd_env"], sale["order_type"], sale["acc_id"]) == (
+        "SH.699998",
+        "SIMULATE",
+        "MARKET",
+        42,
+    )
+    assert sale["qty"] > depth["Bid"][0][1]
+    assert depth_requests == []
+    assert call("status") == 0
+    unknown = json.loads(capsys.readouterr().out)["held_exits"]
+    assert [(row["state"], row["remaining"]) for row in unknown] == [("unknown", None)]
+    assert call("approve", plan["id"]) == 2
+    capsys.readouterr()
+
+    sdk.history.append(
+        sale
+        | {
+            "order_id": "synthetic-cn-exit",
+            "order_status": "FILLED_PART",
+            "dealt_qty": 40,
+            "dealt_avg_price": "19",
         }
-
-    broker.quote = SimpleNamespace(get_order_book=read)
-    line = {"code": "SH.600001", "quantity": 100, "timezone": "Asia/Shanghai"}
-    assert broker.executable_exit_book(line, now) is allowed
+    )
+    sdk.positions[0].update(qty=60, can_sell_qty=0, market_val="1140")
+    clock.at += timedelta(seconds=1)
+    assert call("reconcile", plan["id"]) == 0
+    capsys.readouterr()
+    assert call("status") == 0
+    snapshot = json.loads(capsys.readouterr().out)
+    assert [
+        (row["state"], row["filled"], row["remaining"])
+        for row in snapshot["held_exits"]
+    ] == [("partial", 40, 60)]
+    assert [row["quantity"] for row in snapshot["holdings"]["positions"]] == ["60"]
+    assert call("approve", plan["id"]) == 2
+    assert len(sdk.writes) == 2
 
 
 def test_held_exit_sizes_the_entire_verified_retried_opening(

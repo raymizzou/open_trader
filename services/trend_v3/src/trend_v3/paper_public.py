@@ -15,7 +15,6 @@ PAPER_STATES = {
 }
 PAPER_REASONS = {
     "exit_same_session": "当期已有平多委托",
-    "exit_liquidity_unverified": "当前可成交买盘待核",
     "exit_inventory_unverified": "原模拟多头或全量可卖数待核",
     "exit_order_pending": "同标的已有未结或待核委托",
     "exit_origin_or_order_unverified": "原开仓归属或未结委托待核",
@@ -268,8 +267,35 @@ def render_legacy_kelly(kelly, report_day, revision):
     return "\n".join([*parts, "</dd></div>"])
 
 
-def _kelly_group_rows(index, group, metrics, trades):
+def _kelly_held_exit_detail(cohorts):
+    parts = []
+    for cohort in cohorts:
+        parts.append(
+            '<p class="kelly-detail-label">纪律 '
+            f'{escape(cohort["discipline"])} · 已结算平多</p>'
+        )
+        stats = " · ".join(
+            f"{column} {value}"
+            for column, value in zip(KELLY_COLUMNS[1:], cohort["metrics"], strict=True)
+        )
+        parts.append(f'<p class="kelly-order-facts">{escape(stats)}</p>')
+        for trade in cohort["trades"]:
+            result = holding_number(trade["net_pnl"])
+            if result is None:
+                continue
+            outcome = "持平" if result == 0 else "盈利" if result > 0 else "亏损"
+            detail = (
+                f'{trade["code"]} · {outcome} {trade["net_pnl"]} {trade["currency"]}'
+                f' · 平仓 {trade["closed_at"]}'
+                f' · 来源 {trade["date"]} {trade["revision"]}'
+            )
+            parts.append(f'<p class="kelly-order-facts">{escape(detail)}</p>')
+    return "".join(parts)
+
+
+def _kelly_group_rows(index, group, metrics, trades, cohorts):
     detail = "".join(_kelly_trade(row, order_detail=True) for row in trades)
+    detail += _kelly_held_exit_detail(cohorts)
     label = '<p class="kelly-detail-label">模拟单明细</p>'
     if not detail:
         label = (
@@ -294,6 +320,8 @@ def render_kelly(kelly, report_day, revision, *, table_version=3):
     board = " ".join(dict.fromkeys(filter(None, (board_date, board_version))))
     if board:
         label += f" · 母榜 {board}"
+    if table_version == 3 and (rule := kelly.get("held_exit_discipline")):
+        label += f" · 平多统计纪律 {rule}"
     trades = _kelly_trades(kelly)
     parts = [
         KELLY_TABLE_STYLES[table_version],
@@ -310,7 +338,8 @@ def render_kelly(kelly, report_day, revision, *, table_version=3):
         metrics = "".join(f"<td>{escape(str(value))}</td>" for value in values)
         orders = trades.get(group, [])
         if table_version == 3:
-            parts.append(_kelly_group_rows(index, group, metrics, orders))
+            cohorts = kelly.get("held_exit_cohorts", {}).get(group, [])
+            parts.append(_kelly_group_rows(index, group, metrics, orders, cohorts))
             continue
         details = "".join(_kelly_trade(row) for row in orders)
         parts.extend((

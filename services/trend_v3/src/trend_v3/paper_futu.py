@@ -1,10 +1,9 @@
 """Futu OpenD adapter for the configured simulation accounts only."""
 
 import importlib
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
-from zoneinfo import ZoneInfo
 
 from .paper_evidence import decimal, instant, text
 
@@ -515,32 +514,6 @@ class FutuPaperBroker:
             and rows[0].get("code") == line["code"]
             and (rows[0].get("market_state") in accepted)
         )
-
-    def executable_exit_book(self, line, now):
-        """A current A-share bid must cover the full close at admission."""
-        if line["code"].split(".")[0] not in {"SH", "SZ"}:
-            return True
-        if self.quote is None:
-            return False
-        status, book = self.quote.get_order_book(line["code"], num=1)
-        if (
-            status != 0 or not isinstance(book, dict)
-            or book.get("code") != line["code"]
-        ):
-            return False
-        try:
-            quoted = datetime.fromisoformat(book["svr_recv_time_bid"])
-            if quoted.tzinfo is None:
-                quoted = quoted.replace(tzinfo=ZoneInfo(line["timezone"]))
-            (bid,) = book["Bid"]
-            price, amount = decimal(bid[0]), integer(bid[1])
-            return (
-                timedelta() <= now - quoted <= timedelta(seconds=30)
-                and price is not None and price > 0
-                and amount is not None and amount >= line["quantity"]
-            )
-        except (IndexError, KeyError, TypeError, ValueError):
-            return False
 
     def exit_inventory(self, line):
         """Read available long shares and orders from the original account."""

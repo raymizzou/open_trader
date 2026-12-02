@@ -153,8 +153,14 @@ def prepare_report_evidence(
         selection["schema"] = BRIDGE_REPORT_SCHEMA
         selection["daily_bridge"] = observation_builder(directory, report, selection)
         retained_bridge(report, selection, selection, directory.parents[1])
-    from .paper_exit import freeze_exits
+    from .kelly_report import HELD_EXIT_KELLY
+    from .paper_exit import discipline_for_release, freeze_exits
 
+    try:
+        discipline = discipline_for_release(release)
+    except (OSError, ValueError):
+        discipline = None
+    selection["held_exit_kelly"] = {"schema": HELD_EXIT_KELLY, "discipline": discipline}
     exits = (
         exit_builder(directory, report, revision, release) if exit_builder
         else freeze_exits(root, directory, report, revision, release)

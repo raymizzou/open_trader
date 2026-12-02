@@ -935,13 +935,7 @@ class PaperEntry:
             if not self.broker.market_open(line):
                 return "market_not_open"
             _, reason = self.broker.exit_inventory(line)
-            if reason:
-                return reason
-            if not self.broker.executable_exit_book(
-                line, self.clock() if self.clock else now
-            ):
-                return "exit_liquidity_unverified"
-            return None
+            return reason
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
             return "execution_conditions_unverified"
 
