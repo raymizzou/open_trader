@@ -515,6 +515,45 @@ class FutuPaperBroker:
             and (rows[0].get("market_state") in accepted)
         )
 
+    def exit_inventory(self, line):
+        """Read available long shares and orders from the original account."""
+        ctx, account, _ = self.route(line)
+        currency = line["currency"]
+        sdk_currency = (
+            "CNH" if currency == "CNY" and self.native_stock_account(account)
+            else currency
+        )
+        params = self.parameters(account)
+        code = line["code"]
+        positions = self.checked(
+            ctx.position_list_query, **params, code=code, currency=sdk_currency,
+            refresh_cache=True,
+        )
+        matches = [row for row in positions if row.get("code") == code]
+        if len(matches) != 1:
+            return None, "exit_inventory_unverified"
+        (row,) = matches
+        position = self.position(row, account)
+        available = integer(row.get("can_sell_qty"))
+        if (
+            row.get("trd_env", SIMULATE) != SIMULATE
+            or position["currency"] != currency
+            or position["quantity"] != line["quantity"]
+            or decimal(position["average_entry"])
+            != decimal(line["origin"]["average_entry"])
+            or available is None or available != line["quantity"]
+            or row.get("position_side", "LONG") != "LONG"
+        ):
+            return None, "exit_inventory_unverified"
+        orders = self.checked(ctx.order_list_query, **params, refresh_cache=True)
+        if any(
+            order.get("order_status") not in TERMINAL
+            and order.get("code") in {None, "", code}
+            for order in orders
+        ):
+            return None, "exit_order_pending"
+        return available, None
+
     def place_market(self, line, quantity, token, *, deadline=None, on_submit=None):
         ctx, account, _ = self.route(line)
         now = self.clock() if self.clock is not None else datetime.now(UTC)
@@ -528,7 +567,11 @@ class FutuPaperBroker:
             price=0.0,
             qty=float(quantity),
             code=line["code"],
-            trd_side="BUY" if line["direction"] == "long" else "SELL",
+            trd_side=(
+                "BUY"
+                if line["direction"] == "long" and line.get("action") != "exit-long"
+                else "SELL"
+            ),
             order_type="MARKET",
             remark=token,
             time_in_force="DAY",
@@ -538,7 +581,10 @@ class FutuPaperBroker:
         if len(rows) != 1:
             return None
         (row,) = rows
-        if row.get("trd_env", SIMULATE) != SIMULATE:
+        if row.get("trd_env", SIMULATE) != SIMULATE or (
+            line.get("action") == "exit-long" and "acc_id" in row
+            and integer(row["acc_id"]) != account["id"]
+        ):
             return None
         return self.normalize(row, line, token, quantity=quantity)
 
@@ -572,6 +618,10 @@ class FutuPaperBroker:
         )
         matches = []
         for row in current + history:
+            if line.get("action") == "exit-long" and "acc_id" in row and (
+                integer(row["acc_id"]) != account["id"]
+            ):
+                continue
             result = self.normalize(
                 row, line, token, quantity=quantity, known_id=known_id
             )
@@ -586,6 +636,10 @@ class FutuPaperBroker:
     def normalize(row, line, token, *, quantity, known_id=None):
         found = order_id(row.get("order_id"))
         sides = {"BUY"} if line["direction"] == "long" else {"SELL", "SELL_SHORT"}
+        if line.get("action") == "exit-long":
+            sides = {"SELL"}
+            if row.get("trd_env", SIMULATE) != SIMULATE:
+                return None
         if (
             not found
             or (known_id and found != known_id)

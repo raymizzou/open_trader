@@ -187,6 +187,16 @@ def existing_reservations(store, portfolio, now):
         ) in portfolio.order_ids
         filled = attempt["filled"] or 0
         key = (row["account"], attempt["order_id"], row["code"], attempt["token"])
+        if row.get("action") == "exit-long":
+            if key in portfolio.unpriced_orders:
+                currency, amount = portfolio.unpriced_orders.pop(key)
+                if currency != row["currency"] or not 0 < amount <= attempt["quantity"]:
+                    raise PortfolioUnknown("portfolio_exposure_unverified")
+            if pending and not has_order:
+                portfolio.footprints[row["code"]].append((
+                    row["account"], attempt["quantity"] - filled, "orders",
+                ))
+            continue
         if key in portfolio.unpriced_orders:
             currency, amount = portfolio.unpriced_orders.pop(key)
             if currency != row["currency"] or not 0 < amount <= attempt["quantity"]:

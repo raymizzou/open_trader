@@ -22,7 +22,9 @@ HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 REVISION = re.compile(r"v[0-9]{2,}")
 PLAN_HEADER = re.compile(
-    r"^[ \t]*模拟开仓计划 ([0-9a-f]{64}) · 日报 (v[0-9]{2,})\r?$", re.M
+    r"^[ \t]*(?:模拟开仓计划|模拟盘操作计划) "
+    r"([0-9a-f]{64}) · 日报 (v[0-9]{2,})\r?$",
+    re.M,
 )
 NUMBERED_APPROVAL = re.compile(r"只?确认第([1-9][0-9]{0,2}(?:、[1-9][0-9]{0,2})*)项")
 CODE_FENCE = re.compile(r"( {0,3})(`{3,}|~{3,})(.*)")
@@ -192,7 +194,9 @@ def observation_reason(plan, row):
 
 
 def delivery_card(plan, *, historical=False, include_observations=False):
-    rows = [f"模拟开仓计划 {plan['id']} · 日报 {plan['report_version']}"]
+    has_exits = any(line.get("action") == "exit-long" for line in plan["lines"])
+    title = "模拟盘操作计划" if has_exits or plan.get("held_exits") else "模拟开仓计划"
+    rows = [f"{title} {plan['id']} · 日报 {plan['report_version']}"]
     context = plan.get("report_context") if include_observations else None
     if context:
         rows.append(
@@ -201,6 +205,14 @@ def delivery_card(plan, *, historical=False, include_observations=False):
         )
     approvals = {}
     for number, line in enumerate(plan["lines"], 1):
+        if line.get("action") == "exit-long":
+            approvals[line["item"]] = (
+                f"第{number}项 | {line['item']} | {line['code']} | "
+                f"{line['signal']} 平多 | 全量 {line['quantity']} 股 | "
+                f"可卖 {line['sellable']} 股 | 市价卖出 "
+                f"{line['opens_at']} {line['timezone']}"
+            )
+            continue
         direction = "做多" if line["direction"] == "long" else "开空"
         approvals[line["item"]] = (
             f"第{number}项 | {line['item']} | {line['code']} | "
@@ -227,20 +239,35 @@ def delivery_card(plan, *, historical=False, include_observations=False):
                     detail += " | 缺项 " + "、".join(labels)
                 rows.append(detail)
     rows.extend(approvals.values())
+    if include_observations:
+        for row in plan.get("held_exits", ()):
+            if row["state"] == "pending":
+                code = " ".join(row["code"].split())
+                labels = "、".join(row["labels"])
+                rows.append(f"{code} | 退出待核" + (f" | {labels}" if labels else ""))
     if not historical and plan["lines"]:
         if context:
             rows.append("回复「确认全部」「只确认第1项」或「确认第1、3项」。")
             if len(plan["lines"]) == 1:
                 rows.append("若紧接此卡且期间没有其他对话，也可回复「同意」。")
+        if not has_exits or any(
+            line.get("action") != "exit-long" for line in plan["lines"]
+        ):
+            opening_terms = (
+                "开盘前确认，等开盘提交。开盘后在同一市场交易日内确认，通过即时复核后提交。"
+                "收盘后提交可能挂单或被拒。"
+            )
+            rows.append("开仓：" + opening_terms if has_exits else opening_terms)
+    if has_exits and not historical:
         rows.append(
-            "开盘前确认，等开盘提交。开盘后在同一市场交易日内确认，通过即时复核后提交。"
-            "收盘后提交可能挂单或被拒。"
+            "平多仅在已核实的正常交易时段提交。盘前确认等开盘，盘中确认即时复核。"
+            "错过或条件不符时需要重新确认。"
         )
     return "\n".join(rows)
 
 
 def plan_display(plan):
-    if plan["lines"] or "observations" in plan:
+    if plan["lines"] or "observations" in plan or plan.get("held_exits"):
         return delivery_card(plan, include_observations=True)
     header = f"模拟开仓状态 {plan['id']} · 日报 {plan['report_version']}"
     reasons = [observation_reason(plan, row) for row in plan["skipped"]]

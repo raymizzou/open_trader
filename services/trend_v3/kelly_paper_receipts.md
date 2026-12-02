@@ -77,6 +77,19 @@ order. The importer fails closed if it cannot establish an unambiguous
 sequence or if the position crosses zero. A supplementary document does not
 authorize or place an order.
 
+For an official held-stock exit, run the same `sync` command against the
+**opening** report date, revision, and release. Include the original opening
+order binding, any verified opening retries, and all their deals. Give the
+exit order its own official `attempt`
+and set `opening_order_id` to the original broker order ID. The importer
+checks the exit plan, its report, the original discipline artifact and the
+broker order and deals. It can establish the round from an older official
+opening fill when the starting Kelly ledger is empty. For settlement it also
+requires an independent confirmed flat position covering both actual orders.
+Import new partial details with the existing deal IDs and the full cumulative
+deal history. Missing fees, missing deals or unverified flat inventory keep
+the round out of the confirmed sample count.
+
 A normalized **settlement** row has `opening_order_id`, `broker: "Futu"`,
 `environment: "SIMULATE"`, `account_id`, `account_market`, `currency`,
 `confirmed_at` (ISO 8601 with UTC offset), and `fees`, an object naming

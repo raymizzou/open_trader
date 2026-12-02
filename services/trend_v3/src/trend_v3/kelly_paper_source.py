@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
-from .paper_authority import latest_report, require_private_dir, strict_json
+from .paper_authority import latest_report, read_json, require_private_dir, strict_json
 from .paper_entry import PaperEntry, fingerprint, late_deadline, late_trade_date
 from .paper_evidence import (
     board_seat_verified,
@@ -23,14 +23,17 @@ from .paper_evidence import (
     text,
 )
 from .paper_facts import verify_membership
-from .paper_store import SCHEMA
+from .paper_store import EXIT_RECEIPTS, SCHEMA
 
-_CURRENT_SCHEMA = frozenset(
+_DISPATCH_SCHEMA = frozenset(
     " ".join(statement.replace(" IF NOT EXISTS", "").split()) for statement in SCHEMA
 )
+_CURRENT_SCHEMA = _DISPATCH_SCHEMA | {
+    " ".join(EXIT_RECEIPTS.replace(" IF NOT EXISTS", "").split())
+}
 _HOLDINGS_SCHEMA = frozenset(
     statement
-    for statement in _CURRENT_SCHEMA
+    for statement in _DISPATCH_SCHEMA
     if statement.split()[2] != "attempt_dispatches"
 )
 # The execution store before feab08de. Holdings added these tables without
@@ -52,7 +55,7 @@ _LEGACY_SCHEMA = frozenset(
 
 
 def has_position_history(schema):
-    return schema in (_CURRENT_SCHEMA, _HOLDINGS_SCHEMA)
+    return schema in (_CURRENT_SCHEMA, _DISPATCH_SCHEMA, _HOLDINGS_SCHEMA)
 
 
 @dataclass(frozen=True)
@@ -112,6 +115,7 @@ class ExecutionSnapshot:
     replies: list
     orders: dict
     dispatches: dict
+    exits: dict | None = None
 
 
 @contextmanager
@@ -132,14 +136,23 @@ def read_execution(path: Path):
             " ".join(row[0].split())
             for row in db.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")
         }
-        if schemas not in (_CURRENT_SCHEMA, _HOLDINGS_SCHEMA, _LEGACY_SCHEMA):
+        if schemas not in (
+            _CURRENT_SCHEMA, _DISPATCH_SCHEMA, _HOLDINGS_SCHEMA, _LEGACY_SCHEMA,
+        ):
             raise ValueError("expected the canonical paper execution schema")
         yield db, schemas
 
 
-def execution_snapshot(path: Path, report: FrozenReport):
+def execution_snapshot(path: Path, report: FrozenReport, *, root=None, tokens=()):
     with read_execution(path) as (db, schemas):
-        return report_execution(db, schemas, report)
+        snapshot = report_execution(db, schemas, report)
+        if root is None or not tokens:
+            return snapshot
+        from dataclasses import replace
+
+        return replace(
+            snapshot, exits=held_exit_attempts(db, schemas, root, report, tokens),
+        )
 
 
 def report_execution(db, schemas, report):
@@ -200,12 +213,78 @@ def report_execution(db, schemas, report):
             row["token"]: dict(row)
             for row in db.execute("SELECT * FROM attempt_dispatches")
         }
-        if schemas == _CURRENT_SCHEMA
+        if schemas in (_CURRENT_SCHEMA, _DISPATCH_SCHEMA)
         else {}
     )
     return ExecutionSnapshot(
         plans, attempts, approvals, retries, replies, orders, dispatches
     )
+
+
+def held_exit_attempts(db, schemas, root, opening, tokens):
+    """Follow only independently authorized exits pointing back to this opening."""
+    from .paper_exit import discipline_for_release, matches_frozen_exit, retained_exits
+
+    results = {}
+    evidence = root / "reports/_evidence"
+    rows = db.execute(
+        """SELECT attempts.*, plans.body FROM attempts
+           JOIN plans ON plans.id=attempts.plan
+           WHERE attempts.state IN ('active', 'filled', 'cancelled')
+             AND order_id IS NOT NULL"""
+    )
+    checked = {}
+    for row in rows:
+        if row["token"] not in tokens:
+            continue
+        plan = strict_json(row["body"])
+        (line,) = [item for item in plan["lines"] if item["item"] == row["item"]]
+        if line.get("action") != "exit-long" or line["origin"]["report"] != opening.ref:
+            continue
+        date, revision = plan["date"], plan["report_version"]
+        if (date, revision) not in checked:
+            directory = evidence / date / revision
+            info = read_json(directory / "report-verification.json")
+            report = frozen_report(root, date, revision, info["source"]["commit"])
+            applicable = retained_exits(
+                report.projection, report.selection, report.info, directory
+            )
+            checked[date, revision] = (
+                report, report_execution(db, schemas, report), applicable
+            )
+        report, snapshot, applicable = checked[date, revision]
+        attempt, bound, scope, earliest = authorized_attempt(row["token"], snapshot)
+        if (
+            bound != line
+            or scope != line["origin"]["account_scope"]
+            or line["origin"]["discipline"]
+            != discipline_for_release(opening.info["source"]["commit"])
+            or not any(matches_frozen_exit(row, line) for row in applicable)
+        ):
+            raise ValueError("exit report, rule or authorization does not match")
+        flat_at = None
+        if has_position_history(schemas):
+            values = []
+            for position in db.execute(
+                "SELECT body FROM position_history WHERE identity=?",
+                (line["position_key"],),
+            ):
+                body = strict_json(position["body"])
+                watermarks = body["flat_attempts"]
+                at = instant(body["as_of"])
+                if (
+                    at is not None and at >= earliest and body["quantity"] == "0"
+                    and body.get("attribution_verified") is True
+                    and watermarks.get(row["token"]) == line["quantity"]
+                    and all(
+                        watermarks.get(token) == fill["quantity"]
+                        for token, fill in line["origin"]["open_fills"].items()
+                    )
+                ):
+                    values.append(at)
+            flat_at = min(values, default=None)
+        results[row["token"]] = (attempt, line, scope, earliest, flat_at, report.ref)
+    return results
 
 
 def opening_group(report, line):

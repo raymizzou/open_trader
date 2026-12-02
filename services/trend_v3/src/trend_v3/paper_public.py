@@ -14,6 +14,10 @@ PAPER_STATES = {
     "cancelled": "剩余撤销",
 }
 PAPER_REASONS = {
+    "exit_same_session": "当期已有平多委托",
+    "exit_inventory_unverified": "原模拟多头或全量可卖数待核",
+    "exit_order_pending": "同标的已有未结或待核委托",
+    "exit_origin_or_order_unverified": "原开仓归属或未结委托待核",
     "board_unverified": "榜单日期或版本证据待核",
     "verified_no_signal": "已核实无开仓信号",
     "board_seat_unverified": "榜单席位证据待核",
@@ -263,8 +267,35 @@ def render_legacy_kelly(kelly, report_day, revision):
     return "\n".join([*parts, "</dd></div>"])
 
 
-def _kelly_group_rows(index, group, metrics, trades):
+def _kelly_held_exit_detail(cohorts):
+    parts = []
+    for cohort in cohorts:
+        parts.append(
+            '<p class="kelly-detail-label">纪律 '
+            f'{escape(cohort["discipline"])} · 已结算平多</p>'
+        )
+        stats = " · ".join(
+            f"{column} {value}"
+            for column, value in zip(KELLY_COLUMNS[1:], cohort["metrics"], strict=True)
+        )
+        parts.append(f'<p class="kelly-order-facts">{escape(stats)}</p>')
+        for trade in cohort["trades"]:
+            result = holding_number(trade["net_pnl"])
+            if result is None:
+                continue
+            outcome = "持平" if result == 0 else "盈利" if result > 0 else "亏损"
+            detail = (
+                f'{trade["code"]} · {outcome} {trade["net_pnl"]} {trade["currency"]}'
+                f' · 平仓 {trade["closed_at"]}'
+                f' · 来源 {trade["date"]} {trade["revision"]}'
+            )
+            parts.append(f'<p class="kelly-order-facts">{escape(detail)}</p>')
+    return "".join(parts)
+
+
+def _kelly_group_rows(index, group, metrics, trades, cohorts):
     detail = "".join(_kelly_trade(row, order_detail=True) for row in trades)
+    detail += _kelly_held_exit_detail(cohorts)
     label = '<p class="kelly-detail-label">模拟单明细</p>'
     if not detail:
         label = (
@@ -289,6 +320,8 @@ def render_kelly(kelly, report_day, revision, *, table_version=3):
     board = " ".join(dict.fromkeys(filter(None, (board_date, board_version))))
     if board:
         label += f" · 母榜 {board}"
+    if table_version == 3 and (rule := kelly.get("held_exit_discipline")):
+        label += f" · 平多统计纪律 {rule}"
     trades = _kelly_trades(kelly)
     parts = [
         KELLY_TABLE_STYLES[table_version],
@@ -305,7 +338,8 @@ def render_kelly(kelly, report_day, revision, *, table_version=3):
         metrics = "".join(f"<td>{escape(str(value))}</td>" for value in values)
         orders = trades.get(group, [])
         if table_version == 3:
-            parts.append(_kelly_group_rows(index, group, metrics, orders))
+            cohorts = kelly.get("held_exit_cohorts", {}).get(group, [])
+            parts.append(_kelly_group_rows(index, group, metrics, orders, cohorts))
             continue
         details = "".join(_kelly_trade(row) for row in orders)
         parts.extend((
@@ -326,6 +360,53 @@ def reason_label(reason):
     return PAPER_REASONS.get(reason) if isinstance(reason, str) else None
 
 
+def render_exits(rows):
+    states = {
+        "due": "待平多", "pending": "退出待核", "active": "已受理",
+        "partial": "部分成交", "filled": "已成交", "cancelled": "已取消",
+        "unknown": "委托待核", "rejected": "委托被拒",
+    }
+    if not isinstance(rows, list):
+        return ""
+    displayed = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        code, state = row.get("code"), row.get("state")
+        if (
+            not isinstance(code, str) or not PAPER_CODE.fullmatch(code)
+            or not isinstance(state, str) or state not in states
+        ):
+            continue
+        labels = row.get("labels")
+        reasons = (
+            [tag for tag in ("右侧结束", "危险信号") if tag in labels]
+            if isinstance(labels, list) else []
+        )
+        details = [code, states[state], "、".join(reasons)]
+        quantities = (("sellable", "可卖"), ("filled", "已成交"), ("remaining", "剩余"))
+        if state == "due" and row.get("sellable") is None:
+            quantities = (("quantity", "归属"),)
+            details.append("可卖待核")
+        for field, caption in quantities:
+            number = holding_number(row.get(field))
+            if number is not None and number >= 0 and number == int(number):
+                details.append(f"{caption} {int(number)} 股")
+        if state == "filled":
+            net = holding_number(row.get("net_pnl"))
+            currency = row.get("currency")
+            if net is None or currency not in {"USD", "HKD", "CNY"}:
+                details.append("费用及净结果待结算")
+            else:
+                result = "盈利" if net > 0 else "亏损" if net < 0 else "持平"
+                details.append(f"已结算 {result} {net:f} {currency}")
+        summary = " · ".join(value for value in details if value)
+        displayed.append(f"<li>{summary}</li>")
+    if not displayed:
+        return ""
+    return '<ul class="paper-exits">' + "".join(displayed) + "</ul>"
+
+
 def render_simulation(paper, report_day, report_revision, *, favorite_heat=None):
     if (
         not isinstance(report_revision, str)
@@ -341,7 +422,7 @@ def render_simulation(paper, report_day, report_revision, *, favorite_heat=None)
     if "holdings" in paper:
         return render_holdings(
             paper["holdings"], report_day, report_revision, favorite_heat=favorite_heat
-        )
+        ) + render_exits(paper.get("held_exits"))
     rows = []
     for record in paper["results"] + paper["skipped"]:
         if not isinstance(record, dict):

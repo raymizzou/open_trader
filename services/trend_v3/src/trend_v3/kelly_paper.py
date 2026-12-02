@@ -84,16 +84,22 @@ def main(argv=None):
             return
         if args.ledger.resolve() == args.execution_db.resolve():
             raise ValueError("execution and Kelly databases must be separate")
-        snapshot = execution_snapshot(args.execution_db, report)
+        path = args.receipts.absolute() if args.receipts else None
+        receipts = read_json(path) if path else {}
+        tokens = {entry["attempt"] for entry in receipts.get("orders", ())
+                  if "attempt" in entry}
+        snapshot = execution_snapshot(
+            args.execution_db, report, root=args.root.resolve(), tokens=tokens,
+        )
         ledger = KellyLedger(args.ledger)
         if args.command == "init" and not ledger.path.exists():
             with suppress(FileExistsError):
                 ledger = KellyLedger.create(args.ledger)
         pending = 0
-        if args.receipts:
-            path = args.receipts.absolute()
+        if path:
             pending = sync_receipts(
-                ledger, report, snapshot, read_json(path), path.parent
+                ledger, report, snapshot, receipts, path.parent,
+                evidence_root=args.root.resolve() / "reports/_evidence",
             )
         result = {
             "receipt_rounds_pending_deal_details": pending,
