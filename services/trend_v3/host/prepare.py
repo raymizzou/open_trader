@@ -4,6 +4,7 @@ import argparse
 import ast
 import hashlib
 import os
+import plistlib
 import re
 import stat
 import subprocess
@@ -16,13 +17,16 @@ SOURCES = (
     "daily_paper.py",
     "daily_handoff.py",
 )
+DAILY_JOB = "com.ray.trend507-daily"
+HOURLY_CALENDAR = [{"Minute": 0}, {"Hour": 8, "Minute": 30}]
+MORNING_WAKE_SECONDS = 120
 
 
-def trusted_config_tree(path):
+def trusted_config_bytes(path):
     if path.resolve(strict=True) != path:
         raise ValueError("existing host configuration path is not canonical")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, encoding="utf-8") as stream:
+    with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if (
             not stat.S_ISREG(info.st_mode)
@@ -31,7 +35,11 @@ def trusted_config_tree(path):
             or info.st_size > 100_000
         ):
             raise ValueError("existing host configuration is not owner controlled")
-        return ast.parse(stream.read()).body
+        return stream.read()
+
+
+def trusted_config_tree(path):
+    return ast.parse(trusted_config_bytes(path)).body
 
 
 def space_assignments(tree):
@@ -104,7 +112,40 @@ def lifecycle_candidate(config):
     return candidate
 
 
-def prepare(release, output, *, with_lifecycle=False):
+def schedule_candidate(home):
+    name = f"{DAILY_JOB}.plist"
+    prior = plistlib.loads(trusted_config_bytes(home / "Library/LaunchAgents" / name))
+    if not isinstance(prior, dict):
+        raise ValueError("installed daily job must be a dictionary")
+    script = str(home / ".config/trend-animals/run-daily.py")
+    python = "/opt/homebrew/opt/python@3.12/libexec/bin/python3"
+    argv = prior.get("ProgramArguments", [])
+    if (
+        prior.get("Label") != DAILY_JOB
+        or argv not in ([script], [python, script])
+        or prior.get("Program", argv[0]) != argv[0]
+        or prior.get("StartCalendarInterval") not in (
+            {"Hour": 8, "Minute": 30}, [{"Hour": 8, "Minute": 30}], HOURLY_CALENDAR,
+        )
+        or (
+            "StartInterval" in prior and (
+                prior["StartInterval"] != MORNING_WAKE_SECONDS
+                or prior["StartCalendarInterval"] != HOURLY_CALENDAR
+            )
+        )
+        or any(prior.get(trigger) for trigger in (
+            "RunAtLoad", "KeepAlive", "WatchPaths", "QueueDirectories",
+            "StartOnMount", "Sockets", "MachServices", "LaunchEvents",
+        ))
+    ):
+        raise ValueError("installed daily job identity or trigger does not match")
+    return plistlib.dumps(prior | {
+        "StartCalendarInterval": HOURLY_CALENDAR,
+        "StartInterval": MORNING_WAKE_SECONDS,
+    })
+
+
+def prepare(release, output, *, with_lifecycle=False, with_schedule=False):
     release = release.resolve(strict=True)
     pin = release.name
     if not re.fullmatch(r"[0-9a-f]{40}", pin):
@@ -128,9 +169,12 @@ def prepare(release, output, *, with_lifecycle=False):
         if with_lifecycle
         else None
     )
+    schedule = schedule_candidate(Path.home()) if with_schedule else None
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     if lifecycle is not None:
         (output / "daily_lifecycle.py").write_bytes(lifecycle)
+    if schedule is not None:
+        (output / f"{DAILY_JOB}.plist").write_bytes(schedule)
     for name in SOURCES:
         (output / name).write_bytes((service / "host" / name).read_bytes())
     (output / "daily_release.py").write_text(
@@ -148,5 +192,9 @@ if __name__ == "__main__":
     parser.add_argument("release", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--with-lifecycle", action="store_true")
+    parser.add_argument("--with-schedule", action="store_true")
     args = parser.parse_args()
-    print(prepare(args.release, args.output, with_lifecycle=args.with_lifecycle))
+    print(prepare(
+        args.release, args.output,
+        with_lifecycle=args.with_lifecycle, with_schedule=args.with_schedule,
+    ))
