@@ -41,10 +41,10 @@ _KELLY_SLOT = re.compile(
 )
 _KELLY_LABEL = re.compile(r'<dt\b[^>]*>\s*模拟盘\s*</dt>', re.I)
 _KELLY_HEADING = re.compile(r'\s*<h2\b[^<>]*>[^<>]+</h2>')
-KELLY_PRESENTATION = "kelly-table-v4"
+KELLY_PRESENTATION = "kelly-table-v5"
 _KELLY_TABLE_VERSIONS = {
     "kelly-table-v1": 1, "kelly-table-v2": 2, "kelly-table-v3": 3,
-    KELLY_PRESENTATION: 4,
+    "kelly-table-v4": 4, KELLY_PRESENTATION: 5,
 }
 
 
@@ -180,14 +180,15 @@ def prepare_report_evidence(
     }
 
 
-def simulation_section(paper, report_day, revision, favorite_heat=None):
+def simulation_section(paper, report_day, revision, favorite_heat=None, *, modern=True):
     """Use the exact same allowlist as the scheduled reader."""
     from datetime import date
 
     from .paper_public import render_simulation
 
     return render_simulation(
-        paper, date.fromisoformat(report_day), revision, favorite_heat=favorite_heat
+        paper, date.fromisoformat(report_day), revision, favorite_heat=favorite_heat,
+        modern=modern
     )
 
 
@@ -246,6 +247,7 @@ def _present_reader(reader, report_day, revision, kelly, *, table_version):
         KELLY_NOTE,
         KELLY_PLACEHOLDER,
         KELLY_TABLE_STYLES,
+        SAMPLE_KELLY_NOTE,
         render_kelly,
     )
 
@@ -265,7 +267,7 @@ def _present_reader(reader, report_day, revision, kelly, *, table_version):
             and body.count('<table class="kelly-stats">') == 1
             and body.count("</table>") == 1
             and any(body.endswith(f'<p class="kelly-note">{note}</p>')
-                    for note in (KELLY_NOTE, GROSS_KELLY_NOTE))
+                    for note in (KELLY_NOTE, GROSS_KELLY_NOTE, SAMPLE_KELLY_NOTE))
         ):
             kelly_display_slot(reader)
         reader = reader[:start] + f"\n        {content}\n      " + reader[end:]
@@ -314,7 +316,10 @@ def display_bytes(
             heading + r'.*?(</section>)',
             lambda match: match[1]
             + "\n"
-            + simulation_section(paper, report_day, revision, favorite_heat)
+            + simulation_section(
+                paper, report_day, revision, favorite_heat,
+                modern=presentation == KELLY_PRESENTATION,
+            )
             + "\n      "
             + match[2],
             result,
@@ -342,13 +347,26 @@ def display_bytes(
     return result.encode("utf-8")
 
 
-def stored_status(root, report_day, now, info=None, *, selection=None):
+def stored_status(root, report_day, now, info=None, *, selection=None, completed=True):
     from .kelly_paper_source import has_position_history, read_execution
     from .paper_entry import PaperEntry
     from .paper_exit import public_exits
     from .paper_store import retained_holdings
 
     exits = public_exits((selection or {}).get("held_exits", {}).get("rows", []))
+
+    def project_completed(status):
+        if status is None or not completed or selection is None:
+            return status
+        from .kelly_report import completed_held_exits
+
+        matches = completed_held_exits(root, selection, now)
+        frozen = selection.get("held_exits", {}).get("rows", [])
+        for row in status.get("held_exits", []):
+            candidates = [item for item in frozen if item["code"] == row["code"]]
+            if len(candidates) == 1 and candidates[0]["position"] in matches:
+                row.update(matches[candidates[0]["position"]])
+        return status
 
     def frozen_status():
         if not exits:
@@ -363,7 +381,7 @@ def stored_status(root, report_day, now, info=None, *, selection=None):
 
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
     if not database.exists():
-        return frozen_status()
+        return project_completed(frozen_status())
     with read_execution(database) as (store, schema):
         row = store.execute(
             "SELECT body FROM plans JOIN current_plan ON plans.id=current_plan.id "
@@ -371,10 +389,10 @@ def stored_status(root, report_day, now, info=None, *, selection=None):
             (report_day,),
         ).fetchone()
         if row is None:
-            return frozen_status()
+            return project_completed(frozen_status())
         plan = strict_json(row["body"])
         if info is not None and plan["report_version"] != info["revision"]:
-            return frozen_status()
+            return project_completed(frozen_status())
         if info is not None and (
             plan["date"] != report_day
             or plan["report_hash"]
@@ -395,7 +413,7 @@ def stored_status(root, report_day, now, info=None, *, selection=None):
         )
         if info is not None and status.get("held_exits"):
             with_exit_results(root, info, status["held_exits"], now)
-        return status
+        return project_completed(status)
 
 
 def with_exit_results(root, info, rows, now):
@@ -488,7 +506,10 @@ def verified_display(root, info, *, manifest=None):
         raise ValueError("daily display source binding does not match")
     as_of = instant(manifest["as_of"])
     source = frozen_report(root, report_day, revision, info["source"]["commit"])
-    paper = stored_status(root, report_day, as_of, info, selection=source.selection)
+    paper = stored_status(
+        root, report_day, as_of, info, selection=source.selection,
+        completed=manifest.get("presentation") == KELLY_PRESENTATION,
+    )
     with_kelly = manifest.get("kelly") is True
     presentation = manifest.get("presentation")
     if presentation is not None and (
@@ -500,7 +521,8 @@ def verified_display(root, info, *, manifest=None):
         if source.info != info:
             raise ValueError("daily display source binding does not match")
         kelly = report_kelly(
-            root, evidence, source, as_of, gross=presentation == KELLY_PRESENTATION,
+            root, evidence, source, as_of,
+            gross=_KELLY_TABLE_VERSIONS.get(presentation, 0) >= 4,
         )
     if paper is None and not with_kelly and presentation is None:
         raise ValueError("daily display state does not match")

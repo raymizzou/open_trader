@@ -92,8 +92,15 @@ The caller owns calendar decisions and all other opening conditions.
   full-width seven-column Kelly table for simulation. Show every class from the
   edition's complete verified financial-assets board. The class in the first
   cell opens directly and starts closed. Keep verified open trades with their
-  original date and revision. Compute metrics by class from settled rounds and
-  costs effective through the authenticated display instant. Use `—` for
+  original date and revision. Compute metrics by class through the authenticated display instant. Verified
+  flat stock-long rounds use gross cumulative fills before fees; other samples
+  retain confirmed settlement costs. Use the seven-column header
+  `有效收益率样本数`; show each verified closed trade with quantity, weighted
+  buy/sell prices, dates, signed return and positive loss magnitude. Suppress a
+  discipline summary only for the identical aggregate sample identity set; keep
+  distinct populations and older disciplines separate. Completed original rounds
+  remain closed across frozen/current-plan revisions after identity and as-of flat
+  verification. Historical authenticated displays retain their original version. Use `—` for
   unavailable metrics and `未接入` when the board lacks complete verification.
   The simulation section also retains that placeholder for old reports and
   reports without verified paper-entry status. The official scheduled tab can

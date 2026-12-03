@@ -9,6 +9,9 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
+import test_paper_entry
+
+delivery_host = test_paper_entry.delivery_host
 
 SKILL = Path(__file__).resolve().parents[1] / ".agents/skills/trend-v3-daily-report"
 TEMPLATE = SKILL / "assets/report.html"
@@ -3060,7 +3063,8 @@ def test_kelly_matches_accepted_mock_table(tmp_path, monkeypatch, capsys):
     html = render_kelly_capture(tmp_path, edition, "mock-table")
     kelly = html.split('<section id="kelly"', 1)[1].split("</section>", 1)[0]
     assert re.findall(r'<th scope="col">([^<]+)</th>', kelly) == [
-        "资产大类", "确认轮次", "有效收益", "胜率", "平均收益率", "盈亏比", "Kelly",
+        "资产大类", "确认轮次", "有效收益率样本数", "胜率", "平均收益率",
+        "盈亏比", "Kelly",
     ]
     assert kelly.count("<table") == 1
     assert 'tabindex="0" role="region" aria-label="资产大类统计，可横向滚动"' in kelly
@@ -3085,7 +3089,8 @@ def test_kelly_order_detail_is_separate_from_group_metrics(
     html = render_kelly_capture(tmp_path, edition, "order-detail-rows")
     kelly = html.split('<section id="kelly"', 1)[1].split('</section>', 1)[0]
     assert re.findall(r'<th scope="col">([^<]+)</th>', kelly) == [
-        "资产大类", "确认轮次", "有效收益", "胜率", "平均收益率", "盈亏比", "Kelly",
+        "资产大类", "确认轮次", "有效收益率样本数", "胜率", "平均收益率",
+        "盈亏比", "Kelly",
     ]
     groups = re.findall(r'<tbody>(.*?)</tbody>', kelly, re.S)
     assert len(groups) == 3
@@ -3215,7 +3220,7 @@ def test_verified_historical_reader_uses_current_kelly_table(
 
     result = refresh_report(root, report_day, RELEASE, refresh_at)
     assert result["kelly"] is True
-    assert result["presentation"] == "kelly-table-v4"
+    assert result["presentation"] == "kelly-table-v5"
     updated = reader.read_bytes()
     assert refresh_report(root, report_day, RELEASE, refresh_at) == result
     assert updated == reader.read_bytes() == verified_display(root, info)
@@ -4313,3 +4318,213 @@ def test_previous_evening_report_displays_verified_instrument_heat(
     )
     assert result.returncode == 0, result.stderr
     assert "标的热度" not in wrong.read_text()
+
+
+@pytest.mark.parametrize("cross_day", [False, True])
+def test_kelly_trade_detail_identifies_return_sample_and_gross_loss(
+    tmp_path, monkeypatch, capsys, delivery_host, cross_day,
+):
+    """Read a real authenticated fee-before round through the public formatter."""
+    from copy import deepcopy
+    from datetime import datetime, timedelta
+    from shutil import copytree
+
+    import test_held_exit as stock
+    from test_paper_entry import DAY, RELEASE, BridgeOpenD
+
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+    from trend_v3.paper_public import render_kelly
+
+    if cross_day:
+        for module in (stock, test_paper_entry):
+            monkeypatch.setattr(module, "DAY", "2026-11-30")
+            monkeypatch.setattr(module, "DATA_DAY", "2026-11-27")
+        for name, minute in (("PREOPEN", "20"), ("OPEN", "30")):
+            monkeypatch.setattr(test_paper_entry, name, datetime.fromisoformat(
+                f"2026-11-30T09:{minute}:00-05:00"
+            ))
+        original_receipt = test_paper_entry.receipt
+
+        def receipt(*args, **kwargs):
+            return original_receipt(
+                *args, **({"day": test_paper_entry.DATA_DAY} | kwargs),
+            )
+
+        monkeypatch.setattr(test_paper_entry, "receipt", receipt)
+        DAY = "2026-11-30"
+    host = delivery_host
+    sdk = BridgeOpenD()
+    funds = sdk.accinfo_query
+
+    def account(**params):
+        status, rows = funds(**params)
+        rows[0]["total_assets"] = "400000"
+        return status, rows
+
+    monkeypatch.setattr(sdk, "accinfo_query", account)
+    root, live, _, clock, call = stock.open_stock(
+        tmp_path, monkeypatch, capsys, cn_sdk=sdk, shares=400, entry_price="43.69",
+    )
+    opened_day = DAY
+    if cross_day:
+        import sqlite3
+        from contextlib import closing
+        from types import SimpleNamespace
+
+        from trend_v3 import paper_cli
+        from trend_v3.paper_entry import PaperEntry
+        from trend_v3.paper_futu import FutuPaperBroker
+
+        database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+        with closing(sqlite3.connect(
+            root / "reports/_evidence/.paper-entry/state.sqlite3"
+        )) as db:
+            (opening_plan,) = db.execute("SELECT id FROM current_plan").fetchone()
+            (body,) = db.execute(
+                "SELECT body FROM plans WHERE id=?", (opening_plan,),
+            ).fetchone()
+            original_plan = json.loads(body)
+        # Real repeated held observations advance mutable attempt.reconciled.
+        broker = FutuPaperBroker({"port": 11111}, sdk=sdk)
+        scope = {"owner": original_plan["owner"], "id": original_plan["session"],
+                 "date": opened_day, "kind": "scheduled"}
+        service = PaperEntry(database, broker, scope)
+        for _ in range(2):
+            clock.at += timedelta(days=1)
+            service.reconcile(opening_plan, now=clock.at)
+        broker.close()
+        # Historical releases retained exact held quantities without the newer
+        # attribution flag. Keep those original observations and timestamps.
+        with closing(sqlite3.connect(database)) as db, db:
+            for identity, at, body in db.execute(
+                "SELECT identity, as_of, body FROM position_history"
+            ).fetchall():
+                position = json.loads(body)
+                position.pop("attribution_verified", None)
+                db.execute(
+                    "UPDATE position_history SET body=? WHERE identity=? AND as_of=?",
+                    (json.dumps(position), identity, at),
+                )
+        today = (clock.at + timedelta(days=1)).date().isoformat()
+        yesterday = clock.at.date().isoformat()
+        session = "10000000-0000-4000-8000-000000000001"
+        launch = "6" * 32
+        for module in (stock, test_paper_entry):
+            monkeypatch.setattr(module, "DAY", today)
+            monkeypatch.setattr(module, "DATA_DAY", yesterday)
+            monkeypatch.setattr(module, "NATIVE_LAUNCH", launch)
+        monkeypatch.setattr(test_paper_entry, "NATIVE_SESSION", session)
+        scratch = tmp_path / "next-launch-fixture"
+        source_root, live, *_ = stock.frozen_bridge(
+            scratch, [("699998.SH", "CN", "unknown")],
+        )
+        copytree(source_root / "reports/_evidence" / today,
+                 root / "reports/_evidence" / today)
+        reader = root / "reports" / f"{today}.html"
+        reader.write_bytes((source_root / "reports" / f"{today}.html").read_bytes())
+        reader.chmod(0o600)
+        state = ".config/trend-animals/daily-state"
+        for name in (f"{today}.upload.json", f"{today}.launch.json"):
+            body = json.loads((scratch / state / name).read_text().replace(
+                str(scratch), str(tmp_path),
+            ))
+            stock.private_input(tmp_path / state, name, body)
+        transcripts = tmp_path / ".codex/sessions"
+        (transcripts / "prior").mkdir()
+        (prior,) = transcripts.glob("*.jsonl")
+        prior.rename(transcripts / "prior" / prior.name)
+        (new,) = (scratch / ".codex/sessions").glob("*.jsonl")
+        transcript = transcripts / new.name
+        transcript.write_text(new.read_text().replace(str(source_root), str(root)))
+        transcript.chmod(0o600)
+        live["cwd"] = live["foreground"]["cwd"] = str(root)
+        live["argv"] = [
+            arg.replace(str(source_root), str(root)) for arg in live["argv"]
+        ]
+        at = datetime.fromisoformat(f"{today}T09:30:05+08:00")
+        assert test_paper_entry.run_daily_plan(
+            tmp_path, sdk, at, live, monkeypatch, command=("status",),
+        ) == 0
+        capsys.readouterr()
+        clock = SimpleNamespace(at=at)
+        monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
+
+        def call(*command):
+            return paper_cli.main([
+                "--session", session, "--report-date", today, *command,
+            ])
+
+        DAY = today
+        sdk.snapshot_time = f"{DAY} 09:30:00"
+    stock.use_calendar_response(sdk, monkeypatch)
+    place = sdk.place_order
+
+    def sell_order(**params):
+        status, rows = place(**params)
+        rows[0]["order_id"] = "paper-b"
+        return status, rows
+
+    monkeypatch.setattr(sdk, "place_order", sell_order)
+    clock.at += timedelta(seconds=4)
+    token, _ = stock.publish_exit_edition(
+        tmp_path, root, live, clock.at, [], host, monkeypatch,
+        calendar_sdk=sdk, code="SH.699998", market="CN",
+        instrument_id="exact-CN-699998.SH", temperature="平", legacy_origin=cross_day,
+    )
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert call("scheduled-danger", "--handoff", token) == 0
+    capsys.readouterr()
+    clock.at += timedelta(seconds=1)
+    sdk.history.append(sdk.writes[-1] | {
+        "order_id": "paper-b", "order_status": "FILLED_ALL",
+        "dealt_qty": 400, "dealt_avg_price": "42.41",
+    })
+    sdk.positions = []
+    assert call("reconcile", plan["id"]) == 0
+    capsys.readouterr()
+    directory = root / "reports/_evidence" / DAY / "v03"
+    source = frozen_report(root, DAY, "v03", RELEASE)
+    kelly = report_kelly(root, directory, source, clock.at)
+    assert kelly["metrics"]["Verified board group"] == (
+        1, 1, "0.00%", "-2.93%", "—", "—",
+    )
+    html = render_kelly(kelly, DAY, "v03")
+    assert re.findall(r'<th scope="col">([^<]+)</th>', html) == [
+        "资产大类", "确认轮次", "有效收益率样本数", "胜率", "平均收益率",
+        "盈亏比", "Kelly",
+    ]
+    assert "有效收益率样本数须有正且已知的收益基数" in html
+    detail = html.split('class="kelly-order-detail"', 1)[1].split('</tbody>', 1)[0]
+    assert "SH.699998" in detail and "400 股" in detail
+    assert "买入均价 43.69 CNY" in detail and "卖出均价 42.41 CNY" in detail
+    assert f"开仓日期 {opened_day}" in detail and f"平仓日期 {DAY}" in detail
+    assert "费前亏损 512.00 CNY" in detail and "收益率 -2.93%" in detail
+    assert "亏损 -512" not in html
+    assert "确认轮次 1" not in detail and "有效收益率样本数 1" not in detail
+    assert all(secret not in html for secret in (
+        "paper-a", "paper-b", "_evidence", "42/",
+    ))
+    legacy = render_kelly(kelly, DAY, "v03", table_version=4)
+    assert "有效收益</th>" in legacy and "亏损 -512 CNY" in legacy
+    assert "确认轮次 1" in legacy
+    # Equal rendered statistics do not establish identical sample populations.
+    distinct = deepcopy(kelly)
+    cohort = distinct["held_exit_cohorts"]["Verified board group"][0]
+    cohort["sample_ids"] = ["different-round"]
+    assert "确认轮次 1" in render_kelly(distinct, DAY, "v03")
+    multi = deepcopy(kelly)
+    older = deepcopy(multi["held_exit_cohorts"]["Verified board group"][0])
+    older["discipline"] = "v2.0"
+    older["sample_ids"] = ["older-discipline-round"]
+    multi["held_exit_cohorts"]["Verified board group"].append(older)
+    multiple = render_kelly(multi, DAY, "v03")
+    assert "纪律 v3.3" in multiple and "纪律 v2.0" in multiple
+    assert "确认轮次 1" in multiple
+    unproven = deepcopy(kelly)
+    trade = unproven["held_exit_cohorts"]["Verified board group"][0]["trades"][0]
+    trade.pop("opened_at", None)
+    uncertain = render_kelly(unproven, DAY, "v03")
+    assert "开仓日期" not in uncertain
+    assert f"来源 {opened_day} v02" in uncertain

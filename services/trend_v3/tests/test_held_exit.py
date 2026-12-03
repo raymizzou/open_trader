@@ -1,12 +1,15 @@
 """Synthetic held-stock round trips through the scheduled paper commands."""
 
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 from shutil import copytree
 from threading import Barrier
 from types import SimpleNamespace
@@ -36,7 +39,165 @@ from trend_v3.kelly_report import offline_verified_reader, report_kelly
 from trend_v3.paper_calendar import CALENDAR_FILE, acquire_calendar, verified_calendars
 from trend_v3.paper_futu import FutuPaperBroker
 
+RUN_PROCESS = subprocess.run
 delivery_host = test_paper_entry.delivery_host
+
+
+@pytest.mark.parametrize("cn", [False, True])
+def test_revised_reader_keeps_completed_exit_before_and_after_plan(
+    tmp_path, monkeypatch, capsys, delivery_host, cn,
+):
+    """A later frozen candidate still refers to the original completed round."""
+    root, live, sdk, clock, call = open_stock(
+        tmp_path, monkeypatch, capsys, cn_sdk=BridgeOpenD() if cn else None,
+    )
+    code, market, instrument = (
+        ("SH.699998", "CN", "exact-CN-699998.SH") if cn
+        else ("US.ABC", "US", "exact-US-ABC")
+    )
+    use_calendar_response(sdk, monkeypatch)
+    place = sdk.place_order
+
+    def sell_order(**params):
+        status, rows = place(**params)
+        rows[0]["order_id"] = "paper-b"
+        return status, rows
+
+    monkeypatch.setattr(sdk, "place_order", sell_order)
+    clock.at += timedelta(seconds=4)
+    token, boundary = publish_exit_edition(
+        tmp_path, root, live, clock.at, [], delivery_host, monkeypatch,
+        calendar_sdk=sdk, code=code, market=market, instrument_id=instrument,
+        temperature="平",
+    )
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert call("scheduled-danger", "--handoff", token) == 0
+    capsys.readouterr()
+    buy, sell = sdk.writes
+    clock.at += timedelta(seconds=1)
+    revised, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, [], delivery_host, monkeypatch,
+        calendar_sdk=sdk, code=code, market=market, instrument_id=instrument,
+        temperature="平", revision="v04", boundary=boundary,
+    )
+    directory = root / "reports/_evidence" / DAY / "v04"
+    info = json.loads((directory / "report-verification.json").read_text())
+    original = (directory / "reader-original.html").read_bytes()
+    old_manifest = json.loads((directory / "paper-display.json").read_text())
+    old_display = paper_report.verified_display(root, info)
+    before_fill = clock.at
+    for quantity in (40, 100):
+        clock.at += timedelta(seconds=1)
+        sdk.history = [sdk.history[0], sell | {
+            "order_id": "paper-b", "order_status": (
+                "FILLED_PART" if quantity == 40 else "FILLED_ALL"
+            ), "dealt_qty": quantity, "dealt_avg_price": "18.6",
+        }]
+        sdk.positions[0].update(qty=100 - quantity if quantity < 100 else 100)
+        assert call("reconcile", plan["id"]) == 0
+        capsys.readouterr()
+        assert paper_report.refresh_report(root, DAY, RELEASE, clock.at)
+        assert "已平仓" not in (root / "reports" / f"{DAY}.html").read_text()
+    clock.at += timedelta(seconds=1)
+    sdk.positions = []
+    assert call("reconcile", plan["id"]) == 0
+    capsys.readouterr()
+    expected = (
+        f"{code} · 已平仓 · 当期个股温度为平 · 卖出 100 股 · 剩余 0 股"
+        f" · 平仓日期 {DAY}"
+    )
+    for planned in (False, True):
+        if planned:
+            assert call("plan", "--handoff", revised) == 0
+            current = json.loads(capsys.readouterr().out)
+            assert current["lines"] == []
+        for _ in range(2):
+            clock.at += timedelta(seconds=1)
+            host_time(monkeypatch, lambda: clock.at)
+            assert delivery_host.host_sync_once(
+                tmp_path, DAY, NATIVE_LAUNCH, clock.at.timestamp()
+            )["uploaded"]
+            html = (root / "reports" / f"{DAY}.html").read_text()
+            assert expected in html
+            exits = html.split('class="paper-exits"', 1)[1].split('</ul>', 1)[0]
+            assert "待平多" not in exits and "退出待核" not in exits
+            assert paper_report.verified_display(root, info).decode() == html
+            assert offline_verified_reader(
+                directory / "reader-projection.json", DAY, "v04",
+                info["projection_sha256"],
+            ).decode() == html
+    assert (
+        paper_report.verified_display(root, info, manifest=old_manifest) == old_display
+    )
+    assert (directory / "reader-original.html").read_bytes() == original
+    assert "已平仓" not in paper_report.display_bytes(
+        original, paper_report.stored_status(
+            root, DAY, before_fill, info,
+            selection=frozen_report(root, DAY, "v04", RELEASE).selection,
+        ), DAY, "v04",
+    ).decode()
+    output = tmp_path / "offline-full-reader.html"
+    renderer = Path(__file__).resolve().parents[1] / (
+        ".agents/skills/trend-v3-daily-report/render_report.py"
+    )
+    rendered = RUN_PROCESS(
+        [sys.executable, str(renderer), str(directory / "reader-projection.json"),
+         str(output), "--report-revision", "v04", "--verified-reader"],
+        capture_output=True, text=True, timeout=10,
+        env={**os.environ, "HOME": str(tmp_path)},
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    assert output.read_text() == html
+    source = frozen_report(root, DAY, "v04", RELEASE)
+    invalid = paper_report.stored_status(
+        root, DAY, clock.at, info, selection=source.selection,
+    )
+    invalid["held_exits"][0]["closed_at"] = "<script>private-date</script>"
+    invalid_html = paper_report.display_bytes(
+        original, invalid, DAY, "v04", presentation="kelly-table-v5",
+    ).decode()
+    assert "<script>" not in invalid_html and "已平仓" not in invalid_html
+    for field, value in (("position", "different-account-position"),
+                         ("instrument_id", "different-instrument"),
+                         ("origin", {"attempt": "different-opening-round"})):
+        selection = json.loads(json.dumps(source.selection))
+        selection["held_exits"]["rows"][0][field] = value
+        status = paper_report.stored_status(
+            root, DAY, clock.at, info, selection=selection,
+        )
+        assert not any(row.get("closed_at") for row in status["held_exits"])
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    with closing(sqlite3.connect(database)) as db:
+        identity, body = db.execute(
+            "SELECT identity, body FROM position_history ORDER BY as_of DESC LIMIT 1"
+        ).fetchone()
+        closed_position = json.loads(body)
+    clock.at += timedelta(seconds=1)
+    sdk.positions = [{
+        "acc_id": 42, "code": code, "currency": "CNY" if cn else "USD",
+        "qty": 100, "can_sell_qty": 100, "market_val": "2000",
+        "nominal_price": "20", "cost_price": "20", "cost_price_valid": True,
+    }]
+    assert call("reconcile", plan["id"]) == 0
+    capsys.readouterr()
+    assert paper_report.refresh_report(root, DAY, RELEASE, clock.at)
+    assert "已平仓" not in (root / "reports" / f"{DAY}.html").read_text()
+    assert (
+        paper_report.verified_display(root, info, manifest=old_manifest) == old_display
+    )
+    # A different round's later flat watermark cannot complete this frozen row.
+    clock.at += timedelta(seconds=1)
+    closed_position["as_of"] = clock.at.isoformat()
+    closed_position["flat_attempts"]["different-opening-round"] = 100
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO position_history VALUES (?, ?, ?)",
+                   (identity, clock.at.isoformat(), json.dumps(closed_position)))
+    status = paper_report.stored_status(
+        root, DAY, clock.at, info, selection=source.selection,
+    )
+    assert not any(row.get("closed_at") for row in status["held_exits"])
+    assert len(sdk.writes) == 2
 
 
 def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
@@ -1373,13 +1534,13 @@ def test_next_daily_report_keeps_settled_group_and_discipline(
     assert not (projection.parent / "held-exit-observations.json").exists()
     assert paper_report.refresh_report(root, report_day, release, before)
     older = paper_report.verified_display(root, info)
-    assert older.count(b"-140 USD") == 1 and b"-143" not in older
+    assert older.count("费前亏损 140.00 USD".encode()) == 1 and b"-143" not in older
 
     after = later + timedelta(seconds=1)
     assert paper_report.refresh_report(root, report_day, release, after)
     display = paper_report.verified_display(root, info)
     assert display == reader.read_bytes()
-    assert display.count(b"-140 USD") == 1
+    assert display.count("费前亏损 140.00 USD".encode()) == 1
     assert "纪律 v3.3" in display.decode()
     assert b"<td>1</td><td>1</td><td>0.00%</td><td>-7.00%</td>" in display
     assert b"<td>0</td><td>0</td>" in display
@@ -1395,7 +1556,8 @@ def test_next_daily_report_keeps_settled_group_and_discipline(
     assert paper_report.refresh_report(root, different["report_date"], "5" * 40, other)
     separate = paper_report.verified_display(root, different)
     assert b"<td>1</td><td>1</td><td>0.00%</td><td>-7.00%</td>" not in separate
-    assert "纪律 v3.3" in separate.decode() and separate.count(b"-140 USD") == 1
+    assert "纪律 v3.3" in separate.decode()
+    assert separate.count("费前亏损 140.00 USD".encode()) == 1
 
     unknown_at = later + timedelta(days=2)
     path, _, unknown = later_edition(tmp_path, root, unknown_at, "6" * 40, None)
@@ -1403,7 +1565,8 @@ def test_next_daily_report_keeps_settled_group_and_discipline(
     manifest = paper_report.refresh_report(root, unknown_day, "6" * 40, unknown_at)
     assert manifest
     checked = paper_report.verified_display(root, unknown)
-    assert "平多统计纪律" not in checked.decode() and checked.count(b"-140 USD") == 1
+    assert "平多统计纪律" not in checked.decode()
+    assert checked.count("费前亏损 140.00 USD".encode()) == 1
     unknown_report = frozen_report(root, unknown_day, "v01", "6" * 40)
     unknown_stats = report_kelly(root, path.parent, unknown_report, unknown_at)
     assert unknown_stats["complete_samples"] is None
@@ -1798,7 +1961,7 @@ def test_gross_round_once_across_reports_and_fee_import(
     checked = paper_report.verified_display(root, later)
     assert checked == reader.read_bytes()
     assert "费前" in checked.decode()
-    assert checked.count(b"-140 USD") == 1
+    assert checked.count("费前亏损 140.00 USD".encode()) == 1
     assert b"<td>1</td><td>1</td><td>0.00%</td><td>-7.00%</td>" in checked
     later_source = frozen_report(root, later["report_date"], "v01", "4" * 40)
     legacy = paper_report.display_bytes(
@@ -1818,6 +1981,20 @@ def test_gross_round_once_across_reports_and_fee_import(
     assert (
         paper_report.verified_display(root, later, manifest=legacy_manifest) == legacy
     )
+    historical_v4 = paper_report.display_bytes(
+        (projection.parent / "reader-original.html").read_bytes(), None,
+        later["report_date"], "v01", with_kelly=True,
+        kelly=report_kelly(root, projection.parent, later_source, next_day),
+        presentation="kelly-table-v4",
+    )
+    historical_manifest = legacy_manifest | {
+        "presentation": "kelly-table-v4",
+        "display_sha256": sha256(historical_v4).hexdigest(),
+    }
+    assert b"-140 USD" in historical_v4 and b"-143 USD" not in historical_v4
+    assert paper_report.verified_display(
+        root, later, manifest=historical_manifest,
+    ) == historical_v4
     assert offline_verified_reader(
         projection, later["report_date"], "v01", later["projection_sha256"],
     ) == checked
