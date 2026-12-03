@@ -41,9 +41,10 @@ _KELLY_SLOT = re.compile(
 )
 _KELLY_LABEL = re.compile(r'<dt\b[^>]*>\s*模拟盘\s*</dt>', re.I)
 _KELLY_HEADING = re.compile(r'\s*<h2\b[^<>]*>[^<>]+</h2>')
-KELLY_PRESENTATION = "kelly-table-v3"
+KELLY_PRESENTATION = "kelly-table-v4"
 _KELLY_TABLE_VERSIONS = {
-    "kelly-table-v1": 1, "kelly-table-v2": 2, KELLY_PRESENTATION: 3,
+    "kelly-table-v1": 1, "kelly-table-v2": 2, "kelly-table-v3": 3,
+    KELLY_PRESENTATION: 4,
 }
 
 
@@ -241,6 +242,7 @@ def kelly_display_slot(reader):
 
 def _present_reader(reader, report_day, revision, kelly, *, table_version):
     from .paper_public import (
+        GROSS_KELLY_NOTE,
         KELLY_NOTE,
         KELLY_PLACEHOLDER,
         KELLY_TABLE_STYLES,
@@ -262,7 +264,8 @@ def _present_reader(reader, report_day, revision, kelly, *, table_version):
             body.startswith(tuple(KELLY_TABLE_STYLES.values()))
             and body.count('<table class="kelly-stats">') == 1
             and body.count("</table>") == 1
-            and body.endswith(f'<p class="kelly-note">{KELLY_NOTE}</p>')
+            and any(body.endswith(f'<p class="kelly-note">{note}</p>')
+                    for note in (KELLY_NOTE, GROSS_KELLY_NOTE))
         ):
             kelly_display_slot(reader)
         reader = reader[:start] + f"\n        {content}\n      " + reader[end:]
@@ -496,7 +499,9 @@ def verified_display(root, info, *, manifest=None):
     if with_kelly:
         if source.info != info:
             raise ValueError("daily display source binding does not match")
-        kelly = report_kelly(root, evidence, source, as_of)
+        kelly = report_kelly(
+            root, evidence, source, as_of, gross=presentation == KELLY_PRESENTATION,
+        )
     if paper is None and not with_kelly and presentation is None:
         raise ValueError("daily display state does not match")
     expected = display_bytes(

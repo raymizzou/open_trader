@@ -13,6 +13,7 @@ from .kelly_paper_source import (
     authorized_attempt,
     frozen_report,
     has_position_history,
+    held_exit_attempts,
     opening_group,
     read_execution,
     report_catalog,
@@ -411,6 +412,133 @@ def _settled_held_exits(ledger, as_of):
     return settled
 
 
+def _gross_held_exits(root, as_of):
+    """Count authenticated flat rounds from cumulative execution, before fees."""
+    from .paper_exit import retained_right_side
+
+    evidence = root / "reports/_evidence"
+    database = evidence / ".paper-entry/state.sqlite3"
+    if not database.exists():
+        return None
+    rounds, conflicts = {}, set()
+    with localcontext(prec=64), read_execution(database) as (db, schema):
+        if not has_position_history(schema):
+            return None
+        candidates = defaultdict(list)
+        for row in db.execute(
+            "SELECT attempts.token, attempts.item, plans.body FROM attempts "
+            "JOIN plans ON plans.id=attempts.plan"
+        ):
+            plan = strict_json(row["body"])
+            for line in plan["lines"]:
+                if line["item"] == row["item"] and line.get("action") == "exit-long":
+                    candidates[line["origin"]["report"]].append(row["token"])
+        for reference, tokens in candidates.items():
+            try:
+                date, revision, _ = reference.split("/")
+                info = read_json(
+                    evidence / date / revision / "report-verification.json"
+                )
+                opening = frozen_report(root, date, revision, info["source"]["commit"])
+                exits = held_exit_attempts(db, schema, root, opening, tokens)
+                for token, values in exits.items():
+                    attempt, line, scope, earliest, flat_at, _ = values
+                    origin = line["origin"]
+                    opened = instant(origin.get("opened_at"))
+                    if (opening.ref != reference or flat_at is None or flat_at > as_of
+                        or not earliest <= flat_at
+                        or "opened_at" in origin
+                        and (opened is None or opened > earliest)
+                        or line["product"] != "stock"
+                        or decimal(line["multiplier"]) != 1
+                        or line["currency"] != origin["currency"]
+                        or line["account_identity"] != origin["account_identity"]):
+                        continue
+                    # Frozen origin carries the opening observation time. Repeated
+                    # reconciliation can advance the mutable attempt's read time.
+                    recheck = max([as_of, *[
+                        instant(row[0]) for row in db.execute(
+                            "SELECT reconciled FROM attempts WHERE plan=?",
+                            (origin["plan"],)
+                        ) if instant(row[0]) is not None
+                    ]])
+                    if not retained_right_side(root, line, recheck, recorded=True):
+                        continue
+                    fills = origin["open_fills"]
+                    quantity = sum(fill["quantity"] for fill in fills.values())
+                    base = sum(decimal(fill["notional"]) for fill in fills.values())
+                    if quantity != line["quantity"] or base <= 0:
+                        continue
+                    # Legacy frozen origins lack opened_at. The authenticated
+                    # held snapshot is independent proof that the verified fills
+                    # were already a complete position before the exit began.
+                    positions = [dict(row) for row in db.execute(
+                        "SELECT as_of, body FROM position_history WHERE identity=?",
+                        (line["position_key"],),
+                    )]
+                    opening_at = instant(opening.info["cutoff"])
+                    proven_open = proven_flat = False
+                    for position in positions:
+                        body = strict_json(position["body"])
+                        observed = instant(position["as_of"])
+                        if (observed is None or instant(body.get("as_of")) != observed
+                            or body.get("attribution_verified") is not True
+                            or any(body.get(field) != line[field]
+                                   for field in _POSITION_FIELDS)):
+                            continue
+                        if (opening_at <= observed <= earliest
+                            and decimal(body["quantity"]) == quantity
+                            and decimal(body["average_entry"]) == base / quantity
+                            and not any(body["flat_attempts"].get(token)
+                                        for token in fills)):
+                            proven_open = True
+                        if observed == flat_at and decimal(body["quantity"]) == 0:
+                            proven_flat = True
+                    if not proven_open or not proven_flat:
+                        continue
+                    # First complete cumulative receipt fixes proceeds permanently;
+                    # partial observations are never added to later totals.
+                    complete = []
+                    for row in db.execute(
+                        "SELECT at, body FROM exit_receipts WHERE token=?", (token,)
+                    ):
+                        at, receipt = instant(row["at"]), strict_json(row["body"])
+                        proceeds = decimal(receipt["filled_notional"])
+                        if (at is not None and earliest <= at <= as_of
+                            and receipt["state"] in {"filled", "cancelled"}
+                            and receipt["order_id"] == attempt["order_id"]
+                            and receipt["quantity"] == quantity == receipt["filled"]
+                            and proceeds is not None and proceeds > 0):
+                            complete.append((at, proceeds))
+                    if not complete:
+                        continue
+                    at = min(at for at, _ in complete)
+                    amounts = {
+                        amount for observed, amount in complete if observed == at
+                    }
+                    if len(amounts) != 1:
+                        continue
+                    (proceeds,) = amounts
+                    key = (scope["identity"], reference, origin["attempt"])
+                    row = {
+                        "group": origin["group"],
+                        "discipline": origin["discipline"]["version"],
+                        "code": line["code"], "currency": line["currency"],
+                        "net": proceeds - base, "base": base, "date": date,
+                        "revision": revision,
+                        "closed_at": (
+                            max(at, flat_at).astimezone(TAIPEI).date().isoformat()
+                        ),
+                        "basis": "gross",
+                    }
+                    if key in rounds and rounds[key] != row:
+                        conflicts.add(key)
+                    rounds[key] = row
+            except _UNVERIFIED:
+                continue
+    return [row for key, row in rounds.items() if key not in conflicts]
+
+
 def _net_as_of(ledger, round_id, net, as_of):
     # A later fee adjustment must not change an authenticated earlier reader.
     for event_at, amount in ledger.execute(
@@ -437,11 +565,16 @@ def _cohort_details(settled):
             metrics = _group_metrics([(row["net"], row["base"]) for row in rows])
         result.setdefault(group, []).append({
             "discipline": version,
+            **({"basis": "gross"} if rows[0].get("basis") == "gross" else {}),
             "metrics": metrics,
             "trades": [
                 {key: row[key] for key in (
                     "code", "currency", "date", "revision", "closed_at",
-                )} | {"net_pnl": format(row["net"], "f")} for row in rows
+                )} | {("gross_pnl" if row.get("basis") == "gross" else "net_pnl"):
+                     format(
+                         row["net"].normalize()
+                         if row.get("basis") == "gross" else row["net"], "f",
+                     )} for row in rows
             ],
         })
     return result
@@ -553,7 +686,7 @@ def _scoped_metrics(ledger, report, groups, as_of, held=()):
         }
 
 
-def report_kelly(root, directory, report, as_of):
+def report_kelly(root, directory, report, as_of, *, gross=True):
     """Return only allowlisted facts from the selected report and read-only store."""
     cutoff = instant(report.info.get("cutoff"))
     report_day = report.info["report_date"]
@@ -580,7 +713,12 @@ def report_kelly(root, directory, report, as_of):
             if ledger is not None:
                 require_formal_ledger(ledger)
             cumulative, rule = _held_exit_cohort(report)
-            settled = _settled_held_exits(ledger, as_of) if cumulative else []
+            gross_rows = (
+                _gross_held_exits(root, as_of) if cumulative and gross else None
+            )
+            settled = (gross_rows or []) if cumulative and gross else (
+                _settled_held_exits(ledger, as_of) if cumulative else []
+            )
             cohorts = _cohort_details(settled)
             historical_groups = sorted(cohorts.keys() - set(groups))
             current = [row for row in settled if row["discipline"] == rule]
@@ -589,6 +727,15 @@ def report_kelly(root, directory, report, as_of):
                 ledger, report, groups, as_of,
                 [row for row in current if row["group"] in groups],
             )
+            if ledger is None and gross_rows is not None:
+                samples = len(current)
+                metrics = {
+                    group: _group_metrics([
+                        (row["net"], row["base"]) for row in current
+                        if row["group"] == group
+                    ])
+                    for group in groups
+                }
             trades = _open_trades(root, as_of, groups, ledger)
             if rule is None and cohorts:
                 samples = None
