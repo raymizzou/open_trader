@@ -257,7 +257,8 @@ def held_exit_attempts(db, schemas, root, opening, tokens):
             info = read_json(directory / "report-verification.json")
             report = frozen_report(root, date, revision, info["source"]["commit"])
             applicable = retained_exits(
-                report.projection, report.selection, report.info, directory
+                report.projection, report.selection, report.info, directory,
+                execution=(db, schemas),
             )
             checked[date, revision] = (
                 report, report_execution(db, schemas, report), applicable

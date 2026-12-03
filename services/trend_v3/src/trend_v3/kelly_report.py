@@ -3,7 +3,7 @@
 import re
 import sqlite3
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from decimal import Decimal, localcontext
 from hashlib import sha256
 
@@ -412,8 +412,8 @@ def _settled_held_exits(ledger, as_of):
     return settled
 
 
-def _gross_held_exits(root, as_of):
-    """Count authenticated flat rounds from cumulative execution, before fees."""
+def _gross_held_exits(root, as_of, *, execution=None):
+    """Count flat rounds, borrowing the caller's validated snapshot when supplied."""
     from .paper_exit import retained_right_side
 
     evidence = root / "reports/_evidence"
@@ -421,7 +421,11 @@ def _gross_held_exits(root, as_of):
     if not database.exists():
         return None
     rounds, conflicts = {}, set()
-    with localcontext(prec=64), read_execution(database) as (db, schema):
+    reader = (
+        nullcontext(execution) if execution is not None
+        else read_execution(database)
+    )
+    with localcontext(prec=64), reader as (db, schema):
         if not has_position_history(schema):
             return None
         candidates = defaultdict(list)
@@ -462,7 +466,9 @@ def _gross_held_exits(root, as_of):
                             (origin["plan"],)
                         ) if instant(row[0]) is not None
                     ]])
-                    if not retained_right_side(root, line, recheck, recorded=True):
+                    if not retained_right_side(
+                        root, line, recheck, recorded=True, execution=(db, schema),
+                    ):
                         continue
                     fills = origin["open_fills"]
                     quantity = sum(fill["quantity"] for fill in fills.values())
@@ -565,17 +571,21 @@ def _gross_held_exits(root, as_of):
     return [row for key, row in rounds.items() if key not in conflicts]
 
 
-def completed_held_exits(root, selection, as_of):
-    """Match frozen identities to authenticated rounds still flat as of display."""
+def completed_held_exits(root, selection, as_of, *, execution=None):
+    """Match flat rounds within one validated snapshot, owned by its opener."""
     frozen = selection.get("held_exits", {}).get("rows", [])
     cutoff = instant(selection.get("cutoff"))
     if not frozen or cutoff is None or as_of < cutoff:
         return {}
     try:
-        rounds = _gross_held_exits(root, as_of) or []
         database = root / "reports/_evidence/.paper-entry/state.sqlite3"
         result = {}
-        with read_execution(database) as (db, _):
+        reader = (
+            nullcontext(execution) if execution is not None
+            else read_execution(database)
+        )
+        with reader as (db, schema):
+            rounds = _gross_held_exits(root, as_of, execution=(db, schema)) or []
             for row in frozen:
                 if row.get("state") not in {"due", "pending"}:
                     continue

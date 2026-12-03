@@ -351,16 +351,16 @@ def stored_status(root, report_day, now, info=None, *, selection=None, completed
     from .kelly_paper_source import has_position_history, read_execution
     from .paper_entry import PaperEntry
     from .paper_exit import public_exits
-    from .paper_store import retained_holdings
+    from .paper_store import project_holdings, retained_holdings
 
     exits = public_exits((selection or {}).get("held_exits", {}).get("rows", []))
 
-    def project_completed(status):
+    def project_completed(status, execution=None):
         if status is None or not completed or selection is None:
             return status
         from .kelly_report import completed_held_exits
 
-        matches = completed_held_exits(root, selection, now)
+        matches = completed_held_exits(root, selection, now, execution=execution)
         frozen = selection.get("held_exits", {}).get("rows", [])
         for row in status.get("held_exits", []):
             candidates = [item for item in frozen if item["code"] == row["code"]]
@@ -368,7 +368,7 @@ def stored_status(root, report_day, now, info=None, *, selection=None, completed
                 row.update(matches[candidates[0]["position"]])
         return status
 
-    def frozen_status():
+    def frozen_status(execution=None):
         if not exits:
             return None
         revision = info["revision"]
@@ -376,23 +376,30 @@ def stored_status(root, report_day, now, info=None, *, selection=None, completed
             "schema": "trend-v3-paper-entry.v1",
             "date": report_day, "report_version": revision,
             "results": [], "skipped": [], "held_exits": exits,
-            "holdings": retained_holdings(root, report_day, revision, now),
+            "holdings": (
+                retained_holdings(root, report_day, revision, now)
+                if execution is None else project_holdings(
+                    execution[0].execute("SELECT * FROM position_history"),
+                    report_day, revision, now,
+                )
+            ),
         }
 
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
     if not database.exists():
         return project_completed(frozen_status())
-    with read_execution(database) as (store, schema):
+    with read_execution(database) as execution:
+        store, schema = execution
         row = store.execute(
             "SELECT body FROM plans JOIN current_plan ON plans.id=current_plan.id "
             "WHERE current_plan.report_day=?",
             (report_day,),
         ).fetchone()
         if row is None:
-            return project_completed(frozen_status())
+            return project_completed(frozen_status(execution), execution)
         plan = strict_json(row["body"])
         if info is not None and plan["report_version"] != info["revision"]:
-            return project_completed(frozen_status())
+            return project_completed(frozen_status(execution), execution)
         if info is not None and (
             plan["date"] != report_day
             or plan["report_hash"]
@@ -413,7 +420,7 @@ def stored_status(root, report_day, now, info=None, *, selection=None, completed
         )
         if info is not None and status.get("held_exits"):
             with_exit_results(root, info, status["held_exits"], now)
-        return project_completed(status)
+        return project_completed(status, execution)
 
 
 def with_exit_results(root, info, rows, now):
