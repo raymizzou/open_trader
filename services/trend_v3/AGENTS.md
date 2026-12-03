@@ -23,7 +23,10 @@ The caller owns calendar decisions and all other opening conditions.
   single-item correction.
 - Development mock files and files prepared for Ray's acceptance, including
   full HTML copies and previews, go in the `trend_v3_mock` iCloud Drive
-  folder. In the handoff, give the report file's full absolute filesystem
+  folder. Follow the [acceptance HTML ownership rules](.agents/skills/trend-v3-daily-report/SKILL.md#验收-html-归属)
+  for unique paths and fresh acceptance panes. A specified fixed offline
+  output directory is the sole write root for that run.
+  In the handoff, give the report file's full absolute filesystem
   path, including all directories, the filename, and its extension, as plain
   text on its own line. Omit clickable file links from that handoff.
 - Keep internal evidence, raw ledgers, and credentials private.
