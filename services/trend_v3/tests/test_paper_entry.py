@@ -7674,3 +7674,140 @@ def test_previous_evening_display_does_not_authorize_order(
         run_daily_plan(tmp_path, sdk, now, live, monkeypatch)
     assert "daily observation evidence unverified" in capsys.readouterr().err
     assert sdk.calls == sdk.quote_calls == sdk.writes == []
+
+
+def test_evening_boot_sync_recovers_report_without_early_handoff(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    from zoneinfo import ZoneInfo
+
+    home = tmp_path.resolve()
+    root, live, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    state = home / ".config/trend-animals/daily-state"
+    # Existing source is tomorrow's trusted report, opened this evening.
+    launch_path = state / f"{DAY}.launch.json"
+    owner = json.loads(launch_path.read_bytes())
+    owner["created_ms"] = int(
+        datetime.fromisoformat(f"{DATA_DAY}T16:00+08:00").timestamp() * 1000
+    )
+    private_input(state, launch_path.name, owner)
+    live["created_ms"] = owner["created_ms"]
+    edition = root / "reports/_evidence" / DAY / "v02"
+    cutoff = f"{DATA_DAY}T19:03:00+08:00"
+    projection = json.loads((edition / "reader-projection.json").read_bytes())
+    projection["cutoff"] = cutoff
+    digest = sha256(private_input(
+        edition, "reader-projection.json", projection,
+    ).read_bytes()).hexdigest()
+    selected = json.loads((edition / "selection-evidence.json").read_bytes())
+    selected.update(cutoff=cutoff, projection_sha256=digest)
+    if "daily_bridge" in selected:
+        selected["daily_bridge"].update(cutoff=cutoff, projection_sha256=digest)
+    info = json.loads((edition / "report-verification.json").read_bytes())
+    info.update(cutoff=cutoff, projection_sha256=digest,
+                selection_sha256=sha256(private_input(
+                    edition, "selection-evidence.json", selected,
+                ).read_bytes()).hexdigest())
+    private_input(edition, "report-verification.json", info)
+    old = (root / "reports" / f"{DAY}.html").read_bytes()
+    current = DATA_DAY
+    (root / "reports/_evidence" / current).mkdir(mode=0o700)
+    with monkeypatch.context() as today:
+        today.setattr(sys.modules[__name__], "DAY", current)
+        versioned_edition(root, "v02", b"<html>Today's retained report</html>")
+    (root / "reports" / f"{current}.html").chmod(0o600)
+    current_bytes = (root / "reports" / f"{current}.html").read_bytes()
+    current_owner = dict(owner, day=current, name=f"trend507-{current}")
+    private_input(state, f"{current}.launch.json", current_owner)
+
+    clock = SimpleNamespace(at=datetime.fromisoformat(f"{DATA_DAY}T19:05+08:00"))
+    class Clock(datetime):
+        @classmethod
+        def now(cls, zone=None):
+            return clock.at.astimezone(zone or ZoneInfo("Asia/Taipei"))
+    monkeypatch.setattr(delivery_host, "datetime", Clock)
+    monkeypatch.setattr(delivery_host.time, "time", lambda: clock.at.timestamp())
+    monkeypatch.setattr(
+        delivery_host, "__file__", str(home / ".config/trend-animals/daily_host.py")
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda _: home))
+    monkeypatch.setattr(sys, "argv", ["daily_host.py", "--boot"])
+    for bad in (dict(owner, launch="foreign"), dict(owner, created_ms=0)):
+        private_input(state, launch_path.name, bad)
+        assert delivery_host.main() == 0  # today's valid delivery still recovers
+        capsys.readouterr()
+        assert not (boundary.cloud / f"{DAY}.html").exists()
+        assert (root / "reports" / f"{DAY}.html").read_bytes() == old
+    private_input(state, launch_path.name, owner)
+    assert delivery_host.main() == 0
+    boot = json.loads(capsys.readouterr().out)
+    assert boot["uploaded"] is True and boot["day"] == current
+    assert boot["additional_deliveries"][0]["uploaded"] is True
+    assert boot["additional_deliveries"][0]["day"] == DAY
+    assert (boundary.cloud / f"{current}.html").read_bytes() == current_bytes
+    target = boundary.cloud / f"{DAY}.html"
+    assert target.read_bytes() == old
+    first = target.stat().st_ino
+    # Recovery after midnight is delivery-only; its fresh receipt is not a plan.
+    clock.at = datetime.fromisoformat(f"{DAY}T00:05+08:00")
+    assert delivery_host.main() == 0
+    capsys.readouterr()
+    assert target.stat().st_ino == first and target.read_bytes() == old
+    assert boundary.wakes == []
+    assert not (state / f"{DAY}.paper-handoff.json").exists()
+    clock.at = datetime.fromisoformat(f"{DAY}T08:31+08:00")
+    assert delivery_host.main() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert target.read_bytes() == old and target.stat().st_ino == first
+    assert boundary.wakes == []
+    assert not (state / f"{DAY}.paper-handoff.json").exists()
+    assert result["uploaded"] is True and result["day"] == DAY
+    # Pending upload retains the existing top-level return contract.
+    boundary.uploaded = False
+    assert delivery_host.main() == 2
+    assert json.loads(capsys.readouterr().out)["uploaded"] is False
+    boundary.uploaded = True
+    for arguments in (
+        ["--once", "--day", DAY],
+        ["--boot", "--day", DAY],
+        ["--boot", "--launch", NATIVE_LAUNCH],
+        ["--once", "--day", DAY, "--launch", NATIVE_LAUNCH],
+        ["--boot", "--once"],
+    ):
+        monkeypatch.setattr(sys, "argv", ["daily_host.py", *arguments])
+        assert delivery_host.main() == 0
+        explicit = json.loads(capsys.readouterr().out)
+        assert explicit["uploaded"] is True and explicit["day"] == DAY
+        assert "additional_deliveries" not in explicit
+    monkeypatch.setattr(sys, "argv", ["daily_host.py", "--boot"])
+    assert boundary.wakes == []
+    assert not (state / f"{DAY}.paper-handoff.json").exists()
+    # A foreign destination remains untouched on restart.
+    target.unlink()
+    target.write_bytes(b"foreign")
+    assert delivery_host.main() == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "sync pending"
+    assert target.read_bytes() == b"foreign"
+
+
+def test_evening_publication_preserves_first_edition_and_only_adds_new_class(
+    tmp_path, monkeypatch, delivery_host,
+):
+    """Host delivery contract; paired private test executes the real publish CLI."""
+    home = tmp_path.resolve()
+    root, _, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    evening = datetime.fromisoformat(f"{DATA_DAY}T19:05+08:00").timestamp()
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, evening)
+    target = Path(first["path"])
+    original = target.read_bytes()
+    newer, _ = versioned_edition(
+        root, body=b"<html>Class A and newly ready Class B</html>"
+    )
+    second = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, evening + 3600)
+    assert second["path"].endswith(f"{DAY}-v2.html")
+    assert Path(second["path"]).read_bytes() == newer
+    assert target.read_bytes() == original
+    repeated = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, evening + 7200)
+    assert repeated["path"] == second["path"]
+    assert len(list(boundary.cloud.glob("*.html"))) == 2
+    assert boundary.wakes == []

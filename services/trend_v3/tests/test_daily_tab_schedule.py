@@ -7,7 +7,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from threading import Event
@@ -278,7 +278,7 @@ def test_previous_day_1600_opens_one_report_tab_and_sends_first_ui_action(host):
     assert "小时视觉观察" in first_action and "金融资产" in first_action
     assert "核对版次基准" in first_action
     assert all(term not in first_action for term in (
-        "paper_cli", "publish", "board-data API fallback",
+        "paper_cli", "board-data API fallback",
     ))
     assert list(host.root.glob("reports/*.html")) == []
 
@@ -324,7 +324,7 @@ def test_missing_overnight_tab_starts_once_at_next_whole_hour(
         assert f"小时视觉观察 {slot}。" in prompt
         assert "先读小时暂停状态" in prompt
         assert all(term not in prompt for term in (
-            "paper_cli", "publish", "board-data API fallback",
+            "paper_cli", "board-data API fallback",
         ))
     assert [terminal for terminal, _ in host.actions.events] == [
         "t1"
@@ -374,7 +374,20 @@ def test_uncertain_overnight_launch_does_not_create_replacement(host, uncertaint
     assert slot == {"slot": "2026-12-01T18:00+08:00"}
 
 def board(observed, updated, rows, *, complete=True, indicator="green"):
+    # This fixture models an independently verified continuous board-day rule.
+    # Equity/holiday cases below supply their own literal exchange calendars.
+    wall = datetime.fromisoformat(observed)
+    report_day = wall.date() + timedelta(days=int(wall.hour >= 16))
+    target = (report_day - timedelta(days=1)).isoformat()
     return {
+        "applicability": {
+            "targets": {"BOARD": target},
+            "target_evidence": {"BOARD": {
+                "state": "verified", "kind": "continuous",
+                "report_date": report_day.isoformat(), "basis_date": target,
+                "source": "fixture/independently-verified-board-day-rule",
+            }},
+        },
         "app": "趋势动物Pro", "page": "大类资产", "group": "金融资产",
         "page_timestamp": updated, "page_indicator": indicator,
         "observed_at": observed + "+08:00", "source": "fixture/visible-page",
@@ -387,7 +400,7 @@ def board(observed, updated, rows, *, complete=True, indicator="green"):
 def group(name, *, strength=80, indicator="green", data_date="2026-12-01", **extra):
     return dict(
         name=name, indicator=indicator, strength=strength, row_date=data_date,
-        source=f"fixture/{name}", **extra,
+        source=f"fixture/{name}", **({"market": "BOARD"} | extra),
     )
 
 
@@ -413,7 +426,7 @@ def test_hourly_board_version_triggers_scoped_member_check_without_history(host)
     assert host.skill("board", board(
         "2026-12-01T16:01:00", "2026-12-01T09:30:00+08:00",
         [group("美元", data_date="2026-11-30"),
-         group("英镑", data_date="2026-11-30", version="gbp-unchanged")],
+         group("英镑", data_date="2026-12-01", version="gbp-unchanged")],
     ))["candidates"] == []
     host.tick("2026-12-02T08:30:00")
     host.tick("2026-12-02T11:00:00")
@@ -889,3 +902,88 @@ def test_held_pass_independent_of_board_and_0800(host):
         assert "held-exit-targets" in prompt
         assert "独立于母榜阈值" in prompt
     assert len(host.actions.tabs) == 1
+
+
+def test_evening_formal_pass_selects_only_newly_ready_classes(host):
+    host.tick("2026-12-03T19:00:00")
+    applicability = {
+        "targets": {"CN": "2026-12-03", "HK": "2026-11-27"},
+        "target_evidence": {
+            "CN": {"state": "verified", "report_date": "2026-12-04",
+                   "basis_date": "2026-12-03", "kind": "equity",
+                   "sessions": ["2026-12-02", "2026-12-03"],
+                   "covered_through": "2026-12-03", "source": "fixture/CN-calendar"},
+            "HK": {"state": "verified", "report_date": "2026-12-04",
+                   "basis_date": "2026-12-03", "kind": "equity",
+                   "sessions": ["2026-11-27"], "covered_through": "2026-12-03",
+                   "source": "fixture/verified-holiday-calendar"},
+        },
+    }
+    rows = [
+        group("甲", version="a1", market="CN", data_date="2026-12-03"),
+        group("旧父类", version="b1", market="CN", data_date="2026-11-27",
+              member_data_date="2026-12-03"),
+        group("假日", version="h1", market="HK", data_date="2026-11-27"),
+        group("未知归属", version="u1", market=None, data_date="2026-12-03"),
+        group("美股", version="us1", market="US", data_date="2026-12-03"),
+    ]
+    observed = board("2026-12-03T19:01:00", "2026-12-03T17:30:00+08:00", rows)
+    observed["applicability"] = applicability
+    result = host.skill("board", observed)
+    assert result["publishable_classes"] == ["甲", "假日"]
+    assert result["candidates"] == []  # no comparison needed for first publication
+    assert "publish-report" in host.actions.events[-1][1]
+
+    host.tick("2026-12-03T20:00:00")
+    advanced = observed | {"observed_at": "2026-12-03T20:01:00+08:00",
+                           "page_timestamp": "2026-12-03T19:30:00+08:00",
+                           "rows": [row | {"version": row["version"] + "-new"}
+                                    for row in rows]}
+    result = host.skill("board", advanced)
+    assert result["publishable_classes"] == result["candidates"] == ["甲", "假日"]
+    assert host.skill("members", membership(
+        "旧父类", "2026-12-03T20:02:00",
+        [member("fresh-child", data_date="2026-12-03")],
+    ))["complete"] is False
+
+    # Old observation-only inputs remain readable, but cannot authorize actions.
+    host.tick("2026-12-03T21:00:00")
+    legacy = advanced | {"observed_at": "2026-12-03T21:01:00+08:00",
+                         "page_timestamp": "2026-12-03T20:30:00+08:00"}
+    legacy.pop("applicability")
+    result = host.skill("board", legacy)
+    assert result.get("publishable_classes", []) == result["candidates"] == []
+    assert len(result["classes"]) == len(rows)
+    host.tick("2026-12-03T22:00:00")
+    empty = board("2026-12-03T22:01:00", "2026-12-03T22:00:00+08:00", [])
+    assert host.skill("board", empty).get("publishable_classes", []) == []
+    host.tick("2026-12-03T23:00:00")
+    wrong_day = advanced | {
+        "observed_at": "2026-12-03T23:01:00+08:00",
+        "page_timestamp": "2026-12-03T22:30:00+08:00", "tail_seen": False,
+        "applicability": applicability | {"target_evidence": {
+            **applicability["target_evidence"],
+            "CN": applicability["target_evidence"]["CN"] | {
+                "report_date": "2026-12-03",
+            },
+        }},
+    }
+    partial = host.skill("board", wrong_day)
+    assert partial["status"] == "partial"
+    assert partial["publishable_classes"] == ["假日"]
+    assert partial["candidates"] == []
+
+
+def test_0830_continues_evening_report_or_falls_back(host):
+    host.tick("2026-12-01T16:00:00")
+    receipt = (host.config / "daily-state/2026-12-02.launch.json").read_bytes()
+    host.tick("2026-12-02T08:30:00")
+    prompt = host.actions.events[-1][1]
+    assert host.actions.events[-1][0] == "t1"
+    assert len(host.actions.tabs) == 1
+    assert (host.config / "daily-state/2026-12-02.launch.json").read_bytes() == receipt
+    assert "核对晨间更新" in prompt
+    assert "无新事实沿用已交付版" in prompt
+    assert "有新增或更正才发布下一版" in prompt
+    assert "无前版按 08:30" in prompt
+    assert "08:30 后观察的事实" in prompt
