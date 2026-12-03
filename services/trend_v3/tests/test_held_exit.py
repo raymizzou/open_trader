@@ -491,7 +491,7 @@ def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=F
     (line,) = plan["lines"]
     assert line["quantity"] == 100 and line["sellable"] is None
     if flat:
-        assert line["signal"] == "原右侧开仓、当期温度为平"
+        assert line["signal"] == "当期个股温度为平"
     assert invoke("scheduled-danger", "--handoff", token) == 0
     assert clock.at == opening
     assert [(row["trd_side"], row["qty"]) for row in sdk.writes] == [
@@ -534,7 +534,7 @@ def test_scheduled_danger_exit_never_approves_mixed_openings(
     capsys.readouterr()
     assert [(row["code"], row["trd_side"]) for row in sdk.writes] == [
         ("SH.699998", "BUY"),
-        *([("SH.699998", "SELL")] if tag != "右侧结束" else []),
+        ("SH.699998", "SELL"),
     ]
     assert call("cycle", plan["id"]) == 2
     capsys.readouterr()
@@ -609,7 +609,7 @@ def test_scheduled_danger_exit_requires_current_original_handoff(
         elif case == "old-token":
             token = "0" * 64
         if case in {"wrong-tab", "new-release", "calendar-tamper",
-                    "stale-receipt", "old-token"}:
+                    "stale-receipt", "old-token", "changed-rule"}:
             with pytest.raises(SystemExit, match="2"):
                 call("scheduled-danger", "--handoff", token)
         else:
@@ -648,7 +648,7 @@ def test_published_long_exit_through_original_tab(
         "exit-long",
         100,
     )
-    expected_labels = tags if tags is not None else ["原右侧开仓、当期温度为平"]
+    expected_labels = tags if tags is not None else ["当期个股温度为平"]
     assert all(tag in plan["display"] for tag in expected_labels)
     assert "平多" in plan["display"] and "开空" not in plan["display"]
     assert call("status") == 0
@@ -656,28 +656,16 @@ def test_published_long_exit_through_original_tab(
     assert call("cycle", plan["id"]) == 2
     assert len(sdk.writes) == 1
     capsys.readouterr()
-    if tags is None or "危险信号" in tags:
-        place_order = sdk.place_order
+    place_order = sdk.place_order
 
-        def place(**params):
-            status, rows = place_order(**params)
-            rows[0]["order_id"] = "synthetic-us-sell"
-            return status, rows
+    def place(**params):
+        status, rows = place_order(**params)
+        rows[0]["order_id"] = "synthetic-us-sell"
+        return status, rows
 
-        monkeypatch.setattr(sdk, "place_order", place)
-        command = ("scheduled-danger", "--handoff", token)
-        expected = [0, 0]
-    else:
-        assert call("scheduled-danger", "--handoff", token) == 0
-        assert len(sdk.writes) == 1
-        clock.at += timedelta(seconds=1)
-        tab_record(
-            tmp_path, "assistant", plan["display"], clock.at, phase="final_answer"
-        )
-        clock.at += timedelta(seconds=1)
-        tab_record(tmp_path, "user", "只确认第1项", clock.at)
-        command = ("approve", plan["id"])
-        expected = [0, 2]
+    monkeypatch.setattr(sdk, "place_order", place)
+    command = ("scheduled-danger", "--handoff", token)
+    expected = [0, 0]
     start = Barrier(2, timeout=5)
 
     def process():
@@ -831,7 +819,9 @@ def test_unverified_exit_skips_broker(
             recipient="other-tab" if case == "other-tab" else None,
         )
         result = call("approve", plan["id"])
-        assert result == (2 if case in {"other-tab", "wrong-approval"} else 0)
+        assert result == (
+            2 if case in {"other-tab", "wrong-approval", "changed-rule"} else 0
+        )
         capsys.readouterr()
     assert [order["trd_side"] for order in sdk.writes] == ["BUY"]
     assert not (root / "kelly-paper/paper-kelly.sqlite").exists()
@@ -872,8 +862,8 @@ def settle_stock_exit(
     plan = json.loads(capsys.readouterr().out)
     assert len(plan["lines"]) == 1
     if flat and not with_danger:
-        assert plan["lines"][0]["signal"] == "原右侧开仓、当期温度为平"
-        assert "原右侧开仓、当期温度为平" in plan["display"]
+        assert plan["lines"][0]["signal"] == "当期个股温度为平"
+        assert "当期个股温度为平" in plan["display"]
     place_order = sdk.place_order
 
     def place(**params):
@@ -1105,8 +1095,7 @@ def settle_stock_exit(
             ).fetchone()
             authorization = json.loads(authorization)
             expected = (
-                "trend-v3-held-stock-danger/v1" if with_danger
-                else "trend-v3-held-stock-flat/v1"
+                "trend-v3-held-stock-recorded/v1"
             )
             assert authorization["policy"] == expected
             assert authorization["proof"]["temperature"] == "平"
@@ -1127,7 +1116,7 @@ def settle_stock_exit(
     html = (root / "reports" / f"{DAY}.html").read_text()
     assert "亏损" in html and "-143" in html
     if flat and not with_danger:
-        assert "原右侧开仓、当期温度为平" in html
+        assert "当期个股温度为平" in html
         assert "paper-b" not in html
     if lose_ack:
         clock.at += timedelta(seconds=1)
@@ -1179,10 +1168,10 @@ def test_flat_right_side_long_schedules_one_exit_without_danger(
         plan = json.loads(capsys.readouterr().out)
         if phase == "closed":
             assert plan["lines"] == []
-            assert plan["held_exits"][0]["labels"] == ["原右侧开仓、当期温度为平"]
+            assert plan["held_exits"][0]["labels"] == ["当期个股温度为平"]
             assert call("scheduled-danger", "--handoff", token) == 0
         else:
-            assert plan["lines"][0]["signal"] == "原右侧开仓、当期温度为平"
+            assert plan["lines"][0]["signal"] == "当期个股温度为平"
             clock.at += timedelta(days=1)
             with pytest.raises(SystemExit, match="2"):
                 call("scheduled-danger", "--handoff", token)
@@ -1226,7 +1215,7 @@ def test_flat_exit_requires_verified_origin_and_current_instrument_temperature(
         "fabricated-label": {"temperature": "温"},
         "wrong-asset": {"instrument_type": "etf"},
     }.get(case, {}))
-    tags = ["原右侧开仓、当期温度为平"] if case == "fabricated-label" else []
+    tags = ["当期个股温度为平"] if case == "fabricated-label" else []
     token, _ = publish_exit_edition(
         tmp_path, root, live, clock.at, tags, delivery_host, monkeypatch,
         calendar_sdk=None if case == "missing-calendar" else sdk,
@@ -1239,7 +1228,7 @@ def test_flat_exit_requires_verified_origin_and_current_instrument_temperature(
     plan = json.loads(capsys.readouterr().out)
     edition = root / "reports/_evidence" / DAY
     if case in {"lost-origin", "changed-frame", "other-tab"}:
-        assert plan["lines"][0]["signal"] == "原右侧开仓、当期温度为平"
+        assert plan["lines"][0]["signal"] == "当期个股温度为平"
         if case == "other-tab":
             monkeypatch.setattr(
                 test_paper_entry, "NATIVE_SESSION",
@@ -1473,42 +1462,8 @@ def test_a_share_published_exit_through_original_tab(
         raise TimeoutError("synthetic lost acknowledgment")
 
     monkeypatch.setattr(sdk, "place_order", send)
-    if "危险信号" in tags:
-        assert call("scheduled-danger", "--handoff", token) == 0
-        capsys.readouterr()
-    else:
-        clock.at += timedelta(seconds=1)
-        tab_record(
-            tmp_path, "assistant", plan["display"], clock.at, phase="final_answer"
-        )
-        clock.at += timedelta(seconds=1)
-        tab_record(tmp_path, "user", "只确认第1项", clock.at)
-        with monkeypatch.context() as market_break:
-            market_break.setattr(
-                sdk,
-                "get_market_state",
-                lambda *, code_list: (
-                    0,
-                    [{"code": code_list[0], "market_state": "CLOSED"}],
-                ),
-            )
-            assert call("approve", plan["id"]) == 0
-        closed = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
-        assert any(
-            order["reason"] == "market_not_open"
-            for event in closed
-            for order in event.get("results", [])
-        )
-        assert len(sdk.writes) == 1
-        clock.at = clock.at.replace(hour=13, minute=1, second=0)
-        sdk.snapshot_time = f"{DAY} 13:01:00"
-        assert call("approve", plan["id"]) == 2
-        capsys.readouterr()
-        assert len(sdk.writes) == 1
-        clock.at += timedelta(seconds=1)
-        tab_record(tmp_path, "user", "只确认第1项", clock.at)
-        assert call("approve", plan["id"]) == 0
-        capsys.readouterr()
+    assert call("scheduled-danger", "--handoff", token) == 0
+    capsys.readouterr()
     assert [(row["trd_side"], row["qty"]) for row in sdk.writes] == [
         ("BUY", 100),
         ("SELL", 100),
@@ -1602,3 +1557,111 @@ def test_held_exit_sizes_the_entire_verified_retried_opening(
         ("BUY", 60),
         ("SELL", 100),
     ]
+
+
+def _current_exit_case(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    delivery_host,
+    reason,
+):
+    sdk = BridgeOpenD()
+    root, live, _, clock, call = open_stock(tmp_path, monkeypatch, capsys, cn_sdk=sdk)
+    place = sdk.place_order
+
+    def sell_order(**params):
+        status, rows = place(**params)
+        rows[0]["order_id"] = "synthetic-current-exit"
+        return status, rows
+
+    monkeypatch.setattr(sdk, "place_order", sell_order)
+    clock.at += timedelta(seconds=4)
+    use_calendar_response(sdk, monkeypatch)
+    token, _ = publish_exit_edition(
+        tmp_path,
+        root,
+        live,
+        clock.at,
+        (reason if isinstance(reason, list) else [] if reason == "平" else [reason]),
+        delivery_host,
+        monkeypatch,
+        calendar_sdk=sdk,
+        code="SH.699998",
+        market="CN",
+        instrument_id="exact-CN-699998.SH",
+        temperature="平" if reason == "平" or isinstance(reason, list) else "温",
+    )
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert len(plan["lines"]) == 1 and plan["lines"][0]["quantity"] == 100
+    for _ in range(2):
+        assert call("scheduled-danger", "--handoff", token) == 0
+        out = capsys.readouterr().out
+    assert [(row["trd_side"], row["qty"]) for row in sdk.writes] == [
+        ("BUY", 100),
+        ("SELL", 100),
+    ], out
+
+
+@pytest.mark.parametrize("reason", ["危险信号", "平", "右侧结束"])
+def test_each_verified_exit_reason_sells_once(
+    tmp_path, monkeypatch, capsys, delivery_host, reason
+):
+    _current_exit_case(tmp_path, monkeypatch, capsys, delivery_host, reason)
+
+
+def test_multiple_verified_exit_reasons_share_one_order(
+    tmp_path, monkeypatch, capsys, delivery_host
+):
+    _current_exit_case(
+        tmp_path, monkeypatch, capsys, delivery_host, ["危险信号", "右侧结束"]
+    )
+
+
+@pytest.mark.parametrize("reason", ["危险信号", "平", "右侧结束"])
+def test_recorded_policy_does_not_require_historical_right_side(reason):
+    # Policy-seam synthetic normalized origin, not a claim of an ordinary CLI BUY.
+    from trend_v3.paper_exit import RECORDED_POLICY, scheduled_policy
+
+    row = {
+        "market": "US",
+        "state": "due",
+        "quantity": "100",
+        "instrument_id": "synthetic-ordinary",
+        "origin": {"attempt": "verified-original"},
+        "recorded_policy": RECORDED_POLICY,
+        "proof": {"labels": [] if reason == "平" else [reason], "temperature": reason},
+    }
+    assert scheduled_policy(row) == RECORDED_POLICY
+    legacy = row | {"recorded_policy": None}
+    assert scheduled_policy(legacy) == (
+        "trend-v3-held-stock-danger/v1" if reason == "危险信号" else None
+    )
+
+
+def test_held_calendar_records_real_early_request_range():
+    from trend_v3.paper_calendar import acquire_calendar, verified_calendars
+
+    events = []
+    at = datetime.fromisoformat("2026-11-22T14:00:00+08:00")
+
+    def clock():
+        events.append("clock")
+        return at
+
+    def quote(operation, **query):
+        events.append("query")
+        assert operation == "request_trading_days"
+        assert query["end"] == "2026-11-22"
+        return [{"time": "2026-11-20", "trade_date_type": "WHOLE"}]
+
+    document = acquire_calendar(
+        SimpleNamespace(planning_quote=quote), DAY, "v01", RELEASE,
+        [{"code": "US.ABC", "market": "US"}], clock=clock,
+    )
+    assert events == ["clock", "query", "clock"]
+    assert document["receipts"][0]["end"] == "2026-11-22"
+    assert verified_calendars(
+        document, DAY, "v01", RELEASE, datetime.fromisoformat(DAY+"T08:30:00+08:00")
+    ) == {"US": None}
