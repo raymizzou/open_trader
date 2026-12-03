@@ -129,6 +129,32 @@ replacement. Same-name inventory and dispatch locks remain in force. Both the
 any access to the visible mini-program. A paused or unreadable state prevents
 nightly recovery. The official
 08:30 path, iCloud verification and paper handoff keep their distinct evidence.
+The original tab publishes through the same-release normal `publish-report`
+entry as soon as applicable verified facts are available after the previous
+16:00 opening. First publication does not require a second page version.
+Existing hourly wakes check fact changes and withdrawals. Repeated observations
+and clock-only changes reuse the current edition. At 08:30, check morning updates
+or use the existing first-report fallback. Preserve each edition's true cutoff,
+original observations and readable prior files.
+
+The existing `daily_host.py --boot` also discovers a generated next-day report
+after 16:00 from its trusted launch receipt. It reconciles today's and tomorrow's
+files under separate day locks and retains pending uploads. It creates no report
+or additional polling job. Evening and midnight synchronization cannot send a
+paper planning handoff before the report day's 08:30 window. A fresh upload
+receipt does not change the report's paper authority. The host also checks the
+frozen report cutoff. Editions frozen before the report day's 08:30 window stay
+delivery-only after a later upload; a duplicate does not create a morning edition.
+Verified legacy reports with no cutoff field retain their original route, while
+an invalid present cutoff fails closed. Default boot keeps today's top-level
+result and return codes (0 uploaded, 2 pending, 1 host error). A discovered
+next-day result is listed separately in `additional_deliveries`.
+
+Hourly board inputs carry proven row markets and optional `applicability` using
+the daily collection's verified calendar target contract. Only a row matching
+its independently verified market target can authorize publication or drilling.
+Missing scope leaves observation diagnostics readable but returns no actions.
+Holiday values follow their actual covered exchange calendar.
 A host notice cannot supply fee or paper approval. In the original tab use an
 explicit named reply when ordinary intervening conversation has interrupted the
 standalone card's immediate bare-reply offer.

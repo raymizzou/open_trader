@@ -183,7 +183,11 @@ def hourly_prompt(home, day, launch, at, *, opening=False):
         f"小时视觉观察 {at.isoformat(timespec='minutes')}。"
         "先读小时暂停状态。仅在允许时按同版日报技能的「小时视觉观察」，"
         "读官方微信趋势动物Pro 的金融资产母榜，"
-        "核对版次基准。只做本轮视觉观察。08:30 等主机正式日报指令。\n"
+        "核对版次基准并核对本轮可刊用事实。"
+        "按同版 Skill 在 board 前接入已核实的市场归属与报告日 "
+        "applicability targets/target_evidence；只用已有授权原件，夜间不新增 API。"
+        "只有程序返回的 publishable_classes 可触发首版，"
+        "candidates 才能下钻；旧绿点、较新子项或未知归属不能代替父类适用日。\n"
         f"小时命令: {command}\n"
         "先在此命令后加 status；有暂停则停手。可读时加 board 和本轮画面 JSON。"
         "只下钻返回的类，"
@@ -192,11 +196,21 @@ def hourly_prompt(home, day, launch, at, *, opening=False):
         "generate.py held-exit-targets；独立于母榜阈值、类更新与 08:00；"
         "无持仓跳过，只补未解决标的，"
         "复用同版已核实原件；旧日期仍 pending，登录暂停则停手。"
-        "正常结束不发可见日报。"
+        "本轮已有可核实且适用报告日的事实时，立即按同版 Skill 的正常 "
+        "generate.py publish-report 正式入口发布完整日报。首次发布不等第二个页面版次；"
+        "缺少成分或日历只在受影响项待核。后续仅实质事实或有效性变化出新版本，"
+        "重复观察、采集时刻变化和重启沿用原版。保留未被推翻事实的原件和观察时间。"
+        "本版截至采用本轮真实截至，不以页面更新时间替代。"
+        "按实际原 tab 启动时间 closeout。"
+        "只有时间标签而无可刊用事实时不发布，等下一轮。"
+        "夜间仅本轮已授权视觉来源，零 API、零核价，不修改收藏。"
+        "日报发布不授予模拟规划或订单权限，禁止夜间启动模拟规划或订单。"
+        "08:30 在同一原 tab 核对晨间更新，无变化复用旧版，无前版按晨报兜底。"
     )
 
 
-def formal_prompt(home, day, launch, launched_at, report, reuse_identity, proof):
+def formal_prompt(home, day, launch, launched_at, report, reuse_identity, proof,
+                  *, original_launched_at=None):
     sop = home / ".config/trend-animals/daily-report-sop.md"
     prompt = (
         f"Read {sop} and {SERVICE_ROOT}/.agents/skills/trend-v3-daily-"
@@ -226,8 +240,11 @@ def formal_prompt(home, day, launch, launched_at, report, reuse_identity, proof)
         "Start at 08:30 Asia/Taipei every calendar day, including weekends. "
         "If a current verified skill-generated report for this date "
         "already exists, "
-        "reuse it without opening WeChat, fetching data or regenerating it; "
-        "only the authorized iCloud copy may need recovery. "
+        "核对晨间更新；无新事实沿用已交付版，有新增或更正才发布下一版。"
+        "无前版按 08:30 截至出完整首版并保留缺项。"
+        "08:30 后观察的事实只能进入真实截至更晚的修订。"
+        "复用未经推翻事实的原件与观察时间，仅时间变化不出新版本。"
+        "若同步未完成，只恢复该冻结版交付。"
         "When fresh board data are needed, check the applicable permission "
         "and use Computer Use in official WeChat to first "
         "read a visible 趋势动物Pro mini-program page. If the main WeChat "
@@ -326,7 +343,7 @@ def formal_prompt(home, day, launch, launched_at, report, reuse_identity, proof)
         "--launch",
         launch,
         "--launched-at",
-        launched_at,
+        original_launched_at or launched_at,
         "--state",
         str(evidence / "daily-completion.json"),
         "--proof",
@@ -747,6 +764,9 @@ def scheduled(home, now):
                 home, day, launch["launch"], at.isoformat(),
                 root / "reports" / f"{day}.html",
                 verified_reuse_identity(root, day), launch.get("cloud_identity"),
+                original_launched_at=datetime.fromtimestamp(
+                    launch["created_ms"] / 1000, TAIPEI,
+                ).isoformat(),
             )
         else:
             if visual_pause:

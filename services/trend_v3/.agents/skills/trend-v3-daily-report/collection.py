@@ -1413,6 +1413,9 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
     observed_at = confirmation_time(proof.get("observed_at"))
     if not observed_by(launched_at, observed_at) or (
         cutoff is not None and not observed_by(observed_at, cutoff)
+    ) or (
+        datetime.fromisoformat(observed_at).astimezone(TAIPEI)
+        >= datetime.fromisoformat(day + "T16:00:00").replace(tzinfo=TAIPEI)
     ):
         return {"status": "workflow_failed", "reason": "observation_outside_launch"}
     if proof.get("attempted") is not True:
@@ -1521,8 +1524,12 @@ def closeout(args):
         not valid_date(args.day)
         or not re.fullmatch(r"[a-f0-9]{32}", args.launch or "")
         or not launched_at
-        or datetime.fromisoformat(launched_at).astimezone(TAIPEI).date().isoformat()
-        < args.day
+        or not (
+            datetime.fromisoformat(args.day + "T16:00:00").replace(tzinfo=TAIPEI)
+            - timedelta(days=1)
+            <= datetime.fromisoformat(launched_at).astimezone(TAIPEI)
+            < datetime.fromisoformat(args.day + "T16:00:00").replace(tzinfo=TAIPEI)
+        )
         or args.state is None
     ):
         raise ValueError(

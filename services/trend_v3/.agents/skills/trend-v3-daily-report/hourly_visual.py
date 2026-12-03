@@ -10,7 +10,14 @@ from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from collection import board_text, save, state_lock, strength_value, valid_date
+from collection import (
+    board_text,
+    save,
+    state_lock,
+    strength_value,
+    valid_date,
+    validate_targets,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 from trend_v3.paper_authority import read_json, scheduled_launch  # noqa: E402
@@ -86,6 +93,31 @@ def full_board_rows(board):
     return []
 
 
+def applicable_class(board, row, report_day, observed):
+    """Use the original-day verified calendar for this row's proven market.
+
+    Page clocks, green dots and newer child quotes cannot supply a parent day.
+    Observation-only legacy payloads remain readable but authorize no actions.
+    """
+    market = row.get("market")
+    scope = board.get("applicability")
+    if not board_text(market) or not isinstance(scope, dict):
+        return False
+    try:
+        target = scope.get("targets", {}).get(market)
+        proof = scope.get("target_evidence", {}).get(market)
+        validate_targets(report_day, {
+            "targets": {market: target}, "target_evidence": {market: proof},
+        }, require_proof=(market,))
+        if isinstance(proof, dict) and "observed_at" in proof:
+            at = instant(proof["observed_at"])
+            if at is None or at > observed:
+                return False
+        return target is not None and valid_date(row.get("row_date")) == target
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def board_observation(state, args, board, observed):
     empty = {"candidates": []}
     if not visual_scope(board):
@@ -103,6 +135,22 @@ def board_observation(state, args, board, observed):
     previous = state.get("page_timestamp")
     if previous and current < previous:
         return empty | {"status": "older_version"}
+    # Publication of independently verified parent facts does not need a second
+    # page version, complete members, or a fully read board. Formal projection
+    # still validates each field's source and applicable calendar separately.
+    raw_rows = board.get("rows", [])
+    raw_rows = raw_rows if isinstance(raw_rows, list) else []
+    names = [row.get("name") for row in raw_rows if isinstance(row, dict)]
+    publishable = [
+        row["name"] for row in raw_rows if isinstance(row, dict)
+        and board_text(row.get("name")) and names.count(row["name"]) == 1
+        and board_text(row.get("source"))
+        and strength_value(row.get("strength")) is not None
+        and update_status(row.get("indicator"), today) == "updated"
+        and applicable_class(board, row, args.day, observed)
+        and row["row_date"] <= updated.date().isoformat()
+    ]
+    empty["publishable_classes"] = publishable
     rows = full_board_rows(board)
     if not rows:
         return empty | {"status": "partial"}
@@ -140,7 +188,8 @@ def board_observation(state, args, board, observed):
         version = row.get("version")
         if not (board_text(version) and board_text(row.get("source"))):
             version = None
-        if version is not None and row.get("indicator") == "green":
+        applicable = applicable_class(board, row, args.day, observed)
+        if version is not None and row.get("indicator") == "green" and applicable:
             state["class_versions"][name] = version
         previous_class = state["prior_classes"].get(name)
         # An opaque class version and the page clock belong to distinct domains.
@@ -149,6 +198,7 @@ def board_observation(state, args, board, observed):
         strength = strength_value(row.get("strength"))
         if (
             state["advanced"]
+            and applicable
             and strength is not None
             and (Decimal(strength) >= 80 or Decimal(strength) < 20)
             and update == "updated"
