@@ -39,7 +39,8 @@ from trend_v3.paper_futu import FutuPaperBroker
 delivery_host = test_paper_entry.delivery_host
 
 
-def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None):
+def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
+               shares=100, entry_price="20"):
     release_dir = home / ".config/trend-animals/skill-releases" / RELEASE
     release_dir.mkdir(parents=True)
     discipline = release_dir / "纪律.md"
@@ -60,7 +61,7 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None):
     clock, call = tab_cli(home, monkeypatch, sdk, live, start=now)
     plan = json.loads(capsys.readouterr().out)
     assert [(row["code"], row["quantity"]) for row in plan["lines"]] == [
-        (code, 100),
+        (code, shares),
     ]
     clock.at += timedelta(seconds=1)
     tab_record(home, "assistant", plan["display"], clock.at, phase="final_answer")
@@ -76,8 +77,8 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None):
             **opening,
             "order_id": "paper-a",
             "order_status": "FILLED_ALL",
-            "dealt_qty": 100,
-            "dealt_avg_price": "20",
+            "dealt_qty": shares,
+            "dealt_avg_price": entry_price,
         }
     ]
     sdk.positions = [
@@ -85,11 +86,11 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None):
             "acc_id": 42,
             "code": code,
             "currency": currency,
-            "qty": 100,
-            "can_sell_qty": 100,
+            "qty": shares,
+            "can_sell_qty": shares,
             "market_val": "2100",
             "nominal_price": "21",
-            "cost_price": "20",
+            "cost_price": entry_price,
             "cost_price_valid": True,
         }
     ]
@@ -117,14 +118,14 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None):
                 "order_id": "paper-retry",
                 "order_status": "FILLED_ALL",
                 "dealt_qty": 60,
-                "dealt_avg_price": "20",
+                "dealt_avg_price": entry_price,
             }
         )
         sdk.positions[0].update(qty=100, can_sell_qty=100, market_val="2100")
     clock.at += timedelta(seconds=1)
     assert call("reconcile", plan["id"]) == 0
     (receipt,) = json.loads(capsys.readouterr().out)["results"]
-    assert (receipt["state"], receipt["filled"]) == ("filled", 100)
+    assert (receipt["state"], receipt["filled"]) == ("filled", shares)
     return root, live, sdk, clock, call
 
 
@@ -152,6 +153,7 @@ def publish_exit_edition(
     revision="v03",
     boundary=None,
     conflicts=False,
+    legacy_origin=False,
     **changes,
 ):
     if boundary is None:
@@ -276,6 +278,14 @@ def publish_exit_edition(
     (edition / "selection-evidence.json").unlink()
     (edition / "report-verification.json").unlink()
     binding = paper_report.prepare_report_evidence(root, DAY, revision, RELEASE)
+    if legacy_origin:
+        selection = json.loads((edition / "selection-evidence.json").read_bytes())
+        for row in selection["held_exits"]["rows"]:
+            row.get("origin", {}).pop("opened_at", None)
+        private_input(edition, "selection-evidence.json", selection)
+        binding["selection_sha256"] = sha256(
+            (edition / "selection-evidence.json").read_bytes()
+        ).hexdigest()
     private_input(
         edition,
         "report-verification.json",
@@ -1076,7 +1086,7 @@ def settle_stock_exit(
         ).fetchall() == [(buy["remark"], sell["remark"], "v3.3", RELEASE)]
     resolved = report_kelly(root, evidence / DAY / "v03", report, clock.at)
     assert resolved["complete_samples"] == 1
-    assert resolved["metrics"]["Verified board group"][:4] == (1, 1, "0.00%", "-7.15%")
+    assert resolved["metrics"]["Verified board group"][:4] == (1, 1, "0.00%", "-7.00%")
     assert (
         resolved["metrics"]["Unrelated class"] == earlier["metrics"]["Unrelated class"]
     )
@@ -1363,15 +1373,15 @@ def test_next_daily_report_keeps_settled_group_and_discipline(
     assert not (projection.parent / "held-exit-observations.json").exists()
     assert paper_report.refresh_report(root, report_day, release, before)
     older = paper_report.verified_display(root, info)
-    assert b"US.ABC" not in older and b"-143" not in older
+    assert older.count(b"-140 USD") == 1 and b"-143" not in older
 
     after = later + timedelta(seconds=1)
     assert paper_report.refresh_report(root, report_day, release, after)
     display = paper_report.verified_display(root, info)
     assert display == reader.read_bytes()
-    assert display.count(b"-143 USD") == 1
+    assert display.count(b"-140 USD") == 1
     assert "纪律 v3.3" in display.decode()
-    assert b"<td>1</td><td>1</td><td>0.00%</td><td>-7.15%</td>" in display
+    assert b"<td>1</td><td>1</td><td>0.00%</td><td>-7.00%</td>" in display
     assert b"<td>0</td><td>0</td>" in display
     assert display == paper_report.verified_display(root, info)
     assert (
@@ -1384,8 +1394,8 @@ def test_next_daily_report_keeps_settled_group_and_discipline(
     _, _, different = later_edition(tmp_path, root, other, "5" * 40, "v8.0")
     assert paper_report.refresh_report(root, different["report_date"], "5" * 40, other)
     separate = paper_report.verified_display(root, different)
-    assert b"<td>1</td><td>1</td><td>0.00%</td><td>-7.15%</td>" not in separate
-    assert "纪律 v3.3" in separate.decode() and separate.count(b"-143 USD") == 1
+    assert b"<td>1</td><td>1</td><td>0.00%</td><td>-7.00%</td>" not in separate
+    assert "纪律 v3.3" in separate.decode() and separate.count(b"-140 USD") == 1
 
     unknown_at = later + timedelta(days=2)
     path, _, unknown = later_edition(tmp_path, root, unknown_at, "6" * 40, None)
@@ -1393,7 +1403,7 @@ def test_next_daily_report_keeps_settled_group_and_discipline(
     manifest = paper_report.refresh_report(root, unknown_day, "6" * 40, unknown_at)
     assert manifest
     checked = paper_report.verified_display(root, unknown)
-    assert "平多统计纪律" not in checked.decode() and checked.count(b"-143 USD") == 1
+    assert "平多统计纪律" not in checked.decode() and checked.count(b"-140 USD") == 1
     unknown_report = frozen_report(root, unknown_day, "v01", "6" * 40)
     unknown_stats = report_kelly(root, path.parent, unknown_report, unknown_at)
     assert unknown_stats["complete_samples"] is None
@@ -1665,3 +1675,159 @@ def test_held_calendar_records_real_early_request_range():
     assert verified_calendars(
         document, DAY, "v01", RELEASE, datetime.fromisoformat(DAY+"T08:30:00+08:00")
     ) == {"US": None}
+
+
+@pytest.mark.parametrize("case", [
+    "loss", "win", "breakeven", "partial", "unknown", "origin", "retry",
+])
+def test_flat_round_counts_gross_without_deals_or_fees(
+    tmp_path, monkeypatch, capsys, delivery_host, case,
+):
+    sdk = BridgeOpenD()
+    funds = sdk.accinfo_query
+
+    def account(**params):
+        status, rows = funds(**params)
+        rows[0]["total_assets"] = "100000" if case == "retry" else "400000"
+        return status, rows
+
+    monkeypatch.setattr(sdk, "accinfo_query", account)
+    root, live, sdk, clock, call = open_stock(
+        tmp_path, monkeypatch, capsys, cn_sdk=None if case == "retry" else sdk,
+        shares=100 if case == "retry" else 400,
+        entry_price="20" if case == "retry" else "43.69", retry_opening=case == "retry",
+    )
+    place = sdk.place_order
+
+    def sell_order(**params):
+        status, rows = place(**params)
+        rows[0]["order_id"] = "paper-b"
+        return status, rows
+
+    monkeypatch.setattr(sdk, "place_order", sell_order)
+    clock.at += timedelta(seconds=4)
+    use_calendar_response(sdk, monkeypatch)
+    token, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, [], delivery_host, monkeypatch,
+        calendar_sdk=sdk, code="US.ABC" if case == "retry" else "SH.699998",
+        market="US" if case == "retry" else "CN",
+        instrument_id="exact-US-ABC" if case == "retry" else "exact-CN-699998.SH",
+        temperature="平", legacy_origin=True,
+    )
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert call("scheduled-danger", "--handoff", token) == 0
+    capsys.readouterr()
+    buy, sell = sdk.writes[0], sdk.writes[-1]
+    evidence = root / "reports/_evidence"
+    with closing(sqlite3.connect(evidence / ".paper-entry/state.sqlite3")) as db:
+        (body,) = db.execute(
+            "SELECT body FROM plans WHERE id=?", (plan["id"],),
+        ).fetchone()
+        assert "opened_at" not in json.loads(body)["lines"][0]["origin"]
+    report = frozen_report(root, DAY, "v03", RELEASE)
+    before = clock.at
+    clock.at += timedelta(seconds=1)
+    price = {"win": "44.69", "breakeven": "43.69", "retry": "18.6"}.get(case, "42.41")
+    sdk.history.append(sell | {
+        "order_id": "paper-b",
+        "order_status": "FILLED_PART" if case == "partial" else "FILLED_ALL",
+        "dealt_qty": 200 if case == "partial" else 100 if case == "retry" else 400,
+        "dealt_avg_price": price,
+    })
+    if case == "partial":
+        sdk.positions = [sdk.positions[0] | {"qty": 200, "can_sell_qty": 200}]
+    if case != "unknown":
+        assert call("reconcile", plan["id"]) == 0
+        capsys.readouterr()
+    filled_at = clock.at
+    clock.at += timedelta(seconds=1)
+    if case != "partial":
+        sdk.positions = []
+    if case != "unknown":
+        assert call("reconcile", plan["id"]) == 0
+        capsys.readouterr()
+    unflattened = report_kelly(root, evidence / DAY / "v03", report, filled_at)
+    assert unflattened["metrics"]["Verified board group"][:2] == (0, 0)
+    if case == "origin":
+        database = evidence / ".paper-entry/state.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute(
+                "UPDATE attempts SET filled_notional='17477' WHERE token=?",
+                (buy["remark"],),
+            )
+    assert not (root / "kelly-paper/paper-kelly.sqlite").exists()
+    earlier = report_kelly(root, evidence / DAY / "v03", report, before)
+    assert earlier["metrics"].get("Verified board group", (0, 0))[:2] == (0, 0)
+    stats = report_kelly(root, evidence / DAY / "v03", report, clock.at)
+    expected = {
+        "retry": (1, 1, "0.00%", "-7.00%", "—", "—"),
+        "loss": (1, 1, "0.00%", "-2.93%", "—", "—"),
+        "win": (1, 1, "100.00%", "2.29%", "—", "—"),
+        "breakeven": (1, 1, "0.00%", "0.00%", "—", "—"),
+    }.get(case, (0, 0, "—", "—", "—", "—"))
+    assert stats["metrics"]["Verified board group"] == expected
+    assert stats["metrics"]["Unrelated class"] == (0, 0, "—", "—", "—", "—")
+    assert len(sdk.writes) == (3 if case == "retry" else 2)
+
+
+def test_gross_round_once_across_reports_and_fee_import(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    root, at = settle_stock_exit(
+        tmp_path, monkeypatch, capsys, delivery_host, fee_delay=4,
+    )
+    evidence = root / "reports/_evidence" / DAY / "v03"
+    info = json.loads((evidence / "report-verification.json").read_text())
+    manifest = json.loads((evidence / "paper-display.json").read_text())
+    display = paper_report.verified_display(root, info)
+    report = frozen_report(root, DAY, "v03", RELEASE)
+    # The saved flat proof predates the later fee import by four hours.
+    before_fee = at - timedelta(hours=2)
+    stats = report_kelly(root, evidence, report, before_fee)
+    expected = (1, 1, "0.00%", "-7.00%", "—", "—")
+    assert stats["metrics"]["Verified board group"] == expected
+    assert paper_report.refresh_report(root, DAY, RELEASE, at + timedelta(seconds=1))
+    assert paper_report.verified_display(root, info) == display
+    assert paper_report.verified_display(root, info, manifest=manifest) == display
+    next_day = at + timedelta(days=1)
+    projection, reader, later = later_edition(
+        tmp_path, root, next_day, "4" * 40, "v3.3",
+    )
+    assert paper_report.refresh_report(root, later["report_date"], "4" * 40, next_day)
+    checked = paper_report.verified_display(root, later)
+    assert checked == reader.read_bytes()
+    assert "费前" in checked.decode()
+    assert checked.count(b"-140 USD") == 1
+    assert b"<td>1</td><td>1</td><td>0.00%</td><td>-7.00%</td>" in checked
+    later_source = frozen_report(root, later["report_date"], "v01", "4" * 40)
+    legacy = paper_report.display_bytes(
+        (projection.parent / "reader-original.html").read_bytes(), None,
+        later["report_date"], "v01", with_kelly=True,
+        kelly=report_kelly(
+            root, projection.parent, later_source, next_day, gross=False,
+        ),
+        presentation="kelly-table-v3",
+    )
+    legacy_manifest = json.loads(
+        (projection.parent / "paper-display.json").read_text()
+    ) | {
+        "presentation": "kelly-table-v3", "display_sha256": sha256(legacy).hexdigest(),
+    }
+    assert b"-143 USD" in legacy and b"-7.15%" in legacy
+    assert (
+        paper_report.verified_display(root, later, manifest=legacy_manifest) == legacy
+    )
+    assert offline_verified_reader(
+        projection, later["report_date"], "v01", later["projection_sha256"],
+    ) == checked
+    other_day = at + timedelta(days=2)
+    _, _, other = later_edition(tmp_path, root, other_day, "5" * 40, "v8.0")
+    assert paper_report.refresh_report(root, other["report_date"], "5" * 40, other_day)
+    other_report = frozen_report(root, other["report_date"], "v01", "5" * 40)
+    separate = report_kelly(root, projection.parent, other_report, other_day)
+    assert separate["metrics"]["Verified board group"] == (0, 0, "—", "—", "—", "—")
+    cohort = separate["held_exit_cohorts"]["Verified board group"][0]
+    assert cohort["metrics"] == expected
+    with closing(sqlite3.connect(root / "kelly-paper/paper-kelly.sqlite")) as db:
+        assert db.execute("SELECT net_pnl FROM rounds").fetchall() == [("-143",)]

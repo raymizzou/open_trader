@@ -3215,7 +3215,7 @@ def test_verified_historical_reader_uses_current_kelly_table(
 
     result = refresh_report(root, report_day, RELEASE, refresh_at)
     assert result["kelly"] is True
-    assert result["presentation"] == "kelly-table-v3"
+    assert result["presentation"] == "kelly-table-v4"
     updated = reader.read_bytes()
     assert refresh_report(root, report_day, RELEASE, refresh_at) == result
     assert updated == reader.read_bytes() == verified_display(root, info)

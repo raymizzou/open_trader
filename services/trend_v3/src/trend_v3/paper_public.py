@@ -198,7 +198,10 @@ _KELLY_STYLE_V3 = _KELLY_STYLE_OPEN + """\
 @media(max-width:600px){#kelly .kelly-order-detail{
   max-inline-size:calc(100vw - 60px);margin-inline-start:1.25rem}}
 </style>"""
-KELLY_TABLE_STYLES = {1: _KELLY_STYLE_V1, 2: _KELLY_STYLE_V2, 3: _KELLY_STYLE_V3}
+KELLY_TABLE_STYLES = {
+    1: _KELLY_STYLE_V1, 2: _KELLY_STYLE_V2,
+    3: _KELLY_STYLE_V3, 4: _KELLY_STYLE_V3,
+}
 KELLY_COLUMNS = (
     "资产大类", "确认轮次", "有效收益", "胜率", "平均收益率", "盈亏比", "Kelly",
 )
@@ -206,6 +209,11 @@ KELLY_NOTE = (
     '确认轮次含零收益；有效收益须有正且已知的收益基数。'
     '盈亏比为正收益率均值与负收益率绝对值均值之比；Kelly 仅用有效且非零收益。'
     '单边或无样本显示 —。部分平仓及费用未确认轮次不计入统计。'
+)
+
+GROSS_KELLY_NOTE = KELLY_NOTE.replace(
+    "部分平仓及费用未确认轮次不计入统计。",
+    "平多轮次按费前成交金额统计；部分平仓不计入。其他样本须确认费用。",
 )
 
 
@@ -274,7 +282,8 @@ def _kelly_held_exit_detail(cohorts):
     for cohort in cohorts:
         parts.append(
             '<p class="kelly-detail-label">纪律 '
-            f'{escape(cohort["discipline"])} · 已结算平多</p>'
+            f'{escape(cohort["discipline"])} · '
+            f'{"费前平多" if cohort.get("basis") == "gross" else "已结算平多"}</p>'
         )
         stats = " · ".join(
             f"{column} {value}"
@@ -282,12 +291,13 @@ def _kelly_held_exit_detail(cohorts):
         )
         parts.append(f'<p class="kelly-order-facts">{escape(stats)}</p>')
         for trade in cohort["trades"]:
-            result = holding_number(trade["net_pnl"])
+            pnl = trade.get("gross_pnl", trade.get("net_pnl"))
+            result = holding_number(pnl)
             if result is None:
                 continue
             outcome = "持平" if result == 0 else "盈利" if result > 0 else "亏损"
             detail = (
-                f'{trade["code"]} · {outcome} {trade["net_pnl"]} {trade["currency"]}'
+                f'{trade["code"]} · {outcome} {pnl} {trade["currency"]}'
                 f' · 平仓 {trade["closed_at"]}'
                 f' · 来源 {trade["date"]} {trade["revision"]}'
             )
@@ -314,7 +324,7 @@ def _kelly_group_rows(index, group, metrics, trades, cohorts):
     )
 
 
-def render_kelly(kelly, report_day, revision, *, table_version=3):
+def render_kelly(kelly, report_day, revision, *, table_version=4):
     if not _kelly_matches(kelly, report_day, revision):
         return KELLY_PLACEHOLDER
     label = f"模拟盘 · 日报 {report_day} {revision}"
@@ -322,7 +332,7 @@ def render_kelly(kelly, report_day, revision, *, table_version=3):
     board = " ".join(dict.fromkeys(filter(None, (board_date, board_version))))
     if board:
         label += f" · 母榜 {board}"
-    if table_version == 3 and (rule := kelly.get("held_exit_discipline")):
+    if table_version >= 3 and (rule := kelly.get("held_exit_discipline")):
         label += f" · 平多统计纪律 {rule}"
     trades = _kelly_trades(kelly)
     parts = [
@@ -339,7 +349,7 @@ def render_kelly(kelly, report_day, revision, *, table_version=3):
         values = kelly.get("metrics", {}).get(group, ("—",) * 6)
         metrics = "".join(f"<td>{escape(str(value))}</td>" for value in values)
         orders = trades.get(group, [])
-        if table_version == 3:
+        if table_version >= 3:
             cohorts = kelly.get("held_exit_cohorts", {}).get(group, [])
             parts.append(_kelly_group_rows(index, group, metrics, orders, cohorts))
             continue
@@ -354,7 +364,10 @@ def render_kelly(kelly, report_day, revision, *, table_version=3):
         ))
     if table_version < 3:
         parts.append("</tbody>")
-    parts.append(f'</table></div><p class="kelly-note">{KELLY_NOTE}</p>')
+    note = KELLY_NOTE
+    if table_version >= 4:
+        note = GROSS_KELLY_NOTE
+    parts.append(f'</table></div><p class="kelly-note">{note}</p>')
     return "".join(parts)
 
 
