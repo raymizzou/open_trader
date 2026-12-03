@@ -3,6 +3,7 @@
 import os
 import re
 import stat
+from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 
@@ -397,8 +398,8 @@ def right_side_opening(report, line, group, evidence):
         return False
 
 
-def retained_right_side(root, row, cutoff, *, recorded=False):
-    """Recheck immutable opening evidence independently of later exit attempts."""
+def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
+    """Recheck the opening, borrowing a caller-owned validated execution snapshot."""
     from .kelly_paper_source import (
         authorized_attempt,
         frozen_report,
@@ -419,7 +420,11 @@ def retained_right_side(root, row, cutoff, *, recorded=False):
             or discipline_for_release(discipline["release"]) != discipline
         ):
             return False
-        with read_execution(evidence / ".paper-entry/state.sqlite3") as (db, schema):
+        reader = (
+            nullcontext(execution) if execution is not None
+            else read_execution(evidence / ".paper-entry/state.sqlite3")
+        )
+        with reader as (db, schema):
             snapshot = report_execution(db, schema, report)
         first, line, scope, _ = authorized_attempt(origin["attempt"], snapshot)
         if (
@@ -574,7 +579,8 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
     }
 
 
-def retained_exits(report, selection, info, directory):
+def retained_exits(report, selection, info, directory, *, execution=None):
+    """Validate frozen exits; an existing execution snapshot remains caller-owned."""
     document = selection.get("held_exits")
     if document is None:
         return []
@@ -624,14 +630,17 @@ def retained_exits(report, selection, info, directory):
                 row.get("recorded_policy") != RECORDED_POLICY
                 or key in unverified
                 or not retained_right_side(
-                    directory.parents[3], row, cutoff, recorded=True
+                    directory.parents[3], row, cutoff, recorded=True,
+                    execution=execution,
                 )
             ):
                 row = row | {"state": "pending"}
         elif row.get("flat_exit"):
             if (
                 not captured or key not in candidates
-                or not retained_right_side(directory.parents[3], row, cutoff)
+                or not retained_right_side(
+                    directory.parents[3], row, cutoff, execution=execution,
+                )
             ):
                 row = {key: value for key, value in row.items() if key != "flat_exit"}
                 if not row["proof"]["labels"]:

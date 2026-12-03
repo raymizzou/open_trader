@@ -15,6 +15,7 @@ from io import StringIO
 from pathlib import Path
 from shutil import copytree
 from threading import Barrier, Event, get_ident
+from time import monotonic
 from types import SimpleNamespace
 
 import pytest
@@ -110,6 +111,35 @@ def test_revised_reader_keeps_completed_exit_before_and_after_plan(
         f"{code} · 已平仓 · 当期个股温度为平 · 卖出 100 股 · 剩余 0 股"
         f" · 平仓日期 {DAY}"
     )
+    source = frozen_report(root, DAY, "v04", RELEASE)
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    connect, snapshots = sqlite3.connect, []
+
+    class FrozenRead(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            result = super().execute(sql, *args, **kwargs)
+            if (sql == "SELECT * FROM position_history"
+                or sql.startswith("SELECT attempts.token, attempts.item, plans.body")):
+                snapshots.append((self, self.in_transaction))
+            return result
+
+    def observe_frozen(path, *args, **kwargs):
+        if str(path).split("?", 1)[0] in {str(database), database.as_uri()}:
+            kwargs["factory"] = FrozenRead
+        return connect(path, *args, **kwargs)
+
+    # v04 has no matching current plan yet. Observe the real holdings and
+    # completion reads at SQLite's boundary, preserving the business result.
+    with monkeypatch.context() as observation:
+        observation.setattr(sqlite3, "connect", observe_frozen)
+        frozen = paper_report.stored_status(
+            root, DAY, clock.at, info, selection=source.selection,
+        )
+    assert frozen["holdings"]["verified_flat"]
+    assert frozen["held_exits"][0]["state"] == "filled"
+    assert len(snapshots) >= 2
+    assert all(in_transaction for _, in_transaction in snapshots), snapshots
+    assert len({id(connection) for connection, _ in snapshots}) == 1, snapshots
     for planned in (False, True):
         if planned:
             assert call("plan", "--handoff", revised) == 0
@@ -859,6 +889,135 @@ def test_published_long_exit_through_original_tab(
     assert sell["trd_env"] == "SIMULATE" and sell["code"] == "US.ABC"
     assert call("approve", plan["id"]) == 2
     assert sdk.writes == [buy, sell]
+
+
+def test_concurrent_scheduled_exit_refresh_finishes_during_reconcile_commit(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    """An authenticated reader must finish while reconciliation awaits its snapshot."""
+    root, live, sdk, clock, call = open_stock(tmp_path, monkeypatch, capsys)
+    clock.at += timedelta(seconds=4)
+    token, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, ["危险信号"], delivery_host, monkeypatch,
+    )
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+
+    def lose_receipt(**params):
+        sdk.writes.append(params)
+        raise TimeoutError("synthetic lost acknowledgment")
+
+    monkeypatch.setattr(sdk, "place_order", lose_receipt)
+    command = ("scheduled-danger", "--handoff", token)
+    assert call(*command) == 0
+    (original,) = json.loads(capsys.readouterr().out)["results"]
+    assert original["state"] == "unknown"
+    directory = root / "reports/_evidence" / DAY / "v03"
+    info = json.loads((directory / "report-verification.json").read_bytes())
+    expected = paper_report.verified_display(root, info)
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    writer_ready, reader_snapshot, commit_started = Event(), Event(), Event()
+    identities, errors, snapshot_states = {}, [], []
+    connect = sqlite3.connect
+
+    def observe_pending_commit():
+        assert commit_started.wait(5), "independent commit-start watchdog"
+        deadline, yield_poll = monotonic() + 5, Event()
+        while monotonic() < deadline:
+            # A genuine read-only SQLite read must encounter the pending writer.
+            # The unwrapped factory keeps expected probe errors out of the
+            # production-connection error log and preserves all normal options.
+            with closing(connect(f"{database.as_uri()}?mode=ro", uri=True,
+                                 timeout=0)) as probe:
+                try:
+                    probe.execute("SELECT sql FROM sqlite_schema").fetchall()
+                except sqlite3.OperationalError as error:
+                    if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                        return
+                    raise
+            # Bounded polling yields between successful reads; only actual
+            # SQLITE_BUSY establishes ordering, never elapsed time alone.
+            yield_poll.wait(0.005)
+        pytest.fail("independent pending-commit watchdog: no actual SQLITE_BUSY")
+
+    class ObservedConnection(sqlite3.Connection):
+        reconcile = False
+
+        def execute(self, sql, *args, **kwargs):
+            try:
+                result = super().execute(sql, *args, **kwargs)
+            except sqlite3.Error as error:
+                errors.append((get_ident(), sql, str(error)))
+                raise
+            if (get_ident() == identities.get("writer")
+                and "SELECT attempts.plan, attempts.item FROM danger_authorizations"
+                in sql):
+                self.reconcile = True
+            if (get_ident() == identities.get("reader")
+                and "SELECT body FROM plans JOIN current_plan" in sql
+                and not reader_snapshot.is_set()):
+                # This SELECT has acquired the real read lock. Release the
+                # writer, then continue only after its real commit is pending.
+                snapshot_states.append(self.in_transaction)
+                reader_snapshot.set()
+                observe_pending_commit()
+                snapshot_states.append(self.in_transaction)
+            return result
+
+        def commit(self):
+            if self.reconcile and not writer_ready.is_set():
+                writer_ready.set()
+                assert reader_snapshot.wait(5), "independent read-snapshot watchdog"
+                commit_started.set()
+            try:
+                return super().commit()
+            except sqlite3.Error as error:
+                errors.append((get_ident(), "COMMIT", str(error)))
+                raise
+
+    def observed_connect(path, *args, **kwargs):
+        if str(path).split("?", 1)[0] in {str(database), database.as_uri()}:
+            kwargs["factory"] = ObservedConnection
+        return connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", observed_connect)
+
+    def writer():
+        identities["writer"] = get_ident()
+        return call(*command)
+
+    def reader():
+        identities["reader"] = get_ident()
+        return paper_report.verified_display(root, info)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(writer)
+        try:
+            assert writer_ready.wait(5), "reconciliation never reached commit"
+            # The duplicate keeps the real #583 handoff lock; the independent
+            # authenticated reader does not participate in that lock chain.
+            duplicate = pool.submit(call, *command)
+            display = pool.submit(reader)
+            # The outer watchdog covers both setup events, probe observation
+            # and SQLite's own waits. Actual busy errors establish RED below.
+            assert display.result(timeout=20) == expected
+            assert first.result(timeout=20) == duplicate.result(timeout=20) == 0
+        finally:
+            reader_snapshot.set()
+    assert snapshot_states == [True, True]
+    assert not errors, errors
+    documents = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(documents) == 2
+    assert all(document["plan"] == plan["id"] for document in documents)
+    assert all(document["results"] == [original] for document in documents)
+    assert call("status") == 0
+    (unknown,) = json.loads(capsys.readouterr().out)["held_exits"]
+    assert unknown["state"] == "unknown" and unknown["remaining"] is None
+    buy, sell = sdk.writes
+    assert (buy["trd_side"], sell["trd_side"], sell["order_type"], sell["qty"],
+            sell["trd_env"], sell["code"], sell["acc_id"]) == (
+        "BUY", "SELL", "MARKET", 100, "SIMULATE", "US.ABC", 42,
+    )
 
 
 @pytest.mark.parametrize("arrival", ["threads", "processes"])
