@@ -19,7 +19,7 @@ from .kelly_ledger import (
 from .kelly_paper_source import authorized_attempt, opening_group
 from .paper_authority import private_bytes, strict_json
 from .paper_entry import fingerprint
-from .paper_evidence import text
+from .paper_evidence import BRIDGE_REPORT_SCHEMA, text
 from .paper_futu import FutuPaperBroker
 
 RECEIPT_SCHEMA = "trend-v3-kelly-receipts-v1"
@@ -243,12 +243,16 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at, evidence_ro
         for order in orders.values() if order.data.get("attempt") in exit_bindings
     ]
     if links:
-        from .kelly_report import _opening_label
-
         documented = {order.data.get("attempt") for order in orders.values()}
         for _, exit_line, *_ in links:
             if not exit_line["origin"]["open_fills"].keys() <= documented:
                 raise ValueError("held exit needs all verified opening fills")
+    if (
+        links or report.selection.get("schema") == BRIDGE_REPORT_SCHEMA
+        or "daily_bridge" in report.selection
+    ):
+        from .kelly_report import _opening_label
+
         group, _, _ = _opening_label(report, line, evidence_root)
     else:
         group = opening_group(report, line)

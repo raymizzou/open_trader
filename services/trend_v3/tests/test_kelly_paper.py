@@ -4,26 +4,37 @@ import json
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from copy import deepcopy
 from datetime import datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
+from io import StringIO
 
 from test_paper_entry import (
+    BRIDGE_SCHEMA,
+    BRIDGE_SELECTION,
     DATA_DAY,
     DAY,
     OPEN,
     PREOPEN,
+    PRIVATE_RELEASE,
     RELEASE,
     Broker,
+    PlanningOpenD,
     approval,
     daily_files,
+    frozen_bridge,
     offline_reply,
     report,
     retry_reply,
     session,
+    tab_cli,
+    tab_record,
+    update_selection,
 )
 
+from trend_v3.kelly_ledger import Fill, KellyLedger, RoundIdentity
 from trend_v3.paper_entry import PaperEntry
 from trend_v3.paper_futu import FutuPaperBroker
 
@@ -59,6 +70,7 @@ class Replay:
         ambiguous=False,
         hidden=False,
         late=None,
+        conflicting_bridge=False,
     ):
         self.folder = tmp_path.resolve() / "private"
         self.folder.mkdir(mode=0o700, parents=True)
@@ -141,6 +153,43 @@ class Replay:
                 selection_sha256=sha256(selection_raw).hexdigest(),
             )
             (self.revision / "report-verification.json").write_text(json.dumps(info))
+        if conflicting_bridge:
+            # Freeze a valid legacy candidate alongside explicit new-source conflict.
+            # Keeping legacy eligibility true makes unsafe fallback observable.
+            selection = json.loads(
+                (self.revision / "selection-evidence.json").read_bytes()
+            )
+            scope = {key: info[key] for key in (
+                "report_date", "revision", "source", "cutoff", "projection_sha256",
+            )}
+            sources = []
+            for index, temperature in enumerate(("热", "温")):
+                native = self.revision / f"conflicting-original-{index}.json"
+                native.write_text(json.dumps({"data": [{
+                    "tmId": "FIXTURE", "tickerSymbol": "FIXTURE", "asset": "US",
+                    "asOfDate": DATA_DAY, "trendTemperatureCurr": temperature,
+                    "tickerLabels": ["温转热"],
+                }]}))
+                native.chmod(0o600)
+                sources.append({
+                    "path": f"{DAY}/v02/{native.name}",
+                    "sha256": sha256(native.read_bytes()).hexdigest(),
+                })
+            selection.update(schema=BRIDGE_SELECTION, **scope, daily_bridge={
+                "schema": BRIDGE_SCHEMA, **scope, "private_version": PRIVATE_RELEASE,
+                "observations": [{
+                    "projection_path": "/long/0/direct/0", "identity": "FIXTURE",
+                    "code": "FIXTURE", "name": "FIXTURE", "market": "US",
+                    "instrument_type": "stock", "currency": "USD",
+                    "direction": "long", "group": "Verified board group",
+                    "section": "大类直属", "target_day": DATA_DAY,
+                    "actual_day": DATA_DAY, "state": "conflict", "removed": False,
+                    "report_action": "none", "missing_fields": [], "facts": {},
+                    "sources": sources,
+                }],
+            })
+            update_selection(self.revision, selection)
+            info = json.loads((self.revision / "report-verification.json").read_bytes())
         self.digest = sha256(
             (info["projection_sha256"] + info["selection_sha256"]).encode()
         ).hexdigest()
@@ -265,7 +314,7 @@ class Replay:
                             "opening_order_id",
                             broker="Futu",
                             environment="SIMULATE",
-                            account_id="1234",
+                            account_id=getattr(self, "account_id", "1234"),
                             account_market="US",
                         )
                         for row in settlements
@@ -370,6 +419,276 @@ def position_action(id_, side, qty, price, at, before, after):
         position_before=before,
         position_after=after,
     )
+
+
+class BridgeReplay(Replay):
+    """Use the frozen bridge and ordinary CLI approval with an offline broker."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.folder = tmp_path.resolve() / "private"
+        self.folder.mkdir(mode=0o700, parents=True)
+        self.root, live, now, self.revision, _ = frozen_bridge(
+            self.folder, [("FIXTURE", "US", "qualified")], late=True,
+        )
+        # Retain a complete synthetic reader board so normal catalog/preview
+        # consumers can replay this same frozen scenario without patched metadata.
+        projection_path = self.revision / "reader-projection.json"
+        projection = json.loads(projection_path.read_bytes())
+        projection.update(board_date=DAY, board_version=DAY)
+        projection["collection"]["targets"]["BOARD"] = DAY
+        projection["collection"]["parent_board"] = {
+            "state": "verified", "complete": True, "source": "synthetic board",
+            "data_date": DAY, "version": DAY, "row_count": 2,
+            "observed_at": now.isoformat(), "groups": [
+                {"name": "Verified board group", "strength": 87},
+                {"name": "Empty class", "strength": 60},
+            ],
+        }
+        projection_path.write_text(json.dumps(projection))
+        digest = sha256(projection_path.read_bytes()).hexdigest()
+        info_path = self.revision / "report-verification.json"
+        info = json.loads(info_path.read_bytes())
+        info["projection_sha256"] = digest
+        info_path.write_text(json.dumps(info))
+        selection = json.loads((self.revision / "selection-evidence.json").read_bytes())
+        selection["projection_sha256"] = digest
+        selection["daily_bridge"]["projection_sha256"] = digest
+        update_selection(self.revision, selection)
+        self.execution = self.root / "reports/_evidence/.paper-entry/state.sqlite3"
+        self.ledger = self.folder / "kelly.sqlite"
+        self.package = self.folder / "receipt.json"
+        self.document = self.folder / "fixture-broker-export.csv"
+        self.document.write_bytes(b"synthetic offline three-order receipt fixture\n")
+        self.document.chmod(0o600)
+        self.proof = {
+            "file": self.document.name,
+            "sha256": sha256(self.document.read_bytes()).hexdigest(),
+        }
+        self.account_id = "42"
+        sdk = PlanningOpenD()
+
+        def funds(**params):
+            return sdk.query("funds", params, [{
+                "currency": "USD", "total_assets": "300000",
+                "available_funds": "300000",
+            }])
+
+        monkeypatch.setattr(sdk, "accinfo_query", funds)
+        with redirect_stdout(StringIO()) as output:
+            clock, call = tab_cli(self.folder, monkeypatch, sdk, live, start=now)
+        self.plan = json.loads(output.getvalue())
+        assert self.plan["lines"][0]["quantity"] == 300
+        clock.at += timedelta(seconds=1)
+        tab_record(self.folder, "assistant", self.plan["display"], clock.at,
+                   phase="final_answer")
+        clock.at = OPEN + timedelta(seconds=1)
+        sdk.snapshot_time = f"{DAY} 09:30:00"
+        tab_record(self.folder, "user", "只确认第1项", clock.at)
+        with redirect_stdout(StringIO()):
+            assert call("approve", self.plan["id"]) == 0
+        (submitted,) = sdk.writes
+        sdk.history = [submitted | {
+            "order_id": "paper-a", "order_status": "FILLED_ALL",
+            "dealt_qty": 300, "dealt_avg_price": "10",
+        }]
+        sdk.positions = [{
+            "acc_id": 42, "code": "US.FIXTURE", "currency": "USD",
+            "qty": 300, "can_sell_qty": 300, "market_val": "3000",
+            "nominal_price": "10", "cost_price": "10", "cost_price_valid": True,
+        }]
+        clock.at += timedelta(seconds=1)
+        with redirect_stdout(StringIO()) as output:
+            assert call("reconcile", self.plan["id"]) == 0
+        assert json.loads(output.getvalue())["results"][0]["filled"] == 300
+        with closing(sqlite3.connect(self.execution)) as db:
+            (self.token,) = db.execute("SELECT token FROM attempts").fetchone()
+        info = json.loads((self.revision / "report-verification.json").read_bytes())
+        self.digest = sha256(
+            (info["projection_sha256"] + info["selection_sha256"]).encode()
+        ).hexdigest()
+        self.opened = order(
+            "paper-a", "buy", 300, 300, "3000",
+            [deal("bridge-buy", clock.at.isoformat(), 300, "10")],
+            attempt=self.token, account_id="42",
+        )
+
+
+def test_bridge_opening_receipt_is_visible_before_any_exit(tmp_path, monkeypatch):
+    case = BridgeReplay(tmp_path, monkeypatch)
+    projection = json.loads((case.revision / "reader-projection.json").read_bytes())
+    selection = json.loads((case.revision / "selection-evidence.json").read_bytes())
+    assert projection["long"][0]["direct"][0]["watch_eligible"] is False
+    assert selection["instruments"][0]["selected_new_position"] is False
+    assert len(selection["daily_bridge"]["observations"]) == 1
+    assert len(selection["daily_bridge"]["observations"][0]["sources"]) == 1
+    with closing(sqlite3.connect(case.execution)) as db:
+        (body,) = db.execute("SELECT body FROM plans").fetchone()
+    assert json.loads(body)["lines"][0]["observation_paths"] == ["/long/0/direct/0"]
+    before = case.execution.read_bytes()
+    catalog = case.cli("catalog")
+    assert catalog["groups"] == ["Verified board group", "Empty class"]
+    assert catalog["fixed_scope"] == {
+        "environment": "SIMULATE", "rule": f"{DAY}/v02/{case.digest}",
+        "period": DAY[:7],
+    }
+    case.cli("init")
+    assert case.sync([case.opened])["kelly"] == {
+        "rounds": 1, "open_rounds": 1, "closed_pending_costs": 0,
+        "confirmed_samples": 0,
+    }
+    assert case.cli("inspect")["kelly"]["confirmed_samples"] == 0
+    assert case.sql(
+        "SELECT source_group, report_ref, closed_at, net_pnl FROM rounds"
+    ) == [
+        ("Verified board group", f"{DAY}/v02/{case.digest}", None, None),
+    ]
+    assert case.sql("SELECT event_type, quantity, notional FROM trade_events") == [
+        ("buy", "300", "3000"),
+    ]
+    assert case.execution.read_bytes() == before
+
+
+def test_bridge_opening_receipt_rejects_conflicting_source(tmp_path):
+    legacy = Replay(tmp_path / "legacy-control", 100)
+    legacy.cli("init")
+    assert legacy.sync([opening(legacy)])["kelly"]["open_rounds"] == 1
+
+    case = Replay(tmp_path / "conflict", 100, conflicting_bridge=True)
+    projection = json.loads((case.revision / "reader-projection.json").read_bytes())
+    selection = json.loads((case.revision / "selection-evidence.json").read_bytes())
+    assert projection["long"][0]["direct"][0]["watch_eligible"] is True
+    assert selection["instruments"][0]["selected_new_position"] is True
+    assert selection["daily_bridge"]["observations"][0]["state"] == "conflict"
+    assert len(selection["daily_bridge"]["observations"][0]["sources"]) == 2
+    before = case.execution.read_bytes()
+    case.cli("init")
+    case.sync([opening(case)], success=False)
+    assert case.cli("inspect")["kelly"] == {
+        "rounds": 0, "open_rounds": 0, "closed_pending_costs": 0,
+        "confirmed_samples": 0,
+    }
+    assert case.sql("SELECT COUNT(*) FROM trade_events") == [(0,)]
+    assert case.execution.read_bytes() == before
+
+
+def test_two_supplementary_sales_settle_one_bridge_round(tmp_path, monkeypatch):
+    case = BridgeReplay(tmp_path, monkeypatch)
+    partial = order(
+        "bridge-partial", "sell", 100, 100, "1100",
+        [deal("bridge-partial-deal", REDUCE_TIME, 100, "11")],
+        account_id="42", opening_order_id="paper-a",
+        position_before=300, position_after=200,
+    )
+    close = order(
+        "bridge-close", "sell", 200, 200, "1902",
+        [deal("bridge-close-deal", CLOSE_TIME, 200, "9.51")],
+        account_id="42", opening_order_id="paper-a",
+        position_before=200, position_after=0,
+    )
+    originals = {path: path.read_bytes() for path in (
+        case.execution, case.document,
+        *(case.revision / name for name in (
+            "reader-projection.json", "selection-evidence.json",
+            "report-verification.json", "bridge-fixture-native.json",
+        )),
+    )}
+    case.cli("init")
+    round_id = None
+    for orders, remaining, closed, expected_events in (
+        ([case.opened], 300, None, 1),
+        ([case.opened, partial], 200, None, 2),
+        ([case.opened, partial, close], 0, "2026-11-24T14:33:00.000000+00:00", 3),
+    ):
+        assert len({row["order_id"] for row in orders}) == expected_events
+        assert case.sync(orders)["kelly"] == {
+            "rounds": 1, "open_rounds": int(closed is None),
+            "closed_pending_costs": int(closed is not None), "confirmed_samples": 0,
+        }
+        assert case.cli("inspect")["kelly"]["confirmed_samples"] == 0
+        [(current_id, group, report_ref, closed_at, net)] = case.sql(
+            "SELECT round_id, source_group, report_ref, closed_at, net_pnl FROM rounds"
+        )
+        if round_id is None:
+            round_id = current_id
+        assert current_id == round_id
+        assert (group, report_ref, closed_at, net) == (
+            "Verified board group", f"{DAY}/v02/{case.digest}", closed, None,
+        )
+        assert case.sql("""
+            SELECT COUNT(*), SUM(CASE WHEN event_type='buy'
+                THEN CAST(quantity AS INTEGER) ELSE -CAST(quantity AS INTEGER) END)
+            FROM trade_events WHERE event_type IN ('buy','sell')
+        """) == [(expected_events, remaining)]
+
+    assert case.sql("""
+        SELECT event_type, quantity, notional FROM trade_events ORDER BY occurred_at
+    """) == [("buy", "300", "3000"), ("sell", "100", "1100"),
+               ("sell", "200", "1902")]
+    settlement = {
+        "opening_order_id": "paper-a", "currency": "USD", "confirmed_at": FEE_TIME,
+        "fees": {"paper-a": "2", "bridge-partial": "1", "bridge-close": "2"},
+    }
+    # Missing even one order's fee must roll back, keeping the gross +2 uncounted.
+    case.sync(orders, settlements=[settlement | {
+        "fees": {"paper-a": "2", "bridge-partial": "1"},
+    }], success=False)
+    assert case.cli("inspect")["kelly"]["confirmed_samples"] == 0
+    assert case.sql("SELECT net_pnl FROM rounds") == [(None,)]
+    assert case.sql("SELECT COUNT(*) FROM trade_events") == [(3,)]
+    assert case.sync(orders, settlements=[settlement])["kelly"] == {
+        "rounds": 1, "open_rounds": 0, "closed_pending_costs": 0,
+        "confirmed_samples": 1,
+    }
+    assert case.sql("SELECT net_pnl, return_base FROM rounds") == [("-3", "3000")]
+    [(net, base)] = case.sql("SELECT net_pnl, return_base FROM rounds")
+    assert Decimal(net) / Decimal(base) * 100 == Decimal("-0.10")
+    assert case.sql("""
+        SELECT COUNT(*), COUNT(*) FILTER (WHERE CAST(net_pnl AS REAL)>0)
+        FROM rounds WHERE net_pnl IS NOT NULL
+    """) == [(1, 0)]
+    assert case.sql("""
+        SELECT event_type, cash_adjustment FROM trade_events
+        WHERE event_type IN ('adjustment','settle') ORDER BY event_type
+    """) == [("adjustment", "-5"), ("settle", None)]
+    # Independent persisted controls must survive replay in this same ledger.
+    ledger = KellyLedger(case.ledger)
+    for environment, instrument, group, reference in (
+        ("REAL", "US.FIXTURE", "Verified board group", f"{DAY}/v02/{case.digest}"),
+        ("SIMULATE", "US.OTHER", "Unrelated class", "unrelated-report"),
+    ):
+        ledger.record_fill(
+            RoundIdentity(
+                FutuPaperBroker.account_identity({"id": 42, "trade_market": "US"}),
+                environment, instrument, "long", group, reference, "USD",
+            ),
+            Fill(f"control-{environment}", OPEN_TIME, "buy", "7", "70",
+                 f"synthetic-control-{environment}"),
+        )
+    persisted_rounds = case.sql("SELECT * FROM rounds ORDER BY round_id")
+    persisted_events = case.sql("SELECT * FROM trade_events ORDER BY event_key")
+    for source in ("broker_export", "manual_document", "broker_export"):
+        assert case.sync(
+            [row | {"source": source} for row in orders],
+            settlements=[settlement | {"source": source}],
+        )["kelly"]["confirmed_samples"] == 1
+        assert case.cli("inspect")["kelly"]["rounds"] == 1
+        assert case.sql("SELECT * FROM rounds ORDER BY round_id") == persisted_rounds
+        assert case.sql(
+            "SELECT * FROM trade_events ORDER BY event_key"
+        ) == persisted_events
+    assert case.sql(
+        "SELECT environment, source_group, round_id FROM rounds "
+        "WHERE environment='SIMULATE' AND source_group='Verified board group'"
+    ) == [
+        ("SIMULATE", "Verified board group", round_id),
+    ]
+    assert case.sql(
+        "SELECT COUNT(DISTINCT e.receipt_ref) FROM trade_events e "
+        "JOIN rounds r ON r.round_id=e.round_id "
+        "WHERE r.environment='SIMULATE' AND r.source_group='Verified board group' "
+        "AND e.event_type IN ('buy','sell')"
+    ) == [(3,)]
+    assert all(path.read_bytes() == content for path, content in originals.items())
 
 
 def test_confirmed_fill_binds_opening_report(tmp_path):

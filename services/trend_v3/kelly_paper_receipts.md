@@ -24,6 +24,30 @@ opening date, revision and evidence digest. An accepted order can have zero
 fills. Orders with a nonzero reported fill need detailed deals. Closed rounds
 with incomplete fee evidence have unknown net P&L and contribute no sample.
 
+## Opening attribution before an exit
+
+A verified opening receipt can create its round before any exit exists. For a
+report with the frozen daily-observation contract, the importer rechecks that
+contract and its independent original sources, then uses the unique qualified
+opening group and exact frozen report reference. Legacy `watch_eligible` and
+`selected_new_position` flags are not required by this newer contract. Invalid,
+conflicting or ambiguous new evidence fails closed; it cannot fall back to
+legacy attribution. Reports without the new contract retain the strict legacy
+board, membership, selection and approval checks.
+
+Continue to use the opening report's date, revision and release when importing
+supplementary sales. Each separate broker order needs its own order ID, native
+deals and verified before/after position. For example, a buy of 300 at 10, a
+separate sale of 100 at 11 and another sale of 200 at 9.51 leave 300, 200 and 0
+shares at the three stages. These are three orders, not partial fills of one
+sell order. The final sale closes the round, but the gross gain of 2 does not
+establish a net sample. Complete order fees of 2, 1 and 2 produce net P&L of
+−3 on an opening base of 3,000 (−0.10%), counted once in the original group.
+Until all fees are verified, net P&L remains unknown. Replaying broker exports,
+manual copies and the same settlement keeps the original round and deal IDs.
+The import records these receipts; it does not place supplementary orders or
+infer a take-profit instruction.
+
 ## Prepare receipt evidence
 
 Use the original SIMULATE account export or another original broker document.
