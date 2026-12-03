@@ -43,8 +43,16 @@ The caller owns calendar decisions and all other opening conditions.
   the exact Skill version actually run and whether the scheduled release is
   active or a pending switch in the delivery chat or handoff Ray sees, while
   retaining private evidence; do not put this metadata in the report content.
-- Deliver the first report at Taipei 08:30 from available evidence, including
-  missing data. Scheduled sessions then use the pinned skill collection.py
+- From the previous day's Taipei 16:00 opening, publish the first complete
+  daily HTML as soon as verified applicable facts are available, including
+  partial components. No second page version is required for first publication.
+  Each existing hourly wake checks substantive fact changes, withdrawals and
+  validity. Preserve unchanged originals and observation times. Repeated reads
+  and clock-only changes reuse the current edition. At 08:30 check morning
+  updates in the original tab; publish a revision only for changed facts, or
+  use the existing 08:30 fallback when no first edition exists. Later observations
+  belong only to a revision with its true later cutoff. Publication grants no
+  additional collection, fee, paper planning or trading authority. Scheduled sessions then use the pinned skill collection.py
   control state to check once per elapsed hourly slot until all frozen target
   evidence is verified and the final HTML is published and read back. Never
   delay the initial report, replay missed slots, or poll from normal read/offline

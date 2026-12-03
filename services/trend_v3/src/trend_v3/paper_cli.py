@@ -1,14 +1,19 @@
 """Plan paper entries in the original scheduled Trend V3 report tab."""
 
 import argparse
+import fcntl
 import os
 import sqlite3
+import stat
 import subprocess
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+from time import monotonic
+from time import sleep as sleep_lock
 from time import sleep as sleep_open
 
 from .paper_authority import (
@@ -293,10 +298,108 @@ PUBLIC_ERRORS = {
     "unsupported daily selection evidence schema",
     "frozen report cutoff is unavailable",
     "daily observation evidence unverified",
+    "scheduled exit request is still in progress",
 }
 
 
+def verify_host_handoff(home, scope, info, token, *, fresh):
+    binding = handoff_identity(scope["date"], scope["launch"], info)
+    path = home / ".config/trend-animals/daily-state" / (
+        f"{scope['date']}.paper-handoff.json"
+    )
+    notice = read_json(path)
+    upload = upload_receipt(home, scope, info)
+    checked_at = utc_now()
+    if (
+        token != binding["token"]
+        or any(notice.get(key) != value for key, value in binding.items())
+        or notice.get("session") != scope["id"]
+        or notice.get("status") not in {"requested", "displayed"}
+        or upload.get("source") != "host Foundation"
+        or not 0 <= checked_at.timestamp() - upload.get("timestamp", 0)
+        or (fresh and checked_at.timestamp() - upload["timestamp"] > 300)
+    ):
+        raise ValueError("matching host planning notice is unavailable")
+    return binding
+
+
+@contextmanager
+def scheduled_exit_request(root, binding):
+    """Serialize only this verified host handoff's scheduled exit lifecycle.
+
+    The kernel owns the runtime lock; attempts and UNKNOWN receipts remain the
+    durable economic duplicate protection, including after process death.
+    """
+    directory = root / "reports/_evidence/.paper-entry"
+    require_private_dir(directory)
+    if directory.resolve(strict=True) != directory:
+        raise PermissionError("scheduled exit state path is not canonical")
+    name = f"scheduled-danger-{binding['token']}.lock"
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        owner = os.fstat(parent)
+        if owner.st_uid != os.geteuid() or owner.st_mode & 0o077:
+            raise PermissionError("scheduled exit state must be owned and private")
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            # Exclusive creation also avoids concurrent O_CREAT/O_NOFOLLOW
+            # returning ENOENT on macOS. Existing guards are never replaced.
+            fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+        except FileExistsError:
+            fd = os.open(name, flags, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077
+            ):
+                raise PermissionError("scheduled exit lock must be owned and private")
+            deadline = monotonic() + 30
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if monotonic() >= deadline:
+                        raise ValueError("scheduled exit request is still in progress")
+                    sleep_lock(0.05)
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            require_private_dir(directory)
+            attached = directory.stat()
+            if (
+                directory.resolve(strict=True) != directory
+                or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or (attached.st_dev, attached.st_ino) != (owner.st_dev, owner.st_ino)
+            ):
+                raise PermissionError("scheduled exit lock identity changed")
+            yield
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
 def run_daily(args):
+    if args.command != "scheduled-danger":
+        return run_daily_once(args)
+    home = Path.home().resolve(strict=True)
+    root = home / ".local/share/trend-animals"
+    today = utc_now().astimezone(TAIPEI).date()
+    report_day = args.report_date or today.isoformat()
+    if report_day not in {today.isoformat(), (today - timedelta(days=1)).isoformat()}:
+        raise ValueError("original scheduled report date is unavailable")
+    scope = scheduled_scope(home, root, report_day, args.session)
+    artifacts = latest_report(root, report_day, release_pin(home), source_only=True)
+    binding = verify_host_handoff(home, scope, artifacts[2], args.handoff, fresh=True)
+    retained_bridge(*artifacts, root / "reports/_evidence", for_paper=True)
+    with scheduled_exit_request(root, binding):
+        # Re-read all authority, time, frozen artifacts, current plan and broker
+        # state after waiting. Never carry a pre-lock plan or approval forward.
+        bound = argparse.Namespace(**(vars(args) | {"report_date": report_day}))
+        return run_daily_once(bound)
+
+
+def run_daily_once(args):
     home = Path.home().resolve(strict=True)
     root = home / ".local/share/trend-animals"
     now = utc_now()
@@ -345,23 +448,7 @@ def run_daily(args):
     state = root / "reports/_evidence/.paper-entry"
 
     def verify_handoff(token, info, *, fresh):
-        binding = handoff_identity(report_day, scope["launch"], info)
-        path = home / ".config/trend-animals/daily-state" / (
-            f"{report_day}.paper-handoff.json"
-        )
-        notice = read_json(path)
-        upload = upload_receipt(home, scope, info)
-        checked_at = utc_now()
-        if (
-            token != binding["token"]
-            or any(notice.get(key) != value for key, value in binding.items())
-            or notice.get("session") != scope["id"]
-            or notice.get("status") not in {"requested", "displayed"}
-            or upload.get("source") != "host Foundation"
-            or not 0 <= checked_at.timestamp() - upload.get("timestamp", 0)
-            or (fresh and checked_at.timestamp() - upload["timestamp"] > 300)
-        ):
-            raise ValueError("matching host planning notice is unavailable")
+        return verify_host_handoff(home, scope, info, token, fresh=fresh)
 
     if args.command in {"plan", "scheduled-danger"}:
         artifacts = latest_report(root, report_day, pin)

@@ -39,13 +39,15 @@ def visual_proof():
     }
 
 
-def closeout(tmp_path, proof=None, *, context=None, reuse_sha=None):
+def closeout(
+    tmp_path, proof=None, *, context=None, reuse_sha=None, launched_at=LAUNCHED_AT,
+):
     metadata = tmp_path / "context.json"
     metadata.write_text(json.dumps({"mode": "fresh"} | (context or {})))
     receipt = tmp_path / "daily-completion.json"
     command = [
         sys.executable, str(SKILL / "collection.py"), "closeout", str(metadata),
-        "--day", DAY, "--launch", LAUNCH, "--launched-at", LAUNCHED_AT,
+        "--day", DAY, "--launch", LAUNCH, "--launched-at", launched_at,
         "--state", str(receipt),
     ]
     if proof is not None:
@@ -291,3 +293,36 @@ def test_unavailable_visual_only_completes_with_independent_api_board(tmp_path):
     for invalid in ({"authorization": ""}, {"row_count": 3}, {"version": "other"}):
         closeout(tmp_path, proof | {"fallback": fallback | invalid})
         assert json.loads(receipt.read_bytes())["collection"] == "unavailable"
+
+
+def test_evening_closeout_checks_original_launch_and_actual_cutoff(tmp_path):
+    launched = "2025-01-01T16:00:00+08:00"
+    cutoff = "2025-01-01T19:03:00+08:00"
+    proof = visual_proof() | {"observed_at": "2025-01-01T19:01:00+08:00"}
+    context = {"completed_at": cutoff}
+    for name, fields, start, expected in (
+        ("valid", {}, launched, "complete"),
+        ("wrong-tab", {"launch": "b" * 32}, launched, "workflow_failed"),
+        ("wrong-day", {"report_date": BOARD_DAY}, launched, "workflow_failed"),
+        ("future", {"observed_at": "2025-01-01T20:01:00+08:00"},
+         launched, "workflow_failed"),
+        ("before-open", {"observed_at": "2025-01-01T15:59:00+08:00"},
+         launched, "workflow_failed"),
+        ("before-launch", {}, "2025-01-01T19:02:00+08:00", "workflow_failed"),
+        ("after-window", {"observed_at": "2025-01-02T16:01:00+08:00"},
+         launched, "workflow_failed"),
+    ):
+        folder = tmp_path / name
+        folder.mkdir()
+        result, receipt = closeout(
+            folder, proof | fields, launched_at=start,
+            context=({"completed_at": "2025-01-02T16:02:00+08:00"}
+                     if name == "after-window" else context),
+        )
+        assert result.returncode == (0 if expected == "complete" else 1), result.stderr
+        assert json.loads(receipt.read_bytes())["collection"] == expected
+    folder = tmp_path / "invalid-launch"
+    folder.mkdir()
+    result, receipt = closeout(folder, proof, context=context,
+                              launched_at="2025-01-01T15:59:00+08:00")
+    assert result.returncode != 0 and not receipt.exists()

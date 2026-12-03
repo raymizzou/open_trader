@@ -1,17 +1,20 @@
 """Synthetic held-stock round trips through the scheduled paper commands."""
 
+import fcntl
 import json
+import multiprocessing
 import os
 import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timedelta
 from hashlib import sha256
+from io import StringIO
 from pathlib import Path
 from shutil import copytree
-from threading import Barrier
+from threading import Barrier, Event, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -856,6 +859,394 @@ def test_published_long_exit_through_original_tab(
     assert sell["trd_env"] == "SIMULATE" and sell["code"] == "US.ABC"
     assert call("approve", plan["id"]) == 2
     assert sdk.writes == [buy, sell]
+
+
+@pytest.mark.parametrize("arrival", ["threads", "processes"])
+@pytest.mark.parametrize("case", [
+    "acknowledged", "unknown", "wrong-tab", "stale", "cleanup-error",
+])
+def test_duplicate_scheduled_exit_requests_are_serialized(
+    tmp_path, monkeypatch, capsys, delivery_host, request, arrival, case,
+):
+    """Real CLI requests overlap at the OS boundary; broker lifetimes may not."""
+    from trend_v3 import paper_cli
+
+    root, live, sdk, clock, call = open_stock(tmp_path, monkeypatch, capsys)
+    clock.at += timedelta(seconds=4)
+    token, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, ["危险信号"], delivery_host, monkeypatch,
+    )
+    assert call("plan", "--handoff", token) == 0
+    plan = json.loads(capsys.readouterr().out)
+    context = multiprocessing.get_context("fork")
+    counters = context.Array("i", [0, 0, 0, 0])  # active, peak, opened, SELLs
+    ready = [context.Event(), context.Event()]
+    start = [context.Event(), context.Event()]
+    first_entered, observed_wait = context.Event(), context.Event()
+    release_body, first_closing, release_close = (
+        context.Event(), context.Event(), context.Event()
+    )
+    answers, orders = context.Queue(), context.Queue()
+
+    def close_queues():
+        for queue in (answers, orders):
+            queue.close()
+            queue.join_thread()
+    request.addfinalizer(close_queues)
+    open_broker, flock, place_order = (
+        paper_cli.FutuPaperBroker, fcntl.flock, sdk.place_order
+    )
+
+    def observed_flock(fd, operation):
+        # Instrument the real OS boundary, without mocking any business seam.
+        try:
+            return flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            observed_wait.set()
+            if operation & fcntl.LOCK_NB:
+                raise
+            return flock(fd, operation)
+
+    def broker(config, **options):
+        with counters.get_lock():
+            counters[0] += 1
+            counters[1] = max(counters[1], counters[0])
+            counters[2] += 1
+            number, overlapping = counters[2], counters[0] > 1
+        if overlapping:
+            # Stop the synthetic concurrent session at the external boundary,
+            # so RED reports overlap deterministically without a SQLite hang.
+            observed_wait.set()
+            with counters.get_lock():
+                counters[0] -= 1
+            raise RuntimeError("synthetic concurrent broker session")
+        if number == 1:
+            first_entered.set()
+            assert release_body.wait(5), "independent broker watchdog"
+        instance = open_broker(config, **options)
+        close = instance.close
+
+        def finish():
+            try:
+                close()
+                if number == 1:
+                    first_closing.set()
+                    assert release_close.wait(5), "independent cleanup watchdog"
+                    if case == "cleanup-error":
+                        raise RuntimeError("synthetic broker cleanup failure")
+            finally:
+                with counters.get_lock():
+                    counters[0] -= 1
+        instance.close = finish
+        return instance
+
+    def place(**params):
+        status, rows = place_order(**params)
+        assert params["trd_side"] == "SELL"
+        with counters.get_lock():
+            counters[3] += 1
+        orders.put(params)
+        rows[0]["order_id"] = "synthetic-serialized-sell"
+        if case == "unknown":
+            raise TimeoutError("synthetic lost sell acknowledgement")
+        return status, rows
+
+    monkeypatch.setattr(fcntl, "flock", observed_flock)
+    monkeypatch.setattr(paper_cli, "FutuPaperBroker", broker)
+    monkeypatch.setattr(sdk, "place_order", place)
+
+    def invoke(index):
+        ready[index].set()
+        output = StringIO()
+        try:
+            assert start[index].wait(5), "independent arrival watchdog"
+            if arrival == "processes":
+                with redirect_stdout(output):
+                    result = call("scheduled-danger", "--handoff", token)
+            else:
+                result = call("scheduled-danger", "--handoff", token)
+            answers.put((result, output.getvalue(), None))
+        except SystemExit as stopped:
+            answers.put((stopped.code, output.getvalue(), None))
+        except BaseException as error:
+            answers.put((None, output.getvalue(), repr(error)))
+
+    pool = ThreadPoolExecutor(max_workers=2) if arrival == "threads" else None
+    if pool is not None:
+        jobs = [pool.submit(invoke, index) for index in range(2)]
+    else:
+        # Fork both before allowing either to enter: no execution-lock fd can
+        # be inherited by the waiting peer and keep its owner's lock alive.
+        jobs = [context.Process(target=invoke, args=(index,)) for index in range(2)]
+        for job in jobs:
+            job.start()
+    try:
+        assert all(signal.wait(5) for signal in ready)
+        start[0].set()
+        assert first_entered.wait(5)
+        start[1].set()
+        assert observed_wait.wait(5), "second request never reached a real boundary"
+        peak_during_overlap = counters[1]
+        release_body.set()
+        assert first_closing.wait(5)
+        if peak_during_overlap == 1:
+            observed_wait.clear()
+            assert observed_wait.wait(5), "second request did not wait through cleanup"
+        # Change authority only after the first request's dispatch and refresh.
+        # A waiting peer must freshly validate it after the full cleanup ends.
+        if case == "wrong-tab":
+            state = tmp_path / ".config/trend-animals/daily-state"
+            launch = json.loads((state / f"{DAY}.launch.json").read_bytes())
+            private_input(state, f"{DAY}.launch.json", launch | {"tab": "foreign"})
+        elif case == "stale":
+            state = tmp_path / ".config/trend-animals/daily-state"
+            notice = json.loads((state / f"{DAY}.upload.json").read_bytes())
+            private_input(state, f"{DAY}.upload.json",
+                          notice | {"timestamp": clock.at.timestamp() - 301})
+    finally:
+        for signal in start:
+            signal.set()
+        release_body.set()
+        release_close.set()
+        if pool is not None:
+            try:
+                for job in jobs:
+                    job.result(timeout=10)
+            finally:
+                pool.shutdown(wait=True)
+        else:
+            for job in jobs:
+                job.join(timeout=10)
+            assert not any(job.is_alive() for job in jobs), (
+                "independent process watchdog"
+            )
+            assert all(job.exitcode == 0 for job in jobs)
+    responses = [answers.get(timeout=5) for _ in jobs]
+    assert all(error is None for _, _, error in responses), responses
+    assert peak_during_overlap == counters[1] == 1
+    assert counters[0] == 0 and counters[3] == 1
+    codes = sorted(code for code, _, _ in responses)
+    assert codes == (
+        [0, 2] if case in {"wrong-tab", "stale", "cleanup-error"} else [0, 0]
+    )
+    printed = capsys.readouterr().out
+    documents = (
+        [json.loads(text) for _, text, _ in responses if text.strip()]
+        if arrival == "processes"
+        else [json.loads(text) for text in printed.splitlines() if text.strip()]
+    )
+    assert len(documents) == (1 if case in {"wrong-tab", "stale"} else 2)
+    assert all(document["plan"] == plan["id"] and document["results"]
+               for document in documents)
+    sell = orders.get(timeout=5)
+    assert (sell["code"], sell["trd_side"], sell["order_type"], sell["qty"],
+            sell["trd_env"], sell["acc_id"]) == (
+        "US.ABC", "SELL", "MARKET", 100, "SIMULATE", 42,
+    )
+    if case in {"wrong-tab", "stale"}:
+        return
+    # A new invocation after both finish reads the durable original attempt.
+    assert call("scheduled-danger", "--handoff", token) == 0
+    repeat = json.loads(capsys.readouterr().out)["results"]
+    assert repeat and counters[3] == 1
+    if case == "unknown":
+        assert repeat[0]["state"] == "unknown"
+    else:
+        sdk.history.append(sell | {
+            "order_id": "synthetic-serialized-sell", "order_status": "FILLED_ALL",
+            "dealt_qty": 100, "dealt_avg_price": "19",
+        })
+        sdk.positions = []
+        assert call("scheduled-danger", "--handoff", token) == 0
+        assert call("scheduled-danger", "--handoff", token) == 0
+        capsys.readouterr()
+        assert call("status") == 0
+        held = json.loads(capsys.readouterr().out)["held_exits"]
+        assert held[0]["state"] == "filled" and held[0]["remaining"] == 0
+        assert counters[3] == 1
+
+def test_independent_scheduled_exit_handoff_does_not_wait_for_prior(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    """A genuine new handoff can run while the old supervised request waits."""
+    from trend_v3 import paper_cli
+
+    root, live, sdk, clock, call = open_stock(tmp_path, monkeypatch, capsys)
+    clock.at += timedelta(seconds=4)
+    token, boundary = publish_exit_edition(
+        tmp_path, root, live, clock.at, ["危险信号"], delivery_host, monkeypatch,
+    )
+    assert call("plan", "--handoff", token) == 0
+    original = json.loads(capsys.readouterr().out)
+    old_waiting, release_old, new_progress, new_broker = (
+        Event(), Event(), Event(), Event()
+    )
+    identities, submitted_by = {}, []
+    factory, market_state, place_order, flock = (
+        paper_cli.FutuPaperBroker, sdk.get_market_state, sdk.place_order, fcntl.flock,
+    )
+
+    def broker(config, **options):
+        if get_ident() == identities.get("new"):
+            new_broker.set()
+            new_progress.set()
+        return factory(config, **options)
+
+    def market(**query):
+        if get_ident() == identities.get("old") and not release_old.is_set():
+            return 0, [{"code": query["code_list"][0], "market_state": "BEFORE_OPEN"}]
+        return market_state(**query)
+
+    def wait(_seconds):
+        assert get_ident() == identities["old"]
+        old_waiting.set()
+        assert release_old.wait(5), "independent supervised-wait watchdog"
+
+    def observed_flock(fd, operation):
+        try:
+            return flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if get_ident() == identities.get("new"):
+                new_progress.set()
+            if operation & fcntl.LOCK_NB:
+                raise
+            return flock(fd, operation)
+
+    def place(**params):
+        submitted_by.append(get_ident())
+        status, rows = place_order(**params)
+        rows[0]["order_id"] = "synthetic-independent-sell"
+        return status, rows
+
+    monkeypatch.setattr(paper_cli, "FutuPaperBroker", broker)
+    monkeypatch.setattr(paper_cli, "sleep_open", wait)
+    monkeypatch.setattr(sdk, "get_market_state", market)
+    monkeypatch.setattr(sdk, "place_order", place)
+    monkeypatch.setattr(fcntl, "flock", observed_flock)
+
+    def invoke(role, handoff):
+        identities[role] = get_ident()
+        return call("scheduled-danger", "--handoff", handoff)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        prior = pool.submit(invoke, "old", token)
+        try:
+            assert old_waiting.wait(5)
+            assert [row["trd_side"] for row in sdk.writes] == ["BUY"]
+            revised, _ = publish_exit_edition(
+                tmp_path, root, live, clock.at, ["右侧结束"],
+                delivery_host, monkeypatch,
+                revision="v04", boundary=boundary,
+            )
+            assert revised != token
+            assert call("plan", "--handoff", revised) == 0
+            current = json.loads(capsys.readouterr().out)
+            assert current["id"] != original["id"]
+            latest = pool.submit(invoke, "new", revised)
+            assert new_progress.wait(5)
+            advanced_without_old = new_broker.is_set()
+            if advanced_without_old:
+                assert latest.result(timeout=10) == 0
+                assert not release_old.is_set()
+        finally:
+            release_old.set()
+            assert prior.result(timeout=10) == 0
+        assert latest.result(timeout=10) == 0
+    assert advanced_without_old, (
+        "independent trusted handoff waited for the old request"
+    )
+    assert submitted_by == [identities["new"]]
+    buy, sell = sdk.writes
+    assert (buy["trd_side"], sell["trd_side"], sell["qty"], sell["trd_env"]) == (
+        "BUY", "SELL", 100, "SIMULATE",
+    )
+    capsys.readouterr()
+    state = root / "reports/_evidence/.paper-entry"
+    before = set(state.glob("*.lock"))
+    with pytest.raises(SystemExit, match="2"):
+        call("scheduled-danger", "--handoff", "0" * 64)
+    assert set(state.glob("*.lock")) == before
+    assert sdk.writes == [buy, sell]
+
+
+@pytest.mark.parametrize("case", [
+    "symlink", "hardlink", "public-lock", "public-directory", "alias", "timeout",
+])
+def test_scheduled_exit_guard_rejects_unsafe_or_busy_state(
+    tmp_path, monkeypatch, capsys, delivery_host, case,
+):
+    from trend_v3 import paper_cli
+
+    root, live, sdk, clock, call = open_stock(tmp_path, monkeypatch, capsys)
+    clock.at += timedelta(seconds=4)
+    token, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, ["危险信号"], delivery_host, monkeypatch,
+    )
+    assert call("plan", "--handoff", token) == 0
+    capsys.readouterr()
+    place_order = sdk.place_order
+
+    def place(**params):
+        status, rows = place_order(**params)
+        rows[0]["order_id"] = "synthetic-guard-sell"
+        return status, rows
+
+    monkeypatch.setattr(sdk, "place_order", place)
+    assert call("scheduled-danger", "--handoff", token) == 0
+    capsys.readouterr()
+    assert [row["trd_side"] for row in sdk.writes] == ["BUY", "SELL"]
+    writes = list(sdk.writes)
+    state = root / "reports/_evidence/.paper-entry"
+    (lock,) = state.glob("scheduled-danger-*.lock")
+    assert lock.stat().st_mode & 0o777 == 0o600
+    broker, calls = paper_cli.FutuPaperBroker, []
+
+    def observed_broker(*args, **kwargs):
+        calls.append(True)
+        return broker(*args, **kwargs)
+
+    monkeypatch.setattr(paper_cli, "FutuPaperBroker", observed_broker)
+    outside = tmp_path / "unrelated-private-file"
+    outside.write_text("preserve unrelated bytes")
+    outside.chmod(0o600)
+    held = None
+    if case == "symlink":
+        lock.unlink()
+        lock.symlink_to(outside)
+    elif case == "hardlink":
+        outside.unlink()
+        outside.hardlink_to(lock)
+    elif case == "public-lock":
+        lock.chmod(0o644)
+    elif case == "public-directory":
+        state.chmod(0o755)
+    elif case == "alias":
+        target = state.with_name("isolated-original-state")
+        state.rename(target)
+        state.symlink_to(target, target_is_directory=True)
+    else:
+        held = lock.open("r+")
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        with monkeypatch.context() as busy:
+            if case == "timeout":
+                elapsed = iter([0, 31])
+                busy.setattr(paper_cli, "monotonic", lambda: next(elapsed))
+            with pytest.raises(SystemExit, match="2"):
+                call("scheduled-danger", "--handoff", token)
+        assert not calls and sdk.writes == writes
+        message = capsys.readouterr().err
+        if case == "timeout":
+            assert "scheduled exit request is still in progress" in message
+        if case == "symlink":
+            assert outside.read_text() == "preserve unrelated bytes"
+    finally:
+        if held is not None:
+            held.close()
+    if case == "timeout":
+        # A bounded wait does not steal execution or make future recovery busy.
+        assert call("scheduled-danger", "--handoff", token) == 0
+        assert calls == [True] and sdk.writes == writes
 
 
 @pytest.mark.parametrize(

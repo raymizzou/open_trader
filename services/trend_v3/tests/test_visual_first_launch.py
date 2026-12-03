@@ -204,13 +204,27 @@ def launch_prompt(tmp_path, monkeypatch):
 def test_scheduled_prompt_requires_visual_board_before_api(launch_prompt):
     prompt = launch_prompt(smoke=False)
 
-    # Reuse must short-circuit fresh acquisition in the actual dispatch prompt.
+    # Morning review precedes conditional verified reuse, which short-circuits
+    # fresh acquisition; needing new facts still follows the visual-first path.
+    morning = "先核对晨间更新"
+    unchanged = (
+        "Only if existing evidence proves no fact change and the original report "
+        "can be verified"
+    )
     reuse = "reuse it without opening WeChat, fetching data or regenerating it"
+    sync = "recover only missing sync for that frozen revision"
+    fresh = "When fresh board data are needed"
     app = "read a visible 趋势动物Pro mini-program page"
     board = "大类资产 → 金融资产"
     fallback = "board-data API fallback"
     assert app in prompt
-    assert prompt.index(reuse) < prompt.index(app) < prompt.index(board)
+    assert prompt.index(morning) < prompt.index(unchanged) < prompt.index(reuse)
+    assert prompt.index(reuse) < prompt.index(sync) < prompt.index(fresh)
+    assert prompt.index(fresh) < prompt.index(app) < prompt.index(board)
+    assert "already exists, reuse it" not in prompt
+    assert "有新增或更正才发布下一版" in prompt
+    assert "无前版按 08:30 截至出完整首版并保留缺项" in prompt
+    assert "08:30 后观察的事实只能进入真实截至更晚的修订" in prompt
     assert prompt.index(board) < prompt.index(fallback)
     assert "Window → 趋势动物Pro" in prompt
     assert "overlapping scrolls to the group tail" in prompt

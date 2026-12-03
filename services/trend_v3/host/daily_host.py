@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -33,6 +33,25 @@ from daily_sync import (
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 
+
+def morning_report(verification, day):
+    """A fresh upload cannot promote an explicitly frozen early edition.
+
+    Old verified reports without a cutoff field keep their existing route.
+    A present but invalid cutoff is not a legacy record and fails closed.
+    """
+    if "cutoff" not in verification:
+        return True
+    try:
+        cutoff = datetime.fromisoformat(verification["cutoff"])
+        if cutoff.utcoffset() is None:
+            return False
+        local = cutoff.astimezone(TAIPEI)
+        return (
+            local.date().isoformat() == day and (local.hour, local.minute) >= (8, 30)
+        )
+    except (TypeError, ValueError):
+        return False
 
 def host_sync_once(home, day, launch, now=None):
     # Validate date before constructing any path.
@@ -168,9 +187,13 @@ def host_sync_once(home, day, launch, now=None):
                     timestamp=result["timestamp"],
                 ),
             )
-            if result["uploaded"] and (
+            if result["uploaded"] and morning_report(verification, day) and (
                 datetime.fromtimestamp(result["timestamp"], TAIPEI).date().isoformat()
                 == day
+                and (
+                    datetime.fromtimestamp(result["timestamp"], TAIPEI).hour,
+                    datetime.fromtimestamp(result["timestamp"], TAIPEI).minute,
+                ) >= (8, 30)
             ):
                 try:
                     from trend_v3.paper_authority import scheduled_launch
@@ -278,6 +301,50 @@ def ensure_companion(home, day, launch):
     ).pid
 
 
+def boot_sync(home, now):
+    """Recover today's delivery and a receipt-owned next-day evening edition.
+
+    Each report keeps its existing day lock/history. Failure on either day does
+    not prevent reconciliation of the other. Discovery never starts a report.
+    """
+    from trend_v3.paper_authority import scheduled_launch
+
+    root = home / ".local/share/trend-animals"
+    days = [now.date()]
+    if now.hour >= 16:
+        tomorrow = now.date() + timedelta(days=1)
+        try:
+            owner = scheduled_launch(home, root, tomorrow.isoformat())
+            opened = datetime.fromtimestamp(owner["created_ms"] / 1000, TAIPEI)
+            if (
+                now.replace(hour=16, minute=0, second=0, microsecond=0) <= opened <= now
+                and (root / "reports" / f"{tomorrow.isoformat()}.html").is_file()
+            ):
+                days.append(tomorrow)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            pass
+    results = []
+    current_code = 1
+    for candidate in days:
+        day = candidate.isoformat()
+        try:
+            try:
+                launch = scheduled_launch(home, root, day)["launch"]
+            except FileNotFoundError:
+                # Preserve today's existing legacy host-recovery route. Future
+                # discovery always requires its own trusted receipt above.
+                if candidate != now.date():
+                    raise
+                launch = "host-recovery-" + day
+            result = host_sync_once(home, day, launch, now.timestamp())
+            if candidate == now.date():
+                current_code = 0 if result["uploaded"] else 2
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            result = dict(day=day, status="sync pending")
+        results.append(result)
+    return results, current_code
+
+
 def main():
     home = Path.home()
     if Path(__file__).resolve().parent != home / ".config/trend-animals":
@@ -291,7 +358,15 @@ def main():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--boot", action="store_true")
     args = parser.parse_args()
-    day = args.day or datetime.now(TAIPEI).date().isoformat()
+    now = datetime.now(TAIPEI)
+    if args.boot and not args.once and args.day is None and args.launch is None:
+        results, code = boot_sync(home, now)
+        current = results[0]
+        if len(results) > 1:
+            current = current | {"additional_deliveries": results[1:]}
+        print(json.dumps(current, sort_keys=True))
+        return code
+    day = args.day or now.date().isoformat()
     launch = args.launch
     if not launch:
         path = home / ".config/trend-animals/daily-state" / f"{day}.launch.json"
