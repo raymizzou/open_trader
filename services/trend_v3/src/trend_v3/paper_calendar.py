@@ -23,8 +23,8 @@ def acquire_calendar(broker, report_day, revision, release, holdings, *, clock=N
     from .paper_facts import EQUITIES
 
     clock = clock or (lambda: datetime.now(UTC))
-    end = day(report_day) - timedelta(days=1)
-    start = end - timedelta(days=LOOKBACK_DAYS - 1)
+    basis = day(report_day) - timedelta(days=1)
+    start = basis - timedelta(days=LOOKBACK_DAYS - 1)
     codes = {}
     for holding in holdings:
         code = holding["code"]
@@ -36,6 +36,8 @@ def acquire_calendar(broker, report_day, revision, release, holdings, *, clock=N
             codes.setdefault(exchange, code)
     receipts = []
     for code in sorted(codes.values()):
+        requested_at = clock()
+        end = min(basis, requested_at.astimezone(TAIPEI).date())
         try:
             rows = broker.planning_quote(
                 "request_trading_days",
@@ -53,6 +55,7 @@ def acquire_calendar(broker, report_day, revision, release, holdings, *, clock=N
                 "code": code,
                 "start": start.isoformat(),
                 "end": end.isoformat(),
+                "requested_at": requested_at.isoformat(),
                 "acquired_at": clock().isoformat(),
                 "rows": days,
             }
@@ -67,7 +70,9 @@ def acquire_calendar(broker, report_day, revision, release, holdings, *, clock=N
     }
 
 
-def verified_calendars(document, report_day, revision, release, cutoff):
+def verified_calendars(
+    document, report_day, revision, release, cutoff, *, window_start=None
+):
     """Return independent per-market targets or an unresolved entry for that market."""
     from .paper_facts import EQUITIES
 
@@ -80,7 +85,14 @@ def verified_calendars(document, report_day, revision, release, cutoff):
         or document.get("source_revision") != revision
         or document.get("source_release") != release
         or cutoff is None
-        or cutoff.astimezone(TAIPEI).date() != stamp
+        or (
+            cutoff.astimezone(TAIPEI).date() != stamp
+            and not (
+                window_start is not None
+                and window_start <= cutoff
+                and cutoff.astimezone(TAIPEI).date() == stamp - timedelta(days=1)
+            )
+        )
     ):
         return {}
     basis = stamp - timedelta(days=1)
@@ -100,7 +112,22 @@ def verified_calendars(document, report_day, revision, release, cutoff):
             exchange not in exchanges
             and observed is not None
             and observed <= cutoff
-            and observed.astimezone(TAIPEI).date() == stamp
+            and (window_start is None or window_start <= observed)
+            and (
+                "requested_at" not in receipt
+                or (
+                    instant(receipt["requested_at"]) is not None
+                    and instant(receipt["requested_at"]) <= observed
+                )
+            )
+            and (
+                observed.astimezone(TAIPEI).date() == stamp
+                or (
+                    window_start is not None
+                    and window_start <= observed
+                    and observed.astimezone(TAIPEI).date() == stamp - timedelta(days=1)
+                )
+            )
             and day(receipt["start"]) == start
             and day(receipt["end"]) == basis
             and isinstance(rows, list)
@@ -147,12 +174,15 @@ def frozen_calendars(directory, projection, cutoff):
         digest = sha256(raw).hexdigest()
         if digest != reference.get("sha256"):
             return {}
+        from .paper_held_window import frozen_window
+
         return verified_calendars(
             strict_json(raw),
             projection["date"],
             reference["source_revision"],
             reference["source_release"],
             cutoff,
+            window_start=frozen_window(directory, projection),
         )
     except (KeyError, OSError, TypeError, ValueError):
         return {}
