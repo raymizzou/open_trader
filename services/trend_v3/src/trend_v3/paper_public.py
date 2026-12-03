@@ -1,6 +1,7 @@
 """Allowlisted simulation section shared by the reader and trusted publisher."""
 
 import re
+from datetime import date
 from html import escape
 
 FLAT_REASON = "原右侧开仓、当期温度为平"
@@ -200,7 +201,7 @@ _KELLY_STYLE_V3 = _KELLY_STYLE_OPEN + """\
 </style>"""
 KELLY_TABLE_STYLES = {
     1: _KELLY_STYLE_V1, 2: _KELLY_STYLE_V2,
-    3: _KELLY_STYLE_V3, 4: _KELLY_STYLE_V3,
+    3: _KELLY_STYLE_V3, 4: _KELLY_STYLE_V3, 5: _KELLY_STYLE_V3,
 }
 KELLY_COLUMNS = (
     "资产大类", "确认轮次", "有效收益", "胜率", "平均收益率", "盈亏比", "Kelly",
@@ -216,6 +217,10 @@ GROSS_KELLY_NOTE = KELLY_NOTE.replace(
     "平多轮次按费前成交金额统计；部分平仓不计入。其他样本须确认费用。",
 )
 
+KELLY_COLUMNS_V5 = tuple(
+    "有效收益率样本数" if column == "有效收益" else column for column in KELLY_COLUMNS
+)
+SAMPLE_KELLY_NOTE = GROSS_KELLY_NOTE.replace("有效收益", "有效收益率样本数")
 
 
 def _kelly_matches(kelly, report_day, revision):
@@ -277,7 +282,7 @@ def render_legacy_kelly(kelly, report_day, revision):
     return "\n".join([*parts, "</dd></div>"])
 
 
-def _kelly_held_exit_detail(cohorts):
+def _kelly_held_exit_detail(cohorts, *, modern=False, aggregate_samples=()):
     parts = []
     for cohort in cohorts:
         parts.append(
@@ -285,11 +290,18 @@ def _kelly_held_exit_detail(cohorts):
             f'{escape(cohort["discipline"])} · '
             f'{"费前平多" if cohort.get("basis") == "gross" else "已结算平多"}</p>'
         )
+        columns = KELLY_COLUMNS_V5 if modern else KELLY_COLUMNS
         stats = " · ".join(
             f"{column} {value}"
-            for column, value in zip(KELLY_COLUMNS[1:], cohort["metrics"], strict=True)
+            for column, value in zip(columns[1:], cohort["metrics"], strict=True)
         )
-        parts.append(f'<p class="kelly-order-facts">{escape(stats)}</p>')
+        same_scope = (
+            modern and len(cohorts) == 1 and bool(aggregate_samples)
+            and len(cohort.get("sample_ids", [])) == len(aggregate_samples)
+            and set(cohort["sample_ids"]) == set(aggregate_samples)
+        )
+        if not same_scope:
+            parts.append(f'<p class="kelly-order-facts">{escape(stats)}</p>')
         for trade in cohort["trades"]:
             pnl = trade.get("gross_pnl", trade.get("net_pnl"))
             result = holding_number(pnl)
@@ -301,13 +313,40 @@ def _kelly_held_exit_detail(cohorts):
                 f' · 平仓 {trade["closed_at"]}'
                 f' · 来源 {trade["date"]} {trade["revision"]}'
             )
+            if modern:
+                title = trade["code"]
+                if trade.get("name"):
+                    title = f'{trade["name"]}（{title}）'
+                facts = [title]
+                quantity = holding_number(trade.get("quantity"))
+                if quantity is not None and quantity > 0:
+                    facts.append(f"{quantity:f} 股")
+                for field, caption in (("buy_average", "买入均价"),
+                                       ("sell_average", "卖出均价")):
+                    number = holding_number(trade.get(field))
+                    if number is not None and number > 0:
+                        facts.append(f"{caption} {number:.2f} {trade['currency']}")
+                if trade.get("opened_at"):
+                    facts.append(f"开仓日期 {trade['opened_at']}")
+                else:
+                    facts.append(f"来源 {trade['date']} {trade['revision']}")
+                facts.append(f"平仓日期 {trade['closed_at']}")
+                basis = "费前" if "gross_pnl" in trade else "已结算"
+                facts.append(f"{basis}{outcome} {abs(result):.2f} {trade['currency']}")
+                if trade.get("return"):
+                    facts.append(f"收益率 {trade['return']}")
+                detail = " · ".join(facts)
             parts.append(f'<p class="kelly-order-facts">{escape(detail)}</p>')
     return "".join(parts)
 
 
-def _kelly_group_rows(index, group, metrics, trades, cohorts):
+def _kelly_group_rows(
+    index, group, metrics, trades, cohorts, *, modern=False, aggregate_samples=(),
+):
     detail = "".join(_kelly_trade(row, order_detail=True) for row in trades)
-    detail += _kelly_held_exit_detail(cohorts)
+    detail += _kelly_held_exit_detail(
+        cohorts, modern=modern, aggregate_samples=aggregate_samples,
+    )
     label = '<p class="kelly-detail-label">模拟单明细</p>'
     if not detail:
         label = (
@@ -324,7 +363,7 @@ def _kelly_group_rows(index, group, metrics, trades, cohorts):
     )
 
 
-def render_kelly(kelly, report_day, revision, *, table_version=4):
+def render_kelly(kelly, report_day, revision, *, table_version=5):
     if not _kelly_matches(kelly, report_day, revision):
         return KELLY_PLACEHOLDER
     label = f"模拟盘 · 日报 {report_day} {revision}"
@@ -340,7 +379,9 @@ def render_kelly(kelly, report_day, revision, *, table_version=4):
         f'<p class="kelly-label">{escape(label)}</p>',
         '<div class="kelly-scroll" tabindex="0" role="region" '
         'aria-label="资产大类统计，可横向滚动"><table class="kelly-stats"><thead><tr>',
-        "".join(f'<th scope="col">{column}</th>' for column in KELLY_COLUMNS),
+        "".join(f'<th scope="col">{column}</th>' for column in (
+            KELLY_COLUMNS_V5 if table_version >= 5 else KELLY_COLUMNS
+        )),
         "</tr></thead>",
     ]
     if table_version < 3:
@@ -351,7 +392,10 @@ def render_kelly(kelly, report_day, revision, *, table_version=4):
         orders = trades.get(group, [])
         if table_version >= 3:
             cohorts = kelly.get("held_exit_cohorts", {}).get(group, [])
-            parts.append(_kelly_group_rows(index, group, metrics, orders, cohorts))
+            parts.append(_kelly_group_rows(
+                index, group, metrics, orders, cohorts, modern=table_version >= 5,
+                aggregate_samples=kelly.get("aggregate_samples", {}).get(group, ()),
+            ))
             continue
         details = "".join(_kelly_trade(row) for row in orders)
         parts.extend((
@@ -367,6 +411,8 @@ def render_kelly(kelly, report_day, revision, *, table_version=4):
     note = KELLY_NOTE
     if table_version >= 4:
         note = GROSS_KELLY_NOTE
+    if table_version >= 5:
+        note = SAMPLE_KELLY_NOTE
     parts.append(f'</table></div><p class="kelly-note">{note}</p>')
     return "".join(parts)
 
@@ -375,7 +421,7 @@ def reason_label(reason):
     return PAPER_REASONS.get(reason) if isinstance(reason, str) else None
 
 
-def render_exits(rows):
+def render_exits(rows, *, modern=True):
     states = {
         "due": "待平多", "pending": "退出待核", "active": "已受理",
         "partial": "部分成交", "filled": "已成交", "cancelled": "已取消",
@@ -399,17 +445,34 @@ def render_exits(rows):
              if tag in labels]
             if isinstance(labels, list) else []
         )
-        details = [code, states[state], "、".join(reasons)]
+        try:
+            closed_at = date.fromisoformat(row.get("closed_at"))
+        except (TypeError, ValueError):
+            closed_at = None
+        closed = (
+            modern and state == "filled" and closed_at is not None
+            and closed_at.isoformat() == row.get("closed_at")
+            and (holding_number(row.get("filled")) or 0) > 0
+            and holding_number(row.get("remaining")) == 0
+        )
+        details = [
+            code, "已平仓" if closed else states[state],
+            "、".join(reasons),
+        ]
         if row.get("reason") == "exit_market_calendar_unverified":
             details.append("缺市场日历")
         quantities = (("sellable", "可卖"), ("filled", "已成交"), ("remaining", "剩余"))
         if state == "due" and row.get("sellable") is None:
             quantities = (("quantity", "归属"),)
             details.append("可卖待核")
+        if closed:
+            quantities = (("filled", "卖出"), ("remaining", "剩余"))
         for field, caption in quantities:
             number = holding_number(row.get(field))
             if number is not None and number >= 0 and number == int(number):
                 details.append(f"{caption} {int(number)} 股")
+        if closed:
+            details.append(f"平仓日期 {closed_at.isoformat()}")
         if state == "filled":
             net = holding_number(row.get("net_pnl"))
             currency = row.get("currency")
@@ -425,7 +488,9 @@ def render_exits(rows):
     return '<ul class="paper-exits">' + "".join(displayed) + "</ul>"
 
 
-def render_simulation(paper, report_day, report_revision, *, favorite_heat=None):
+def render_simulation(
+    paper, report_day, report_revision, *, favorite_heat=None, modern=True,
+):
     if (
         not isinstance(report_revision, str)
         or not re.fullmatch(r"v[0-9]{2,}", report_revision)
@@ -440,7 +505,7 @@ def render_simulation(paper, report_day, report_revision, *, favorite_heat=None)
     if "holdings" in paper:
         return render_holdings(
             paper["holdings"], report_day, report_revision, favorite_heat=favorite_heat
-        ) + render_exits(paper.get("held_exits"))
+        ) + render_exits(paper.get("held_exits"), modern=modern)
     rows = []
     for record in paper["results"] + paper["skipped"]:
         if not isinstance(record, dict):

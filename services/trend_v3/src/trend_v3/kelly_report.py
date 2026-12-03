@@ -520,7 +520,26 @@ def _gross_held_exits(root, as_of):
                         continue
                     (proceeds,) = amounts
                     key = (scope["identity"], reference, origin["attempt"])
+                    snapshot = report_execution(db, schema, opening)
+                    verified_fills = [
+                        authorized_attempt(token, snapshot) for token in fills
+                    ]
+                    terms = verified_fills[0][1]
+                    _, name, _ = _opening_label(opening, terms, evidence)
+                    # A later held snapshot proves quantity, not trade date.
+                    # Bound every original fill by authenticated submission and
+                    # first terminal observation; only a single day is exact.
+                    dates = {
+                        at.astimezone(TAIPEI).date().isoformat()
+                        for attempt, _, _, submitted in verified_fills
+                        for at in (submitted, instant(attempt["reconciled"]))
+                    }
                     row = {
+                        "sample_id": fingerprint(key),
+                        "name": name, "quantity": quantity,
+                        "buy_average": base / quantity,
+                        "sell_average": proceeds / quantity,
+                        **({"opened_at": next(iter(dates))} if len(dates) == 1 else {}),
                         "group": origin["group"],
                         "discipline": origin["discipline"]["version"],
                         "code": line["code"], "currency": line["currency"],
@@ -530,6 +549,13 @@ def _gross_held_exits(root, as_of):
                             max(at, flat_at).astimezone(TAIPEI).date().isoformat()
                         ),
                         "basis": "gross",
+                        "execution": {
+                            "position": line["position_key"], "origin": origin,
+                            "instrument_id": line["instrument_id"],
+                            "market": line["market"], "product": line["product"],
+                            "quantity": quantity, "exit_attempt": token,
+                            "signal": line["signal"],
+                        },
                     }
                     if key in rounds and rounds[key] != row:
                         conflicts.add(key)
@@ -537,6 +563,90 @@ def _gross_held_exits(root, as_of):
             except _UNVERIFIED:
                 continue
     return [row for key, row in rounds.items() if key not in conflicts]
+
+
+def completed_held_exits(root, selection, as_of):
+    """Match frozen identities to authenticated rounds still flat as of display."""
+    frozen = selection.get("held_exits", {}).get("rows", [])
+    cutoff = instant(selection.get("cutoff"))
+    if not frozen or cutoff is None or as_of < cutoff:
+        return {}
+    try:
+        rounds = _gross_held_exits(root, as_of) or []
+        database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+        result = {}
+        with read_execution(database) as (db, _):
+            for row in frozen:
+                if row.get("state") not in {"due", "pending"}:
+                    continue
+                matches = []
+                for trade in rounds:
+                    execution = trade["execution"]
+                    origin = execution["origin"]
+                    if (row.get("position") != execution["position"]
+                        or row.get("code") != trade["code"]
+                        or row.get("market") != execution["market"]
+                        or row.get("instrument_id", execution["instrument_id"])
+                        != execution["instrument_id"]):
+                        continue
+                    if "origin" in row and any(
+                        row["origin"].get(field) != origin.get(field)
+                        for field in ("plan", "attempt", "report", "order",
+                                      "open_fills", "account_identity", "account_scope",
+                                      "currency", "economic_instrument", "discipline")
+                    ):
+                        continue
+                    observations = []
+                    for position in db.execute(
+                        "SELECT as_of, body FROM position_history WHERE identity=?",
+                        (execution["position"],),
+                    ):
+                        at = instant(position["as_of"])
+                        body = strict_json(position["body"])
+                        if (at is not None and at <= as_of
+                            and instant(body.get("as_of")) == at):
+                            observations.append((at, body))
+                    held_at = max(
+                        (at for at, _ in observations if at <= cutoff), default=None,
+                    )
+                    latest_at = max((at for at, _ in observations), default=None)
+                    held = [body for at, body in observations if at == held_at]
+                    latest = [body for at, body in observations if at == latest_at]
+                    if len(held) != 1 or len(latest) != 1:
+                        continue
+                    before, now = held[0], latest[0]
+                    fills = origin["open_fills"]
+                    if (any(body.get("attribution_verified") is not True
+                            or any(body.get(field) != execution[field]
+                                   for field in ("market", "product"))
+                            or body.get("code") != trade["code"]
+                            or body.get("currency") != trade["currency"]
+                            for body in (before, now))
+                        or decimal(before.get("quantity")) != execution["quantity"]
+                        or decimal(before.get("average_entry"))
+                        != trade["base"] / execution["quantity"]
+                        or any(before.get("flat_attempts", {}).get(token)
+                               for token in fills)
+                        or decimal(now.get("quantity")) != 0
+                        or now.get("flat_attempts", {}).get(execution["exit_attempt"])
+                        != execution["quantity"]
+                        or any(now.get("flat_attempts", {}).get(token)
+                               != fill["quantity"]
+                               for token, fill in fills.items())
+                        or any(amount > before.get("flat_attempts", {}).get(token, 0)
+                               for token, amount in now.get("flat_attempts", {}).items()
+                               if token not in {*fills, execution["exit_attempt"]})):
+                        continue
+                    matches.append({
+                        "state": "filled", "closed_at": trade["closed_at"],
+                        "filled": execution["quantity"], "remaining": 0,
+                        "labels": execution["signal"].split("、"),
+                    })
+                if len(matches) == 1:
+                    result[row["position"]] = matches[0]
+        return result
+    except _UNVERIFIED:
+        return {}
 
 
 def _net_as_of(ledger, round_id, net, as_of):
@@ -567,10 +677,17 @@ def _cohort_details(settled):
             "discipline": version,
             **({"basis": "gross"} if rows[0].get("basis") == "gross" else {}),
             "metrics": metrics,
+            "sample_ids": [row["sample_id"] for row in rows if "sample_id" in row],
             "trades": [
                 {key: row[key] for key in (
                     "code", "currency", "date", "revision", "closed_at",
-                )} | {("gross_pnl" if row.get("basis") == "gross" else "net_pnl"):
+                )} | {
+                    key: str(row[key]) for key in (
+                        "name", "quantity", "buy_average", "sell_average", "opened_at",
+                    ) if key in row and row[key] is not None
+                } | ({"return": f"{row['net'] / row['base']:.2%}"}
+                     if row["base"] is not None and row["base"] > 0 else {})
+                | {("gross_pnl" if row.get("basis") == "gross" else "net_pnl"):
                      format(
                          row["net"].normalize()
                          if row.get("basis") == "gross" else row["net"], "f",
@@ -645,12 +762,15 @@ def _group_metrics(rounds):
     )
 
 
-def _scoped_metrics(ledger, report, groups, as_of, held=()):
+def _scoped_metrics(ledger, report, groups, as_of, held=(), *, with_samples=False):
     if ledger is None:
-        return {}
+        return ({}, {}) if with_samples else {}
     confirmed = {group: [] for group in groups}
+    sample_ids = {group: [] for group in groups}
     for row in held:
         confirmed[row["group"]].append((row["net"], row["base"]))
+        if "sample_id" in row:
+            sample_ids[row["group"]].append(row["sample_id"])
     unverified = set()
     scope, params = _sample_scope(ledger, report)
     rounds = ledger.execute(
@@ -680,10 +800,14 @@ def _scoped_metrics(ledger, report, groups, as_of, held=()):
                 unverified.add(group)
                 continue
             confirmed[group].append((net, base))
-        return {
+            sample_ids[group].append("ledger:" + row["round_id"])
+        metrics = {
             group: _group_metrics(rows)
             for group, rows in confirmed.items() if group not in unverified
         }
+        return (
+            metrics, {group: sample_ids[group] for group in metrics},
+        ) if with_samples else metrics
 
 
 def report_kelly(root, directory, report, as_of, *, gross=True):
@@ -704,6 +828,7 @@ def report_kelly(root, directory, report, as_of, *, gross=True):
     if not groups:
         return None
     samples, trades, metrics, cohorts, rule = None, [], {}, {}, None
+    aggregate_samples = {}
     path = root / "kelly-paper/paper-kelly.sqlite"
     with ExitStack() as stack:
         try:
@@ -723,11 +848,16 @@ def report_kelly(root, directory, report, as_of, *, gross=True):
             historical_groups = sorted(cohorts.keys() - set(groups))
             current = [row for row in settled if row["discipline"] == rule]
             samples = _settled_count(ledger, report, groups, as_of, current)
-            metrics = _scoped_metrics(
+            metrics, aggregate_samples = _scoped_metrics(
                 ledger, report, groups, as_of,
-                [row for row in current if row["group"] in groups],
+                [row for row in current if row["group"] in groups], with_samples=True,
             )
             if ledger is None and gross_rows is not None:
+                aggregate_samples = {
+                    group: [row["sample_id"] for row in current
+                            if row["group"] == group]
+                    for group in groups
+                }
                 samples = len(current)
                 metrics = {
                     group: _group_metrics([
@@ -752,6 +882,11 @@ def report_kelly(root, directory, report, as_of, *, gross=True):
                         ),
                         _group_metrics(()),
                     )
+            for group in historical_groups:
+                aggregate_samples[group] = [
+                    row["sample_id"] for row in current
+                    if row["group"] == group and "sample_id" in row
+                ]
             groups = [*groups, *historical_groups]
         except _UNVERIFIED:
             pass
@@ -763,6 +898,7 @@ def report_kelly(root, directory, report, as_of, *, gross=True):
         "complete_samples": samples,
         "metrics": metrics,
         "held_exit_cohorts": cohorts,
+        "aggregate_samples": aggregate_samples,
         "held_exit_discipline": rule,
         "board_date": report.projection.get("board_date"),
         "board_version": report.projection.get("board_version"),
@@ -834,7 +970,12 @@ def offline_kelly(path, report_day, revision, input_sha256):
 
 def offline_verified_reader(path, report_day, revision, input_sha256):
     """Read the full grouped reader and project Kelly through the host formatter."""
-    from .paper_report import KELLY_PRESENTATION, display_bytes
+    from .paper_report import (
+        KELLY_PRESENTATION,
+        display_bytes,
+        read_favorite_display,
+        stored_status,
+    )
 
     captured = _offline_report(path, report_day, revision, input_sha256)
     if captured is None:
@@ -842,6 +983,9 @@ def offline_verified_reader(path, report_day, revision, input_sha256):
     root, report, as_of, reader = captured
     kelly = report_kelly(root, path.parent, report, as_of)
     return display_bytes(
-        reader, None, report_day, revision,
+        reader, stored_status(
+            root, report_day, as_of, report.info, selection=report.selection,
+        ), report_day, revision,
+        favorite_heat=read_favorite_display(path.parent, report.info),
         kelly=kelly, presentation=KELLY_PRESENTATION,
     )
