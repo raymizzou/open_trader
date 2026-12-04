@@ -363,11 +363,11 @@ ${long_rows}
               <summary>
                 <span class="chevron" aria-hidden="true"></span>
                 <span class="class-name">${name}${ticker}</span>
-                <span class="stat"><span class="stat-label">组内排名</span><span class="number">${seat}</span></span>
-                <span class="stat"><span class="stat-label">强度</span><span class="number">${board_strength}</span></span>
+                ${rank}
+                <span class="stat"><span class="stat-label">强度</span><span class="number">${board_strength}</span>${summary_date}</span>
               </summary>
               <div class="ledger">
-                <p class="data-date">${date_note}</p>
+                ${ledger_date}
                 <div class="asset-group">
                   <h3>大类直属</h3>
 ${direct}
@@ -382,6 +382,15 @@ ${related}
                 </div>
               </div>
             </details>
+  </template>
+  <template id="class_rank">
+<span class="stat"><span class="stat-label">组内排名</span><span class="number">${seat}</span></span>
+  </template>
+  <template id="class_summary_date">
+<span class="stat-label">${date_note}</span>
+  </template>
+  <template id="class_ledger_date">
+<p class="data-date">${date_note}</p>
   </template>
   <template id="ticker">
  <span class="ticker">${code}</span>
