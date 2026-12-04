@@ -1,0 +1,951 @@
+"""Private, append-only journal of operator-reported simulated futures fills."""
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import stat
+import sys
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime
+from decimal import Decimal, localcontext
+from hashlib import sha256
+from pathlib import Path
+
+from .paper_authority import (
+    HEX_DIGEST,
+    SESSION_ID,
+    message_text,
+    private_bytes,
+    session_records,
+    strict_json,
+)
+from .paper_evidence import TAIPEI, day, decimal, instant
+
+JOURNAL = "manual-paper/trades.sqlite3"
+JOURNAL_MARKER = ".initialized"
+CONTRACT = re.compile(r"[A-Z][A-Z0-9.-]{0,28}[0-9]{2,6}", re.ASCII)
+MARKETS = dict(
+    CN="CNY", US="USD", HK="HKD", JP="JPY", SG="SGD", AU="AUD", CA="CAD", MY="MYR"
+)
+FILL_ACTIONS = {"open", "add", "close", "close_all"}
+PRICES = {"price", "fees"}
+ROUND_FACTS = {"signal", "group", "discipline"}
+RESULT_FIELDS = {"outcome", "net_pnl", "return_base", "return_rate", "multiplier"}
+IDENTITY = ("market", "contract", "direction", "unit")
+
+
+def home_root(home):
+    return home / ".local/share/trend-animals"
+
+
+def manual_host_evidence(root):
+    """Use the existing host-owned state, never a report workspace sidecar."""
+    if root.parts[-3:] != (".local", "share", "trend-animals"):
+        return None
+    return root.parents[2] / ".config/trend-animals/daily-state/manual-display"
+
+
+def _encoded(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def _digest(value):
+    return sha256(_encoded(value).encode()).hexdigest()
+
+
+def _source(home, source, now, *, legacy_mapping=None):
+    if not isinstance(source, dict) or set(source) != {
+        "session",
+        "cwd",
+        "at",
+        "text_sha256",
+    }:
+        raise ValueError("an original operator message is required")
+    session, cwd, digest = (
+        source.get(key) for key in ("session", "cwd", "text_sha256")
+    )
+    at = instant(source.get("at"))
+    if (
+        not isinstance(session, str)
+        or not SESSION_ID.fullmatch(session)
+        or not isinstance(cwd, str)
+        or not Path(cwd).is_absolute()
+        or not isinstance(digest, str)
+        or not HEX_DIGEST.fullmatch(digest)
+        or at is None
+        or at > now
+    ):
+        raise ValueError("original operator message reference is invalid")
+    matches = []
+    for record in session_records(home, session, Path(cwd)):
+        if (
+            record.get("type") != "response_item"
+            or instant(record.get("timestamp")) != at
+        ):
+            continue
+        item = record.get("payload", {})
+        text = message_text(item, "user")
+        meta = item.get("internal_chat_message_metadata_passthrough")
+        if (
+            not text
+            or text.lstrip().startswith(
+                (
+                    "# AGENTS.md instructions",
+                    "<environment_context>",
+                    "<hc ",
+                )
+            )
+            or (
+                meta is not None
+                and (
+                    not isinstance(meta, dict)
+                    or meta.get("content_item_kinds") != ["user.text"]
+                    or meta.get("content_item_metadata")
+                    != [{"provenance": {"type": "user"}}]
+                )
+            )
+            or sha256(text.encode()).hexdigest() != digest
+        ):
+            continue
+        if legacy_mapping is not None:
+            contract, market = legacy_mapping
+            words = {
+                word.rstrip(".")
+                for word in re.findall(r"[A-Z0-9][A-Z0-9.-]*", text.upper(), re.ASCII)
+            }
+            if contract not in words or words & MARKETS.keys() != {market}:
+                continue
+        matches.append(item.get("id"))
+    if len(matches) != 1:
+        raise ValueError("original operator message is unverified")
+    return _digest(["operator", session, matches[0], at.isoformat(), digest])
+
+
+@contextmanager
+def _database(root, *, write=False, create=False):
+    path = root / JOURNAL
+    if create:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Validate every path component, inode, owner and mode before SQLite opens it.
+    with closing(_checked_connect(path, write, create)) as db:
+        db.row_factory = sqlite3.Row
+        with db:
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS events (
+                        seq INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE,
+                        source_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
+                        recorded_at TEXT NOT NULL, body TEXT NOT NULL
+                    )
+                """)
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS source_replays (
+                        source_id TEXT PRIMARY KEY, event_id TEXT NOT NULL,
+                        fingerprint TEXT NOT NULL
+                    )
+                """)
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS deliveries (
+                        event_id TEXT PRIMARY KEY, report_day TEXT NOT NULL,
+                        revision TEXT NOT NULL, digest TEXT NOT NULL,
+                        basename TEXT NOT NULL
+                    )
+                """)
+            yield db
+        if create:
+            try:
+                marker = os.open(
+                    path.with_name(JOURNAL_MARKER),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                )
+            except FileExistsError:
+                pass
+            else:
+                os.close(marker)
+
+
+def _checked_connect(path, write, create):
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("manual journal path must be absolute and canonical")
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    fd = os.open("/", flags | os.O_DIRECTORY)
+    try:
+        for name in path.parts[1:-1]:
+            child = os.open(name, flags | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        directory = os.fstat(fd)
+        if directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
+            raise PermissionError(
+                "manual journal directory must be private to its owner"
+            )
+        if create and not path.exists():
+            evidence = manual_host_evidence(path.parents[1])
+            if os.path.lexists(path.with_name(JOURNAL_MARKER)) or (
+                evidence is not None and any(evidence.glob("latest-*.json"))
+            ):
+                raise FileNotFoundError("previously verified manual journal is missing")
+            try:
+                journal = os.open(
+                    path.name,
+                    os.O_WRONLY | os.O_EXCL | os.O_CREAT | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=fd,
+                )
+            except FileExistsError:
+                pass
+            else:
+                os.close(journal)
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            try:
+                value = os.stat(path.name + suffix, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if not suffix:
+                    raise
+                continue
+            if (
+                not stat.S_ISREG(value.st_mode)
+                or value.st_uid != os.geteuid()
+                or value.st_mode & 0o077
+                or value.st_nlink != 1
+            ):
+                raise PermissionError(
+                    "manual journal files must be private to their owner"
+                )
+    finally:
+        os.close(fd)
+    mode = "rw" if write else "ro"
+    return sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True)
+
+
+def _quantity(value):
+    if type(value) is not int or not 0 < value <= 10**9:
+        raise ValueError("an unambiguous positive whole futures quantity is required")
+    return value
+
+
+def _numbers(body, fields, *, signed=()):
+    for key in fields & body.keys():
+        if body[key] is None:
+            continue
+        value = decimal(body[key])
+        if value is None or (key not in signed and value < 0):
+            raise ValueError(f"invalid {key}")
+        body[key] = format(value, "f")
+
+
+def _fill(body, now):
+    if set(body) - (
+        set(IDENTITY)
+        | ROUND_FACTS
+        | PRICES
+        | (RESULT_FIELDS if body["action"] == "close_all" else set())
+        | {
+            "environment",
+            "action",
+            "trade_day",
+            "trade_at",
+            "quantity",
+            "round_id",
+            "distinct_fill",
+            "overlap_pending",
+        }
+    ):
+        raise ValueError("unrecognized fill field")
+    if body.get("environment") != "SIMULATE":
+        raise ValueError("manual fills require SIMULATE")
+    body["unit"] = {"手": "手", "张": "手", "contract": "手"}.get(body.get("unit"))
+    ref = body.get("round_id")
+    if ref is not None and (not isinstance(ref, str) or not HEX_DIGEST.fullmatch(ref)):
+        raise ValueError("invalid manual round identity")
+    if (
+        body.get("market") not in MARKETS
+        or body.get("unit") is None
+        or not isinstance(body.get("contract"), str)
+        or not CONTRACT.fullmatch(body["contract"])
+        or body.get("direction") not in {"long", "short"}
+    ):
+        raise ValueError(
+            "an unambiguous market, dated contract, direction and unit are required"
+        )
+    occurred = day(body.get("trade_day"))
+    at = body.get("trade_at")
+    if (
+        occurred is None
+        or occurred > now.astimezone(TAIPEI).date()
+        or (
+            at is not None
+            and (
+                (at := instant(at)) is None
+                or at > now
+                or at.astimezone(TAIPEI).date() != occurred
+            )
+        )
+    ):
+        raise ValueError(
+            "a valid trade day and optional timezone-aware time are required"
+        )
+    if at is not None:
+        body["trade_at"] = at.astimezone(UTC).isoformat()
+    if body["action"] != "close_all" or body.get("quantity") is not None:
+        _quantity(body.get("quantity"))
+    for key in ("distinct_fill", "overlap_pending"):
+        if key in body and type(body[key]) is not bool:
+            raise ValueError(f"invalid {key}")
+    _numbers(body, PRICES)
+    _labels(body)
+    if RESULT_FIELDS & body.keys():
+        _normalize_result(body)
+    for key in PRICES | ROUND_FACTS | {"trade_at", "round_id"}:
+        if body.get(key) is None:
+            body.pop(key, None)
+    if body["action"] == "close_all" and body.get("quantity") is None:
+        body.pop("quantity", None)
+
+
+def _labels(body):
+    if body.get("discipline") is not None and (
+        not isinstance(body["discipline"], str)
+        or not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*", body["discipline"])
+    ):
+        raise ValueError("invalid discipline version")
+    for key in ROUND_FACTS & body.keys():
+        if body[key] is not None and (
+            not isinstance(body[key], str)
+            or not body[key].strip()
+            or len(body[key]) > 120
+        ):
+            raise ValueError(f"invalid {key}")
+
+
+def _rows(db):
+    return [
+        strict_json(row["body"]) | {"recorded_at": row["recorded_at"]}
+        for row in db.execute("SELECT body, recorded_at FROM events ORDER BY seq")
+    ]
+
+
+def _visible(rows, report_day, as_of):
+    return [
+        row
+        for row in rows
+        if instant(row["recorded_at"]) <= as_of
+        and row["trade_day"] <= report_day
+        and (not row.get("trade_at") or instant(row["trade_at"]) <= as_of)
+    ]
+
+
+def _project(rows, report_day, as_of):
+    rows = _visible(rows, report_day, as_of)
+    rounds, fills = {}, {}
+    for row in rows:
+        action, event_id, round_id = (
+            row[key] for key in ("action", "event_id", "round_id")
+        )
+        if action in FILL_ACTIONS:
+            fills[event_id] = dict(row)
+            if round_id not in rounds:
+                rounds[round_id] = dict(row)
+        # Subsequent changes are interpreted against original immutable IDs.
+    for row in rows:
+        if row["action"] == "close_all":
+            rounds[row["round_id"]].update(
+                {key: row[key] for key in RESULT_FIELDS & row.keys()}
+            )
+        if row["action"] not in FILL_ACTIONS:
+            if row["round_id"] not in rounds:
+                continue
+            if row["action"] == "correct":
+                target = fills.get(row["target_event"])
+                if target is not None:
+                    target.update(row["changes"])
+                    target.setdefault("updates", []).append(
+                        [row["event_id"], row["recorded_at"]]
+                    )
+                    if target["event_id"] == rounds[row["round_id"]]["event_id"]:
+                        rounds[row["round_id"]].update(row["changes"])
+                        if "overlap_pending" in row["changes"]:
+                            rounds[row["round_id"]]["overlap_confirmed_distinct"] = (
+                                row["changes"]["overlap_pending"] is False
+                            )
+            elif row["action"] == "result":
+                rounds[row["round_id"]].update(
+                    {key: row[key] for key in RESULT_FIELDS & row.keys()}
+                )
+                closes = [
+                    fill
+                    for fill in fills.values()
+                    if fill["round_id"] == row["round_id"]
+                    and fill["action"] in {"close", "close_all"}
+                ]
+                if closes:
+                    closes[-1].setdefault("updates", []).append(
+                        [row["event_id"], row["recorded_at"]]
+                    )
+                    if "outcome" in row:
+                        closes[-1]["outcome"] = row["outcome"]
+    totals = dict.fromkeys(rounds, 0)
+    averages = dict.fromkeys(rounds)
+    entered = set()
+    for fill in sorted(fills.values(), key=lambda row: row["trade_day"]):
+        if fill.get("overlap_pending"):
+            continue
+        rid = fill["round_id"]
+        qty = fill["quantity"]
+        if fill["action"] in {"open", "add"}:
+            if rid in entered and totals[rid] == 0:
+                raise ValueError("an addition cannot reopen a fully closed round")
+            price = decimal(fill.get("price"))
+            previous = averages[rid]
+            with localcontext(prec=48):
+                averages[rid] = (
+                    price
+                    if not totals[rid]
+                    else (previous * totals[rid] + price * qty) / (totals[rid] + qty)
+                    if previous is not None and price is not None
+                    else None
+                )
+            totals[rid] += qty
+            entered.add(rid)
+        else:
+            totals[rid] -= qty
+            if rid not in entered or totals[rid] < 0:
+                raise ValueError("manual close exceeds the available quantity")
+    for rid, opening in rounds.items():
+        if not totals[rid] and (outcome := _checked_outcome(opening)) is not None:
+            opening["outcome"] = outcome
+        opening["average_entry"] = (
+            format(averages[rid], "f") if averages[rid] is not None else None
+        )
+    return rounds, list(fills.values()), totals
+
+
+def _select_round(body, rounds, totals, distinct):
+    identity = tuple(body[key] for key in IDENTITY)
+    candidates = [
+        key
+        for key, remaining in totals.items()
+        if remaining > 0 and tuple(rounds[key][name] for name in IDENTITY) == identity
+    ]
+    ref = body.get("round_id")
+    if ref is not None:
+        candidates = [key for key in candidates if key == ref]
+        if not candidates:
+            raise ValueError("manual fill does not match an open round")
+    if len(candidates) > 1:
+        raise ValueError("manual fill has an ambiguous round")
+    if body["action"] == "open":
+        if candidates:
+            if not distinct:
+                raise ValueError("a matching round exists; identify the addition")
+            body["action"] = "add"
+            return candidates[0]
+        return _digest(["round", body["event_id"]])
+    if not candidates:
+        raise ValueError("manual fill requires a matching open round")
+    rid = candidates[0]
+    if body["action"] == "close_all":
+        if body.get("quantity") not in (None, totals[rid]):
+            raise ValueError("full close quantity must match the open balance")
+        body["quantity"] = totals[rid]
+    return rid
+
+
+def _same_occurrence(request, saved):
+    if saved["action"] not in FILL_ACTIONS:
+        return False
+    openings = {"open", "add"}
+    fields = (*IDENTITY, "trade_day")
+    return (
+        (
+            request["action"] == saved["action"]
+            or (request["action"] in openings and saved["action"] in openings)
+        )
+        and all(request[key] == saved[key] for key in fields)
+        and request.get("round_id") in (None, saved["round_id"])
+        and request.get("quantity") in (None, saved["quantity"])
+        and not (
+            request.get("trade_at")
+            and saved.get("trade_at")
+            and request["trade_at"] != saved["trade_at"]
+        )
+    )
+
+
+def _existing(db, source_id, request, fingerprint, distinct):
+    row = db.execute(
+        "SELECT e.body, COALESCE(r.fingerprint, e.fingerprint) fingerprint "
+        "FROM events e LEFT JOIN source_replays r "
+        "ON r.event_id=e.event_id AND r.source_id=? "
+        "WHERE e.source_id=? OR r.source_id IS NOT NULL",
+        (source_id, source_id),
+    ).fetchone()
+    if row is not None:
+        if row["fingerprint"] != fingerprint:
+            raise ValueError("original message already recorded with different facts")
+        return strict_json(row["body"])
+    if distinct:
+        return None
+    exact = list(
+        db.execute(
+            "SELECT body FROM events WHERE fingerprint=? ORDER BY seq", (fingerprint,)
+        )
+    )
+    if len(exact) > 1:
+        raise ValueError("more than one matching fill; identify the original event")
+    if exact:
+        result = strict_json(exact[0]["body"])
+    elif request["action"] in FILL_ACTIONS:
+        possible = [row for row in _rows(db) if _same_occurrence(request, row)]
+        if not possible:
+            return None
+        if len(possible) != 1 or any(
+            request.get(key) is not None and request[key] != possible[0].get(key)
+            for key in PRICES | ROUND_FACTS | RESULT_FIELDS | {"overlap_pending"}
+        ):
+            raise ValueError(
+                "possible replay; identify the original fill or confirm another"
+            )
+        result = possible[0]
+    else:
+        return None
+    db.execute(
+        "INSERT INTO source_replays VALUES (?, ?, ?)",
+        (source_id, result["event_id"], fingerprint),
+    )
+    return result
+
+
+def _correction(body):
+    target, changes = body.get("target_event"), body.get("changes")
+    if (
+        set(body) != {"action", "target_event", "changes"}
+        or not isinstance(target, str)
+        or not HEX_DIGEST.fullmatch(target)
+        or not isinstance(changes, dict)
+        or not changes
+        or set(changes) - (PRICES | ROUND_FACTS | {"quantity", "overlap_pending"})
+    ):
+        raise ValueError("correction requires the original fill and supported changes")
+    if "quantity" in changes:
+        _quantity(changes["quantity"])
+    if "overlap_pending" in changes and type(changes["overlap_pending"]) is not bool:
+        raise ValueError("invalid overlap status")
+    _numbers(changes, PRICES)
+    _labels(changes)
+
+
+def _result(body):
+    rid = body.get("round_id")
+    if (
+        set(body) - (RESULT_FIELDS | {"action", "round_id"})
+        or not RESULT_FIELDS & body.keys()
+        or not isinstance(rid, str)
+        or not HEX_DIGEST.fullmatch(rid)
+    ):
+        raise ValueError("round result requires a matching round and confirmed facts")
+    _normalize_result(body)
+
+
+def _normalize_result(body):
+    fields = RESULT_FIELDS & body.keys()
+    if ("outcome" in body and body["outcome"] not in {"win", "loss", "flat"}) or any(
+        body[key] is None for key in fields
+    ):
+        raise ValueError("round result requires confirmed facts")
+    _numbers(body, fields - {"outcome"}, signed={"net_pnl", "return_rate"})
+    for key in {"return_base", "multiplier"} & fields:
+        if Decimal(body[key]) <= 0:
+            raise ValueError(f"{key} must be positive")
+    if (outcome := _checked_outcome(body)) is not None:
+        body["outcome"] = outcome
+
+
+def _checked_outcome(facts):
+    signs = set()
+    for key in ("net_pnl", "return_rate"):
+        if (value := decimal(facts.get(key))) is not None:
+            signs.add("win" if value > 0 else "loss" if value < 0 else "flat")
+    if (explicit := facts.get("outcome")) is not None:
+        signs.add(explicit)
+    if len(signs) > 1:
+        raise ValueError("round outcome conflicts with reported settlement")
+    net, base, rate = (
+        decimal(facts.get(key))
+        for key in (
+            "net_pnl",
+            "return_base",
+            "return_rate",
+        )
+    )
+    if net is not None and base is not None and rate is not None:
+        with localcontext(prec=64):
+            if net != base * rate:
+                raise ValueError(
+                    "reported rate conflicts with reported amount and base"
+                )
+    return next(iter(signs), None)
+
+
+def _result_day(body, rounds, fills, totals):
+    rid = body["round_id"]
+    round_fills = [fill for fill in fills if fill["round_id"] == rid]
+    if (
+        not round_fills
+        or totals[rid]
+        or not any(fill["action"] in {"close", "close_all"} for fill in round_fills)
+    ):
+        raise ValueError("round result requires a fully closed round")
+    if (outcome := _checked_outcome(rounds[rid] | body)) is not None:
+        body["outcome"] = outcome
+    return max(fill["trade_day"] for fill in round_fills)
+
+
+def record(root, home, body, now, *, legacy=None, clock=None):
+    if not isinstance(body, dict):
+        raise ValueError("manual trade input must be an object")
+    body = dict(body)
+    reference = body.pop("source", None)
+    mapping = (
+        (body["contract"], body["market"])
+        if legacy is not None and legacy.get("market_mapping") == "operator"
+        else None
+    )
+    operator_id = _source(home, reference, now, legacy_mapping=mapping)
+    source_id = (
+        _digest(["legacy", legacy["source"], legacy["record"]])
+        if legacy
+        else operator_id
+    )
+    action = body.get("action")
+    if action in FILL_ACTIONS:
+        _fill(body, now)
+    elif action == "correct":
+        _correction(body)
+    elif action == "result":
+        _result(body)
+    else:
+        raise ValueError("unrecognized manual trade action")
+    distinct = body.pop("distinct_fill", False)
+    fingerprint = _digest(body)
+    with _database(root, write=True, create=True) as db:
+        result = _existing(db, source_id, body, fingerprint, distinct)
+        if result is not None:
+            return _receipt(result)
+        now = clock() if clock else now
+        rows = _rows(db)
+        report_day = now.astimezone(TAIPEI).date().isoformat()
+        body["event_id"] = _digest(["event", source_id])
+        body["origin"] = (legacy or {}) | {
+            "kind": "operator" if legacy is None else "legacy",
+            "operator_source": reference,
+            "operator_message": operator_id,
+        }
+        if action == "correct":
+            _, fills, _ = _project(rows, report_day, now)
+            target = next(
+                (fill for fill in fills if fill["event_id"] == body["target_event"]),
+                None,
+            )
+            if target is None:
+                raise ValueError("correction requires an existing fill")
+            if set(body["changes"]) & ROUND_FACTS and target["action"] != "open":
+                raise ValueError(
+                    "opening attribution requires the original opening fill"
+                )
+            body.update(round_id=target["round_id"], trade_day=target["trade_day"])
+        elif action == "result":
+            rounds, fills, totals = _project(rows, report_day, now)
+            body["trade_day"] = _result_day(body, rounds, fills, totals)
+        else:
+            rounds, _, totals = _project(rows, body["trade_day"], now)
+            body["round_id"] = _select_round(body, rounds, totals, distinct)
+            opening = rounds.get(body["round_id"], {})
+            if (
+                body.get("trade_at")
+                and opening.get("trade_at")
+                and (instant(body["trade_at"]) < instant(opening["trade_at"]))
+            ):
+                raise ValueError("manual fill predates the round opening")
+        recorded_at = now.astimezone(UTC).isoformat()
+        _project(rows + [body | {"recorded_at": recorded_at}], report_day, now)
+        db.execute(
+            "INSERT INTO events (event_id, source_id, fingerprint, recorded_at, body)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (body["event_id"], source_id, fingerprint, recorded_at, _encoded(body)),
+        )
+    return _receipt(body)
+
+
+def _original_legacy(item, market, now):
+    required = {
+        "source",
+        "environment",
+        "instrument",
+        "contract",
+        "product",
+        "open_date",
+        "opening_side",
+        "opening_quantity",
+        "quantity_unit",
+        "status",
+        "recorded_at",
+    }
+    closing = {"close_date", "closing_price", "realized_pnl", "outcome"}
+    fields = required | closing | {"entry_signal_reported", "opening_price", "market"}
+    if (
+        required - item.keys()
+        or item.keys() - fields
+        or item["product"] != "期货"
+        or item["status"] != "待平仓回报"
+        or any(item.get(key) is not None for key in closing)
+    ):
+        raise ValueError("legacy file must describe one unresolved simulated opening")
+    direction = {
+        "买入开多": "long",
+        "买入开仓": "long",
+        "卖出开空": "short",
+        "卖出开仓": "short",
+    }.get(item["opening_side"])
+    original_at = instant(item["recorded_at"])
+    opened = day(item["open_date"])
+    if (
+        direction is None
+        or original_at is None
+        or opened is None
+        or original_at > now
+        or original_at.astimezone(TAIPEI).date() < opened
+        or any(
+            not isinstance(item[key], str)
+            or not item[key].strip()
+            or len(item[key]) > 120
+            for key in ("source", "instrument")
+        )
+        or not isinstance(item["contract"], str)
+        or not CONTRACT.fullmatch(item["contract"])
+    ):
+        raise ValueError("legacy opening identity or registration date is unverified")
+    fill = {
+        "environment": item["environment"],
+        "market": market,
+        "contract": item["contract"],
+        "direction": direction,
+        "unit": item["quantity_unit"],
+        "action": "open",
+        "trade_day": item["open_date"],
+        "quantity": item["opening_quantity"],
+        "signal": item.get("entry_signal_reported"),
+        "price": item.get("opening_price"),
+    }
+    original = {
+        "source": item["source"],
+        "instrument": item["instrument"],
+        "recorded_at": item["recorded_at"],
+        "market_mapping": "legacy" if item.get("market") is not None else "operator",
+        "record": _digest(
+            [
+                item["contract"],
+                item["open_date"],
+                direction,
+                original_at.astimezone(UTC).isoformat(),
+            ]
+        ),
+    }
+    return fill, original
+
+
+def import_legacy(root, home, path, authorization, now, *, clock=None):
+    if (
+        not isinstance(authorization, dict)
+        or "source" not in authorization
+        or set(authorization) - {"source", "market"}
+    ):
+        raise ValueError("legacy import requires an original operator message")
+    raw = private_bytes(path.absolute(), limit=65_536)
+    item = strict_json(raw)
+    if isinstance(item, dict) and "schema" not in item:
+        recorded_market = item.get("market")
+        proposed_market = authorization.get("market")
+        if recorded_market is not None and proposed_market not in (
+            None,
+            recorded_market,
+        ):
+            raise ValueError("confirmed market conflicts with the original legacy file")
+        market = recorded_market if recorded_market is not None else proposed_market
+        if not isinstance(market, str) or market not in MARKETS:
+            raise ValueError("confirm the legacy contract's market before importing")
+        fill, origin = _original_legacy(item, market, now)
+        return record(
+            root,
+            home,
+            fill | {"source": authorization["source"]},
+            now,
+            legacy=origin | {"sha256": sha256(raw).hexdigest()},
+            clock=clock,
+        )
+    if "market" in authorization:
+        raise ValueError("the prepared legacy fill already specifies a market")
+    if (
+        not isinstance(item, dict)
+        or set(item) != {"schema", "source", "record", "fill"}
+        or item["schema"] != "trend-v3-manual-trade-legacy.v1"
+        or any(
+            not isinstance(item[key], str)
+            or not item[key].strip()
+            or len(item[key]) > 120
+            for key in ("source", "record")
+        )
+        or not isinstance(item["fill"], dict)
+        or item["fill"].get("action") != "open"
+        or ("source" in item["fill"] or "distinct_fill" in item["fill"])
+    ):
+        raise ValueError(
+            "legacy import requires an identified owner-reviewed opening fill"
+        )
+    origin = {key: item[key] for key in ("source", "record")} | {
+        "sha256": sha256(raw).hexdigest()
+    }
+    return record(
+        root, home, item["fill"] | authorization, now, legacy=origin, clock=clock
+    )
+
+
+def _receipt(body):
+    return {key: body[key] for key in ("event_id", "round_id")}
+
+
+def backfill_at(trade_day, recorded_at):
+    recorded = instant(recorded_at).astimezone(TAIPEI)
+    return recorded.isoformat() if recorded.date().isoformat() > trade_day else None
+
+
+def read_snapshot(root, report_day, as_of, *, delivery=False):
+    try:
+        with _database(root) as db:
+            rows = _visible(_rows(db), report_day, as_of)
+            receipts = (
+                {
+                    row["event_id"]: dict(row)
+                    for row in db.execute("SELECT * FROM deliveries")
+                }
+                if delivery
+                else {}
+            )
+    except FileNotFoundError:
+        return {
+            "state": "missing",
+            "positions": [],
+            "fills": [],
+            "rounds": [],
+            "previously_initialized": os.path.lexists(
+                (root / JOURNAL).with_name(JOURNAL_MARKER)
+            ),
+        }
+    rounds, fills, totals = _project(rows, report_day, as_of)
+    positions = [
+        {
+            "round_id": key,
+            "code": f"{opening['market']}.{opening['contract']}",
+            "market": opening["market"],
+            "currency": MARKETS[opening["market"]],
+            "quantity": -totals[key]
+            if opening["direction"] == "short"
+            else totals[key],
+            "trade_day": opening["trade_day"],
+            "direction": opening["direction"],
+            "unit": opening["unit"],
+            "product": "future",
+            "average_entry": opening["average_entry"],
+            "unrealized_pnl": None,
+            "source": "manual",
+            "backfill_at": backfill_at(opening["trade_day"], opening["recorded_at"]),
+        }
+        for key, opening in rounds.items()
+        if totals[key] > 0
+    ]
+    pending = {fill["round_id"] for fill in fills if fill.get("overlap_pending")}
+    result = {
+        "state": "verified",
+        "positions": positions,
+        "event_ids": [row["event_id"] for row in rows],
+        "rounds": [
+            opening
+            | {
+                "remaining": totals[rid],
+                "source": "manual",
+                "overlap_pending": rid in pending,
+            }
+            for rid, opening in rounds.items()
+        ],
+        "fills": [fill | {"price": fill.get("price")} for fill in fills],
+    }
+
+    if delivery:
+        result["delivery"] = {
+            key: {"state": "verified", **receipts[key]}
+            if key in receipts
+            else {"state": "pending"}
+            for key in result["event_ids"]
+        }
+    return result
+
+
+def confirm_delivery(root, event_ids, day, revision, digest, basename):
+    """Retain the first verified host copy that included each event."""
+    if not event_ids:
+        return
+    with _database(root, write=True) as db:
+        db.executemany(
+            "INSERT OR IGNORE INTO deliveries "
+            "SELECT event_id, ?, ?, ?, ? FROM events WHERE event_id=?",
+            [(day, revision, digest, basename, key) for key in event_ids],
+        )
+
+
+def main(argv=None, *, clock=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("record")
+    legacy = commands.add_parser("import-legacy")
+    legacy.add_argument("input", type=Path)
+    status = commands.add_parser("status")
+    status.add_argument("report_day")
+    status.add_argument("--as-of")
+    args = parser.parse_args(argv)
+    home = Path.home()
+    root = home_root(home)
+    if clock is None:
+
+        def clock():
+            return datetime.now(UTC)
+
+    now = clock()
+    try:
+        if args.command in ("record", "import-legacy"):
+            raw = sys.stdin.read(65_537)
+            if len(raw) > 65_536:
+                raise ValueError("manual trade input exceeds the supported size")
+            body = strict_json(raw)
+            result = (
+                record(root, home, body, now, clock=clock)
+                if args.command == "record"
+                else import_legacy(root, home, args.input, body, now, clock=clock)
+            )
+        else:
+            as_of = instant(args.as_of) if args.as_of else now
+            if day(args.report_day) is None or as_of is None or as_of > now:
+                raise ValueError("status requires a valid report day and past cutoff")
+            result = read_snapshot(root, args.report_day, as_of, delivery=True)
+    except (OSError, sqlite3.Error, TypeError, ValueError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    print(_encoded(result))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

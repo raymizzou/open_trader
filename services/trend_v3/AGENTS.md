@@ -6,6 +6,13 @@ The freshness gate compares the class data date with the expected data date
 supplied by the caller. An exact match only passes the freshness condition.
 The caller owns calendar decisions and all other opening conditions.
 
+## Manual simulated trades
+
+For manual fills, backfills, corrections or round results, read the
+[manual trade skill](.agents/skills/trend-v3-manual-trade/SKILL.md) before
+planning or recording. The [host SOP](host/README.md#手工模拟成交台账)
+describes the private journal shared with the official daily report.
+
 ## Daily report delivery
 
 - In every session or tab that delivers a Trend V3 report to Ray, use the

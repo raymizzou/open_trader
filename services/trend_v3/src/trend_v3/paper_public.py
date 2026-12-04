@@ -1,7 +1,7 @@
 """Allowlisted simulation section shared by the reader and trusted publisher."""
 
 import re
-from datetime import date
+from datetime import date, datetime
 from html import escape
 
 FLAT_REASON = "原右侧开仓、当期温度为平"
@@ -230,8 +230,8 @@ SAMPLE_KELLY_NOTE = GROSS_KELLY_NOTE.replace("有效收益", "有效收益率样
 def _kelly_matches(kelly, report_day, revision):
     return (
         kelly is not None
-        and kelly["date"] == report_day
-        and kelly["revision"] == revision
+        and kelly.get("date") == report_day
+        and kelly.get("revision") == revision
     )
 
 
@@ -507,9 +507,15 @@ def render_simulation(
     ):
         return PAPER_PLACEHOLDER
     if "holdings" in paper:
-        return render_holdings(
+        pending = (
+            '<p class="positions-note">持仓证据待核</p>'
+            if paper.get("manual_status") == "unavailable" else ""
+        )
+        return pending + render_holdings(
             paper["holdings"], report_day, report_revision, favorite_heat=favorite_heat
-        ) + render_exits(paper.get("held_exits"), modern=modern)
+        ) + render_exits(paper.get("held_exits"), modern=modern) + render_manual_fills(
+            paper.get("manual_fills", ()),
+        )
     rows = []
     for record in paper["results"] + paper["skipped"]:
         if not isinstance(record, dict):
@@ -585,6 +591,41 @@ def render_simulation(
     if rows:
         return section + '\n        <ul role="list">' + "".join(rows) + "</ul>"
     return section
+
+
+def render_manual_fills(fills):
+    rows = []
+    for fill in fills:
+        market, contract, quantity = (
+            fill.get("market"), fill.get("contract"), fill.get("quantity"),
+        )
+        code = f"{market}.{contract}"
+        direction = {
+            "long": "做多" if fill.get("action") in ("open", "add") else "平多",
+            "short": "开空" if fill.get("action") in ("open", "add") else "平空",
+        }.get(fill.get("direction"))
+        if not PAPER_CODE.fullmatch(code) or direction is None or (
+            type(quantity) is not int or quantity <= 0
+        ):
+            continue
+        try:
+            trade_day = date.fromisoformat(fill.get("trade_day", "")).isoformat()
+        except (TypeError, ValueError):
+            continue
+        words = [f"交易日 {trade_day}", code, direction, f"已成交 {quantity} 手"]
+        if fill.get("overlap_pending") is True:
+            words.append("待核")
+        if result := {"win": "赢", "loss": "负", "flat": "平"}.get(fill.get("outcome")):
+            words.append(result)
+        if fill.get("backfill_at"):
+            words.append("补录 " + fill["backfill_at"])
+        rows.append("<li>" + escape(" · ".join(words)) + "</li>")
+    if not rows:
+        return ""
+    return (
+        '<details class="manual-fills"><summary>模拟单明细</summary><ul>'
+        + "".join(rows) + "</ul></details>"
+    )
 
 
 HOLDINGS_STYLE = """<style>
@@ -697,6 +738,8 @@ def render_holdings(holdings, report_day, revision, *, favorite_heat=None):
         unit = (
             code.split(".")[-1]
             if product == "crypto"
+            else "手"
+            if product == "future" and row.get("source") == "manual"
             else "张"
             if product == "future"
             else "股"
@@ -730,6 +773,23 @@ def render_holdings(holdings, report_day, revision, *, favorite_heat=None):
                 market, label + "期货"
             )
         symbol = escape(code.split(".", 1)[-1])
+        if row.get("source") == "manual":
+            direction = {"long": "做多", "short": "开空"}.get(row.get("direction"))
+            try:
+                opened = date.fromisoformat(row.get("trade_day", "")).isoformat()
+            except (TypeError, ValueError):
+                opened = None
+            if direction and opened:
+                detail = f"{direction} · 交易日 {opened}"
+                if row.get("stale") is True:
+                    detail += " · 待核"
+                try:
+                    backfill = datetime.fromisoformat(row.get("backfill_at") or "")
+                except (TypeError, ValueError):
+                    backfill = None
+                if backfill is not None and backfill.utcoffset() is not None:
+                    detail += f" · 补录 {backfill.isoformat()}"
+                symbol += "<br><small>" + escape(detail) + "</small>"
         if favorite_heat is not None and qty is not None:
             from trend_v3.favorite_heat import HEAT_LABELS, display_values
 

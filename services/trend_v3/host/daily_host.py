@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -13,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from daily_handoff import check_handoff
 from daily_lifecycle import atomic_json
-from daily_paper import continuing, refresh_display
+from daily_paper import acknowledge_manual_display, continuing, refresh_display
 from daily_support import SyncDenied, retry_sync, sync_allowed
 from daily_sync import (
     PIN,
@@ -87,7 +88,7 @@ def handoff_phase(home, root, owner, verification, at):
     return None
 
 
-def host_sync_once(home, day, launch, now=None):
+def host_sync_once(home, day, launch, now=None, *, manual_only=False):
     # Validate date before constructing any path.
     if datetime.fromisoformat(day).date().isoformat() != day:
         raise ValueError("invalid date")
@@ -119,7 +120,11 @@ def host_sync_once(home, day, launch, now=None):
                 atomic_json(pinned, {k: identity[k] for k in keys})
 
             history = delivery_history(home, day, launch, identity)
-            refresh_display(root, day)
+            at = (
+                datetime.fromtimestamp(now, TAIPEI)
+                if manual_only and now is not None else None
+            )
+            manifest = refresh_display(root, day, at)
             source, digest, revision = latest_report(root, day)
 
             def authorize():
@@ -223,6 +228,15 @@ def host_sync_once(home, day, launch, now=None):
             )
             if result["uploaded"]:
                 try:
+                    acknowledge_manual_display(
+                        root, day, revision, digest, entry["basename"], manifest,
+                    )
+                except (OSError, ValueError, sqlite3.Error):
+                    # Keep the independently verified report upload. Pending
+                    # manual acknowledgements are retried from the same edition.
+                    result["manual_delivery"] = "pending"
+            if result["uploaded"] and not manual_only:
+                try:
                     from trend_v3.paper_authority import scheduled_launch
 
                     at = datetime.fromtimestamp(result["timestamp"], TAIPEI)
@@ -259,6 +273,20 @@ def host_sync_once(home, day, launch, now=None):
                 ),
             )
             raise
+
+
+def sync_manual_delivery(home, now):
+    """Use existing current-day sync authority with planning notifications disabled."""
+    day = now.astimezone(TAIPEI).date().isoformat()
+    root = home / ".local/share/trend-animals"
+    if not (root / "reports" / f"{day}.html").is_file():
+        return {"day": day, "uploaded": False, "status": "awaiting first report"}
+    launch_path = home / ".config/trend-animals/daily-state" / f"{day}.launch.json"
+    try:
+        launch = json.loads(read_file(launch_path))["launch"]
+    except FileNotFoundError:
+        launch = "host-recovery-" + day
+    return host_sync_once(home, day, launch, now.timestamp(), manual_only=True)
 
 
 def companion(home, day, launch, window=86400, interval=60):
@@ -380,8 +408,21 @@ def main():
     parser.add_argument("--launch")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--boot", action="store_true")
+    parser.add_argument("--manual-delivery", action="store_true")
     args = parser.parse_args()
     now = datetime.now(TAIPEI)
+    if args.manual_delivery:
+        if args.day or args.launch or args.once or args.boot:
+            parser.error("--manual-delivery only uses the current host report")
+        try:
+            result = sync_manual_delivery(home, now)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            result = dict(
+                day=now.date().isoformat(), uploaded=False, status="sync pending",
+            )
+        print(json.dumps(result, sort_keys=True))
+        confirmed = result["uploaded"] and result.get("manual_delivery") != "pending"
+        return 0 if confirmed else 2
     if args.boot and not args.once and args.day is None and args.launch is None:
         results, code = boot_sync(home, now)
         current = results[0]

@@ -26,6 +26,10 @@ current readiness or health claims. If evidence is unavailable, report UNKNOWN;
 do not run an expensive or external gate solely to fill the gap unless the current
 request requires it.
 
+For planning or recording “手工记模拟成交”, “补记一笔”, or a follow-up
+price, correction or closing result, first read the repository's
+[Trend V3 manual trade skill](services/trend_v3/.agents/skills/trend-v3-manual-trade/SKILL.md).
+
 Every session or tab that delivers a Trend V3 report to Ray, including a
 single-item correction, follows the
 [Trend V3 report delivery rules](services/trend_v3/AGENTS.md#daily-report-delivery).

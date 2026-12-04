@@ -1,0 +1,19 @@
+{
+  "source": "操作者自报",
+  "environment": "SIMULATE",
+  "instrument": "虚构期货示例",
+  "contract": "EX2712",
+  "product": "期货",
+  "open_date": "2026-11-03",
+  "opening_side": "买入开多",
+  "opening_quantity": 1,
+  "quantity_unit": "手",
+  "entry_signal_reported": "温转热",
+  "opening_price": null,
+  "close_date": null,
+  "closing_price": null,
+  "realized_pnl": null,
+  "outcome": null,
+  "status": "待平仓回报",
+  "recorded_at": "2026-11-04T10:45:00+08:00"
+}
