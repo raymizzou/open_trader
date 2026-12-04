@@ -53,6 +53,40 @@ def morning_report(verification, day):
     except (TypeError, ValueError):
         return False
 
+def handoff_phase(home, root, owner, verification, at):
+    """Classify verified facts separately from the current notification window."""
+    from trend_v3.paper_authority import latest_report as paper_report
+    from trend_v3.paper_evidence import instant
+    from trend_v3.paper_facts import previous_close_gap, retained_bridge
+
+    day = owner["day"]
+    midnight = datetime.fromisoformat(day).replace(tzinfo=TAIPEI)
+    morning = midnight.replace(hour=8, minute=30)
+    cutoff = instant(verification.get("cutoff"))
+    if morning_report(verification, day):
+        if morning <= at < midnight + timedelta(days=1) and (
+            "cutoff" not in verification or cutoff <= at
+        ):
+            return "execution"
+        return None
+    start = midnight - timedelta(hours=8)
+    if (
+        cutoff is None or not start <= cutoff < morning or cutoff > at
+        or not start.timestamp() * 1000 <= owner["created_ms"] <= at.timestamp() * 1000
+        or not start <= at < midnight.replace(hour=16)
+    ):
+        return None
+    report, selected, info = paper_report(root, day, PIN)
+    evidence = root / "reports/_evidence"
+    rows = retained_bridge(report, selected, info, evidence, for_paper=True)
+    if rows is not None and any(
+        row["state"] == "qualified"
+        and previous_close_gap(report, row, evidence) is None for row in rows
+    ):
+        return "planning" if at < morning else "execution"
+    return None
+
+
 def host_sync_once(home, day, launch, now=None):
     # Validate date before constructing any path.
     if datetime.fromisoformat(day).date().isoformat() != day:
@@ -187,33 +221,22 @@ def host_sync_once(home, day, launch, now=None):
                     timestamp=result["timestamp"],
                 ),
             )
-            if result["uploaded"] and morning_report(verification, day) and (
-                datetime.fromtimestamp(result["timestamp"], TAIPEI).date().isoformat()
-                == day
-                and (
-                    datetime.fromtimestamp(result["timestamp"], TAIPEI).hour,
-                    datetime.fromtimestamp(result["timestamp"], TAIPEI).minute,
-                ) >= (8, 30)
-            ):
+            if result["uploaded"]:
                 try:
                     from trend_v3.paper_authority import scheduled_launch
 
+                    at = datetime.fromtimestamp(result["timestamp"], TAIPEI)
                     owner = scheduled_launch(home, root, day)
-                    if owner["launch"] == launch:
+                    phase = handoff_phase(home, root, owner, verification, at)
+                    if owner["launch"] == launch and phase is not None:
                         check_handoff(
-                            home,
-                            root,
-                            owner,
-                            result,
-                            verification,
+                            home, root, owner, result, verification,
                             lambda: authorize() and target_matches(folder, entry),
                             wake=entry.get("holdings_refreshed") is not True,
+                            phase=phase,
                         )
                 except (
-                    KeyError,
-                    OSError,
-                    TypeError,
-                    ValueError,
+                    KeyError, OSError, TypeError, ValueError,
                     subprocess.SubprocessError,
                 ):
                     # Native notification and upload have independent outcomes.

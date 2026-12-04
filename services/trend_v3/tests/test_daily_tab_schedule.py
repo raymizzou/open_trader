@@ -786,9 +786,23 @@ def test_late_board_and_sync_status_are_reported_separately(host):
     assert (
         "Openings still require an explicit original-tab user decision"
     ) in instruction
-    assert "Only an explicit original-tab reply permits" in formal
-    assert "follow the host's scoped scheduled-danger instructions" in formal
+    assert (
+        "Only an explicit original-tab reply permits "
+        "paper_cli --report-date 2026-12-02 cycle PLAN."
+    ) in formal
+    planning_only = "A planning-only notice permits generation and display only."
+    morning_execution = (
+        "Follow scoped scheduled-danger instructions only in the morning "
+        "execution handoff."
+    )
+    final_display = "Show the exact plan display by itself in a final reply."
+    assert planning_only in formal
+    assert morning_execution in formal
+    assert final_display in formal
+    assert formal.index(planning_only) < formal.index(morning_execution)
+    assert formal.index(morning_execution) < formal.index(final_display)
     assert "Wait for Ray on openings." in formal
+    assert "A missed preopen approval never authorizes automatic catch-up." in formal
 
 
 @pytest.mark.parametrize(

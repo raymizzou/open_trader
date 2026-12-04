@@ -26,6 +26,7 @@ from .paper_authority import (
     read_json,
     release_pin,
     require_private_dir,
+    scheduled_launch,
     scheduled_scope,
     session_records,
     transcript_replies,
@@ -302,7 +303,7 @@ PUBLIC_ERRORS = {
 }
 
 
-def verify_host_handoff(home, scope, info, token, *, fresh):
+def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
     binding = handoff_identity(scope["date"], scope["launch"], info)
     path = home / ".config/trend-animals/daily-state" / (
         f"{scope['date']}.paper-handoff.json"
@@ -315,6 +316,7 @@ def verify_host_handoff(home, scope, info, token, *, fresh):
         or any(notice.get(key) != value for key, value in binding.items())
         or notice.get("session") != scope["id"]
         or notice.get("status") not in {"requested", "displayed"}
+        or (execution and notice.get("phase", "execution") != "execution")
         or upload.get("source") != "host Foundation"
         or not 0 <= checked_at.timestamp() - upload.get("timestamp", 0)
         or (fresh and checked_at.timestamp() - upload["timestamp"] > 300)
@@ -390,7 +392,9 @@ def run_daily(args):
         raise ValueError("original scheduled report date is unavailable")
     scope = scheduled_scope(home, root, report_day, args.session)
     artifacts = latest_report(root, report_day, release_pin(home), source_only=True)
-    binding = verify_host_handoff(home, scope, artifacts[2], args.handoff, fresh=True)
+    binding = verify_host_handoff(
+        home, scope, artifacts[2], args.handoff, fresh=True, execution=True
+    )
     retained_bridge(*artifacts, root / "reports/_evidence", for_paper=True)
     with scheduled_exit_request(root, binding):
         # Re-read all authority, time, frozen artifacts, current plan and broker
@@ -407,6 +411,8 @@ def run_daily_once(args):
     allowed = {today.isoformat()}
     if args.command != "manual-holdings":
         allowed.add((today - timedelta(days=1)).isoformat())
+    if args.command == "plan":
+        allowed.add((today + timedelta(days=1)).isoformat())
     report_day = args.report_date or today.isoformat()
     if report_day not in allowed:
         raise ValueError("original scheduled report date is unavailable")
@@ -448,11 +454,21 @@ def run_daily_once(args):
     state = root / "reports/_evidence/.paper-entry"
 
     def verify_handoff(token, info, *, fresh):
-        return verify_host_handoff(home, scope, info, token, fresh=fresh)
+        return verify_host_handoff(
+            home, scope, info, token, fresh=fresh,
+            execution=args.command == "scheduled-danger",
+        )
 
     if args.command in {"plan", "scheduled-danger"}:
         artifacts = latest_report(root, report_day, pin)
         upload_receipt(home, scope, artifacts[2])
+        cutoff = instant(artifacts[2].get("cutoff"))
+        report_midnight = datetime.fromisoformat(report_day).replace(tzinfo=TAIPEI)
+        if cutoff is not None and cutoff < report_midnight.replace(hour=8, minute=30):
+            owner = scheduled_launch(home, root, report_day)
+            created = datetime.fromtimestamp(owner["created_ms"] / 1000, UTC)
+            if not report_midnight - timedelta(hours=8) <= created <= cutoff <= now:
+                raise ValueError("daily observation evidence unverified")
         if args.handoff:
             verify_handoff(args.handoff, artifacts[2], fresh=True)
             retained_bridge(*artifacts, root / "reports/_evidence", for_paper=True)
