@@ -7710,15 +7710,468 @@ def test_private_staging_refuses_cross_volume_without_copy_fallback(
     assert not list(state.glob("*.stage"))
 
 
+def previous_close_bridge(home, specifications=None):
+    """Real retained evening observation, target calendar and original launch."""
+    root, live, _, revision, selection = frozen_bridge(
+        home, specifications or [("600001.SH", "CN", "qualified")],
+    )
+    observed = datetime.fromisoformat(f"{DATA_DAY}T16:25:00+08:00")
+    cutoff = observed + timedelta(minutes=5)
+    native = revision / "bridge-fixture-native.json"
+    document = json.loads(native.read_bytes())
+    document.update(report_date=DAY, observed_at=observed.isoformat())
+    for row in document["data"]:
+        row.update(observed_at=observed.isoformat(), indicator="green",
+                   updated_at=f"{DATA_DAY}T16:20:00+08:00")
+    private_input(revision, native.name, document)
+    for row in selection["daily_bridge"]["observations"]:
+        row["sources"][0]["sha256"] = sha256(native.read_bytes()).hexdigest()
+    projection = json.loads((revision / "reader-projection.json").read_bytes())
+    projection["cutoff"] = cutoff.isoformat()
+    # Parent and child were both read after the platform's actual close update.
+    projection["collection"]["parent_board"] = {
+        "state": "verified", "observed_at": observed.isoformat(),
+        "data_date": DATA_DAY, "source": "offline native parent board",
+        "version": "v1", "groups": [{
+            "name": projection["long"][0]["name"], "market": "CN",
+            "row_date": DATA_DAY, "strength": 87, "indicator": "green",
+        }],
+    }
+    digest = sha256(private_input(
+        revision, "reader-projection.json", projection,
+    ).read_bytes()).hexdigest()
+    binding = {"cutoff": cutoff.isoformat(), "projection_sha256": digest}
+    selection.update(binding)
+    selection["daily_bridge"].update(binding)
+    info = json.loads((revision / "report-verification.json").read_bytes())
+    private_input(revision, "report-verification.json", info | binding)
+    update_selection(revision, selection)
+    state = home / ".config/trend-animals/daily-state"
+    owner = json.loads((state / f"{DAY}.launch.json").read_bytes())
+    owner["created_ms"] = int(datetime.fromisoformat(
+        f"{DATA_DAY}T16:00:00+08:00"
+    ).timestamp() * 1000)
+    private_input(state, f"{DAY}.launch.json", owner)
+    live["created_ms"] = owner["created_ms"]
+    return root, live, cutoff + timedelta(minutes=5), revision, selection
+
+
+def test_previous_close_a_share_plans_for_next_report_and_submits_once(
+    tmp_path, monkeypatch, capsys,
+):
+    root, live, evening, _, _ = previous_close_bridge(tmp_path)
+
+    class LostAck(BridgeOpenD):
+        def place_order(self, **params):
+            super().place_order(**params)
+            return -1, "lost synthetic acknowledgement"
+
+    sdk = LostAck()
+    assert run_daily_plan(
+        tmp_path, sdk, evening, live, monkeypatch,
+        command=("--report-date", DAY, "plan"),
+    ) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert [(line["code"], line["quantity"]) for line in plan["lines"]] == [
+        ("SH.600001", 100),
+    ]
+    assert plan["execution"] == "awaiting_scheduled_tab_approval"
+    assert sdk.writes == []
+    clock = SimpleNamespace(at=evening + timedelta(seconds=1))
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
+    monkeypatch.setattr(paper_cli, "sleep_open", lambda seconds: setattr(
+        clock, "at", clock.at + timedelta(seconds=seconds),
+    ))
+
+    def invoke(*args):
+        return paper_cli.main([
+            "--session", NATIVE_SESSION, "--report-date", DAY, *args,
+        ])
+
+    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "user", "只确认第1项", clock.at)
+    with pytest.raises(SystemExit, match="2"):
+        invoke("approve", plan["id"])
+    assert "original scheduled report date is unavailable" in capsys.readouterr().err
+    assert sdk.writes == []
+    clock.at = datetime.fromisoformat(f"{DAY}T09:30:00+08:00")
+    assert invoke("cycle", plan["id"]) == 2
+    capsys.readouterr()
+    assert sdk.writes == []  # Last evening's reply cannot carry across midnight.
+    clock.at += timedelta(seconds=1)
+    sdk.snapshot_time = f"{DAY} 09:30:00"
+    tab_record(tmp_path, "user", "只确认第1项", clock.at)
+    with single_order_idle_clock(monkeypatch, root, clock, sdk, plan):
+        assert invoke("cycle", plan["id"]) == 0
+    capsys.readouterr()
+    assert len(sdk.writes) == 1
+    [placed] = sdk.writes
+    assert (placed["code"], placed["qty"], placed["trd_env"]) == (
+        "SH.600001", 100, "SIMULATE",
+    )
+    # Every CLI invocation reconstructs the service from its durable database.
+    for command in ("cycle", "reconcile", "cycle"):
+        assert invoke(command, plan["id"]) == 0
+        capsys.readouterr()
+    assert sdk.writes == [placed]  # UNKNOWN is not permission to replay.
+
+
+@pytest.mark.parametrize("gap", [
+    "holiday", "old-quote", "stale-parent", "missing-calendar",
+    "future-observation", "unconfirmed-update",
+])
+@pytest.mark.parametrize("cutoff_scope", ["evening", "midnight"])
+def test_previous_close_plan_uses_verified_market_session(
+    tmp_path, monkeypatch, capsys, gap, cutoff_scope,
+):
+    root, live, evening, revision, selection = previous_close_bridge(tmp_path, [
+        ("600001.SH", "CN", "qualified"), ("600002.SH", "CN", "qualified"),
+    ])
+    projection = json.loads((revision / "reader-projection.json").read_bytes())
+    if cutoff_scope == "midnight":
+        cutoff = f"{DAY}T00:03:00+08:00"
+        evening = datetime.fromisoformat(f"{DAY}T00:08:00+08:00")
+        projection["cutoff"] = cutoff
+        selection["cutoff"] = cutoff
+        selection["daily_bridge"]["cutoff"] = cutoff
+        info = json.loads((revision / "report-verification.json").read_bytes())
+        private_input(revision, "report-verification.json", info | {"cutoff": cutoff})
+    group = projection["long"][0]
+    good = deepcopy(group)
+    good["name"] = "Independent verified class"
+    good["direct"] = [group["direct"].pop()]
+    projection["long"].append(good)
+    rows = selection["daily_bridge"]["observations"]
+    rows[1].update(projection_path="/long/1/direct/0", group=good["name"])
+    parent = projection["collection"]["parent_board"]
+    parent["groups"].append(parent["groups"][0] | {"name": good["name"]})
+    native = revision / "bridge-fixture-native.json"
+    document = json.loads(native.read_bytes())
+    expected_day = "2026-11-20" if gap == "holiday" else DATA_DAY
+    collection = projection["collection"]
+    collection["targets"]["CN"] = expected_day
+    calendar = collection["target_evidence"]["CN"]
+    calendar["sessions"] = [expected_day]
+    for group_row in parent["groups"]:
+        group_row["row_date"] = expected_day
+    for asset, row, raw in zip(
+        [group["direct"][0], good["direct"][0]], rows, document["data"], strict=True,
+    ):
+        asset["data_date"] = expected_day
+        row.update(target_day=expected_day, actual_day=expected_day)
+        raw["asOfDate"] = expected_day
+    if gap == "old-quote":
+        # A stale row falsely marked qualified is an inconsistent artifact.
+        rows[0].update(target_day="2026-11-20", actual_day="2026-11-20")
+        group["direct"][0]["data_date"] = "2026-11-20"
+        document["data"][0]["asOfDate"] = "2026-11-20"
+    elif gap == "stale-parent":
+        parent["groups"][0]["row_date"] = "2026-11-20"
+    elif gap == "missing-calendar":
+        del collection["target_evidence"]["CN"]
+    elif gap == "future-observation":
+        document["data"][0]["observed_at"] = (evening + timedelta(days=1)).isoformat()
+    elif gap == "unconfirmed-update":
+        # The normal publisher keeps an unverified update as an unknown row.
+        rows[0].update(
+            state="unknown", report_action="none", missing_fields=["current"],
+        )
+        document["data"][0]["state"] = "unverified"
+    private_input(revision, native.name, document)
+    for row in rows:
+        row["sources"][0]["sha256"] = sha256(native.read_bytes()).hexdigest()
+    digest = sha256(private_input(
+        revision, "reader-projection.json", projection,
+    ).read_bytes()).hexdigest()
+    selection["projection_sha256"] = digest
+    selection["daily_bridge"]["projection_sha256"] = digest
+    info = json.loads((revision / "report-verification.json").read_bytes())
+    private_input(
+        revision, "report-verification.json", info | {"projection_sha256": digest},
+    )
+    update_selection(revision, selection)
+    sdk = BridgeOpenD()
+    if gap == "holiday":
+        # The exchange is closed on Monday 23; Friday 20 is its last quote.
+        sdk.snapshot_time = f"{expected_day} 16:00:00"
+    if gap == "old-quote":
+        with pytest.raises(SystemExit, match="2"):
+            run_daily_plan(tmp_path, sdk, evening, live, monkeypatch,
+                           command=("--report-date", DAY, "plan"))
+        assert "daily observation evidence unverified" in capsys.readouterr().err
+        assert sdk.quote_calls == sdk.writes == []
+        return
+    assert run_daily_plan(
+        tmp_path, sdk, evening, live, monkeypatch,
+        command=("--report-date", DAY, "plan"),
+    ) == 0
+    plan = json.loads(capsys.readouterr().out)
+    expected = (["SH.600001", "SH.600002"] if gap == "holiday"
+                else [] if gap == "missing-calendar" else ["SH.600002"])
+    assert [line["code"] for line in plan["lines"]] == expected
+    reasons = {
+        "missing-calendar": "市场适用交易日日历待核",
+        "stale-parent": "父类行情日期或观察证据待核",
+        "future-observation": "标的实际观察时间待核或晚于截至",
+    }
+    if gap in reasons:
+        assert reasons[gap] in plan["display"]
+    assert sdk.writes == []
+
+
+@pytest.mark.parametrize("notice_retained", [True, False])
+def test_evening_delivery_hands_off_planning_only(
+    tmp_path, monkeypatch, capsys, delivery_host, notice_retained,
+):
+    home = tmp_path.resolve()
+    root, live, evening, _, _ = previous_close_bridge(home)
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, evening.timestamp())
+    assert first["uploaded"] is True
+    assert len(boundary.wakes) == 1
+    assert "planning-only" in boundary.wakes[0]
+    assert "scheduled-danger" not in boundary.wakes[0]
+    state = home / ".config/trend-animals/daily-state"
+    notice_path = state / f"{DAY}.paper-handoff.json"
+    notice = json.loads(notice_path.read_bytes())
+    assert notice["phase"] == "planning"
+    # No visible display yet: a later rescan must not replay a sent/unknown notice.
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH,
+                                 (evening + timedelta(minutes=3)).timestamp())
+    assert len(boundary.wakes) == 1
+    sdk = BridgeOpenD()
+    assert run_daily_plan(
+        home, sdk, evening + timedelta(minutes=3), live, monkeypatch,
+        command=("--report-date", DAY, "plan", "--handoff", notice["token"]),
+    ) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert [line["code"] for line in plan["lines"]] == ["SH.600001"]
+    tab_record(
+        home, "assistant", plan["display"], evening + timedelta(minutes=3, seconds=1),
+        phase="final_answer",
+    )
+    live["status"]["state"] = "done"
+    for at in (evening + timedelta(minutes=6), evening + timedelta(hours=2)):
+        assert delivery_host.host_sync_once(
+            home, DAY, NATIVE_LAUNCH, at.timestamp(),
+        )["uploaded"]
+    assert len(boundary.wakes) == 1 and sdk.writes == []
+    assert json.loads(notice_path.read_bytes())["status"] == "displayed"
+    midnight = datetime.fromisoformat(f"{DAY}T00:05:00+08:00")
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, midnight.timestamp())
+    with pytest.raises(SystemExit, match="2"):
+        run_daily_plan(home, sdk, midnight, live, monkeypatch, command=(
+            "--report-date", DAY, "scheduled-danger", "--handoff", notice["token"],
+        ))
+    assert "matching host planning notice is unavailable" in capsys.readouterr().err
+    assert sdk.writes == []
+    # Morning reuse retains the early original; it still sends the morning follow-up.
+    if not notice_retained:
+        notice_path.unlink()  # Simulate first morning host scan with the saved plan.
+    morning = datetime.fromisoformat(f"{DAY}T08:31:00+08:00")
+    live["status"]["state"] = "working"
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, morning.timestamp())
+    assert len(boundary.wakes) == 1  # Busy original cannot be interrupted.
+    live["status"]["state"] = "done"
+    for at in (morning + timedelta(minutes=3), morning + timedelta(minutes=6)):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+    assert len(boundary.wakes) == 2
+    assert "scheduled-danger" in boundary.wakes[-1]
+    assert sdk.writes == []
+    assert json.loads(notice_path.read_bytes())["phase"] == "execution"
+    assert run_daily_plan(home, sdk, morning, live, monkeypatch,
+                          command=("--report-date", DAY, "plan")) == 0
+    assert json.loads(capsys.readouterr().out)["id"] == plan["id"]
+    genuine = json.loads(notice_path.read_bytes())
+    private_input(state, notice_path.name, genuine | {"revision": "v03"})
+    with pytest.raises(SystemExit, match="2"):
+        run_daily_plan(
+            home, sdk, morning + timedelta(minutes=6), live, monkeypatch,
+            command=("--report-date", DAY, "plan", "--handoff", notice["token"]),
+        )
+    assert "matching host planning notice is unavailable" in capsys.readouterr().err
+    private_input(state, notice_path.name, genuine)
+    # A forged revision binding and a foreign visible tab grant no wake or order.
+    boundary.tab = "foreign-tab"
+    from trend_v3.paper_authority import handoff_identity
+    info = json.loads((root / "reports/_evidence" / DAY / "v02" /
+                       "report-verification.json").read_bytes())
+    forged = info | {"revision": "v03"}
+    assert handoff_identity(DAY, NATIVE_LAUNCH, forged)["token"] != notice["token"]
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH,
+                                 (morning + timedelta(minutes=9)).timestamp())
+    assert len(boundary.wakes) == 2 and sdk.writes == []
+
+
+def save_bridge_fixture(revision, projection, selection):
+    digest = sha256(private_input(
+        revision, "reader-projection.json", projection,
+    ).read_bytes()).hexdigest()
+    selection["projection_sha256"] = digest
+    selection["daily_bridge"]["projection_sha256"] = digest
+    info = json.loads((revision / "report-verification.json").read_bytes())
+    private_input(revision, "report-verification.json", info | {
+        "projection_sha256": digest,
+    })
+    update_selection(revision, selection)
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+@pytest.mark.parametrize("gap", ["stale-parent", "wrong-market", "conflict"])
+def test_previous_close_shared_stock_preserves_each_parent_evidence(
+    tmp_path, monkeypatch, capsys, bad_first, gap,
+):
+    root, live, evening, revision, selection = previous_close_bridge(tmp_path, [
+        ("600001.SH", "CN", "qualified"), ("600001.SH", "CN", "qualified"),
+    ])
+    projection = json.loads((revision / "reader-projection.json").read_bytes())
+    first = projection["long"][0]
+    second = deepcopy(first)
+    second["direct"] = [first["direct"].pop()]
+    projection["long"].append(second)
+    bad = 0 if bad_first else 1
+    parents = projection["collection"]["parent_board"]["groups"]
+    parents.append(deepcopy(parents[0]))
+    for index, group in enumerate((first, second)):
+        name = "Pending parent" if index == bad else "Verified parent"
+        group["name"] = parents[index]["name"] = name
+        selection["daily_bridge"]["observations"][index].update(
+            projection_path=f"/long/{index}/direct/0", group=name,
+        )
+    if gap == "stale-parent":
+        parents[bad]["row_date"] = "2026-11-20"
+    elif gap == "wrong-market":
+        parents[bad]["market"] = "US"
+    else:
+        selection["daily_bridge"]["observations"][bad].update(
+            state="conflict", report_action="none",
+        )
+    save_bridge_fixture(revision, projection, selection)
+    sdk = BridgeOpenD()
+    assert run_daily_plan(tmp_path, sdk, evening, live, monkeypatch,
+                          command=("--report-date", DAY, "plan")) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert [(line["code"], line["quantity"]) for line in plan["lines"]] == [
+        ("SH.600001", 100),
+    ]
+    assert [row["state"] for row in plan["observations"]] == (
+        ["blocked", "awaiting_approval"] if bad_first
+        else ["awaiting_approval", "blocked"]
+    )
+    assert sdk.writes == []
+    clock = SimpleNamespace(at=datetime.fromisoformat(f"{DAY}T09:20:00+08:00"))
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
+    monkeypatch.setattr(paper_cli, "sleep_open", lambda seconds: setattr(
+        clock, "at", clock.at + timedelta(seconds=seconds),
+    ))
+    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "user", "只确认第1项", clock.at)
+    with single_order_idle_clock(monkeypatch, root, clock, sdk, plan):
+        assert paper_cli.main([
+            "--session", NATIVE_SESSION, "--report-date", DAY, "cycle", plan["id"],
+        ]) == 0
+    capsys.readouterr()
+    assert len(sdk.writes) == 1
+
+
+@pytest.mark.parametrize("platform_fact", ["intraday", "updating", "future-update"])
+def test_previous_close_observation_does_not_certify_platform_close(
+    tmp_path, monkeypatch, capsys, platform_fact,
+):
+    _, live, evening, revision, selection = previous_close_bridge(tmp_path, [
+        ("600001.SH", "CN", "qualified"), ("600002.SH", "CN", "qualified"),
+    ])
+    native = revision / "bridge-fixture-native.json"
+    document = json.loads(native.read_bytes())
+    for row in document["data"]:
+        row.update(indicator="green", updated_at=f"{DATA_DAY}T16:20:00+08:00")
+    if platform_fact == "intraday":
+        document["data"][0]["updated_at"] = f"{DATA_DAY}T14:30:00+08:00"
+    elif platform_fact == "updating":
+        document["data"][0]["indicator"] = "flashing_yellow"
+    else:
+        document["data"][0]["updated_at"] = (evening + timedelta(minutes=1)).isoformat()
+    private_input(revision, native.name, document)
+    for row in selection["daily_bridge"]["observations"]:
+        row["sources"][0]["sha256"] = sha256(native.read_bytes()).hexdigest()
+    update_selection(revision, selection)
+    sdk = BridgeOpenD()
+    assert run_daily_plan(tmp_path, sdk, evening, live, monkeypatch,
+                          command=("--report-date", DAY, "plan")) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert [line["code"] for line in plan["lines"]] == ["SH.600002"]
+    assert [row["state"] for row in plan["observations"]] == [
+        "blocked", "awaiting_approval",
+    ]
+    assert sdk.writes == []
+
+
+@pytest.mark.parametrize("delivery", ["sent", "not-sent", "unknown"])
+def test_morning_handoff_recovers_known_request_without_replaying_unknown(
+    tmp_path, monkeypatch, capsys, delivery_host, delivery,
+):
+    home = tmp_path.resolve()
+    root, live, now, _, _ = cn_bridge(home)
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    ordinary_process = subprocess.run
+    attempts = []
+
+    def send_boundary(argv, **kwargs):
+        if "send" in argv:
+            attempts.append(argv[-1])
+            if len(attempts) == 1 and delivery == "not-sent":
+                raise FileNotFoundError("synthetic executable was not started")
+            if len(attempts) == 1 and delivery == "unknown":
+                ordinary_process(argv, **kwargs)  # Sent, but the receipt was lost.
+                raise subprocess.TimeoutExpired(argv, 8)
+        return ordinary_process(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", send_boundary)
+    notice_path = home / ".config/trend-animals/daily-state" / (
+        f"{DAY}.paper-handoff.json"
+    )
+    for seconds in (0, 60, 121):
+        assert delivery_host.host_sync_once(
+            home, DAY, NATIVE_LAUNCH, now.timestamp() + seconds,
+        )["uploaded"]
+    assert len(attempts) == (1 if delivery == "unknown" else 2)
+    assert len(boundary.wakes) == (2 if delivery == "sent" else 1)
+    sdk = BridgeOpenD()
+    if delivery == "unknown":
+        assert json.loads(notice_path.read_bytes())["request_outcome"] == "unknown"
+        assert sdk.writes == []
+        return
+    # A real final display completes the morning request; later sweeps stay silent.
+    notice = json.loads(notice_path.read_bytes())
+    at = now + timedelta(seconds=122)
+    assert run_daily_plan(home, sdk, at, live, monkeypatch,
+                          command=("plan", "--handoff", notice["token"])) == 0
+    plan = json.loads(capsys.readouterr().out)
+    tab_record(home, "assistant", plan["display"], at + timedelta(seconds=1),
+               phase="final_answer")
+    live["status"]["state"] = "done"
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, now.timestamp() + 244)
+    assert json.loads(notice_path.read_bytes())["status"] == "displayed"
+    assert len(attempts) == 2 and sdk.writes == []
+
+
 def test_previous_evening_display_does_not_authorize_order(
     tmp_path, monkeypatch, capsys
 ):
     from trend_v3.paper_authority import latest_report
 
-    root, live, now, revision, selection = frozen_bridge(
-        tmp_path, [("600001.SH", "CN", "qualified")]
-    )
+    root, live, _, revision, selection = previous_close_bridge(tmp_path)
+    now = datetime.fromisoformat(f"{DAY}T09:20:00+08:00")
     cutoff = f"{DATA_DAY}T19:11:55+08:00"
+    # The original is from the following morning, after this claimed freeze.
+    native = revision / "bridge-fixture-native.json"
+    original = json.loads(native.read_bytes()) | {"observed_at": now.isoformat()}
+    private_input(revision, native.name, original)
+    selection["daily_bridge"]["observations"][0]["sources"][0]["sha256"] = (
+        sha256(native.read_bytes()).hexdigest()
+    )
     projection_path = revision / "reader-projection.json"
     projection = json.loads(projection_path.read_bytes()) | {"cutoff": cutoff}
     source = private_input(revision, projection_path.name, projection)
@@ -7741,13 +8194,14 @@ def test_previous_evening_display_does_not_authorize_order(
     assert sdk.calls == sdk.quote_calls == sdk.writes == []
 
 
-def test_evening_boot_sync_recovers_report_without_early_handoff(
+def test_evening_boot_sync_recovers_report_without_early_order_authority(
     tmp_path, monkeypatch, capsys, delivery_host,
 ):
     from zoneinfo import ZoneInfo
 
     home = tmp_path.resolve()
-    root, live, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    root, live, _, _, _ = previous_close_bridge(home)
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
     state = home / ".config/trend-animals/daily-state"
     # Existing source is tomorrow's trusted report, opened this evening.
     launch_path = state / f"{DAY}.launch.json"
@@ -7813,19 +8267,23 @@ def test_evening_boot_sync_recovers_report_without_early_handoff(
     target = boundary.cloud / f"{DAY}.html"
     assert target.read_bytes() == old
     first = target.stat().st_ino
-    # Recovery after midnight is delivery-only; its fresh receipt is not a plan.
+    assert len(boundary.wakes) == 1 and "planning-only" in boundary.wakes[0]
+    # Midnight recovery reuses the one planning notice and grants no order authority.
     clock.at = datetime.fromisoformat(f"{DAY}T00:05+08:00")
     assert delivery_host.main() == 0
     capsys.readouterr()
     assert target.stat().st_ino == first and target.read_bytes() == old
-    assert boundary.wakes == []
-    assert not (state / f"{DAY}.paper-handoff.json").exists()
+    assert len(boundary.wakes) == 1
+    notice = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())
+    assert notice["phase"] == "planning"
     clock.at = datetime.fromisoformat(f"{DAY}T08:31+08:00")
     assert delivery_host.main() == 0
     result = json.loads(capsys.readouterr().out)
     assert target.read_bytes() == old and target.stat().st_ino == first
-    assert boundary.wakes == []
-    assert not (state / f"{DAY}.paper-handoff.json").exists()
+    assert len(boundary.wakes) == 2
+    assert "scheduled-danger" in boundary.wakes[-1]
+    notice = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())
+    assert notice["phase"] == "execution"
     assert result["uploaded"] is True and result["day"] == DAY
     # Pending upload retains the existing top-level return contract.
     boundary.uploaded = False
@@ -7845,8 +8303,10 @@ def test_evening_boot_sync_recovers_report_without_early_handoff(
         assert explicit["uploaded"] is True and explicit["day"] == DAY
         assert "additional_deliveries" not in explicit
     monkeypatch.setattr(sys, "argv", ["daily_host.py", "--boot"])
-    assert boundary.wakes == []
-    assert not (state / f"{DAY}.paper-handoff.json").exists()
+    assert len(boundary.wakes) == 2
+    assert "scheduled-danger" in boundary.wakes[-1]
+    notice = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())
+    assert notice["phase"] == "execution"
     # A foreign destination remains untouched on restart.
     target.unlink()
     target.write_bytes(b"foreign")

@@ -150,7 +150,9 @@ def board_diagnostic(evidence, day, acquisition):
     )
 
 
-def check_handoff(home, root, launch, upload, verification, authorize, *, wake=True):
+def check_handoff(
+    home, root, launch, upload, verification, authorize, *, wake=True, phase="execution"
+):
     """Record verified display and optionally request the formal plan handoff."""
     if (
         upload.get("uploaded") is not True
@@ -166,7 +168,12 @@ def check_handoff(home, root, launch, upload, verification, authorize, *, wake=T
         return
     previous = read_json(path) if path.exists() else {}
     if previous.get("token") != binding["token"]:
-        previous = binding | {"status": "pending"}
+        previous = binding | {"status": "pending", "phase": phase}
+        atomic_json(path, previous)
+    elif previous.get("phase", "execution") == "execution" and phase == "planning":
+        return  # A clock rollback cannot re-open the completed planning phase.
+    elif previous.get("phase", "execution") != phase:
+        previous = binding | {"status": "pending", "phase": phase, "needs_notice": True}
         atomic_json(path, previous)
     elif previous.get("status") == "displayed":
         return
@@ -180,6 +187,16 @@ def check_handoff(home, root, launch, upload, verification, authorize, *, wake=T
         database = root / "reports/_evidence/.paper-entry/state.sqlite3"
         plan, created = handoff_plan(database, scope, verification)
         if plan is not None and created is not None:
+            morning = datetime.fromisoformat(day).replace(
+                tzinfo=TAIPEI, hour=8, minute=30,
+            )
+            if (
+                phase == "execution" and created < morning
+                and previous.get("status") == "pending"
+            ):
+                # A saved early plan is not proof that morning follow-up was sent.
+                previous = previous | {"needs_notice": True}
+                atomic_json(path, previous)
             at = plan_displayed_at(
                 home,
                 root,
@@ -188,12 +205,13 @@ def check_handoff(home, root, launch, upload, verification, authorize, *, wake=T
                 created,
                 datetime.fromtimestamp(stamp, UTC),
             )
-            if at is not None and authorize():
+            if at is not None and not previous.get("needs_notice") and authorize():
                 atomic_json(
                     path,
                     binding
                     | {
                         "status": "displayed",
+                        "phase": phase,
                         "session": session,
                         "plan": plan["id"],
                         "displayed_at": at.isoformat(),
@@ -204,7 +222,17 @@ def check_handoff(home, root, launch, upload, verification, authorize, *, wake=T
                 )
                 return
         if (
-            not wake
+            (not wake and not previous.get("needs_notice"))
+            or (
+                previous.get("status") == "requested"
+                and (
+                    previous.get("request_outcome") == "unknown"
+                    or (
+                        phase == "planning"
+                        and previous.get("request_outcome") != "not_sent"
+                    )
+                )
+            )
             or info["status"]["state"] not in ("idle", "done")
             or not authorize()
         ):
@@ -231,6 +259,18 @@ def check_handoff(home, root, launch, upload, verification, authorize, *, wake=T
             "final reply. Openings still require an explicit original-tab "
             "user decision."
         )
+        if phase == "planning":
+            message = (
+                f"Trend V3 host delivery {day} {revision} {token}. planning-only. "
+                "Open the pinned daily report skill's original-tab handoff section. "
+                "Verify the latest revision and host receipt, then run "
+                f"paper_cli --report-date {day} plan --handoff {token}. "
+                "Show the exact plan display by itself in a final reply. "
+                "This notice permits generation and display only. No execution "
+                "command is authorized by this evening notice or an old reply. "
+                "Wait for the report day's fresh original-tab decision and the "
+                "supported market window."
+            )
         diagnostics = delivery_diagnostics(root, launch, session, upload)
         if diagnostics:
             message += (
@@ -246,27 +286,27 @@ def check_handoff(home, root, launch, upload, verification, authorize, *, wake=T
                 for key in ("turn", "foreground", "status", "address")
             ) or not native_tab_matches(current, launch):
                 return
-            atomic_json(
-                path,
-                binding
-                | {
-                    "status": "requested",
-                    "session": session,
-                    "requested_at": stamp,
-                },
-            )
-            subprocess.run(
-                [
-                    str(home / ".local/bin/hc"),
-                    "send",
-                    "--json",
-                    launch["terminal"],
-                    message,
-                ],
-                capture_output=True,
-                check=True,
-                timeout=8,
-            )
+            intent = binding | {
+                "status": "requested", "phase": phase, "session": session,
+                "requested_at": stamp, "request_outcome": "unknown",
+            }
+            atomic_json(path, intent)
+            try:
+                subprocess.run(
+                    [
+                        str(home / ".local/bin/hc"), "send", "--json",
+                        launch["terminal"], message,
+                    ],
+                    capture_output=True, check=True, timeout=8,
+                )
+            except FileNotFoundError:
+                atomic_json(path, intent | {"request_outcome": "not_sent"})
+            except (OSError, subprocess.SubprocessError):
+                # A lost result is not evidence that the send failed.
+                return
+            else:
+                atomic_json(path, intent | {"request_outcome": "sent"})
+
     except (
         KeyError,
         OSError,
