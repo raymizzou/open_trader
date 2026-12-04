@@ -61,8 +61,15 @@ The caller owns calendar decisions and all other opening conditions.
   for scheduled, manual, offline, and revision work. The dated masthead links
   to the short, long, simulation, and Kelly sections in that order.
   For threshold-v1 reports, keep every verified class with strength ≤20
-  (short) or ≥80 (long), including zero and boundary values, checked against
-  an independently frozen complete financial-assets board. Legacy reports
+  (short) or ≥80 (long), including zero and boundary values, from the
+  independently frozen financial-assets board at the edition cutoff.
+  Render individually verified rows from a partial board without ranks.
+  Show the class's own verified date beside its strength in the collapsed row
+  as `更新日期 YYYY-MM-DD`. Add `待更新` only when the actual date is earlier
+  than the class market's independently verified target. Show `行情日待核`
+  when the class date is unresolved. Display uses the original class and
+  instrument bindings. Publication timing, completion, and trading use their
+  existing evidence requirements. Legacy reports
   retain their original bottom two and top two seats. Each class expands to three labelled blocks, in order: `大类直属`,
   `趋势动物里面能够查到`, and `相关的标的`, including empty blocks.
   Verified membership wins over an exact platform match, which wins over

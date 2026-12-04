@@ -5757,6 +5757,71 @@ def test_daily_bridge_preflights_seven_qualified_items_outside_legacy_seats(
     assert sdk.writes == []
 
 
+def test_display_only_class_preserves_paper_inputs(tmp_path, monkeypatch, capsys):
+    def read_plan(home, *, include_board):
+        root, live, now, revision, selection = frozen_bridge(
+            home,
+            [("600001.SH", "CN", "qualified"), ("600005.SH", "CN", "unknown")],
+        )
+        if include_board:
+            projection_path = revision / "reader-projection.json"
+            projection = json.loads(projection_path.read_bytes())
+            group = projection["long"][0]
+            projection["collection"]["parent_board"] = {
+                "state": "verified", "complete": True,
+                "version": projection["board_version"],
+                "source": "frozen financial-assets mother board",
+                "observed_at": projection["cutoff"], "row_count": 3,
+                "groups": [
+                    {"name": group["name"], "strength": 87, "row_date": DATA_DAY},
+                    {"name": "Display-only stale class", "strength": 96,
+                     "row_date": "2026-11-22"},
+                    {"name": "Display-only undated class", "strength": 0},
+                ],
+            }
+            digest = sha256(
+                private_input(revision, projection_path.name, projection).read_bytes()
+            ).hexdigest()
+            selection["projection_sha256"] = digest
+            selection["daily_bridge"]["projection_sha256"] = digest
+            verification = revision / "report-verification.json"
+            info = json.loads(verification.read_bytes())
+            private_input(
+                revision, verification.name, info | {"projection_sha256": digest}
+            )
+            update_selection(revision, selection)
+
+        _, selection, _ = paper_authority.latest_report(
+            root, DAY, RELEASE, frozen_revision="v02"
+        )
+        inventory = [
+            (row["projection_path"], row["identity"], row["group"],
+             row["direction"], row["state"])
+            for row in selection["daily_bridge"]["observations"]
+        ]
+        broker = BridgeOpenD()
+        assert run_daily_plan(home, broker, now, live, monkeypatch) == 0
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["execution"] == "awaiting_scheduled_tab_approval"
+        assert broker.writes == []
+        return inventory, [
+            (line["code"], line["direction"], line["quantity"])
+            for line in plan["lines"]
+        ]
+
+    baseline = read_plan(tmp_path / "original", include_board=False)
+    enriched = read_plan(tmp_path / "display-rows", include_board=True)
+    assert baseline == enriched == (
+        [
+            ("/long/0/direct/0", "exact-CN-600001.SH", "Verified board group",
+             "long", "qualified"),
+            ("/long/0/direct/1", "exact-CN-600005.SH", "Verified board group",
+             "long", "unknown"),
+        ],
+        [("SH.600001", "long", 100)],
+    )
+
+
 def test_daily_bridge_halted_item_does_not_block_other_six(
     tmp_path, monkeypatch, capsys
 ):

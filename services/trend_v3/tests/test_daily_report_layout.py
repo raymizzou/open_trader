@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import sys
+from copy import deepcopy
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -3918,6 +3919,181 @@ def test_reader_approved_expanded_class_and_card(tmp_path):
     <p class="empty-direct">暂无其他有据关联的标的。</p></div>
     </div></details>'''
     assert Markup(region).events == Markup(expected).events
+
+
+def test_direction_summary_uses_frozen_threshold_rows_and_row_dates(tmp_path):
+    def row(name, strength, **fields):
+        return {
+            "name": name, "strength": strength, "source": "frozen-board-frame"
+        } | fields
+
+    def summaries(html, direction):
+        panel = html.split(f'id="{direction}"', 1)[1].split("</section>", 1)[0]
+        return {
+            name: summary
+            for summary in re.findall(r"<summary>(.*?)</summary>", panel, re.S)
+            for name in re.findall(r'<span class="class-name">([^<]+)</span>', summary)
+        }
+
+    report = {
+        "date": "2026-12-04",
+        "selection_mode": "threshold-v1",
+        "board_date": None,
+        "board_version": "board-v1",
+        "cutoff": "2026-12-03T20:15:00+08:00",
+        "short": [{"name": "港股", "seat": 1, "board_strength": "13"}],
+        "long": [{
+            "name": "边界多类", "seat": 1, "board_strength": "81",
+            "data_date": "2026-12-04",
+        }],
+        "collection": {
+            "targets": {"CRYPTO": "2026-12-03", "HK": "2026-12-03"},
+            "target_evidence": {
+                "CRYPTO": {
+                    "state": "verified", "kind": "continuous",
+                    "report_date": "2026-12-04", "basis_date": "2026-12-03",
+                    "source": "fixture continuous calendar",
+                }
+            },
+            "parent_board": {
+                "state": "verified", "complete": False,
+                "source": "frozen financial-assets board",
+                "observed_at": "2026-12-03T19:08:00+08:00",
+                "page_timestamp": "2026-12-03T19:00:00+08:00",
+                "group": "金融资产", "version": "board-v1", "row_count": 20,
+                "groups": [
+                    row("边界多类", "80.00"),
+                    row(
+                        "港股", 13, row_date="2026-12-02", market="HK",
+                        source="frozen authorized provider gap response",
+                    ),
+                    row("BTC", 0, row_date="2026-12-02", market="CRYPTO"),
+                    row("边界空类", 20, row_date="2026-12-03", market="CRYPTO"),
+                    row("未来日", 85, row_date="2026-12-04"),
+                    row("无效日", 87, row_date="2026-11-31"),
+                    row("日期冲突", 90, row_date="2026-12-02"),
+                    row("未知强度", None, local_strength=95),
+                    row("未知来源", 99, source=None),
+                    row("同名冲突", 95),
+                    row("同名冲突", 5),
+                    row("中段", 50),
+                    row("错版", 100, version="other-board"),
+                    row("截至后", 100, observed_at="2026-12-04T07:13:00+08:00"),
+                ],
+            },
+        },
+    }
+    btc_detail = {
+        "name": "BTC", "state": "verified", "version": "board-v1",
+        "source": "retained BTC detail frame",
+        "observed_at": "2026-12-04T09:31:00+08:00",
+        "page_timestamp": "2026-12-04T09:30:00+08:00",
+        "update_date": "2026-12-03", "local_strength": 92,
+    }
+    conflict = btc_detail | {
+        "name": "日期冲突",
+        "observed_at": "2026-12-03T20:00:00+08:00",
+    }
+    report["collection"]["class_update_dates"] = [
+        btc_detail,
+        conflict,
+        conflict | {"update_date": "2026-12-02", "source": "conflicting detail"},
+    ]
+
+    old_html = render(tmp_path, report, "partial-frozen-board")
+    short = summaries(old_html, "short")
+    long = summaries(old_html, "long")
+    assert list(short) == ["BTC", "港股", "边界空类"]
+    assert list(long) == ["日期冲突", "无效日", "未来日", "边界多类"]
+    assert '<span class="number">0</span>' in short["BTC"]
+    assert "更新日期 2026-12-02 · 待更新" in short["BTC"]
+    assert "更新日期 2026-12-02" in short["港股"]
+    assert "待更新" not in short["港股"]
+    assert "更新日期 2026-12-03" in short["边界空类"]
+    assert "待更新" not in short["边界空类"]
+    assert '<span class="number">20</span>' in short["边界空类"]
+    assert '<span class="number">80.00</span>' in long["边界多类"]
+    for summary in long.values():
+        assert "行情日待核" in summary
+        assert "更新日期" not in summary
+    assert "组内排名" not in old_html
+    assert "数据收集中" in old_html and "数据已完备" not in old_html
+    assert "frozen-board-frame" not in old_html
+
+    report["cutoff"] = "2026-12-04T09:35:00+08:00"
+    later = summaries(render(tmp_path, report, "later-detail"), "short")["BTC"]
+    assert "更新日期 2026-12-03" in later
+    assert "待更新" not in later
+    assert "09:30" not in later and "2026-12-04" not in later
+    assert '<span class="number">0</span>' in later
+    assert '<span class="number">92</span>' not in later
+
+    parent = report["collection"]["parent_board"]
+    parent["groups"] = parent["groups"][:4]
+    parent.update(complete=True, row_count=4)
+    complete = render(tmp_path, report, "complete-frozen-board")
+    btc = summaries(complete, "short")["BTC"]
+    assert "组内排名" in btc and '<span class="number">01</span>' in btc
+    assert "数据收集中" in complete
+
+    parent["source"] = None
+    rejected = summaries(render(tmp_path, report, "unverified-board"), "short")
+    assert list(rejected) == ["港股"]
+    assert "行情日待核" in rejected["港股"]
+
+
+def test_display_only_class_preserves_original_card_bindings(monkeypatch):
+    monkeypatch.syspath_prepend(str(SKILL))
+    from render_report import render as render_candidate
+
+    report, _ = test_paper_entry.report("MATCH", "WATCH", short=True)
+    day, data_day = test_paper_entry.DAY, test_paper_entry.DATA_DAY
+    report.update(
+        selection_mode="threshold-v1", cutoff=f"{day}T08:30:00+08:00",
+    )
+    group = report["short"][0]
+    group["board_strength"] = "13"
+    report["collection"]["parent_board"] = {
+        "state": "verified", "complete": True, "version": "v1",
+        "source": "independently frozen financial-assets board",
+        "data_date": data_day, "observed_at": f"{day}T08:00:00+08:00",
+        "row_count": 2,
+        "groups": [
+            {"name": group["name"], "strength": 13, "row_date": data_day},
+            {"name": "BTC", "strength": 0, "row_date": "2026-11-22"},
+        ],
+    }
+    frozen = deepcopy(report)
+    html = render_candidate(
+        report,
+        TEMPLATE.read_text(),
+        favorite_card_paths={"/short/0/direct/0"},
+        favorite_heat={
+            ("US", "stock", "MATCH"): ("MATCH", 64, 61),
+            ("US", "stock", "WATCH"): ("WATCH", 84, 81),
+        },
+        instrument_heat={(("US", "stock", "WATCH"), "WATCH", data_day): "47"},
+    )
+    assert report == frozen
+    rows = re.findall(r'<details class="class-row".*?</details>', html, re.S)
+    btc, original = rows
+    assert '<span class="class-name">BTC</span>' in btc
+    assert '<span class="number">01</span>' in btc
+    assert 'class="reader-card"' not in btc and "reader-name" not in btc
+    assert '<span class="number">02</span>' in original
+    assert '<span class="class-name">Verified board group</span>' in original
+    card_rows = re.findall(r'<li class="asset reader-card">.*?</li>', original, re.S)
+    cards = {
+        re.search(r'<h4 class="reader-name">(\S+)', card)[1]: card
+        for card in card_rows
+    }
+    assert set(cards) == {"MATCH", "WATCH"}
+    assert "<dt>相对热度</dt><dd>64</dd>" in cards["MATCH"]
+    assert "<dt>标的热度</dt><dd>61</dd>" in cards["MATCH"]
+    assert "<dt>相对热度</dt><dd>待核</dd>" in cards["WATCH"]
+    assert "<dt>标的热度</dt><dd>47</dd>" in cards["WATCH"]
+    assert "<dd>84</dd>" not in original and "<dd>81</dd>" not in original
+    assert '<dd class="reader-event">凉转寒</dd>' in cards["MATCH"]
 
 
 def test_holdings_group_by_market_show_only_four_columns(tmp_path):

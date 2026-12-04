@@ -1147,6 +1147,168 @@ def threshold_groups(report):
     return result
 
 
+def reader_board_rows(report):
+    """Read frozen financial-assets rows without applying the trading calendar."""
+    parent = report.get("collection", {}).get("parent_board")
+    version, cutoff = report.get("board_version"), report.get("cutoff")
+    if not (
+        isinstance(parent, dict)
+        and parent.get("state") == "verified"
+        and parent.get("group", "金融资产") == "金融资产"
+        and board_text(parent.get("source"))
+        and board_text(version)
+        and parent.get("version") == version
+        and parent.get("report_date", report["date"]) == report["date"]
+        and observed_by(parent.get("observed_at"), cutoff)
+        and isinstance(parent.get("groups"), list)
+    ):
+        return None, False
+
+    originals = parent["groups"]
+    unique = {}
+    for row in originals:
+        if isinstance(row, dict) and board_text(row.get("name")):
+            name = row["name"].strip()
+            unique[name] = row if name not in unique else None
+    complete = (
+        parent.get("complete") is True
+        and type(parent.get("row_count")) is int
+        and parent["row_count"] == len(originals) == len(unique)
+    )
+    rows = {}
+    for name, row in unique.items():
+        if row is None:
+            continue
+        source = row.get("source", parent["source"] if complete else None)
+        observed = row.get("observed_at", parent["observed_at"])
+        score = strength_value(row.get("strength"))
+        if (
+            row.get("state", "verified") == "verified"
+            and row.get("version", version) == version
+            and board_text(source)
+            and observed_by(observed, cutoff)
+            and score is not None
+        ):
+            rows[name] = row | {"strength": score, "observed_at": observed}
+    return rows, complete and len(rows) == len(originals)
+
+
+def reader_class_dates(report, board):
+    """Use only the date field on the exact board row or its class detail."""
+    report_day, cutoff = report["date"], report["cutoff"]
+    readings = {}
+    for name, row in board.items():
+        if "row_date" in row:
+            readings[name] = [(row["observed_at"], row["row_date"])]
+    details = report["collection"].get("class_update_dates", [])
+    if isinstance(details, list):
+        for detail in details:
+            if not isinstance(detail, dict):
+                continue
+            name, observed = detail.get("name"), detail.get("observed_at")
+            if (
+                board_text(name)
+                and name in board
+                and detail.get("state") == "verified"
+                and board_text(detail.get("source"))
+                and detail.get("version") == report["board_version"]
+                and detail.get("report_date", report_day) == report_day
+                and observed_by(observed, cutoff)
+            ):
+                readings.setdefault(name, []).append(
+                    (observed, detail.get("update_date"))
+                )
+
+    dates = {}
+    for name, items in readings.items():
+        observations = [(datetime.fromisoformat(at), value) for at, value in items]
+        latest = max(at for at, _ in observations)
+        latest_day = latest.astimezone(TAIPEI).date().isoformat()
+        days = {valid_date(value) for at, value in observations if at == latest}
+        if len(days) == 1:
+            (actual,) = days
+            if actual and actual <= min(report_day, latest_day):
+                dates[name] = actual
+    return dates
+
+
+def reader_class_date_note(report, row, actual):
+    if actual is None:
+        return "行情日待核"
+    collection = report["collection"]
+    market = row.get("market")
+    target = collection.get("targets", {}).get(market) if board_text(market) else None
+    if target is not None:
+        try:
+            proofs = collection.get("target_evidence", {})
+            validate_targets(report["date"], {
+                "targets": {market: target}, "target_evidence": proofs,
+            }, require_proof=(market,))
+            acquired = proofs[market].get("acquired_at", report["cutoff"])
+            if not observed_by(acquired, report["cutoff"]):
+                target = None
+        except (TypeError, ValueError):
+            target = None
+    note = "更新日期 " + actual
+    return note + " · 待更新" if target and actual < target else note
+
+
+def reader_directions(report):
+    """Project independent display seats after instrument evidence is reconciled."""
+    result = {
+        direction: list(enumerate(report.get(direction, [])))
+        for direction in ("short", "long")
+    }
+    if report.get("selection_mode") != "threshold-v1":
+        return result, True
+    board, ranked = reader_board_rows(report)
+    if board is None:
+        return {
+            direction: [
+                (index, group | {"_class_date_note": "行情日待核"})
+                for index, group in groups
+            ]
+            for direction, groups in result.items()
+        }, True
+    dates = reader_class_dates(report, board)
+    scores = {name: Decimal(row["strength"]) for name, row in board.items()}
+    for direction, groups in result.items():
+        by_name = {}
+        for index, group in groups:
+            name = group["name"]
+            by_name[name] = (index, group) if name not in by_name else (None, {})
+        qualifying = (
+            (name for name, score in scores.items() if score <= 20)
+            if direction == "short"
+            else (name for name, score in scores.items() if score >= 80)
+        )
+        ordered = sorted(
+            qualifying, key=scores.__getitem__, reverse=direction == "long"
+        )
+        rows = []
+        for seat, name in enumerate(ordered, 1):
+            original_index, group = by_name.get(name, (None, {}))
+            row = board[name]
+            if (
+                group.get("market") and row.get("market")
+                and group["market"] != row["market"]
+            ):
+                original_index, group = None, {}
+            rows.append((
+                original_index,
+                group | {
+                    "name": name,
+                    "seat": seat,
+                    "board_strength": row["strength"],
+                    "_class_date_note": reader_class_date_note(
+                        report, row, dates.get(name)
+                    ),
+                },
+            ))
+        result[direction] = rows
+    return result, ranked
+
+
 def assess(report):
     """Evidence must bind every obligation to its frozen target and actual value."""
     collection = report.get("collection") or {}

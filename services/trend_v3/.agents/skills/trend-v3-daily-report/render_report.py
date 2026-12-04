@@ -16,6 +16,8 @@ from collection import (
     assess,
     dated_projection,
     load_report,
+    observed_by,
+    reader_directions,
     reconciled_instruments,
     recorded_instrument_heat,
     report_date,
@@ -275,7 +277,7 @@ def _verify_recorded_cards(markup, group, chosen):
 
 
 def render_direction(
-    fragments, groups, direction, *, threshold=False, favorite_heat=None,
+    fragments, groups, direction, *, ranked=True, cutoff_note=None, favorite_heat=None,
     favorite_card_paths=None,
     favorite_target_days=None,
     instrument_heat=None,
@@ -284,7 +286,8 @@ def render_direction(
         raise ValueError("Direction rows must be arrays")
     rows = []
     seen_seats = set()
-    for index, group in enumerate(groups):
+    threshold = cutoff_note is not None
+    for index, (source_index, group) in enumerate(groups):
         seat = group["seat"]
         if type(seat) is not int or (seat < 1 if threshold else seat not in (1, 2)):
             raise ValueError("Invalid direction seat for this report version")
@@ -295,20 +298,38 @@ def render_direction(
         direct, searchable, related = instrument_sections(group, direction)
         eligible_paths = None
         if favorite_card_paths is not None:
-            prefix = f"/{direction}/{index}/"
-            eligible_paths = {
-                path.removeprefix(prefix) for path in favorite_card_paths
-                if path.startswith(prefix)
-            }
+            eligible_paths = set()
+            if source_index is not None:
+                prefix = f"/{direction}/{source_index}/"
+                eligible_paths = {
+                    path.removeprefix(prefix) for path in favorite_card_paths
+                    if path.startswith(prefix)
+                }
         rows.append(
             fragments["class_row"].substitute(
-                date_note=display_text(group.get("_date_note"), "大类数据日期待核"),
+                summary_date=(
+                    fragments["class_summary_date"].substitute(
+                        date_note=display_text(
+                            group.get("_class_date_note"), "行情日待核"
+                        )
+                    )
+                    if threshold else ""
+                ),
+                ledger_date=fragments["class_ledger_date"].substitute(
+                    date_note=display_text(
+                        cutoff_note if threshold else group.get("_date_note"),
+                        "大类数据日期待核",
+                    ),
+                ),
                 open_attr=" open" if index == 0 else "",
                 name=display_text(group["name"]),
                 ticker=fragments["ticker"].substitute(code=display_text(code))
                 if code
                 else "",
-                seat=f"{seat:02}",
+                rank=(
+                    fragments["class_rank"].substitute(seat=f"{seat:02}")
+                    if ranked else ""
+                ),
                 board_strength=display_text(group.get("board_strength")),
                 direct=render_assets(
                     fragments,
@@ -367,6 +388,11 @@ def render(
     assessment = assess(report)
     paper = report.get("paper_entry")
     report, _ = dated_projection(report)
+    directions, ranked = reader_directions(report)
+    cutoff_note = None
+    if report.get("selection_mode") == "threshold-v1":
+        cutoff = report.get("cutoff")
+        cutoff_note = "截至 " + (cutoff if observed_by(cutoff, cutoff) else "待核")
     day = report_date(report["date"])
     template = template.replace(
         PAPER_PLACEHOLDER + "<!-- paper-entry -->",
@@ -398,9 +424,10 @@ def render(
         day=day.day,
         short_rows=render_direction(
             fragments,
-            report.get("short", []),
+            directions["short"],
             "short",
-            threshold=report.get("selection_mode") == "threshold-v1",
+            ranked=ranked,
+            cutoff_note=cutoff_note,
             favorite_heat=favorite_heat,
             favorite_card_paths=favorite_card_paths,
             favorite_target_days=favorite_target_days,
@@ -408,9 +435,10 @@ def render(
         ),
         long_rows=render_direction(
             fragments,
-            report.get("long", []),
+            directions["long"],
             "long",
-            threshold=report.get("selection_mode") == "threshold-v1",
+            ranked=ranked,
+            cutoff_note=cutoff_note,
             favorite_heat=favorite_heat,
             favorite_card_paths=favorite_card_paths,
             favorite_target_days=favorite_target_days,
