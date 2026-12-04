@@ -1,0 +1,1260 @@
+"""Manual simulation contracts through the operator CLI and formal report paths."""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+SERVICE = Path(__file__).resolve().parents[1]
+
+
+def operator(home, trade, *, message=None, source_role="user", session=None):
+    session = session or str(uuid4())
+    base = home / ".codex/sessions/2026/11/03"
+    base.mkdir(parents=True, exist_ok=True)
+    log = base / f"rollout-{session}.jsonl"
+    content = message or "请手工记一笔已成交的示例模拟期货"
+    log.write_text(
+        json.dumps(
+            {
+                "type": "session_meta",
+                "payload": {"id": session, "cwd": str(SERVICE)},
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "type": "response_item",
+                "timestamp": "2026-11-03T00:02:00Z",
+                "payload": {
+                    "type": "message",
+                    "role": source_role,
+                    "content": [
+                        {
+                            "type": "input_text"
+                            if source_role == "user"
+                            else "output_text",
+                            "text": content,
+                        }
+                    ],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return {
+        **trade,
+        "source": {
+            "session": session,
+            "cwd": str(SERVICE),
+            "at": "2026-11-03T00:02:00Z",
+            "text_sha256": hashlib.sha256(content.encode()).hexdigest(),
+        },
+    }
+
+
+def cli(home, *args, body=None, now=None):
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    module = ["-m", "trend_v3.manual_trade"]
+    if now is not None:
+        module = [
+            "-c",
+            "from datetime import datetime; import sys; "
+            "from trend_v3.manual_trade import main; "
+            "raise SystemExit(main(sys.argv[2:], clock=lambda: "
+            "datetime.fromisoformat(sys.argv[1])))",
+            now,
+        ]
+    return subprocess.run(
+        [sys.executable, *module, *args],
+        input=json.dumps(body, ensure_ascii=False) if body is not None else None,
+        env={**os.environ, "HOME": str(home), "PYTHONPATH": str(SERVICE / "src")},
+        capture_output=True,
+        text=True,
+        cwd=home,
+        timeout=10,
+    )
+
+
+def answer(result):
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def record(home, trade, *, now=None, **origin):
+    return answer(cli(home, "record", body=operator(home, trade, **origin), now=now))
+
+
+def trade(**updates):
+    return {
+        "environment": "SIMULATE",
+        "market": "CN",
+        "contract": "EX2703",
+        "direction": "long",
+        "unit": "手",
+        "action": "open",
+        "trade_day": "2026-11-03",
+        "quantity": 1,
+        **updates,
+    }
+
+
+def status(home, day="2026-11-03", *args):
+    return answer(cli(home, "status", day, *args))
+
+
+def test_record_replay_add_and_reopen(tmp_path):
+    home = tmp_path / "home"
+    first = record(home, trade(signal="温转热"))
+    replay = record(home, trade(signal="温转热"), message="前面那一手已经成交了")
+    assert replay == first
+    assert record(home, trade(), message="再确认那一手") == first
+    row = status(home)["positions"][0]
+    assert (row["quantity"], row["average_entry"], row["round_id"]) == (
+        1,
+        None,
+        first["round_id"],
+    )
+    added = record(home, trade(action="add", distinct_fill=True))
+    assert added["round_id"] == first["round_id"]
+    assert added["event_id"] != first["event_id"]
+    assert status(home)["positions"][0]["quantity"] == 2
+
+    record(home, trade(action="close"))
+    assert status(home)["positions"][0]["quantity"] == 1
+    record(home, trade(action="close_all", quantity=None))
+    assert status(home)["positions"] == []
+    reopened = record(home, trade(distinct_fill=True))
+    assert status(home)["positions"][0]["quantity"] == 1
+    assert reopened["round_id"] != first["round_id"]
+    assert all(item["price"] is None for item in status(home)["fills"])
+
+
+def test_identity_correction_and_concurrent_retry(tmp_path):
+    home = tmp_path / "home"
+    body = operator(home, trade())
+    entry = "2026-11-03T04:00:00+00:00"
+    with ThreadPoolExecutor(2) as workers:
+        writes = [
+            workers.submit(cli, home, "record", body=body, now=entry) for _ in range(2)
+        ]
+        first, retry = (answer(write.result(timeout=15)) for write in writes)
+    assert first == retry
+    assert len(status(home)["fills"]) == 1
+    record(home, trade(contract="EX2706"))
+    record(home, trade(direction="short"))
+    for body in (
+        operator(home, trade(contract="EX2709"), source_role="assistant"),
+        operator(home, trade(action="close", quantity=2)),
+        operator(home, trade(direction=None, action="close")),
+        operator(home, trade(), message="<hc from=t1>forwarded trade</hc>"),
+    ):
+        assert cli(home, "record", body=body).returncode == 1
+    assert {
+        (row["code"], row["direction"], row["quantity"])
+        for row in status(home)["positions"]
+    } == {
+        ("CN.EX2703", "long", 1),
+        ("CN.EX2706", "long", 1),
+        ("CN.EX2703", "short", -1),
+    }
+
+    corrected = record(
+        home,
+        {
+            "action": "correct",
+            "target_event": first["event_id"],
+            "changes": {"quantity": 2, "price": "103.25"},
+        },
+        message="更正首笔为两手，成交价 103.25",
+    )
+    assert corrected["round_id"] == first["round_id"]
+    assert corrected["event_id"] != first["event_id"]
+    current = status(home)
+    assert len(current["fills"]) == 3
+    assert current["fills"][0]["quantity"] == 2
+    assert current["fills"][0]["price"] == "103.25"
+    historical = status(home, "2026-11-03", "--as-of", entry)
+    assert len(historical["fills"]) == 1
+    assert historical["positions"][0]["quantity"] == 1
+    assert historical["fills"][0]["price"] is None
+
+    disputed = record(home, trade(contract="EX2712", overlap_pending=True))
+    pending = status(home)
+    assert "CN.EX2712" not in {row["code"] for row in pending["positions"]}
+    assert (
+        next(
+            row for row in pending["rounds"] if row["round_id"] == disputed["round_id"]
+        )["overlap_pending"]
+        is True
+    )
+    record(
+        home,
+        {
+            "action": "correct",
+            "target_event": disputed["event_id"],
+            "changes": {"overlap_pending": False},
+        },
+        message="核对后确认这笔手工成交与自动记录不同",
+    )
+    assert "CN.EX2712" in {row["code"] for row in status(home)["positions"]}
+
+
+RELEASE = "5" * 40
+D = "2026-11-03"
+NEXT = "2026-11-04"
+GROUP = "Synthetic futures class"
+SKILL = SERVICE / ".agents/skills/trend-v3-daily-report"
+
+
+def rooted(home):
+    return home / ".local/share/trend-animals"
+
+
+def private_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def frozen_input(
+    home,
+    report_day,
+    *,
+    revision="v01",
+    cutoff=None,
+    release=RELEASE,
+    rule="v1",
+):
+    from trend_v3.paper_report import prepare_report_evidence
+
+    cutoff = cutoff or datetime.fromisoformat(f"{report_day}T09:00:00+08:00")
+    root = rooted(home)
+    if rule is not None:
+        pin = home / ".config/trend-animals/skill-releases" / release
+        pin.mkdir(mode=0o700, parents=True, exist_ok=True)
+        discipline = pin / "纪律.md"
+        if not discipline.exists():
+            discipline.write_text(f"# 趋势交易纪律 {rule} 合成\n", encoding="utf-8")
+    edition = root / "reports/_evidence" / report_day / revision
+    edition.mkdir(mode=0o700, parents=True)
+    board_day = (cutoff.date() - timedelta(days=1)).isoformat()
+    projection = {
+        "date": report_day,
+        "cutoff": cutoff.isoformat(),
+        "board_date": board_day,
+        "board_version": "synthetic-board",
+        "long": [],
+        "short": [],
+        "collection": {
+            "parent_board": {
+                "state": "verified",
+                "complete": True,
+                "source": "synthetic board",
+                "data_date": board_day,
+                "version": "synthetic-board",
+                "row_count": 2,
+                "observed_at": cutoff.isoformat(),
+                "groups": [
+                    {"name": GROUP, "strength": 55},
+                    {"name": "Unrelated", "strength": 32},
+                ],
+            }
+        },
+    }
+    path = private_json(edition / "reader-projection.json", projection)
+    private_json(
+        edition / "selection-draft.json",
+        {
+            "report_date": report_day,
+            "revision": revision,
+            "cutoff": cutoff.isoformat(),
+            "source": {"commit": release},
+        },
+    )
+    fees = private_json(edition / "fees.json", {})
+    with patch.dict(os.environ, {"HOME": str(home)}):
+        binding = prepare_report_evidence(root, report_day, revision, release)
+    info = binding | {
+        "report_date": report_day,
+        "revision": revision,
+        "cutoff": cutoff.isoformat(),
+        "source": {"commit": release},
+        "status": "reader_verified",
+        "fees_sha256": hashlib.sha256(fees.read_bytes()).hexdigest(),
+        "checks": dict.fromkeys(
+            ("template", "privacy", "allowlist", "evidence_consistency"),
+            True,
+        ),
+    }
+    return path, info, cutoff
+
+
+def render_daily(home, path, output, revision="v01", *, verified=False, cwd=None):
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SKILL / "render_report.py"),
+            str(path),
+            str(output),
+            "--report-revision",
+            revision,
+            *(["--verified-reader"] if verified else []),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        cwd=cwd or home,
+        env={**os.environ, "HOME": str(home), "PYTHONPATH": str(SERVICE / "src")},
+    )
+    assert result.returncode == 0, result.stderr
+    return output.read_text(encoding="utf-8")
+
+
+def edition(
+    home, report_day, *, revision="v01", cutoff=None, release=RELEASE, rule="v1"
+):
+    from trend_v3.paper_report import atomic_private
+
+    path, info, cutoff = frozen_input(
+        home,
+        report_day,
+        revision=revision,
+        cutoff=cutoff,
+        release=release,
+        rule=rule,
+    )
+    candidate = path.parent / "reader-original.html"
+    html = render_daily(home, path, candidate, revision)
+    reader = rooted(home) / "reports" / f"{report_day}.html"
+    atomic_private(reader, candidate.read_bytes())
+    info["report_sha256"] = hashlib.sha256(candidate.read_bytes()).hexdigest()
+    private_json(path.parent / "report-verification.json", info)
+    private_json(
+        path.parent.parent / "latest-revision.json",
+        {
+            "report_date": report_day,
+            "revision": revision,
+        },
+    )
+    return path, reader, info, cutoff, html
+
+
+def test_today_and_next_day_without_automatic_plan(tmp_path):
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+
+    home = tmp_path / "home"
+    record(home, trade(), now="2026-11-03T08:55:00+08:00")
+    for report_day in (D, NEXT):
+        path, _, _, cutoff, html = edition(home, report_day)
+        assert html.startswith("<!doctype html>")
+        assert "EX2703" in html and "1 手</td><td>—</td><td" in html
+        assert status(home, report_day)["positions"][0]["quantity"] == 1
+        assert len(status(home, report_day)["positions"]) == 1
+        root = rooted(home)
+        assert not (root / "reports/_evidence/.paper-entry/state.sqlite3").exists()
+        source = frozen_report(root, report_day, "v01", RELEASE)
+        assert report_kelly(root, path.parent, source, cutoff)["complete_samples"] in (
+            0,
+            None,
+        )
+
+
+def test_late_entry_preserves_historical_reader(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    path, _, _, _, original = edition(home, D)
+    before = render_daily(home, path, home / "before.html", verified=True)
+    record(home, trade(), now="2026-11-05T08:37:00+08:00")
+    after = render_daily(home, path, home / "after.html", verified=True)
+    assert before == after and "EX2703" not in after
+    assert (path.parent / "reader-original.html").read_bytes() == original.encode()
+    for current_day in ("2026-11-05", "2026-11-06"):
+        _, _, _, _, html = edition(home, current_day)
+        assert "EX2703" in html and "交易日 2026-11-03" in html
+    _, _, _, _, revised = edition(
+        home,
+        D,
+        revision="v02",
+        cutoff=datetime.fromisoformat("2026-11-05T09:00:00+08:00"),
+    )
+    assert "EX2703" in revised and "交易日 2026-11-03" in revised
+    assert "补录 2026-11-05T08:37:00+08:00" in revised
+    assert (path.parent / "reader-original.html").read_bytes() == original.encode()
+    archived = render_daily(home, path, home / "archived.html", verified=True)
+    assert archived == before
+
+
+def paper_statistics(home, path, at):
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+
+    report_day, revision = path.parent.parent.name, path.parent.name
+    root = rooted(home)
+    release = json.loads((path.parent / "report-verification.json").read_text())
+    source = frozen_report(root, report_day, revision, release["source"]["commit"])
+    return report_kelly(root, path.parent, source, datetime.fromisoformat(at))
+
+
+def automatic_sample(home, path):
+    from trend_v3.kelly_ledger import Fill, KellyLedger, RoundIdentity
+    from trend_v3.kelly_paper_source import frozen_report
+
+    root = rooted(home)
+    folder = root / "kelly-paper"
+    folder.mkdir(mode=0o700)
+    ledger = KellyLedger.create(folder / "paper-kelly.sqlite")
+    source = frozen_report(root, D, "v01", RELEASE)
+    identity = RoundIdentity(
+        "fixture-paper-account",
+        "SIMULATE",
+        "CN.SYNTHETIC",
+        "long",
+        "Unrelated",
+        source.ref,
+        "CNY",
+    )
+    rid = ledger.record_fill(
+        identity,
+        Fill(
+            "synthetic-buy",
+            D + "T08:35:00+08:00",
+            "buy",
+            "1",
+            "100",
+            "entry",
+        ),
+    )
+    ledger.record_fill(
+        identity,
+        Fill(
+            "synthetic-sell",
+            D + "T08:36:00+08:00",
+            "sell",
+            "1",
+            "110",
+            "exit",
+        ),
+    )
+    ledger.settle(
+        rid,
+        event_key="synthetic-settle",
+        occurred_at=D + "T08:37:00+08:00",
+        receipt_ref="settled",
+    )
+    return paper_statistics(home, path, D + "T09:00:00+08:00")["metrics"]["Unrelated"]
+
+
+def test_flat_outcome_counts_once_and_enriches_same_round(tmp_path):
+    home = tmp_path / "home"
+    open_fill = record(
+        home,
+        trade(
+            quantity=2,
+            group=GROUP,
+            discipline="v1",
+            signal="温转热",
+        ),
+        now=D + "T08:40:00+08:00",
+    )
+    path, _, _, _, _ = edition(home, D)
+    automatic = automatic_sample(home, path)
+    attrs = {"round_id": open_fill["round_id"]}
+    record(home, trade(action="close", **attrs), now=D + "T09:01:00+08:00")
+    assert paper_statistics(home, path, D + "T09:01:30+08:00")["metrics"][GROUP][0] == 0
+    record(
+        home,
+        trade(action="close_all", quantity=None, **attrs),
+        now=D + "T09:02:00+08:00",
+    )
+    waiting = paper_statistics(home, path, D + "T09:03:00+08:00")
+    assert waiting["metrics"][GROUP][0] == 0
+    assert status(home)["positions"] == []
+    result = {"action": "result", "outcome": "win", **attrs}
+    saved = record(home, result, now=D + "T09:04:00+08:00", message="这轮手工交易赢了")
+    assert (
+        record(
+            home,
+            result,
+            now=D + "T09:05:00+08:00",
+            message="再确认，前一轮是赢",
+        )
+        == saved
+    )
+    only_outcome = paper_statistics(home, path, D + "T09:05:00+08:00")
+    assert only_outcome["metrics"][GROUP] == (1, 0, "100.00%", "—", "—", "—")
+    enriched = record(
+        home,
+        {
+            "action": "result",
+            "net_pnl": "10",
+            "return_base": "100",
+            **attrs,
+        },
+        now=D + "T09:06:00+08:00",
+        message="这轮净利润 10，收益基数 100",
+    )
+    assert enriched["round_id"] == saved["round_id"]
+    record(
+        home,
+        {
+            "action": "correct",
+            "target_event": open_fill["event_id"],
+            "changes": {"price": "100"},
+        },
+        now=D + "T09:07:00+08:00",
+    )
+    current = paper_statistics(home, path, D + "T09:08:00+08:00")
+    assert current["complete_samples"] == 2
+    assert current["metrics"][GROUP] == (1, 1, "100.00%", "10.00%", "—", "—")
+    assert (
+        current["metrics"]["Unrelated"]
+        == automatic
+        == (1, 1, "100.00%", "10.00%", "—", "—")
+    )
+    assert status(home)["rounds"][0]["signal"] == "温转热"
+    assert status(home)["rounds"][0]["source"] == "manual"
+    assert status(home)["fills"][0]["price"] == "100"
+    next_path, _, _, _, _ = edition(home, NEXT)
+    next_at = NEXT + "T09:00:00+08:00"
+    following = paper_statistics(home, next_path, next_at)
+    assert following["metrics"][GROUP] == (1, 1, "100.00%", "10.00%", "—", "—")
+    assert following["manual_samples"] == 1
+    at = D + "T09:09:00+08:00"
+    pinned_refresh(home, home, D, at)
+    html = render_daily(home, path, home / "delivered-result.html", verified=True)
+    assert "平多 · 已成交 1 手 · 赢" in html
+    assert "100.00%" in html
+
+
+def test_outcome_and_return_sample_sets(tmp_path):
+    home = tmp_path / "home"
+    path, _, _, _, _ = edition(home, D)
+    for index, (outcome, value) in enumerate(
+        (("win", None), ("win", "0.10"), ("loss", "-0.05"), ("flat", None)),
+        1,
+    ):
+        contract = f"T{index}2703"
+        opened = record(
+            home,
+            trade(
+                contract=contract,
+                group=GROUP,
+                discipline="v1",
+            ),
+            now=f"{D}T09:{index}0:00+08:00",
+        )
+        record(
+            home,
+            trade(
+                contract=contract,
+                action="close_all",
+                quantity=None,
+            ),
+            now=f"{D}T09:{index}1:00+08:00",
+        )
+        facts = {"return_rate": value} if value is not None else {}
+        record(
+            home,
+            {
+                "action": "result",
+                "round_id": opened["round_id"],
+                "outcome": outcome,
+                **facts,
+            },
+            now=f"{D}T09:{index}2:00+08:00",
+        )
+        if index == 2:
+            incomplete = paper_statistics(home, path, f"{D}T09:22:00+08:00")
+            assert incomplete["metrics"][GROUP] == (2, 1, "100.00%", "10.00%", "—", "—")
+    stats = paper_statistics(home, path, D + "T09:45:00+08:00")
+    assert stats["complete_samples"] == 4
+    assert stats["metrics"][GROUP] == (4, 2, "50.00%", "2.50%", "2", "0.25")
+    assert len(set(stats["aggregate_samples"][GROUP])) == 4
+    assert all(row.get("net_pnl") is None for row in status(home)["rounds"])
+
+
+def test_receipt_retry_before_and_after_first_publication(tmp_path, monkeypatch):
+    from test_paper_entry import synthetic_delivery_host
+
+    from trend_v3 import paper_authority
+
+    home = tmp_path / "home"
+    read_at = datetime.fromisoformat(D + "T09:30:00+08:00")
+    launch = "2" * 32
+    first = record(home, trade(), now=D + "T08:40:00+08:00")
+    cloud = home / "Library/Mobile Documents/com~apple~CloudDocs/trend_v3"
+    cloud.mkdir(parents=True)
+    with synthetic_delivery_host(monkeypatch) as host:
+        sync = sys.modules["daily_sync"]
+        paper = sys.modules["daily_paper"]
+        for module in (host, sync, paper):
+            monkeypatch.setattr(module, "PIN", RELEASE)
+        uploaded = True
+        revision_on_readback = False
+
+        def metadata(path):
+            nonlocal revision_on_readback
+            if str(path).endswith(".html") and revision_on_readback:
+                revision_on_readback = False
+                edition(home, D, revision="v02", cutoff=read_at + timedelta(minutes=1))
+            return dict(
+                safe=True,
+                icloud=True,
+                shared=True,
+                owner="fixture",
+                role="participant",
+                permission="read-write",
+                uploaded=uploaded,
+                uploading=False,
+                upload_error=False,
+            )
+
+        monkeypatch.setattr(host, "metadata", metadata)
+        monkeypatch.setattr(sync, "metadata", metadata)
+
+        def wake(*args, **kwargs):
+            raise AssertionError("manual delivery must not wake a planning tab")
+
+        monkeypatch.setattr(host, "check_handoff", wake)
+        assert (
+            host.sync_manual_delivery(home, read_at)["status"]
+            == "awaiting first report"
+        )
+        assert status(home)["delivery"][first["event_id"]]["state"] == "pending"
+        edition(home, D)
+        state = home / ".config/trend-animals/daily-state"
+        state.mkdir(mode=0o700, parents=True)
+        private_json(state / f"{D}.launch.json", {"launch": launch})
+        receipt = host.host_sync_once(home, D, launch, read_at.timestamp())
+        original = Path(receipt["path"])
+        assert receipt["uploaded"] and original.name == f"{D}.html"
+        assert (
+            "<!doctype html>" in original.read_text()
+            and "EX2703" in original.read_text()
+        )
+        assert status(home)["delivery"][first["event_id"]]["state"] == "verified"
+        monkeypatch.setattr(
+            paper_authority,
+            "scheduled_launch",
+            lambda *_: {"day": D, "launch": launch},
+        )
+
+        second = record(home, trade(contract="EX2706"), now=D + "T09:10:00+08:00")
+        uploaded = False
+        failed = host.sync_manual_delivery(home, read_at)
+        assert not failed["uploaded"]
+        assert status(home)["delivery"][second["event_id"]]["state"] == "pending"
+        uploaded = True
+        recovered = host.sync_manual_delivery(home, read_at)
+        assert recovered["path"] == str(original)
+        assert original.read_text().count("CN.EX2706 · 做多 · 已成交 1 手") == 1
+        assert status(home)["delivery"][second["event_id"]]["state"] == "verified"
+
+        third = record(home, trade(contract="EX2709"), now=D + "T09:15:00+08:00")
+        revision_on_readback = True
+        import pytest
+
+        with pytest.raises(ValueError, match="changed"):
+            host.sync_manual_delivery(home, read_at)
+        old = original.read_bytes()
+        assert status(home)["delivery"][third["event_id"]]["state"] == "pending"
+        final = host.sync_manual_delivery(home, read_at + timedelta(minutes=2))
+        assert Path(final["path"]).name == f"{D}-v2.html"
+        assert (
+            Path(final["path"]).read_text().count("CN.EX2709 · 做多 · 已成交 1 手") == 1
+        )
+        assert original.read_bytes() == old
+        assert status(home)["delivery"][third["event_id"]]["revision"] == "v02"
+        assert not (
+            rooted(home) / "reports/_evidence/.paper-entry/state.sqlite3"
+        ).exists()
+
+
+def test_import_existing_manual_record_once(tmp_path):
+    home = tmp_path / "home"
+    fixture = SERVICE / "tests/fixtures/manual-trade-legacy.json"
+    legacy = tmp_path / "owner-copy.json"
+    legacy.write_bytes(fixture.read_bytes())
+    legacy.chmod(0o600)
+    other_name = tmp_path / "same-legacy.json"
+    other_name.write_bytes(legacy.read_bytes())
+    other_name.chmod(0o600)
+    refs = [
+        operator(home, {}, message="请导入已核对的旧模拟成交一次")["source"]
+        for _ in range(2)
+    ]
+    receipts = [
+        answer(
+            cli(
+                home,
+                "import-legacy",
+                str(file),
+                body={"source": origin},
+                now="2026-11-05T08:10:00+08:00",
+            )
+        )
+        for file, origin in zip((legacy, other_name), refs, strict=True)
+    ]
+    assert receipts[0] == receipts[1]
+    report_day = "2026-11-05"
+    journal = status(home, report_day)
+    assert len(journal["fills"]) == 1
+    assert journal["positions"][0]["quantity"] == 1
+    fill = journal["fills"][0]
+    assert (fill["trade_day"], fill["recorded_at"], fill["price"]) == (
+        D,
+        "2026-11-05T00:10:00+00:00",
+        None,
+    )
+    assert fill["origin"]["source"] == "synthetic-paper-notebook"
+    assert fill["origin"]["record"] == "example-first-fill"
+    assert fill["origin"]["sha256"] == hashlib.sha256(legacy.read_bytes()).hexdigest()
+    path, _, _, _, _ = edition(home, report_day)
+    assert (
+        paper_statistics(home, path, report_day + "T09:01:00+08:00")["manual_samples"]
+        == 0
+    )
+
+
+def test_repo_instructions_resolve_manual_trade_skill():
+    import re
+
+    repo = SERVICE.parents[1]
+    links = []
+    for scope in (repo, SERVICE):
+        instructions = (scope / "AGENTS.md").read_text(encoding="utf-8")
+        references = re.findall(
+            r"\]\(([^)#]+/trend-v3-manual-trade/SKILL\.md)\)",
+            instructions,
+        )
+        assert len(references) == 1
+        links.append((scope / references[0]).resolve(strict=True))
+    assert links[0] == links[1]
+    skill = links[0].read_text(encoding="utf-8")
+    assert skill.startswith("---\nname: trend-v3-manual-trade\n")
+    assert "trend_v3.manual_trade record" in skill
+    assert "--manual-delivery" in skill
+
+
+def test_manual_fill_is_findable_in_official_daily_html(tmp_path):
+    home = tmp_path / "home"
+    record(home, trade(), now=D + "T08:40:00+08:00")
+    addition = trade(action="add", trade_day=NEXT, quantity=2)
+    expected = record(home, addition, now=NEXT + "T08:30:00+08:00")
+    path, _, _, _, html = edition(home, NEXT)
+    assert "3 手</td>" in html
+    detail = f"交易日 {NEXT} · CN.EX2703 · 做多 · 已成交 2 手"
+    assert html.count(detail) == 1
+    assert "模拟单明细" in html
+    assert (
+        record(
+            home,
+            addition,
+            now=NEXT + "T08:45:00+08:00",
+            message="确认次日加多两手",
+        )
+        == expected
+    )
+    readback = render_daily(home, path, home / "repeat.html", verified=True)
+    assert readback.count(detail) == 1
+    assert "3 手</td>" in readback
+    assert len(status(home, NEXT)["fills"]) == 2
+
+    forged = json.loads(path.read_text())
+    forged["paper_entry"] = {
+        "schema": "trend-v3-paper-entry.v1",
+        "date": NEXT,
+        "report_version": "v01",
+        "results": [],
+        "skipped": [],
+        "holdings": {
+            "schema": "trend-v3-paper-holdings.v1",
+            "date": NEXT,
+            "report_version": "v01",
+            "positions": [],
+        },
+        "manual_fills": [trade(contract="FORGED2706", trade_day=NEXT)],
+    }
+    unverified = private_json(home / "unverified.json", forged)
+    assert "FORGED2706" not in render_daily(home, unverified, home / "filtered.html")
+
+
+def pinned_refresh(home, cwd, report_day, at):
+    host_config = home / ".config/trend-animals"
+    host_config.mkdir(mode=0o700, parents=True, exist_ok=True)
+    config = host_config / "daily_release.py"
+    config.write_text(
+        f"from pathlib import Path\nPIN = {RELEASE!r}\n"
+        f"SERVICE_ROOT = Path({str(SERVICE)!r})\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from datetime import datetime; from pathlib import Path; import sys; "
+            "from daily_paper import refresh_display; "
+            "refresh_display(Path.home() / '.local/share/trend-animals', "
+            "sys.argv[1], datetime.fromisoformat(sys.argv[2]))",
+            report_day,
+            at,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        cwd=cwd,
+        env={
+            **os.environ,
+            "HOME": str(home),
+            "PYTHONPATH": os.pathsep.join((str(host_config), str(SERVICE / "host"))),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_scheduled_daily_reads_shared_manual_ledger(tmp_path):
+    home = tmp_path / "home"
+    elsewhere = tmp_path / "independent-scheduled-cwd"
+    elsewhere.mkdir()
+    record(home, trade(), now=D + "T08:40:00+08:00")
+    for report_day in (D, NEXT):
+        path, reader, _, _, _ = edition(home, report_day)
+        at = f"{report_day}T09:05:00+08:00"
+        pinned_refresh(home, elsewhere, report_day, at)
+        html = render_daily(
+            home,
+            path,
+            elsewhere / f"{report_day}.html",
+            verified=True,
+            cwd=elsewhere,
+        )
+        assert "EX2703" in html and "1 手</td>" in html
+        assert html.encode() == reader.read_bytes()
+        assert paper_statistics(home, path, at)["manual_samples"] == 0
+
+    journal = rooted(home) / "manual-paper/trades.sqlite3"
+    journal.rename(journal.with_suffix(".missing"))
+    failed_day = "2026-11-05"
+    _, _, _, _, html = edition(home, failed_day)
+    assert "EX2703" in html and "1 手</td>" in html
+    assert "持仓证据待核" in html
+    assert "头寸已归零" not in html
+    missing = cli(home, "record", body=operator(home, trade(contract="EX2709")))
+    assert missing.returncode == 1 and "previously verified" in missing.stderr
+    journal.with_suffix(".missing").rename(journal)
+    journal.chmod(0o644)
+    unreadable_day = "2026-11-06"
+    _, _, _, _, html = edition(home, unreadable_day)
+    assert "EX2703" in html and "持仓证据待核" in html
+
+
+def test_import_direct_original_legacy_shape_with_distinct_clocks(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    path, _, _, _, _ = edition(home, D)
+    original = render_daily(home, path, home / "before.html", verified=True)
+    fixture = SERVICE / "tests/fixtures/manual-trade-legacy-original.json"
+    old_file = tmp_path / "operator-original.json"
+    old_file.write_bytes(fixture.read_bytes())
+    old_file.chmod(0o600)
+    origin = operator(home, {}, message="请导入 EX2712，市场确认 CN。")["source"]
+    stamp = "2026-11-05T11:30:00+08:00"
+    assert (
+        cli(
+            home,
+            "import-legacy",
+            str(old_file),
+            body={"source": origin},
+            now=stamp,
+        ).returncode
+        == 1
+    )
+    assert (
+        cli(
+            home,
+            "import-legacy",
+            str(old_file),
+            body={"source": origin, "market": "US"},
+            now=stamp,
+        ).returncode
+        == 1
+    )
+    authorization = {"source": origin, "market": "CN"}
+    first = answer(
+        cli(
+            home,
+            "import-legacy",
+            str(old_file),
+            body=authorization,
+            now=stamp,
+        )
+    )
+    same_bytes = tmp_path / "copied-original.json"
+    same_bytes.write_bytes(old_file.read_bytes())
+    same_bytes.chmod(0o600)
+    retry = answer(
+        cli(
+            home,
+            "import-legacy",
+            str(same_bytes),
+            body=authorization,
+            now="2026-11-06T11:30:00+08:00",
+        )
+    )
+    assert retry == first
+    read = status(home, "2026-11-05")
+    [fill] = read["fills"]
+    assert fill["recorded_at"] == "2026-11-05T03:30:00+00:00"
+    assert (fill["trade_day"], fill["price"], fill["signal"]) == (D, None, "温转热")
+    assert fill["origin"]["recorded_at"] == "2026-11-04T10:45:00+08:00"
+    assert fill["origin"]["instrument"] == "虚构期货示例"
+    assert fill["origin"]["sha256"] == hashlib.sha256(fixture.read_bytes()).hexdigest()
+    earlier = status(home, "2026-11-05", "--as-of", "2026-11-05T11:29:00+08:00")
+    assert earlier["fills"] == []
+    report_day = "2026-11-05"
+    later = datetime.fromisoformat("2026-11-05T12:00:00+08:00")
+    path_new, _, _, _, report = edition(home, report_day, cutoff=later)
+    assert report.count(f"交易日 {D} · CN.EX2712 · 做多 · 已成交 1 手") == 1
+    assert "补录 2026-11-05T11:30:00+08:00" in report
+    assert paper_statistics(home, path_new, later.isoformat())["manual_samples"] == 0
+    assert render_daily(home, path, home / "after.html", verified=True) == original
+
+    sell = json.loads(fixture.read_bytes())
+    sell |= {"contract": "EX2709", "opening_side": "卖出开空"}
+    sell_path = private_json(tmp_path / "short-original.json", sell)
+    sell_origin = operator(home, {}, message="确认导入 EX2709，市场 CN。")["source"]
+    answer(
+        cli(
+            home,
+            "import-legacy",
+            str(sell_path),
+            body={"source": sell_origin, "market": "CN"},
+            now=stamp,
+        )
+    )
+    assert status(home, report_day)["fills"][1]["direction"] == "short"
+
+    conflicting = private_json(
+        tmp_path / "conflicting.json", sell | {"opening_quantity": 2}
+    )
+    bad = cli(
+        home,
+        "import-legacy",
+        str(conflicting),
+        body={"source": sell_origin, "market": "CN"},
+        now=stamp,
+    )
+    assert bad.returncode == 1
+    assert len(status(home, report_day)["fills"]) == 2
+
+    explicit = private_json(
+        tmp_path / "explicit-market.json",
+        {key: value for key, value in sell.items() if value is not None}
+        | {"contract": "EX2710", "market": "CN"},
+    )
+    explicit_origin = operator(
+        home,
+        {},
+        message="确认导入这份原始模拟成交",
+    )["source"]
+    answer(
+        cli(
+            home,
+            "import-legacy",
+            str(explicit),
+            body={"source": explicit_origin},
+            now=stamp,
+        )
+    )
+    assert status(home, report_day)["fills"][2]["price"] is None
+
+
+def test_one_operator_message_atomically_closes_and_records_result(tmp_path):
+    home = tmp_path / "home"
+    for contract in ("EX2703", "EX2712"):
+        record(
+            home,
+            trade(
+                contract=contract,
+                quantity=2,
+                group=GROUP,
+                discipline="v1",
+            ),
+            now=D + "T08:40:00+08:00",
+        )
+    path, _, _, _, _ = edition(home, D)
+
+    invalid = operator(home, trade(action="close", quantity=1, outcome="win"))
+    assert cli(home, "record", body=invalid, now=D + "T09:13:00+08:00").returncode == 1
+    mismatched = operator(home, trade(action="close_all", quantity=1, outcome="win"))
+    assert (
+        cli(
+            home,
+            "record",
+            body=mismatched,
+            now=D + "T09:13:10+08:00",
+        ).returncode
+        == 1
+    )
+    assert [row["quantity"] for row in status(home)["positions"]] == [2, 2]
+
+    close_and_win = operator(
+        home,
+        trade(action="close_all", quantity=None, outcome="win"),
+        message="示例合约已全平，这一轮赢了",
+    )
+    first = answer(
+        cli(
+            home,
+            "record",
+            body=close_and_win,
+            now=D + "T09:14:00+08:00",
+        )
+    )
+    assert (
+        answer(
+            cli(
+                home,
+                "record",
+                body=close_and_win,
+                now=D + "T09:14:02+08:00",
+            )
+        )
+        == first
+    )
+    record(
+        home,
+        trade(
+            contract="EX2712",
+            action="close_all",
+            quantity=None,
+            net_pnl="-12.50",
+        ),
+        message="EX2712 已清仓，这轮净亏 12.50。",
+        now=D + "T09:15:00+08:00",
+    )
+    journal = status(home)
+    assert journal["positions"] == []
+    closed = [fill for fill in journal["fills"] if fill["action"] == "close_all"]
+    assert [fill["quantity"] for fill in closed] == [2, 2]
+    assert [row["outcome"] for row in journal["rounds"]] == ["win", "loss"]
+    assert [row.get("net_pnl") for row in journal["rounds"]] == [None, "-12.50"]
+    at = D + "T09:16:00+08:00"
+    summary = paper_statistics(home, path, at)
+    assert summary["metrics"][GROUP] == (2, 0, "50.00%", "—", "—", "—")
+    pinned_refresh(home, home, D, at)
+    visible = render_daily(home, path, home / "joint-close.html", verified=True)
+    assert visible.count("CN.EX2703 · 平多 · 已成交 2 手 · 赢") == 1
+    assert visible.count("CN.EX2712 · 平多 · 已成交 2 手 · 负") == 1
+
+
+def test_short_fill_keeps_positive_units_and_negative_report_balance(tmp_path):
+    home = tmp_path / "home"
+    record(home, trade(direction="short"), now=D + "T08:40:00+08:00")
+    initial = status(home)
+    assert initial["positions"][0]["quantity"] == -1
+    assert initial["fills"][0]["quantity"] == 1
+    path, _, _, _, initial_reader = edition(home, D)
+    assert "−1 手</td>" in initial_reader
+    assert "CN.EX2703 · 开空 · 已成交 1 手" in initial_reader
+
+    record(
+        home,
+        trade(
+            direction="short",
+            action="close_all",
+            quantity=None,
+        ),
+        now=D + "T09:05:00+08:00",
+    )
+    flat = status(home)
+    assert flat["positions"] == []
+    assert flat["rounds"][0]["remaining"] == 0
+    assert flat["fills"][1]["quantity"] == 1
+    pinned_refresh(home, home, D, D + "T09:06:00+08:00")
+    complete = render_daily(home, path, home / "closed-short.html", verified=True)
+    assert "−1 手</td>" not in complete
+    assert "CN.EX2703 · 平空 · 已成交 1 手" in complete
+
+
+def test_manual_statistics_follow_frozen_discipline_and_exclude_overlap(tmp_path):
+    from trend_v3.kelly_ledger import Fill, KellyLedger, RoundIdentity
+    from trend_v3.kelly_paper_source import frozen_report
+
+    home = tmp_path / "home"
+    path, _, _, _, _ = edition(home, D)
+    source = frozen_report(rooted(home), D, "v01", RELEASE)
+    assert source.selection["held_exit_kelly"]["discipline"]["version"] == "v1"
+    for index, (rule, rate) in enumerate(
+        (("v1", "0.10"), ("v1", "-0.05"), ("v2", "0.20"), ("v1", "0.30")),
+        1,
+    ):
+        contract = f"EX{index}2703"
+        opened = record(
+            home,
+            trade(
+                contract=contract,
+                group=GROUP,
+                discipline=rule,
+            ),
+            now=D + "T08:40:00+08:00",
+        )
+        record(
+            home,
+            trade(
+                contract=contract,
+                action="close_all",
+                quantity=None,
+            ),
+            now=f"{D}T09:0{index}:00+08:00",
+        )
+        record(
+            home,
+            {
+                "action": "result",
+                "round_id": opened["round_id"],
+                "return_rate": rate,
+            },
+            now=f"{D}T09:1{index}:00+08:00",
+        )
+    folder = rooted(home) / "kelly-paper"
+    folder.mkdir(mode=0o700)
+    ledger = KellyLedger.create(folder / "paper-kelly.sqlite")
+    identity = RoundIdentity(
+        "synthetic-paper",
+        "SIMULATE",
+        "CN.EX42703",
+        "long",
+        GROUP,
+        source.ref,
+        "CNY",
+    )
+    rid = ledger.record_fill(
+        identity,
+        Fill(
+            "fixture-buy",
+            D + "T08:40:00+08:00",
+            "buy",
+            "1",
+            "100",
+            "fixture",
+        ),
+    )
+    ledger.record_fill(
+        identity,
+        Fill(
+            "fixture-close",
+            D + "T09:04:00+08:00",
+            "sell",
+            "1",
+            "120",
+            "fixture",
+        ),
+    )
+    ledger.settle(
+        rid,
+        event_key="fixture-settle",
+        occurred_at=D + "T09:20:00+08:00",
+        receipt_ref="fixture",
+    )
+
+    at = D + "T09:22:00+08:00"
+    first = paper_statistics(home, path, at)
+    assert first["metrics"][GROUP] == (3, 3, "66.67%", "8.33%", "3", "0.55556")
+    assert first["manual_samples"] == 2
+    assert first["complete_samples"] == 3
+    assert first["manual_cohorts"][GROUP] == {
+        "v1": (2, 2, "50.00%", "2.50%", "2", "0.25"),
+        "v2": (1, 1, "100.00%", "20.00%", "—", "—"),
+    }
+    following, _, _, _, _ = edition(home, NEXT, release="6" * 40, rule="v2")
+    other = paper_statistics(home, following, NEXT + "T09:00:00+08:00")
+    assert other["metrics"][GROUP] == (1, 1, "100.00%", "20.00%", "—", "—")
+    assert other["manual_samples"] == 1
+    assert other["manual_cohorts"][GROUP] == first["manual_cohorts"][GROUP]
+    unknown_day = "2026-11-05"
+    unknown, _, _, _, _ = edition(home, unknown_day, release="7" * 40, rule=None)
+    unbound = paper_statistics(home, unknown, unknown_day + "T09:00:00+08:00")
+    assert unbound["manual_samples"] == 0
+    assert unbound["manual_cohorts"][GROUP] == first["manual_cohorts"][GROUP]
+
+
+def test_unavailable_manual_display_requires_independent_prior_evidence(tmp_path):
+    import pytest
+
+    from trend_v3.paper_report import refresh_report, verified_display
+
+    home = tmp_path / "home"
+    record(home, trade(), now=D + "T08:40:00+08:00")
+    path, reader, info, _, _ = edition(home, D)
+    pinned_refresh(home, home, D, D + "T09:05:00+08:00")
+    current_bytes = reader.read_bytes()
+    manifest_path = path.parent / "paper-display.json"
+    recorded = json.loads(manifest_path.read_bytes())
+    journal = rooted(home) / "manual-paper/trades.sqlite3"
+    journal.rename(journal.with_suffix(".missing"))
+    assert verified_display(rooted(home), info) == current_bytes
+
+    # A non-rendered attribution still needs proof. Matching reader bytes alone
+    # cannot validate a different stored discipline.
+    mismatched = json.loads(manifest_path.read_bytes())
+    mismatched["manual_snapshot"]["rounds"][0]["discipline"] = "v9"
+    with pytest.raises(ValueError, match="manual display"):
+        verified_display(rooted(home), info, manifest=mismatched)
+    assert reader.read_bytes() == current_bytes
+    assert json.loads(manifest_path.read_bytes()) == recorded
+
+    pending_path, pending_reader, pending_info, _, _ = edition(home, NEXT)
+    pinned_refresh(home, home, NEXT, NEXT + "T09:05:00+08:00")
+    pending_bytes = pending_reader.read_bytes()
+    assert "持仓证据待核" in pending_bytes.decode()
+    assert "1 手</td>" in pending_bytes.decode()
+    assert verified_display(rooted(home), pending_info) == pending_bytes
+    snapshot = json.loads((pending_path.parent / "paper-display.json").read_bytes())
+    snapshot["manual_snapshot"]["positions"][0]["round_id"] = "7" * 64
+    with pytest.raises(ValueError, match="manual display"):
+        verified_display(rooted(home), pending_info, manifest=snapshot)
+    wrong_cutoff = json.loads((pending_path.parent / "paper-display.json").read_bytes())
+    wrong_cutoff["as_of"] = NEXT + "T09:06:00+08:00"
+    with pytest.raises(ValueError, match="manual display"):
+        verified_display(rooted(home), pending_info, manifest=wrong_cutoff)
+    assert pending_reader.read_bytes() == pending_bytes
+
+    untrusted_home = tmp_path / "unattested"
+    record(untrusted_home, trade(), now=D + "T08:40:00+08:00")
+    frozen_path, _, frozen_info, _, frozen_html = edition(untrusted_home, D)
+    record(
+        untrusted_home,
+        trade(contract="EX2712"),
+        now=D + "T09:01:00+08:00",
+    )
+    untrusted_root = rooted(untrusted_home)
+    refresh_report(
+        untrusted_root,
+        D,
+        RELEASE,
+        datetime.fromisoformat(D + "T09:05:00+08:00"),
+    )
+    untrusted_file = untrusted_root / "manual-paper/trades.sqlite3"
+    untrusted_file.rename(untrusted_file.with_suffix(".missing"))
+    with pytest.raises(ValueError, match="manual display"):
+        verified_display(untrusted_root, frozen_info)
+    offline = render_daily(
+        untrusted_home,
+        frozen_path,
+        untrusted_home / "frozen.html",
+        verified=True,
+    )
+    assert offline == frozen_html
+    _, _, _, _, no_prior = edition(untrusted_home, NEXT)
+    assert "持仓证据待核" in no_prior and "1 手</td>" not in no_prior
+    assert "头寸已归零" not in no_prior

@@ -750,9 +750,14 @@ def _sample_scope(ledger, report):
     return "r.report_ref=?", (report.ref,)
 
 
-def _group_metrics(rounds):
+def _group_metrics(rounds, manual=()):
     """The accepted mock's statistics for confirmed rounds in a single class."""
     valid = [net / base for net, base in rounds if base is not None and base > 0]
+    valid.extend(row["return"] for row in manual if row["return"] is not None)
+    outcomes = len(rounds) + len(manual)
+    total_wins = sum(net > 0 for net, _ in rounds) + sum(
+        row["outcome"] == "win" for row in manual
+    )
     wins = [value for value in valid if value > 0]
     losses = [-value for value in valid if value < 0]
     payoff = None
@@ -762,21 +767,26 @@ def _group_metrics(rounds):
         chance = Decimal(len(wins)) / (len(wins) + len(losses))
         kelly = chance - (1 - chance) / payoff
     return (
-        len(rounds),
+        outcomes,
         len(valid),
-        f"{Decimal(sum(net > 0 for net, _ in rounds)) / len(rounds):.2%}"
-        if rounds else "—",
+        f"{Decimal(total_wins) / outcomes:.2%}" if outcomes else "—",
         f"{sum(valid) / len(valid):.2%}" if valid else "—",
         format(payoff, ".5f").rstrip("0").rstrip(".") if payoff is not None else "—",
         format(kelly, ".5f").rstrip("0").rstrip(".") if kelly is not None else "—",
     )
 
 
-def _scoped_metrics(ledger, report, groups, as_of, held=(), *, with_samples=False):
+def _scoped_metrics(
+    ledger, report, groups, as_of, held=(), *, with_samples=False, manual=None,
+):
     if ledger is None:
         return ({}, {}) if with_samples else {}
+    manual = manual or {}
     confirmed = {group: [] for group in groups}
-    sample_ids = {group: [] for group in groups}
+    sample_ids = {
+        group: ["manual:" + row["round_id"] for row in manual.get(group, ())]
+        for group in groups
+    }
     for row in held:
         confirmed[row["group"]].append((row["net"], row["base"]))
         if "sample_id" in row:
@@ -812,7 +822,7 @@ def _scoped_metrics(ledger, report, groups, as_of, held=(), *, with_samples=Fals
             confirmed[group].append((net, base))
             sample_ids[group].append("ledger:" + row["round_id"])
         metrics = {
-            group: _group_metrics(rows)
+            group: _group_metrics(rows, manual.get(group, ()))
             for group, rows in confirmed.items() if group not in unverified
         }
         return (
@@ -820,10 +830,35 @@ def _scoped_metrics(ledger, report, groups, as_of, held=(), *, with_samples=Fals
         ) if with_samples else metrics
 
 
-def report_kelly(root, directory, report, as_of, *, gross=True):
+def _manual_groups(snapshot, verified_groups):
+    result = defaultdict(list)
+    for row in (snapshot or {}).get("rounds", ()):
+        if (
+            row["remaining"] or row["overlap_pending"]
+            or row.get("group") not in verified_groups
+            or not row.get("discipline") or not row.get("outcome")
+        ):
+            continue
+        net, base = decimal(row.get("net_pnl")), decimal(row.get("return_base"))
+        value = decimal(row.get("return_rate"))
+        if value is None and net is not None and base is not None and base > 0:
+            with localcontext(prec=64):
+                value = net / base
+        result[(row["group"], row["discipline"])].append(row | {"return": value})
+    return result
+
+
+_READ_MANUAL = object()
+
+
+def report_kelly(root, directory, report, as_of, *, gross=True, manual=_READ_MANUAL):
     """Return only allowlisted facts from the selected report and read-only store."""
     cutoff = instant(report.info.get("cutoff"))
     report_day = report.info["report_date"]
+    if manual is _READ_MANUAL:
+        from .paper_report import manual_snapshot
+
+        manual = manual_snapshot(root, report_day, as_of)
     if (
         cutoff is None
         or cutoff != instant(report.projection.get("cutoff"))
@@ -834,10 +869,24 @@ def report_kelly(root, directory, report, as_of, *, gross=True):
     try:
         groups = catalog(report, directory, as_of)
     except _UNVERIFIED:
-        return None
+        return {"manual_snapshot": manual} if manual is not None else None
     if not groups:
-        return None
-    samples, trades, metrics, cohorts, rule = None, [], {}, {}, None
+        return {"manual_snapshot": manual} if manual is not None else None
+    policy_error = None
+    try:
+        cumulative, rule = _held_exit_cohort(report)
+    except _UNVERIFIED as error:
+        cumulative, rule, policy_error = False, None, error
+    reported_cohorts = _manual_groups(manual, set(groups))
+    manual_groups = {
+        group: rows for (group, version), rows in reported_cohorts.items()
+        if version == rule
+    }
+    manual_cohorts = defaultdict(dict)
+    for (group, version), rows in reported_cohorts.items():
+        manual_cohorts[group][version] = _group_metrics((), rows)
+    manual_count = sum(map(len, manual_groups.values()))
+    samples, trades, metrics, cohorts = None, [], {}, {}
     aggregate_samples = {}
     path = root / "kelly-paper/paper-kelly.sqlite"
     with ExitStack() as stack:
@@ -847,7 +896,8 @@ def report_kelly(root, directory, report, as_of, *, gross=True):
             )
             if ledger is not None:
                 require_formal_ledger(ledger)
-            cumulative, rule = _held_exit_cohort(report)
+            if policy_error is not None:
+                raise policy_error
             gross_rows = (
                 _gross_held_exits(root, as_of) if cumulative and gross else None
             )
@@ -858,24 +908,25 @@ def report_kelly(root, directory, report, as_of, *, gross=True):
             historical_groups = sorted(cohorts.keys() - set(groups))
             current = [row for row in settled if row["discipline"] == rule]
             samples = _settled_count(ledger, report, groups, as_of, current)
+            if samples is not None:
+                samples += manual_count
             metrics, aggregate_samples = _scoped_metrics(
                 ledger, report, groups, as_of,
-                [row for row in current if row["group"] in groups], with_samples=True,
+                [row for row in current if row["group"] in groups],
+                with_samples=True, manual=manual_groups,
             )
-            if ledger is None and gross_rows is not None:
-                aggregate_samples = {
-                    group: [row["sample_id"] for row in current
-                            if row["group"] == group]
-                    for group in groups
-                }
-                samples = len(current)
-                metrics = {
-                    group: _group_metrics([
-                        (row["net"], row["base"]) for row in current
-                        if row["group"] == group
-                    ])
-                    for group in groups
-                }
+            if ledger is None and (gross_rows is not None or manual_groups):
+                visible = groups if gross_rows is not None else manual_groups
+                for group in visible:
+                    automatic = [row for row in current if row["group"] == group]
+                    reported = manual_groups.get(group, ())
+                    aggregate_samples[group] = [
+                        row["sample_id"] for row in automatic if "sample_id" in row
+                    ] + ["manual:" + row["round_id"] for row in reported]
+                    metrics[group] = _group_metrics(
+                        [(row["net"], row["base"]) for row in automatic], reported,
+                    )
+                samples = len(current) + manual_count
             trades = _open_trades(root, as_of, groups, ledger)
             if rule is None and cohorts:
                 samples = None
@@ -912,7 +963,10 @@ def report_kelly(root, directory, report, as_of, *, gross=True):
         "held_exit_discipline": rule,
         "board_date": report.projection.get("board_date"),
         "board_version": report.projection.get("board_version"),
-    }
+    } | ({
+        "manual_snapshot": manual, "manual_samples": manual_count,
+        "manual_cohorts": dict(manual_cohorts),
+    } if manual is not None else {})
 
 
 def _offline_report(path, report_day, revision, input_sha256):
@@ -951,7 +1005,7 @@ def _offline_report(path, report_day, revision, input_sha256):
                 )[2] == info
                 and verified_display(root, info, manifest=manifest) == current
             ):
-                return root, report, displayed_at, current
+                return root, report, displayed_at, current, manifest.get("presentation")
         except _UNVERIFIED:
             pass
         for frozen in (
@@ -964,7 +1018,7 @@ def _offline_report(path, report_day, revision, input_sha256):
             except _UNVERIFIED:
                 continue
             if sha256(reader).hexdigest() == info["report_sha256"]:
-                return root, report, as_of, reader
+                return root, report, as_of, reader, None
     except _UNVERIFIED:
         pass
     return None
@@ -974,7 +1028,7 @@ def offline_kelly(path, report_day, revision, input_sha256):
     captured = _offline_report(path, report_day, revision, input_sha256)
     if captured is None:
         return None
-    root, report, as_of, _ = captured
+    root, report, as_of, _, _ = captured
     return report_kelly(root, path.parent, report, as_of)
 
 
@@ -982,7 +1036,9 @@ def offline_verified_reader(path, report_day, revision, input_sha256):
     """Read the full grouped reader and project Kelly through the host formatter."""
     from .paper_report import (
         KELLY_PRESENTATION,
+        MANUAL_PRESENTATION,
         display_bytes,
+        manual_paper,
         read_favorite_display,
         stored_status,
     )
@@ -990,12 +1046,19 @@ def offline_verified_reader(path, report_day, revision, input_sha256):
     captured = _offline_report(path, report_day, revision, input_sha256)
     if captured is None:
         raise ValueError("verified full reader is unavailable")
-    root, report, as_of, reader = captured
+    root, report, as_of, reader, presentation = captured
+    if presentation == MANUAL_PRESENTATION:
+        return reader
     kelly = report_kelly(root, path.parent, report, as_of)
+    snapshot = (kelly or {}).get("manual_snapshot")
+    if (snapshot or {}).get("state") == "unavailable":
+        return reader
+    paper = stored_status(
+        root, report_day, as_of, report.info, selection=report.selection,
+    )
     return display_bytes(
-        reader, stored_status(
-            root, report_day, as_of, report.info, selection=report.selection,
-        ), report_day, revision,
+        reader, manual_paper(paper, snapshot, report_day, revision),
+        report_day, revision,
         favorite_heat=read_favorite_display(path.parent, report.info),
         kelly=kelly, presentation=KELLY_PRESENTATION,
     )

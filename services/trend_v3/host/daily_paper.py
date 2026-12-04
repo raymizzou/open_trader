@@ -8,6 +8,7 @@ from daily_release import PIN, SERVICE_ROOT
 
 # SERVICE_ROOT is installed from a verified immutable release, never request data.
 sys.path.insert(0, str(SERVICE_ROOT / "src"))
+from trend_v3.manual_trade import confirm_delivery  # noqa: E402
 from trend_v3.paper_authority import latest_report  # noqa: E402
 from trend_v3.paper_report import (  # noqa: E402
     pending_until,
@@ -39,8 +40,22 @@ def display_digest(root, day, revision, verification, body):
     source_digest(root, day, revision, verification, body)
 
 
-def refresh_display(root, day):
-    return refresh_report(root, day, PIN, datetime.now(UTC))
+def refresh_display(root, day, at=None):
+    return refresh_report(
+        root, day, PIN, at if at is not None else datetime.now(UTC),
+        trusted_manual=True,
+    )
+
+
+def acknowledge_manual_display(root, day, revision, digest, basename, manifest):
+    if (
+        manifest and manifest.get("revision") == revision
+        and manifest.get("display_sha256") == digest
+    ):
+        confirm_delivery(
+            root, manifest.get("manual_events", ()), day, revision, digest, basename,
+        )
+
 
 
 def continuing(root, day, now):

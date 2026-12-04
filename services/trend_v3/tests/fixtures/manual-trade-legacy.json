@@ -1,0 +1,16 @@
+{
+  "schema": "trend-v3-manual-trade-legacy.v1",
+  "source": "synthetic-paper-notebook",
+  "record": "example-first-fill",
+  "fill": {
+    "environment": "SIMULATE",
+    "market": "CN",
+    "contract": "EX2703",
+    "direction": "long",
+    "unit": "手",
+    "action": "open",
+    "trade_day": "2026-11-03",
+    "quantity": 1,
+    "signal": "温转热"
+  }
+}

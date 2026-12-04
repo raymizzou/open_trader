@@ -387,6 +387,17 @@ def render(
 ):
     assessment = assess(report)
     paper = report.get("paper_entry")
+    if isinstance(paper, dict):
+        paper = {key: value for key, value in paper.items()
+                 if key not in ("manual_fills", "manual_status")}
+        holdings = paper.get("holdings")
+        if isinstance(holdings, dict) and isinstance(holdings.get("positions"), list):
+            paper["holdings"] = holdings | {
+                "positions": [
+                    row for row in holdings["positions"]
+                    if not isinstance(row, dict) or row.get("source") != "manual"
+                ],
+            }
     report, _ = dated_projection(report)
     directions, ranked = reader_directions(report)
     cutoff_note = None
@@ -394,6 +405,10 @@ def render(
         cutoff = report.get("cutoff")
         cutoff_note = "截至 " + (cutoff if observed_by(cutoff, cutoff) else "待核")
     day = report_date(report["date"])
+    if (snapshot := (kelly or {}).get("manual_snapshot")) is not None:
+        from trend_v3.paper_report import manual_paper
+
+        paper = manual_paper(paper, snapshot, day.isoformat(), report_revision)
     template = template.replace(
         PAPER_PLACEHOLDER + "<!-- paper-entry -->",
         render_simulation(
@@ -494,6 +509,27 @@ def render_input(args, raw):
             return offline_verified_reader(*evidence)
         kelly = offline_kelly(*evidence)
     report = load_report(args.input, parse_float=Decimal, raw=raw)
+    if (
+        kelly is None and args.report_revision
+        and args.input.name == "reader-projection.json"
+    ):
+        from trend_v3.manual_trade import home_root
+        from trend_v3.paper_authority import REVISION
+        from trend_v3.paper_evidence import day, instant
+        from trend_v3.paper_report import manual_snapshot
+
+        root = home_root(Path.home())
+        expected = (
+            root / "reports/_evidence" / report["date"] /
+            args.report_revision / "reader-projection.json"
+        )
+        cutoff = instant(report.get("cutoff"))
+        if (
+            cutoff is not None and day(report["date"]) is not None
+            and REVISION.fullmatch(args.report_revision)
+            and args.input.absolute() == expected
+        ):
+            kelly = {"manual_snapshot": manual_snapshot(root, report["date"], cutoff)}
     return render(
         report, TEMPLATE_PATH.read_text(encoding="utf-8"),
         report_revision=args.report_revision,

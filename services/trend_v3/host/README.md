@@ -179,3 +179,41 @@ loaded job and file hashes to the saved 08:30 configuration. Reconcile any
 possibly delivered notices and pending paper states before intervening in a
 report tab. Preserve the trusted launch, slot, upload, approval, fee and
 order receipts.
+
+## 手工模拟成交台账
+
+录入与日报共用 `~/.local/share/trend-animals/manual-paper/trades.sqlite3`。
+录入端使用 [仓库 Skill](../.agents/skills/trend-v3-manual-trade/SKILL.md)
+及该发布版的 `trend_v3.manual_trade`。正式 Skill 的私有发布入口先用
+`report_kelly` 按冻结截至时点读取台账，再把同一份私有投影交给同版本
+`render_report.py`。现有主机同步按刷新时点读取同一台账并重算展示。
+安装时核对 `daily_release.PIN`、`SERVICE_ROOT`、调度实际加载的 Skill、
+私有发布器导入的服务路径及已安装的主机同步版本一致。保留原共享授权。
+主机已验证的手工投影另存于 owner-only 的 `daily-state/manual-display`，
+绑定报告日、版次、冻结源、展示摘要和实际核实时点。台账暂时不可读时，
+只按该证据保留最近适用持仓并标待核。无可核上一笔数额时继续成稿，
+手工持仓显示待核。手工胜率按已冻结的纪律版本与原大类纳入汇总。
+
+已有当日正式报告时，从获准主机运行已安装的 `daily_host.py --manual-delivery`。
+入口使用台北当天与现有 launch 归属，沿用原版次、路径和完整文件校验。
+没有首版时留待正常首发。仅在当前版的完整目标文件读回、摘要和上传状态
+均核实后登记交付。以 `status DATE` 及原事件核对待交付或恢复。
+读取会话遵循正常官方回读路径；单独的状态输出留在私有证据。
+
+### 一次性导入旧记录
+
+在已有私有写入权限和用户明确导入指示时，直接读取旧文件，不重新转录。
+[脱敏的旧格式示例](../tests/fixtures/manual-trade-legacy-original.json)对应原文件的
+开仓日、方向、数量、信号、登记时刻及待平仓字段。输入使用原 owner-only 文件
+的绝对路径。旧文件没有市场时，由操作者在当前原始消息同时确认完整合约
+和市场代码（如 `CN`）。私有 stdin JSON 传 `source`（同录入 Skill）和
+所确认的 `market`。输入文件保持原样，重复导入也不生成另一笔。
+
+```sh
+PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.manual_trade \
+  import-legacy "$private_legacy_file" < "$private_operator_source"
+```
+
+导入后用 `status DATE` 核对原来源、原文件摘要、开仓日、旧登记时点、本次导入时点、余量及未知价格。
+重复导入同一旧记录应取回同一事件。同期报告和次日报告用正常路径复验。
+如需修订历史，走有授权的新修订。正式安装和真实数据核对属于独立验收。

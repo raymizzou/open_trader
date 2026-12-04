@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .paper_authority import (
+    HEX_DIGEST,
     HEX_SHA,
     REVISION,
     check_selection_identity,
@@ -42,9 +43,10 @@ _KELLY_SLOT = re.compile(
 _KELLY_LABEL = re.compile(r'<dt\b[^>]*>\s*模拟盘\s*</dt>', re.I)
 _KELLY_HEADING = re.compile(r'\s*<h2\b[^<>]*>[^<>]+</h2>')
 KELLY_PRESENTATION = "kelly-table-v5"
+MANUAL_PRESENTATION = "kelly-table-v6"
 _KELLY_TABLE_VERSIONS = {
     "kelly-table-v1": 1, "kelly-table-v2": 2, "kelly-table-v3": 3,
-    "kelly-table-v4": 4, KELLY_PRESENTATION: 5,
+    "kelly-table-v4": 4, KELLY_PRESENTATION: 5, MANUAL_PRESENTATION: 5,
 }
 
 
@@ -318,7 +320,7 @@ def display_bytes(
             + "\n"
             + simulation_section(
                 paper, report_day, revision, favorite_heat,
-                modern=presentation == KELLY_PRESENTATION,
+                modern=presentation in (KELLY_PRESENTATION, MANUAL_PRESENTATION),
             )
             + "\n      "
             + match[2],
@@ -492,6 +494,312 @@ def read_favorite_display(directory, info):
     return {tuple(key.split("|")): value for key, value in document["heat"].items()}
 
 
+def manual_paper(paper, snapshot, report_day, revision):
+    """Merge read-only manual futures into the existing four-column holdings."""
+    if snapshot is None:
+        return paper
+    paper = paper or {
+        "schema": "trend-v3-paper-entry.v1",
+        "date": report_day,
+        "report_version": revision,
+        "results": [],
+        "skipped": [],
+    }
+    holdings = paper.get("holdings") or snapshot.get("retained_holdings") or {
+        "schema": "trend-v3-paper-holdings.v1",
+        "date": report_day,
+        "report_version": revision,
+        "positions": [],
+    }
+    automatic = holdings["positions"]
+    manual = snapshot["positions"]
+    return paper | {
+        "holdings": holdings | {
+            "report_version": revision, "positions": [*automatic, *manual],
+        },
+        "manual_fills": snapshot.get("display_fills", ()),
+        "manual_status": snapshot["state"],
+    }
+
+
+def _retained_for_manual(root, report_day, as_of):
+    from sqlite3 import Error as SQLiteError
+
+    from .paper_store import retained_holdings
+
+    try:
+        return retained_holdings(root, report_day, "v01", as_of)
+    except (OSError, SQLiteError, ValueError):
+        return None
+
+
+def _automatic_futures(existing):
+    result = set()
+    for row in (existing or {}).get("positions", ()):
+        quantity = decimal(row.get("quantity"))
+        market, code = row.get("market"), row.get("code")
+        if row.get("product") != "future" or not market or not code or not quantity:
+            continue
+        code = code if code.startswith(market + ".") else f"{market}.{code}"
+        result.add((market, code.upper(), "long" if quantity > 0 else "short"))
+    return result
+
+
+def _automatic_round_openings(root, as_of):
+    """Use verified automatic account rounds to flag a possible manual replay."""
+    from sqlite3 import Error as SQLiteError
+
+    from .kelly_ledger import KellyLedger
+    from .kelly_paper_receipts import require_formal_ledger
+    from .manual_trade import CONTRACT, MARKETS
+    from .paper_evidence import TAIPEI
+
+    path = root / "kelly-paper/paper-kelly.sqlite"
+    markets_by_currency = {currency: market for market, currency in MARKETS.items()}
+    openings = set()
+    try:
+        with KellyLedger(path).read() as ledger:
+            require_formal_ledger(ledger)
+            for row in ledger.execute("""
+                SELECT instrument_key, currency, direction, opened_at
+                FROM rounds WHERE environment='SIMULATE'
+            """):
+                opened = instant(row["opened_at"])
+                market = markets_by_currency.get(row["currency"])
+                if opened is None or opened > as_of or market is None:
+                    continue
+                code = row["instrument_key"].upper().removeprefix(market + ".")
+                if CONTRACT.fullmatch(code):
+                    date = opened.astimezone(TAIPEI).date().isoformat()
+                    openings.add((market, code, row["direction"], date))
+    except (OSError, SQLiteError, ValueError):
+        return set()
+    return openings
+
+
+def _manual_record(manifest):
+    snapshot = manifest["manual_snapshot"]
+    return {
+        key: manifest[key] for key in (
+            "report_date", "revision", "source", "source_sha256",
+            "display_sha256", "as_of",
+        )
+    } | {
+        "state": snapshot["state"],
+        "snapshot_sha256": sha256(encode(snapshot).encode()).hexdigest(),
+        "positions": snapshot["positions"],
+    }
+
+
+def _read_manual_record(store, key):
+    if store is None or not isinstance(key, str) or not HEX_DIGEST.fullmatch(key):
+        return None
+    try:
+        require_private_dir(store.parent)
+        require_private_dir(store)
+        raw = private_bytes(store / (key + ".json"))
+        if sha256(raw).hexdigest() == key:
+            value = strict_json(raw)
+            if isinstance(value, dict):
+                return value
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _matching_manual_record(store, manifest):
+    record = _manual_record(manifest)
+    key = sha256(encode(record).encode()).hexdigest()
+    return _read_manual_record(store, key) == record
+
+
+def _prior_manual_record(store, report_day, as_of, ref=None):
+    """Resolve an independently retained projection within its verified scope."""
+    if store is None:
+        return None, None, False
+    refs, available = [], False
+    if ref is not None:
+        refs.append(ref)
+    else:
+        for pointer in store.glob("latest-*.json"):
+            available = True
+            try:
+                if day(pointer.stem.removeprefix("latest-")) is not None:
+                    refs.append(read_json(pointer)["record"])
+            except (KeyError, OSError, ValueError):
+                continue
+    choices = []
+    for key in refs:
+        record = _read_manual_record(store, key)
+        if record is None or record.get("state") != "verified":
+            continue
+        checked, date = instant(record.get("as_of")), day(record.get("report_date"))
+        if (
+            checked is not None and checked <= as_of and date is not None
+            and date.isoformat() <= report_day
+            and isinstance(record.get("positions"), list)
+        ):
+            choices.append((checked, date, key, record))
+    if not choices:
+        return None, None, available
+    _, _, key, record = max(choices, key=lambda item: item[:3])
+    return key, record, available
+
+
+def _unavailable_manual(reason, ref=None, prior=None):
+    positions = [] if prior is None else [
+        row | {"stale": True} for row in prior["positions"]
+    ]
+    return {
+        "state": "unavailable", "reason": reason, "positions": positions,
+        "event_ids": [], "prior_attestation": ref,
+    }
+
+
+def manual_snapshot(root, report_day, as_of):
+    """Read the journal or retain the last verified holdings as pending."""
+    from sqlite3 import Error as SQLiteError
+
+    from .manual_trade import backfill_at, manual_host_evidence, read_snapshot
+    from .paper_evidence import TAIPEI
+
+    try:
+        snapshot = read_snapshot(root, report_day, as_of)
+    except (OSError, SQLiteError, ValueError, AttributeError, KeyError, TypeError):
+        snapshot = {"state": "unavailable"}
+    if snapshot["state"] in {"unavailable", "missing"}:
+        store = manual_host_evidence(root)
+        ref, prior, available = _prior_manual_record(store, report_day, as_of)
+        if snapshot["state"] == "unavailable" or available or snapshot.get(
+            "previously_initialized"
+        ):
+            return _unavailable_manual("journal_" + snapshot["state"], ref, prior)
+        return None
+    if not snapshot["fills"]:
+        return None
+    holdings = _retained_for_manual(root, report_day, as_of)
+    automatic = _automatic_futures(holdings)
+    automatic_rounds = _automatic_round_openings(root, as_of)
+    overlapping = {
+        row["round_id"] for row in snapshot["rounds"]
+        if not row.get("overlap_confirmed_distinct") and (
+            (row["market"], f'{row["market"]}.{row["contract"]}', row["direction"])
+            in automatic
+            or (row["market"], row["contract"], row["direction"], row["trade_day"])
+            in automatic_rounds
+        )
+    }
+    receipt_events, details = [], []
+    for fill in snapshot["fills"]:
+        late = backfill_at(fill["trade_day"], fill["recorded_at"])
+        events = [(fill["event_id"], fill["recorded_at"]), *fill.get("updates", ())]
+        observed_on_day = any(
+            instant(at).astimezone(TAIPEI).date().isoformat() == report_day
+            for _, at in events
+        )
+        if fill["trade_day"] == report_day or observed_on_day:
+            receipt_events.extend(key for key, _ in events)
+            fields = (
+                "market", "contract", "direction", "action", "trade_day",
+                "quantity", "outcome",
+            )
+            details.append({key: fill[key] for key in fields if key in fill} | {
+                "backfill_at": late,
+                "overlap_pending": fill.get("overlap_pending", False)
+                or fill["round_id"] in overlapping,
+            })
+    round_fields = (
+        "round_id", "remaining", "group", "discipline", "outcome", "net_pnl",
+        "return_base", "return_rate",
+    )
+    return {
+        "state": "verified",
+        "retained_holdings": holdings,
+        "positions": [
+            row for row in snapshot["positions"] if row["round_id"] not in overlapping
+        ],
+        "rounds": [
+            {key: row[key] for key in round_fields if key in row}
+            | {"overlap_pending": row["overlap_pending"]
+               or row["round_id"] in overlapping}
+            for row in snapshot["rounds"]
+        ],
+        "display_fills": details,
+        "event_ids": receipt_events,
+    }
+
+
+def _retain_manual_attestation(root, manifest):
+    """Archive host-verified source and display separately from report manifests."""
+    from .manual_trade import manual_host_evidence
+
+    snapshot = manifest.get("manual_snapshot")
+    store = manual_host_evidence(root)
+    if store is None or not snapshot:
+        return
+    try:
+        config = store.parent.parent
+        metadata = config.lstat()
+        if (
+            config.resolve(strict=True) != config or not config.is_dir()
+            or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022
+        ):
+            return
+        store.parent.mkdir(mode=0o700, exist_ok=True)
+        require_private_dir(store.parent)
+        store.mkdir(mode=0o700, exist_ok=True)
+        require_private_dir(store)
+        record = _manual_record(manifest)
+        raw = encode(record).encode()
+        key = sha256(raw).hexdigest()
+        path = store / (key + ".json")
+        if not path.exists():
+            atomic_private(path, raw)
+        if record["state"] != "verified" or _read_manual_record(store, key) != record:
+            return
+        pointer = store / f'latest-{manifest["report_date"]}.json'
+        try:
+            previous = _read_manual_record(store, read_json(pointer).get("record"))
+        except (OSError, ValueError):
+            previous = None
+        if previous is None or instant(previous["as_of"]) < instant(record["as_of"]):
+            atomic_private(pointer, encode({"record": key}).encode())
+    except (OSError, ValueError, TypeError, KeyError):
+        # An unavailable host store cannot widen the evidence on a later read.
+        return
+
+
+def _verify_manual_snapshot(root, report_day, as_of, manifest):
+    from .manual_trade import manual_host_evidence
+
+    snapshot = manifest.get("manual_snapshot")
+    if not isinstance(snapshot, dict) or snapshot.get("event_ids") != manifest.get(
+        "manual_events"
+    ):
+        raise ValueError("manual display source is unverified")
+    store = manual_host_evidence(root)
+    if snapshot.get("state") == "verified":
+        current = manual_snapshot(root, report_day, as_of)
+        if (current or {}).get("state") != "unavailable":
+            if current == snapshot:
+                return snapshot
+        elif _matching_manual_record(store, manifest):
+            return snapshot
+    elif snapshot.get("state") == "unavailable":
+        reason = snapshot.get("reason")
+        claim = snapshot.get("prior_attestation")
+        ref, prior = None, None
+        if claim is not None:
+            ref, prior, _ = _prior_manual_record(store, report_day, as_of, ref=claim)
+        if (
+            reason in {"journal_unavailable", "journal_missing"}
+            and snapshot == _unavailable_manual(reason, ref, prior)
+            and (ref is None or _matching_manual_record(store, manifest))
+        ):
+            return snapshot
+    raise ValueError("manual display does not match independent evidence")
+
+
 def verified_display(root, info, *, manifest=None):
     """Recompute the display from immutable source and current durable paper state."""
     from .kelly_paper_source import frozen_report
@@ -515,7 +823,9 @@ def verified_display(root, info, *, manifest=None):
     source = frozen_report(root, report_day, revision, info["source"]["commit"])
     paper = stored_status(
         root, report_day, as_of, info, selection=source.selection,
-        completed=manifest.get("presentation") == KELLY_PRESENTATION,
+        completed=manifest.get("presentation") in (
+            KELLY_PRESENTATION, MANUAL_PRESENTATION,
+        ),
     )
     with_kelly = manifest.get("kelly") is True
     presentation = manifest.get("presentation")
@@ -523,6 +833,10 @@ def verified_display(root, info, *, manifest=None):
         not isinstance(presentation, str) or presentation not in _KELLY_TABLE_VERSIONS
     ):
         raise ValueError("daily display presentation is unavailable")
+    snapshot = None
+    if presentation == MANUAL_PRESENTATION:
+        snapshot = _verify_manual_snapshot(root, report_day, as_of, manifest)
+        paper = manual_paper(paper, snapshot, report_day, revision)
     kelly = None
     if with_kelly:
         if source.info != info:
@@ -530,6 +844,7 @@ def verified_display(root, info, *, manifest=None):
         kelly = report_kelly(
             root, evidence, source, as_of,
             gross=_KELLY_TABLE_VERSIONS.get(presentation, 0) >= 4,
+            manual=snapshot,
         )
     if paper is None and not with_kelly and presentation is None:
         raise ValueError("daily display state does not match")
@@ -547,7 +862,7 @@ def verified_display(root, info, *, manifest=None):
     return expected
 
 
-def refresh_report(root, report_day, release, now):
+def refresh_report(root, report_day, release, now, *, trusted_manual=False):
     """Update only the display; preserve every original report evidence byte."""
     import fcntl
 
@@ -557,17 +872,25 @@ def refresh_report(root, report_day, release, now):
 
     lock_path = root / "reports/_evidence/.paper-entry/display.lock"
     if not lock_path.parent.is_dir():
-        return None
-    with lock_path.open("a") as lock:
+        if manual_snapshot(root, report_day, now) is None:
+            return None
+        lock_path.parent.mkdir(mode=0o700, exist_ok=True)
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        snapshot = manual_snapshot(root, report_day, now)
         source = FrozenReport(
             *latest_report(root, report_day, release, source_only=True)
         )
         info = source.info
         paper = stored_status(root, report_day, now, info, selection=source.selection)
+        presentation = (
+            MANUAL_PRESENTATION if snapshot is not None else KELLY_PRESENTATION
+        )
+        paper = manual_paper(paper, snapshot, report_day, info["revision"])
         reader = root / "reports" / f"{report_day}.html"
         evidence = root / "reports/_evidence" / report_day / info["revision"]
-        kelly = report_kelly(root, evidence, source, now)
+        kelly = report_kelly(root, evidence, source, now, manual=snapshot)
         original_path = evidence / "reader-original.html"
         previous = None
         try:
@@ -582,7 +905,7 @@ def refresh_report(root, report_day, release, now):
             original, paper, report_day, info["revision"],
             favorite_heat=read_favorite_display(evidence, info),
             kelly=kelly,
-            presentation=KELLY_PRESENTATION,
+            presentation=presentation,
         )
         if paper is None and output == original and previous is None:
             return None
@@ -599,8 +922,11 @@ def refresh_report(root, report_day, release, now):
             "source_sha256": info["report_sha256"],
             "display_sha256": sha256(output).hexdigest(),
             "as_of": now.isoformat(),
-            "presentation": KELLY_PRESENTATION,
+            "presentation": presentation,
         }
+        if snapshot is not None:
+            manifest["manual_events"] = snapshot["event_ids"]
+            manifest["manual_snapshot"] = snapshot
         if b'<table class="kelly-stats">' in output:
             manifest["kelly"] = True
         # Preserve authenticated evidence when this evaluation changes nothing.
@@ -614,10 +940,17 @@ def refresh_report(root, report_day, release, now):
                 and previous == manifest | {"as_of": previous["as_of"]}
                 and private_bytes(reader) == output
                 and verified_display(root, info) == output
-                and stored_status(
-                    root, report_day, evaluated_at, info, selection=source.selection
+                and manual_paper(
+                    stored_status(
+                        root, report_day, evaluated_at, info,
+                        selection=source.selection,
+                    ),
+                    previous.get("manual_snapshot"),
+                    report_day, info["revision"],
                 ) == paper
             ):
+                if trusted_manual:
+                    _retain_manual_attestation(root, previous)
                 return previous
         except (OSError, ValueError, KeyError, TypeError):
             # Regenerate missing/stale/tampered evidence from verified frozen
@@ -625,6 +958,8 @@ def refresh_report(root, report_day, release, now):
             pass
         atomic_private(evidence / "paper-display.json", encode(manifest).encode())
         atomic_private(reader, output)
+        if trusted_manual and private_bytes(reader) == output:
+            _retain_manual_attestation(root, manifest)
         return manifest
 
 
