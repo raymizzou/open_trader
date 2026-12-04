@@ -2,7 +2,7 @@
 
 import re
 from copy import deepcopy
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -669,6 +669,10 @@ def produce(report, selection, info, evidence_root, broker, now, *, allow_late=F
     if observations is not None:
         if now < instant(info["cutoff"]):
             raise ValueError("daily observation evidence unverified")
+        facts["previous_close_planning"] = (
+            instant(info["cutoff"]).astimezone(TAIPEI).date()
+            == day(report["date"]) - timedelta(days=1)
+        )
         facts["report_context"] = {
             "release": info["source"]["commit"], "cutoff": info["cutoff"],
         }
@@ -879,7 +883,13 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
         if rows is None:
             return None
         cutoff = instant(info["cutoff"])
-        if for_paper and cutoff.astimezone(TAIPEI).date() != day(report["date"]):
+        local = cutoff.astimezone(TAIPEI)
+        report_day = day(report["date"])
+        early = local.date() != report_day or local.time() < time(8, 30)
+        start = datetime.combine(report_day - timedelta(days=1), time(16), TAIPEI)
+        if for_paper and early and not start <= cutoff < datetime.combine(
+            report_day, time(8, 30), TAIPEI,
+        ):
             raise ValueError("daily observation evidence unverified")
         checked = {}
         originals, documents = {}, {}
@@ -899,6 +909,19 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
                     original = private_bytes(root / path)
                     checked[path] = sha256(original).hexdigest()
                     originals[path] = original
+                    if for_paper and early and path.parts[1] != "frames":
+                        document = strict_json(original)
+                        received = (
+                            document.get("response") or document.get("received") or {}
+                        )
+                        stamps = (
+                            document.get("observed_at"), received.get("received_at"),
+                        )
+                        for stamp in stamps:
+                            if stamp is not None and (
+                                instant(stamp) is None or instant(stamp) > cutoff
+                            ):
+                                raise ValueError("observation time is unverified")
                 if checked[path] != source["sha256"]:
                     raise ValueError("observation source digest mismatch")
                 row_sources[path] = source
@@ -1025,6 +1048,101 @@ class ObservationRouteFacts:
         return read_observation_source(self.row, field, sources, {path: original}, {})
 
 
+def closing_update_gap(row, expected, updated, broker):
+    """Compare an explicit platform update with the verified equity session."""
+    market = BRIDGE_MARKETS.get(row["market"], row["market"])
+    symbol = row["code"]
+    if market in {"CN", "SH", "SZ"}:
+        market, symbol = a_share_symbol(market, symbol, explicit=True)
+    if market not in EQUITIES:
+        return None  # Other products retain their existing verified route rules.
+    timezone, _, _, closes, half_close = EQUITIES[market]
+    if broker is not None:
+        stamp = expected.isoformat()
+        days = broker.planning_quote(
+            "request_trading_days", code=f"{market}.{symbol}", start=stamp, end=stamp,
+        )
+        if len(days) != 1 or days[0].get("time") != stamp:
+            return "market_calendar_unverified"
+        kind = days[0].get("trade_date_type")
+        if kind == "MORNING" and half_close:
+            closes = half_close
+        elif kind != "WHOLE":
+            return "market_calendar_unverified"
+    elif market not in {"SH", "SZ"}:
+        # The trusted sync adapter never queries a broker. Exact exchange/half-day
+        # verification belongs to the planner, before a line can be eligible.
+        return None
+    return (
+        "platform_close_unverified"
+        if updated < datetime.combine(expected, closes, ZoneInfo(timezone)) else None
+    )
+
+
+def previous_close_gap(report, row, root, *, broker=None):
+    """Fail an early candidate closed without discarding independent classes."""
+    cutoff = instant(report["cutoff"])
+    local = cutoff.astimezone(TAIPEI)
+    if local.date() == day(report["date"]) and local.time() >= time(8, 30):
+        return None
+    collection = report.get("collection") or {}
+    market = quote_market_for_source(BRIDGE_MARKETS.get(row["market"], row["market"]))
+    expected = target(collection, market, day(report["date"]))
+    if expected is None or expected != day(row["target_day"]):
+        return "market_calendar_unverified"
+    parent = collection.get("parent_board") or {}
+    window_start = datetime.combine(
+        day(report["date"]) - timedelta(days=1), time(16), TAIPEI,
+    )
+    observed = instant(parent.get("observed_at"))
+    classes = [item for item in parent.get("groups", [])
+               if item.get("name") == row["group"]]
+    if (
+        parent.get("state") != "verified" or not text(parent.get("source"))
+        or parent.get("version") != report.get("board_version")
+        or observed is None or not window_start <= observed <= cutoff
+        or len(classes) != 1 or day(classes[0].get("row_date")) != expected
+        or ("indicator" in classes[0] and classes[0]["indicator"] != "green")
+        or (
+            classes[0].get("market") is not None
+            and quote_market_for_source(BRIDGE_MARKETS.get(
+                classes[0]["market"], classes[0]["market"],
+            )) != market
+        )
+    ):
+        return "parent_market_data_unverified"
+    checked = set()
+    for name in ("current", "labels"):
+        source, locator = row["facts"][name]["source"].split("#", 1)
+        if (source, locator.split("#", 1)[0]) in checked:
+            continue
+        checked.add((source, locator.split("#", 1)[0]))
+        document = strict_json(private_bytes(root / source))
+        location = locator.split("#", 1)[0]
+        if not location.startswith("$"):
+            location = "$." + location
+        record = location_value(document, location)
+        received = document.get("response") or document.get("received") or {}
+        stamp = instant(record.get("observed_at", document.get(
+            "observed_at", received.get("received_at")
+        )))
+        if stamp is None or not window_start <= stamp <= cutoff:
+            return "observation_time_unverified"
+        if "indicator" in record and record["indicator"] != "green":
+            return "platform_close_unverified"
+        # Missing clocks remain compatible with authenticated native dated facts
+        # and visual intersections. Explicit platform clocks cannot contradict them.
+        for holder in (record, document):
+            if "updated_at" not in holder:
+                continue
+            updated = instant(holder["updated_at"])
+            if updated is None or updated > stamp:
+                return "platform_close_unverified"
+            if gap := closing_update_gap(row, expected, updated, broker):
+                return gap
+    return None
+
+
 def preflight_observations(rows, report, selection, root, broker, now, *, allow_late):
     result = {}
     stock_routes = {}
@@ -1064,6 +1182,15 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
             row["target_day"],
             kind,
         )
+        try:
+            gap = previous_close_gap(report, row, root, broker=broker)
+        except (OSError, KeyError, IndexError, ValueError, TypeError):
+            gap = "raw_or_route_evidence_unavailable"
+        except BrokerUnavailable:
+            gap = "paper_market_facts_unavailable"
+        if gap is not None:
+            item["reason"] = gap
+            continue
         if product == "stock" and route_key in stock_routes:
             item.update(stock_routes[route_key], observation=row)
             continue

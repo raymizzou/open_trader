@@ -6,7 +6,15 @@ from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .paper_evidence import TAIPEI, candidate_gap, candidates, decimal, instant, text
+from .paper_evidence import (
+    TAIPEI,
+    candidate_gap,
+    candidates,
+    day,
+    decimal,
+    instant,
+    text,
+)
 from .paper_exit import (
     discipline_for_release,
     exit_line,
@@ -144,11 +152,16 @@ class PaperEntry:
             raise ValueError("report date must match the current scheduled report")
         same_taipei_day = now.astimezone(TAIPEI).date().isoformat() == report["date"]
         scheduled = self.session["kind"] == "scheduled"
+        previous_close = (
+            scheduled and facts.get("previous_close_planning") is True
+            and now.astimezone(TAIPEI).date() + timedelta(days=1)
+            == day(report["date"])
+        )
         eligible = []
         for row in rows:
-            if (same_taipei_day and now < instant(row["opens_at"])) or (
-                scheduled and late_trade_date(row, now)
-            ):
+            if (
+                (same_taipei_day or previous_close) and now < instant(row["opens_at"])
+            ) or (scheduled and late_trade_date(row, now)):
                 eligible.append(row)
             else:
                 skipped.append(candidate_gap(row, "missed_open"))
@@ -165,13 +178,13 @@ class PaperEntry:
                         late_trade_date(line, now) for line in previous["lines"]
                     )
                     _, created = self.stored_plan(store, previous["id"])
-                    if still_open_to_confirmation or (
+                    if still_open_to_confirmation or previous_close or (
                         same_taipei_day
                         and was_delivered is not None
                         and was_delivered(previous, created)
                     ):
                         return previous
-            if not same_taipei_day and not eligible:
+            if not same_taipei_day and not previous_close and not eligible:
                 raise ValueError("report date must match the current scheduled report")
             lines = self.size_candidates(store, eligible, skipped, now)
             content = {
@@ -531,6 +544,7 @@ class PaperEntry:
             and reply.get("plan") == plan["id"]
             and reply.get("report_version") == plan["report_version"]
             and at is not None
+            and at.astimezone(TAIPEI).date() >= day(plan["date"])
             and delivered is not None
             and created <= delivered <= at <= now
         )
