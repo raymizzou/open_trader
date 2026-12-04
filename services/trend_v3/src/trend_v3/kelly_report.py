@@ -4,6 +4,7 @@ import re
 import sqlite3
 from collections import defaultdict
 from contextlib import ExitStack, nullcontext
+from datetime import datetime, time, timedelta
 from decimal import Decimal, localcontext
 from hashlib import sha256
 
@@ -81,6 +82,9 @@ def catalog(report, directory, as_of):
         return None
     proof = strict_json(raw)
     report_day = report.info["report_date"]
+    cutoff = instant(report.info.get("cutoff"))
+    # At 16:00 Taipei the capture window rolls to the next report.
+    window_end = datetime.combine(day(report_day), time(16), TAIPEI)
     observed = instant(proof.get("observed_at"))
     version = proof.get("board_version", proof.get("page_timestamp"))
     rows = proof.get("rows")
@@ -101,7 +105,9 @@ def catalog(report, directory, as_of):
         and text(version)
         and report.projection.get("board_version") == version
         and observed is not None
-        and observed.astimezone(TAIPEI).date().isoformat() == report_day
+        and timedelta(0) < window_end - observed <= timedelta(days=1)
+        and cutoff is not None
+        and observed <= cutoff
         and observed <= as_of
         and isinstance(rows, list)
         and type(size) is int

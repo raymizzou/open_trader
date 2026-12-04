@@ -5078,7 +5078,7 @@ def test_report_kelly_refresh_reuses_verified_open_trade(
     from trend_v3.paper_report import refresh_report, verified_display
 
     root, edition, reader, cutoff, sdk, clock, _, plan = kelly_report_capture(
-        tmp_path, monkeypatch, capsys, minute=30,
+        tmp_path, monkeypatch, capsys, minute=33,
     )
     report_day = cutoff.date().isoformat()
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
@@ -5091,7 +5091,8 @@ def test_report_kelly_refresh_reuses_verified_open_trade(
     ledger_path.parent.mkdir(mode=0o700)
     ledger = KellyLedger.create(ledger_path)
 
-    initial = refresh_report(root, report_day, RELEASE, cutoff)
+    before_observation = cutoff - timedelta(minutes=2)
+    initial = refresh_report(root, report_day, RELEASE, before_observation)
     assert initial["revision"] == "v01" and "kelly" not in initial
     assert '<table class="kelly-stats">' not in reader.read_text()
     assert (edition / "reader-original.html").read_bytes() == frozen
@@ -5136,7 +5137,10 @@ def test_report_kelly_refresh_reuses_verified_open_trade(
     assert grouped.read_bytes() == display
     assert "可开仓" in grouped.read_text() and "观察中" in grouped.read_text()
     assert "<td>309987</td><td>700 股</td>" in grouped.read_text()
-    assert refresh_report(root, report_day, RELEASE, cutoff)["revision"] == "v01"
+    assert (
+        refresh_report(root, report_day, RELEASE, before_observation)["revision"]
+        == "v01"
+    )
     assert reader.read_bytes() == verified_display(root, info)
     assert '<p class="positions-note">未接入</p>' in reader.read_text()
     assert '<table class="kelly-stats">' not in reader.read_text()
