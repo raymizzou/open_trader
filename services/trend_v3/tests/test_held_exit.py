@@ -1987,7 +1987,7 @@ def test_partial_to_fee_settled_loss_updates_original_group_once(
     settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host)
 
 
-def later_edition(home, root, when, release, rule):
+def later_edition(home, root, when, release, rule, *, board_proof=None):
     report_day = when.date().isoformat()
     edition = root / "reports/_evidence" / report_day / "v01"
     edition.mkdir(mode=0o700, parents=True)
@@ -2021,6 +2021,14 @@ def later_edition(home, root, when, release, rule):
             }
         },
     }
+    board_binding = {}
+    if board_proof is not None:
+        board = private_input(edition, "board-acquisition.json", board_proof)
+        board_binding = {
+            "board": {"scope": "金融资产", "coverage": "complete_visual"},
+            "sources": {"parent_board": board.name},
+            "source_sha256": {"parent_board": sha256(board.read_bytes()).hexdigest()},
+        }
     path = private_input(edition, "reader-projection.json", projection)
     private_input(
         edition,
@@ -2030,6 +2038,7 @@ def later_edition(home, root, when, release, rule):
             "revision": "v01",
             "cutoff": when.isoformat(),
             "source": {"commit": release},
+            **board_binding,
         },
     )
     fees = private_input(edition, "fees.json", {})

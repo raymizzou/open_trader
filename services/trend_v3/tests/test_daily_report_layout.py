@@ -3141,7 +3141,7 @@ def test_verified_historical_reader_uses_current_kelly_table(
     from trend_v3.paper_report import display_bytes, refresh_report, verified_display
 
     root, edition, reader, cutoff, _, _, _, _ = kelly_report_capture(
-        tmp_path, monkeypatch, capsys, minute=30,
+        tmp_path, monkeypatch, capsys, minute=33,
     )
     report_day = cutoff.date().isoformat()
     preserved, section, body = reader.read_text().partition('<section id="kelly">')
@@ -3235,6 +3235,144 @@ def test_verified_historical_reader_uses_current_kelly_table(
     assert "可开仓" in html and "观察中" in html
     assert "<td>309987</td><td>700 股</td>" in html
     assert '<table class="kelly-stats">' in html and "padding:.65rem .8rem" in html
+
+
+def visual_kelly_board(report_day, observed, row_day):
+    return {
+        "report_date": report_day,
+        "mode": "fresh",
+        "attempted": True,
+        "app": "趋势动物Pro",
+        "page": "大类资产",
+        "group": "金融资产",
+        "coverage": "complete",
+        "tail_seen": True,
+        "board_api_calls": 0,
+        "observed_at": observed.isoformat(),
+        "page_timestamp": "later synthetic board",
+        "head_evidence": "synthetic head",
+        "tail_evidence": "synthetic tail",
+        "header_count": 2,
+        "rows": [
+            {"name": "Verified board group", "strength": 55, "row_date": row_day},
+            {"name": "Unrelated class", "strength": 32, "row_date": row_day},
+        ],
+    }
+
+
+def test_previous_evening_board_preserves_settled_kelly_in_report(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    from test_held_exit import later_edition, settle_stock_exit
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with monkeypatch.context() as fixture:
+        root, settled_at = settle_stock_exit(
+            tmp_path, fixture, capsys, delivery_host, fee_delay=4,
+        )
+    evening = settled_at.astimezone(ZoneInfo("Asia/Taipei")).replace(
+        hour=19, minute=0, second=0, microsecond=0,
+    )
+    cutoff = (evening + timedelta(days=1)).replace(hour=8, minute=30)
+    assert settled_at < evening < cutoff
+    projection, _, info = later_edition(
+        tmp_path, root, cutoff, "4" * 40, "v3.3",
+        board_proof=visual_kelly_board(
+            cutoff.date().isoformat(), evening, evening.date().isoformat(),
+        ),
+    )
+    assert info["report_date"] != test_paper_entry.DAY
+    html = render_kelly_capture(tmp_path, projection.parent, "evening-kelly")
+    kelly = html.split('id="kelly"', 1)[1].split("</section>", 1)[0]
+    rows = re.findall(
+        r'<summary aria-controls="[^"]+">Verified board group</summary>'
+        r'</details></th>((?:<td>[^<]*</td>){6})',
+        kelly,
+    )
+    assert rows == [
+        "<td>1</td><td>1</td><td>0.00%</td><td>-7.00%</td><td>—</td><td>—</td>",
+    ]
+    assert kelly.count("费前亏损 140.00 USD") == 1
+    assert "未接入" not in kelly
+    simulation = html.split('id="simulation"', 1)[1].split("</section>", 1)[0]
+    assert "US.ABC" not in simulation
+
+
+@pytest.mark.parametrize(
+    ("observed_at", "cutoff_time", "eligible"),
+    [
+        pytest.param("2040-02-01T08:00:00+00:00", "08:30", True, id="opening"),
+        pytest.param("2040-02-01T15:59:59+08:00", "08:30", False, id="before-opening"),
+        pytest.param("2040-01-31T19:00:00+08:00", "08:30", False, id="two-days-before"),
+        pytest.param("2040-02-02T08:30:00+08:00", "08:30", True, id="at-cutoff"),
+        pytest.param("2040-02-02T08:30:01+08:00", "08:30", False, id="after-cutoff"),
+        pytest.param("2040-02-02T16:00:00+08:00", "16:00", False, id="next-window"),
+        pytest.param("2040-02-03T08:00:00+08:00", "08:30", False, id="next-date"),
+    ],
+)
+def test_kelly_board_observation_window_boundaries(
+    tmp_path, monkeypatch, observed_at, cutoff_time, eligible,
+):
+    from datetime import datetime
+
+    from test_held_exit import later_edition
+
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / "store"
+    report_day, release = "2040-02-02", "4" * 40
+    cutoff = datetime.fromisoformat(f"{report_day}T{cutoff_time}:00+08:00")
+    later = datetime.fromisoformat("2040-02-03T18:00:00+08:00")
+    proof = visual_kelly_board(
+        report_day, datetime.fromisoformat(observed_at), "2040-02-01",
+    )
+    projection, _, _ = later_edition(
+        tmp_path, root, cutoff, release, "v3.3", board_proof=proof,
+    )
+    frozen = frozen_report(root, report_day, "v01", release)
+    result = report_kelly(root, projection.parent, frozen, later)
+    if eligible:
+        assert result["groups"] == ["Verified board group", "Unrelated class"]
+    else:
+        assert result is None
+
+
+def test_kelly_rejects_unverified_bound_board(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    from test_held_exit import later_edition
+
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+
+    report_day, release = "2040-02-02", "4" * 40
+    cutoff = datetime.fromisoformat(f"{report_day}T08:30:00+08:00")
+    observed = datetime.fromisoformat(f"{report_day}T08:00:00+08:00")
+    proof = visual_kelly_board(report_day, observed, "2040-02-01")
+    for name, overrides in (
+        ("wrong-date", {"report_date": "2040-02-03"}),
+        ("incomplete", {"coverage": "partial"}),
+        ("count", {"header_count": 3}),
+        ("wrong-edition", {"page_timestamp": "another board"}),
+        ("duplicate-rows", {"rows": [proof["rows"][0]] * 2}),
+        ("tampered", {}),
+    ):
+        home = tmp_path / name
+        root = home / "store"
+        monkeypatch.setenv("HOME", str(home))
+        projection, _, _ = later_edition(
+            home, root, cutoff, release, "v3.3", board_proof=proof | overrides,
+        )
+        frozen = frozen_report(root, report_day, "v01", release)
+        if name == "tampered":
+            board = projection.parent / "board-acquisition.json"
+            board.write_bytes(board.read_bytes() + b"\n")
+        assert report_kelly(root, projection.parent, frozen, cutoff) is None, name
 
 
 def test_kelly_group_metrics_exclude_unsettled(tmp_path, monkeypatch, capsys):
