@@ -1978,11 +1978,17 @@ def claim_round(path, report, now):
     with state_lock(path):
         state = json.loads(path.read_text())
         targets_changed = check_frozen(state, report)
-        start = datetime.fromisoformat(state["date"] + "T08:30:00").replace(
+        start = datetime.fromisoformat(state["date"] + "T16:00:00").replace(
             tzinfo=TAIPEI
-        )
+        ) - timedelta(days=1)
         slot = int((instant - start).total_seconds() // 3600)
-        if slot < 0 or slot <= state["last_slot"]:
+        last_slot = state["last_slot"]
+        if state["rounds"]:
+            # Legacy slot numbers used a different anchor. Keep the latest
+            # claimed observation spent under the new whole-hour schedule.
+            observed = datetime.fromisoformat(state["rounds"][-1]["observed_at"])
+            last_slot = max(last_slot, int((observed - start).total_seconds() // 3600))
+        if slot < 0 or slot <= last_slot:
             if targets_changed:
                 save(path, state)
             return None

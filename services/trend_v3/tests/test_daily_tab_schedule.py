@@ -163,7 +163,7 @@ def host(tmp_path, monkeypatch):
     last_board = {}
     monkeypatch.setattr(subprocess, "run", external)
 
-    def skill(action, payload, *, slot=None):
+    def skill(action, payload, *, slot=None, extra=(), expected_error=None):
         _, prompt = events[-1]
         entry = re.search(r"^小时命令: (.+)$", prompt, re.M)
         assert entry is not None, prompt
@@ -181,13 +181,17 @@ def host(tmp_path, monkeypatch):
             } | payload
         evidence = root / "private-observation.json"
         write_private(evidence, payload)
-        command = [*shlex.split(entry[1]), action, str(evidence)]
+        command = [*shlex.split(entry[1]), *extra, action, str(evidence)]
         if slot:
             command[command.index("--slot") + 1] = slot
         result = offline(
             command, capture_output=True, text=True, timeout=10,
             env=os.environ | {"HOME": str(home)},
         )
+        if expected_error is not None:
+            assert result.returncode != 0
+            assert expected_error in result.stderr
+            return None
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
@@ -228,12 +232,13 @@ def host(tmp_path, monkeypatch):
             sys.executable,
             str(SERVICE / ".agents/skills/trend-v3-daily-report/collection.py"),
             "closeout", str(context), "--proof", str(proof), "--day", day,
-            "--launch", launch, "--launched-at", f"{day}T08:30+08:00",
+            "--launch", launch, "--launched-at",
+            f"{datetime.fromisoformat(day).date() - timedelta(days=1)}T16:00+08:00",
             "--state", str(path / "daily-completion.json"),
         ], capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stderr
 
-    def diagnostics(day, *, uploaded):
+    def diagnostics(day, *, uploaded, from_revision=False):
         import daily_handoff
 
         from trend_v3.paper_authority import scheduled_launch
@@ -242,6 +247,7 @@ def host(tmp_path, monkeypatch):
         session, _ = daily_handoff.original_owner(home, root, launch)
         verification = {
             "revision": "v01", "source": {"commit": PIN},
+            "cutoff": f"{day}T09:12+08:00",
             "report_sha256": "a" * 64, "projection_sha256": "b" * 64,
             "selection_sha256": "c" * 64,
         }
@@ -249,9 +255,16 @@ def host(tmp_path, monkeypatch):
             day=day, launch=launch["launch"], uploaded=uploaded, revision="v01",
             basename=f"{day}.html", path=f"/virtual/cloud/{day}.html",
             source_sha256=verification["report_sha256"],
-            timestamp=datetime.fromisoformat(f"{day}T09:01+08:00").timestamp(),
+            timestamp=datetime.fromisoformat(f"{day}T09:15+08:00").timestamp(),
         )
-        result = daily_handoff.delivery_diagnostics(root, launch, session, upload)
+        if from_revision:
+            write_private(
+                root / "reports/_evidence" / day / "v01/report-verification.json",
+                verification,
+            )
+        result = daily_handoff.delivery_diagnostics(
+            root, launch, session, upload, None if from_revision else verification,
+        )
         daily_handoff.check_handoff(
             home, root, launch, upload, verification, lambda: True,
         )
@@ -263,8 +276,37 @@ def host(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.parametrize(("observed", "error"), [
+    ("08:35:00", None),
+    ("08:59:00", None),
+    ("09:00:00", "visual evidence is outside its slot"),
+])
+def test_0800_observation_uses_the_whole_hour(host, observed, error):
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-02T08:00:00")
+    host.skill("board", board(
+        f"2026-12-02T{observed}", "2026-12-02T08:00+08:00", [],
+    ), expected_error=error)
+
+
+def test_hourly_visual_rejects_formal_option(host):
+    host.tick("2026-12-01T16:00:00")
+    host.skill(
+        "status", {}, slot="2026-12-02T08:30+08:00", extra=("--formal",),
+        expected_error="unrecognized arguments: --formal",
+    )
+
+
+def test_hourly_visual_rejects_half_hour_slot(host):
+    host.tick("2026-12-01T16:00:00")
+    host.skill(
+        "status", {}, slot="2026-12-02T08:30+08:00",
+        expected_error="invalid original report day, slot or launch",
+    )
+
+
 def test_previous_day_1600_opens_one_report_tab_and_sends_first_ui_action(host):
-    host.tick("2026-12-01T08:30:00")
+    host.tick("2026-12-01T08:00:00")
     before = len(host.actions.events)
     host.tick("2026-12-01T15:59:00")
     assert len(host.actions.events) == before
@@ -284,24 +326,16 @@ def test_previous_day_1600_opens_one_report_tab_and_sends_first_ui_action(host):
 
 
 
-@pytest.mark.parametrize(
-    "before,first,next_wake,expected_slots",
-    [
-        ("2026-12-01T16:09:00", "2026-12-01T17:00:00", "2026-12-01T18:00:00",
-         ["2026-12-01T17:00+08:00", "2026-12-01T18:00+08:00"]),
-        ("2026-12-01T23:59:00", "2026-12-02T00:00:00", "2026-12-02T01:00:00",
-         ["2026-12-02T00:00+08:00", "2026-12-02T01:00+08:00"]),
-        ("2026-12-02T07:59:00", "2026-12-02T08:00:00", "2026-12-02T08:30:00",
-         ["2026-12-02T08:00+08:00"]),
-    ],
-)
-def test_missing_overnight_tab_starts_once_at_next_whole_hour(
-    host, before, first, next_wake, expected_slots,
-):
-    host.native_tick(before, via_launchd=True)
-    assert host.actions.tabs == host.actions.events == []
+@pytest.mark.parametrize(("first", "next_wake"), [
+    ("2026-12-01T17:00:00", "2026-12-01T18:00:00"),
+    ("2026-12-02T00:00:00", "2026-12-02T01:00:00"),
+    ("2026-12-02T08:00:00", "2026-12-02T09:00:00"),
+    ("2026-12-02T09:00:00", "2026-12-02T10:00:00"),
+    ("2026-12-02T11:00:00", "2026-12-02T12:00:00"),
+    ("2026-12-02T15:00:00", None),
+])
+def test_missing_tab_starts_once_at_next_whole_hour(host, first, next_wake):
     host.native_tick(first, via_launchd=True)
-    assert len(host.actions.tabs) == len(host.actions.events) == 1
     [tab] = host.actions.tabs
     assert tab["name"] == "trend507-2026-12-02"
     receipt = host.config / "daily-state/2026-12-02.launch.json"
@@ -310,40 +344,27 @@ def test_missing_overnight_tab_starts_once_at_next_whole_hour(
     assert (launch["day"], launch["name"], launch["terminal"], launch["tab"]) == (
         "2026-12-02", "trend507-2026-12-02", "t1", tab["id"],
     )
+    [(terminal, prompt)] = host.actions.events
+    assert terminal == "t1"
+    assert f"小时视觉观察 {first[:16]}+08:00。" in prompt
+    assert "先读小时暂停状态" in prompt
+    assert all(term not in prompt for term in ("paper_cli", "board-data API fallback"))
     host.native_tick(first, via_launchd=True)
     assert len(host.actions.events) == 1
-    host.native_tick(next_wake, via_launchd=True)
-    host.native_tick("2026-12-02T08:30:00", via_launchd=True)
-    host.native_tick("2026-12-02T08:30:20", via_launchd=True)
+    if next_wake:
+        host.native_tick(next_wake, via_launchd=True)
+        assert len(host.actions.events) == 2
+        terminal, prompt = host.actions.events[-1]
+        assert terminal == "t1" and f"小时视觉观察 {next_wake[:16]}+08:00。" in prompt
     assert host.actions.tabs == [tab]
     assert receipt.read_bytes() == original
-    observations = [prompt for _, prompt in host.actions.events
-                    if "小时视觉观察" in prompt]
-    assert len(observations) == len(expected_slots)
-    for prompt, slot in zip(observations, expected_slots, strict=True):
-        assert f"小时视觉观察 {slot}。" in prompt
-        assert "先读小时暂停状态" in prompt
-        assert all(term not in prompt for term in (
-            "paper_cli", "board-data API fallback",
-        ))
-    assert [terminal for terminal, _ in host.actions.events] == [
-        "t1"
-    ] * (len(expected_slots) + 1)
-    formal = host.actions.events[-1][1]
-    assert "formal publication command" in formal
-    assert "2026-12-02.html" in formal and launch["launch"] in formal
     assert list(host.root.glob("reports/*.html")) == []
-    receipt.unlink()
-    before_count = len(host.actions.events)
-    host.native_tick("2026-12-02T09:00:00", via_launchd=True)
-    assert host.actions.tabs == [tab]
-    assert len(host.actions.events) == before_count
 
 
 @pytest.mark.parametrize(
     "uncertainty", ["attempted", "orphan", "unverifiable", "corrupt"],
 )
-def test_uncertain_overnight_launch_does_not_create_replacement(host, uncertainty):
+def test_uncertain_launch_does_not_create_replacement(host, uncertainty):
     receipt = host.config / "daily-state/2026-12-02.launch.json"
     attempted = host.root / ".dispatch/trend507-2026-12-02.attempted"
     if uncertainty == "attempted":
@@ -366,12 +387,12 @@ def test_uncertain_overnight_launch_does_not_create_replacement(host, uncertaint
     code = 0 if uncertainty == "orphan" else 1
     host.native_tick("2026-12-01T17:00:00", via_launchd=True, expected_code=code)
     host.native_tick("2026-12-01T17:00:10", via_launchd=True)
-    host.native_tick("2026-12-01T18:00:00", via_launchd=True, expected_code=code)
+    host.native_tick("2026-12-02T11:00:00", via_launchd=True, expected_code=code)
     assert host.actions.tabs == tabs and host.actions.events == before
     assert host.actions.send_args == []
     assert (attempted.read_bytes() if attempted.exists() else None) == reservation
     slot = json.loads((host.config / "daily-state/scheduled-slot.json").read_bytes())
-    assert slot == {"slot": "2026-12-01T18:00+08:00"}
+    assert slot == {"slot": "2026-12-02T11:00+08:00"}
 
 def board(observed, updated, rows, *, complete=True, indicator="green"):
     # This fixture models an independently verified continuous board-day rule.
@@ -428,7 +449,7 @@ def test_hourly_board_version_triggers_scoped_member_check_without_history(host)
         [group("美元", data_date="2026-11-30"),
          group("英镑", data_date="2026-12-01", version="gbp-unchanged")],
     ))["candidates"] == []
-    host.tick("2026-12-02T08:30:00")
+    host.tick("2026-12-02T08:00:00")
     host.tick("2026-12-02T11:00:00")
     observed = board(
         "2026-12-02T11:01:00", "2026-12-02T10:30:00+08:00",
@@ -482,7 +503,7 @@ def test_hourly_member_collection_respects_class_strength_boundaries(host):
     host.skill("board", board(
         "2026-12-01T16:01:00", "2026-12-01T09:30+08:00", baseline,
     ))
-    host.tick("2026-12-02T08:30:00")
+    host.tick("2026-12-02T08:00:00")
     host.tick("2026-12-02T11:00:00")
     rows = [
         group("A", strength=82), group("B", strength=80), group("C", strength=19),
@@ -504,7 +525,7 @@ def test_hourly_member_collection_respects_class_strength_boundaries(host):
 
 
 def test_member_changes_use_comparable_daily_evidence(host):
-    host.tick("2026-12-01T08:30:00")
+    host.tick("2026-12-01T08:00:00")
     host.closeout("2026-12-01", board(
         "2026-12-01T15:14:00", "2026-12-01T09:30+08:00",
         [group("美元", data_date="2026-11-30")],
@@ -521,7 +542,7 @@ def test_member_changes_use_comparable_daily_evidence(host):
         "2026-12-01T16:01:00", "2026-12-01T09:30+08:00",
         [group("美元", data_date="2026-11-30")],
     ))
-    host.tick("2026-12-02T08:30:00")
+    host.tick("2026-12-02T08:00:00")
     host.tick("2026-12-02T11:00:00")
     host.skill("board", board(
         "2026-12-02T11:01:00", "2026-12-02T10:30+08:00", [group("美元")],
@@ -559,7 +580,7 @@ def test_hourly_indicators_distinguish_page_update_class_update_and_row_date(hos
     ))
     assert stale["page_update"] == "stale"
     assert stale["candidates"] == []
-    host.tick("2026-12-02T08:30:00")
+    host.tick("2026-12-02T08:00:00")
     host.tick("2026-12-02T10:00:00")
     observed = host.skill("board", board(
         "2026-12-02T10:01:00", "更新日期：12/02 09:30",
@@ -656,28 +677,17 @@ def test_hourly_restart_skips_duplicate_busy_and_unknown_slots(host):
     assert len(host.actions.events) == 3
 
 
-def test_0830_runs_report_once_in_original_tab(host):
-    host.tick("2026-12-01T08:30:00")
-    assert len(host.actions.tabs) == len(host.actions.events) == 1
-    assert host.actions.tabs[0]["name"] == "trend507-2026-12-01"
-    assert "formal publication command" in host.actions.events[0][1]
-
-    host.tick("2026-12-01T16:00:00")
-    before = len(host.actions.events)
-    launch = host.config / "daily-state/2026-12-02.launch.json"
-    origin_receipt = launch.read_bytes()
-    host.tick("2026-12-02T08:15:00")
-    assert len(host.actions.events) == before
-    host.tick("2026-12-02T08:30:00")
-    host.tick("2026-12-02T08:30:20")
-    assert len(host.actions.tabs) == len(host.actions.events) - 1 == 2
-    terminal, report = host.actions.events[-1]
-    assert terminal == "t2"
-    assert "formal publication command" in report and "2026-12-02.html" in report
-    assert json.loads(origin_receipt)["launch"] in report
-    assert launch.read_bytes() == origin_receipt
-    assert "closeout" in report
-    assert "paper_cli --report-date 2026-12-02 cycle PLAN" in report
+@pytest.mark.parametrize("at", ["08:30:00", "08:32:00"])
+@pytest.mark.parametrize("has_original", [False, True])
+def test_half_hour_never_dispatches(host, at, has_original):
+    if has_original:
+        host.tick("2026-12-01T16:00:00")
+    tabs, events = list(host.actions.tabs), list(host.actions.events)
+    timestamp = f"2026-12-02T{at}"
+    host.native_tick(timestamp, via_launchd=True)
+    assert host.actions.native_wakes == []
+    assert host.tick(timestamp) == "outside scheduled slot"
+    assert host.actions.tabs == tabs and host.actions.events == events
 
 
 def test_login_stop_survives_handoff_and_reports_in_plain_chinese(host):
@@ -694,47 +704,46 @@ def test_login_stop_survives_handoff_and_reports_in_plain_chinese(host):
     host.tick("2026-12-01T17:00:00")
     assert len(host.actions.events) == 1
 
-    host.tick("2026-12-02T08:30:00")
-    assert "formal publication command" in host.actions.events[-1][1]
-    assert "禁止再次尝试登录或读屏" in host.actions.events[-1][1]
-    assert "available evidence" in host.actions.events[-1][1]
+    assert host.tick("2026-12-02T08:00:00") == "visual checks paused"
+    assert host.tick("2026-12-02T11:00:00") == "visual checks paused"
+    assert len(host.actions.events) == 1
     host.tick("2026-12-02T16:00:00")
     assert "先读小时暂停状态" in host.actions.events[-1][1]
     again = host.skill("status", {})
     assert again["status"] == "login_security" and "notice" not in again
-    host.tick("2026-12-02T17:00:00")
+    # The pause also prevents recovery of a missing tab on a later report day.
+    assert host.tick("2026-12-03T17:00:00") == "visual checks paused"
+    assert len(host.actions.tabs) == len(host.actions.events) == 2
+    host.tick("2026-12-04T16:00:00")
+    assert host.skill("status", {})["status"] == "login_security"
+    assert host.tick("2026-12-04T17:00:00") == "visual checks paused"
     assert len(host.actions.events) == 3
     recovery = board(
-        "2026-12-02T17:03:00", "2026-12-02T16:30+08:00", [group("美元")],
+        "2026-12-04T17:03:00", "2026-12-04T16:30+08:00", [group("美元")],
     )
-    slot = "2026-12-02T17:00+08:00"
+    slot = "2026-12-04T17:00+08:00"
     assert host.skill("recover", recovery, slot=slot)["status"] == "recovery_unverified"
     assert host.skill("recover", recovery | {
         "manual_confirmation": True,
     }, slot=slot)["status"] == "recovered"
-    host.tick("2026-12-02T18:00:00")
+    host.tick("2026-12-04T18:00:00")
     assert len(host.actions.events) == 4
 
 
 def test_late_board_and_sync_status_are_reported_separately(host):
     host.tick("2026-12-01T16:00:00")
-    host.tick("2026-12-02T08:30:00")
-    formal = host.actions.events[-1][1]
-    assert "可否在 2026-12-02 日报中使用收费或费用未知的官方行情 API" in formal
-    assert "ask once for this report day" in formal
-    assert "Never infer paid or unknown-cost consent" in formal
-
+    host.tick("2026-12-02T08:00:00")
     host.closeout(
         "2026-12-02",
         {
-            "observed_at": "2026-12-02T08:31+08:00",
+            "observed_at": "2026-12-02T09:11+08:00",
             "blocking_step": "WeChat login prompt",
             "blocking_kind": "login_security",
         },
     )
     blocked = host.diagnostics("2026-12-02", uploaded=False)
     assert "登录或安全验证" in blocked["board"]
-    assert "手动" in blocked["board"]
+    assert "本轮未完整读到" in blocked["board"] and "手动" in blocked["board"]
     assert "上传待确认" in blocked["sync"]
     assert "上传" not in blocked["board"] and "母榜" not in blocked["sync"]
     assert len(host.actions.events) == 2
@@ -742,29 +751,43 @@ def test_late_board_and_sync_status_are_reported_separately(host):
     host.closeout(
         "2026-12-02",
         board(
-            "2026-12-02T08:31:00",
-            "2026-12-02T08:15+08:00",
+            "2026-12-02T09:11:00",
+            "2026-12-02T08:55+08:00",
             [group("美元")],
             complete=False,
         )
         | {"page_evidence": "fixture/screen"},
     )
     partial = host.diagnostics("2026-12-02", uploaded=False)
-    assert "未核实完整" in partial["board"] and "登录" not in partial["board"]
+    assert partial["board"].startswith("本轮未核实完整")
+    assert "登录" not in partial["board"]
     assert partial["sync"] == blocked["sync"]
     assert len(host.actions.events) == 2
 
     host.closeout(
         "2026-12-02",
+        board("2026-12-02T09:11:00", "2026-12-02T08:55+08:00", [group("美元")])
+        | {"page_evidence": "fixture/screen"},
+    )
+    assert host.diagnostics("2026-12-02", uploaded=False) == {"sync": blocked["sync"]}
+
+    host.closeout(
+        "2026-12-02",
         board(
-            "2026-12-02T08:32:00",
-            "2026-12-02T08:15+08:00",
+            "2026-12-02T09:13:00",
+            "2026-12-02T08:55+08:00",
             [group("美元")],
         )
         | {"page_evidence": "fixture/screen"},
     )
     late = host.diagnostics("2026-12-02", uploaded=True)
-    assert "08:32" in late["board"] and "晚于" in late["board"]
+    assert late["board"] == (
+        "金融资产母榜于 09:13 读全，晚于本版截至时间（09:12）。"
+        "请按原报告日核对适用数据，符合条件后再作正式修订。"
+    )
+    assert host.diagnostics("2026-12-02", uploaded=False, from_revision=True) == {
+        "board": late["board"], "sync": blocked["sync"],
+    }
     assert "登录" not in late["board"] and "sync" not in late
     terminal, notice = host.actions.events[-1]
     assert terminal == "t1"
@@ -786,70 +809,14 @@ def test_late_board_and_sync_status_are_reported_separately(host):
     assert (
         "Openings still require an explicit original-tab user decision"
     ) in instruction
-    assert (
-        "Only an explicit original-tab reply permits "
-        "paper_cli --report-date 2026-12-02 cycle PLAN."
-    ) in formal
-    planning_only = "A planning-only notice permits generation and display only."
-    morning_execution = (
-        "Follow scoped scheduled-danger instructions only in the morning "
-        "execution handoff."
-    )
-    final_display = "Show the exact plan display by itself in a final reply."
-    assert planning_only in formal
-    assert morning_execution in formal
-    assert final_display in formal
-    assert formal.index(planning_only) < formal.index(morning_execution)
-    assert formal.index(morning_execution) < formal.index(final_display)
-    assert "Wait for Ray on openings." in formal
-    assert "A missed preopen approval never authorizes automatic catch-up." in formal
 
 
-@pytest.mark.parametrize(
-    "scenario", ["busy_then_free", "selected_idle", "late_wake", "unknown"],
-)
-def test_formal_report_resumes_once_after_known_unsent_morning(host, scenario):
-    def wake(at):
-        host.native_tick(at, via_launchd=True)
-
-    wake("2026-12-01T16:00:00")
-    tab = host.actions.tabs[0]
-    if scenario == "busy_then_free":
-        host.actions.status = "working"
-        wake("2026-12-02T08:30:00")
-        assert len(host.actions.events) == 1
-        host.actions.status = "done"
-        wake("2026-12-02T08:32:00")
-    elif scenario == "selected_idle":
-        host.actions.focus = tab["id"]
-        host.actions.status = "idle"
-        wake("2026-12-02T08:30:00")
-        assert host.actions.send_args[0][2:4] == ["--if", "idle"]
-    elif scenario == "unknown":
-        host.actions.send_timeout = True
-        wake("2026-12-02T08:30:00")
-        host.actions.send_timeout = False
-    else:
-        wake("2026-12-02T08:31:00")
-
-    wakes_used = len(host.actions.native_wakes)
-    wake("2026-12-02T08:34:00")
-    assert len(host.actions.native_wakes) == wakes_used
-    wake("2026-12-02T09:00:00")
-    assert host.actions.tabs == [tab]
-    formal = [
-        pair for pair in host.actions.events if "formal publication command" in pair[1]
-    ]
-    assert len(formal) == 1 and formal[0][0] == "t1"
-    assert "08:30" in formal[0][1]
-    attempted_hours = [
-        timestamp for _, prompt in host.actions.events
-        if (timestamp := re.search(r"小时视觉观察 ([^。]+)", prompt))
-    ]
-    assert [match[1] for match in attempted_hours] in (
-        ["2026-12-01T16:00+08:00"],
-        ["2026-12-01T16:00+08:00", "2026-12-02T09:00+08:00"],
-    )
+def test_unreadable_pause_state_blocks_recovery(host):
+    state = host.root / "reports/_evidence/.hourly-visual.json"
+    state.parent.mkdir(parents=True)
+    state.write_text("{broken pause state")
+    assert host.tick("2026-12-02T11:00:00") == "visual checks paused"
+    assert host.actions.tabs == host.actions.events == []
 
 
 def test_recovery_accepts_current_verified_displayed_page_time(host):
@@ -986,18 +953,3 @@ def test_evening_formal_pass_selects_only_newly_ready_classes(host):
     assert partial["status"] == "partial"
     assert partial["publishable_classes"] == ["假日"]
     assert partial["candidates"] == []
-
-
-def test_0830_continues_evening_report_or_falls_back(host):
-    host.tick("2026-12-01T16:00:00")
-    receipt = (host.config / "daily-state/2026-12-02.launch.json").read_bytes()
-    host.tick("2026-12-02T08:30:00")
-    prompt = host.actions.events[-1][1]
-    assert host.actions.events[-1][0] == "t1"
-    assert len(host.actions.tabs) == 1
-    assert (host.config / "daily-state/2026-12-02.launch.json").read_bytes() == receipt
-    assert "核对晨间更新" in prompt
-    assert "无新事实沿用已交付版" in prompt
-    assert "有新增或更正才发布下一版" in prompt
-    assert "无前版按 08:30" in prompt
-    assert "08:30 后观察的事实" in prompt

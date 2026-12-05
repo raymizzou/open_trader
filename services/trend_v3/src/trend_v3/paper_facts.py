@@ -876,6 +876,36 @@ def bridge_coverage_gap(report, observations):
     return None
 
 
+OBSERVATION_CLOCKS = ("observed_at", "received_at")
+
+
+def observation_times(holder, keys, cutoff, *, start=None):
+    times = []
+    for key in keys:
+        if key in holder:
+            at = instant(holder[key])
+            if at is None or at > cutoff or (start is not None and at < start):
+                raise ValueError("observation time is unverified")
+            times.append(at)
+    return times
+
+
+def envelope_times(document, cutoff, *, start=None):
+    if not isinstance(document, dict):
+        return []
+    times = observation_times(document, ("observed_at",), cutoff, start=start)
+    for key in ("response", "received"):
+        envelope = document.get(key)
+        if envelope is None:
+            continue
+        if not isinstance(envelope, dict):
+            raise ValueError("observation time is unverified")
+        times.extend(
+            observation_times(envelope, OBSERVATION_CLOCKS, cutoff, start=start)
+        )
+    return times
+
+
 def retained_bridge(report, selection, info, root, *, for_paper=False):
     """Recheck the raw sources before using the frozen decision."""
     try:
@@ -883,13 +913,10 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
         if rows is None:
             return None
         cutoff = instant(info["cutoff"])
-        local = cutoff.astimezone(TAIPEI)
         report_day = day(report["date"])
-        early = local.date() != report_day or local.time() < time(8, 30)
         start = datetime.combine(report_day - timedelta(days=1), time(16), TAIPEI)
-        if for_paper and early and not start <= cutoff < datetime.combine(
-            report_day, time(8, 30), TAIPEI,
-        ):
+        next_day = datetime.combine(report_day + timedelta(days=1), time(0), TAIPEI)
+        if for_paper and not start <= cutoff < next_day:
             raise ValueError("daily observation evidence unverified")
         checked = {}
         originals, documents = {}, {}
@@ -909,37 +936,32 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
                     original = private_bytes(root / path)
                     checked[path] = sha256(original).hexdigest()
                     originals[path] = original
-                    if for_paper and early and path.parts[1] != "frames":
+                    if for_paper and path.parts[1] != "frames":
                         document = strict_json(original)
-                        received = (
-                            document.get("response") or document.get("received") or {}
-                        )
-                        stamps = (
-                            document.get("observed_at"), received.get("received_at"),
-                        )
-                        for stamp in stamps:
-                            if stamp is not None and (
-                                instant(stamp) is None or instant(stamp) > cutoff
-                            ):
-                                raise ValueError("observation time is unverified")
+                        documents[path] = document
+                        envelope_times(document, cutoff)
                 if checked[path] != source["sha256"]:
                     raise ValueError("observation source digest mismatch")
                 row_sources[path] = source
             if row["state"] == "qualified":
                 for field in ("current", "labels"):
                     read_observation_source(
-                        row, field, row_sources, originals, documents, info
+                        row, field, row_sources, originals, documents, info,
+                        for_paper=for_paper,
                     )
                 if "previous" in row["facts"]:
                     read_observation_source(
-                        row, "previous", row_sources, originals, documents, info
+                        row, "previous", row_sources, originals, documents, info,
+                        for_paper=for_paper,
                     )
         return rows
     except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
         raise ValueError("daily observation evidence unverified") from None
 
 
-def read_observation_source(row, field, row_sources, originals, documents, info=None):
+def read_observation_source(
+    row, field, row_sources, originals, documents, info=None, *, for_paper=False,
+):
     proof = row["facts"][field]
     source, locator = proof["source"].split("#", 1)
     path = Path(source)
@@ -958,6 +980,8 @@ def read_observation_source(row, field, row_sources, originals, documents, info=
     if path not in documents:
         documents[path] = strict_json(originals[path])
     record = location_value(documents[path], location)
+    if for_paper and info is not None:
+        observation_times(record, OBSERVATION_CLOCKS, instant(info["cutoff"]))
     subject = record.get("tmId", record.get("identity", record.get("instrument_id")))
     market = record.get("asset", record.get("market"))
     code = record.get("tickerSymbol", record.get("code"))
@@ -1079,20 +1103,35 @@ def closing_update_gap(row, expected, updated, broker):
     )
 
 
-def previous_close_gap(report, row, root, *, broker=None):
+def market_opens_at(report_day, row):
+    market = BRIDGE_MARKETS.get(row["market"], row["market"])
+    kind = row.get("instrument_type")
+    if not isinstance(kind, str) or product_for(kind, market) not in {"stock", "etf"}:
+        return None
+    equity = EQUITIES.get("SH" if market == "CN" else market)
+    if equity is not None:
+        timezone, _, opens, _, _ = equity
+        return datetime.combine(report_day, opens, ZoneInfo(timezone))
+    return None
+
+
+def previous_close_gap(report, row, root, *, broker=None, opens_at=None):
     """Fail an early candidate closed without discarding independent classes."""
     cutoff = instant(report["cutoff"])
-    local = cutoff.astimezone(TAIPEI)
-    if local.date() == day(report["date"]) and local.time() >= time(8, 30):
+    report_day = day(report["date"])
+    opens = (
+        instant(opens_at) if opens_at is not None else market_opens_at(report_day, row)
+    )
+    if opens is not None and cutoff >= opens:
         return None
     collection = report.get("collection") or {}
     market = quote_market_for_source(BRIDGE_MARKETS.get(row["market"], row["market"]))
-    expected = target(collection, market, day(report["date"]))
+    expected = target(collection, market, report_day)
     if expected is None or expected != day(row["target_day"]):
         return "market_calendar_unverified"
     parent = collection.get("parent_board") or {}
     window_start = datetime.combine(
-        day(report["date"]) - timedelta(days=1), time(16), TAIPEI,
+        report_day - timedelta(days=1), time(16), TAIPEI,
     )
     observed = instant(parent.get("observed_at"))
     classes = [item for item in parent.get("groups", [])
@@ -1122,21 +1161,25 @@ def previous_close_gap(report, row, root, *, broker=None):
         if not location.startswith("$"):
             location = "$." + location
         record = location_value(document, location)
-        received = document.get("response") or document.get("received") or {}
-        stamp = instant(record.get("observed_at", document.get(
-            "observed_at", received.get("received_at")
-        )))
-        if stamp is None or not window_start <= stamp <= cutoff:
+        try:
+            stamps = observation_times(
+                record, OBSERVATION_CLOCKS, cutoff, start=window_start,
+            ) + envelope_times(document, cutoff, start=window_start)
+        except ValueError:
+            return "observation_time_unverified"
+        if not stamps:
             return "observation_time_unverified"
         if "indicator" in record and record["indicator"] != "green":
             return "platform_close_unverified"
         # Missing clocks remain compatible with authenticated native dated facts
         # and visual intersections. Explicit platform clocks cannot contradict them.
-        for holder in (record, document):
+        holders = (record, document) if isinstance(document, dict) else (record,)
+        earliest = min(stamps)
+        for holder in holders:
             if "updated_at" not in holder:
                 continue
             updated = instant(holder["updated_at"])
-            if updated is None or updated > stamp:
+            if updated is None or updated > earliest:
                 return "platform_close_unverified"
             if gap := closing_update_gap(row, expected, updated, broker):
                 return gap
@@ -1182,15 +1225,16 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
             row["target_day"],
             kind,
         )
-        try:
-            gap = previous_close_gap(report, row, root, broker=broker)
-        except (OSError, KeyError, IndexError, ValueError, TypeError):
-            gap = "raw_or_route_evidence_unavailable"
-        except BrokerUnavailable:
-            gap = "paper_market_facts_unavailable"
-        if gap is not None:
-            item["reason"] = gap
-            continue
+        if product != "future":
+            try:
+                gap = previous_close_gap(report, row, root, broker=broker)
+            except (OSError, KeyError, IndexError, ValueError, TypeError):
+                gap = "raw_or_route_evidence_unavailable"
+            except BrokerUnavailable:
+                gap = "paper_market_facts_unavailable"
+            if gap is not None:
+                item["reason"] = gap
+                continue
         if product == "stock" and route_key in stock_routes:
             item.update(stock_routes[route_key], observation=row)
             continue
@@ -1208,6 +1252,13 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
                 bridge=True,
                 allow_late=allow_late,
             )
+            if product == "future":
+                gap = previous_close_gap(
+                    report, row, root, broker=broker, opens_at=session["opens_at"],
+                )
+                if gap is not None:
+                    item["reason"] = gap
+                    continue
         except FactsMissing as error:
             item["reason"] = str(error)
         except (OSError, KeyError, IndexError, ValueError, TypeError):

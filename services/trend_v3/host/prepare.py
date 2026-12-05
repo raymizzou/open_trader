@@ -18,8 +18,9 @@ SOURCES = (
     "daily_handoff.py",
 )
 DAILY_JOB = "com.ray.trend507-daily"
-HOURLY_CALENDAR = [{"Minute": 0}, {"Hour": 8, "Minute": 30}]
-MORNING_WAKE_SECONDS = 120
+HOURLY_CALENDAR = [{"Minute": 0}]
+LEGACY_MORNING = {"Hour": 8, "Minute": 30}
+LEGACY_HOURLY = [*HOURLY_CALENDAR, LEGACY_MORNING]
 
 
 def trusted_config_bytes(path):
@@ -120,17 +121,25 @@ def schedule_candidate(home):
     script = str(home / ".config/trend-animals/run-daily.py")
     python = "/opt/homebrew/opt/python@3.12/libexec/bin/python3"
     argv = prior.get("ProgramArguments", [])
+    calendar = prior.get("StartCalendarInterval")
+    calendar_entries = [calendar] if isinstance(calendar, dict) else calendar
+    interval = prior.get("StartInterval")
     if (
         prior.get("Label") != DAILY_JOB
         or argv not in ([script], [python, script])
         or prior.get("Program", argv[0]) != argv[0]
-        or prior.get("StartCalendarInterval") not in (
-            {"Hour": 8, "Minute": 30}, [{"Hour": 8, "Minute": 30}], HOURLY_CALENDAR,
+        or calendar not in (
+            HOURLY_CALENDAR[0], HOURLY_CALENDAR, LEGACY_MORNING,
+            [LEGACY_MORNING], LEGACY_HOURLY,
+        )
+        or any(
+            type(value) is not int
+            for entry in calendar_entries for value in entry.values()
         )
         or (
             "StartInterval" in prior and (
-                prior["StartInterval"] != MORNING_WAKE_SECONDS
-                or prior["StartCalendarInterval"] != HOURLY_CALENDAR
+                type(interval) is not int or interval != 120
+                or calendar != LEGACY_HOURLY
             )
         )
         or any(prior.get(trigger) for trigger in (
@@ -139,10 +148,9 @@ def schedule_candidate(home):
         ))
     ):
         raise ValueError("installed daily job identity or trigger does not match")
-    return plistlib.dumps(prior | {
-        "StartCalendarInterval": HOURLY_CALENDAR,
-        "StartInterval": MORNING_WAKE_SECONDS,
-    })
+    prior.pop("StartInterval", None)
+    prior["StartCalendarInterval"] = HOURLY_CALENDAR
+    return plistlib.dumps(prior)
 
 
 def prepare(release, output, *, with_lifecycle=False, with_schedule=False):
