@@ -143,6 +143,322 @@ def catalog(report, directory, as_of):
     return groups if len(set(groups)) == size else None
 
 
+def _valid_board_rows(rows, report_day, *, allow_incomplete=False):
+    if not isinstance(rows, list):
+        return None
+    limit_day = day(report_day)
+    if limit_day is None:
+        return None
+    groups, seen = [], set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        name = row.get("name")
+        if not text(name) or name != name.strip():
+            return None
+        if name in seen:
+            return None
+        seen.add(name)
+        strength, row_day = decimal(row.get("strength")), day(row.get("row_date"))
+        if (
+            strength is None
+            or not 0 <= strength <= 100
+            or row_day is None
+            or row_day > limit_day
+        ):
+            if allow_incomplete and row.get("strength") is None and (
+                row_day is None or row_day <= limit_day
+            ):
+                continue
+            return None
+        groups.append(name)
+    return groups
+
+
+def _verified_fallback_groups(proof, report_day, version, observed, cutoff, as_of):
+    calls = proof.get("board_api_calls")
+    fallback = proof.get("fallback")
+    if type(calls) is not int or calls <= 0 or not isinstance(fallback, dict):
+        return []
+    fb_observed = instant(fallback.get("observed_at"))
+    if not (
+        fallback.get("state") == "verified"
+        and fallback.get("group") == "金融资产"
+        and text(fallback.get("source"))
+        and text(fallback.get("authorization"))
+        and (not text(version) or fallback.get("version") == version)
+        and fb_observed is not None
+        and observed <= fb_observed <= cutoff
+        and fb_observed <= as_of
+    ):
+        return []
+    rows = _valid_board_rows(fallback.get("rows"), report_day)
+    return rows or []
+
+
+def _current_board_groups(report, directory, as_of):
+    """Inspect current board evidence; return (groups, strict_complete, tampered)."""
+    strict = None
+    try:
+        strict = catalog(report, directory, as_of)
+    except _UNVERIFIED:
+        strict = None
+    if strict:
+        return strict, True, False
+
+    selection = report.selection
+    sources = selection.get("sources", {})
+    parent = report.projection.get("collection", {}).get("parent_board", {})
+    source_key = None
+    if "parent_board" in sources:
+        source_key = "parent_board"
+    elif sources.get("board") == parent.get("source") == "board-acquisition.json":
+        source_key = "board"
+
+    report_day = report.info["report_date"]
+    cutoff = instant(report.info.get("cutoff"))
+    if cutoff is None or day(report_day) is None:
+        return [], False, False
+
+    if source_key is not None:
+        source = sources[source_key]
+        if source != "board-acquisition.json":
+            return [], False, False
+        try:
+            raw = private_bytes(directory / source)
+            expected_sha = selection["source_sha256"][source_key]
+        except _UNVERIFIED:
+            return [], False, True
+        if sha256(raw).hexdigest() != expected_sha:
+            return [], False, True
+        try:
+            proof = strict_json(raw)
+        except _UNVERIFIED:
+            return [], False, True
+        if not isinstance(proof, dict):
+            return [], False, True
+
+        window_end = datetime.combine(day(report_day), time(16), TAIPEI)
+        observed = instant(proof.get("observed_at"))
+        calls = proof.get("board_api_calls")
+        if not (
+            proof.get("mode") == "fresh"
+            and proof.get("report_date") == report_day
+            and type(calls) is int
+            and calls >= 0
+            and observed is not None
+            and timedelta(0) < window_end - observed <= timedelta(days=1)
+            and observed <= cutoff
+            and observed <= as_of
+        ):
+            return [], False, False
+
+        version = proof.get("board_version", proof.get("page_timestamp"))
+        proj_version = report.projection.get("board_version")
+        coverage = proof.get("coverage")
+        visual_status = proof.get("visual_status")
+        if (
+            coverage == "unavailable"
+            or visual_status == "unavailable"
+            or (text(proof.get("blocking_step")) and coverage != "complete")
+        ):
+            return _verified_fallback_groups(
+                proof, report_day, version, observed, cutoff, as_of,
+            ), False, False
+
+        scope_ok = (
+            proof.get("attempted") is True
+            and (proof.get("app"), proof.get("page"), proof.get("group"))
+            == ("趋势动物Pro", "大类资产", "金融资产")
+            and text(proof.get("page_evidence", proof.get("head_evidence")))
+            and text(proof.get("page_timestamp"))
+            and text(version)
+            and (proj_version is None or proj_version == version)
+        )
+        if not scope_ok:
+            return [], False, False
+
+        if coverage == "partial":
+            visual = _valid_board_rows(
+                proof.get("rows"), report_day, allow_incomplete=True,
+            )
+            if visual is None:
+                return [], False, False
+            extra = _verified_fallback_groups(
+                proof, report_day, version, observed, cutoff, as_of,
+            )
+            return list(dict.fromkeys([*visual, *extra])), False, False
+
+        if coverage == "complete" and calls > 0:
+            size = proof.get("header_count")
+            if not (
+                proof.get("tail_seen") is True
+                and text(proof.get("tail_evidence"))
+                and proj_version == version
+                and type(size) is int
+                and size > 0
+            ):
+                return [], False, False
+            visual = _valid_board_rows(
+                proof.get("rows"),
+                report_day,
+                allow_incomplete=bool(proof.get("fallback")),
+            )
+            if visual is None:
+                return [], False, False
+            extra = _verified_fallback_groups(
+                proof, report_day, version, observed, cutoff, as_of,
+            )
+            combined = list(dict.fromkeys([*visual, *extra]))
+            if len(combined) != size:
+                return [], False, False
+            return combined, False, False
+
+        return [], False, False
+
+    # Projection-only partial parent_board fallback (no board-acquisition.json bound).
+    observed = instant(parent.get("observed_at"))
+    if (
+        isinstance(parent, dict)
+        and parent.get("state") == "verified"
+        and parent.get("group", "金融资产") == "金融资产"
+        and observed is not None
+        and observed <= cutoff
+        and observed <= as_of
+        and isinstance(parent.get("groups"), list)
+    ):
+        groups, seen = [], set()
+        for row in parent["groups"]:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("name")
+            strength = decimal(row.get("strength"))
+            if (
+                text(name)
+                and name == name.strip()
+                and name not in seen
+                and row.get("state", "verified") == "verified"
+                and strength is not None
+                and 0 <= strength <= 100
+            ):
+                seen.add(name)
+                groups.append(name)
+        return groups, False, False
+    return [], False, False
+
+
+def _prior_complete_catalog(root, report_day, revision, cutoff, as_of):
+    """Return groups from the most recent authenticated complete board <= cutoff."""
+    evidence_root = root / "reports/_evidence"
+    if not evidence_root.is_dir():
+        return []
+    candidates = []
+    for day_dir in evidence_root.iterdir():
+        cand_day = day_dir.name
+        if not day_dir.is_dir() or day(cand_day) is None or cand_day > report_day:
+            continue
+        for rev_dir in day_dir.iterdir():
+            cand_rev = rev_dir.name
+            if (
+                not rev_dir.is_dir()
+                or not REVISION.fullmatch(cand_rev)
+                or (cand_day, cand_rev) == (report_day, revision)
+            ):
+                continue
+            try:
+                info = read_json(rev_dir / "report-verification.json")
+                cand_cutoff = instant(info.get("cutoff"))
+                commit = info.get("source", {}).get("commit")
+            except _UNVERIFIED:
+                continue
+            if (
+                cand_cutoff is None
+                or cand_cutoff > cutoff
+                or cand_cutoff > as_of
+                or not isinstance(commit, str)
+                or not HEX_SHA.fullmatch(commit)
+            ):
+                continue
+            candidates.append((
+                cand_cutoff, cand_day, int(cand_rev[1:]), cand_rev, commit,
+                info, rev_dir,
+            ))
+    candidates.sort(key=lambda item: item[:3], reverse=True)
+    for _, cand_day, _, cand_rev, commit, info, rev_dir in candidates:
+        try:
+            prior = frozen_report(root, cand_day, cand_rev, commit)
+            if prior.info != info:
+                continue
+            groups = catalog(prior, rev_dir, as_of)
+            if groups:
+                return groups
+            # Also accept an authenticated complete API-assisted prior board.
+            sources = prior.selection.get("sources", {})
+            has_board = (
+                "parent_board" in sources
+                or sources.get("board") == "board-acquisition.json"
+            )
+            if has_board:
+                prior_groups, _, tampered = _current_board_groups(prior, rev_dir, as_of)
+                if prior_groups and not tampered:
+                    source_key = (
+                        "parent_board" if "parent_board" in sources else "board"
+                    )
+                    proof = strict_json(private_bytes(rev_dir / sources[source_key]))
+                    if proof.get("coverage") == "complete":
+                        return prior_groups
+        except _UNVERIFIED:
+            continue
+    return []
+
+
+def _ledger_groups(ledger, as_of):
+    """Extract verified SIMULATE source groups from paper-kelly.sqlite <= as_of."""
+    if ledger is None:
+        return set()
+    found = set()
+    rows = ledger.execute(
+        """SELECT r.source_group, r.opened_at, r.closed_at, r.net_pnl,
+                  MIN(e.occurred_at) AS settled_at
+           FROM rounds AS r LEFT JOIN trade_events AS e
+               ON e.round_id=r.round_id AND e.event_type='settle'
+           WHERE r.environment='SIMULATE'
+           GROUP BY r.round_id"""
+    )
+    for row in rows:
+        group = row["source_group"]
+        if not text(group) or group != group.strip():
+            continue
+        opened = instant(row["opened_at"])
+        closed = instant(row["closed_at"])
+        settled = instant(row["settled_at"])
+        if closed is None:
+            if opened is not None and opened <= as_of:
+                found.add(group)
+        elif (
+            settled is not None
+            and closed <= settled <= as_of
+            and decimal(row["net_pnl"]) is not None
+        ):
+            found.add(group)
+    return found
+
+
+def _manual_attributed_groups(snapshot):
+    if not isinstance(snapshot, dict) or snapshot.get("state") != "verified":
+        return set()
+    groups = set()
+    for row in snapshot.get("rounds", ()):
+        group = row.get("group")
+        if (
+            not row.get("overlap_pending")
+            and text(group)
+            and group == group.strip()
+        ):
+            groups.add(group)
+    return groups
+
+
 def _opening_label(report, line, evidence_root):
     rows = retained_bridge(
         report.projection, report.selection, report.info, evidence_root,
@@ -336,7 +652,12 @@ def _open_trades(root, as_of, groups, ledger):
                 if decimal(position["average_entry"]) != price:
                     continue
                 group, name, code = _opening_label(source, line, evidence_root)
-                if group not in groups or not text(name) or not text(code):
+                if (
+                    (groups is not None and group not in groups)
+                    or not text(group)
+                    or not text(name)
+                    or not text(code)
+                ):
                     continue
                 if not _ledger_agrees(ledger, source, group, line, attempt, as_of):
                     continue
@@ -857,7 +1178,16 @@ def _manual_groups(snapshot, verified_groups):
 _READ_MANUAL = object()
 
 
-def report_kelly(root, directory, report, as_of, *, gross=True, manual=_READ_MANUAL):
+def report_kelly(
+    root,
+    directory,
+    report,
+    as_of,
+    *,
+    gross=True,
+    manual=_READ_MANUAL,
+    allow_fallback=True,
+):
     """Return only allowlisted facts from the selected report and read-only store."""
     cutoff = instant(report.info.get("cutoff"))
     report_day = report.info["report_date"]
@@ -872,91 +1202,161 @@ def report_kelly(root, directory, report, as_of, *, gross=True, manual=_READ_MAN
         or as_of < cutoff
     ):
         return None
-    try:
-        groups = catalog(report, directory, as_of)
-    except _UNVERIFIED:
-        return {"manual_snapshot": manual} if manual is not None else None
-    if not groups:
-        return {"manual_snapshot": manual} if manual is not None else None
+    if allow_fallback:
+        current_groups, strict_complete, tampered = _current_board_groups(
+            report, directory, as_of,
+        )
+        if tampered:
+            return {"manual_snapshot": manual} if manual is not None else None
+    else:
+        try:
+            current_groups = catalog(report, directory, as_of) or []
+        except _UNVERIFIED:
+            return {"manual_snapshot": manual} if manual is not None else None
+        strict_complete = bool(current_groups)
+        if not strict_complete:
+            return {"manual_snapshot": manual} if manual is not None else None
+
     policy_error = None
     try:
         cumulative, rule = _held_exit_cohort(report)
     except _UNVERIFIED as error:
         cumulative, rule, policy_error = False, None, error
-    reported_cohorts = _manual_groups(manual, set(groups))
-    manual_groups = {
-        group: rows for (group, version), rows in reported_cohorts.items()
-        if version == rule
-    }
-    manual_cohorts = defaultdict(dict)
-    for (group, version), rows in reported_cohorts.items():
-        manual_cohorts[group][version] = _group_metrics((), rows)
-    manual_count = sum(map(len, manual_groups.values()))
+
     samples, trades, metrics, cohorts = None, [], {}, {}
     aggregate_samples = {}
+    manual_groups, manual_cohorts, manual_count = {}, defaultdict(dict), 0
     path = root / "kelly-paper/paper-kelly.sqlite"
     with ExitStack() as stack:
+        ledger = None
+        ledger_ok = True
         try:
             ledger = (
                 stack.enter_context(KellyLedger(path).read()) if path.exists() else None
             )
             if ledger is not None:
                 require_formal_ledger(ledger)
-            if policy_error is not None:
-                raise policy_error
-            gross_rows = (
-                _gross_held_exits(root, as_of) if cumulative and gross else None
-            )
-            settled = (gross_rows or []) if cumulative and gross else (
-                _settled_held_exits(ledger, as_of) if cumulative else []
-            )
-            cohorts = _cohort_details(settled)
-            historical_groups = sorted(cohorts.keys() - set(groups))
-            current = [row for row in settled if row["discipline"] == rule]
-            samples = _settled_count(ledger, report, groups, as_of, current)
-            if samples is not None:
-                samples += manual_count
-            metrics, aggregate_samples = _scoped_metrics(
-                ledger, report, groups, as_of,
-                [row for row in current if row["group"] in groups],
-                with_samples=True, manual=manual_groups,
-            )
-            if ledger is None and (gross_rows is not None or manual_groups):
-                visible = groups if gross_rows is not None else manual_groups
-                for group in visible:
-                    automatic = [row for row in current if row["group"] == group]
-                    reported = manual_groups.get(group, ())
-                    aggregate_samples[group] = [
-                        row["sample_id"] for row in automatic if "sample_id" in row
-                    ] + ["manual:" + row["round_id"] for row in reported]
-                    metrics[group] = _group_metrics(
-                        [(row["net"], row["base"]) for row in automatic], reported,
-                    )
-                samples = len(current) + manual_count
-            trades = _open_trades(root, as_of, groups, ledger)
-            if rule is None and cohorts:
-                samples = None
-                metrics = {
-                    group: values for group, values in metrics.items()
-                    if group not in cohorts
-                }
-            else:
-                for group in historical_groups:
-                    metrics[group] = next(
-                        (
-                            cohort["metrics"] for cohort in cohorts[group]
-                            if cohort["discipline"] == rule
-                        ),
-                        _group_metrics(()),
-                    )
-            for group in historical_groups:
-                aggregate_samples[group] = [
-                    row["sample_id"] for row in current
-                    if row["group"] == group and "sample_id" in row
-                ]
-            groups = [*groups, *historical_groups]
         except _UNVERIFIED:
-            pass
+            ledger = None
+            ledger_ok = False
+
+        cached_open_trades = None
+        cached_gross_rows = None
+        gross_loaded = False
+        if strict_complete:
+            groups = list(current_groups)
+        else:
+            prior_groups = _prior_complete_catalog(
+                root, report_day, report.info["revision"], cutoff, as_of,
+            )
+            fallback_ledger_groups = set()
+            if ledger_ok:
+                try:
+                    fallback_ledger_groups |= _ledger_groups(ledger, as_of)
+                except _UNVERIFIED:
+                    pass
+                try:
+                    cached_open_trades = _open_trades(root, as_of, None, ledger)
+                    fallback_ledger_groups |= {
+                        row["group"] for row in cached_open_trades
+                    }
+                except _UNVERIFIED:
+                    pass
+                if cumulative and gross and policy_error is None:
+                    try:
+                        cached_gross_rows = _gross_held_exits(root, as_of)
+                        gross_loaded = True
+                        fallback_ledger_groups |= {
+                            row["group"] for row in (cached_gross_rows or [])
+                        }
+                    except _UNVERIFIED:
+                        pass
+            fallback_ledger_groups |= _manual_attributed_groups(manual)
+            ordered = list(dict.fromkeys([*prior_groups, *current_groups]))
+            ordered_set = set(ordered)
+            groups = [*ordered, *sorted(fallback_ledger_groups - ordered_set)]
+
+        if not groups:
+            return {"manual_snapshot": manual} if manual is not None else None
+
+        reported_cohorts = _manual_groups(manual, set(groups))
+        manual_groups = {
+            group: rows for (group, version), rows in reported_cohorts.items()
+            if version == rule
+        }
+        for (group, version), rows in reported_cohorts.items():
+            manual_cohorts[group][version] = _group_metrics((), rows)
+        manual_count = sum(map(len, manual_groups.values()))
+
+        if ledger_ok:
+            try:
+                if policy_error is not None:
+                    raise policy_error
+                gross_rows = (
+                    cached_gross_rows
+                    if gross_loaded
+                    else (
+                        _gross_held_exits(root, as_of)
+                        if cumulative and gross
+                        else None
+                    )
+                )
+                settled = (gross_rows or []) if cumulative and gross else (
+                    _settled_held_exits(ledger, as_of) if cumulative else []
+                )
+                cohorts = _cohort_details(settled)
+                historical_groups = sorted(cohorts.keys() - set(groups))
+                current = [row for row in settled if row["discipline"] == rule]
+                samples = _settled_count(ledger, report, groups, as_of, current)
+                if samples is not None:
+                    samples += manual_count
+                metrics, aggregate_samples = _scoped_metrics(
+                    ledger, report, groups, as_of,
+                    [row for row in current if row["group"] in groups],
+                    with_samples=True, manual=manual_groups,
+                )
+                if ledger is None and (gross_rows is not None or manual_groups):
+                    visible = groups if gross_rows is not None else manual_groups
+                    for group in visible:
+                        automatic = [row for row in current if row["group"] == group]
+                        reported = manual_groups.get(group, ())
+                        aggregate_samples[group] = [
+                            row["sample_id"] for row in automatic if "sample_id" in row
+                        ] + ["manual:" + row["round_id"] for row in reported]
+                        metrics[group] = _group_metrics(
+                            [(row["net"], row["base"]) for row in automatic], reported,
+                        )
+                    samples = len(current) + manual_count
+                if cached_open_trades is not None:
+                    group_set = set(groups)
+                    trades = [
+                        row for row in cached_open_trades if row["group"] in group_set
+                    ]
+                else:
+                    trades = _open_trades(root, as_of, groups, ledger)
+                if rule is None and cohorts:
+                    samples = None
+                    metrics = {
+                        group: values for group, values in metrics.items()
+                        if group not in cohorts
+                    }
+                else:
+                    for group in historical_groups:
+                        metrics[group] = next(
+                            (
+                                cohort["metrics"] for cohort in cohorts[group]
+                                if cohort["discipline"] == rule
+                            ),
+                            _group_metrics(()),
+                        )
+                for group in historical_groups:
+                    aggregate_samples[group] = [
+                        row["sample_id"] for row in current
+                        if row["group"] == group and "sample_id" in row
+                    ]
+                groups = [*groups, *historical_groups]
+            except _UNVERIFIED:
+                pass
     return {
         "date": report_day,
         "revision": report.info["revision"],
@@ -1038,10 +1438,29 @@ def offline_kelly(path, report_day, revision, input_sha256):
     return report_kelly(root, path.parent, report, as_of)
 
 
+def offline_render_context(path, report_day, revision, input_sha256):
+    """Read authenticated Kelly and standalone paper holdings for render_report."""
+    from .paper_report import stored_status
+
+    captured = _offline_report(path, report_day, revision, input_sha256)
+    if captured is None:
+        return None, None
+    root, report, as_of, _, _ = captured
+    kelly = report_kelly(root, path.parent, report, as_of)
+    try:
+        paper = stored_status(
+            root, report_day, as_of, report.info, selection=report.selection,
+            standalone_holdings=True,
+        )
+    except _UNVERIFIED:
+        paper = None
+    return kelly, paper
+
+
 def offline_verified_reader(path, report_day, revision, input_sha256):
     """Read the full grouped reader and project Kelly through the host formatter."""
     from .paper_report import (
-        KELLY_PRESENTATION,
+        DECOUPLED_PRESENTATION,
         MANUAL_PRESENTATION,
         display_bytes,
         manual_paper,
@@ -1053,7 +1472,7 @@ def offline_verified_reader(path, report_day, revision, input_sha256):
     if captured is None:
         raise ValueError("verified full reader is unavailable")
     root, report, as_of, reader, presentation = captured
-    if presentation == MANUAL_PRESENTATION:
+    if presentation in (MANUAL_PRESENTATION, DECOUPLED_PRESENTATION):
         return reader
     kelly = report_kelly(root, path.parent, report, as_of)
     snapshot = (kelly or {}).get("manual_snapshot")
@@ -1061,10 +1480,11 @@ def offline_verified_reader(path, report_day, revision, input_sha256):
         return reader
     paper = stored_status(
         root, report_day, as_of, report.info, selection=report.selection,
+        standalone_holdings=True,
     )
     return display_bytes(
         reader, manual_paper(paper, snapshot, report_day, revision),
         report_day, revision,
         favorite_heat=read_favorite_display(path.parent, report.info),
-        kelly=kelly, presentation=KELLY_PRESENTATION,
+        kelly=kelly, presentation=DECOUPLED_PRESENTATION,
     )

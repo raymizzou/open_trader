@@ -5184,12 +5184,17 @@ def test_report_kelly_validates_target_in_frozen_reader(
         str(output), "--report-revision", "v01", "--verified-reader",
     ]
     if target == "absent":
-        assert refresh_report(root, day, RELEASE, cutoff) is None
+        refreshed = refresh_report(root, day, RELEASE, cutoff)
+        assert refreshed is not None and "kelly" not in refreshed
+        assert '<section id="kelly"' not in reader.read_text()
+        assert '<table class="kelly-stats">' not in reader.read_text()
+        assert "<td>309987</td><td>700 股</td>" in reader.read_text()
         result = subprocess.run(command, capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stderr
-        assert output.read_text() == legacy
-        (edition / "reader-original.html").write_bytes(reader.read_bytes())
-        (edition / "reader-original.html").chmod(0o600)
+        assert output.read_bytes() == reader.read_bytes()
+        assert '<section id="kelly"' not in output.read_text()
+        assert (edition / "reader-original.html").read_text() == body
+        assert verified_display(root, info) == reader.read_bytes()
         with pytest.raises(ValueError, match="daily reader Kelly section"):
             verified_display(root, info, manifest={
                 "report_date": day, "revision": "v01", "source": info["source"],
@@ -5203,8 +5208,8 @@ def test_report_kelly_validates_target_in_frozen_reader(
         assert result.returncode == 2
         assert "daily reader Kelly section" in result.stderr
         assert not output.exists()
-    assert reader.read_text() == body
-    assert not (edition / "paper-display.json").exists()
+        assert reader.read_text() == body
+        assert not (edition / "paper-display.json").exists()
 
 
 class BridgeOpenD(PlanningOpenD):
@@ -6714,7 +6719,13 @@ def test_versioned_report_retry_and_display_refresh(
     later_report = boundary.cloud / (f"{DAY}-v4.html" if legacy else f"{DAY}-v3.html")
     third = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, later.timestamp())
     assert third["uploaded"] and third["path"] == str(later_report)
-    assert later_report.read_bytes() == candidate
+    assert later_report.read_bytes() == reader.read_bytes()
+    assert (
+        root / "reports/_evidence" / DAY / third_revision / "reader-original.html"
+    ).read_bytes() == candidate
+    later_before, later_sim = report_content(later_report.read_bytes())
+    assert later_before == report_content(candidate)[0]
+    assert b"0.05 BTC" in later_sim
     assert next_report.read_bytes() == refreshed and published.read_bytes() == displayed
     assert {p.name for p in boundary.cloud.iterdir()} == first_names | {
         next_report.name, later_report.name,
@@ -7050,7 +7061,14 @@ def test_interrupted_holdings_refresh_keeps_version_and_verifies_upload(
     rerun = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
     latest = boundary.cloud / f"{DAY}-v2.html"
     assert rerun["uploaded"] and rerun["path"] == str(latest)
-    assert target.read_bytes() == new_bytes and latest.read_bytes() == new_edition
+    latest_bytes = latest.read_bytes()
+    assert target.read_bytes() == new_bytes and latest_bytes == reader.read_bytes()
+    assert (
+        root / "reports/_evidence" / DAY / "v03/reader-original.html"
+    ).read_bytes() == new_edition
+    latest_before, latest_sim = report_content(latest_bytes)
+    assert latest_before == report_content(new_edition)[0]
+    assert b"0.05 BTC" in latest_sim
 
     # The source may still be verified when a shared-file actor replaces the
     # target after Foundation's positive upload observation.
@@ -7065,7 +7083,7 @@ def test_interrupted_holdings_refresh_keeps_version_and_verifies_upload(
             folder_probes += 1
             if folder_probes == 2:
                 foreign = home / "foreign"
-                foreign.write_bytes(new_edition)
+                foreign.write_bytes(latest_bytes)
                 foreign.replace(latest)
         return metadata(path)
 
@@ -7076,7 +7094,7 @@ def test_interrupted_holdings_refresh_keeps_version_and_verifies_upload(
             delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
     assert folder_probes >= 2
     assert {p.name: p.read_bytes() for p in boundary.cloud.iterdir()} == {
-        target.name: new_bytes, latest.name: new_edition,
+        target.name: new_bytes, latest.name: latest_bytes,
     }
     receipt_path = home / f".config/trend-animals/daily-state/{DAY}.upload.json"
     assert json.loads(receipt_path.read_bytes())["uploaded"] is False
@@ -8340,3 +8358,222 @@ def test_evening_publication_preserves_first_edition_and_only_adds_new_class(
     assert repeated["path"] == second["path"]
     assert len(list(boundary.cloud.glob("*.html"))) == 2
     assert boundary.wakes == []
+
+
+def test_cross_day_holdings_render_without_same_revision_plan_or_opend(
+    tmp_path, monkeypatch, capsys,
+):
+    import test_manual_trade as manual_fixture
+    from test_daily_report_layout import RENDERER
+
+    from trend_v3 import paper_futu
+    from trend_v3.paper_report import (
+        KELLY_PRESENTATION,
+        display_bytes,
+        refresh_report,
+        verified_display,
+    )
+
+    root, _, _, cutoff, sdk, _, _, _ = kelly_report_capture(
+        tmp_path, monkeypatch, capsys, minute=45,
+    )
+    report_day = cutoff.date().isoformat()
+    sdk.writes.clear()
+
+    def forbid_broker(*args, **kwargs):
+        raise AssertionError("read-only holdings projection must never touch OpenD")
+
+    monkeypatch.setattr(paper_futu, "FutuPaperBroker", forbid_broker)
+
+    # Build a new v02 revision on report_day WITHOUT running paper_cli plan.
+    edition_v2 = root / "reports/_evidence" / report_day / "v02"
+    edition_v2.mkdir(mode=0o700, parents=True)
+    v2_cutoff = cutoff + timedelta(minutes=30)
+    projection = {
+        "date": report_day,
+        "revision": "v02",
+        "cutoff": v2_cutoff.isoformat(),
+        "board_date": None,
+        "board_version": "09:10",
+        "collection": {},
+        "short": [],
+        "long": [],
+    }
+    proj_path = private_input(edition_v2, "reader-projection.json", projection)
+    board = private_input(
+        edition_v2,
+        "board-acquisition.json",
+        {
+            "report_date": report_day,
+            "mode": "fresh",
+            "attempted": True,
+            "group": "金融资产",
+            "app": "趋势动物Pro",
+            "page": "大类资产",
+            "observed_at": (v2_cutoff - timedelta(minutes=2)).isoformat(),
+            "coverage": "complete",
+            "header_count": 2,
+            "tail_seen": True,
+            "head_evidence": "fixed-head",
+            "tail_evidence": "fixed-tail",
+            "page_timestamp": "09:10",
+            "board_api_calls": 0,
+            "rows": [
+                {"name": "合成制造类", "strength": "87", "row_date": DAY},
+                {"name": "Empty class", "strength": "10", "row_date": DAY},
+            ],
+        },
+    )
+    selection = {
+        "schema": "trend-v3-paper-evidence/v1",
+        "report_date": report_day,
+        "revision": "v02",
+        "cutoff": v2_cutoff.isoformat(),
+        "source": {"commit": RELEASE},
+        "projection_sha256": sha256(proj_path.read_bytes()).hexdigest(),
+        "board": {
+            "scope": "金融资产",
+            "coverage": "complete_visual",
+            "state": "partial",
+            "uniform_data_date": None,
+        },
+        "sources": {"parent_board": board.name},
+        "source_sha256": {"parent_board": sha256(board.read_bytes()).hexdigest()},
+    }
+    selected = private_input(edition_v2, "selection-evidence.json", selection)
+    fees = private_input(edition_v2, "fees.json", {})
+
+    # Path A: Initial formal render BEFORE report-verification.json exists.
+    initial_out = tmp_path / "v02-initial.html"
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+    }
+    res_initial = subprocess.run(
+        [
+            sys.executable, str(RENDERER), str(proj_path), str(initial_out),
+            "--report-revision", "v02",
+        ],
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert res_initial.returncode == 0, res_initial.stderr
+    initial_html = initial_out.read_text(encoding="utf-8")
+    sim_initial = initial_html.split('<section id="simulation"', 1)[1].split(
+        "</section>", 1,
+    )[0]
+    assert "未接入" not in sim_initial
+    assert re.findall(r'<th scope="col">([^<]+)</th>', sim_initial) == [
+        "标的", "持仓数量", "开仓均价", "持仓盈亏",
+    ]
+    assert "<td>309987</td><td>700 股</td>" in sim_initial
+    assert "¥27.35" in sim_initial
+
+    # Seal v02 with a raw placeholder reader to verify post-seal and refresh paths.
+    placeholder_reader = (
+        '<section id="simulation"><h2>模拟盘持仓情况</h2>'
+        '<p class="positions-note">未接入</p></section>'
+        '<section id="kelly"><h2>当前凯利胜率</h2>'
+        '<p class="positions-note">未接入</p></section>'
+    ).encode("utf-8")
+    reader_path = root / "reports" / f"{report_day}.html"
+    reader_path.write_bytes(placeholder_reader)
+    reader_path.chmod(0o600)
+    info_v2 = {
+        "report_date": report_day,
+        "revision": "v02",
+        "cutoff": v2_cutoff.isoformat(),
+        "source": {"commit": RELEASE},
+        "status": "reader_verified",
+        "checks": dict.fromkeys(
+            ("template", "privacy", "allowlist", "evidence_consistency"), True,
+        ),
+        "projection_sha256": selection["projection_sha256"],
+        "selection_sha256": sha256(selected.read_bytes()).hexdigest(),
+        "fees_sha256": sha256(fees.read_bytes()).hexdigest(),
+        "report_sha256": sha256(placeholder_reader).hexdigest(),
+    }
+    private_input(edition_v2, "report-verification.json", info_v2)
+
+    # AC-5: A previously sealed historical kelly-table-v5 manifest (without
+    # standalone holdings) must remain byte-for-byte verifiable.
+    v5_original = edition_v2 / "reader-original.html"
+    v5_original.write_bytes(placeholder_reader)
+    v5_original.chmod(0o600)
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+
+    source_v2 = frozen_report(root, report_day, "v02", RELEASE)
+    v5_kelly = report_kelly(root, edition_v2, source_v2, v2_cutoff)
+    v5_bytes = display_bytes(
+        placeholder_reader, None, report_day, "v02",
+        kelly=v5_kelly, presentation=KELLY_PRESENTATION,
+    )
+    assert b"<p class=\"positions-note\">" in v5_bytes
+    v5_manifest = {
+        "report_date": report_day,
+        "revision": "v02",
+        "source": info_v2["source"],
+        "source_sha256": info_v2["report_sha256"],
+        "display_sha256": sha256(v5_bytes).hexdigest(),
+        "as_of": v2_cutoff.isoformat(),
+        "presentation": KELLY_PRESENTATION,
+        "kelly": True,
+    }
+    assert verified_display(root, info_v2, manifest=v5_manifest) == v5_bytes
+    v5_original.unlink()
+
+    # Path B: Post-verification render_report.py --report-revision v02.
+    post_out = tmp_path / "v02-post.html"
+    res_post = subprocess.run(
+        [
+            sys.executable, str(RENDERER), str(proj_path), str(post_out),
+            "--report-revision", "v02",
+        ],
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert res_post.returncode == 0, res_post.stderr
+    sim_post = post_out.read_text(encoding="utf-8").split(
+        '<section id="simulation"', 1,
+    )[1].split("</section>", 1)[0]
+    assert "未接入" not in sim_post and "<td>309987</td><td>700 股</td>" in sim_post
+
+    # Path C: Host refresh_report() without same-revision plan, then with manual trade.
+    refreshed = refresh_report(
+        root, report_day, RELEASE, v2_cutoff + timedelta(minutes=5),
+    )
+    assert refreshed is not None and refreshed["revision"] == "v02"
+    refreshed_html = reader_path.read_text(encoding="utf-8")
+    sim_refreshed = refreshed_html.split('<section id="simulation"', 1)[1].split(
+        "</section>", 1,
+    )[0]
+    assert "未接入" not in sim_refreshed
+    assert "<td>309987</td><td>700 股</td>" in sim_refreshed
+    assert verified_display(root, info_v2) == reader_path.read_bytes()
+
+    # Add a manual futures position and re-refresh: automatic + manual merge once.
+    manual_fixture.record(
+        tmp_path,
+        manual_fixture.trade(trade_day=DAY, contract="EX2703", quantity=2),
+        now=(v2_cutoff + timedelta(minutes=6)).isoformat(),
+    )
+    merged_manifest = refresh_report(
+        root, report_day, RELEASE, v2_cutoff + timedelta(minutes=10),
+    )
+    assert merged_manifest is not None
+    merged_html = reader_path.read_text(encoding="utf-8")
+    sim_merged = merged_html.split('<section id="simulation"', 1)[1].split(
+        "</section>", 1,
+    )[0]
+    assert sim_merged.count("<td>309987</td><td>700 股</td>") == 1
+    assert "EX2703" in sim_merged and "2 手</td>" in sim_merged
+    assert verified_display(root, info_v2) == reader_path.read_bytes()
+
+    # Zero OpenD requests/writes and no plan created for report_day.
+    assert sdk.writes == []
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    with paper_entry.transaction(database) as store:
+        assert store.execute(
+            "SELECT 1 FROM current_plan WHERE report_day=?", (report_day,),
+        ).fetchone() is None
+

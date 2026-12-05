@@ -3221,7 +3221,7 @@ def test_verified_historical_reader_uses_current_kelly_table(
 
     result = refresh_report(root, report_day, RELEASE, refresh_at)
     assert result["kelly"] is True
-    assert result["presentation"] == "kelly-table-v5"
+    assert result["presentation"] == "kelly-table-v7"
     updated = reader.read_bytes()
     assert refresh_report(root, report_day, RELEASE, refresh_at) == result
     assert updated == reader.read_bytes() == verified_display(root, info)
@@ -3372,7 +3372,15 @@ def test_kelly_rejects_unverified_bound_board(tmp_path, monkeypatch):
         if name == "tampered":
             board = projection.parent / "board-acquisition.json"
             board.write_bytes(board.read_bytes() + b"\n")
-        assert report_kelly(root, projection.parent, frozen, cutoff) is None, name
+        if name == "incomplete":
+            assert report_kelly(
+                root, projection.parent, frozen, cutoff, allow_fallback=False,
+            ) is None
+            assert report_kelly(
+                root, projection.parent, frozen, cutoff,
+            )["groups"] == ["Verified board group", "Unrelated class"]
+        else:
+            assert report_kelly(root, projection.parent, frozen, cutoff) is None, name
 
 
 def test_kelly_group_metrics_exclude_unsettled(tmp_path, monkeypatch, capsys):
@@ -4842,3 +4850,580 @@ def test_kelly_trade_detail_identifies_return_sample_and_gross_loss(
     uncertain = render_kelly(unproven, DAY, "v03")
     assert "开仓日期" not in uncertain
     assert f"来源 {opened_day} v02" in uncertain
+
+
+@pytest.mark.parametrize("board_mode", ["unavailable", "partial"])
+def test_kelly_renders_when_board_unavailable_or_partial(
+    tmp_path, monkeypatch, capsys, board_mode,
+):
+    from datetime import datetime, timedelta
+
+    import test_manual_trade as manual_fixture
+    from test_paper_entry import DAY, RELEASE, kelly_report_capture, private_input
+
+    from trend_v3.kelly_ledger import (
+        Fill,
+        KellyLedger,
+        RoundIdentity,
+        bind_held_exit_round,
+    )
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+    from trend_v3.paper_report import prepare_report_evidence
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root, prior_edition, _, prior_cutoff, _, _, _, _ = kelly_report_capture(
+        tmp_path, monkeypatch, capsys, minute=33,
+    )
+    # Also seed a settled held-exit round in paper-kelly.sqlite and a closed
+    # manual round in manual-paper/trades.sqlite3 under distinct ledger classes.
+    day3_cutoff = prior_cutoff + timedelta(days=1)
+    day3 = day3_cutoff.date().isoformat()
+    day2 = prior_cutoff.date().isoformat()
+
+    version = tmp_path / ".config/trend-animals/skill-releases" / RELEASE
+    version.mkdir(parents=True, exist_ok=True)
+    discipline = version / "纪律.md"
+    discipline.write_text("# 趋势交易纪律 v3.3（合成）\n", encoding="utf-8")
+    discipline.chmod(0o644)
+    discipline_sha = hashlib.sha256(discipline.read_bytes()).hexdigest()
+
+    ledger_path = root / "kelly-paper/paper-kelly.sqlite"
+    ledger_path.parent.mkdir(mode=0o700, exist_ok=True)
+    ledger = KellyLedger.create(ledger_path)
+    origin = frozen_report(root, DAY, "v02", RELEASE)
+    settled_id = RoundIdentity(
+        "fixture-account", "SIMULATE", "US.SYN1", "long",
+        "账本已结算大类", origin.ref, "USD",
+    )
+    ledger.record_fill(
+        settled_id,
+        Fill(
+            "ledger-open", (prior_cutoff - timedelta(hours=2)).isoformat(),
+            "buy", "10", "1000", "ledger-open-ref",
+        ),
+    )
+    round_id = ledger.record_fill(
+        settled_id,
+        Fill(
+            "ledger-close", (prior_cutoff - timedelta(hours=1)).isoformat(),
+            "sell", "10", "1200", "ledger-close-ref",
+        ),
+    )
+    ledger.settle(
+        round_id,
+        event_key="ledger-settle",
+        occurred_at=prior_cutoff.isoformat(),
+        receipt_ref="ledger-settle-ref",
+    )
+    with ledger._write() as db:
+        bind_held_exit_round(
+            db,
+            round_id,
+            {
+                "origin": {
+                    "attempt": "origin-attempt-1",
+                    "discipline": {
+                        "version": "v3.3",
+                        "release": RELEASE,
+                        "sha256": discipline_sha,
+                    },
+                },
+            },
+            "exit-attempt-1",
+            origin.ref,
+        )
+
+    manual_home = tmp_path / "manual-home"
+    manual_root = manual_home / ".local/share/trend-animals"
+    opened = manual_fixture.record(
+        manual_home,
+        manual_fixture.trade(
+            trade_day=DAY, group="手工期货大类", discipline="v3.3",
+        ),
+        now=(prior_cutoff - timedelta(hours=1)).isoformat(),
+    )
+    manual_fixture.record(
+        manual_home,
+        manual_fixture.trade(
+            action="close",
+            trade_day=day2,
+            round_id=opened["round_id"],
+        ),
+        now=(prior_cutoff + timedelta(minutes=5)).isoformat(),
+    )
+    manual_fixture.record(
+        manual_home,
+        {
+            "action": "result",
+            "round_id": opened["round_id"],
+            "outcome": "win",
+            "net_pnl": "10",
+            "return_base": "100",
+        },
+        now=(prior_cutoff + timedelta(minutes=6)).isoformat(),
+        message="这轮手工交易赢了，净利润 10，收益基数 100",
+    )
+    manual_src = manual_root / "manual-paper"
+    manual_dst = root / "manual-paper"
+    manual_dst.mkdir(mode=0o700, exist_ok=True)
+    for item in manual_src.iterdir():
+        target = manual_dst / item.name
+        target.write_bytes(item.read_bytes())
+        target.chmod(0o600)
+
+    edition = root / "reports/_evidence" / day3 / "v01"
+    edition.mkdir(mode=0o700, parents=True)
+    if board_mode == "unavailable":
+        board_proof = {
+            "mode": "fresh",
+            "report_date": day3,
+            "attempted": True,
+            "observed_at": (day3_cutoff - timedelta(minutes=2)).isoformat(),
+            "blocking_step": "official WeChat displayed a login prompt",
+            "board_api_calls": 0,
+            "visual_status": "unavailable",
+            "coverage": "unavailable",
+            "rows": [],
+        }
+        board_meta = {"scope": "金融资产", "coverage": "unavailable"}
+        board_version = None
+    else:
+        board_proof = {
+            "mode": "fresh",
+            "report_date": day3,
+            "attempted": True,
+            "app": "趋势动物Pro",
+            "page": "大类资产",
+            "group": "金融资产",
+            "head_evidence": "fixed-head",
+            "tail_seen": False,
+            "tail_evidence": None,
+            "page_timestamp": "08:31",
+            "observed_at": (day3_cutoff - timedelta(minutes=2)).isoformat(),
+            "header_count": 5,
+            "board_api_calls": 0,
+            "coverage": "partial",
+            "rows": [
+                {"name": "当期新增部分大类", "strength": "82", "row_date": day2},
+                {"name": "合成制造类", "strength": "87", "row_date": day2},
+            ],
+        }
+        board_meta = {"scope": "金融资产", "coverage": "partial"}
+        board_version = "08:31"
+
+    projection = {
+        "date": day3,
+        "revision": "v01",
+        "cutoff": day3_cutoff.isoformat(),
+        "board_date": None,
+        "board_version": board_version,
+        "collection": {},
+        "short": [],
+        "long": [],
+    }
+    board_file = private_input(edition, "board-acquisition.json", board_proof)
+    private_input(edition, "reader-projection.json", projection)
+    private_input(
+        edition,
+        "selection-draft.json",
+        {
+            "report_date": day3,
+            "revision": "v01",
+            "cutoff": day3_cutoff.isoformat(),
+            "source": {"commit": RELEASE},
+            "board": board_meta,
+            "sources": {"parent_board": board_file.name},
+            "source_sha256": {
+                "parent_board": hashlib.sha256(board_file.read_bytes()).hexdigest(),
+            },
+        },
+    )
+    fees = private_input(edition, "fees.json", {})
+    binding = prepare_report_evidence(root, day3, "v01", RELEASE)
+    reader = root / "reports" / f"{day3}.html"
+    reader.write_text(
+        '<section id="simulation"><h2>模拟盘持仓情况</h2>'
+        '<p class="positions-note">未接入</p></section>'
+        '<section id="kelly"><h2>当前凯利胜率</h2>'
+        '<p class="positions-note">未接入</p></section>',
+        encoding="utf-8",
+    )
+    reader.chmod(0o600)
+    private_input(
+        edition,
+        "report-verification.json",
+        binding
+        | {
+            "report_date": day3,
+            "revision": "v01",
+            "cutoff": day3_cutoff.isoformat(),
+            "source": {"commit": RELEASE},
+            "status": "reader_verified",
+            "report_sha256": hashlib.sha256(reader.read_bytes()).hexdigest(),
+            "fees_sha256": hashlib.sha256(fees.read_bytes()).hexdigest(),
+            "checks": dict.fromkeys(
+                ("template", "privacy", "allowlist", "evidence_consistency"),
+                True,
+            ),
+        },
+    )
+
+    html = render_kelly_capture(tmp_path, edition, f"decoupled-{board_mode}")
+    kelly = html.split('<section id="kelly"', 1)[1].split("</section>", 1)[0]
+    assert '<table class="kelly-stats">' in kelly
+    assert "未接入" not in kelly
+    assert re.findall(r'<th scope="col">([^<]+)</th>', kelly) == [
+        "资产大类", "确认轮次", "有效收益率样本数", "胜率", "平均收益率",
+        "盈亏比", "Kelly",
+    ]
+    groups = re.findall(r'<summary aria-controls="[^"]+">([^<]+)</summary>', kelly)
+    expected_prefix = ["合成制造类", "Verified board group", "Empty class"]
+    if board_mode == "partial":
+        expected_prefix.append("当期新增部分大类")
+    assert groups == [*expected_prefix, "手工期货大类", "账本已结算大类"]
+    assert "虚构样本科技（309987.SZ）" in kelly and "未结算" in kelly
+    rows = dict(re.findall(
+        r'<summary aria-controls="[^"]+">([^<]+)</summary></details></th>'
+        r'((?:<td>[^<]*</td>){6})',
+        kelly, re.S,
+    ))
+    assert re.findall(r"<td>([^<]+)</td>", rows["手工期货大类"]) == [
+        "1", "1", "100.00%", "10.00%", "—", "—",
+    ]
+
+    # Tampered bound board-acquisition.json still fails closed even with prior reports.
+    board_file.write_bytes(board_file.read_bytes() + b"\n")
+    tampered_report = frozen_report(root, day3, "v01", RELEASE)
+    tampered_kelly = report_kelly(root, edition, tampered_report, day3_cutoff)
+    assert tampered_kelly is None or "groups" not in tampered_kelly
+
+    # Completely empty store (no prior board, no current rows, no ledgers) keeps 未接入.
+    empty_home = tmp_path / f"empty-{board_mode}"
+    empty_root = empty_home / "store"
+    empty_edition = empty_root / "reports/_evidence/2040-03-02/v01"
+    empty_edition.mkdir(mode=0o700, parents=True)
+    empty_cutoff = datetime.fromisoformat("2040-03-02T08:30:00+08:00")
+    empty_board = private_input(
+        empty_edition,
+        "board-acquisition.json",
+        {
+            "mode": "fresh",
+            "report_date": "2040-03-02",
+            "attempted": True,
+            "observed_at": "2040-03-02T08:25:00+08:00",
+            "blocking_step": "official WeChat displayed a login prompt",
+            "board_api_calls": 0,
+            "coverage": "unavailable",
+            "rows": [],
+        },
+    )
+    private_input(
+        empty_edition,
+        "reader-projection.json",
+        {
+            "date": "2040-03-02",
+            "revision": "v01",
+            "cutoff": empty_cutoff.isoformat(),
+            "board_date": None,
+            "board_version": None,
+            "collection": {},
+            "short": [],
+            "long": [],
+        },
+    )
+    private_input(
+        empty_edition,
+        "selection-draft.json",
+        {
+            "report_date": "2040-03-02",
+            "revision": "v01",
+            "cutoff": empty_cutoff.isoformat(),
+            "source": {"commit": RELEASE},
+            "board": {"scope": "金融资产", "coverage": "unavailable"},
+            "sources": {"parent_board": empty_board.name},
+            "source_sha256": {
+                "parent_board": hashlib.sha256(empty_board.read_bytes()).hexdigest(),
+            },
+        },
+    )
+    empty_fees = private_input(empty_edition, "fees.json", {})
+    empty_binding = prepare_report_evidence(empty_root, "2040-03-02", "v01", RELEASE)
+    empty_reader = empty_root / "reports/2040-03-02.html"
+    empty_reader.parent.mkdir(mode=0o700, exist_ok=True)
+    empty_reader.write_text(
+        '<section id="kelly"><h2>当前凯利胜率</h2>'
+        '<p class="positions-note">未接入</p></section>',
+        encoding="utf-8",
+    )
+    empty_reader.chmod(0o600)
+    private_input(
+        empty_edition,
+        "report-verification.json",
+        empty_binding
+        | {
+            "report_date": "2040-03-02",
+            "revision": "v01",
+            "cutoff": empty_cutoff.isoformat(),
+            "source": {"commit": RELEASE},
+            "status": "reader_verified",
+            "report_sha256": hashlib.sha256(empty_reader.read_bytes()).hexdigest(),
+            "fees_sha256": hashlib.sha256(empty_fees.read_bytes()).hexdigest(),
+            "checks": dict.fromkeys(
+                ("template", "privacy", "allowlist", "evidence_consistency"),
+                True,
+            ),
+        },
+    )
+    empty_html = render_kelly_capture(tmp_path, empty_edition, f"empty-{board_mode}")
+    empty_kelly = empty_html.split('<section id="kelly"', 1)[1].split(
+        "</section>", 1,
+    )[0]
+    assert '<table class="kelly-stats">' not in empty_kelly
+    assert "未接入" in empty_kelly
+
+
+@pytest.mark.parametrize("shape", ["direct-api-calls", "partial-with-fallback"])
+def test_kelly_renders_with_authorized_board_api_fallback(
+    tmp_path, monkeypatch, shape,
+):
+    from datetime import datetime
+
+    from test_held_exit import later_edition
+
+    home = tmp_path / shape
+    root = home / "store"
+    monkeypatch.setenv("HOME", str(home))
+    report_day, release = "2040-02-02", "4" * 40
+    cutoff = datetime.fromisoformat(f"{report_day}T08:30:00+08:00")
+    observed = datetime.fromisoformat(f"{report_day}T08:00:00+08:00")
+    proof = visual_kelly_board(report_day, observed, "2040-02-01")
+    if shape == "direct-api-calls":
+        proof["board_api_calls"] = 1
+        expected_groups = ["Verified board group", "Unrelated class"]
+    else:
+        proof.update(
+            coverage="partial",
+            tail_seen=False,
+            tail_evidence=None,
+            board_api_calls=1,
+            rows=[{
+                "name": "Verified board group",
+                "strength": 55,
+                "row_date": "2040-02-01",
+            }],
+            fallback={
+                "state": "verified",
+                "group": "金融资产",
+                "version": proof["page_timestamp"],
+                "source": "private/official-board-response.json",
+                "authorization": "private/confirmed-free",
+                "observed_at": "2040-02-02T08:05:00+08:00",
+                "rows": [
+                    {"name": "API补缺大类", "strength": "85", "row_date": "2040-02-01"},
+                ],
+            },
+        )
+        expected_groups = ["Verified board group", "API补缺大类"]
+
+    projection, _, _ = later_edition(
+        home, root, cutoff, release, "v3.3", board_proof=proof,
+    )
+    html = render_kelly_capture(tmp_path, projection.parent, f"api-fallback-{shape}")
+    kelly = html.split('<section id="kelly"', 1)[1].split("</section>", 1)[0]
+    assert '<table class="kelly-stats">' in kelly
+    assert "未接入" not in kelly
+    assert re.findall(r'<summary aria-controls="[^"]+">([^<]+)</summary>', kelly) == (
+        expected_groups
+    )
+
+
+def test_yellow_cards_retain_verified_metrics_without_watch_or_open_eligibility(
+    tmp_path,
+):
+    from copy import deepcopy
+    from datetime import date
+
+    from test_hourly_collection import control
+
+    from trend_v3 import paper_evidence
+
+    def make_card(
+        code, name, market, data_date, strength, local_strength,
+        *, trend="热", events=None, watch_eligible=True,
+    ):
+        return {
+            "code": code,
+            "name": name,
+            "market": market,
+            "instrument_type": "spot" if market == "CRYPTO" else "ETF",
+            "instrument_id": code.lower(),
+            "data_date": data_date,
+            "direct_verified": True,
+            "platform_match_verified": True,
+            "watch_eligible": watch_eligible,
+            "trend": trend,
+            "strength": strength,
+            "local_strength": local_strength,
+            "signal_events": ["温转热"] if events is None else events,
+        }
+
+    fresh_card = make_card(
+        "FRESH", "当期最新乙", "US", "2026-11-20", "40", "35",
+        trend="温", events=[], watch_eligible=False,
+    )
+    no_calendar_card = make_card(
+        "NOCAL", "缺日历甲", "JP", "2026-11-20", "95", "88",
+        trend="热", events=["温转热"], watch_eligible=True,
+    )
+    stale_card = make_card(
+        "STALE", "滞后一日丙", "CRYPTO", "2026-11-21", "92", "85",
+        trend="热", events=["温转热"], watch_eligible=True,
+    )
+    withdrawn_card = make_card(
+        "WDRN", "撤回字段丁", "CRYPTO", "2026-11-21", "96", "89",
+        trend="热", events=["温转热"], watch_eligible=True,
+    )
+    conflict_card = make_card(
+        "CONF", "冲突字段戊", "CRYPTO", "2026-11-21", "97", "90",
+        trend="热", events=["温转热"], watch_eligible=True,
+    )
+    future_card = make_card(
+        "FUTR", "未来日期己", "CRYPTO", "2026-11-23", "99", "99",
+        trend="热", events=["温转热"], watch_eligible=True,
+    )
+
+    cards_list = [
+        no_calendar_card,
+        stale_card,
+        fresh_card,
+        withdrawn_card,
+        conflict_card,
+        future_card,
+    ]
+    report = freshness_report()
+    group = report["long"][0]
+    group["direct"] = cards_list
+    group["searchable"] = []
+    group["related"] = []
+    group["coverage"] = {
+        "state": "complete",
+        "instrument_ids": [c["instrument_id"] for c in cards_list],
+    }
+    report["collection"]["targets"]["JP"] = None
+    report["collection"]["evidence"] = {
+        k: v
+        for k, v in report["collection"]["evidence"].items()
+        if not k.startswith("/long/0/searchable/")
+    }
+    report["collection"]["evidence"]["/long/0/coverage"]["value"] = deepcopy(
+        group["coverage"]
+    )
+    report["collection"]["worklist"] = [
+        item
+        for item in report["collection"]["worklist"]
+        if not item["path"].startswith("/long/0/searchable/")
+    ]
+    for idx, asset in enumerate(cards_list):
+        for field in ("trend", "strength", "local_strength", "signal_events"):
+            path = f"/long/0/direct/{idx}/{field}"
+            report["collection"]["worklist"].append({
+                "path": path,
+                "label": asset["code"] + " " + field,
+                "market": asset["market"],
+                "target_date": report["collection"]["targets"].get(asset["market"]),
+            })
+            proof = {
+                "state": "verified",
+                "data_date": asset["data_date"],
+                "version": "fixture-v1",
+                "identity": asset["instrument_id"],
+                "market": asset["market"],
+                "instrument_type": asset["instrument_type"],
+                "source": "fixture-wechat-frame",
+                "value": asset[field],
+            }
+            if asset["code"] == "WDRN" and field in ("strength", "signal_events"):
+                proof["state"] = "withdrawn"
+            if asset["code"] == "CONF" and field == "strength":
+                proof["identity"] = "other-id"
+            if asset["code"] == "CONF" and field == "trend":
+                proof["value"] = "凉"
+            report["collection"]["evidence"][path] = proof
+
+    api = control()
+    projected, _ = api.dated_projection(report)
+    projected_by_code = {a["code"]: a for a in projected["long"][0]["direct"]}
+    assert projected_by_code["NOCAL"]["watch_eligible"] is False
+    assert projected_by_code["STALE"]["watch_eligible"] is False
+    assert not api.assess(report)["complete"]
+
+    html = render(tmp_path, report, "yellow-retain")
+    assert "数据收集中" in html and "数据已完备" not in html
+    rendered = reader_cards(html)
+
+    # (a) Missing calendar target: yellow card retains verified metrics, no watch tag.
+    nocal = rendered["NOCAL"]
+    assert 'class="reader-surface waiting"' in nocal
+    assert "日期待核" in nocal and "本期最新" not in nocal
+    assert "行情截至 2026-11-20" in nocal
+    assert "<dt>当前趋势</dt><dd>热</dd>" in nocal
+    assert "<dt>全局强度</dt><dd>95 / 100</dd>" in nocal
+    assert "<dt>同品种强度</dt><dd>88 / 100</dd>" in nocal
+    assert '<dd class="reader-event">温转热</dd>' in nocal
+    assert "应建观察仓" not in nocal
+
+    # (b) One-day stale card: yellow card retains verified metrics, no watch marker.
+    stale = rendered["STALE"]
+    assert 'class="reader-surface waiting"' in stale
+    assert "待更新 · 等 2026-11-22" in stale and "本期最新" not in stale
+    assert "行情截至 2026-11-21（历史数据）" in stale
+    assert "<dt>当前趋势</dt><dd>热</dd>" in stale
+    assert "<dt>全局强度</dt><dd>92 / 100</dd>" in stale
+    assert "<dt>同品种强度</dt><dd>85 / 100</dd>" in stale
+    assert '<dd class="reader-event">温转热</dd>' in stale
+    assert "应建观察仓" not in stale
+
+    # Fresh valid-strength card must rank ahead of retained yellow cards.
+    long_block = html.split('id="long"', 1)[1].split("</section>", 1)[0]
+    order = re.findall(r'<h4 class="reader-name">(\S+)', long_block)
+    assert order.index("FRESH") < order.index("NOCAL")
+    assert order.index("FRESH") < order.index("STALE")
+    assert order.index("NOCAL") < order.index("STALE")
+    assert order.index("STALE") < order.index("FUTR")
+
+    # Negative guards: withdrawn, conflict, and future cards remain strictly masked.
+    wdrn = rendered["WDRN"]
+    assert "<dt>全局强度</dt><dd>待核</dd>" in wdrn
+    assert '<dd class="reader-event">待查</dd>' in wdrn
+    assert "96 / 100" not in wdrn and "应建观察仓" not in wdrn
+
+    conf = rendered["CONF"]
+    assert "<dt>全局强度</dt><dd>待核</dd>" in conf
+    assert "<dt>当前趋势</dt><dd>待核</dd>" in conf
+    assert "97 / 100" not in conf and "应建观察仓" not in conf
+
+    futr = rendered["FUTR"]
+    assert 'class="reader-surface waiting"' in futr
+    assert "<dt>当前趋势</dt><dd>待核</dd>" in futr
+    assert "<dt>全局强度</dt><dd>待核</dd>" in futr
+    assert "<dt>同品种强度</dt><dd>待核</dd>" in futr
+    assert '<dd class="reader-event">待查</dd>' in futr
+    assert "99 / 100" not in futr and "温转热" not in futr and "应建观察仓" not in futr
+
+    # Paper trading candidate eligibility stays strictly fail-closed on raw input.
+    for idx, code in ((0, "NOCAL"), (1, "STALE")):
+        raw_asset = report["long"][0]["direct"][idx]
+        assert raw_asset["code"] == code
+        candidate, reason = paper_evidence.read_candidate(
+            raw_asset,
+            report["long"][0],
+            f"/long/0/direct/{idx}",
+            "long",
+            date.fromisoformat(report["date"]),
+            report["collection"],
+            report["collection"]["evidence"],
+            {"gaps": {}, "instruments": {}, "board_version": report["board_version"]},
+        )
+        assert candidate is None and reason == "data_date_unverified"
+

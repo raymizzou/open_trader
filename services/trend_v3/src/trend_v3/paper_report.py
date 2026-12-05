@@ -44,9 +44,14 @@ _KELLY_LABEL = re.compile(r'<dt\b[^>]*>\s*模拟盘\s*</dt>', re.I)
 _KELLY_HEADING = re.compile(r'\s*<h2\b[^<>]*>[^<>]+</h2>')
 KELLY_PRESENTATION = "kelly-table-v5"
 MANUAL_PRESENTATION = "kelly-table-v6"
+DECOUPLED_PRESENTATION = "kelly-table-v7"
+_MODERN_PRESENTATIONS = (
+    KELLY_PRESENTATION, MANUAL_PRESENTATION, DECOUPLED_PRESENTATION,
+)
 _KELLY_TABLE_VERSIONS = {
     "kelly-table-v1": 1, "kelly-table-v2": 2, "kelly-table-v3": 3,
     "kelly-table-v4": 4, KELLY_PRESENTATION: 5, MANUAL_PRESENTATION: 5,
+    DECOUPLED_PRESENTATION: 5,
 }
 
 
@@ -320,7 +325,7 @@ def display_bytes(
             + "\n"
             + simulation_section(
                 paper, report_day, revision, favorite_heat,
-                modern=presentation in (KELLY_PRESENTATION, MANUAL_PRESENTATION),
+                modern=presentation in _MODERN_PRESENTATIONS,
             )
             + "\n      "
             + match[2],
@@ -349,13 +354,24 @@ def display_bytes(
     return result.encode("utf-8")
 
 
-def stored_status(root, report_day, now, info=None, *, selection=None, completed=True):
+def stored_status(
+    root,
+    report_day,
+    now,
+    info=None,
+    *,
+    selection=None,
+    completed=True,
+    standalone_holdings=False,
+    revision=None,
+):
     from .kelly_paper_source import has_position_history, read_execution
     from .paper_entry import PaperEntry
     from .paper_exit import public_exits
     from .paper_store import project_holdings, retained_holdings
 
     exits = public_exits((selection or {}).get("held_exits", {}).get("rows", []))
+    target_revision = info["revision"] if info is not None else revision
 
     def project_completed(status, execution=None):
         if status is None or not completed or selection is None:
@@ -371,27 +387,45 @@ def stored_status(root, report_day, now, info=None, *, selection=None, completed
         return status
 
     def frozen_status(execution=None):
-        if not exits:
+        if target_revision is None:
             return None
-        revision = info["revision"]
-        return {
-            "schema": "trend-v3-paper-entry.v1",
-            "date": report_day, "report_version": revision,
-            "results": [], "skipped": [], "held_exits": exits,
-            "holdings": (
-                retained_holdings(root, report_day, revision, now)
-                if execution is None else project_holdings(
-                    execution[0].execute("SELECT * FROM position_history"),
-                    report_day, revision, now,
+        if execution is None:
+            holdings = retained_holdings(root, report_day, target_revision, now)
+        else:
+            store, schema = execution
+            holdings = (
+                project_holdings(
+                    store.execute("SELECT * FROM position_history"),
+                    report_day, target_revision, now,
                 )
-            ),
+                if has_position_history(schema)
+                else None
+            )
+        has_nonzero = bool(
+            holdings
+            and any(decimal(row.get("quantity")) for row in holdings["positions"])
+        )
+        if not exits and not (standalone_holdings and has_nonzero):
+            return None
+        status = {
+            "schema": "trend-v3-paper-entry.v1",
+            "date": report_day,
+            "report_version": target_revision,
+            "results": [],
+            "skipped": [],
+            "holdings": holdings,
         }
+        if exits:
+            status["held_exits"] = exits
+        return status
 
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
     if not database.exists():
         return project_completed(frozen_status())
     with read_execution(database) as execution:
         store, schema = execution
+        if info is None and target_revision is not None:
+            return project_completed(frozen_status(execution), execution)
         row = store.execute(
             "SELECT body FROM plans JOIN current_plan ON plans.id=current_plan.id "
             "WHERE current_plan.report_day=?",
@@ -821,20 +855,23 @@ def verified_display(root, info, *, manifest=None):
         raise ValueError("daily display source binding does not match")
     as_of = instant(manifest["as_of"])
     source = frozen_report(root, report_day, revision, info["source"]["commit"])
-    paper = stored_status(
-        root, report_day, as_of, info, selection=source.selection,
-        completed=manifest.get("presentation") in (
-            KELLY_PRESENTATION, MANUAL_PRESENTATION,
-        ),
-    )
     with_kelly = manifest.get("kelly") is True
     presentation = manifest.get("presentation")
     if presentation is not None and (
         not isinstance(presentation, str) or presentation not in _KELLY_TABLE_VERSIONS
     ):
         raise ValueError("daily display presentation is unavailable")
+    is_decoupled = presentation == DECOUPLED_PRESENTATION
+    paper = stored_status(
+        root, report_day, as_of, info, selection=source.selection,
+        completed=presentation in _MODERN_PRESENTATIONS,
+        standalone_holdings=is_decoupled,
+    )
     snapshot = None
-    if presentation == MANUAL_PRESENTATION:
+    if presentation == MANUAL_PRESENTATION or (
+        is_decoupled
+        and ("manual_snapshot" in manifest or "manual_events" in manifest)
+    ):
         snapshot = _verify_manual_snapshot(root, report_day, as_of, manifest)
         paper = manual_paper(paper, snapshot, report_day, revision)
     kelly = None
@@ -845,6 +882,7 @@ def verified_display(root, info, *, manifest=None):
             root, evidence, source, as_of,
             gross=_KELLY_TABLE_VERSIONS.get(presentation, 0) >= 4,
             manual=snapshot,
+            allow_fallback=is_decoupled,
         )
     if paper is None and not with_kelly and presentation is None:
         raise ValueError("daily display state does not match")
@@ -883,14 +921,17 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
             *latest_report(root, report_day, release, source_only=True)
         )
         info = source.info
-        paper = stored_status(root, report_day, now, info, selection=source.selection)
-        presentation = (
-            MANUAL_PRESENTATION if snapshot is not None else KELLY_PRESENTATION
+        paper = stored_status(
+            root, report_day, now, info, selection=source.selection,
+            standalone_holdings=True,
         )
+        presentation = DECOUPLED_PRESENTATION
         paper = manual_paper(paper, snapshot, report_day, info["revision"])
         reader = root / "reports" / f"{report_day}.html"
         evidence = root / "reports/_evidence" / report_day / info["revision"]
-        kelly = report_kelly(root, evidence, source, now, manual=snapshot)
+        kelly = report_kelly(
+            root, evidence, source, now, manual=snapshot, allow_fallback=True,
+        )
         original_path = evidence / "reader-original.html"
         previous = None
         try:
@@ -944,6 +985,7 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
                     stored_status(
                         root, report_day, evaluated_at, info,
                         selection=source.selection,
+                        standalone_holdings=True,
                     ),
                     previous.get("manual_snapshot"),
                     report_day, info["revision"],

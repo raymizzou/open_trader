@@ -112,7 +112,12 @@ describes the private journal shared with the official daily report.
   direction panels when evidence is missing. Remove the live navigation link,
   holdings block and Kelly placeholder from the reader. Match the accepted
   full-width seven-column Kelly table for simulation. Show every class from the
-  edition's complete verified financial-assets board. The class in the first
+  edition's complete verified financial-assets board. When the current board is
+  partial, unavailable, or uses authorized API fallback (`board_api_calls > 0`),
+  preserve the Kelly table by taking the stable deduplicated union of the latest
+  authenticated formal report's complete board, current verified board rows, and
+  classes attributed in local simulation/Kelly/manual ledgers (keeping latest
+  complete-board order first, then deterministic additions). The class in the first
   cell opens directly and starts closed. Keep verified open trades with their
   original date and revision. Compute metrics by class through the authenticated display instant. Verified
   flat stock-long rounds use gross cumulative fills before fees; other samples
@@ -123,14 +128,24 @@ describes the private journal shared with the official daily report.
   distinct populations and older disciplines separate. Completed original rounds
   remain closed across frozen/current-plan revisions after identity and as-of flat
   verification. Historical authenticated displays retain their original version. Use `—` for
-  unavailable metrics and `未接入` when the board lacks complete verification.
-  The simulation section also retains that placeholder for old reports and
-  reports without verified paper-entry status. The official scheduled tab can
+  unavailable metrics and `未接入` only when neither current/prior verified boards
+  nor local ledgers provide any class.
+  When the current revision has no same-version paper plan yet, formal private
+  rendering (`render_report.py --report-revision`) and host `refresh_report()`
+  project retained attributed nonzero holdings and completed exits read-only from
+  `state.sqlite3` merged with `manual-paper/trades.sqlite3` as of cutoff/refresh,
+  with zero OpenD calls; old/standalone reports without verified status retain
+  `未接入`. The official scheduled tab can
   display the current redacted output of the same-version
   [paper-entry skill](.agents/skills/trend-v3-paper-entry/SKILL.md).
   Use whole-card green only when the actual quote day matches the applicable
   market target validated by original-report-day calendar evidence. Stale,
-  missing, invalid, future or contradictory dates use yellow. Show one actual
+  missing, invalid, future or contradictory dates use yellow. Cards that are
+  yellow solely because the market target calendar is missing or `actual < target`
+  retain verified trend, strengths, and special signals bound to that actual quote
+  day, while forcing `watch_eligible=false`, excluding paper opening eligibility,
+  and sorting after current valid-strength cards; withdrawn, conflicting, future,
+  invalid, or calendar-contradictory fields remain masked as `待核`/`待查`. Show one actual
   quote date per card; show the target only for a known stale date. Green is a
   quote-date conclusion, independent of signals, watch eligibility and report
   completion. Never infer a target from wall-clock or fetch time. Keep field
