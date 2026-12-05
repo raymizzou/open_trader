@@ -46,9 +46,10 @@ for the effective `priority` tier. If Codex shows an `Update available` popup,
 inspect it with `hc read`, dismiss it cleanly, and verify readiness before
 sending the brief. Collect the worker's explicit ACK of the batch ID, worktree,
 scope and exclusions before edits. A 180-second `hc wait` return of `still running`
-means the work is in progress. Re-wait in a separate call within the existing
-check cadence. Assess a stall after ten continuous minutes without actual
-reads, edits or tool execution under the recovery procedure below.
+is a bounded wait check-in. Re-wait in a separate call under the existing check
+cadence. Use actual reads, edits or tool execution to record progress. Assess a
+stall after ten continuous minutes without that evidence under the recovery
+procedure below.
 
 After first publication, Main automatically dispatches the independent read-only
 Astra reviewer in the same tab. The author and reviewer are different agents.

@@ -180,8 +180,10 @@ Use `gpt-6.2-sol`, `high` reasoning and `service_tier="fast"` (readback
 `priority`). Main verifies the launch and the worker's explicit brief ACK
 before editing starts. The worker owns TDD and implements the full assigned
 batch in the isolated worktree with read-only Git access. Reuse the worker for
-in-scope repairs to the same target. Main owns verification, acceptance, all
-Git writes and external PR delivery.
+in-scope repairs to the same target.
+Main reads the actual code, tests and diff, verifies the evidence, and assigns
+in-scope corrections. Main owns verification, acceptance, all Git writes and
+external PR delivery.
 
 For test scope, clock isolation and efficient coverage, follow the
 [test design and stability guide](../../docs/operations/agent-verification.md#test-design-and-stability).
