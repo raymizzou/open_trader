@@ -2567,3 +2567,31 @@ def test_gross_round_once_across_reports_and_fee_import(
     assert cohort["metrics"] == expected
     with closing(sqlite3.connect(root / "kelly-paper/paper-kelly.sqlite")) as db:
         assert db.execute("SELECT net_pnl FROM rounds").fetchall() == [("-143",)]
+
+
+def test_standalone_completed_exit_displays_without_selection_held_exits(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    # P2-9: A verified same-day completed stock exit (with zero remaining open
+    # positions and no held_exits rows in the new revision's selection) must still
+    # surface in standalone_holdings status.
+    root, settled_at = settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host)
+    closed_day = settled_at.astimezone(
+        __import__("trend_v3.paper_evidence", fromlist=["TAIPEI"]).TAIPEI
+    ).date().isoformat()
+    status = paper_report.stored_status(
+        root,
+        closed_day,
+        settled_at,
+        selection={"report_date": closed_day, "cutoff": settled_at.isoformat()},
+        standalone_holdings=True,
+        revision="v09",
+    )
+    assert status is not None
+    exits = status.get("held_exits", [])
+    assert len(exits) == 1
+    assert exits[0]["code"] == "US.ABC"
+    assert exits[0]["state"] == "filled"
+    assert exits[0]["closed_at"] == closed_day
+    assert exits[0]["filled"] == 100
+    assert exits[0]["remaining"] == 0

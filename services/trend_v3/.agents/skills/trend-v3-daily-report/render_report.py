@@ -432,8 +432,12 @@ def render(
         and isinstance(paper.get("results"), list)
         and isinstance(paper.get("skipped"), list)
     )
-    if not matching_paper and paper_status is not None:
-        paper = paper_status
+    if not matching_paper:
+        paper = (
+            paper_status
+            if paper_status is not None
+            else (kelly or {}).get("standalone_paper")
+        )
     if (snapshot := (kelly or {}).get("manual_snapshot")) is not None:
         from trend_v3.paper_report import manual_paper
 
@@ -526,6 +530,7 @@ def render_input(args, raw):
     kelly = None
     paper_status = None
     input_digest = sha256(raw).hexdigest()
+    sealed = False
     if args.verified_reader or (
         args.report_revision and args.input.name == "reader-projection.json"
     ):
@@ -541,10 +546,13 @@ def render_input(args, raw):
         )
         if args.verified_reader:
             return offline_verified_reader(*evidence)
-        kelly, paper_status = offline_render_context(*evidence)
+        ver_path = args.input.absolute().parent / "report-verification.json"
+        sealed = os.path.lexists(ver_path)
+        if sealed:
+            kelly, paper_status = offline_render_context(*evidence)
     report = load_report(args.input, parse_float=Decimal, raw=raw)
     if (
-        kelly is None and paper_status is None and args.report_revision
+        not sealed and args.report_revision
         and args.input.name == "reader-projection.json"
     ):
         import sqlite3
@@ -553,6 +561,7 @@ def render_input(args, raw):
         from trend_v3.kelly_report import report_kelly
         from trend_v3.manual_trade import home_root
         from trend_v3.paper_authority import (
+            HEX_SHA,
             REVISION,
             check_selection_identity,
             private_bytes,
@@ -581,7 +590,11 @@ def render_input(args, raw):
                     sel_bytes = private_bytes(sel_path)
                     cand_sel = strict_json(sel_bytes)
                     release = (cand_sel.get("source") or {}).get("commit")
-                    if isinstance(release, str):
+                    if (
+                        isinstance(release, str)
+                        and HEX_SHA.fullmatch(release)
+                        and cand_sel.get("cutoff") == report.get("cutoff")
+                    ):
                         check_selection_identity(
                             cand_sel,
                             raw_projection,
@@ -594,8 +607,8 @@ def render_input(args, raw):
                         sel_digest = sha256(sel_bytes).hexdigest()
                 except (OSError, ValueError, KeyError, TypeError):
                     selection = None
-            snapshot = manual_snapshot(root, report["date"], cutoff)
             if selection is not None:
+                snapshot = manual_snapshot(root, report["date"], cutoff)
                 pre_info = {
                     "report_date": report["date"],
                     "revision": args.report_revision,
@@ -603,6 +616,7 @@ def render_input(args, raw):
                     "source": selection["source"],
                     "projection_sha256": input_digest,
                     "selection_sha256": sel_digest,
+                    "report_sha256": None,
                 }
                 try:
                     kelly = report_kelly(
@@ -611,22 +625,23 @@ def render_input(args, raw):
                         FrozenReport(raw_projection, selection, pre_info),
                         cutoff,
                         manual=snapshot,
+                        standalone=None,
                     )
                 except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                     kelly = None
-            if kelly is None and snapshot is not None:
-                kelly = {"manual_snapshot": snapshot}
-            try:
-                paper_status = stored_status(
-                    root,
-                    report["date"],
-                    cutoff,
-                    selection=selection,
-                    standalone_holdings=True,
-                    revision=args.report_revision,
-                )
-            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
-                paper_status = None
+                if kelly is None and snapshot is not None:
+                    kelly = {"manual_snapshot": snapshot}
+                try:
+                    paper_status = stored_status(
+                        root,
+                        report["date"],
+                        cutoff,
+                        selection=selection,
+                        standalone_holdings=True,
+                        revision=args.report_revision,
+                    )
+                except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                    paper_status = None
     return render(
         report, TEMPLATE_PATH.read_text(encoding="utf-8"),
         report_revision=args.report_revision,

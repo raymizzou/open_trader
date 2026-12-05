@@ -817,13 +817,33 @@ def dated_projection(report):
                         except ValueError:
                             target = None
                             target_contradictory = True
-                    if (
-                        not target_contradictory
-                        and target is None
-                        and market in collection.get("target_evidence", {})
-                        and collection["target_evidence"][market] is not None
-                    ):
-                        target_contradictory = True
+                    if not target_contradictory and target is None:
+                        proof = collection.get("target_evidence", {}).get(market)
+                        if proof is not None:
+                            sessions = (
+                                proof.get("sessions", [])
+                                if isinstance(proof, dict)
+                                else None
+                            )
+                            coherent_undercovered = (
+                                isinstance(proof, dict)
+                                and proof.get("state") == "verified"
+                                and proof.get("report_date") == report["date"]
+                                and proof.get("basis_date") == basis
+                                and isinstance(proof.get("source"), str)
+                                and bool(proof["source"].strip())
+                                and isinstance(sessions, list)
+                                and all(
+                                    valid_date(value) == value and value <= basis
+                                    for value in sessions
+                                )
+                                and target_dates(report["date"], {market: proof}).get(
+                                    market
+                                )
+                                is None
+                            )
+                            if not coherent_undercovered:
+                                target_contradictory = True
                     card_current = bool(actual and target and actual == target)
                     asset["_card_current"] = card_current
                     card_retainable = bool(
