@@ -46,14 +46,7 @@ KELLY_PRESENTATION = "kelly-table-v5"
 MANUAL_PRESENTATION = "kelly-table-v6"
 DECOUPLED_PRESENTATION = "kelly-table-v7"
 DECOUPLED_MANUAL_PRESENTATION = "kelly-table-v8"
-# A v7 refresh can render the same HTML as a genuine historical v5 display.
-# Give newly bound v7 bytes their own digest without changing the visible report.
-_AUTO_DISPLAY_MARKER = b"<!-- paper-display: kelly-table-v7 -->"
-_PAPER_SECTION_END = re.compile(
-    rb'(<section id="(?:simulation|kelly)"(?=[\s>])[^<>]*>'
-    rb'(?:(?!</?section\b).)*)(</section>)',
-    re.S,
-)
+_MANUAL_DISPLAY_MARKER = "<!-- paper-display: kelly-table-v8 -->"
 _DECOUPLED_PRESENTATIONS = (
     DECOUPLED_PRESENTATION, DECOUPLED_MANUAL_PRESENTATION,
 )
@@ -366,66 +359,15 @@ def display_bytes(
             + render_legacy_kelly(kelly, report_day, revision)
             + result[slot.end():]
         )
+    if presentation == DECOUPLED_MANUAL_PRESENTATION:
+        # Bind the manual proof requirement to the digest even when the visible
+        # display is identical to an older presentation.
+        head, closing_body, tail = result.rpartition("</body>")
+        if closing_body:
+            result = head + _MANUAL_DISPLAY_MARKER + closing_body + tail
+        else:
+            result += _MANUAL_DISPLAY_MARKER
     return result.encode("utf-8")
-
-
-def _display_binding(root, manifest):
-    identity = {key: manifest[key] for key in (
-        "report_date", "revision", "source_sha256", "display_sha256",
-    )}
-    digest = sha256(encode(list(identity.values())).encode()).hexdigest()
-    path = root / "reports/_evidence/.paper-entry/display-bindings" / (digest + ".json")
-    return path, identity
-
-
-def _bound_auto_display(original, output):
-    if output == original:
-        return output
-    return _PAPER_SECTION_END.sub(
-        lambda match: match[1] + _AUTO_DISPLAY_MARKER + match[2], output, count=1,
-    )
-
-
-def _read_display_binding(path, identity):
-    try:
-        require_private_dir(path.parent)
-        require_private_dir(path.parent.parent)
-        binding = read_json(path)
-    except FileNotFoundError:
-        return None
-    if (
-        any(binding.get(key) != value for key, value in identity.items())
-        or binding.get("presentation") not in _DECOUPLED_PRESENTATIONS
-        or type(binding.get("manual_required")) is not bool
-        or binding["manual_required"]
-        != (binding["presentation"] == DECOUPLED_MANUAL_PRESENTATION)
-    ):
-        raise ValueError("daily display obligation binding does not match")
-    return binding
-
-
-def _retain_display_binding(root, manifest, *, manual_required):
-    path, identity = _display_binding(root, manifest)
-    binding = identity | {
-        "presentation": manifest["presentation"], "manual_required": manual_required,
-    }
-    prior = _read_display_binding(path, identity)
-    if prior == binding:
-        return
-    # An identical display may acquire a manual obligation without changing its
-    # bytes. Preserve that obligation if a later refresh loses the manual source.
-    if prior is not None and prior["manual_required"]:
-        raise ValueError("daily display obligation binding does not match")
-    require_private_dir(path.parent.parent)
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    require_private_dir(path.parent)
-    atomic_private(path, encode(binding).encode())
-    for directory in (path.parent, path.parent.parent):
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
 
 
 def stored_status(
@@ -1107,9 +1049,6 @@ def verified_display(root, info, *, manifest=None):
     ):
         raise ValueError("daily display presentation is unavailable")
     is_decoupled = presentation in _DECOUPLED_PRESENTATIONS
-    binding = _read_display_binding(*_display_binding(root, manifest))
-    if binding is not None and presentation != binding["presentation"]:
-        raise ValueError("daily display obligation binding does not match")
     paper = stored_status(
         root, report_day, as_of, info, selection=source.selection,
         completed=presentation in _MODERN_PRESENTATIONS,
@@ -1146,8 +1085,6 @@ def verified_display(root, info, *, manifest=None):
         favorite_heat=read_favorite_display(evidence, info),
         with_kelly=with_kelly, kelly=kelly, presentation=presentation,
     )
-    if binding is not None and presentation == DECOUPLED_PRESENTATION:
-        expected = _bound_auto_display(original, expected)
     if presentation in _KELLY_TABLE_VERSIONS and with_kelly != (
         b'<table class="kelly-stats">' in expected
     ):
@@ -1212,8 +1149,6 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
         )
         if paper is None and output == original and previous is None:
             return None
-        if presentation == DECOUPLED_PRESENTATION:
-            output = _bound_auto_display(original, output)
         if not archived:
             with NamedTemporaryFile(dir=evidence, prefix=".original-") as stream:
                 stream.write(original)
@@ -1263,7 +1198,6 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
             pass
         if unchanged:
             manifest = previous
-        _retain_display_binding(root, manifest, manual_required=snapshot is not None)
         if not unchanged:
             atomic_private(evidence / "paper-display.json", encode(manifest).encode())
             atomic_private(reader, output)

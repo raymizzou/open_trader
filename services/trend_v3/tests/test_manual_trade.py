@@ -1306,6 +1306,148 @@ def test_closed_manual_round_still_binds_next_day_display(tmp_path):
     ]
 
 
+def frozen_legacy_manual_reader(home):
+    record(home, trade(), now=D + "T08:40:00+08:00")
+    path, info, cutoff = frozen_input(home, D)
+    original = (
+        '<section id="simulation"><h2>模拟盘持仓情况</h2><p>未接入</p></section>'
+        '<section id="kelly"><h2>当前凯利胜率</h2>'
+        '<p class="positions-note">未接入</p></section>'
+        '<!-- paper-display: kelly-table-v8 -->'
+    ).encode()
+    reader = rooted(home) / "reports" / f"{D}.html"
+    for artifact in (reader, path.parent / "reader-original.html"):
+        artifact.write_bytes(original)
+        artifact.chmod(0o600)
+    info["report_sha256"] = hashlib.sha256(original).hexdigest()
+    private_json(path.parent / "report-verification.json", info)
+    private_json(
+        path.parent.parent / "latest-revision.json",
+        {"report_date": D, "revision": "v01"},
+    )
+    return path, reader, info, cutoff
+
+
+def assert_manual_display_downgrades_rejected(root, info, manifest, *times):
+    import pytest
+
+    from trend_v3.paper_report import verified_display
+
+    stripped = dict(manifest)
+    del stripped["manual_snapshot"], stripped["manual_events"]
+    presentations = (None, *(f"kelly-table-v{version}" for version in range(1, 8)))
+    for as_of in times:
+        for presentation in presentations:
+            downgraded = stripped | {
+                "presentation": presentation, "as_of": as_of.isoformat(),
+            }
+            with pytest.raises(ValueError):
+                verified_display(root, info, manifest=downgraded)
+
+
+def test_legacy_manual_display_survives_v8_refresh(tmp_path):
+    from trend_v3.paper_report import manual_snapshot, refresh_report, verified_display
+
+    home = tmp_path / "home"
+    path, reader, info, cutoff = frozen_legacy_manual_reader(home)
+    root = rooted(home)
+    legacy_at = cutoff + timedelta(minutes=5)
+    snapshot = manual_snapshot(root, D, legacy_at)
+    # Captured from c55de86c refresh_report() for this frozen reader and fill.
+    legacy_digest = "260a48a907d405a3430d71dd6e5b482fb2246a719727a7403afa4bbd34ed0b9c"
+    legacy = {
+        "report_date": D,
+        "revision": "v01",
+        "source": info["source"],
+        "source_sha256": info["report_sha256"],
+        "display_sha256": legacy_digest,
+        "as_of": legacy_at.isoformat(),
+        "presentation": "kelly-table-v6",
+        "manual_events": snapshot["event_ids"],
+        "manual_snapshot": snapshot,
+        "kelly": True,
+    }
+    old_bytes = verified_display(root, info, manifest=legacy)
+    assert "CN.EX2703" in old_bytes.decode() and "1 手</td>" in old_bytes.decode()
+    reader.write_bytes(old_bytes)
+    manifest_path = private_json(path.parent / "paper-display.json", legacy)
+
+    refreshed_at = legacy_at + timedelta(minutes=1)
+    refreshed = refresh_report(root, D, RELEASE, refreshed_at)
+    assert refreshed["presentation"] == "kelly-table-v8"
+    new_bytes = reader.read_bytes()
+    assert verified_display(root, info, manifest=refreshed) == new_bytes
+    assert verified_display(root, info, manifest=legacy) == old_bytes
+    # There is already one marker in the frozen source, with no closing body tag.
+    marker = b"<!-- paper-display: kelly-table-v8 -->"
+    assert old_bytes.count(marker) == 1
+    assert new_bytes == old_bytes + marker
+
+    inodes = reader.stat().st_ino, manifest_path.stat().st_ino
+    repeated = refresh_report(root, D, RELEASE, refreshed_at + timedelta(minutes=1))
+    assert repeated == refreshed
+    assert (reader.stat().st_ino, manifest_path.stat().st_ino) == inodes
+    journal = root / "manual-paper/trades.sqlite3"
+    journal.rename(journal.with_suffix(".missing"))
+    assert_manual_display_downgrades_rejected(root, info, refreshed, refreshed_at)
+
+
+def test_unchanged_auto_display_survives_v8_refresh_after_manual_round(tmp_path):
+    from trend_v3.paper_report import refresh_report, verified_display
+    from trend_v3.paper_store import transaction
+
+    home = tmp_path / "home"
+    cutoff = datetime.fromisoformat(D + "T19:00:00+08:00")
+    root = rooted(home)
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    database.parent.mkdir(mode=0o700, parents=True)
+    observed = cutoff.isoformat()
+    position = {
+        "code": "US.ABC",
+        "market": "US",
+        "product": "stock",
+        "currency": "USD",
+        "quantity": "7",
+        "average_entry": "10",
+        "unrealized_pnl": "123.45",
+        "attribution_verified": True,
+        "as_of": observed,
+    }
+    with transaction(database) as store:
+        store.execute(
+            "INSERT INTO position_history VALUES (?, ?, ?)",
+            ("US.ABC", observed, json.dumps(position)),
+        )
+    _, reader, info, _, html = edition(home, NEXT, cutoff=cutoff)
+    original = html.encode()
+    assert "<td>ABC</td><td>7 股</td>" in html
+
+    auto_at = cutoff + timedelta(minutes=1)
+    auto = refresh_report(root, NEXT, RELEASE, auto_at)
+    assert auto["presentation"] == "kelly-table-v7"
+    assert auto["display_sha256"] == auto["source_sha256"]
+    assert verified_display(root, info, manifest=auto) == original
+    assert reader.read_bytes() == original
+
+    record(home, trade(), now=D + "T19:05:00+08:00")
+    record(home, trade(action="close_all", quantity=None), now=D + "T19:10:00+08:00")
+    manual_at = cutoff + timedelta(minutes=11)
+    manual = refresh_report(root, NEXT, RELEASE, manual_at)
+    assert manual["presentation"] == "kelly-table-v8"
+    snapshot = manual["manual_snapshot"]
+    assert len(snapshot["rounds"]) == 1
+    assert snapshot["positions"] == snapshot["display_fills"] == []
+    new_bytes = reader.read_bytes()
+    assert verified_display(root, info, manifest=manual) == new_bytes
+    assert verified_display(root, info, manifest=auto) == original
+    head, tail = original.rsplit(b"</body>", 1)
+    assert new_bytes == head + b"<!-- paper-display: kelly-table-v8 --></body>" + tail
+
+    (root / "manual-paper/trades.sqlite3").write_bytes(b"corrupt")
+    assert verified_display(root, info, manifest=auto) == original
+    assert_manual_display_downgrades_rejected(root, info, manual, manual_at, auto_at)
+
+
 def test_cold_archive_with_manual_original_keeps_legacy_display(tmp_path, monkeypatch):
     from shutil import copytree
 
