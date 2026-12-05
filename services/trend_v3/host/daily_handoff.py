@@ -8,7 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -175,6 +175,25 @@ def read_send_journal(path):
         return {}
 
 
+def attempt_completed_at(record):
+    """Validate the host clock bounds and use the start when completion is absent."""
+    requested_at = record.get("requested_at")
+    completed_at = record.get("completed_at", requested_at)
+    if (
+        type(requested_at) not in (float, int)
+        or type(completed_at) not in (float, int)
+        or completed_at < requested_at
+    ):
+        return None
+    try:
+        return max(
+            datetime.fromtimestamp(requested_at, UTC),
+            datetime.fromtimestamp(completed_at, UTC),
+        )
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
 def verified_send(record, binding, session, phase):
     """Check the host send identity before using its digest or time."""
     if (
@@ -185,42 +204,17 @@ def verified_send(record, binding, session, phase):
         or record.get("request_outcome") not in ("sent", "unknown", "not_sent")
         or not isinstance(record.get("message_sha256"), str)
         or not re.fullmatch(r"[0-9a-f]{64}", record["message_sha256"])
+        or attempt_completed_at(record) is None
     ):
-        return {}
-    requested_at = record.get("requested_at")
-    completed_at = record.get("completed_at", requested_at)
-    if (
-        type(requested_at) not in (float, int)
-        or type(completed_at) not in (float, int)
-        or completed_at < requested_at
-    ):
-        return {}
-    try:
-        datetime.fromtimestamp(requested_at, UTC)
-        datetime.fromtimestamp(completed_at, UTC)
-    except (OSError, ValueError, OverflowError):
         return {}
     return record
 
 
-def transcript_handoffs(
-    home, root, session, binding, midnight, checked_at, attempt=None,
-):
-    """Correlate the first exact delivery within the host send window."""
+def transcript_handoffs(home, root, session, binding, midnight, checked_at):
+    """Require a fresh notice when the pending handoff has a transcript marker."""
     token = binding["token"]
     header = f"Trend V3 host delivery {binding['day']} {binding['revision']} {token}. "
     execution_command = f"paper_cli scheduled-danger --handoff {token}"
-    needs_notice = False
-    execution_at = None
-    attempt_start = attempt_end = None
-    if attempt and attempt.get("request_outcome") in ("sent", "unknown"):
-        requested_at = attempt["requested_at"]
-        completed_at = max(requested_at, attempt.get("completed_at", requested_at))
-        attempt_start = max(midnight, datetime.fromtimestamp(requested_at, UTC))
-        attempt_end = min(
-            checked_at,
-            datetime.fromtimestamp(completed_at, UTC) + timedelta(seconds=10),
-        )
     for record in session_records(home, session, root):
         if record.get("type") != "response_item":
             continue
@@ -231,27 +225,22 @@ def transcript_handoffs(
             or not message or not message.startswith(header)
         ):
             continue
-        if message.removeprefix(header).startswith("planning-only."):
-            needs_notice = True
-        elif midnight <= at and execution_command in message:
-            needs_notice = True
-            if (
-                attempt_start is not None and attempt_start <= at <= attempt_end
-                and (execution_at is None or at < execution_at)
-                and sha256(message.encode()).hexdigest() == attempt["message_sha256"]
-            ):
-                execution_at = at
-    return needs_notice, execution_at
+        if (
+            message.removeprefix(header).startswith("planning-only.")
+            or (midnight <= at and execution_command in message)
+        ):
+            return True
+    return False
 
 
-def execution_display_from(previous, created, notice_at):
-    """Require a display at or after the verified execution request."""
+def execution_display_from(previous, created):
+    """Use the host's clock to determine when a card can answer the notice."""
     if previous.get("status") != "requested":
         return None if previous.get("needs_notice") else created
-    requested_at = previous.get("requested_at")
-    if requested_at is None or previous.get("request_outcome") == "not_sent":
+    if previous.get("request_outcome") == "not_sent":
         return None
-    return max(created, datetime.fromtimestamp(requested_at, UTC), notice_at or created)
+    completed_at = attempt_completed_at(previous)
+    return max(created, completed_at) if completed_at is not None else None
 
 
 def check_handoff(
@@ -328,14 +317,16 @@ def check_handoff(
             planning = verified_send(
                 journal.get(f"{token}:planning"), binding, session, "planning",
             )
-            send = verified_send(previous, binding, session, phase) or recorded
-            strict_display, notice_at = transcript_handoffs(
-                home, root, session, binding, midnight, checked_at, send,
-            )
             needs_notice = (
-                previous.get("needs_notice") or strict_display
+                previous.get("needs_notice")
                 or planning.get("request_outcome") in ("sent", "unknown")
                 or (cutoff is not None and cutoff < midnight)
+                or (
+                    previous.get("status") == "pending"
+                    and transcript_handoffs(
+                        home, root, session, binding, midnight, checked_at,
+                    )
+                )
             )
             if (
                 (
@@ -360,7 +351,7 @@ def check_handoff(
                 ):
                     previous = previous | {"needs_notice": True}
                     atomic_json(path, previous)
-                display_from = execution_display_from(previous, created, notice_at)
+                display_from = execution_display_from(previous, created)
             elif previous.get("request_outcome") == "not_sent":
                 display_from = None
             at = (
@@ -383,8 +374,13 @@ def check_handoff(
                     },
                 )
                 return
+        retry_unsent = (
+            previous.get("status") == "requested"
+            and previous.get("request_outcome") == "not_sent"
+            and verified_send(previous, binding, session, phase)
+        )
         if (
-            (not wake and not previous.get("needs_notice"))
+            (not wake and not previous.get("needs_notice") and not retry_unsent)
             # Adopting a confirmed send is itself the recovery action for this scan.
             or (reconciled and previous.get("request_outcome") == "sent")
             or (

@@ -8562,7 +8562,7 @@ def interrupt_handoff_receipt_update(monkeypatch, path, phase):
 
 @pytest.mark.parametrize("delivery", [
     "sent", "unknown", "not_sent", "receipt_lost",
-    "lost_not_sent", "split_not_sent", "split_sent",
+    "lost_not_sent_plan", "lost_not_sent_execution", "split_not_sent", "split_sent",
 ])
 def test_midnight_planning_card_cannot_complete_execution_handoff(
     tmp_path, monkeypatch, capsys, delivery_host, delivery,
@@ -8600,7 +8600,13 @@ def test_midnight_planning_card_cannot_complete_execution_handoff(
 
     ordinary_process = subprocess.run
     attempts = []
-    first_unsent = delivery in {"not_sent", "lost_not_sent", "split_not_sent"}
+    rejected_command = {
+        "lost_not_sent_plan": "plan",
+        "lost_not_sent_execution": "scheduled-danger",
+    }.get(delivery)
+    first_unsent = (
+        rejected_command is not None or delivery in {"not_sent", "split_not_sent"}
+    )
     split = delivery in {"split_not_sent", "split_sent"}
     if split:
         interrupt_handoff_receipt_update(monkeypatch, path, "execution")
@@ -8630,7 +8636,7 @@ def test_midnight_planning_card_cannot_complete_execution_handoff(
     assert request["request_outcome"] == ("unknown" if split else expected_outcome)
     if delivery == "receipt_lost":
         tab_record(home, "user", notice_text, at(3))
-    if delivery in {"receipt_lost", "lost_not_sent"}:
+    if delivery == "receipt_lost" or rejected_command is not None:
         path.unlink()
     if first_unsent:
         # A card later than the first attempt cannot complete an unsent notice.
@@ -8639,11 +8645,26 @@ def test_midnight_planning_card_cannot_complete_execution_handoff(
     assert current["status"] == "requested" and len(attempts) == 1
     assert current["request_outcome"] == expected_outcome
     assert current["requested_at"] == at(3).timestamp()
+    if rejected_command is not None:
+        before = list(sdk.calls), list(sdk.quote_calls)
+        with pytest.raises(SystemExit, match="2"):
+            run_daily_plan(
+                home, sdk, at(4), live, monkeypatch,
+                command=(rejected_command, "--handoff", request["token"]),
+            )
+        assert "matching host planning notice is unavailable" in capsys.readouterr().err
+        assert (sdk.calls, sdk.quote_calls) == before and sdk.writes == []
     if delivery == "unknown":
         assert scan(at(5))["request_outcome"] == "unknown" and len(attempts) == 1
     elif first_unsent:
         assert scan(at(4, 59))["request_outcome"] == "not_sent" and len(attempts) == 1
         assert scan(at(5))["request_outcome"] == "sent" and len(attempts) == 2
+        if rejected_command is not None:
+            assert run_daily_plan(
+                home, sdk, at(5), live, monkeypatch,
+                command=("scheduled-danger", "--handoff", request["token"]),
+            ) == 0
+            assert json.loads(capsys.readouterr().out)["results"] == []
 
     tab_record(home, "assistant", plan["display"], at(5, 1), phase="final_answer")
     displayed = scan(at(5, 2))
@@ -8708,6 +8729,89 @@ def test_planning_handoff_reconciles_lost_or_unsettled_receipt(
     else:
         assert scan(240) == recovered
         assert len(attempts) == len(boundary.wakes) == 1
+
+
+@pytest.mark.parametrize("phase", ["planning", "execution"])
+@pytest.mark.parametrize("retry_outcome", ["sent", "unknown", "invalid-proof"])
+def test_holdings_refresh_preserves_known_unsent_handoff_retry(
+    tmp_path, monkeypatch, capsys, delivery_host, phase, retry_outcome,
+):
+    home = tmp_path.resolve()
+    midnight = datetime.fromisoformat(f"{DAY}T00:00+08:00")
+    if phase == "planning":
+        root, live, send_at, _, _ = previous_close_bridge(home)
+    else:
+        root, live, send_at, _, _ = frozen_bridge(
+            home, [("600001.SH", "CN", "qualified")], cutoff_at=midnight,
+        )
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    state = home / ".config/trend-animals/daily-state"
+    path = state / f"{DAY}.paper-handoff.json"
+    native = subprocess.run
+    attempts = []
+
+    def attempt_send(argv, **kwargs):
+        if "send" not in argv:
+            return native(argv, **kwargs)
+        attempts.append(argv[-1])
+        if len(attempts) == 1:
+            raise FileNotFoundError("synthetic command did not start")
+        result = native(argv, **kwargs)
+        if retry_outcome == "unknown":
+            raise subprocess.TimeoutExpired(argv, 8)
+        return result
+
+    def scan(seconds):
+        at = send_at + timedelta(seconds=seconds)
+        assert delivery_host.host_sync_once(
+            home, DAY, NATIVE_LAUNCH, at.timestamp(),
+        )["uploaded"]
+        return json.loads(path.read_bytes())
+
+    monkeypatch.setattr(subprocess, "run", attempt_send)
+    unsent = scan(0)
+    assert (unsent["phase"], unsent["status"], unsent["request_outcome"]) == (
+        phase, "requested", "not_sent",
+    )
+    assert not unsent.get("needs_notice") and boundary.wakes == []
+    reserve = delivery_host.reserve_delivery
+
+    def refreshed_delivery(*args):
+        entry = reserve(*args)
+        entry["holdings_refreshed"] = True
+        return entry
+
+    monkeypatch.setattr(delivery_host, "reserve_delivery", refreshed_delivery)
+    if retry_outcome == "invalid-proof":
+        path.with_name(f"{DAY}.paper-handoff-sends.json").unlink()
+        damaged = unsent | {"message_sha256": "invalid"}
+        private_input(state, path.name, damaged)
+        assert scan(480) == damaged
+        assert len(attempts) == 1 and boundary.wakes == []
+        return
+    assert scan(119) == unsent and len(attempts) == 1
+    live["status"]["state"] = "working"
+    assert scan(120) == unsent and len(attempts) == 1
+    live["status"]["state"] = "done"
+    retry = scan(121)
+    assert retry["request_outcome"] == retry_outcome
+    assert retry["requested_at"] == (send_at + timedelta(seconds=121)).timestamp()
+    assert len(attempts) == 2 and len(boundary.wakes) == 1
+    assert scan(242) == retry and len(attempts) == 2
+    if retry_outcome == "sent":
+        sdk = BridgeOpenD()
+        assert run_daily_plan(
+            home, sdk, send_at + timedelta(seconds=243), live, monkeypatch,
+            command=("--report-date", DAY, "plan", "--handoff", retry["token"]),
+        ) == 0
+        plan = json.loads(capsys.readouterr().out)
+        tab_record(
+            home, "assistant", plan["display"], send_at + timedelta(seconds=244),
+            phase="final_answer",
+        )
+        retry = scan(245)
+        assert retry["status"] == "displayed" and sdk.writes == []
+    assert scan(480) == retry and len(attempts) == 2 and len(boundary.wakes) == 1
 
 
 @pytest.mark.parametrize("saved_plan", [False, True])
@@ -8895,9 +8999,12 @@ def test_operator_transcript_quotation_cannot_promote_execution_handoff(
     assert boundary.wakes == [emitted] and sdk.writes == []
 
 
-@pytest.mark.parametrize("transcript", ["recorded", "missing", "delayed"])
-def test_execution_display_uses_first_delivery_in_attempt_window(
-    tmp_path, monkeypatch, capsys, delivery_host, transcript,
+@pytest.mark.parametrize("case", [
+    "recorded", "missing", "early-quote", "slow-send",
+    "completion-before-request", "completion-not-numeric",
+])
+def test_execution_display_uses_host_send_completion(
+    tmp_path, monkeypatch, capsys, delivery_host, case,
 ):
     home = tmp_path.resolve()
     root, live, _, _, _ = previous_close_bridge(home)
@@ -8914,30 +9021,66 @@ def test_execution_display_uses_first_delivery_in_attempt_window(
     plan = json.loads(capsys.readouterr().out)
     path = home / ".config/trend-animals/daily-state" / f"{DAY}.paper-handoff.json"
 
+    clock = SimpleNamespace(at=midnight)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, zone=None):
+            return clock.at.astimezone(zone)
+
+    monkeypatch.setattr(delivery_host, "datetime", Clock)
+    monkeypatch.setattr(delivery_host, "time", SimpleNamespace(
+        time=lambda: clock.at.timestamp(), sleep=delivery_host.time.sleep,
+    ))
+    native = subprocess.run
+
+    def send_with_delay(argv, **kwargs):
+        result = native(argv, **kwargs)
+        if case == "slow-send" and "send" in argv:
+            clock.at += timedelta(seconds=5)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", send_with_delay)
+
     def scan(at):
-        assert delivery_host.host_sync_once(
-            home, DAY, NATIVE_LAUNCH, at.timestamp(),
-        )["uploaded"]
+        clock.at = at
+        assert delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH)["uploaded"]
         return json.loads(path.read_bytes())
 
     send_at = midnight + timedelta(minutes=3)
-    assert scan(send_at)["request_outcome"] == "sent"
+    receipt = scan(send_at)
+    assert receipt["request_outcome"] == "sent"
+    assert receipt["requested_at"] == send_at.timestamp()
+    completed_at = send_at + timedelta(seconds=5 if case == "slow-send" else 0)
+    assert receipt["completed_at"] == completed_at.timestamp()
     [notice] = boundary.wakes
-    if transcript == "delayed":
+    if case.startswith("completion-"):
+        receipt["completed_at"] = (
+            send_at.timestamp() - 1
+            if case == "completion-before-request" else "unknown"
+        )
+        private_input(path.parent, path.name, receipt)
         tab_record(
             home, "assistant", plan["display"], send_at + timedelta(seconds=2),
             phase="final_answer",
         )
-        tab_record(home, "user", notice, send_at + timedelta(seconds=5))
-        assert scan(send_at + timedelta(seconds=5))["status"] == "requested"
+        assert scan(send_at + timedelta(seconds=6)) == receipt
+        assert boundary.wakes == [notice] and sdk.writes == []
+        return
+    if case == "slow-send":
+        tab_record(
+            home, "assistant", plan["display"], send_at + timedelta(seconds=2),
+            phase="final_answer",
+        )
+        assert scan(completed_at)["status"] == "requested"
         card_at = send_at + timedelta(seconds=6)
         quote_at = send_at + timedelta(seconds=8)
         checked_at = send_at + timedelta(seconds=9)
     else:
-        if transcript == "recorded":
+        if case == "recorded":
             tab_record(home, "user", notice, send_at)
-        card_at = send_at + timedelta(minutes=1)
-        quote_at = send_at + timedelta(seconds=90)
+        card_at = send_at + timedelta(seconds=2)
+        quote_at = send_at + timedelta(seconds=5 if case == "early-quote" else 90)
         checked_at = send_at + timedelta(seconds=121)
     tab_record(home, "assistant", plan["display"], card_at, phase="final_answer")
     tab_record(home, "user", notice, quote_at)

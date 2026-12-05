@@ -316,6 +316,7 @@ def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
         or any(notice.get(key) != value for key, value in binding.items())
         or notice.get("session") != scope["id"]
         or notice.get("status") not in {"requested", "displayed"}
+        or notice.get("request_outcome") == "not_sent"
         or (execution and notice.get("phase", "execution") != "execution")
         or upload.get("source") != "host Foundation"
         or not 0 <= checked_at.timestamp() - upload.get("timestamp", 0)
