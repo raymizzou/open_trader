@@ -172,13 +172,18 @@ describes the private journal shared with the official daily report.
 
 ## Implementation
 
-For every new assigned Trend V3 task, Main creates a fresh implementation
-worker after plan approval. The worker implements the full assigned batch in
-the isolated task worktree using GPT-6.2-Sol, high reasoning and Fast
-(priority). Reuse that worker for in-scope corrections to the same task.
+Follow the OpenTrader three-role workflow. On Mini, start Neon Main (AGY) with
+`--agent mini-main`. At task start, Main reads the target checkout's
+`AGENTS.md` and `/Users/ray/.codex/AGENTS.md`. After plan approval, Main
+launches a fresh worker in a visible Herdr pane in the same owning task tab.
+Use `gpt-6.2-sol`, `high` reasoning and `service_tier="fast"` (readback
+`priority`). Main verifies the launch and the worker's explicit brief ACK
+before editing starts. The worker owns TDD and implements the full assigned
+batch in the isolated worktree with read-only Git access. Reuse the worker for
+in-scope repairs to the same target.
 Main reads the actual code, tests and diff, verifies the evidence, and assigns
-in-scope corrections. Main owns acceptance, all Git writes and PR delivery.
-The worker uses Git read-only.
+in-scope corrections. Main owns verification, acceptance, all Git writes and
+external PR delivery.
 
 For test scope, clock isolation and efficient coverage, follow the
 [test design and stability guide](../../docs/operations/agent-verification.md#test-design-and-stability).
@@ -207,10 +212,20 @@ branch.
 
 ## PR review and merge
 
-Main's implementation checks are separate from independent PR review. Follow
-the [repository PR workflow](../../AGENTS.md#review-and-merge) for external
-review and exact-candidate `CI / required` evidence. Ray must explicitly
-authorize the merge for the current PR head.
+After the first reviewable implementation passes the applicable focused checks,
+Main promptly publishes a normal PR and automatically starts a fresh local
+independent reviewer in a visible pane in the same task tab. Use
+`gpt-6.2-astra`, `xhigh` reasoning, `service_tier="default"`,
+`--sandbox read-only`, and `--ask-for-approval never`. Review the exact
+published `base...head` diff. The reviewer reports to Main, who collects
+external dots/Opus feedback in parallel and owns GitHub publication.
+
+Main requests Ray's merge approval only after local Astra review of the current
+head is complete, all confirmed P0/P1 findings have published fixes with focused
+verification and refreshed review or explicit Ray dispositions, and the exact
+candidate's `CI / required` is `SUCCESS`. Ray must explicitly authorize the
+merge for the current PR head.
+Follow the [repository PR workflow](../../AGENTS.md#review-and-merge).
 
 ## Deployment on Mini
 

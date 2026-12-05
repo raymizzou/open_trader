@@ -95,6 +95,16 @@ pulling this file alone does not synchronize global configuration or dependencie
 
 ## Plans and handoffs
 
+The 2026-12-05 three-role workflow applies to `raymizzou/open_trader`. On Mini,
+launch Neon Main (AGY) with `--agent mini-main`. At task start, Main reads this
+checkout's `AGENTS.md` and `/Users/ray/.codex/AGENTS.md`. Main owns investigation,
+planning, dispatch, verification, acceptance, and all Git and GitHub writes.
+After plan approval, Main launches a fresh worker in a visible Herdr pane in the
+same task tab. The worker uses `gpt-6.2-sol` with `high` reasoning and
+`service_tier="fast"` (readback `priority`). Main verifies the launch and the
+worker's explicit brief ACK before editing starts. See
+[implementation setup](docs/operations/agent-verification.md#implementation-and-tdd).
+
 Before requesting plan approval, explain the current problem, intended behavior,
 key tradeoff or risk, and focused validation in plain language. Once approved,
 continue within that scope without repeated approval requests; material scope
@@ -114,8 +124,8 @@ approval before expanded implementation; failure counts are not defect counts.
 Follow [scope reassessment](docs/operations/agent-verification.md#scope-expansion-and-reassessment).
 The worker autonomously batches routine in-scope repairs, preserving the contract
 and protected assertions; do not require another release instruction per test or
-small correction. Keep the worker for the same target; independent PR review
-comes from external dots/Opus feedback. See [worker batches](docs/operations/agent-verification.md#approved-worker-batches).
+small correction. Keep the worker for in-scope repairs to the same target.
+See [worker batches](docs/operations/agent-verification.md#approved-worker-batches).
 
 Keep one compact [task state and execution record](docs/operations/agent-verification.md#task-state-and-recovery),
 updating state after a batch or commit and linking original evidence at handoff.
@@ -237,14 +247,10 @@ After merge, repairs require a new isolated branch and PR, with the existing
 publication authorization and separate user authorization for that PR's merge.
 For unpublished local-only work, restage only task files and refresh staged review
 without publishing.
-Independent PR review is supplied externally by dots and Opus through GitHub
-reviews/comments. Do not launch, resume, replace or wait for a local Codex/Herdr
-reviewer unless the user explicitly requests one again. Preserve confirmed
-findings from earlier local reviews; a cancelled reviewer's unpublished result
-comment is retired, not a delivery blocker. A newer GitHub `main`
-alone does not require a rebase, merge back into the task branch, push or rerun
-solely for CI freshness. Resolve actual conflicts within scope. A rebase or
-conflict resolution that changes behavior, scope, risk or architecture requires
+A newer GitHub `main` alone does not require a rebase, merge back into the
+task branch, push or rerun solely for CI freshness. Resolve actual conflicts
+within scope. A rebase or conflict resolution that changes behavior, scope, risk
+or architecture requires
 a new approved plan. Mechanical resolutions
 that preserve these may proceed within approved scope, with required checks and
 independent review. Under the standing 2026-10-09 user authorization scoped to
@@ -265,8 +271,14 @@ closure, final acceptance or merge; an unavailable reviewer does not delay it.
 Report actual publication/access failures. Verify the remote PR URL and exact
 head/base, and record checks and pending review status. Publication is a review
 handoff, not approval or readiness; claim dots has started only with observed evidence.
-Pin issue scope, PR URL, head/base SHAs and verification. Keep external review
-source, reviewed SHA, unresolved findings and exact-SHA CI results distinct.
+After publication, Main automatically launches a fresh independent reviewer in a
+visible pane in the same task tab. Use `gpt-6.2-astra`, `xhigh` reasoning,
+`service_tier="default"`, `--sandbox read-only`, and `--ask-for-approval never`.
+The reviewer examines the exact published `base...head` diff and reports to Main.
+Main collects GitHub feedback from dots and Opus in parallel. Preserve confirmed
+findings from earlier reviews. Pin issue scope, PR URL, head/base SHAs and
+verification. Record local Astra review, external dots/Opus feedback, unresolved
+findings and exact-SHA CI results separately.
 No comments means no feedback observed, not completed review. A missing head CI
 run is not PASS. Follow the
 [authorized PR delivery loop](docs/operations/agent-verification.md#authorized-pr-delivery-loop)
@@ -286,14 +298,17 @@ resolution. Reply and track dispositions for top-level/review-body findings.
 Pause architectural, complex, materially expanded or uncertain-contract repairs
 for the user's decision in normal chat. Keep ownership until the defined handoff
 or recorded stopping condition. Completed review and repaired blockers remain
-Main's responsibility; report unfinished review, feedback and verification accurately. After explicit
+Main's responsibility. Report unfinished review, feedback and verification.
+Main requests Ray's merge approval only after local Astra review of the current
+head is complete, every confirmed P0/P1 finding has a published fix with focused
+verification and refreshed review or an explicit Ray disposition, and
+`CI / required` for the current PR candidate is `SUCCESS`. After explicit
 authorization for that PR's merge, verify repository, base `main`, open state,
-expected head SHA and absence of conflicts, then merge through GitHub with the
-expected head. Unknown mergeability needs a bounded metadata refresh; an actual
+expected head SHA and absence of conflicts. Then merge through GitHub with the
+expected head. Unknown mergeability needs a bounded metadata refresh. An actual
 conflict needs scoped resolution. Verify successful current PR `CI / required`
-before merge; pending independent review/dots or an old review-ready/full-acceptance
-label does not replace this check. Do not integrate
-through local `main` or direct push.
+before merge. Continue collecting pending dots/Opus feedback in parallel.
+Do not integrate through local `main` or direct push.
 See [CI identity](docs/operations/ci.md) and the
 [repository protections](docs/operations/repository-protection.md); use dated
 read-back evidence for settings. Old feature branches can still carry workflows
@@ -301,13 +316,11 @@ that trigger duplicate runs; do not synchronize or push solely to remove them.
 
 ## OpenTrader PR review publication
 
-The 2026-10-23 external-review decision supersedes automatic local reviewer
-startup, reuse, model and result-comment requirements, including for workflow
-changes. Main owns task-related feedback replies and verified thread resolution;
-see the [publication procedure](docs/operations/agent-verification.md#open-trader-pr-review-publication).
-If the user explicitly requests a local reviewer again, its scoped result-comment
-authority remains conditional on that assignment. Explicit local-only or
-do-not-post instructions override publication authority.
+Main owns PR and issue publication, task-related feedback replies and resolution
+of threads with published, verified fixes. The local Astra reviewer uses
+read-only access to files and Git and sends findings to Main. A reviewer may
+publish its result comment only with Ray's explicit permission for that PR.
+Follow the [publication procedure](docs/operations/agent-verification.md#open-trader-pr-review-publication).
 
 ## Issue acceptance after delivery
 
