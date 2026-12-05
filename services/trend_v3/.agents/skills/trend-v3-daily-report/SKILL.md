@@ -99,14 +99,22 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 ### 母榜采集回执
 
-按本轮启动消息调用同版 `collection.py closeout`。`--launched-at` 使用可信回执中该原 tab 的实际启动时间，允许报告日前一日 16:00 开窗后启动；不能填成后续小时通知时间。`completed_at` 为本轮实际截至／完成时刻，拒绝错报告日、错启动、启动前及截至后的观察。新取数在当日私有目录保留 `board-acquisition.json`：
+在原日报 tab 读可信主机启动回执 `~/.config/trend-animals/daily-state/<day>.launch.json`，核对 `day`、`launch` 与原启动消息一致。以下命令中的 `report_day` 和 `launch_id` 取自这两个字段。`launched_at` 取自同一回执的 `created_ms`，由 Unix 毫秒转换成带 Asia/Taipei 时区偏移的 ISO 时间。使用原 tab 的真实启动时刻，含前一日 16:00 开窗后的启动或补建时刻。`completed_at` 是本轮实际截至／完成时刻。命令拒绝错报告日、错启动、启动前及截至后的观察。新取数在当日私有目录保留 `board-acquisition.json`：
 
 - 记录 `mode: "fresh"`、`report_date`、`launch`、实际 `attempted`、带时区的 `observed_at` 及母榜数据 API 实际调用数 `board_api_calls`。观测须属于本次启动。读到母榜时另存 `app: "趋势动物Pro"`、`page: "大类资产"`、`group: "金融资产"`、组首现场证据引用 `head_evidence`、原样 `page_timestamp`、`header_count`、`tail_seen`、`tail_evidence`、`coverage` 及 `rows: [{name, strength, row_date}]`。保留原样精度、零值和每行实际数据日。无独立 `board_version` 时用页面所示更新时间识别本次读屏版次，无需虚填母榜统一数据日。
 - 阻断写具体 `blocking_step`。实际登录／安全阻断另记 `blocking_kind: "login_security"`，按主机指令保留暂停状态。明确适用于本次定时操作的限制须在 `restriction` 记录 `applies_to: "scheduled_daily_financial_board"` 及实际 `source`、`evidence`。历史批次暂停本身不能作为本次限制依据。
 - 补缺前留存 `gaps: [{name, row_date, field: "strength"}]`。获准后取得的官方响应写入 `fallback`，记录 `state: "verified"`、实际原响应 `source` 与既有授权依据 `authorization`、同金融资产组 `group`、同版 `version`、响应的带时区 `observed_at` 及 `rows: [{name, row_date, field: "strength", strength}]`。每个字段须绑定原先记录的缺项，不覆盖已核实视觉值。价目和更新状态不能用作补缺响应。仅在标题计数、组尾及逐行证据一致时确认完整母榜。视觉读全时母榜数据 API 调用为零。
 - 若实际阻断或适用限制导致整个母榜无法读屏，有独立适用版本、原授权和完整官方响应时可按供应商母榜确认数据覆盖。留存独立核实的 `board_version`，并在 `fallback` 另记录 `complete: true`、官方行数 `row_count`、读到末页的 `tail_evidence` 和全部逐行分数及实际数据日。视觉结论仍为未取得。账号警告不扩大原 API 权限。
 
-单独准备私有 `closeout-context.json`，按启动消息填模式和已核实的会话、文件、复查及上传信息。同版已核实的复用报告匹配启动器事先核实的原摘要和版次时，用 `mode: "verified_reuse"`。原稿摘要记为 `reused_sha256`，与当前展示文件摘要分开保存。复用不读取新取数证据。离线演练不写正式回执。收尾命令原子写 `daily-completion.json`，会话不可直接覆盖 `collection`。返回 `workflow_failed` 或报错时在本 tab 向 Ray 说明实际原因；部分或未取得按实际覆盖报告。按时交付可用 HTML。采集结果独立于 HTML、同步和模拟盘结果，不能推断交易机会，也不触发再取数。后续状态变化可用同一采集证据刷新回执。
+普通整点启动本轮有新采集、实际阻断或已授权补缺证据时，准备私有 `closeout-context.json`，填 `mode: "fresh"`、`completed_at`、原会话 UUID（`session`）和已核实的文件、复查及上传信息。令 `pinned_python` 和 `skill_dir` 指向本版启动通知中的 Python 和日报技能目录，`evidence_dir` 指向当日私有目录 `~/.local/share/trend-animals/reports/_evidence/<day>`，执行：
+
+```sh
+"$pinned_python" "$skill_dir/collection.py" closeout "$evidence_dir/closeout-context.json" \
+  --day "$report_day" --launch "$launch_id" --launched-at "$launched_at" \
+  --state "$evidence_dir/daily-completion.json" --proof "$evidence_dir/board-acquisition.json"
+```
+
+只有启动或运行记录留有事先核实的原稿摘要与版次时，才用 `mode: "verified_reuse"`，传入对应的 `--reuse-sha256` 和 `--reuse-revision`。上下文的 `reused_sha256` 和 `revision` 须与两项参数各自一致。原稿摘要与当前展示文件摘要分开保存。普通小时观察确认冻结版无需修订时保留原版，跳过 `verified_reuse` 收尾。本轮新采集的证据仍按 `fresh` 收尾。离线演练不写正式回执。收尾命令原子写 `daily-completion.json`，会话不可直接覆盖 `collection`。返回 `workflow_failed` 或报错时在本 tab 向 Ray 说明实际原因；部分或未取得按实际覆盖报告。按时交付可用 HTML。采集结果独立于 HTML、同步和模拟盘结果，不能推断交易机会，也不触发再取数。后续状态变化可用同一采集证据刷新回执。
 
 ### 原 tab 与报告交付
 

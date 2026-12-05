@@ -19,6 +19,7 @@ from trend_v3.paper_authority import (  # noqa: E402
     REVISION,
     SESSION_ID,
     handoff_identity,
+    message_text,
     native_tab_matches,
     native_terminal,
     original_prompt,
@@ -27,6 +28,7 @@ from trend_v3.paper_authority import (  # noqa: E402
     private_bytes,
     read_json,
     scheduled_launch,
+    session_records,
 )
 from trend_v3.paper_evidence import day as valid_day  # noqa: E402
 from trend_v3.paper_evidence import instant
@@ -162,6 +164,63 @@ def board_diagnostic(evidence, day, acquisition, cutoff=None):
     )
 
 
+def transcript_handoffs(home, root, session, binding, midnight, checked_at):
+    """Identify planning and execution notices for this exact report binding."""
+    token = binding["token"]
+    header = f"Trend V3 host delivery {binding['day']} {binding['revision']} {token}. "
+    planning = False
+    execution_at = None
+    for record in session_records(home, session, root):
+        if record.get("type") != "response_item":
+            continue
+        at = instant(record.get("timestamp"))
+        message = message_text(record.get("payload", {}), "user")
+        if (
+            at is None or at > checked_at
+            or not message or not message.startswith(header)
+        ):
+            continue
+        if message.removeprefix(header).startswith("planning-only."):
+            planning = True
+        elif (
+            midnight <= at
+            and f"paper_cli scheduled-danger --handoff {token}" in message
+            and "planning-only." not in message
+            and (execution_at is None or execution_at < at)
+        ):
+            execution_at = at
+    return planning, execution_at
+
+
+def execution_display_window(home, root, session, previous, verification, created, now):
+    """Require a display from the execution phase where planning could precede it."""
+    if previous.get("status") == "requested":
+        requested_at = previous.get("requested_at")
+        if requested_at is None or previous.get("request_outcome") == "not_sent":
+            return None, previous
+        return max(created, datetime.fromtimestamp(requested_at, UTC)), previous
+    if previous.get("status") != "pending":
+        return created, previous
+
+    midnight = datetime.fromisoformat(previous["day"]).replace(tzinfo=TAIPEI)
+    cutoff = instant(verification.get("cutoff"))
+    planning, notice_at = transcript_handoffs(
+        home, root, session, previous, midnight, now,
+    )
+    if not (
+        previous.get("needs_notice") or planning or created < midnight
+        or (cutoff is not None and cutoff < midnight)
+    ):
+        return created, previous
+    if notice_at is None:
+        return None, previous | {"needs_notice": True}
+    return max(created, notice_at), previous | {
+        "status": "requested", "session": session, "phase": "execution",
+        "requested_at": notice_at.timestamp(), "request_outcome": "sent",
+        "needs_notice": True,
+    }
+
+
 def check_handoff(
     home, root, launch, upload, verification, authorize, *, wake=True, phase="execution"
 ):
@@ -199,23 +258,20 @@ def check_handoff(
         database = root / "reports/_evidence/.paper-entry/state.sqlite3"
         plan, created = handoff_plan(database, scope, verification)
         if plan is not None and created is not None:
-            midnight = datetime.fromisoformat(day).replace(tzinfo=TAIPEI)
-            if (
-                phase == "execution" and created < midnight
-                and previous.get("status") == "pending"
-            ):
-                # A saved evening plan does not complete the execution handoff.
-                previous = previous | {"needs_notice": True}
-                atomic_json(path, previous)
-            at = plan_displayed_at(
-                home,
-                root,
-                session,
-                plan,
-                created,
-                datetime.fromtimestamp(stamp, UTC),
+            checked_at = datetime.fromtimestamp(stamp, UTC)
+            display_from = created
+            if phase == "execution":
+                display_from, verified = execution_display_window(
+                    home, root, session, previous, verification, created, checked_at,
+                )
+                if previous != verified:
+                    previous = verified
+                    atomic_json(path, previous)
+            at = (
+                plan_displayed_at(home, root, session, plan, display_from, checked_at)
+                if display_from is not None else None
             )
-            if at is not None and not previous.get("needs_notice") and authorize():
+            if at is not None and authorize():
                 atomic_json(
                     path,
                     binding
@@ -300,6 +356,8 @@ def check_handoff(
                 "status": "requested", "phase": phase, "session": session,
                 "requested_at": stamp, "request_outcome": "unknown",
             }
+            if previous.get("needs_notice"):
+                intent["needs_notice"] = True
             atomic_json(path, intent)
             try:
                 subprocess.run(
