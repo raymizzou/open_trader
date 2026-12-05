@@ -391,6 +391,30 @@ def render_direction(
 
 
 
+def merge_held_exits(paper, standalone):
+    extra = standalone.get("held_exits")
+    if not isinstance(extra, list) or not extra:
+        return paper
+    existing = paper.get("held_exits")
+    if not isinstance(existing, list):
+        existing = []
+    rows = [row for row in existing if isinstance(row, dict)]
+    identity_fields = ("code", "state", "closed_at", "filled")
+    for row in extra:
+        if not isinstance(row, dict):
+            continue
+        position = row.get("position")
+        if any(
+            all(prior.get(key) == row.get(key) for key in identity_fields)
+            or (prior.get("code") == row.get("code") and prior.get("state") == "filled")
+            or (position and prior.get("position") == position)
+            for prior in rows
+        ):
+            continue
+        rows.append(row)
+    return paper | {"held_exits": rows}
+
+
 def render(
     report,
     template,
@@ -433,12 +457,15 @@ def render(
         and isinstance(paper.get("results"), list)
         and isinstance(paper.get("skipped"), list)
     )
+    standalone = (
+        paper_status
+        if paper_status is not None
+        else (kelly or {}).get("standalone_paper")
+    )
     if not matching_paper:
-        paper = (
-            paper_status
-            if paper_status is not None
-            else (kelly or {}).get("standalone_paper")
-        )
+        paper = standalone
+    elif isinstance(standalone, dict):
+        paper = merge_held_exits(paper, standalone)
     if (snapshot := (kelly or {}).get("manual_snapshot")) is not None:
         from trend_v3.paper_report import manual_paper
 
@@ -579,7 +606,12 @@ def render_input(args, raw):
             private_bytes,
             strict_json,
         )
-        from trend_v3.paper_evidence import day, instant
+        from trend_v3.paper_evidence import (
+            BRIDGE_REPORT_SCHEMA,
+            REPORT_SCHEMA,
+            day,
+            instant,
+        )
         from trend_v3.paper_report import manual_snapshot, stored_status
 
         root = home_root(Path.home())
@@ -601,10 +633,16 @@ def render_input(args, raw):
                 try:
                     sel_bytes = private_bytes(sel_path)
                     cand_sel = strict_json(sel_bytes)
-                    release = (cand_sel.get("source") or {}).get("commit")
+                    if not isinstance(cand_sel, dict):
+                        raise ValueError("daily selection evidence must be an object")
+                    source = cand_sel.get("source")
+                    release = source.get("commit") if isinstance(source, dict) else None
+                    schema = cand_sel.get("schema")
                     if (
                         isinstance(release, str)
                         and HEX_SHA.fullmatch(release)
+                        and schema in (REPORT_SCHEMA, BRIDGE_REPORT_SCHEMA)
+                        and cand_sel.get("projection_sha256") == input_digest
                         and cand_sel.get("cutoff") == report.get("cutoff")
                     ):
                         check_selection_identity(

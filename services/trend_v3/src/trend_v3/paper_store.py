@@ -176,7 +176,7 @@ def project_holdings(rows, report_day, revision, now):
 
 
 def project_verified_holdings(rows, report_day, revision, now):
-    """Project only independently verified latest positions at or before now."""
+    """Return verified holdings and whether any observations existed by now."""
     fields = (
         "code",
         "market",
@@ -205,7 +205,6 @@ def project_verified_holdings(rows, report_day, revision, now):
         latest[key] = (at, body)
     positions = []
     all_verified_zero = bool(latest)
-    has_verified_zero = False
     for _, body in latest.values():
         if body is None:
             all_verified_zero = False
@@ -234,7 +233,6 @@ def project_verified_holdings(rows, report_day, revision, now):
             all_verified_zero = False
             continue
         if qty == 0:
-            has_verified_zero = True
             continue
         all_verified_zero = False
         positions.append({field: body.get(field) for field in fields})
@@ -246,7 +244,7 @@ def project_verified_holdings(rows, report_day, revision, now):
             "verified_flat": all_verified_zero,
             "positions": positions,
         },
-        has_verified_zero,
+        bool(latest),
     )
 
 

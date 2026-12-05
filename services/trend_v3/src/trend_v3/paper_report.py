@@ -16,7 +16,7 @@ from .paper_authority import (
     require_private_dir,
     strict_json,
 )
-from .paper_entry import encode
+from .paper_entry import encode, plan_identity_matches
 from .paper_evidence import (
     BRIDGE_REPORT_SCHEMA,
     REPORT_SCHEMA,
@@ -46,6 +46,14 @@ KELLY_PRESENTATION = "kelly-table-v5"
 MANUAL_PRESENTATION = "kelly-table-v6"
 DECOUPLED_PRESENTATION = "kelly-table-v7"
 DECOUPLED_MANUAL_PRESENTATION = "kelly-table-v8"
+# A v7 refresh can render the same HTML as a genuine historical v5 display.
+# Give newly bound v7 bytes their own digest without changing the visible report.
+_AUTO_DISPLAY_MARKER = b"<!-- paper-display: kelly-table-v7 -->"
+_PAPER_SECTION_END = re.compile(
+    rb'(<section id="(?:simulation|kelly)"(?=[\s>])[^<>]*>'
+    rb'(?:(?!</?section\b).)*)(</section>)',
+    re.S,
+)
 _DECOUPLED_PRESENTATIONS = (
     DECOUPLED_PRESENTATION, DECOUPLED_MANUAL_PRESENTATION,
 )
@@ -361,27 +369,63 @@ def display_bytes(
     return result.encode("utf-8")
 
 
-_SIMULATION_SECTION = re.compile(
-    r'<section\b[^<>]*\bid\s*=\s*(?:"simulation"|\'simulation\'|simulation(?=[\s>]))'
-    r'[^<>]*>(?P<body>(?:(?!</?section\b).)*)</section>',
-    re.I | re.S,
-)
+def _display_binding(root, manifest):
+    identity = {key: manifest[key] for key in (
+        "report_date", "revision", "source_sha256", "display_sha256",
+    )}
+    digest = sha256(encode(list(identity.values())).encode()).hexdigest()
+    path = root / "reports/_evidence/.paper-entry/display-bindings" / (digest + ".json")
+    return path, identity
 
 
-def _original_has_manual_display(original):
-    """Check whether cryptographically pinned reader-original.html embeds manual UI."""
-    match = _SIMULATION_SECTION.search(original.decode("utf-8"))
-    if match is None:
-        return False
-    body = match.group("body")
-    return (
-        'class="manual-fills"' in body
-        or "手</td>" in body
-        or (
-            '<p class="positions-note">持仓证据待核</p>'
-            '<p class="positions-note">' in body
-        )
+def _bound_auto_display(original, output):
+    if output == original:
+        return output
+    return _PAPER_SECTION_END.sub(
+        lambda match: match[1] + _AUTO_DISPLAY_MARKER + match[2], output, count=1,
     )
+
+
+def _read_display_binding(path, identity):
+    try:
+        require_private_dir(path.parent)
+        require_private_dir(path.parent.parent)
+        binding = read_json(path)
+    except FileNotFoundError:
+        return None
+    if (
+        any(binding.get(key) != value for key, value in identity.items())
+        or binding.get("presentation") not in _DECOUPLED_PRESENTATIONS
+        or type(binding.get("manual_required")) is not bool
+        or binding["manual_required"]
+        != (binding["presentation"] == DECOUPLED_MANUAL_PRESENTATION)
+    ):
+        raise ValueError("daily display obligation binding does not match")
+    return binding
+
+
+def _retain_display_binding(root, manifest, *, manual_required):
+    path, identity = _display_binding(root, manifest)
+    binding = identity | {
+        "presentation": manifest["presentation"], "manual_required": manual_required,
+    }
+    prior = _read_display_binding(path, identity)
+    if prior == binding:
+        return
+    # An identical display may acquire a manual obligation without changing its
+    # bytes. Preserve that obligation if a later refresh loses the manual source.
+    if prior is not None and prior["manual_required"]:
+        raise ValueError("daily display obligation binding does not match")
+    require_private_dir(path.parent.parent)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    require_private_dir(path.parent)
+    atomic_private(path, encode(binding).encode())
+    for directory in (path.parent, path.parent.parent):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def stored_status(
@@ -475,7 +519,7 @@ def stored_status(
             return None
         combined_exits = [dict(row) for row in exits]
         if standalone_holdings:
-            has_verified_zero = False
+            has_observation = False
             if execution is None:
                 holdings = None
             else:
@@ -484,7 +528,7 @@ def stored_status(
                     rows = store.execute(
                         "SELECT identity, as_of, body FROM position_history"
                     )
-                    holdings, has_verified_zero = project_verified_holdings(
+                    holdings, has_observation = project_verified_holdings(
                         rows, report_day, target_revision, now,
                     )
                 else:
@@ -511,7 +555,7 @@ def stored_status(
                 not combined_exits
                 and not has_positions
                 and not is_verified_flat
-                and not has_verified_zero
+                and not has_observation
             ):
                 return None
             if holdings is None:
@@ -566,7 +610,7 @@ def stored_status(
             (report_day,),
         ).fetchone()
         plan = None
-        explicit_plan = False
+        historical_plan_id = None
         if not standalone_holdings:
             if row is None:
                 return project_completed(frozen_status(execution), execution)
@@ -593,12 +637,14 @@ def stored_status(
                 cur = strict_json(row["body"])
                 if info is None or cur["report_version"] == info["revision"]:
                     meta = store.execute(
-                        "SELECT created FROM plans WHERE id=?", (cur.get("id"),),
+                        "SELECT plans.id, plans.created FROM plans JOIN current_plan "
+                        "ON plans.id=current_plan.id WHERE current_plan.report_day=?",
+                        (report_day,),
                     ).fetchone()
                     created = instant(meta["created"]) if meta is not None else None
                     if created is not None and created <= now:
                         if info is not None and (
-                            cur["date"] != report_day
+                            not plan_identity_matches(cur, meta["id"], report_day)
                             or cur["report_hash"] != expected_hash
                         ):
                             raise ValueError(
@@ -607,7 +653,7 @@ def stored_status(
                         plan = cur
             if plan is None and info is not None:
                 for cand_row in store.execute(
-                    "SELECT body, created FROM plans "
+                    "SELECT id, body, created FROM plans "
                     "WHERE report_day=? ORDER BY created DESC, rowid DESC",
                     (report_day,),
                 ):
@@ -616,12 +662,15 @@ def stored_status(
                         continue
                     cand = strict_json(cand_row["body"])
                     if (
-                        cand.get("date") == report_day
-                        and cand.get("report_version") == info["revision"]
+                        cand.get("report_version") == info["revision"]
                         and cand.get("report_hash") == expected_hash
                     ):
+                        if not plan_identity_matches(cand, cand_row["id"], report_day):
+                            raise ValueError(
+                                "daily display evidence binding does not match"
+                            )
                         plan = cand
-                        explicit_plan = True
+                        historical_plan_id = cand_row["id"]
                         break
             if plan is None:
                 return project_completed(frozen_status(execution), execution)
@@ -636,7 +685,8 @@ def stored_status(
             store,
             now,
             has_position_history=has_position_history(schema),
-            plan=plan if explicit_plan else None,
+            plan=plan if historical_plan_id is not None else None,
+            plan_id=historical_plan_id,
             verified_holdings=standalone_holdings,
         )
         if info is not None and status.get("held_exits"):
@@ -1040,6 +1090,8 @@ def verified_display(root, info, *, manifest=None):
     if (
         sha256(original).hexdigest() != info["report_sha256"]
         or manifest.get("source_sha256") != info["report_sha256"]
+        or not isinstance(manifest.get("display_sha256"), str)
+        or not HEX_DIGEST.fullmatch(manifest["display_sha256"])
         or manifest.get("source") != info["source"]
         or manifest.get("revision") != revision
         or manifest.get("report_date") != report_day
@@ -1055,10 +1107,9 @@ def verified_display(root, info, *, manifest=None):
     ):
         raise ValueError("daily display presentation is unavailable")
     is_decoupled = presentation in _DECOUPLED_PRESENTATIONS
-    if _original_has_manual_display(original) and presentation not in (
-        MANUAL_PRESENTATION, DECOUPLED_MANUAL_PRESENTATION,
-    ):
-        raise ValueError("manual display source is unverified")
+    binding = _read_display_binding(*_display_binding(root, manifest))
+    if binding is not None and presentation != binding["presentation"]:
+        raise ValueError("daily display obligation binding does not match")
     paper = stored_status(
         root, report_day, as_of, info, selection=source.selection,
         completed=presentation in _MODERN_PRESENTATIONS,
@@ -1095,6 +1146,8 @@ def verified_display(root, info, *, manifest=None):
         favorite_heat=read_favorite_display(evidence, info),
         with_kelly=with_kelly, kelly=kelly, presentation=presentation,
     )
+    if binding is not None and presentation == DECOUPLED_PRESENTATION:
+        expected = _bound_auto_display(original, expected)
     if presentation in _KELLY_TABLE_VERSIONS and with_kelly != (
         b'<table class="kelly-stats">' in expected
     ):
@@ -1159,6 +1212,8 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
         )
         if paper is None and output == original and previous is None:
             return None
+        if presentation == DECOUPLED_PRESENTATION:
+            output = _bound_auto_display(original, output)
         if not archived:
             with NamedTemporaryFile(dir=evidence, prefix=".original-") as stream:
                 stream.write(original)
@@ -1182,6 +1237,7 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
         # Preserve authenticated evidence when this evaluation changes nothing.
         # Validate even when the reader equals the frozen original: source-only
         # verification intentionally does not authenticate a display manifest.
+        unchanged = False
         try:
             evaluated_at = instant(previous.get("as_of")) if previous else None
             if (
@@ -1200,15 +1256,17 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
                     report_day, info["revision"],
                 ) == paper
             ):
-                if trusted_manual:
-                    _retain_manual_attestation(root, previous)
-                return previous
+                unchanged = True
         except (OSError, ValueError, KeyError, TypeError):
             # Regenerate missing/stale/tampered evidence from verified frozen
             # source and the current evaluated durable state.
             pass
-        atomic_private(evidence / "paper-display.json", encode(manifest).encode())
-        atomic_private(reader, output)
+        if unchanged:
+            manifest = previous
+        _retain_display_binding(root, manifest, manual_required=snapshot is not None)
+        if not unchanged:
+            atomic_private(evidence / "paper-display.json", encode(manifest).encode())
+            atomic_private(reader, output)
         if trusted_manual and private_bytes(reader) == output:
             _retain_manual_attestation(root, manifest)
         return manifest

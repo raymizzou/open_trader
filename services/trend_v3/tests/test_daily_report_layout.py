@@ -5839,12 +5839,10 @@ def test_kelly_round2_board_and_api_union_invariants(tmp_path, monkeypatch):
     from datetime import datetime
 
     from test_held_exit import later_edition
-    from test_paper_entry import private_input
 
     from trend_v3.kelly_ledger import Fill, KellyLedger, RoundIdentity
     from trend_v3.kelly_paper_source import frozen_report
     from trend_v3.kelly_report import report_kelly
-    from trend_v3.paper_report import prepare_report_evidence
 
     release = "4" * 40
 
@@ -5973,15 +5971,66 @@ def test_kelly_round2_board_and_api_union_invariants(tmp_path, monkeypatch):
     assert kelly6 is not None
     assert kelly6["groups"] == ["视觉确认A"]
 
-    # Round-2 N3: sources.board bound to board-acquisition.json whose rows
-    # contradict projection.collection.parent_board.groups must be rejected
-    # (and must not become next day's prior complete catalog).
+
+@pytest.mark.parametrize(
+    "proof_type", ["visual", "blocked", "restricted", "unavailable"],
+)
+@pytest.mark.parametrize("matches_parent", [True, False])
+def test_bound_board_proof_checks_parent(
+    tmp_path, monkeypatch, proof_type, matches_parent,
+):
+    from datetime import datetime
+
+    from test_held_exit import later_edition
+    from test_paper_entry import private_input
+
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+    from trend_v3.paper_report import prepare_report_evidence
+
+    release = "4" * 40
+    day1, day2, day3 = "2040-05-01", "2040-05-02", "2040-05-03"
+    day2_obs = datetime.fromisoformat(f"{day2}T08:00:00+08:00")
+    day2_cutoff = datetime.fromisoformat(f"{day2}T08:30:00+08:00")
+    day3_cutoff = datetime.fromisoformat(f"{day3}T08:30:00+08:00")
     home_n3 = tmp_path / "n3-board-contradict"
     root_n3 = home_n3 / "store"
     monkeypatch.setenv("HOME", str(home_n3))
     ed_n3 = root_n3 / "reports/_evidence" / day2 / "v01"
     ed_n3.mkdir(mode=0o700, parents=True)
     bound_proof = visual_kelly_board(day2, day2_obs, day1)
+    board_rows = bound_proof["rows"]
+    parent_observed = day2_obs.isoformat()
+    if proof_type != "visual":
+        parent_observed = f"{day2}T08:05:00+08:00"
+        bound_proof = bound_proof | {
+            "coverage": "unavailable",
+            "board_version": "later synthetic board",
+            "board_api_calls": 1,
+            "rows": [],
+            "fallback": {
+                "state": "verified",
+                "group": "金融资产",
+                "version": "later synthetic board",
+                "source": "private/official-board-response.json",
+                "authorization": "private/confirmed-free",
+                "observed_at": parent_observed,
+                "complete": True,
+                "row_count": 2,
+                "tail_evidence": "private/official-last-page",
+                "rows": board_rows,
+            },
+        }
+        if proof_type == "blocked":
+            del bound_proof["app"]
+            bound_proof["blocking_step"] = "app access rejected"
+        elif proof_type == "restricted":
+            bound_proof["attempted"] = False
+            bound_proof["restriction"] = {
+                "applies_to": "scheduled_daily_financial_board",
+                "source": "private/approved-restriction",
+                "evidence": "private/visual-disabled",
+            }
     board_n3 = private_input(ed_n3, "board-acquisition.json", bound_proof)
     private_input(
         ed_n3,
@@ -6000,8 +6049,8 @@ def test_kelly_round2_board_and_api_union_invariants(tmp_path, monkeypatch):
                     "data_date": day1,
                     "version": "later synthetic board",
                     "row_count": 2,
-                    "observed_at": day2_obs.isoformat(),
-                    "groups": [
+                    "observed_at": parent_observed,
+                    "groups": board_rows if matches_parent else [
                         {"name": "矛盾名称X", "strength": 55, "row_date": day1},
                         {"name": "矛盾名称Y", "strength": 32, "row_date": day1},
                     ],
@@ -6051,16 +6100,32 @@ def test_kelly_round2_board_and_api_union_invariants(tmp_path, monkeypatch):
             ),
         },
     )
-    assert report_kelly(
+    current = report_kelly(
         root_n3, ed_n3, frozen_report(root_n3, day2, "v01", release), day2_cutoff,
-    ) is None
+    )
+    unavail3 = {
+        "mode": "fresh",
+        "report_date": day3,
+        "attempted": True,
+        "observed_at": f"{day3}T08:00:00+08:00",
+        "blocking_step": "WeChat unavailable",
+        "coverage": "unavailable",
+        "board_api_calls": 0,
+        "rows": [],
+    }
     proj_n3_next, _, _ = later_edition(
         home_n3, root_n3, day3_cutoff, "7" * 40, "v3.3", board_proof=unavail3,
     )
-    assert report_kelly(
+    next_day = report_kelly(
         root_n3, proj_n3_next.parent, frozen_report(root_n3, day3, "v01", "7" * 40),
         day3_cutoff,
-    ) is None
+    )
+    if matches_parent:
+        assert current["groups"] == next_day["groups"] == [
+            "Verified board group", "Unrelated class",
+        ]
+    else:
+        assert current is next_day is None
 
 
 def test_yellow_cards_retain_verified_metrics_without_watch_or_open_eligibility(

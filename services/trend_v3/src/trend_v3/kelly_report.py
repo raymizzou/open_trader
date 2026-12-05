@@ -231,7 +231,7 @@ def _board_fallback_rows(fallback, gaps, visual_rows, row_dates, limit_day):
 def _unavailable_api_board(proof, observed, cutoff, as_of, limit_day, proj_version):
     version = proof.get("board_version")
     if proj_version is not None and version != proj_version:
-        return [], False, False, False
+        return None
     fallback = _board_api_evidence(proof, observed, version, cutoff, as_of)
     values = fallback.get("rows")
     rows = _board_rows_map(values, limit_day)
@@ -245,8 +245,8 @@ def _unavailable_api_board(proof, observed, cutoff, as_of, limit_day, proj_versi
         and isinstance(values, list)
         and count == len(rows) == len(values)
     ):
-        return list(rows.keys()), False, True, False
-    return [], False, False, False
+        return rows, instant(fallback["observed_at"]), version, count
+    return None
 
 
 def _board_parent_consistent(parent, version, observed, count, combined, complete):
@@ -348,42 +348,48 @@ def _current_board_groups(report, directory, as_of):
             return [], False, False, False
 
         proj_version = report.projection.get("board_version")
+        version = proof.get("board_version", proof.get("page_timestamp"))
         if proof.get("attempted") is not True:
             restriction = proof.get("restriction")
-            if (
+            if not (
                 proof.get("attempted") is False
                 and isinstance(restriction, dict)
                 and restriction.get("applies_to") == "scheduled_daily_financial_board"
                 and all(text(restriction.get(key)) for key in ("source", "evidence"))
             ):
-                return _unavailable_api_board(
-                    proof, observed, cutoff, as_of, limit_day, proj_version,
-                )
-            return [], False, False, False
+                return [], False, False, False
+            unavailable = True
+        else:
+            scope_ok = (
+                (proof.get("app"), proof.get("page"), proof.get("group"))
+                == ("趋势动物Pro", "大类资产", "金融资产")
+                and text(proof.get("page_evidence", proof.get("head_evidence")))
+                and text(proof.get("page_timestamp"))
+                and text(version)
+                and (proj_version is None or proj_version == version)
+            )
+            if not scope_ok and not (
+                text(proof.get("blocking_step")) and proof.get("coverage") != "complete"
+            ):
+                return [], False, False, False
+            unavailable = (
+                not scope_ok
+                or proof.get("coverage") == "unavailable"
+                or proof.get("visual_status") == "unavailable"
+            )
 
-        version = proof.get("board_version", proof.get("page_timestamp"))
-        scope_ok = (
-            (proof.get("app"), proof.get("page"), proof.get("group"))
-            == ("趋势动物Pro", "大类资产", "金融资产")
-            and text(proof.get("page_evidence", proof.get("head_evidence")))
-            and text(proof.get("page_timestamp"))
-            and text(version)
-            and (proj_version is None or proj_version == version)
-        )
-        if not scope_ok:
-            if text(proof.get("blocking_step")) and proof.get("coverage") != "complete":
-                return _unavailable_api_board(
-                    proof, observed, cutoff, as_of, limit_day, proj_version,
-                )
-            return [], False, False, False
-
-        if (
-            proof.get("coverage") == "unavailable"
-            or proof.get("visual_status") == "unavailable"
-        ):
-            return _unavailable_api_board(
+        if unavailable:
+            board = _unavailable_api_board(
                 proof, observed, cutoff, as_of, limit_day, proj_version,
             )
+            if board is None:
+                return [], False, False, False
+            rows, api_observed, api_version, count = board
+            if source_key == "board" and not _board_parent_consistent(
+                parent, api_version, api_observed, count, rows, True,
+            ):
+                return [], False, False, False
+            return list(rows), False, True, False
 
         values = proof.get("rows")
         values = values if isinstance(values, list) else []

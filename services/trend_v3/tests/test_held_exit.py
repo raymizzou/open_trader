@@ -2646,3 +2646,61 @@ def test_standalone_completed_exit_displays_without_selection_held_exits(
     assert plan_exits[0]["code"] == "US.ABC"
     assert plan_exits[0]["state"] == "filled"
     assert plan_exits[0]["filled"] == 100
+
+
+def test_first_render_keeps_completed_exit_with_prefilled_holdings(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    import importlib.util
+
+    from test_manual_trade import SKILL, frozen_input
+
+    from trend_v3.kelly_paper_source import FrozenReport
+    from trend_v3.paper_evidence import TAIPEI
+    from trend_v3.paper_store import retained_holdings
+
+    root, settled_at = settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host)
+    cutoff = settled_at.astimezone(TAIPEI)
+    report_day = cutoff.date().isoformat()
+    path, info, _ = frozen_input(tmp_path, report_day, revision="v09", cutoff=cutoff)
+    projection = json.loads(path.read_bytes())
+    selection = json.loads((path.parent / "selection-evidence.json").read_bytes())
+    assert not selection.get("held_exits", {}).get("rows")
+    kelly = report_kelly(
+        root, path.parent, FrozenReport(projection, selection, info), cutoff,
+    )
+
+    renderer = SKILL / "render_report.py"
+    monkeypatch.syspath_prepend(str(SKILL))
+    spec = importlib.util.spec_from_file_location("held_exit_render", renderer)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    template = module.TEMPLATE_PATH.read_text(encoding="utf-8")
+    without_observations = module.render(
+        projection, template, report_revision="v09", kelly=kelly,
+    )
+    prefilled = {
+        "schema": "trend-v3-paper-entry.v1",
+        "date": report_day,
+        "report_version": "v09",
+        "results": [],
+        "skipped": [],
+        "holdings": retained_holdings(root, report_day, "v09", cutoff),
+    }
+
+    def simulation(html):
+        return html.split('<section id="simulation"', 1)[1].split("</section>", 1)[0]
+
+    baseline = simulation(without_observations)
+    for text in ("US.ABC", "已平仓", "卖出 100 股"):
+        assert text in baseline
+
+    completed_exits = kelly["standalone_paper"]["held_exits"]
+    for paper in (prefilled, prefilled | {"held_exits": completed_exits}):
+        with_observations = module.render(
+            projection | {"paper_entry": paper},
+            template,
+            report_revision="v09",
+            kelly=kelly,
+        )
+        assert simulation(with_observations) == baseline

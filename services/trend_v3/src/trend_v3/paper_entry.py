@@ -74,6 +74,19 @@ def fingerprint(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
+def plan_identity_matches(plan, plan_id, report_day):
+    return (
+        isinstance(plan_id, str)
+        and bool(plan_id)
+        and plan.get("id") == plan_id
+        and plan.get("date") == report_day
+        and plan.get("content_hash") == fingerprint({
+            key: value for key, value in plan.items()
+            if key not in {"id", "content_hash"}
+        })
+    )
+
+
 def late_trade_date(line, at):
     return (
         line["product"] in {"stock", "etf", "future"}
@@ -359,11 +372,8 @@ class PaperEntry:
         if row is None:
             return None, None
         plan = json.loads(row["body"])
-        if "held_exits" in plan and (
-            plan["id"] != plan_id or plan["content_hash"] != fingerprint({
-                key: value for key, value in plan.items()
-                if key not in {"id", "content_hash"}
-            })
+        if "held_exits" in plan and not plan_identity_matches(
+            plan, plan_id, self.session["date"],
         ):
             return None, None
         if (plan["date"], plan["owner"], plan["session"]) != (
@@ -1297,10 +1307,15 @@ class PaperEntry:
         *,
         has_position_history=True,
         plan=None,
+        plan_id=None,
         verified_holdings=False,
     ):
         """Project status from an already-open state snapshot."""
         explicit_plan = plan is not None
+        if explicit_plan and not plan_identity_matches(
+            plan, plan_id, self.session["date"],
+        ):
+            raise ValueError("daily display evidence binding does not match")
         if plan is None:
             plan = self.latest_plan(store)
         if plan is None:

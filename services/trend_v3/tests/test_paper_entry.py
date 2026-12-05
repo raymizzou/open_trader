@@ -5957,6 +5957,10 @@ def test_daily_card_keeps_already_displayed_legacy_reason_and_approval(
         legacy.pop("display_reason_version", None)
         legacy["observations"][0]["reason"] = "instrument_busy"
         legacy["skipped"][0]["reason"] = "instrument_busy"
+        legacy["content_hash"] = paper_entry.fingerprint({
+            key: value for key, value in legacy.items()
+            if key not in {"id", "content_hash"}
+        })
         store.execute("UPDATE plans SET body=? WHERE id=?",
                       (paper_entry.encode(legacy), plan_id))
 
@@ -5967,11 +5971,11 @@ def test_daily_card_keeps_already_displayed_legacy_reason_and_approval(
         "回复「确认全部」「只确认第1项」或「确认第1、3项」。",
         "若紧接此卡且期间没有其他对话，也可回复「同意」。", timing,
     ])
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "assistant", former_display, clock.at, phase="final_answer")
     assert call("plan") == 0
     recovered = json.loads(capsys.readouterr().out)
     assert recovered["id"] == plan_id and recovered["display"] == former_display
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "assistant", former_display, clock.at, phase="final_answer")
     clock.at = datetime.fromisoformat(f"{DAY}T15:05:00+08:00")
     sdk.snapshot_time = f"{DAY} 15:00:00"
     tab_record(tmp_path, "user", "同意", clock.at)
@@ -8695,6 +8699,7 @@ def test_standalone_holdings_review_invariants_and_fail_closed(
         "</section>", 1,
     )[0]
     assert "<td>309987</td><td>700 股</td>" in sim_bridge
+    assert "¥595.00" in sim_bridge
 
     # Seal v02 using the ACTUAL generated initial HTML containing 700 shares.
     reader_path = root / "reports" / f"{report_day}.html"
@@ -8793,7 +8798,6 @@ def test_standalone_holdings_review_invariants_and_fail_closed(
         ).fetchone()
         base_pos = json.loads(pos_body)
         lost_pos = base_pos | {
-            "quantity": None,
             "unrealized_pnl": None,
             "attribution_verified": False,
             "as_of": at_lost.isoformat(),
@@ -8802,10 +8806,22 @@ def test_standalone_holdings_review_invariants_and_fail_closed(
             "INSERT INTO position_history VALUES (?, ?, ?)",
             (pos_key, at_lost.isoformat(), json.dumps(lost_pos)),
         )
-    assert stored_status(
+    lost_status = stored_status(
         root, report_day, at_lost, info_v2, selection=frozen_sel,
         standalone_holdings=True,
-    ) is None
+    )
+    assert lost_status is not None
+    assert lost_status["holdings"]["positions"] == []
+    assert lost_status["holdings"]["verified_flat"] is False
+    lost_manifest = refresh_report(root, report_day, RELEASE, at_lost)
+    assert lost_manifest is not None
+    lost_html = reader_path.read_text(encoding="utf-8")
+    assert "700 股" not in lost_html and "¥595.00" not in lost_html
+    assert "持仓证据待核" in lost_html
+    assert "已核实的 V3 头寸已归零" not in lost_html
+    assert verified_display(root, info_v2, manifest=lost_manifest) == (
+        reader_path.read_bytes()
+    )
 
     # P1-3 (positive): Verified flat clears the frozen 700 shares on refresh_report().
     at_flat = v2_cutoff + timedelta(minutes=6)
@@ -8852,6 +8868,9 @@ def test_standalone_holdings_review_invariants_and_fail_closed(
             "lines": [],
             "skipped": [],
         }
+        plan_body["content_hash"] = paper_entry.fingerprint(
+            {key: value for key, value in plan_body.items() if key != "id"}
+        )
         store.execute(
             "INSERT INTO plans VALUES (?, ?, ?, ?)",
             ("later-plan-v02", report_day, json.dumps(plan_body), at_plan.isoformat()),
@@ -9161,6 +9180,9 @@ def test_standalone_holdings_round2_invariants(tmp_path, monkeypatch, capsys):
             "lines": [],
             "skipped": [],
         }
+        v2_plan["content_hash"] = paper_entry.fingerprint(
+            {key: value for key, value in v2_plan.items() if key != "id"}
+        )
         store.execute(
             "INSERT INTO plans VALUES (?, ?, ?, ?)",
             (v2_plan["id"], report_day, json.dumps(v2_plan), at_v2_plan.isoformat()),
@@ -9252,3 +9274,67 @@ def test_standalone_holdings_round2_invariants(tmp_path, monkeypatch, capsys):
     assert v2_with_plan is not None
     assert v2_with_plan["holdings"]["positions"] == []
     assert v2_with_plan["holdings"]["verified_flat"] is False
+
+
+@pytest.mark.parametrize("field", ["content_hash", "id"])
+def test_replaced_display_plan_rejects_corrupt_identity(tmp_path, monkeypatch, field):
+    import test_manual_trade as manual_fixture
+
+    from trend_v3.paper_report import refresh_report, verified_display
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+    report_day = manual_fixture.D
+    release = manual_fixture.RELEASE
+    _, reader, info, cutoff, _ = manual_fixture.edition(home, report_day)
+    root = manual_fixture.rooted(home)
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    database.parent.mkdir(mode=0o700)
+
+    def plan_for(binding):
+        return {
+            "date": report_day,
+            "report_version": binding["revision"],
+            "report_hash": sha256(
+                (binding["projection_sha256"] + binding["selection_sha256"]).encode()
+            ).hexdigest(),
+            "owner": "owner",
+            "session": "session",
+            "lines": [],
+            "skipped": [],
+            "held_exits": [],
+        }
+
+    def save_current(plan, plan_id, created):
+        body = plan | {"id": plan_id, "content_hash": paper_entry.fingerprint(plan)}
+        with paper_entry.transaction(database) as store:
+            store.execute(
+                "INSERT INTO plans VALUES (?, ?, ?, ?)",
+                (plan_id, report_day, json.dumps(body), created.isoformat()),
+            )
+            store.execute(
+                "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
+                (report_day, plan_id),
+            )
+        return body
+
+    v1 = save_current(plan_for(info), "v01-plan", cutoff)
+    manifest = refresh_report(root, report_day, release, cutoff + timedelta(minutes=1))
+    assert verified_display(root, info, manifest=manifest) == reader.read_bytes()
+    with paper_entry.transaction(database) as store:
+        store.execute(
+            "UPDATE plans SET body=? WHERE id=?",
+            (json.dumps(v1 | {field: "f" * 64}), v1["id"]),
+        )
+    binding_error = "daily display evidence binding does not match"
+    with pytest.raises(ValueError, match=binding_error):
+        verified_display(root, info, manifest=manifest)
+
+    later = cutoff + timedelta(minutes=5)
+    _, _, info_v2, _, _ = manual_fixture.edition(
+        home, report_day, revision="v02", cutoff=later,
+    )
+    save_current(plan_for(info_v2), "v02-plan", later)
+    with pytest.raises(ValueError, match=binding_error):
+        verified_display(root, info, manifest=manifest)
