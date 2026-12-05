@@ -35,8 +35,8 @@ from daily_sync import (
 TAIPEI = ZoneInfo("Asia/Taipei")
 
 
-def morning_report(verification, day):
-    """A fresh upload cannot promote an explicitly frozen early edition.
+def report_day_edition(verification, day):
+    """Identify editions frozen on the report day.
 
     Old verified reports without a cutoff field keep their existing route.
     A present but invalid cutoff is not a legacy record and fails closed.
@@ -47,12 +47,10 @@ def morning_report(verification, day):
         cutoff = datetime.fromisoformat(verification["cutoff"])
         if cutoff.utcoffset() is None:
             return False
-        local = cutoff.astimezone(TAIPEI)
-        return (
-            local.date().isoformat() == day and (local.hour, local.minute) >= (8, 30)
-        )
+        return cutoff.astimezone(TAIPEI).date().isoformat() == day
     except (TypeError, ValueError):
         return False
+
 
 def handoff_phase(home, root, owner, verification, at):
     """Classify verified facts separately from the current notification window."""
@@ -62,17 +60,17 @@ def handoff_phase(home, root, owner, verification, at):
 
     day = owner["day"]
     midnight = datetime.fromisoformat(day).replace(tzinfo=TAIPEI)
-    morning = midnight.replace(hour=8, minute=30)
+    next_day = midnight + timedelta(days=1)
+    start = midnight - timedelta(hours=8)
     cutoff = instant(verification.get("cutoff"))
-    if morning_report(verification, day):
-        if morning <= at < midnight + timedelta(days=1) and (
+    if report_day_edition(verification, day):
+        if midnight <= at < next_day and (
             "cutoff" not in verification or cutoff <= at
         ):
             return "execution"
         return None
-    start = midnight - timedelta(hours=8)
     if (
-        cutoff is None or not start <= cutoff < morning or cutoff > at
+        cutoff is None or not start <= cutoff < midnight or cutoff > at
         or not start.timestamp() * 1000 <= owner["created_ms"] <= at.timestamp() * 1000
         or not start <= at < midnight.replace(hour=16)
     ):
@@ -84,7 +82,7 @@ def handoff_phase(home, root, owner, verification, at):
         row["state"] == "qualified"
         and previous_close_gap(report, row, evidence) is None for row in rows
     ):
-        return "planning" if at < morning else "execution"
+        return "planning" if at < midnight else "execution"
     return None
 
 

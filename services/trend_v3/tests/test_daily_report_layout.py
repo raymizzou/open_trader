@@ -1686,13 +1686,13 @@ def test_stale_cited_board_cannot_complete(tmp_path, cited_day):
     api = control()
     state = tmp_path / "control.json"
     api.initialize(state, report)
-    assert api.claim_round(state, report, "2026-11-23T08:30:00+08:00")["slot"] == 0
+    assert api.claim_round(state, report, "2026-11-22T16:00:00+08:00")["slot"] == 0
     local, delivered = tmp_path / "local.html", tmp_path / "delivered.html"
     current_html = api.render_html(report)
     local.write_text(current_html, encoding="utf-8")
     delivered.write_text(current_html, encoding="utf-8")
     api.confirm_publication(state, report, local, delivered)
-    assert api.claim_round(state, report, "2026-11-23T10:30:00+08:00") is None
+    assert api.claim_round(state, report, "2026-11-22T18:00:00+08:00") is None
 
     # The cited board date and its matching value agree with each other, while
     # evidence metadata still claims the target day. The citation must win.
@@ -1716,13 +1716,13 @@ def test_stale_cited_board_cannot_complete(tmp_path, cited_day):
         assert "board_date" not in report
         assert "榜图：目标 2026-11-22，实际 待核" in api.assess(report)["pending"]
 
-    round_ = api.claim_round(state, report, "2026-11-23T10:30:00+08:00")
+    round_ = api.claim_round(state, report, "2026-11-22T18:00:00+08:00")
     assert round_["markets"] == ["BOARD"]
     assert "/board_date" in round_["pending_paths"]
     assert round_["changed"] == ["/board_date"]
     # A later slot cannot replay an already claimed round, nor can publication
     # acknowledge this incomplete projection even when file bytes match it.
-    assert api.claim_round(state, report, "2026-11-23T10:31:00+08:00") is None
+    assert api.claim_round(state, report, "2026-11-22T18:01:00+08:00") is None
     local.write_text(html, encoding="utf-8")
     delivered.write_text(html, encoding="utf-8")
     with pytest.raises(ValueError, match="incomplete"):
@@ -2186,7 +2186,7 @@ def test_reconciled_lookup_conflict_prevents_completion(tmp_path):
     assert not api.assess(report)["complete"]
     state = tmp_path / "control.json"
     api.initialize(state, report)
-    round_ = api.claim_round(state, report, "2026-11-23T08:30:00+08:00")
+    round_ = api.claim_round(state, report, "2026-11-22T16:00:00+08:00")
     assert round_["markets"] == ["CRYPTO"]
     assert "/long/0/searchable/1/lookup" in round_["pending_paths"]
     local, delivered = tmp_path / "local.html", tmp_path / "delivered.html"
@@ -2194,7 +2194,7 @@ def test_reconciled_lookup_conflict_prevents_completion(tmp_path):
     delivered.write_text(html, encoding="utf-8")
     with pytest.raises(ValueError, match="incomplete"):
         api.confirm_publication(state, report, local, delivered)
-    assert api.claim_round(state, report, "2026-11-23T09:30:00+08:00")["markets"] == [
+    assert api.claim_round(state, report, "2026-11-22T17:00:00+08:00")["markets"] == [
         "CRYPTO"
     ]
 
@@ -2377,7 +2377,7 @@ def test_final_strength_conflict_blocks_collection_completion(tmp_path, field):
     assert not api.assess(report)["complete"]
     state = tmp_path / "control.json"
     api.initialize(state, report)
-    round_ = api.claim_round(state, report, "2026-11-23T08:30:00+08:00")
+    round_ = api.claim_round(state, report, "2026-11-22T16:00:00+08:00")
     assert round_["markets"] == ["CRYPTO"]
     assert "/long/0/searchable/0/" + field in round_["pending_paths"]
     assert all(path.endswith("/" + field) for path in round_["pending_paths"])
@@ -2386,7 +2386,7 @@ def test_final_strength_conflict_blocks_collection_completion(tmp_path, field):
     delivered.write_text(html, encoding="utf-8")
     with pytest.raises(ValueError, match="incomplete"):
         api.confirm_publication(state, report, local, delivered)
-    assert api.claim_round(state, report, "2026-11-23T09:30:00+08:00")["markets"] == [
+    assert api.claim_round(state, report, "2026-11-22T17:00:00+08:00")["markets"] == [
         "CRYPTO"
     ]
 
@@ -2397,7 +2397,7 @@ def test_final_strength_conflict_blocks_collection_completion(tmp_path, field):
     local.write_text(final, encoding="utf-8")
     delivered.write_text(final, encoding="utf-8")
     api.confirm_publication(state, agreed, local, delivered)
-    assert api.claim_round(state, agreed, "2026-11-23T10:30:00+08:00") is None
+    assert api.claim_round(state, agreed, "2026-11-22T18:00:00+08:00") is None
 
     # A current quote for a different explicit identity remains a separate card,
     # even with the same visible code and a different value of this metric.
@@ -2521,7 +2521,7 @@ def test_invalid_card_date_cannot_rank_current_fields(tmp_path, card_day):
         assert report == original  # original dates, values and proofs are retained
         state = tmp_path / f"state-{duplicate}.json"
         api.initialize(state, report)
-        assert api.claim_round(state, report, "2026-11-23T08:30:00+08:00")[
+        assert api.claim_round(state, report, "2026-11-22T16:00:00+08:00")[
             "markets"
         ] == ["CRYPTO"]
         local, delivered = tmp_path / "local.html", tmp_path / "delivered.html"
@@ -2634,7 +2634,7 @@ def test_withdrawn_strength_retains_independent_watch(tmp_path, field):
         assert "数据收集中" in html and not api.assess(report)["complete"]
         state = tmp_path / f"withdrawn-{position}.json"
         api.initialize(state, report)
-        assert api.claim_round(state, report, "2026-11-23T08:30:00+08:00")[
+        assert api.claim_round(state, report, "2026-11-22T16:00:00+08:00")[
             "markets"
         ] == ["CRYPTO"]
         local, delivered = tmp_path / "local.html", tmp_path / "delivered.html"

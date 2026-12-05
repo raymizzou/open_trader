@@ -16,6 +16,7 @@ from daily_release import SERVICE_ROOT, SPACE_ID
 
 sys.path.insert(0, str(SERVICE_ROOT / "src"))
 from trend_v3.paper_authority import (  # noqa: E402
+    REVISION,
     SESSION_ID,
     handoff_identity,
     native_tab_matches,
@@ -91,7 +92,7 @@ def optional_private(path):
         return {}
 
 
-def delivery_diagnostics(root, launch, session, upload):
+def delivery_diagnostics(root, launch, session, upload, verification=None):
     """Return independent operator messages from this report's actual evidence."""
     day = launch["day"]
     evidence = root / "reports/_evidence" / day
@@ -101,7 +102,14 @@ def delivery_diagnostics(root, launch, session, upload):
     if owner == (day, launch["launch"], session):
         acquisition = completion.get("acquisition")
         if isinstance(acquisition, dict):
-            board = board_diagnostic(evidence, day, acquisition)
+            if verification is None:
+                revision = upload.get("revision")
+                if isinstance(revision, str) and REVISION.fullmatch(revision):
+                    verification = optional_private(
+                        evidence / revision / "report-verification.json",
+                    )
+            cutoff = instant((verification or {}).get("cutoff"))
+            board = board_diagnostic(evidence, day, acquisition, cutoff)
             if board:
                 result["board"] = board
     if (
@@ -114,20 +122,24 @@ def delivery_diagnostics(root, launch, session, upload):
     return result
 
 
-def board_diagnostic(evidence, day, acquisition):
+def observation_label(at, day):
+    local = at.astimezone(TAIPEI)
+    precision = "auto" if local.second or local.microsecond else "minutes"
+    label = local.time().isoformat(timespec=precision)
+    return label if local.date().isoformat() == day else f"{local.date()} {label}"
+
+
+def board_diagnostic(evidence, day, acquisition, cutoff=None):
     if acquisition.get("method") == "verified_reuse":
         return None
     if acquisition.get("visual_status") == "complete":
         visible_at = instant(acquisition.get("observed_at"))
-        cutoff = datetime.fromisoformat(f"{day}T08:30:00").replace(tzinfo=TAIPEI)
-        if visible_at is None or visible_at <= cutoff:
+        if cutoff is None or visible_at is None or visible_at <= cutoff:
             return None
-        completed = visible_at.astimezone(TAIPEI)
-        label = completed.strftime("%H:%M:%S" if completed.second else "%H:%M")
-        if completed.date() != cutoff.date():
-            label = f"{completed.date()} {label}"
+        label = observation_label(visible_at, day)
+        cutoff_label = observation_label(cutoff, day)
         return (
-            f"金融资产母榜于 {label} 读全，晚于 08:30 日报截至时间。"
+            f"金融资产母榜于 {label} 读全，晚于本版截至时间（{cutoff_label}）。"
             "请按原报告日核对适用数据，符合条件后再作正式修订。"
         )
     proof_path = evidence / "board-acquisition.json"
@@ -141,11 +153,11 @@ def board_diagnostic(evidence, day, acquisition):
         and sha256(raw).hexdigest() == acquisition.get("proof_sha256")
     ):
         return (
-            "微信出现登录或安全验证，08:30 未完整读到金融资产母榜。"
+            "微信出现登录或安全验证，本轮未完整读到金融资产母榜。"
             "请在官方微信手动处理，实际确认页面恢复后再核对。"
         )
     return (
-        "08:30 未核实完整金融资产母榜，日报使用了当时可用证据。"
+        "本轮未核实完整金融资产母榜，日报使用了当时可用证据。"
         "请在原日报 tab 核对缺项，取得适用的完整证据后再作正式修订。"
     )
 
@@ -187,14 +199,12 @@ def check_handoff(
         database = root / "reports/_evidence/.paper-entry/state.sqlite3"
         plan, created = handoff_plan(database, scope, verification)
         if plan is not None and created is not None:
-            morning = datetime.fromisoformat(day).replace(
-                tzinfo=TAIPEI, hour=8, minute=30,
-            )
+            midnight = datetime.fromisoformat(day).replace(tzinfo=TAIPEI)
             if (
-                phase == "execution" and created < morning
+                phase == "execution" and created < midnight
                 and previous.get("status") == "pending"
             ):
-                # A saved early plan is not proof that morning follow-up was sent.
+                # A saved evening plan does not complete the execution handoff.
                 previous = previous | {"needs_notice": True}
                 atomic_json(path, previous)
             at = plan_displayed_at(
@@ -271,7 +281,7 @@ def check_handoff(
                 "Wait for the report day's fresh original-tab decision and the "
                 "supported market window."
             )
-        diagnostics = delivery_diagnostics(root, launch, session, upload)
+        diagnostics = delivery_diagnostics(root, launch, session, upload, verification)
         if diagnostics:
             message += (
                 "\n在卡片前紧邻的一条普通中文消息单独说明以下已核实情况，"

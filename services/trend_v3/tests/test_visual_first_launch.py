@@ -5,7 +5,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
-from hashlib import sha256
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -64,8 +64,7 @@ def test_host_prepare_loads_the_installed_space_and_packages_handoff(
     }
     assert prior_job.read_bytes() == original_plist
     assert plistlib.loads((output / prior_job.name).read_bytes()) == prior | {
-        "StartCalendarInterval": [{"Minute": 0}, {"Hour": 8, "Minute": 30}],
-        "StartInterval": 120,
+        "StartCalendarInterval": [{"Minute": 0}],
     }
     assert {p.name: p.read_bytes() for p in config.glob("*.py")} == initial
     assert f"SPACE_ID = {SPACE!r}" in (output / "daily_release.py").read_text()
@@ -98,20 +97,49 @@ def test_host_prepare_loads_the_installed_space_and_packages_handoff(
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize(("calendar", "extra", "valid"), [
+    ({"Minute": 0}, {}, True),
+    ([{"Minute": 0}], {}, True),
+    ([{"Hour": 8, "Minute": 30}], {}, True),
+    ([{"Minute": 0}, {"Hour": 8, "Minute": 30}], {}, True),
+    ([{"Minute": 0}, {"Hour": 8, "Minute": 30}], {"StartInterval": 120}, True),
+    ([{"Minute": 0}], {"StartInterval": 120}, False),
+    ([{"Minute": 0}, {"Hour": 8, "Minute": 30}], {"StartInterval": 60}, False),
+    ({"Hour": 8, "Minute": 30}, {"StartInterval": 120}, False),
+    ([{"Minute": 0}], {"RunAtLoad": True}, False),
+    ({"Minute": False}, {}, False),
+    ({"Minute": 15}, {}, False),
+])
+def test_schedule_candidate_migrates_only_recognized_jobs(
+    tmp_path, calendar, extra, valid,
+):
+    source = Path(__file__).resolve().parents[1] / "host/prepare.py"
+    spec = importlib.util.spec_from_file_location("prepare_candidate", source)
+    prepare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prepare)
+    job = tmp_path / "Library/LaunchAgents/com.ray.trend507-daily.plist"
+    job.parent.mkdir(parents=True)
+    preserved = {
+        "Label": "com.ray.trend507-daily",
+        "ProgramArguments": [str(tmp_path / ".config/trend-animals/run-daily.py")],
+        "StandardErrorPath": str(tmp_path / "prior-daily.err"),
+    }
+    original = plistlib.dumps(preserved | {"StartCalendarInterval": calendar} | extra)
+    job.write_bytes(original)
+    if valid:
+        assert plistlib.loads(prepare.schedule_candidate(tmp_path)) == preserved | {
+            "StartCalendarInterval": [{"Minute": 0}],
+        }
+    else:
+        with pytest.raises(ValueError, match="daily job identity or trigger"):
+            prepare.schedule_candidate(tmp_path)
+    assert job.read_bytes() == original
+
+
 @pytest.fixture
 def launch_prompt(tmp_path, monkeypatch):
     service = Path(__file__).resolve().parents[1]
     host = service / "host"
-    verified_source = None
-
-    def latest_report(root, day, release, *, source_only):
-        assert source_only and release == PIN and day == DAY
-        if verified_source is None:
-            raise ValueError("unverified report")
-        return {}, {}, {
-            "report_sha256": sha256(verified_source).hexdigest(), "revision": "v05",
-        }
-
     # Stand in for trusted-host configuration, lifecycle and cloud access.
     monkeypatch.setitem(
         sys.modules,
@@ -134,7 +162,9 @@ def launch_prompt(tmp_path, monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "daily_paper",
-        SimpleNamespace(latest_report=latest_report),
+        SimpleNamespace(
+            latest_report=lambda *_a, **_kw: pytest.fail("unexpected report lookup"),
+        ),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -185,9 +215,16 @@ def launch_prompt(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", herdr)
 
-    def launch(*, smoke, existing_report=None, verified_original=None):
-        nonlocal verified_source
-        verified_source = verified_original
+    class Clock(datetime):
+        @classmethod
+        def now(cls, _zone):
+            return datetime.fromisoformat(f"{DAY}T09:27:45+08:00")
+
+    monkeypatch.setattr(launcher, "datetime", Clock)
+    cloud = tmp_path / "Library/Mobile Documents/com~apple~CloudDocs/trend_v3"
+    cloud.mkdir(parents=True)
+
+    def launch(*, smoke, existing_report=None):
         if existing_report is not None:
             path = root / "reports" / f"{DAY}.html"
             path.parent.mkdir(parents=True)
@@ -201,118 +238,27 @@ def launch_prompt(tmp_path, monkeypatch):
     return launch
 
 
-def test_scheduled_prompt_requires_visual_board_before_api(launch_prompt):
-    prompt = launch_prompt(smoke=False)
+@pytest.mark.parametrize("existing_report", [None, b"existing private HTML"])
+def test_scheduled_prompt_uses_unified_hourly_entry(launch_prompt, existing_report):
+    prompt = launch_prompt(smoke=False, existing_report=existing_report)
 
-    # Morning review precedes conditional verified reuse, which short-circuits
-    # fresh acquisition; needing new facts still follows the visual-first path.
-    morning = "先核对晨间更新"
-    unchanged = (
-        "Only if existing evidence proves no fact change and the original report "
-        "can be verified"
+    prefix = (
+        f"Initialize the scheduled daily session for {DAY} (Asia/Taipei). "
+        "Original immutable host launch ID: "
     )
-    reuse = "reuse it without opening WeChat, fetching data or regenerating it"
-    sync = "recover only missing sync for that frozen revision"
-    fresh = "When fresh board data are needed"
-    app = "read a visible 趋势动物Pro mini-program page"
-    board = "大类资产 → 金融资产"
-    fallback = "board-data API fallback"
-    assert app in prompt
-    assert prompt.index(morning) < prompt.index(unchanged) < prompt.index(reuse)
-    assert prompt.index(reuse) < prompt.index(sync) < prompt.index(fresh)
-    assert prompt.index(fresh) < prompt.index(app) < prompt.index(board)
-    assert "already exists, reuse it" not in prompt
-    assert "有新增或更正才发布下一版" in prompt
-    assert "无前版按 08:30 截至出完整首版并保留缺项" in prompt
-    assert "08:30 后观察的事实只能进入真实截至更晚的修订" in prompt
-    assert prompt.index(board) < prompt.index(fallback)
-    assert "Window → 趋势动物Pro" in prompt
-    assert "overlapping scrolls to the group tail" in prompt
-    assert "every displayed class name and exact strength, including zero" in prompt
-    assert "record the actual attempt or applicable prohibition" in prompt
-    assert "preserve the verified visual rows" in prompt
-    assert "only unreadable or missing board fields" in prompt
-    assert "zero board-data API calls" in prompt
-    assert "collection.py closeout" in prompt
-    assert "board-acquisition.json" in prompt and "daily-completion.json" in prompt
-    assert "collection=complete" not in prompt
-    assert "workflow_failed" in prompt
-    assert "--reuse-sha256" not in prompt
-    assert f"paper_cli --report-date {DAY} cycle PLAN" in prompt
-    assert "Preopen approvals wait for their opening" in prompt
-    assert "Fresh approvals after opening may submit" in prompt
-    assert "never authorizes automatic catch-up" in prompt
-    assert "Use the returned actual path for delivery" in prompt
-    assert "DATE-v2.html, DATE-v3.html" in prompt
-    assert "for new formal revisions" in prompt
-    assert (
-        "updates only the latest verified path for the same frozen revision" in prompt
-    )
-    assert "Earlier paths and bytes stay intact" in prompt
-    assert "An occupied name without ownership proof is a sync conflict" in prompt
-    assert "cannot authorize the current paper plan" in prompt
-
-
-def test_scheduled_prompt_uses_report_day_consent_for_chargeable_fallback(
-    launch_prompt,
-):
-    prompt = launch_prompt(smoke=False)
-
-    # This observes the dispatched operator instructions, not live API egress.
-    visual = prompt.index("record the actual attempt or applicable prohibition")
-    proposal = prompt.index("For official API fallback")
-    consent = prompt.index("clear reply such as 可以")
-    resume = prompt.index("later same-day reply")
-    assert visual < proposal < consent < resume
-    for stage in ("board", "directional signal", "membership"):
-        assert stage in prompt[proposal:consent]
-    for detail in ("blocking step", "missing fields", "endpoints",
-                   "estimated cost", "unknown", "original same-day daily tab"):
-        assert detail in prompt[proposal:consent]
-    assert "Verified entirely free data and known-free online pricing" in prompt
-    assert "without asking" in prompt
-    assert "base fee, all requested fields and applicable row fees are zero" in prompt
-    assert "cache expectation alone is insufficient" in prompt
-    assert "available local price evidence first" in prompt
-    assert "If price is unknown, use known-free pricing automatically" in prompt
-    assert "metadata alone does not prove a pricing lookup is free" in prompt
-    assert "paid, possibly paid or still-unknown-cost call" in prompt
-    assert "before sending" in prompt[proposal:consent]
-    assert "Before the first paid, possibly paid or still-unknown-cost call" in prompt
-    assert "ask once for this report day" in prompt[proposal:consent]
-    assert f"可否在 {DAY} 日报中使用收费或费用未知的官方行情 API" in prompt
-    for work in ("榜图", "成分", "信号", "快照", "分页", "补缺", "重跑"):
-        assert work in prompt[proposal:consent]
-    assert "that whole report day" in prompt[consent:]
-    assert "without asking again for each endpoint" in prompt
-    assert "request list or ordinary cost change" in prompt
-    assert "A new report day in its new daily tab needs its own approval" in prompt
-    assert "user-specified monetary, call-count and target limits" in prompt
-    assert "limits remain binding" in prompt
-    assert "stop at those limits" in prompt
-    assert "limited earlier yes never becomes unlimited permission" in prompt
-    assert "no default budget" in prompt
-    assert "For extra paid scope or cost" not in prompt
-    assert "new billable cost, ask again" not in prompt
-    assert "Refusal or silence blocks only those affected calls" in prompt
-    assert "continue other authorized free operations" in prompt
-    assert "free extras within the allowed data scope need no question" in prompt
-    assert "independent user scope limits" in prompt
-    assert "even free calls and online pricing" not in prompt
-    assert "Before ANY official API fallback call" not in prompt
-    for source in ("other tabs", "prior days", "the schedule",
-                   "assistant or host messages", "paper-order replies"):
-        assert source in prompt
-    assert "No separate approval record or second confirmation" in prompt
-    assert "pre-send intent" in prompt
-    assert "08:30 full HTML from available evidence without waiting" in prompt
-    assert "separate commentary" in prompt and "report-link-only delivery" in prompt
-    assert "release locks before asking or waiting" in prompt
-    assert "re-read existing evidence" in prompt[resume:]
-    assert "resume only missing fields" in prompt[resume:]
-    assert "existing same-day revision workflow" in prompt[resume:]
-    assert "UNKNOWN no-replay" in prompt
-    assert "zero board-data API calls" in prompt
+    assert prompt.startswith(prefix)
+    launch = prompt.removeprefix(prefix).split(". ", 1)[0]
+    assert len(launch) == 32 and f"--launch {launch}" in prompt
+    assert "daily-report-sop.md" in prompt
+    assert "trend-v3-daily-report/SKILL.md" in prompt
+    assert "hourly_visual.py" in prompt and f"--slot {DAY}T09:00+08:00" in prompt
+    assert "趋势动物Pro 的金融资产母榜" in prompt
+    assert prompt.index("先读小时暂停状态") < prompt.index("金融资产母榜")
+    assert "publish-report" in prompt and "held-exit-targets" in prompt
+    assert "planning-only" in prompt and "T 日 00:00" in prompt
+    assert "T 日原 tab 新确认" in prompt and "旧回复不可跨日" in prompt
+    for removed in ("08:30", "--formal", "paper_cli", "board-data API fallback"):
+        assert removed not in prompt
 
 
 def test_smoke_prompt_preserves_offline_mode(launch_prompt):
@@ -325,20 +271,3 @@ def test_smoke_prompt_preserves_offline_mode(launch_prompt):
     assert "WeChat" not in prompt
     assert "大类资产 → 金融资产" not in prompt
     assert "collection.py closeout" not in prompt
-
-
-@pytest.mark.parametrize("verified_report", (True, False))
-def test_scheduled_verified_reuse_is_bound_to_prelaunch_report(
-    launch_prompt, verified_report,
-):
-    original = b"existing private HTML"
-    display = b"current HTML with separately verified paper overlay"
-    prompt = launch_prompt(
-        smoke=False, existing_report=display,
-        verified_original=original if verified_report else None,
-    )
-
-    proof = f"--reuse-sha256 {sha256(original).hexdigest()} --reuse-revision v05"
-    assert (proof in prompt) == verified_report
-    assert sha256(display).hexdigest() not in prompt
-    assert "verified_reuse" in prompt

@@ -464,7 +464,7 @@ def run_daily_once(args):
         upload_receipt(home, scope, artifacts[2])
         cutoff = instant(artifacts[2].get("cutoff"))
         report_midnight = datetime.fromisoformat(report_day).replace(tzinfo=TAIPEI)
-        if cutoff is not None and cutoff < report_midnight.replace(hour=8, minute=30):
+        if cutoff is not None and cutoff < report_midnight:
             owner = scheduled_launch(home, root, report_day)
             created = datetime.fromtimestamp(owner["created_ms"] / 1000, UTC)
             if not report_midnight - timedelta(hours=8) <= created <= cutoff <= now:

@@ -55,12 +55,13 @@ describes the private journal shared with the official daily report.
   partial components. No second page version is required for first publication.
   Each existing hourly wake checks substantive fact changes, withdrawals and
   validity. Preserve unchanged originals and observation times. Repeated reads
-  and clock-only changes reuse the current edition. At 08:30 check morning
-  updates in the original tab; publish a revision only for changed facts, or
-  use the existing 08:30 fallback when no first edition exists. Later observations
-  belong only to a revision with its true later cutoff. Publication grants no
-  additional collection, fee, paper planning or trading authority. Scheduled sessions then use the pinned skill collection.py
-  control state to check once per elapsed hourly slot until all frozen target
+  and clock-only changes reuse the current edition. Publish a revision for
+  substantive changes using the actual edition cutoff. Historical editions
+  frozen at 08:30 remain readable at their original cutoffs. Publication
+  grants no additional collection, fee, paper planning or trading authority.
+  Scheduled sessions use the pinned skill's `collection.py` state to check
+  once per elapsed hourly slot, starting at the previous day's Taipei 16:00,
+  until all frozen target
   evidence is verified and the final HTML is published and read back. Never
   delay the initial report, replay missed slots, or poll from normal read/offline
   entry points. Show the report date once in the heading and only overall status plus the next check or confirmation time in the header. Keep pending information on its affected class or card.

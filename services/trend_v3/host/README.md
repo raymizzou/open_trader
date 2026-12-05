@@ -101,54 +101,48 @@ Prepare the schedule with
 `prepare.py RELEASE NEW_OUTPUT --with-lifecycle --with-schedule` after choosing
 the authorized clean release SHA. The optional schedule input is the installed
 owner-controlled `~/Library/LaunchAgents/com.ray.trend507-daily.plist`. Preparation
-checks the job label, trusted launcher argv, legacy 08:30 calendar or
-identical hourly candidate, and absence of competing launch triggers. The
-output keeps the installed job identity and settings and changes its calendar
-to every hour at minute 00 and a separate 08:30 entry. A 120-second interval
-only reconsiders an unsent morning before 16:00. The sync job keeps its existing
-interval. Compare the prior plist and candidate before activation
-and check them both with `plutil -lint`.
+checks the job label, trusted launcher argv, accepted legacy calendars and
+the absence of competing launch triggers. The candidate keeps the job identity
+and settings and uses one calendar entry, minute 00 of each hour. The legacy
+retry interval is removed from this job. The sync job keeps its existing
+interval. Compare the prior plist and candidate before activation and check
+both with `plutil -lint`.
 
 The scheduled entry checks the local Taipei minute even after a delayed
-launchd wake. The host keeps one last reserved slot under trusted
-`daily-state`, including hours skipped for active or unverified originals.
-Both hourly and morning turns use native draft-aware sending in a selected,
-idle original, with the idle-status guard. A separate morning reservation is
-written immediately before submission to a verified existing tab.
-A busy original leaves the morning pending. A known-unsent morning or a late
-wake retries on an eligible host trigger before the 16:00 handover. A possibly
-submitted turn keeps its reservation after timeout. If the 16:00 original was
-missed, the next eligible whole-hour wake before 08:30 creates it once: 16–23
-uses tomorrow's report date, and 00–08 uses today's date. Non-whole-hour wakes
-do not recover it. The new original observes only the actual wake slot; missed
-observations stay missing. At and after 08:30, a genuinely absent original uses
-the existing one-time morning launch path, with no new hourly recovery before
-16:00. An unverifiable original or earlier launch reservation blocks creating a
-replacement. Same-name inventory and dispatch locks remain in force. Both the
-16:00 action and a recovered original read the shared hourly pause state before
-any access to the visible mini-program. A paused or unreadable state prevents
-nightly recovery. The official
-08:30 path, iCloud verification and paper handoff keep their distinct evidence.
+launchd wake. A 16:00 wake opens the next report day's original tab. If that
+launch was missed, the next eligible whole-hour wake can create it once. Hours
+16–23 use tomorrow's report date and hours 00–15 use today's date. Each original
+observes the current slot only. The host reserves each slot in trusted
+`daily-state`, including hours skipped for busy or unverified originals.
+A selected idle original receives a native draft-aware send with the idle
+guard. A possibly submitted notice keeps its reservation after timeout.
+Unverifiable launches, previous attempts, same-name tabs and dispatch locks
+block replacements. A paused or unreadable shared visual state prevents
+hourly notices and recovery launches. The 16:00 startup can still create the
+next original and reads this state before accessing the mini-program.
+
 The original tab publishes through the same-release normal `publish-report`
 entry as soon as applicable verified facts are available after the previous
-16:00 opening. First publication does not require a second page version.
-Existing hourly wakes check fact changes and withdrawals. Repeated observations
-and clock-only changes reuse the current edition. At 08:30, check morning updates
-or use the existing first-report fallback. Preserve each edition's true cutoff,
-original observations and readable prior files.
+16:00 opening. First publication can use a partial set of facts with affected
+items pending. Existing hourly wakes check fact changes and withdrawals.
+Repeated observations and clock-only changes reuse the current edition. Keep
+each edition's true cutoff, original observations and readable prior files,
+including historical editions frozen at 08:30.
 
 The existing `daily_host.py --boot` also discovers a generated next-day report
 after 16:00 from its trusted launch receipt. It reconciles today's and tomorrow's
 files under separate day locks and retains pending uploads. It creates no report
-or additional polling job. Evening and midnight synchronization cannot send a
-paper planning handoff before the report day's 08:30 window. A fresh upload
-receipt does not change the report's paper authority. The host also checks the
-frozen report cutoff. Editions frozen before the report day's 08:30 window stay
-delivery-only after a later upload; a duplicate does not create a morning edition.
-Verified legacy reports with no cutoff field retain their original route, while
-an invalid present cutoff fails closed. Default boot keeps today's top-level
-result and return codes (0 uploaded, 2 pending, 1 host error). A discovered
-next-day result is listed separately in `additional_deliveries`.
+or additional polling job. Qualified T−1 evening editions can receive a
+planning-only handoff from 16:00 until midnight. From midnight, the independent
+execution handoff can reuse that edition and plan until T 16:00 while its evidence
+still qualifies. An edition frozen on T can receive its execution handoff at or
+after its cutoff on T. Openings require a fresh T-day original-tab reply and a
+verified market window. The applicable exchange opening time governs the
+pre-open previous-close evidence checks. Verified legacy reports with no cutoff
+field retain the T-day route. A present invalid cutoff fails closed. Default
+boot keeps today's top-level result and return codes (0 uploaded, 2 pending,
+1 host error). A discovered next-day result is listed separately in
+`additional_deliveries`.
 
 Hourly board inputs carry proven row markets and optional `applicability` using
 the daily collection's verified calendar target contract. Only a row matching
@@ -166,16 +160,17 @@ job plist and the candidate's host files and SOP together, including absence
 records and digests. Before loading the new calendar, unload the old daily
 label from the same GUI domain. Install the same approved pin throughout the
 host launcher, sync, handoff and SOP. Load the one verified candidate plist
-into the original domain and read back the label, launcher argv, both
-calendar entries and the 120-second pending-morning interval. Do not use kickstart to backfill missed slots. Check the
-first 16:00, the midnight ownership, actual original-tab 08:30 board and
-publication outcomes, and the subsequent 16:00 handover. A working tab or
+into the original domain and read back the label, launcher argv, the minute-00
+calendar, and the absence of `StartInterval`. Do not use kickstart to backfill
+missed slots. Check the first 16:00 startup, the midnight paper handoff,
+actual original-tab board and publication outcomes in an eligible whole hour,
+and the subsequent 16:00 handover. A working tab or
 offline fixture does not establish longer login validity.
 
 If rolling back under the authorized plan, unload the candidate daily job
 from the same GUI domain, restore the saved prior job plist, host files and
 SOP as one release set, and reload that exact prior daily plist. Compare the
-loaded job and file hashes to the saved 08:30 configuration. Reconcile any
+loaded job and file hashes to the saved prior configuration. Reconcile any
 possibly delivered notices and pending paper states before intervening in a
 report tab. Preserve the trusted launch, slot, upload, approval, fee and
 order receipts.

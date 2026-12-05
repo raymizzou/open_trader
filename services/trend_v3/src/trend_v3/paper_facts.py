@@ -883,13 +883,10 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
         if rows is None:
             return None
         cutoff = instant(info["cutoff"])
-        local = cutoff.astimezone(TAIPEI)
         report_day = day(report["date"])
-        early = local.date() != report_day or local.time() < time(8, 30)
         start = datetime.combine(report_day - timedelta(days=1), time(16), TAIPEI)
-        if for_paper and early and not start <= cutoff < datetime.combine(
-            report_day, time(8, 30), TAIPEI,
-        ):
+        next_day = datetime.combine(report_day + timedelta(days=1), time(0), TAIPEI)
+        if for_paper and not start <= cutoff < next_day:
             raise ValueError("daily observation evidence unverified")
         checked = {}
         originals, documents = {}, {}
@@ -909,19 +906,21 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
                     original = private_bytes(root / path)
                     checked[path] = sha256(original).hexdigest()
                     originals[path] = original
-                    if for_paper and early and path.parts[1] != "frames":
+                    if for_paper and path.parts[1] != "frames":
                         document = strict_json(original)
+                        documents[path] = document
                         received = (
                             document.get("response") or document.get("received") or {}
                         )
-                        stamps = (
-                            document.get("observed_at"), received.get("received_at"),
-                        )
-                        for stamp in stamps:
-                            if stamp is not None and (
-                                instant(stamp) is None or instant(stamp) > cutoff
-                            ):
-                                raise ValueError("observation time is unverified")
+                        if not isinstance(received, dict):
+                            raise ValueError("observation time is unverified")
+                        for holder, key in (
+                            (document, "observed_at"), (received, "received_at"),
+                        ):
+                            if key in holder:
+                                stamp = instant(holder[key])
+                                if stamp is None or stamp > cutoff:
+                                    raise ValueError("observation time is unverified")
                 if checked[path] != source["sha256"]:
                     raise ValueError("observation source digest mismatch")
                 row_sources[path] = source
@@ -1079,20 +1078,32 @@ def closing_update_gap(row, expected, updated, broker):
     )
 
 
+def market_opens_at(report_day, row):
+    market = BRIDGE_MARKETS.get(row["market"], row["market"])
+    if market == "HK" and row.get("instrument_type") == "future":
+        return datetime.combine(report_day, HSI_MORNING[0], ZoneInfo("Asia/Hong_Kong"))
+    equity = EQUITIES.get("SH" if market == "CN" else market)
+    if equity is not None:
+        timezone, _, opens, _, _ = equity
+        return datetime.combine(report_day, opens, ZoneInfo(timezone))
+    return None
+
+
 def previous_close_gap(report, row, root, *, broker=None):
     """Fail an early candidate closed without discarding independent classes."""
     cutoff = instant(report["cutoff"])
-    local = cutoff.astimezone(TAIPEI)
-    if local.date() == day(report["date"]) and local.time() >= time(8, 30):
+    report_day = day(report["date"])
+    opens = market_opens_at(report_day, row)
+    if opens is not None and cutoff >= opens:
         return None
     collection = report.get("collection") or {}
     market = quote_market_for_source(BRIDGE_MARKETS.get(row["market"], row["market"]))
-    expected = target(collection, market, day(report["date"]))
+    expected = target(collection, market, report_day)
     if expected is None or expected != day(row["target_day"]):
         return "market_calendar_unverified"
     parent = collection.get("parent_board") or {}
     window_start = datetime.combine(
-        day(report["date"]) - timedelta(days=1), time(16), TAIPEI,
+        report_day - timedelta(days=1), time(16), TAIPEI,
     )
     observed = instant(parent.get("observed_at"))
     classes = [item for item in parent.get("groups", [])
