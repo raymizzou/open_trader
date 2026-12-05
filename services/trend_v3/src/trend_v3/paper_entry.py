@@ -34,6 +34,7 @@ from .paper_store import (
     exit_receipt,
     has_danger_authorizations,
     project_holdings,
+    project_verified_holdings,
     save_exit_receipt,
     transaction,
 )
@@ -1289,9 +1290,19 @@ class PaperEntry:
         with transaction(self.database) as store:
             return self.read_status(store, now)
 
-    def read_status(self, store, now, *, has_position_history=True):
+    def read_status(
+        self,
+        store,
+        now,
+        *,
+        has_position_history=True,
+        plan=None,
+        verified_holdings=False,
+    ):
         """Project status from an already-open state snapshot."""
-        plan = self.latest_plan(store)
+        explicit_plan = plan is not None
+        if plan is None:
+            plan = self.latest_plan(store)
         if plan is None:
             return None
         results = []
@@ -1322,12 +1333,17 @@ class PaperEntry:
             pending_codes.add(line["code"])
         has_danger = has_danger_authorizations(store)
         history = store.execute(
-            """SELECT attempts.*, plans.body FROM attempts
+            """SELECT attempts.*, plans.body, plans.created AS plan_created
+               FROM attempts
                JOIN plans ON plans.id = attempts.plan
                WHERE plans.report_day = ? ORDER BY plans.created, attempts.rowid""",
             (self.session["date"],),
         )
         for ordinal, attempt in enumerate(history, 1):
+            if explicit_plan:
+                plan_created = instant(attempt["plan_created"])
+                if plan_created is not None and plan_created > now:
+                    continue
             if attempt["token"] in replaced:
                 continue
             old_plan = json.loads(attempt["body"])
@@ -1392,7 +1408,19 @@ class PaperEntry:
             "date": plan["date"],
             "report_version": plan["report_version"],
             "holdings": (
-                self.holdings_projection(store, plan, now) if has_position_history
+                (
+                    project_verified_holdings(
+                        store.execute(
+                            "SELECT identity, as_of, body FROM position_history"
+                        ),
+                        plan["date"],
+                        plan["report_version"],
+                        now,
+                    )[0]
+                    if verified_holdings
+                    else self.holdings_projection(store, plan, now)
+                )
+                if has_position_history
                 else project_holdings([], plan["date"], plan["report_version"], now)
             ),
             "results": results,

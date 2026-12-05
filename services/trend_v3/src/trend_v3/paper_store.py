@@ -8,7 +8,7 @@ from contextlib import closing, contextmanager
 from hashlib import sha256
 
 from .paper_authority import require_private_dir, strict_json
-from .paper_evidence import instant
+from .paper_evidence import decimal, instant, text
 
 EXIT_RECEIPTS = """CREATE TABLE IF NOT EXISTS exit_receipts (
     token TEXT NOT NULL REFERENCES attempts(token),
@@ -175,7 +175,82 @@ def project_holdings(rows, report_day, revision, now):
     }
 
 
-def retained_holdings(root, report_day, revision, cutoff):
+def project_verified_holdings(rows, report_day, revision, now):
+    """Project only independently verified latest positions at or before now."""
+    fields = (
+        "code",
+        "market",
+        "product",
+        "currency",
+        "quantity",
+        "average_entry",
+        "unrealized_pnl",
+    )
+    latest = {}
+    for row in rows:
+        at = instant(row["as_of"])
+        if at is None:
+            raise ValueError("position observation time is unverified")
+        if at > now:
+            continue
+        key = row["identity"]
+        previous = latest.get(key)
+        if previous is not None and at < previous[0]:
+            continue
+        body = strict_json(row["body"])
+        if not isinstance(body, dict) or instant(body.get("as_of")) != at:
+            raise ValueError("position observation identity is unverified")
+        if previous is not None and at == previous[0] and previous[1] != body:
+            body = None
+        latest[key] = (at, body)
+    positions = []
+    all_verified_zero = bool(latest)
+    has_verified_zero = False
+    for _, body in latest.values():
+        if body is None:
+            all_verified_zero = False
+            continue
+        qty = decimal(body.get("quantity"))
+        source = body.get("source")
+        if source == "manual":
+            verified = (
+                body.get("market") == "CRYPTO"
+                and body.get("product") == "crypto"
+                and text(body.get("source_session"))
+                and text(body.get("source_event"))
+                and qty is not None
+                and qty >= 0
+            )
+        elif source is None:
+            if "attribution_verified" in body:
+                verified = body.get("attribution_verified") is True and qty is not None
+            else:
+                verified = qty is not None and (
+                    qty == 0 or decimal(body.get("unrealized_pnl")) is not None
+                )
+        else:
+            verified = False
+        if not verified:
+            all_verified_zero = False
+            continue
+        if qty == 0:
+            has_verified_zero = True
+            continue
+        all_verified_zero = False
+        positions.append({field: body.get(field) for field in fields})
+    return (
+        {
+            "schema": "trend-v3-paper-holdings.v1",
+            "date": report_day,
+            "report_version": revision,
+            "verified_flat": all_verified_zero,
+            "positions": positions,
+        },
+        has_verified_zero,
+    )
+
+
+def retained_holdings(root, report_day, revision, cutoff, *, verified_only=True):
     """Read the verified position observations as of the report cutoff."""
     path = root / "reports/_evidence/.paper-entry/state.sqlite3"
     try:
@@ -191,6 +266,16 @@ def retained_holdings(root, report_day, revision, cutoff):
     connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)
     with closing(connection) as db:
         db.row_factory = sqlite3.Row
+        if db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='position_history'"
+        ).fetchone() is None:
+            return None
+        if verified_only:
+            holdings, _ = project_verified_holdings(
+                db.execute("SELECT identity, as_of, body FROM position_history"),
+                report_day, revision, cutoff,
+            )
+            return holdings
         return project_holdings(
             db.execute("SELECT * FROM position_history"), report_day, revision, cutoff
         )

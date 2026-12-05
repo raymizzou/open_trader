@@ -2595,3 +2595,54 @@ def test_standalone_completed_exit_displays_without_selection_held_exits(
     assert exits[0]["closed_at"] == closed_day
     assert exits[0]["filled"] == 100
     assert exits[0]["remaining"] == 0
+
+    # Round-2 #9: When an empty same-revision plan arrives on closed_day, the
+    # verified same-day completed exit MUST still be retained (not dropped!).
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    later = settled_at + timedelta(minutes=5)
+    from trend_v3.paper_entry import fingerprint
+    from trend_v3.paper_store import transaction
+
+    plan_hash = sha256(b"empty-v09").hexdigest()
+    empty_plan = {
+        "id": "empty-v09-plan",
+        "date": closed_day,
+        "report_version": "v09",
+        "report_hash": plan_hash,
+        "owner": "owner",
+        "session": "sess-v09",
+        "lines": [],
+        "skipped": [],
+    }
+    empty_plan["content_hash"] = fingerprint(
+        {k: v for k, v in empty_plan.items() if k != "id"}
+    )
+    with transaction(database) as store:
+        store.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?)",
+            (empty_plan["id"], closed_day, json.dumps(empty_plan), later.isoformat()),
+        )
+        store.execute(
+            "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
+            (closed_day, empty_plan["id"]),
+        )
+    info_v09 = {
+        "report_date": closed_day,
+        "revision": "v09",
+        "projection_sha256": "empty-",
+        "selection_sha256": "v09",
+    }
+    status_with_plan = paper_report.stored_status(
+        root,
+        closed_day,
+        later,
+        info_v09,
+        selection={"report_date": closed_day, "cutoff": later.isoformat()},
+        standalone_holdings=True,
+    )
+    assert status_with_plan is not None
+    plan_exits = status_with_plan.get("held_exits", [])
+    assert len(plan_exits) == 1
+    assert plan_exits[0]["code"] == "US.ABC"
+    assert plan_exits[0]["state"] == "filled"
+    assert plan_exits[0]["filled"] == 100

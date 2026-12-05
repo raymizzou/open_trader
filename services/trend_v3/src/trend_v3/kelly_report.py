@@ -49,6 +49,7 @@ _DISCIPLINE_VERSION = re.compile(r"v[0-9]+(?:\.[0-9]+)*")
 
 _POSITION_FIELDS = ("code", "market", "product", "currency")
 _UNVERIFIED = (AttributeError, KeyError, OSError, TypeError, ValueError, sqlite3.Error)
+_INVALID_DATE = object()
 
 
 def catalog(report, directory, as_of):
@@ -230,7 +231,7 @@ def _board_fallback_rows(fallback, gaps, visual_rows, row_dates, limit_day):
 def _unavailable_api_board(proof, observed, cutoff, as_of, limit_day, proj_version):
     version = proof.get("board_version")
     if proj_version is not None and version != proj_version:
-        return [], False, False
+        return [], False, False, False
     fallback = _board_api_evidence(proof, observed, version, cutoff, as_of)
     values = fallback.get("rows")
     rows = _board_rows_map(values, limit_day)
@@ -244,19 +245,59 @@ def _unavailable_api_board(proof, observed, cutoff, as_of, limit_day, proj_versi
         and isinstance(values, list)
         and count == len(rows) == len(values)
     ):
-        return list(rows.keys()), True, False
-    return [], False, False
+        return list(rows.keys()), False, True, False
+    return [], False, False, False
+
+
+def _board_parent_consistent(parent, version, observed, count, combined, complete):
+    if (
+        (parent.get("version") is not None and parent.get("version") != version)
+        or (
+            parent.get("observed_at") is not None
+            and instant(parent.get("observed_at")) != observed
+        )
+        or (
+            parent.get("row_count") is not None
+            and count is not None
+            and parent.get("row_count") != count
+        )
+    ):
+        return False
+    parent_groups = parent.get("groups")
+    if parent_groups is None:
+        return not complete
+    if not isinstance(parent_groups, list):
+        return False
+    normalized = []
+    for row in parent_groups:
+        if not isinstance(row, dict):
+            return False
+        normalized.append({
+            k: row.get(k) for k in ("name", "strength", "row_date")
+        })
+    if parent.get("complete") is True or complete:
+        return (
+            parent.get("state") == "verified"
+            and parent.get("version") == version
+            and instant(parent.get("observed_at")) == observed
+            and parent.get("row_count") == len(combined)
+            and normalized == list(combined.values())
+        )
+    return all(
+        row.get("name") in combined and combined[row["name"]] == row
+        for row in normalized
+    )
 
 
 def _current_board_groups(report, directory, as_of):
-    """Inspect current board evidence; return (groups, verified_complete, tampered)."""
+    """Return (groups, strict_complete, prior_complete, tampered)."""
     strict = None
     try:
         strict = catalog(report, directory, as_of)
     except _UNVERIFIED:
         strict = None
     if strict:
-        return strict, True, False
+        return strict, True, True, False
 
     selection = report.selection
     sources = selection.get("sources", {})
@@ -271,25 +312,25 @@ def _current_board_groups(report, directory, as_of):
     limit_day = day(report_day)
     cutoff = instant(report.info.get("cutoff"))
     if cutoff is None or limit_day is None:
-        return [], False, False
+        return [], False, False, False
 
     if source_key is not None:
         source = sources[source_key]
         if source != "board-acquisition.json":
-            return [], False, False
+            return [], False, False, False
         try:
             raw = private_bytes(directory / source)
             expected_sha = selection["source_sha256"][source_key]
         except _UNVERIFIED:
-            return [], False, True
+            return [], False, False, True
         if sha256(raw).hexdigest() != expected_sha:
-            return [], False, True
+            return [], False, False, True
         try:
             proof = strict_json(raw)
         except _UNVERIFIED:
-            return [], False, True
+            return [], False, False, True
         if not isinstance(proof, dict):
-            return [], False, True
+            return [], False, False, True
 
         window_end = datetime.combine(limit_day, time(16), TAIPEI)
         observed = instant(proof.get("observed_at"))
@@ -304,7 +345,7 @@ def _current_board_groups(report, directory, as_of):
             and observed <= cutoff
             and observed <= as_of
         ):
-            return [], False, False
+            return [], False, False, False
 
         proj_version = report.projection.get("board_version")
         if proof.get("attempted") is not True:
@@ -318,7 +359,7 @@ def _current_board_groups(report, directory, as_of):
                 return _unavailable_api_board(
                     proof, observed, cutoff, as_of, limit_day, proj_version,
                 )
-            return [], False, False
+            return [], False, False, False
 
         version = proof.get("board_version", proof.get("page_timestamp"))
         scope_ok = (
@@ -334,7 +375,7 @@ def _current_board_groups(report, directory, as_of):
                 return _unavailable_api_board(
                     proof, observed, cutoff, as_of, limit_day, proj_version,
                 )
-            return [], False, False
+            return [], False, False, False
 
         if (
             proof.get("coverage") == "unavailable"
@@ -344,21 +385,14 @@ def _current_board_groups(report, directory, as_of):
                 proof, observed, cutoff, as_of, limit_day, proj_version,
             )
 
-        if (
-            source_key == "board"
-            and parent.get("version") is not None
-            and parent.get("version") != version
-        ):
-            return [], False, False
-
         values = proof.get("rows")
         values = values if isinstance(values, list) else []
         visual_rows = _board_rows_map(values, limit_day)
         row_dates = {
             row["name"]: (
                 row["row_date"]
-                if (rd := day(row.get("row_date"))) is not None and rd <= limit_day
-                else None
+                if day(row.get("row_date")) is not None
+                else (_INVALID_DATE if row.get("row_date") is not None else None)
             )
             for row in values
             if isinstance(row, dict)
@@ -375,7 +409,7 @@ def _current_board_groups(report, directory, as_of):
         )
         visual_complete = closed_scope and count == len(visual_rows) == len(values)
         if visual_complete and calls != 0:
-            return [], False, False
+            return [], False, False, False
         fallback_rows = {}
         if not visual_complete:
             evidence = _board_api_evidence(proof, observed, version, cutoff, as_of)
@@ -383,16 +417,20 @@ def _current_board_groups(report, directory, as_of):
                 evidence, proof.get("gaps"), visual_rows, row_dates, limit_day,
             )
         combined = visual_rows | fallback_rows
-        verified_complete = (visual_complete and calls == 0) or (
+        prior_complete = (visual_complete and calls == 0) or (
             bool(fallback_rows)
             and closed_scope
             and count == len(combined)
             and row_dates.keys() <= combined.keys()
             and (proj_version is None or proj_version == version)
         )
-        if not verified_complete and proof.get("coverage") == "complete":
-            return [], False, False
-        return list(combined.keys()), verified_complete, False
+        if not prior_complete and proof.get("coverage") == "complete":
+            return [], False, False, False
+        if source_key == "board" and not _board_parent_consistent(
+            parent, version, observed, count, combined, prior_complete,
+        ):
+            return [], False, False, False
+        return list(combined.keys()), False, prior_complete, False
 
     # Projection-only partial parent_board fallback (no board-acquisition.json bound).
     observed = instant(parent.get("observed_at"))
@@ -435,8 +473,8 @@ def _current_board_groups(report, directory, as_of):
             ):
                 seen.add(name)
                 groups.append(name)
-        return groups, False, False
-    return [], False, False
+        return groups, False, False, False
+    return [], False, False, False
 
 
 def _prior_complete_catalog(root, report_day, revision, cutoff, as_of):
@@ -482,7 +520,7 @@ def _prior_complete_catalog(root, report_day, revision, cutoff, as_of):
             prior = frozen_report(root, cand_day, cand_rev, commit)
             if prior.info != info:
                 continue
-            prior_groups, prior_complete, tampered = _current_board_groups(
+            prior_groups, _, prior_complete, tampered = _current_board_groups(
                 prior, rev_dir, as_of,
             )
             if prior_groups and prior_complete and not tampered:
@@ -1391,7 +1429,7 @@ def report_kelly(
     elif standalone is not _READ_STANDALONE:
         standalone_paper = standalone
     if allow_fallback:
-        current_groups, strict_complete, tampered = _current_board_groups(
+        current_groups, strict_complete, _, tampered = _current_board_groups(
             report, directory, as_of,
         )
         if tampered:
@@ -1634,7 +1672,7 @@ def offline_render_context(path, report_day, revision, input_sha256):
 
     captured = _offline_report(path, report_day, revision, input_sha256)
     if captured is None:
-        return None, None
+        return False, None, None
     root, report, as_of, _, _ = captured
     kelly = report_kelly(root, path.parent, report, as_of, standalone=None)
     try:
@@ -1644,7 +1682,7 @@ def offline_render_context(path, report_day, revision, input_sha256):
         )
     except _UNVERIFIED:
         paper = None
-    return kelly, paper
+    return True, kelly, paper
 
 
 def offline_verified_reader(path, report_day, revision, input_sha256):

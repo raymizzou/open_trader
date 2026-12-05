@@ -402,9 +402,10 @@ def render(
     instrument_heat=None,
     kelly=None,
     paper_status=None,
+    allow_embedded_paper=True,
 ):
     assessment = assess(report)
-    paper = report.get("paper_entry")
+    paper = report.get("paper_entry") if allow_embedded_paper else None
     if isinstance(paper, dict):
         paper = {key: value for key, value in paper.items()
                  if key not in ("manual_fills", "manual_status")}
@@ -529,8 +530,9 @@ def main():
 def render_input(args, raw):
     kelly = None
     paper_status = None
+    allow_embedded_paper = True
     input_digest = sha256(raw).hexdigest()
-    sealed = False
+    has_delivery_trace = False
     if args.verified_reader or (
         args.report_revision and args.input.name == "reader-projection.json"
     ):
@@ -546,13 +548,23 @@ def render_input(args, raw):
         )
         if args.verified_reader:
             return offline_verified_reader(*evidence)
-        ver_path = args.input.absolute().parent / "report-verification.json"
-        sealed = os.path.lexists(ver_path)
-        if sealed:
-            kelly, paper_status = offline_render_context(*evidence)
+        parent = args.input.absolute().parent
+        has_delivery_trace = any(
+            os.path.lexists(parent / name)
+            for name in (
+                "report-verification.json",
+                "reader-original.html",
+                "paper-display.json",
+                "history",
+            )
+        )
+        if has_delivery_trace:
+            authenticated, kelly, paper_status = offline_render_context(*evidence)
+            if not authenticated:
+                allow_embedded_paper = False
     report = load_report(args.input, parse_float=Decimal, raw=raw)
     if (
-        not sealed and args.report_revision
+        not has_delivery_trace and args.report_revision
         and args.input.name == "reader-projection.json"
     ):
         import sqlite3
@@ -642,11 +654,14 @@ def render_input(args, raw):
                     )
                 except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                     paper_status = None
+            else:
+                allow_embedded_paper = False
     return render(
         report, TEMPLATE_PATH.read_text(encoding="utf-8"),
         report_revision=args.report_revision,
         kelly=kelly,
         paper_status=paper_status,
+        allow_embedded_paper=allow_embedded_paper,
         instrument_heat=(
             recorded_instrument_heat(args.input, report)
             if args.report_revision in (None, report.get("revision"))

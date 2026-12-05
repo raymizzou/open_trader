@@ -820,6 +820,11 @@ def dated_projection(report):
                     if not target_contradictory and target is None:
                         proof = collection.get("target_evidence", {}).get(market)
                         if proof is not None:
+                            through = (
+                                valid_date(proof.get("covered_through"))
+                                if isinstance(proof, dict)
+                                else None
+                            )
                             sessions = (
                                 proof.get("sessions", [])
                                 if isinstance(proof, dict)
@@ -828,13 +833,18 @@ def dated_projection(report):
                             coherent_undercovered = (
                                 isinstance(proof, dict)
                                 and proof.get("state") == "verified"
+                                and proof.get("kind") == "equity"
                                 and proof.get("report_date") == report["date"]
                                 and proof.get("basis_date") == basis
                                 and isinstance(proof.get("source"), str)
                                 and bool(proof["source"].strip())
+                                and isinstance(through, str)
+                                and through < basis
                                 and isinstance(sessions, list)
                                 and all(
-                                    valid_date(value) == value and value <= basis
+                                    isinstance(value, str)
+                                    and valid_date(value) == value
+                                    and value <= through
                                     for value in sessions
                                 )
                                 and target_dates(report["date"], {market: proof}).get(

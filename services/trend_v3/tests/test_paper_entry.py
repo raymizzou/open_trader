@@ -8911,3 +8911,344 @@ def test_standalone_holdings_review_invariants_and_fail_closed(
     downgraded = stripped | {"presentation": DECOUPLED_PRESENTATION}
     with pytest.raises(ValueError):
         verified_display(root, info_v2, manifest=downgraded)
+
+
+def test_standalone_holdings_round2_invariants(tmp_path, monkeypatch, capsys):
+    import test_manual_trade as manual_fixture
+
+    from trend_v3 import paper_futu
+    from trend_v3.paper_report import (
+        DECOUPLED_PRESENTATION,
+        KELLY_PRESENTATION,
+        prepare_report_evidence,
+        refresh_report,
+        stored_status,
+        verified_display,
+    )
+    from trend_v3.paper_store import retained_holdings
+
+    service_root = Path(__file__).resolve().parents[1]
+    renderer = service_root / ".agents/skills/trend-v3-daily-report/render_report.py"
+
+    root, _, _, open_at, sdk, _, _, _ = kelly_report_capture(
+        tmp_path, monkeypatch, capsys, minute=45,
+    )
+    sdk.writes.clear()
+    monkeypatch.setattr(
+        paper_futu,
+        "FutuPaperBroker",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("OpenD must not run")),
+    )
+    report_day = open_at.date().isoformat()
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    env = {**os.environ, "HOME": str(tmp_path), "PYTHONPATH": str(service_root / "src")}
+
+    # Round-2 #12a: retained_holdings() (used by publish-report when optional
+    # files exist and by manual merge) must filter out unattributed rows.
+    at_mix = open_at + timedelta(minutes=10)
+    with paper_entry.transaction(database) as store:
+        store.execute(
+            "INSERT INTO position_history VALUES (?, ?, ?)",
+            (
+                "unattr-5",
+                at_mix.isoformat(),
+                json.dumps({
+                    "code": "US.OLD",
+                    "market": "US",
+                    "product": "stock",
+                    "currency": "USD",
+                    "quantity": "5",
+                    "average_entry": "10",
+                    "unrealized_pnl": None,
+                    "attribution_verified": False,
+                    "as_of": at_mix.isoformat(),
+                }),
+            ),
+        )
+    filtered = retained_holdings(root, report_day, "v02", at_mix)
+    assert [row["code"] for row in filtered["positions"]] == ["SZ.309987"]
+
+    # Round-2 #11 (reverse): v01 with valid bound plan -> verified manifest ->
+    # authentic v02 with its own bound plan in current_plan -> v01 manifest MUST
+    # still verify cleanly!
+    v1_dir = root / "reports/_evidence" / report_day / "v01"
+    v1_info = json.loads(
+        (v1_dir / "report-verification.json").read_text(encoding="utf-8")
+    )
+    v1_refresh_at = open_at + timedelta(minutes=12)
+    v1_manifest = refresh_report(root, report_day, RELEASE, v1_refresh_at)
+    assert v1_manifest is not None and v1_manifest["revision"] == "v01"
+    v1_bytes = (root / "reports" / f"{report_day}.html").read_bytes()
+    assert verified_display(root, v1_info, manifest=v1_manifest) == v1_bytes
+
+    # Publish authentic v02 and replace current_plan with a v02-bound plan.
+    v2_cutoff = open_at + timedelta(minutes=20)
+    ed_v2 = root / "reports/_evidence" / report_day / "v02"
+    ed_v2.mkdir(mode=0o700, parents=True)
+    proj_v2_doc = {
+        "date": report_day,
+        "revision": "v02",
+        "cutoff": v2_cutoff.isoformat(),
+        "board_date": DAY,
+        "board_version": f"{report_day} 09:10",
+        "collection": {},
+        "short": [],
+        "long": [],
+        "paper_entry": {
+            "schema": "trend-v3-paper-entry.v1",
+            "date": report_day,
+            "report_version": "v02",
+            "results": [],
+            "skipped": [],
+            "holdings": {
+                "schema": "trend-v3-paper-holdings.v1",
+                "date": report_day,
+                "report_version": "v02",
+                "verified_flat": False,
+                "positions": [
+                    {
+                        "code": "US.OLD",
+                        "market": "US",
+                        "product": "stock",
+                        "currency": "USD",
+                        "quantity": "5",
+                        "average_entry": "10",
+                        "unrealized_pnl": None,
+                    },
+                ],
+            },
+        },
+    }
+    proj_v2 = private_input(ed_v2, "reader-projection.json", proj_v2_doc)
+    private_input(
+        ed_v2,
+        "selection-draft.json",
+        {
+            "report_date": report_day,
+            "revision": "v02",
+            "cutoff": v2_cutoff.isoformat(),
+            "source": {"commit": RELEASE},
+            "sources": {},
+            "source_sha256": {},
+        },
+    )
+    fees_v2 = private_input(ed_v2, "fees.json", {})
+    sel_v2 = prepare_report_evidence(root, report_day, "v02", RELEASE)
+    reader_path = root / "reports" / f"{report_day}.html"
+    orig_v2_html = (
+        '<section id="simulation"><h2>模拟盘持仓情况</h2>'
+        '<div class="holdings"><h3>A股</h3><table><tbody>'
+        "<tr><td>309987</td><td>700 股</td><td>¥27.35</td><td>—</td></tr>"
+        "</tbody></table></div></section>"
+        '<section id="kelly"><h2>当前凯利胜率</h2>'
+        '<p class="positions-note">未接入</p></section>'
+    ).encode("utf-8")
+    reader_path.write_bytes(orig_v2_html)
+    reader_path.chmod(0o600)
+    info_v2 = {
+        "report_date": report_day,
+        "revision": "v02",
+        "cutoff": v2_cutoff.isoformat(),
+        "source": {"commit": RELEASE},
+        "status": "reader_verified",
+        "checks": dict.fromkeys(
+            ("template", "privacy", "allowlist", "evidence_consistency"), True,
+        ),
+        "projection_sha256": sel_v2["projection_sha256"],
+        "selection_sha256": sel_v2["selection_sha256"],
+        "fees_sha256": sha256(fees_v2.read_bytes()).hexdigest(),
+        "report_sha256": sha256(orig_v2_html).hexdigest(),
+    }
+    ver_v2 = private_input(ed_v2, "report-verification.json", info_v2)
+
+    # Round-2 #1: Sealed edition with mismatched projection digest and embedded
+    # matching paper_entry must NOT render embedded US.OLD; also missing
+    # report-verification.json with reader-original.html trace must fail closed.
+    raw_proj_bytes = proj_v2.read_bytes()
+    proj_v2.write_bytes(raw_proj_bytes + b"\n")
+    tampered_emb = tmp_path / "tampered-embedded.html"
+    res_emb = subprocess.run(
+        [
+            sys.executable, str(renderer), str(proj_v2), str(tampered_emb),
+            "--report-revision", "v02",
+        ],
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert res_emb.returncode == 0, res_emb.stderr
+    assert "US.OLD" not in tampered_emb.read_text(encoding="utf-8")
+    assert "309987" not in tampered_emb.read_text(encoding="utf-8")
+    proj_v2.write_bytes(raw_proj_bytes)
+
+    # Round-2 #3 (mixed verified zero + unattributed row): must clear stale
+    # 700 shares with 持仓证据待核 (not return None leaving stale 700 shares).
+    at_mixed_flat = v2_cutoff + timedelta(minutes=2)
+    with paper_entry.transaction(database) as store:
+        (pos_key, pos_body) = store.execute(
+            "SELECT identity, body FROM position_history "
+            "WHERE identity != 'unattr-5' ORDER BY as_of DESC LIMIT 1",
+        ).fetchone()
+        flat_pos = json.loads(pos_body) | {
+            "quantity": "0",
+            "unrealized_pnl": None,
+            "attribution_verified": True,
+            "as_of": at_mixed_flat.isoformat(),
+        }
+        store.execute(
+            "INSERT INTO position_history VALUES (?, ?, ?)",
+            (pos_key, at_mixed_flat.isoformat(), json.dumps(flat_pos)),
+        )
+    mixed_flat_manifest = refresh_report(root, report_day, RELEASE, at_mixed_flat)
+    assert mixed_flat_manifest is not None
+    assert mixed_flat_manifest["presentation"] == DECOUPLED_PRESENTATION
+    mixed_flat_html = reader_path.read_text(encoding="utf-8")
+    assert "700 股" not in mixed_flat_html
+    assert "持仓证据待核" in mixed_flat_html
+    assert "已核实的 V3 头寸已归零" not in mixed_flat_html
+    assert verified_display(root, info_v2, manifest=mixed_flat_manifest) == (
+        reader_path.read_bytes()
+    )
+
+    # Round-2 #1 (missing report-verification.json while reader-original.html &
+    # paper-display.json exist): ordinary CLI must NOT treat as fresh draft.
+    ver_v2_bytes = ver_v2.read_bytes()
+    ver_v2.unlink()
+    missing_ver = tmp_path / "missing-ver-with-trace.html"
+    res_mv = subprocess.run(
+        [
+            sys.executable, str(renderer), str(proj_v2), str(missing_ver),
+            "--report-revision", "v02",
+        ],
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert res_mv.returncode == 0, res_mv.stderr
+    assert "US.OLD" not in missing_ver.read_text(encoding="utf-8")
+    assert "309987" not in missing_ver.read_text(encoding="utf-8")
+    ver_v2.write_bytes(ver_v2_bytes)
+    ver_v2.chmod(0o600)
+
+    # Round-2 N2: Pure-auto v7 manifest created BEFORE any manual journal exists
+    # must stay verifiable even after a later manual trade is recorded AND the
+    # manual journal subsequently becomes unavailable/corrupted!
+    at_later_manual = at_mixed_flat + timedelta(minutes=10)
+    manual_fixture.record(
+        tmp_path,
+        manual_fixture.trade(trade_day=report_day, contract="EX2703", quantity=2),
+        now=at_later_manual.isoformat(),
+    )
+    assert verified_display(root, info_v2, manifest=mixed_flat_manifest) == (
+        mixed_flat_html.encode("utf-8")
+    )
+    journal_db = root / "manual-paper/trades.sqlite3"
+    saved_journal = journal_db.read_bytes()
+    journal_db.write_bytes(b"corrupt")
+    assert verified_display(root, info_v2, manifest=mixed_flat_manifest) == (
+        mixed_flat_html.encode("utf-8")
+    )
+    journal_db.write_bytes(saved_journal)
+
+    # Round-2 #11: Replace current_plan with a v02 plan and re-verify v01!
+    at_v2_plan = at_later_manual + timedelta(minutes=2)
+    with paper_entry.transaction(database) as store:
+        v2_plan = {
+            "id": "plan-v02-replaces-v01",
+            "date": report_day,
+            "report_version": "v02",
+            "report_hash": sha256(
+                (info_v2["projection_sha256"] + info_v2["selection_sha256"]).encode()
+            ).hexdigest(),
+            "owner": "owner",
+            "session": "sess-v02",
+            "lines": [],
+            "skipped": [],
+        }
+        store.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?)",
+            (v2_plan["id"], report_day, json.dumps(v2_plan), at_v2_plan.isoformat()),
+        )
+        store.execute(
+            "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
+            (report_day, v2_plan["id"]),
+        )
+    assert verified_display(root, v1_info, manifest=v1_manifest) == v1_bytes
+
+    # Round-2 #2: Manual display whose reader-original.html already embeds
+    # manual futures MUST reject v5 downgrade when manual journal is unavailable.
+    v3_cutoff = at_v2_plan + timedelta(minutes=5)
+    ed_v3 = root / "reports/_evidence" / report_day / "v03"
+    ed_v3.mkdir(mode=0o700, parents=True)
+    proj_v3 = private_input(
+        ed_v3,
+        "reader-projection.json",
+        {
+            "date": report_day,
+            "revision": "v03",
+            "cutoff": v3_cutoff.isoformat(),
+            "board_date": DAY,
+            "board_version": f"{report_day} 09:30",
+            "collection": {},
+            "short": [],
+            "long": [],
+        },
+    )
+    private_input(
+        ed_v3,
+        "selection-draft.json",
+        {
+            "report_date": report_day,
+            "revision": "v03",
+            "cutoff": v3_cutoff.isoformat(),
+            "source": {"commit": RELEASE},
+            "sources": {},
+            "source_sha256": {},
+        },
+    )
+    fees_v3 = private_input(ed_v3, "fees.json", {})
+    sel_v3 = prepare_report_evidence(root, report_day, "v03", RELEASE)
+    v3_html_path = tmp_path / "v03-init.html"
+    res_v3 = subprocess.run(
+        [
+            sys.executable, str(renderer), str(proj_v3), str(v3_html_path),
+            "--report-revision", "v03",
+        ],
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert res_v3.returncode == 0, res_v3.stderr
+    v3_init_html = v3_html_path.read_text(encoding="utf-8")
+    # Round-2 #12b: unattributed US.OLD 5 shares must NOT leak into manual merge!
+    assert "US.OLD" not in v3_init_html
+    assert "EX2703" in v3_init_html and "2 手" in v3_init_html
+    reader_path.write_bytes(v3_html_path.read_bytes())
+    reader_path.chmod(0o600)
+    info_v3 = {
+        "report_date": report_day,
+        "revision": "v03",
+        "cutoff": v3_cutoff.isoformat(),
+        "source": {"commit": RELEASE},
+        "status": "reader_verified",
+        "checks": dict.fromkeys(
+            ("template", "privacy", "allowlist", "evidence_consistency"), True,
+        ),
+        "projection_sha256": sel_v3["projection_sha256"],
+        "selection_sha256": sel_v3["selection_sha256"],
+        "fees_sha256": sha256(fees_v3.read_bytes()).hexdigest(),
+        "report_sha256": sha256(reader_path.read_bytes()).hexdigest(),
+    }
+    private_input(ed_v3, "report-verification.json", info_v3)
+    v3_manifest = refresh_report(
+        root, report_day, RELEASE, v3_cutoff + timedelta(minutes=1),
+    )
+    assert v3_manifest is not None
+    # Corrupt manual journal (no host attestation) and try v5 downgrade shape.
+    journal_db.write_bytes(b"corrupt")
+    v5_forged = {
+        k: v for k, v in v3_manifest.items()
+        if k not in ("manual_snapshot", "manual_events")
+    } | {"presentation": KELLY_PRESENTATION}
+    with pytest.raises(ValueError):
+        verified_display(root, info_v3, manifest=v5_forged)
+    v2_with_plan = stored_status(
+        root, report_day, at_v2_plan, info_v2, standalone_holdings=True,
+    )
+    assert v2_with_plan is not None
+    assert v2_with_plan["holdings"]["positions"] == []
+    assert v2_with_plan["holdings"]["verified_flat"] is False

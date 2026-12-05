@@ -5818,6 +5818,250 @@ def test_yellow_card_coherent_undercovered_calendar_retains_metrics(tmp_path):
     assert "<dt>全局强度</dt><dd>待核</dd>" in bad_card
     assert "60 / 100" not in bad_card
 
+    # Round-2 #14: Invalid covered_through, unknown calendar kind, and None inside
+    # sessions must mask only the affected card without crashing CLI rendering.
+    for tag, patch in (
+        ("bad-through", {"covered_through": "not-a-date"}),
+        ("unknown-kind", {"kind": "mystery"}),
+        ("null-session", {"sessions": ["2026-11-19", None]}),
+    ):
+        broken = copy.deepcopy(report)
+        broken["collection"]["target_evidence"]["US"].update(patch)
+        broken_html = render(tmp_path, broken, f"calendar-{tag}")
+        broken_card = reader_cards(broken_html)[us_card["code"]]
+        assert "<dt>全局强度</dt><dd>待核</dd>" in broken_card
+        assert "60 / 100" not in broken_card
+        # Unaffected card (BTC) in the same report still renders normally.
+        assert "BTC" in reader_cards(broken_html)
+
+
+def test_kelly_round2_board_and_api_union_invariants(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    from test_held_exit import later_edition
+    from test_paper_entry import private_input
+
+    from trend_v3.kelly_ledger import Fill, KellyLedger, RoundIdentity
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+    from trend_v3.paper_report import prepare_report_evidence
+
+    release = "4" * 40
+
+    # Round-2 N1: Authorized API-completed board must STILL union prior complete
+    # board + current board + local ledger on the current day, while serving as
+    # reusable complete prior catalog on the next day.
+    home_n1 = tmp_path / "n1-api-union"
+    root_n1 = home_n1 / "store"
+    monkeypatch.setenv("HOME", str(home_n1))
+    day1, day2, day3 = "2040-05-01", "2040-05-02", "2040-05-03"
+    later_edition(
+        home_n1,
+        root_n1,
+        datetime.fromisoformat(f"{day1}T08:30:00+08:00"),
+        release,
+        "v3.3",
+        board_proof=visual_kelly_board(
+            day1, datetime.fromisoformat(f"{day1}T08:00:00+08:00"), "2040-04-30",
+        ),
+    )
+    ledger_path = root_n1 / "kelly-paper/paper-kelly.sqlite"
+    ledger_path.parent.mkdir(mode=0o700, parents=True)
+    ledger = KellyLedger.create(ledger_path)
+    ledger.record_fill(
+        RoundIdentity(
+            account_key="sim-futu-1",
+            environment="SIMULATE",
+            instrument_key="US.NVDA",
+            direction="long",
+            source_group="OnlyLedger",
+            report_ref=f"{day1}/v01/{'a' * 64}",
+            currency="USD",
+        ),
+        Fill(
+            event_key="n1-open",
+            side="buy",
+            quantity="5",
+            notional="500",
+            occurred_at=f"{day1}T09:00:00+08:00",
+            receipt_ref="futu-order/n1-open",
+        ),
+    )
+    gap = {"name": "API补齐B", "row_date": day1, "field": "strength"}
+    day2_cutoff = datetime.fromisoformat(f"{day2}T08:30:00+08:00")
+    day2_obs = datetime.fromisoformat(f"{day2}T08:00:00+08:00")
+    api_complete_proof = visual_kelly_board(day2, day2_obs, day1) | {
+        "coverage": "partial",
+        "board_api_calls": 1,
+        "header_count": 2,
+        "rows": [
+            {"name": "视觉确认A", "strength": 60, "row_date": day1},
+            {"name": "API补齐B", "strength": None, "row_date": day1},
+        ],
+        "gaps": [gap],
+        "fallback": {
+            "state": "verified",
+            "group": "金融资产",
+            "version": "later synthetic board",
+            "source": "private/official-board-response.json",
+            "authorization": "private/confirmed-free",
+            "observed_at": f"{day2}T08:05:00+08:00",
+            "rows": [gap | {"strength": "82"}],
+        },
+    }
+    proj2, _, _ = later_edition(
+        home_n1, root_n1, day2_cutoff, "5" * 40, "v3.3",
+        board_proof=api_complete_proof,
+    )
+    day2_kelly = report_kelly(
+        root_n1, proj2.parent, frozen_report(root_n1, day2, "v01", "5" * 40),
+        day2_cutoff,
+    )
+    assert day2_kelly is not None
+    assert day2_kelly["groups"] == [
+        "Verified board group",
+        "Unrelated class",
+        "视觉确认A",
+        "API补齐B",
+        "OnlyLedger",
+    ]
+    # Next day unavailable board reuses day2's API-completed board (plus ledger).
+    day3_cutoff = datetime.fromisoformat(f"{day3}T08:30:00+08:00")
+    unavail3 = {
+        "mode": "fresh",
+        "report_date": day3,
+        "attempted": True,
+        "observed_at": f"{day3}T08:00:00+08:00",
+        "blocking_step": "WeChat unavailable",
+        "coverage": "unavailable",
+        "board_api_calls": 0,
+        "rows": [],
+    }
+    proj3, _, _ = later_edition(
+        home_n1, root_n1, day3_cutoff, "6" * 40, "v3.3", board_proof=unavail3,
+    )
+    day3_kelly = report_kelly(
+        root_n1, proj3.parent, frozen_report(root_n1, day3, "v01", "6" * 40),
+        day3_cutoff,
+    )
+    assert day3_kelly is not None
+    assert day3_kelly["groups"] == ["视觉确认A", "API补齐B", "OnlyLedger"]
+
+    # Round-2 #6: Visual row B with a future row_date > report_date contradicts
+    # API gap row B on an earlier date; fallback must be rejected while visual A stays.
+    home_6 = tmp_path / "r2-future-visual-date"
+    root_6 = home_6 / "store"
+    monkeypatch.setenv("HOME", str(home_6))
+    future_visual = visual_kelly_board(day2, day2_obs, day1) | {
+        "coverage": "partial",
+        "board_api_calls": 1,
+        "header_count": 2,
+        "rows": [
+            {"name": "视觉确认A", "strength": 60, "row_date": day1},
+            {"name": "API补齐B", "strength": None, "row_date": "2040-05-09"},
+        ],
+        "gaps": [gap],
+        "fallback": api_complete_proof["fallback"],
+    }
+    proj6, _, _ = later_edition(
+        home_6, root_6, day2_cutoff, release, "v3.3", board_proof=future_visual,
+    )
+    kelly6 = report_kelly(
+        root_6, proj6.parent, frozen_report(root_6, day2, "v01", release),
+        day2_cutoff,
+    )
+    assert kelly6 is not None
+    assert kelly6["groups"] == ["视觉确认A"]
+
+    # Round-2 N3: sources.board bound to board-acquisition.json whose rows
+    # contradict projection.collection.parent_board.groups must be rejected
+    # (and must not become next day's prior complete catalog).
+    home_n3 = tmp_path / "n3-board-contradict"
+    root_n3 = home_n3 / "store"
+    monkeypatch.setenv("HOME", str(home_n3))
+    ed_n3 = root_n3 / "reports/_evidence" / day2 / "v01"
+    ed_n3.mkdir(mode=0o700, parents=True)
+    bound_proof = visual_kelly_board(day2, day2_obs, day1)
+    board_n3 = private_input(ed_n3, "board-acquisition.json", bound_proof)
+    private_input(
+        ed_n3,
+        "reader-projection.json",
+        {
+            "date": day2,
+            "revision": "v01",
+            "cutoff": day2_cutoff.isoformat(),
+            "board_date": day1,
+            "board_version": "later synthetic board",
+            "collection": {
+                "parent_board": {
+                    "state": "verified",
+                    "complete": True,
+                    "source": "board-acquisition.json",
+                    "data_date": day1,
+                    "version": "later synthetic board",
+                    "row_count": 2,
+                    "observed_at": day2_obs.isoformat(),
+                    "groups": [
+                        {"name": "矛盾名称X", "strength": 55, "row_date": day1},
+                        {"name": "矛盾名称Y", "strength": 32, "row_date": day1},
+                    ],
+                },
+            },
+            "short": [],
+            "long": [],
+        },
+    )
+    private_input(
+        ed_n3,
+        "selection-draft.json",
+        {
+            "report_date": day2,
+            "revision": "v01",
+            "cutoff": day2_cutoff.isoformat(),
+            "source": {"commit": release},
+            "sources": {"board": board_n3.name},
+            "source_sha256": {
+                "board": hashlib.sha256(board_n3.read_bytes()).hexdigest(),
+            },
+        },
+    )
+    fees_n3 = private_input(ed_n3, "fees.json", {})
+    bind_n3 = prepare_report_evidence(root_n3, day2, "v01", release)
+    reader_n3 = root_n3 / "reports" / f"{day2}.html"
+    reader_n3.parent.mkdir(mode=0o700, exist_ok=True)
+    reader_n3.write_text(
+        '<section id="kelly"><h2>当前凯利胜率</h2>'
+        '<p class="positions-note">未接入</p></section>',
+        encoding="utf-8",
+    )
+    reader_n3.chmod(0o600)
+    private_input(
+        ed_n3,
+        "report-verification.json",
+        bind_n3 | {
+            "report_date": day2,
+            "revision": "v01",
+            "cutoff": day2_cutoff.isoformat(),
+            "source": {"commit": release},
+            "status": "reader_verified",
+            "report_sha256": hashlib.sha256(reader_n3.read_bytes()).hexdigest(),
+            "fees_sha256": hashlib.sha256(fees_n3.read_bytes()).hexdigest(),
+            "checks": dict.fromkeys(
+                ("template", "privacy", "allowlist", "evidence_consistency"), True,
+            ),
+        },
+    )
+    assert report_kelly(
+        root_n3, ed_n3, frozen_report(root_n3, day2, "v01", release), day2_cutoff,
+    ) is None
+    proj_n3_next, _, _ = later_edition(
+        home_n3, root_n3, day3_cutoff, "7" * 40, "v3.3", board_proof=unavail3,
+    )
+    assert report_kelly(
+        root_n3, proj_n3_next.parent, frozen_report(root_n3, day3, "v01", "7" * 40),
+        day3_cutoff,
+    ) is None
+
 
 def test_yellow_cards_retain_verified_metrics_without_watch_or_open_eligibility(
     tmp_path,
