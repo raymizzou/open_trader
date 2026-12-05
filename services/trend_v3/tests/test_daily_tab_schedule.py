@@ -26,7 +26,7 @@ def host(tmp_path, monkeypatch):
     root = home / ".local/share/trend-animals"
     config = home / ".config/trend-animals"
     state = config / "daily-state"
-    state.mkdir(parents=True)
+    state.mkdir(mode=0o700, parents=True)
     (config / "daily-report-sop.md").write_text(f"skill-releases/{PIN}/\n")
     codex = home / ".local/bin/codex"
     codex.parent.mkdir(parents=True)

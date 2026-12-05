@@ -733,9 +733,11 @@ def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=F
     ]
 
 
-@pytest.mark.parametrize("proof", ["due", "pending", "corrupt"])
+@pytest.mark.parametrize(("proof", "outcome"), [
+    ("due", "displayed"), ("due", "unknown"), ("pending", None), ("corrupt", None),
+])
 def test_evening_report_with_only_held_exit_gets_midnight_execution_handoff(
-    tmp_path, monkeypatch, capsys, delivery_host, proof,
+    tmp_path, monkeypatch, capsys, delivery_host, proof, outcome,
 ):
     from trend_v3.paper_authority import latest_report, scheduled_launch
     from trend_v3.paper_exit import retained_exits
@@ -772,17 +774,81 @@ def test_evening_report_with_only_held_exit_gets_midnight_execution_handoff(
     first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, before.timestamp())
     assert first["uploaded"] and boundary.wakes == []
 
+    reserve = delivery_host.reserve_delivery
+
+    def refreshed_delivery(*args):
+        entry = reserve(*args)
+        entry["holdings_refreshed"] = True
+        return entry
+
+    monkeypatch.setattr(delivery_host, "reserve_delivery", refreshed_delivery)
     after = datetime.fromisoformat(f"{DAY}T00:05:00+08:00")
+    live["status"]["state"] = "working"
     phase = delivery_host.handoff_phase(home, root, owner, info, after)
     assert phase == ("execution" if proof == "due" else None)
     second = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, after.timestamp())
     assert second["uploaded"] and second["revision"] == first["revision"] == "v03"
+    assert boundary.wakes == []
+    path = state / f"{DAY}.paper-handoff.json"
+    if proof == "due":
+        pending = json.loads(path.read_bytes())
+        assert pending["status"] == "pending" and pending["needs_notice"] is True
+    else:
+        assert not path.exists()
+
+    native = subprocess.run
+
+    def send_boundary(argv, **kwargs):
+        result = native(argv, **kwargs)
+        if outcome == "unknown" and "send" in argv:
+            raise subprocess.TimeoutExpired(argv, 8)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", send_boundary)
+    live["status"]["state"] = "done"
+    send_at = after + timedelta(minutes=4)
+    assert delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, send_at.timestamp(),
+    )["uploaded"]
+    assert sdk.writes == writes and sdk.quote_calls == quotes
     if proof == "due":
         [notice] = boundary.wakes
         assert "scheduled-danger" in notice
         assert "Openings still require an explicit original-tab user decision" in notice
+        request = json.loads(path.read_bytes())
+        assert request["status"] == "requested"
+        if outcome == "displayed":
+            assert request["request_outcome"] == "sent"
+            plan_at = send_at + timedelta(seconds=1)
+            assert test_paper_entry.run_daily_plan(
+                home, sdk, plan_at, live, monkeypatch,
+                command=("--report-date", DAY, "plan", "--handoff", request["token"]),
+            ) == 0
+            plan = json.loads(capsys.readouterr().out)
+            assert [row["action"] for row in plan["lines"]] == ["exit-long"]
+            tab_record(
+                home, "assistant", plan["display"], plan_at + timedelta(seconds=1),
+                phase="final_answer",
+            )
+            quotes = list(sdk.quote_calls)
+        else:
+            assert request["request_outcome"] == "unknown"
+
+        later = send_at + timedelta(minutes=3)
+        assert delivery_host.host_sync_once(
+            home, DAY, NATIVE_LAUNCH, later.timestamp(),
+        )["uploaded"]
+        current = json.loads(path.read_bytes())
+        if outcome == "displayed":
+            assert current["status"] == "displayed"
+        else:
+            assert current == request
+        assert delivery_host.host_sync_once(
+            home, DAY, NATIVE_LAUNCH, (later + timedelta(minutes=4)).timestamp(),
+        )["uploaded"]
+        assert json.loads(path.read_bytes()) == current and boundary.wakes == [notice]
     else:
-        assert boundary.wakes == []
+        assert boundary.wakes == [] and not path.exists()
     assert sdk.writes == writes and sdk.quote_calls == quotes
 
 

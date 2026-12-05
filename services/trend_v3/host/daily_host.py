@@ -81,7 +81,8 @@ def handoff_phase(home, root, owner, verification, at):
     rows = retained_bridge(report, selected, info, evidence, for_paper=True)
     has_opening = rows is not None and any(
         row["state"] == "qualified"
-        and previous_close_gap(report, row, evidence) is None for row in rows
+        and previous_close_gap(report, row, evidence, defer_broker_close=True) is None
+        for row in rows
     )
     if at < midnight:
         return "planning" if has_opening else None

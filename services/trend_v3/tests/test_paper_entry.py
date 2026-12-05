@@ -1199,7 +1199,7 @@ def daily_files(home, data, *, supplemental=None):
     )
 
     state = home / ".config/trend-animals/daily-state"
-    state.mkdir(parents=True)
+    state.mkdir(mode=0o700, parents=True)
     prompt = (
         f"Initialize the scheduled daily session for {DAY} (Asia/Taipei). "
         f"Original immutable host launch ID: {NATIVE_LAUNCH}."
@@ -8616,14 +8616,13 @@ def test_midnight_planning_card_cannot_complete_execution_handoff(
 
 
 @pytest.mark.parametrize("saved_plan", [False, True])
+@pytest.mark.parametrize("outcome", ["sent", "unknown"])
 def test_lost_execution_notice_is_recovered_on_report_day(
-    tmp_path, monkeypatch, capsys, delivery_host, saved_plan,
+    tmp_path, monkeypatch, capsys, delivery_host, saved_plan, outcome,
 ):
-    from trend_v3.paper_authority import handoff_identity
-
     home = tmp_path.resolve()
     midnight = datetime.fromisoformat(f"{DAY}T00:00+08:00")
-    root, live, _, revision, _ = frozen_bridge(
+    root, live, _, _, _ = frozen_bridge(
         home, [("600001.SH", "CN", "qualified")], cutoff_at=midnight,
     )
     boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
@@ -8631,45 +8630,167 @@ def test_lost_execution_notice_is_recovered_on_report_day(
     assert delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, midnight.timestamp(), manual_only=True,
     )["uploaded"]
+    state = home / ".config/trend-animals/daily-state"
+    upload = state / f"{DAY}.upload.json"
+    early_upload = json.loads(upload.read_bytes())
+    path = state / f"{DAY}.paper-handoff.json"
+    journal_path = state / f"{DAY}.paper-handoff-sends.json"
+    ordinary_process = subprocess.run
+
+    def send_boundary(argv, **kwargs):
+        if "send" in argv:
+            intent = json.loads(path.read_bytes())
+            key = f"{intent['token']}:execution"
+            record = json.loads(journal_path.read_bytes())[key]
+            assert journal_path.stat().st_mode & 0o077 == 0
+            assert record | {"status": "requested"} == intent
+            assert record["message_sha256"] == sha256(argv[-1].encode()).hexdigest()
+            assert record["request_outcome"] == "unknown"
+        result = ordinary_process(argv, **kwargs)
+        if outcome == "unknown" and "send" in argv:
+            raise subprocess.TimeoutExpired(argv, 8)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", send_boundary)
+    sent_at = midnight + timedelta(minutes=3)
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, sent_at.timestamp())
+    [notice] = boundary.wakes
+    request = json.loads(path.read_bytes())
+    assert request["request_outcome"] == outcome
+    assert request["message_sha256"] == sha256(notice.encode()).hexdigest()
+    journal_key = f"{request['token']}:execution"
+    record = json.loads(journal_path.read_bytes())[journal_key]
+    assert record["request_outcome"] == outcome
+    path.unlink()
     if saved_plan:
+        private_input(state, upload.name, early_upload)
         assert run_daily_plan(
             home, sdk, midnight + timedelta(minutes=1), live, monkeypatch,
         ) == 0
         plan = json.loads(capsys.readouterr().out)
+        # Recover with a plan and card from before the host send boundary.
         tab_record(
             home, "assistant", plan["display"], midnight + timedelta(minutes=2),
             phase="final_answer",
         )
-    verification = json.loads((revision / "report-verification.json").read_bytes())
-    token = handoff_identity(DAY, NATIVE_LAUNCH, verification)["token"]
-    sent_at = midnight + timedelta(minutes=3)
-    tab_record(
-        home, "user",
-        f"Trend V3 host delivery {DAY} v02 {token}. "
-        f"Run paper_cli scheduled-danger --handoff {token} in this tab.",
-        sent_at,
-    )
-    path = home / ".config/trend-animals/daily-state" / f"{DAY}.paper-handoff.json"
-    assert not path.exists()
+    # A relay can acknowledge later than the recorded host send boundary.
+    notice_at = sent_at + timedelta(seconds=7)
+    if outcome == "sent":
+        tab_record(home, "user", notice, notice_at)
     delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, (sent_at + timedelta(minutes=1)).timestamp(),
     )
     recovered = json.loads(path.read_bytes())
-    assert recovered["status"] == "requested" and recovered["request_outcome"] == "sent"
-    assert recovered["requested_at"] == sent_at.timestamp()
-    assert boundary.wakes == [] and sdk.writes == []
+    assert (recovered["status"], recovered["request_outcome"]) == ("requested", outcome)
+    assert recovered["requested_at"] == (
+        notice_at if outcome == "sent" else sent_at
+    ).timestamp()
+    assert recovered["message_sha256"] == request["message_sha256"]
+    assert boundary.wakes == [notice] and sdk.writes == []
+    if outcome == "unknown":
+        delivery_host.host_sync_once(
+            home, DAY, NATIVE_LAUNCH, (sent_at + timedelta(minutes=3)).timestamp(),
+        )
+        assert json.loads(path.read_bytes()) == recovered
+        assert boundary.wakes == [notice] and sdk.writes == []
     if saved_plan:
-        displayed_at = sent_at + timedelta(minutes=2)
+        displayed_at = sent_at + timedelta(minutes=4)
         tab_record(
             home, "assistant", plan["display"], displayed_at, phase="final_answer",
         )
+        quoted = (
+            f"Trend V3 host delivery {DAY} v02 {request['token']}. "
+            f"Quoted: paper_cli scheduled-danger --handoff {request['token']}."
+        )
+        tab_record(home, "user", quoted, displayed_at + timedelta(seconds=1))
         delivery_host.host_sync_once(
-            home, DAY, NATIVE_LAUNCH, (displayed_at + timedelta(seconds=1)).timestamp(),
+            home, DAY, NATIVE_LAUNCH, (displayed_at + timedelta(seconds=2)).timestamp(),
         )
         done = json.loads(path.read_bytes())
         assert done["status"] == "displayed"
         assert done["displayed_at"] == displayed_at.isoformat()
-        assert boundary.wakes == [] and sdk.writes == []
+        assert boundary.wakes == [notice] and sdk.writes == []
+
+
+@pytest.mark.parametrize(("verbatim", "proof"), [
+    (False, "absent"), (True, "absent"), (True, "wrong-session"),
+    (True, "invalid-digest"), (True, "public-file"), (True, "symlink"),
+])
+def test_operator_transcript_quotation_cannot_promote_execution_handoff(
+    tmp_path, monkeypatch, capsys, delivery_host, verbatim, proof,
+):
+    home = tmp_path.resolve()
+    midnight = datetime.fromisoformat(f"{DAY}T00:00+08:00")
+    root, live, _, _, _ = frozen_bridge(
+        home, [("600001.SH", "CN", "qualified")], cutoff_at=midnight,
+    )
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    sdk = BridgeOpenD()
+    path = home / ".config/trend-animals/daily-state" / f"{DAY}.paper-handoff.json"
+
+    def scan(minutes):
+        at = midnight + timedelta(minutes=minutes)
+        assert delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())[
+            "uploaded"
+        ]
+        return json.loads(path.read_bytes())
+
+    # Capture the real body using the synthetic host. The scenario starts with
+    # an operator quoting that body and no retained host send proof.
+    token = scan(0)["token"]
+    [emitted] = boundary.wakes
+    path.unlink()
+    journal_path = path.with_name(f"{DAY}.paper-handoff-sends.json")
+    if proof == "absent":
+        journal_path.unlink(missing_ok=True)
+    elif proof == "public-file":
+        journal_path.chmod(0o644)
+    elif proof == "symlink":
+        journal_path.rename(journal_path.with_suffix(".original"))
+        journal_path.symlink_to(journal_path.with_suffix(".original"))
+    else:
+        journal = json.loads(journal_path.read_bytes())
+        key = f"{token}:execution"
+        if proof == "wrong-session":
+            journal[key]["session"] = "11111111-1111-1111-1111-111111111111"
+        else:
+            journal[key]["message_sha256"] = "not a digest"
+        private_input(path.parent, journal_path.name, journal)
+    boundary.wakes.clear()
+    assert run_daily_plan(
+        home, sdk, midnight + timedelta(minutes=1), live, monkeypatch,
+    ) == 0
+    plan = json.loads(capsys.readouterr().out)
+    message = emitted if verbatim else (
+        f"Trend V3 host delivery {DAY} v02 {token}. "
+        f"Run paper_cli scheduled-danger --handoff {token} in this tab."
+    )
+    tab_record(home, "user", message, midnight + timedelta(minutes=2))
+    tab_record(
+        home, "assistant", plan["display"], midnight + timedelta(minutes=3),
+        phase="final_answer",
+    )
+
+    live["status"]["state"] = "working"
+    assert scan(4)["status"] == "pending"
+    assert boundary.wakes == []
+    with pytest.raises(SystemExit, match="2"):
+        run_daily_plan(
+            home, sdk, midnight + timedelta(minutes=4), live, monkeypatch,
+            command=("scheduled-danger", "--handoff", token),
+        )
+    assert "matching host planning notice is unavailable" in capsys.readouterr().err
+    assert sdk.writes == []
+
+    live["status"]["state"] = "done"
+    if proof in {"public-file", "symlink"}:
+        assert scan(4)["status"] == "pending"
+        assert boundary.wakes == []
+        journal_path.unlink()
+    assert scan(5)["status"] == "requested"
+    assert boundary.wakes == [emitted]
+    assert scan(6)["status"] == "requested"
+    assert boundary.wakes == [emitted] and sdk.writes == []
 
 
 @pytest.mark.parametrize("via_boot", [False, True])
@@ -8747,6 +8868,105 @@ def test_execution_receipt_uses_send_time_after_upload(
     assert done["status"] == "displayed"
     assert done["displayed_at"] == displayed_at.isoformat()
     assert len(boundary.wakes) == 2 and sdk.writes == []
+
+
+@pytest.mark.parametrize("evidence_gap", [None, "late-update", "stale-parent"])
+def test_futures_only_evening_handoff_defers_dated_broker_close(
+    tmp_path, monkeypatch, delivery_host, evidence_gap,
+):
+    from trend_v3.paper_authority import latest_report, scheduled_launch
+    from trend_v3.paper_facts import (
+        preflight_observations,
+        previous_close_gap,
+        retained_bridge,
+    )
+
+    home = tmp_path.resolve()
+    cutoff = datetime.fromisoformat(f"{DATA_DAY}T23:54+08:00")
+    root, live, _, revision, selection = frozen_bridge(
+        home, [("MESmain", "US", "qualified")], cutoff_at=cutoff,
+    )
+    evidence = root / "reports/_evidence"
+    state = home / ".config/trend-animals/daily-state"
+    launch_file = state / f"{DAY}.launch.json"
+    launch = json.loads(launch_file.read_bytes())
+    created = datetime.fromisoformat(f"{DATA_DAY}T16:00+08:00")
+    launch["created_ms"] = live["created_ms"] = int(created.timestamp() * 1000)
+    private_input(state, launch_file.name, launch)
+
+    # The frozen target calendar has no Monday session, so the prior close is Friday.
+    prior = "2026-11-20"
+    projection = json.loads((revision / "reader-projection.json").read_bytes())
+    [asset] = projection["long"][0]["direct"]
+    asset.update(instrument_type="future", data_date=prior)
+    collection = projection["collection"]
+    collection["targets"]["US"] = prior
+    collection["target_evidence"]["US"]["sessions"] = [prior]
+    [parent] = collection["parent_board"]["groups"]
+    parent["row_date"] = DATA_DAY if evidence_gap == "stale-parent" else prior
+    native = revision / "bridge-fixture-native.json"
+    document = json.loads(native.read_bytes())
+    [record] = document["data"]
+    contract = {
+        "code": "US.MES2612", "root": "MES", "delivery_month": "2026-12",
+        "underlying": "MESmain", "as_of": DAY,
+    }
+    record.update(
+        asOfDate=prior, indicator="green", brokerContract=contract,
+        updated_at=(
+            (cutoff + timedelta(seconds=1)).isoformat() if evidence_gap == "late-update"
+            else f"{prior}T16:05-05:00"
+        ),
+    )
+    [row] = selection["daily_bridge"]["observations"]
+    row.update(instrument_type="future", target_day=prior, actual_day=prior)
+    row["facts"]["brokerContract"] = {
+        "value": contract,
+        "source": f"{DAY}/v02/{native.name}#$.data[0]#brokerContract",
+    }
+    row["sources"][0]["sha256"] = sha256(
+        private_input(revision, native.name, document).read_bytes()
+    ).hexdigest()
+    save_bridge_fixture(revision, projection, selection)
+
+    owner = scheduled_launch(home, root, DAY)
+    report, selected, info = latest_report(root, DAY, RELEASE)
+    [retained] = retained_bridge(report, selected, info, evidence, for_paper=True)
+    assert retained["state"] == "qualified" and "held_exits" not in selected
+    broker = BridgeRouteBroker("US", future_close="17:00")
+    broker.snapshot_time = f"{prior} 17:05:00"
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    evening = cutoff + timedelta(minutes=1)
+    midnight = datetime.fromisoformat(f"{DAY}T00:05+08:00")
+    phases = [
+        delivery_host.handoff_phase(home, root, owner, info, at)
+        for at in (evening, midnight)
+    ]
+    assert phases == ([None, None] if evidence_gap else ["planning", "execution"])
+    for at in (evening, midnight):
+        assert delivery_host.host_sync_once(
+            home, DAY, NATIVE_LAUNCH, at.timestamp(),
+        )["uploaded"]
+    assert broker.calls == broker.quote_calls == broker.writes == []
+    if evidence_gap:
+        assert boundary.wakes == []
+        return
+    planning, execution = boundary.wakes
+    assert "planning-only" in planning and "scheduled-danger" not in planning
+    assert "scheduled-danger" in execution
+
+    assert previous_close_gap(report, retained, evidence) == "platform_close_unverified"
+    routes = preflight_observations(
+        [retained], report, info, evidence, broker, midnight, allow_late=True,
+    )
+    blocked = routes[retained["projection_path"]]
+    assert blocked["reason"] == "platform_close_unverified"
+    assert "route" not in blocked and "session" not in blocked
+    assert [
+        (params["code"], params["start"], params["end"])
+        for method, params in broker.quote_calls if method == "calendar"
+    ] == [("US.MES2612", DAY, DAY), ("US.MES2612", prior, prior)]
+    assert broker.writes == []
 
 
 def save_bridge_fixture(revision, projection, selection):

@@ -1108,11 +1108,15 @@ def future_closing_update_gap(future, expected, updated, broker):
     return "platform_close_unverified" if updated < closes_at else None
 
 
-def closing_update_gap(row, expected, updated, broker, *, future=None):
+def closing_update_gap(
+    row, expected, updated, broker, *, future=None, defer_broker_close=False,
+):
     """Compare an explicit platform update with the verified market session."""
     market = BRIDGE_MARKETS.get(row["market"], row["market"])
     product = product_for(row.get("instrument_type") or "", market)
     if product == "future":
+        if broker is None and defer_broker_close:
+            return None
         return future_closing_update_gap(future, expected, updated, broker)
     if product not in {"stock", "etf"}:
         return None
@@ -1156,7 +1160,10 @@ def market_opens_at(report_day, row):
     return None
 
 
-def previous_close_gap(report, row, root, *, broker=None, opens_at=None, future=None):
+def previous_close_gap(
+    report, row, root, *, broker=None, opens_at=None, future=None,
+    defer_broker_close=False,
+):
     """Fail an early candidate closed without discarding independent classes."""
     cutoff = instant(report["cutoff"])
     report_day = day(report["date"])
@@ -1222,7 +1229,10 @@ def previous_close_gap(report, row, root, *, broker=None, opens_at=None, future=
             updated = instant(holder["updated_at"])
             if updated is None or updated > earliest:
                 return "platform_close_unverified"
-            if gap := closing_update_gap(row, expected, updated, broker, future=future):
+            if gap := closing_update_gap(
+                row, expected, updated, broker, future=future,
+                defer_broker_close=defer_broker_close,
+            ):
                 return gap
     return None
 
