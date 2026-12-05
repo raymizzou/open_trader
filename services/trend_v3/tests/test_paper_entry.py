@@ -8013,6 +8013,176 @@ def test_futures_preopen_bridge_checks_the_verified_contract_session(
     assert sdk.writes == []
 
 
+class BridgeRouteBroker(PlanningOpenD):
+    """Broker boundary for retained ETF and dated futures route evidence."""
+
+    def __init__(self, market, *, future_close="16:00", prior_kind="WHOLE"):
+        super().__init__(market=market)
+        self.future_close = future_close
+        self.prior_kind = prior_kind
+
+    def planning_quote(self, method, **params):
+        if method == "get_future_info":
+            return [{
+                "code": "US.MES2612", "owner": "MESmain", "size": "5",
+                "price_currency": "USD", "time_zone": "America/New_York",
+                "trade_time": f"10:00-{self.future_close}",
+                "last_trade_time": "2026-12-18 09:30:00",
+            }]
+        _, rows = getattr(self, method)(**params)
+        if method == "get_stock_basicinfo" and params["stock_type"] == "FUTURE":
+            rows[0]["main_contract"] = False
+        if (
+            method == "request_trading_days" and params["start"] == DATA_DAY
+            and params["code"] == "US.MES2612"
+        ):
+            if self.prior_kind is None:
+                return []
+            rows[0]["trade_date_type"] = self.prior_kind
+        return rows
+
+    def planning_account(self, market, product, currency, code, multiplier):
+        return "synthetic-account"
+
+
+def separate_bridge_route_evidence(root, product, at, *, details=None, update_at=None):
+    cutoff = at.isoformat()
+    if product == "etf":
+        market, code, currency, field, value = "HK", "02800", "HKD", "etfLeverage", 1
+    else:
+        market, code, currency, field = "US", "MESmain", "USD", "brokerContract"
+        value = {
+            "code": "US.MES2612", "root": "MES", "delivery_month": "2026-12",
+            "underlying": code, "as_of": DAY,
+        }
+    revision = root / DAY / "v02"
+    revision.mkdir(parents=True)
+    identity = {
+        "tmId": "separate-source", "tickerSymbol": code, "asset": market,
+        "asOfDate": DATA_DAY,
+    }
+    signal = identity | {
+        "observed_at": cutoff, "trendTemperatureCurr": "热",
+        "tickerLabels": ["温转热"],
+    }
+    if update_at:
+        signal["updated_at"] = update_at
+    signal_path = private_input(revision, "signal.json", {"data": [signal]})
+    route_path = private_input(
+        revision, "route.json", [identity | {field: value} | (details or {})],
+    )
+    signal_ref = str(signal_path.relative_to(root))
+    route_ref = str(route_path.relative_to(root))
+    row = {
+        "state": "qualified", "market": market, "instrument_type": product,
+        "direction": "long", "code": code, "currency": currency, "target_day": DATA_DAY,
+        "identity": identity["tmId"], "projection_path": "/long/0/direct/0",
+        "group": "Synthetic class",
+        "facts": {
+            "current": {
+                "source": f"{signal_ref}#$.data[0]#trendTemperatureCurr", "value": "热",
+            },
+            "labels": {
+                "source": f"{signal_ref}#$.data[0]#tickerLabels", "value": ["温转热"],
+            },
+            field: {"source": f"{route_ref}#$[0]#{field}", "value": value},
+        },
+        "sources": [
+            {
+                "path": str(path.relative_to(root)),
+                "sha256": sha256(path.read_bytes()).hexdigest(),
+            }
+            for path in (signal_path, route_path)
+        ],
+    }
+    report = {
+        "date": DAY, "cutoff": cutoff, "board_version": "v1",
+        "collection": {
+            "targets": {market: DATA_DAY},
+            "target_evidence": {market: {
+                "state": "verified", "kind": "equity", "report_date": DAY,
+                "basis_date": DATA_DAY, "sessions": [DATA_DAY],
+                "covered_through": DATA_DAY, "source": "synthetic-calendar",
+            }},
+            "parent_board": {
+                "state": "verified", "source": "synthetic-board", "version": "v1",
+                "observed_at": cutoff,
+                "groups": [{
+                    "name": row["group"], "row_date": DATA_DAY, "indicator": "green",
+                }],
+            },
+        },
+    }
+    return report, row
+
+
+@pytest.mark.parametrize(("product", "time"), [
+    ("etf", "09:00+08:00"), ("etf", "10:00+08:00"), ("future", "09:45-05:00"),
+])
+@pytest.mark.parametrize("scenario", ["absent", "at-cutoff", "late", "null"])
+def test_paper_bridge_checks_cutoff_on_separate_route_rows(
+    tmp_path, product, time, scenario,
+):
+    from trend_v3.paper_facts import preflight_observations
+
+    at = datetime.fromisoformat(f"{DAY}T{time}")
+    details = {} if scenario == "absent" else {"observed_at": {
+        "at-cutoff": at.isoformat(), "late": (at + timedelta(minutes=25)).isoformat(),
+        "null": None,
+    }[scenario]}
+    report, row = separate_bridge_route_evidence(tmp_path, product, at, details=details)
+    broker = BridgeRouteBroker(row["market"])
+    routes = preflight_observations(
+        [row], report, {"revision": "v02"}, tmp_path, broker, at, allow_late=True,
+    )
+    route = routes[row["projection_path"]]
+    if scenario in {"absent", "at-cutoff"}:
+        assert route["route"]["value"]["code"] == (
+            "HK.02800" if product == "etf" else "US.MES2612"
+        )
+    else:
+        assert "route" not in route and "session" not in route
+        assert route["reason"] == "observation_time_unverified"
+    assert broker.writes == []
+
+
+@pytest.mark.parametrize(("close", "update", "prior_kind", "reason"), [
+    ("17:00", "16:05", "WHOLE", "platform_close_unverified"),
+    ("17:00", "17:05", "WHOLE", None),
+    ("15:00", "15:05", "WHOLE", None),
+    ("17:00", "17:05", None, "market_calendar_unverified"),
+])
+def test_bridge_futures_platform_update_uses_dated_contract_close(
+    tmp_path, close, update, prior_kind, reason,
+):
+    from trend_v3.paper_facts import preflight_observations
+
+    at = datetime.fromisoformat(f"{DAY}T09:45-05:00")
+    report, row = separate_bridge_route_evidence(
+        tmp_path, "future", at, update_at=f"{DATA_DAY}T{update}-05:00",
+    )
+    broker = BridgeRouteBroker("US", future_close=close, prior_kind=prior_kind)
+    routes = preflight_observations(
+        [row], report, {"revision": "v02"}, tmp_path, broker, at, allow_late=True,
+    )
+    route = routes[row["projection_path"]]
+    assert route.get("reason") == reason
+    if reason:
+        assert "route" not in route and "session" not in route
+    else:
+        assert route["route"]["value"]["code"] == "US.MES2612"
+        assert route["session"]["opens_at"] == f"{DAY}T10:00:00-05:00"
+        assert set(route["session"]) == {
+            "state", "source", "market", "report_date", "session_date",
+            "data_date", "opens_at", "closes_at", "timezone", "session",
+        }
+    assert [
+        (params["code"], params["start"], params["end"])
+        for method, params in broker.quote_calls if method == "calendar"
+    ] == [("US.MES2612", DAY, DAY), ("US.MES2612", DATA_DAY, DATA_DAY)]
+    assert broker.writes == []
+
+
 @pytest.mark.parametrize("hour", ["09:00", "10:00"])
 def test_paper_plans_with_array_shaped_bridge_source(
     tmp_path, monkeypatch, capsys, hour,
@@ -8443,6 +8613,140 @@ def test_midnight_planning_card_cannot_complete_execution_handoff(
     assert scan(at(8)) == displayed
     assert len(attempts) == (2 if delivery == "not_sent" else 1)
     assert sdk.writes == []
+
+
+@pytest.mark.parametrize("saved_plan", [False, True])
+def test_lost_execution_notice_is_recovered_on_report_day(
+    tmp_path, monkeypatch, capsys, delivery_host, saved_plan,
+):
+    from trend_v3.paper_authority import handoff_identity
+
+    home = tmp_path.resolve()
+    midnight = datetime.fromisoformat(f"{DAY}T00:00+08:00")
+    root, live, _, revision, _ = frozen_bridge(
+        home, [("600001.SH", "CN", "qualified")], cutoff_at=midnight,
+    )
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    sdk = BridgeOpenD()
+    assert delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, midnight.timestamp(), manual_only=True,
+    )["uploaded"]
+    if saved_plan:
+        assert run_daily_plan(
+            home, sdk, midnight + timedelta(minutes=1), live, monkeypatch,
+        ) == 0
+        plan = json.loads(capsys.readouterr().out)
+        tab_record(
+            home, "assistant", plan["display"], midnight + timedelta(minutes=2),
+            phase="final_answer",
+        )
+    verification = json.loads((revision / "report-verification.json").read_bytes())
+    token = handoff_identity(DAY, NATIVE_LAUNCH, verification)["token"]
+    sent_at = midnight + timedelta(minutes=3)
+    tab_record(
+        home, "user",
+        f"Trend V3 host delivery {DAY} v02 {token}. "
+        f"Run paper_cli scheduled-danger --handoff {token} in this tab.",
+        sent_at,
+    )
+    path = home / ".config/trend-animals/daily-state" / f"{DAY}.paper-handoff.json"
+    assert not path.exists()
+    delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, (sent_at + timedelta(minutes=1)).timestamp(),
+    )
+    recovered = json.loads(path.read_bytes())
+    assert recovered["status"] == "requested" and recovered["request_outcome"] == "sent"
+    assert recovered["requested_at"] == sent_at.timestamp()
+    assert boundary.wakes == [] and sdk.writes == []
+    if saved_plan:
+        displayed_at = sent_at + timedelta(minutes=2)
+        tab_record(
+            home, "assistant", plan["display"], displayed_at, phase="final_answer",
+        )
+        delivery_host.host_sync_once(
+            home, DAY, NATIVE_LAUNCH, (displayed_at + timedelta(seconds=1)).timestamp(),
+        )
+        done = json.loads(path.read_bytes())
+        assert done["status"] == "displayed"
+        assert done["displayed_at"] == displayed_at.isoformat()
+        assert boundary.wakes == [] and sdk.writes == []
+
+
+@pytest.mark.parametrize("via_boot", [False, True])
+def test_execution_receipt_uses_send_time_after_upload(
+    tmp_path, monkeypatch, capsys, delivery_host, via_boot,
+):
+    home = tmp_path.resolve()
+    midnight = datetime.fromisoformat(f"{DAY}T00:00+08:00")
+    root, live, evening, _, _ = previous_close_bridge(home)
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    sdk = BridgeOpenD()
+    assert delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, evening.timestamp(),
+    )["uploaded"]
+    assert run_daily_plan(
+        home, sdk, midnight + timedelta(minutes=1), live, monkeypatch,
+    ) == 0
+    plan = json.loads(capsys.readouterr().out)
+    upload_at = midnight + timedelta(minutes=3)
+    send_at = upload_at + timedelta(seconds=7)
+    tab_record(
+        home, "assistant", plan["display"], upload_at + timedelta(seconds=2),
+        phase="final_answer",
+    )
+
+    clock = SimpleNamespace(at=upload_at)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, zone=None):
+            return clock.at.astimezone(zone)
+
+    monkeypatch.setattr(delivery_host, "datetime", Clock)
+    monkeypatch.setattr(
+        delivery_host, "time", SimpleNamespace(
+            time=lambda: clock.at.timestamp(), sleep=delivery_host.time.sleep,
+        ),
+    )
+    ordinary_process = subprocess.run
+    native_reads = 0
+
+    def advance_at_final_read(argv, **kwargs):
+        nonlocal native_reads
+        if argv[1:] == ["get", "t1", "--json"]:
+            native_reads += 1
+            if native_reads == 3:
+                clock.at = send_at
+        result = ordinary_process(argv, **kwargs)
+        if "send" in argv:
+            tab_record(home, "user", argv[-1], clock.at)
+        return result
+
+    monkeypatch.setattr(subprocess, "run", advance_at_final_read)
+    if via_boot:
+        monkeypatch.setattr(
+            delivery_host, "__file__",
+            str(home / ".config/trend-animals/daily_host.py"),
+        )
+        monkeypatch.setattr(sys, "argv", ["daily_host.py", "--boot"])
+        assert delivery_host.main() == 0
+        result = json.loads(capsys.readouterr().out)
+    else:
+        result = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH)
+    assert result["timestamp"] == upload_at.timestamp() and len(boundary.wakes) == 2
+    path = home / ".config/trend-animals/daily-state" / f"{DAY}.paper-handoff.json"
+    assert json.loads(path.read_bytes())["requested_at"] == send_at.timestamp()
+    clock.at = send_at + timedelta(seconds=1)
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH)
+    assert json.loads(path.read_bytes())["status"] == "requested"
+    displayed_at = send_at + timedelta(seconds=2)
+    tab_record(home, "assistant", plan["display"], displayed_at, phase="final_answer")
+    clock.at = displayed_at + timedelta(seconds=1)
+    delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH)
+    done = json.loads(path.read_bytes())
+    assert done["status"] == "displayed"
+    assert done["displayed_at"] == displayed_at.isoformat()
+    assert len(boundary.wakes) == 2 and sdk.writes == []
 
 
 def save_bridge_fixture(revision, projection, selection):

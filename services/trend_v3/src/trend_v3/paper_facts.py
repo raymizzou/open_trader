@@ -66,6 +66,11 @@ class FactsMissing(ValueError):
     """A specific evidence gap makes an entry ineligible."""
 
 
+class ObservationTimeUnverified(FactsMissing):
+    def __init__(self):
+        super().__init__("observation_time_unverified")
+
+
 def location_value(document, location):
     if not LOCATION.fullmatch(location or ""):
         raise FactsMissing("raw_signal_unverified")
@@ -485,6 +490,8 @@ def future_session_terms(info, market, root, size):
 def actual_future(broker, raw, selected, asset, report_day):
     try:
         mapped = raw.read(selected, "brokerContract")
+    except ObservationTimeUnverified:
+        raise
     except (OSError, KeyError, TypeError, ValueError) as error:
         raise FactsMissing("future_contract_unverified") from error
     if not isinstance(mapped, dict):
@@ -549,17 +556,18 @@ def build_route(
     *,
     bridge=False,
     allow_late=False,
+    future=None,
 ):
     market = asset["market"]
     symbol = asset["code"]
-    future = None
     extra = {}
     if product == "crypto":
         raise FactsMissing("crypto_route_unverified")
     if product not in {"stock", "etf", "future"} or not SYMBOL.fullmatch(symbol):
         raise FactsMissing("route_unverified")
     if product == "future":
-        future = actual_future(broker, raw, selected, asset, report_day)
+        if future is None:
+            future = actual_future(broker, raw, selected, asset, report_day)
         extra = future["route"]
     quote_market = market
     if market == "CN" or (bridge and market in {"SH", "SZ"}):
@@ -885,7 +893,7 @@ def observation_times(holder, keys, cutoff, *, start=None):
         if key in holder:
             at = instant(holder[key])
             if at is None or at > cutoff or (start is not None and at < start):
-                raise ValueError("observation time is unverified")
+                raise ObservationTimeUnverified()
             times.append(at)
     return times
 
@@ -899,7 +907,7 @@ def envelope_times(document, cutoff, *, start=None):
         if envelope is None:
             continue
         if not isinstance(envelope, dict):
-            raise ValueError("observation time is unverified")
+            raise ObservationTimeUnverified()
         times.extend(
             observation_times(envelope, OBSERVATION_CLOCKS, cutoff, start=start)
         )
@@ -1050,9 +1058,11 @@ def read_observation_source(
 class ObservationRouteFacts:
     """Execution specifications retained alongside the observation."""
 
-    def __init__(self, root, row):
+    def __init__(self, root, row, info=None, *, for_paper=True):
         self.root = root
         self.row = row
+        self.info = info
+        self.for_paper = for_paper
 
     def read(self, _selected, field):
         if field not in self.row["facts"]:
@@ -1069,12 +1079,43 @@ class ObservationRouteFacts:
         original = private_bytes(self.root / path)
         if sha256(original).hexdigest() != sources[path]["sha256"]:
             raise FactsMissing("route_source_unverified")
-        return read_observation_source(self.row, field, sources, {path: original}, {})
+        document = strict_json(original)
+        if self.for_paper and self.info is not None and path.parts[1] != "frames":
+            envelope_times(document, instant(self.info["cutoff"]))
+        return read_observation_source(
+            self.row, field, sources, {path: original}, {path: document},
+            info=self.info, for_paper=self.for_paper,
+        )
 
 
-def closing_update_gap(row, expected, updated, broker):
-    """Compare an explicit platform update with the verified equity session."""
+def future_closing_update_gap(future, expected, updated, broker):
+    if future is None or broker is None:
+        return "platform_close_unverified"
+    stamp = expected.isoformat()
+    days = broker.planning_quote(
+        "request_trading_days", code=future["code"], start=stamp, end=stamp,
+    )
+    if len(days) != 1 or days[0].get("time") != stamp:
+        return "market_calendar_unverified"
+    kind = days[0].get("trade_date_type")
+    sittings = future["sittings"]
+    if kind == "WHOLE" and "AFTERNOON" in sittings:
+        kind = "AFTERNOON"
+    sitting = sittings.get(kind)
+    if sitting is None:
+        return "market_calendar_unverified"
+    closes_at = datetime.combine(expected, sitting[1], ZoneInfo(future["timezone"]))
+    return "platform_close_unverified" if updated < closes_at else None
+
+
+def closing_update_gap(row, expected, updated, broker, *, future=None):
+    """Compare an explicit platform update with the verified market session."""
     market = BRIDGE_MARKETS.get(row["market"], row["market"])
+    product = product_for(row.get("instrument_type") or "", market)
+    if product == "future":
+        return future_closing_update_gap(future, expected, updated, broker)
+    if product not in {"stock", "etf"}:
+        return None
     symbol = row["code"]
     if market in {"CN", "SH", "SZ"}:
         market, symbol = a_share_symbol(market, symbol, explicit=True)
@@ -1115,7 +1156,7 @@ def market_opens_at(report_day, row):
     return None
 
 
-def previous_close_gap(report, row, root, *, broker=None, opens_at=None):
+def previous_close_gap(report, row, root, *, broker=None, opens_at=None, future=None):
     """Fail an early candidate closed without discarding independent classes."""
     cutoff = instant(report["cutoff"])
     report_day = day(report["date"])
@@ -1181,7 +1222,7 @@ def previous_close_gap(report, row, root, *, broker=None, opens_at=None):
             updated = instant(holder["updated_at"])
             if updated is None or updated > earliest:
                 return "platform_close_unverified"
-            if gap := closing_update_gap(row, expected, updated, broker):
+            if gap := closing_update_gap(row, expected, updated, broker, future=future):
                 return gap
     return None
 
@@ -1239,9 +1280,14 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
             item.update(stock_routes[route_key], observation=row)
             continue
         try:
+            raw = ObservationRouteFacts(root, row, info={"cutoff": report["cutoff"]})
+            future = (
+                actual_future(broker, raw, {}, asset, report_day)
+                if product == "future" else None
+            )
             route, session = build_route(
                 broker,
-                ObservationRouteFacts(root, row),
+                raw,
                 {},
                 asset,
                 product,
@@ -1251,10 +1297,12 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
                 now,
                 bridge=True,
                 allow_late=allow_late,
+                future=future,
             )
             if product == "future":
                 gap = previous_close_gap(
                     report, row, root, broker=broker, opens_at=session["opens_at"],
+                    future=future,
                 )
                 if gap is not None:
                     item["reason"] = gap

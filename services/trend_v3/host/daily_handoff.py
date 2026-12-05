@@ -192,37 +192,19 @@ def transcript_handoffs(home, root, session, binding, midnight, checked_at):
     return planning, execution_at
 
 
-def execution_display_window(home, root, session, previous, verification, created, now):
-    """Require a display from the execution phase where planning could precede it."""
-    if previous.get("status") == "requested":
-        requested_at = previous.get("requested_at")
-        if requested_at is None or previous.get("request_outcome") == "not_sent":
-            return None, previous
-        return max(created, datetime.fromtimestamp(requested_at, UTC)), previous
-    if previous.get("status") != "pending":
-        return created, previous
-
-    midnight = datetime.fromisoformat(previous["day"]).replace(tzinfo=TAIPEI)
-    cutoff = instant(verification.get("cutoff"))
-    planning, notice_at = transcript_handoffs(
-        home, root, session, previous, midnight, now,
-    )
-    if not (
-        previous.get("needs_notice") or planning or created < midnight
-        or (cutoff is not None and cutoff < midnight)
-    ):
-        return created, previous
-    if notice_at is None:
-        return None, previous | {"needs_notice": True}
-    return max(created, notice_at), previous | {
-        "status": "requested", "session": session, "phase": "execution",
-        "requested_at": notice_at.timestamp(), "request_outcome": "sent",
-        "needs_notice": True,
-    }
+def execution_display_from(previous, created, notice_at):
+    """Require a display at or after the verified execution request."""
+    if previous.get("status") != "requested":
+        return None if previous.get("needs_notice") else created
+    requested_at = previous.get("requested_at")
+    if requested_at is None or previous.get("request_outcome") == "not_sent":
+        return None
+    return max(created, datetime.fromtimestamp(requested_at, UTC), notice_at or created)
 
 
 def check_handoff(
-    home, root, launch, upload, verification, authorize, *, wake=True, phase="execution"
+    home, root, launch, upload, verification, authorize, *,
+    wake=True, phase="execution", clock=None,
 ):
     """Record verified display and optionally request the formal plan handoff."""
     if (
@@ -249,24 +231,44 @@ def check_handoff(
     elif previous.get("status") == "displayed":
         return
 
-    stamp = upload["timestamp"]
+    read_time = clock or (lambda: upload["timestamp"])
     try:
+        checked_at = datetime.fromtimestamp(read_time(), UTC)
         session, info = original_owner(home, root, launch)
         if previous.get("session") not in (None, session):
             return
+        if phase == "execution":
+            midnight = datetime.fromisoformat(day).replace(tzinfo=TAIPEI)
+            cutoff = instant(verification.get("cutoff"))
+            planning, notice_at = transcript_handoffs(
+                home, root, session, previous, midnight, checked_at,
+            )
+            needs_notice = (
+                previous.get("needs_notice") or planning
+                or (cutoff is not None and cutoff < midnight)
+            )
+            if previous.get("status") == "pending" and notice_at is not None:
+                previous = previous | {
+                    "status": "requested", "phase": "execution", "session": session,
+                    "requested_at": notice_at.timestamp(), "request_outcome": "sent",
+                }
+                if needs_notice:
+                    previous["needs_notice"] = True
+                atomic_json(path, previous)
         scope = {"date": day, "id": session, "owner": launch["tab"]}
         database = root / "reports/_evidence/.paper-entry/state.sqlite3"
         plan, created = handoff_plan(database, scope, verification)
         if plan is not None and created is not None:
-            checked_at = datetime.fromtimestamp(stamp, UTC)
             display_from = created
             if phase == "execution":
-                display_from, verified = execution_display_window(
-                    home, root, session, previous, verification, created, checked_at,
-                )
-                if previous != verified:
-                    previous = verified
+                if (
+                    previous.get("status") == "pending"
+                    and (needs_notice or created < midnight)
+                    and not previous.get("needs_notice")
+                ):
+                    previous = previous | {"needs_notice": True}
                     atomic_json(path, previous)
+                display_from = execution_display_from(previous, created, notice_at)
             at = (
                 plan_displayed_at(home, root, session, plan, display_from, checked_at)
                 if display_from is not None else None
@@ -302,8 +304,6 @@ def check_handoff(
             or info["status"]["state"] not in ("idle", "done")
             or not authorize()
         ):
-            return
-        if stamp - previous.get("requested_at", stamp - 120) < 120:
             return
         now_info = native_terminal(home, launch["terminal"])
         if not native_tab_matches(now_info, launch) or any(
@@ -352,9 +352,13 @@ def check_handoff(
                 for key in ("turn", "foreground", "status", "address")
             ) or not native_tab_matches(current, launch):
                 return
+            send_at = read_time()
+            requested_at = previous.get("requested_at")
+            if requested_at is not None and send_at - requested_at < 120:
+                return
             intent = binding | {
                 "status": "requested", "phase": phase, "session": session,
-                "requested_at": stamp, "request_outcome": "unknown",
+                "requested_at": send_at, "request_outcome": "unknown",
             }
             if previous.get("needs_notice"):
                 intent["needs_notice"] = True

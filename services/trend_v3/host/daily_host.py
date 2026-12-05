@@ -56,6 +56,7 @@ def handoff_phase(home, root, owner, verification, at):
     """Classify verified facts separately from the current notification window."""
     from trend_v3.paper_authority import latest_report as paper_report
     from trend_v3.paper_evidence import instant
+    from trend_v3.paper_exit import retained_exits
     from trend_v3.paper_facts import previous_close_gap, retained_bridge
 
     day = owner["day"]
@@ -78,11 +79,23 @@ def handoff_phase(home, root, owner, verification, at):
     report, selected, info = paper_report(root, day, PIN)
     evidence = root / "reports/_evidence"
     rows = retained_bridge(report, selected, info, evidence, for_paper=True)
-    if rows is not None and any(
+    has_opening = rows is not None and any(
         row["state"] == "qualified"
         and previous_close_gap(report, row, evidence) is None for row in rows
-    ):
-        return "planning" if at < midnight else "execution"
+    )
+    if at < midnight:
+        return "planning" if has_opening else None
+    if has_opening:
+        return "execution"
+    if "held_exits" in selected:
+        try:
+            exits = retained_exits(
+                report, selected, info, evidence / day / info["revision"],
+            )
+        except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
+            return None
+        if any(row.get("state") == "due" for row in exits):
+            return "execution"
     return None
 
 
@@ -237,8 +250,11 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 try:
                     from trend_v3.paper_authority import scheduled_launch
 
-                    at = datetime.fromtimestamp(result["timestamp"], TAIPEI)
                     owner = scheduled_launch(home, root, day)
+                    at = (
+                        datetime.now(TAIPEI) if now is None
+                        else datetime.fromtimestamp(now, TAIPEI)
+                    )
                     phase = handoff_phase(home, root, owner, verification, at)
                     if owner["launch"] == launch and phase is not None:
                         check_handoff(
@@ -246,6 +262,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                             lambda: authorize() and target_matches(folder, entry),
                             wake=entry.get("holdings_refreshed") is not True,
                             phase=phase,
+                            clock=time.time if now is None else (lambda: now),
                         )
                 except (
                     KeyError, OSError, TypeError, ValueError,
@@ -385,7 +402,7 @@ def boot_sync(home, now):
                 if candidate != now.date():
                     raise
                 launch = "host-recovery-" + day
-            result = host_sync_once(home, day, launch, now.timestamp())
+            result = host_sync_once(home, day, launch)
             if candidate == now.date():
                 current_code = 0 if result["uploaded"] else 2
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):

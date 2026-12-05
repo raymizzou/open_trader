@@ -348,6 +348,8 @@ def publish_exit_edition(
     boundary=None,
     conflicts=False,
     legacy_origin=False,
+    evening_owner=None,
+    prepare_only=False,
     **changes,
 ):
     if boundary is None:
@@ -375,6 +377,18 @@ def publish_exit_edition(
             key: prior["collection"][key] for key in ("targets", "target_evidence")
         },
     }
+    if evening_owner is not None:
+        from trend_v3.paper_held_window import WINDOW_FILE
+
+        window = private_input(edition, WINDOW_FILE, {
+            "schema": "trend-v3-held-window/v1", "report_date": DAY,
+            "source_revision": revision, "source_release": RELEASE,
+            "launch": evening_owner, "session": test_paper_entry.NATIVE_SESSION,
+        })
+        projection["collection"]["held_window"] = {
+            "sha256": sha256(window.read_bytes()).hexdigest(),
+            "source_revision": revision, "source_release": RELEASE,
+        }
     if calendar_sdk is not None:
         broker = FutuPaperBroker({"port": 11111}, sdk=calendar_sdk)
         try:
@@ -391,7 +405,14 @@ def publish_exit_edition(
             "source_revision": revision, "source_release": RELEASE,
         }
         projection["collection"]["target_evidence"].update(
-            verified_calendars(calendar, DAY, revision, RELEASE, now)
+            verified_calendars(
+                calendar, DAY, revision, RELEASE, now, window_start=(
+                    datetime.fromtimestamp(
+                        evening_owner["created_ms"] / 1000, now.tzinfo,
+                    )
+                    if evening_owner is not None else None
+                ),
+            )
         )
     projection["board_date"] = DATA_DAY
     projection["board_version"] = "synthetic-board"
@@ -507,6 +528,8 @@ def publish_exit_edition(
         frozen.update(schema=original["schema"], daily_bridge=bridge)
         test_paper_entry.update_selection(edition, frozen)
     host_time(monkeypatch, lambda: now)
+    if prepare_only:
+        return None, boundary
     assert (
         host.host_sync_once(home, DAY, NATIVE_LAUNCH, now.timestamp())["uploaded"]
         is True
@@ -618,9 +641,7 @@ def test_scheduled_danger_exit_sells_once_without_reply(
         assert db.execute("SELECT COUNT(*) FROM replies").fetchone() == (1,)
 
 
-def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=False):
-    from trend_v3 import paper_cli
-
+def next_day_held_launch(home, monkeypatch, capsys):
     sdk = BridgeOpenD()
     root, _, _, _, _ = open_stock(home, monkeypatch, capsys, cn_sdk=sdk)
     today, yesterday = "2026-11-25", DAY
@@ -631,8 +652,6 @@ def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=F
         monkeypatch.setattr(module, "DATA_DAY", yesterday)
         monkeypatch.setattr(module, "NATIVE_LAUNCH", launch)
     monkeypatch.setattr(test_paper_entry, "NATIVE_SESSION", session)
-    preopen = datetime.fromisoformat(f"{today}T08:30:00+08:00")
-    opening = preopen.replace(hour=9, minute=30)
     scratch = home / "next-launch-fixture"
     source, live, *_ = frozen_bridge(scratch, [("699998.SH", "CN", "unknown")])
     copytree(source / "reports/_evidence" / today, root / "reports/_evidence" / today)
@@ -658,6 +677,17 @@ def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=F
     current.chmod(0o600)
     live["cwd"] = live["foreground"]["cwd"] = str(root)
     live["argv"] = [arg.replace(str(source), str(root)) for arg in live["argv"]]
+    return root, live, sdk
+
+
+def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=False):
+    from trend_v3 import paper_cli
+
+    root, live, sdk = next_day_held_launch(home, monkeypatch, capsys)
+    today, yesterday = DAY, DATA_DAY
+    session, launch = test_paper_entry.NATIVE_SESSION, NATIVE_LAUNCH
+    preopen = datetime.fromisoformat(f"{today}T08:30:00+08:00")
+    opening = preopen.replace(hour=9, minute=30)
     sdk.snapshot_time = f"{yesterday} 15:00:00"
     sdk.positions[0]["can_sell_qty"] = 0
     use_calendar_response(sdk, monkeypatch)
@@ -701,6 +731,59 @@ def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=F
     assert [(row["trd_side"], row["qty"]) for row in sdk.writes] == [
         ("BUY", 100), ("SELL", 100),
     ]
+
+
+@pytest.mark.parametrize("proof", ["due", "pending", "corrupt"])
+def test_evening_report_with_only_held_exit_gets_midnight_execution_handoff(
+    tmp_path, monkeypatch, capsys, delivery_host, proof,
+):
+    from trend_v3.paper_authority import latest_report, scheduled_launch
+    from trend_v3.paper_exit import retained_exits
+
+    home = tmp_path.resolve()
+    root, live, sdk = next_day_held_launch(home, monkeypatch, capsys)
+    state = home / ".config/trend-animals/daily-state"
+    launch_path = state / f"{DAY}.launch.json"
+    created = datetime.fromisoformat(f"{DATA_DAY}T16:00:00+08:00")
+    launched = json.loads(launch_path.read_bytes())
+    launched["created_ms"] = live["created_ms"] = int(created.timestamp() * 1000)
+    private_input(state, launch_path.name, launched)
+    owner = scheduled_launch(home, root, DAY)
+    use_calendar_response(sdk, monkeypatch)
+    cutoff = datetime.fromisoformat(f"{DATA_DAY}T23:54:00+08:00")
+    _, boundary = publish_exit_edition(
+        home, root, live, cutoff, ["危险信号"], delivery_host, monkeypatch,
+        calendar_sdk=sdk, code="SH.699998", market="CN",
+        instrument_id="exact-CN-699998.SH", evening_owner=owner, prepare_only=True,
+        updated_at=f"{DATA_DAY}T15:00:00+08:00",
+        **({"observed_at": f"{DATA_DAY}T15:59:00+08:00"} if proof == "pending" else {}),
+    )
+    directory = root / "reports/_evidence" / DAY / "v03"
+    if proof == "corrupt":
+        source = directory / "held-exit-abc-original.json"
+        source.write_bytes(source.read_bytes() + b" ")
+    report, selection, info = latest_report(root, DAY, RELEASE)
+    assert report["long"] == report["short"] == []
+    exits = retained_exits(report, selection, info, directory)
+    assert [row["state"] for row in exits] == ["due" if proof == "due" else "pending"]
+    writes, quotes = list(sdk.writes), list(sdk.quote_calls)
+    before = datetime.fromisoformat(f"{DATA_DAY}T23:55:00+08:00")
+    assert delivery_host.handoff_phase(home, root, owner, info, before) is None
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, before.timestamp())
+    assert first["uploaded"] and boundary.wakes == []
+
+    after = datetime.fromisoformat(f"{DAY}T00:05:00+08:00")
+    phase = delivery_host.handoff_phase(home, root, owner, info, after)
+    assert phase == ("execution" if proof == "due" else None)
+    second = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, after.timestamp())
+    assert second["uploaded"] and second["revision"] == first["revision"] == "v03"
+    if proof == "due":
+        [notice] = boundary.wakes
+        assert "scheduled-danger" in notice
+        assert "Openings still require an explicit original-tab user decision" in notice
+    else:
+        assert boundary.wakes == []
+    assert sdk.writes == writes and sdk.quote_calls == quotes
 
 
 @pytest.mark.parametrize("tag", ["危险信号", "右侧结束", None])
