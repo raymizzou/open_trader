@@ -5184,12 +5184,17 @@ def test_report_kelly_validates_target_in_frozen_reader(
         str(output), "--report-revision", "v01", "--verified-reader",
     ]
     if target == "absent":
-        assert refresh_report(root, day, RELEASE, cutoff) is None
+        refreshed = refresh_report(root, day, RELEASE, cutoff)
+        assert refreshed is not None and "kelly" not in refreshed
+        assert '<section id="kelly"' not in reader.read_text()
+        assert '<table class="kelly-stats">' not in reader.read_text()
+        assert "<td>309987</td><td>700 股</td>" in reader.read_text()
         result = subprocess.run(command, capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stderr
-        assert output.read_text() == legacy
-        (edition / "reader-original.html").write_bytes(reader.read_bytes())
-        (edition / "reader-original.html").chmod(0o600)
+        assert output.read_bytes() == reader.read_bytes()
+        assert '<section id="kelly"' not in output.read_text()
+        assert (edition / "reader-original.html").read_text() == body
+        assert verified_display(root, info) == reader.read_bytes()
         with pytest.raises(ValueError, match="daily reader Kelly section"):
             verified_display(root, info, manifest={
                 "report_date": day, "revision": "v01", "source": info["source"],
@@ -5203,8 +5208,8 @@ def test_report_kelly_validates_target_in_frozen_reader(
         assert result.returncode == 2
         assert "daily reader Kelly section" in result.stderr
         assert not output.exists()
-    assert reader.read_text() == body
-    assert not (edition / "paper-display.json").exists()
+        assert reader.read_text() == body
+        assert not (edition / "paper-display.json").exists()
 
 
 class BridgeOpenD(PlanningOpenD):
@@ -5952,6 +5957,10 @@ def test_daily_card_keeps_already_displayed_legacy_reason_and_approval(
         legacy.pop("display_reason_version", None)
         legacy["observations"][0]["reason"] = "instrument_busy"
         legacy["skipped"][0]["reason"] = "instrument_busy"
+        legacy["content_hash"] = paper_entry.fingerprint({
+            key: value for key, value in legacy.items()
+            if key not in {"id", "content_hash"}
+        })
         store.execute("UPDATE plans SET body=? WHERE id=?",
                       (paper_entry.encode(legacy), plan_id))
 
@@ -5962,11 +5971,11 @@ def test_daily_card_keeps_already_displayed_legacy_reason_and_approval(
         "回复「确认全部」「只确认第1项」或「确认第1、3项」。",
         "若紧接此卡且期间没有其他对话，也可回复「同意」。", timing,
     ])
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "assistant", former_display, clock.at, phase="final_answer")
     assert call("plan") == 0
     recovered = json.loads(capsys.readouterr().out)
     assert recovered["id"] == plan_id and recovered["display"] == former_display
-    clock.at += timedelta(seconds=1)
-    tab_record(tmp_path, "assistant", former_display, clock.at, phase="final_answer")
     clock.at = datetime.fromisoformat(f"{DAY}T15:05:00+08:00")
     sdk.snapshot_time = f"{DAY} 15:00:00"
     tab_record(tmp_path, "user", "同意", clock.at)
@@ -6714,7 +6723,13 @@ def test_versioned_report_retry_and_display_refresh(
     later_report = boundary.cloud / (f"{DAY}-v4.html" if legacy else f"{DAY}-v3.html")
     third = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, later.timestamp())
     assert third["uploaded"] and third["path"] == str(later_report)
-    assert later_report.read_bytes() == candidate
+    assert later_report.read_bytes() == reader.read_bytes()
+    assert (
+        root / "reports/_evidence" / DAY / third_revision / "reader-original.html"
+    ).read_bytes() == candidate
+    later_before, later_sim = report_content(later_report.read_bytes())
+    assert later_before == report_content(candidate)[0]
+    assert b"0.05 BTC" in later_sim
     assert next_report.read_bytes() == refreshed and published.read_bytes() == displayed
     assert {p.name for p in boundary.cloud.iterdir()} == first_names | {
         next_report.name, later_report.name,
@@ -7050,7 +7065,14 @@ def test_interrupted_holdings_refresh_keeps_version_and_verifies_upload(
     rerun = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
     latest = boundary.cloud / f"{DAY}-v2.html"
     assert rerun["uploaded"] and rerun["path"] == str(latest)
-    assert target.read_bytes() == new_bytes and latest.read_bytes() == new_edition
+    latest_bytes = latest.read_bytes()
+    assert target.read_bytes() == new_bytes and latest_bytes == reader.read_bytes()
+    assert (
+        root / "reports/_evidence" / DAY / "v03/reader-original.html"
+    ).read_bytes() == new_edition
+    latest_before, latest_sim = report_content(latest_bytes)
+    assert latest_before == report_content(new_edition)[0]
+    assert b"0.05 BTC" in latest_sim
 
     # The source may still be verified when a shared-file actor replaces the
     # target after Foundation's positive upload observation.
@@ -7065,7 +7087,7 @@ def test_interrupted_holdings_refresh_keeps_version_and_verifies_upload(
             folder_probes += 1
             if folder_probes == 2:
                 foreign = home / "foreign"
-                foreign.write_bytes(new_edition)
+                foreign.write_bytes(latest_bytes)
                 foreign.replace(latest)
         return metadata(path)
 
@@ -7076,7 +7098,7 @@ def test_interrupted_holdings_refresh_keeps_version_and_verifies_upload(
             delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
     assert folder_probes >= 2
     assert {p.name: p.read_bytes() for p in boundary.cloud.iterdir()} == {
-        target.name: new_bytes, latest.name: new_edition,
+        target.name: new_bytes, latest.name: latest_bytes,
     }
     receipt_path = home / f".config/trend-animals/daily-state/{DAY}.upload.json"
     assert json.loads(receipt_path.read_bytes())["uploaded"] is False
@@ -8340,3 +8362,979 @@ def test_evening_publication_preserves_first_edition_and_only_adds_new_class(
     assert repeated["path"] == second["path"]
     assert len(list(boundary.cloud.glob("*.html"))) == 2
     assert boundary.wakes == []
+
+
+def test_cross_day_holdings_render_without_same_revision_plan_or_opend(
+    tmp_path, monkeypatch, capsys,
+):
+    import test_manual_trade as manual_fixture
+    from test_daily_report_layout import RENDERER
+
+    from trend_v3 import paper_futu
+    from trend_v3.paper_report import (
+        KELLY_PRESENTATION,
+        display_bytes,
+        refresh_report,
+        verified_display,
+    )
+
+    root, _, _, cutoff, sdk, _, _, _ = kelly_report_capture(
+        tmp_path, monkeypatch, capsys, minute=45,
+    )
+    report_day = cutoff.date().isoformat()
+    sdk.writes.clear()
+
+    def forbid_broker(*args, **kwargs):
+        raise AssertionError("read-only holdings projection must never touch OpenD")
+
+    monkeypatch.setattr(paper_futu, "FutuPaperBroker", forbid_broker)
+
+    # Build a new v02 revision on report_day WITHOUT running paper_cli plan.
+    edition_v2 = root / "reports/_evidence" / report_day / "v02"
+    edition_v2.mkdir(mode=0o700, parents=True)
+    v2_cutoff = cutoff + timedelta(minutes=30)
+    projection = {
+        "date": report_day,
+        "revision": "v02",
+        "cutoff": v2_cutoff.isoformat(),
+        "board_date": None,
+        "board_version": "09:10",
+        "collection": {},
+        "short": [],
+        "long": [],
+    }
+    proj_path = private_input(edition_v2, "reader-projection.json", projection)
+    board = private_input(
+        edition_v2,
+        "board-acquisition.json",
+        {
+            "report_date": report_day,
+            "mode": "fresh",
+            "attempted": True,
+            "group": "金融资产",
+            "app": "趋势动物Pro",
+            "page": "大类资产",
+            "observed_at": (v2_cutoff - timedelta(minutes=2)).isoformat(),
+            "coverage": "complete",
+            "header_count": 2,
+            "tail_seen": True,
+            "head_evidence": "fixed-head",
+            "tail_evidence": "fixed-tail",
+            "page_timestamp": "09:10",
+            "board_api_calls": 0,
+            "rows": [
+                {"name": "合成制造类", "strength": "87", "row_date": DAY},
+                {"name": "Empty class", "strength": "10", "row_date": DAY},
+            ],
+        },
+    )
+    selection = {
+        "schema": "trend-v3-paper-evidence/v1",
+        "report_date": report_day,
+        "revision": "v02",
+        "cutoff": v2_cutoff.isoformat(),
+        "source": {"commit": RELEASE},
+        "projection_sha256": sha256(proj_path.read_bytes()).hexdigest(),
+        "board": {
+            "scope": "金融资产",
+            "coverage": "complete_visual",
+            "state": "partial",
+            "uniform_data_date": None,
+        },
+        "sources": {"parent_board": board.name},
+        "source_sha256": {"parent_board": sha256(board.read_bytes()).hexdigest()},
+    }
+    selected = private_input(edition_v2, "selection-evidence.json", selection)
+    fees = private_input(edition_v2, "fees.json", {})
+
+    # Path A: Initial formal render BEFORE report-verification.json exists.
+    initial_out = tmp_path / "v02-initial.html"
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+    }
+    res_initial = subprocess.run(
+        [
+            sys.executable, str(RENDERER), str(proj_path), str(initial_out),
+            "--report-revision", "v02",
+        ],
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert res_initial.returncode == 0, res_initial.stderr
+    initial_html = initial_out.read_text(encoding="utf-8")
+    sim_initial = initial_html.split('<section id="simulation"', 1)[1].split(
+        "</section>", 1,
+    )[0]
+    assert "未接入" not in sim_initial
+    assert re.findall(r'<th scope="col">([^<]+)</th>', sim_initial) == [
+        "标的", "持仓数量", "开仓均价", "持仓盈亏",
+    ]
+    assert "<td>309987</td><td>700 股</td>" in sim_initial
+    assert "¥27.35" in sim_initial
+
+    # Seal v02 with a raw placeholder reader to verify post-seal and refresh paths.
+    placeholder_reader = (
+        '<section id="simulation"><h2>模拟盘持仓情况</h2>'
+        '<p class="positions-note">未接入</p></section>'
+        '<section id="kelly"><h2>当前凯利胜率</h2>'
+        '<p class="positions-note">未接入</p></section>'
+    ).encode("utf-8")
+    reader_path = root / "reports" / f"{report_day}.html"
+    reader_path.write_bytes(placeholder_reader)
+    reader_path.chmod(0o600)
+    info_v2 = {
+        "report_date": report_day,
+        "revision": "v02",
+        "cutoff": v2_cutoff.isoformat(),
+        "source": {"commit": RELEASE},
+        "status": "reader_verified",
+        "checks": dict.fromkeys(
+            ("template", "privacy", "allowlist", "evidence_consistency"), True,
+        ),
+        "projection_sha256": selection["projection_sha256"],
+        "selection_sha256": sha256(selected.read_bytes()).hexdigest(),
+        "fees_sha256": sha256(fees.read_bytes()).hexdigest(),
+        "report_sha256": sha256(placeholder_reader).hexdigest(),
+    }
+    private_input(edition_v2, "report-verification.json", info_v2)
+
+    # AC-5: A previously sealed historical kelly-table-v5 manifest (without
+    # standalone holdings) must remain byte-for-byte verifiable.
+    v5_original = edition_v2 / "reader-original.html"
+    v5_original.write_bytes(placeholder_reader)
+    v5_original.chmod(0o600)
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+
+    source_v2 = frozen_report(root, report_day, "v02", RELEASE)
+    v5_kelly = report_kelly(root, edition_v2, source_v2, v2_cutoff)
+    v5_bytes = display_bytes(
+        placeholder_reader, None, report_day, "v02",
+        kelly=v5_kelly, presentation=KELLY_PRESENTATION,
+    )
+    assert b"<p class=\"positions-note\">" in v5_bytes
+    v5_manifest = {
+        "report_date": report_day,
+        "revision": "v02",
+        "source": info_v2["source"],
+        "source_sha256": info_v2["report_sha256"],
+        "display_sha256": sha256(v5_bytes).hexdigest(),
+        "as_of": v2_cutoff.isoformat(),
+        "presentation": KELLY_PRESENTATION,
+        "kelly": True,
+    }
+    assert verified_display(root, info_v2, manifest=v5_manifest) == v5_bytes
+    v5_original.unlink()
+
+    # Path B: Post-verification render_report.py --report-revision v02.
+    post_out = tmp_path / "v02-post.html"
+    res_post = subprocess.run(
+        [
+            sys.executable, str(RENDERER), str(proj_path), str(post_out),
+            "--report-revision", "v02",
+        ],
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert res_post.returncode == 0, res_post.stderr
+    sim_post = post_out.read_text(encoding="utf-8").split(
+        '<section id="simulation"', 1,
+    )[1].split("</section>", 1)[0]
+    assert "未接入" not in sim_post and "<td>309987</td><td>700 股</td>" in sim_post
+
+    # Path C: Host refresh_report() without same-revision plan, then with manual trade.
+    refreshed = refresh_report(
+        root, report_day, RELEASE, v2_cutoff + timedelta(minutes=5),
+    )
+    assert refreshed is not None and refreshed["revision"] == "v02"
+    refreshed_html = reader_path.read_text(encoding="utf-8")
+    sim_refreshed = refreshed_html.split('<section id="simulation"', 1)[1].split(
+        "</section>", 1,
+    )[0]
+    assert "未接入" not in sim_refreshed
+    assert "<td>309987</td><td>700 股</td>" in sim_refreshed
+    assert verified_display(root, info_v2) == reader_path.read_bytes()
+
+    # Add a manual futures position and re-refresh: automatic + manual merge once.
+    manual_fixture.record(
+        tmp_path,
+        manual_fixture.trade(trade_day=DAY, contract="EX2703", quantity=2),
+        now=(v2_cutoff + timedelta(minutes=6)).isoformat(),
+    )
+    merged_manifest = refresh_report(
+        root, report_day, RELEASE, v2_cutoff + timedelta(minutes=10),
+    )
+    assert merged_manifest is not None
+    merged_html = reader_path.read_text(encoding="utf-8")
+    sim_merged = merged_html.split('<section id="simulation"', 1)[1].split(
+        "</section>", 1,
+    )[0]
+    assert sim_merged.count("<td>309987</td><td>700 股</td>") == 1
+    assert "EX2703" in sim_merged and "2 手</td>" in sim_merged
+    assert verified_display(root, info_v2) == reader_path.read_bytes()
+
+    # Zero OpenD requests/writes and no plan created for report_day.
+    assert sdk.writes == []
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    with paper_entry.transaction(database) as store:
+        assert store.execute(
+            "SELECT 1 FROM current_plan WHERE report_day=?", (report_day,),
+        ).fetchone() is None
+
+
+def test_standalone_holdings_review_invariants_and_fail_closed(
+    tmp_path, monkeypatch, capsys,
+):
+    import copy
+    import importlib.util
+
+    import test_manual_trade as manual_fixture
+
+    from trend_v3 import paper_futu
+    from trend_v3.kelly_paper_source import FrozenReport
+    from trend_v3.kelly_report import report_kelly
+    from trend_v3.paper_report import (
+        DECOUPLED_PRESENTATION,
+        prepare_report_evidence,
+        refresh_report,
+        stored_status,
+        verified_display,
+    )
+
+    service_root = Path(__file__).resolve().parents[1]
+    renderer = service_root / ".agents/skills/trend-v3-daily-report/render_report.py"
+    monkeypatch.syspath_prepend(str(renderer.parent))
+    spec = importlib.util.spec_from_file_location("trend_render_rev", renderer)
+    render_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(render_mod)
+
+    root, _, _, open_at, sdk, _, _, _ = kelly_report_capture(
+        tmp_path, monkeypatch, capsys, minute=45,
+    )
+    sdk.writes.clear()
+    monkeypatch.setattr(
+        paper_futu,
+        "FutuPaperBroker",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("OpenD must not run")),
+    )
+    report_day = open_at.date().isoformat()
+    v2_cutoff = open_at + timedelta(minutes=30)
+    edition_v2 = root / "reports/_evidence" / report_day / "v02"
+    edition_v2.mkdir(mode=0o700, parents=True)
+    proj_doc = {
+        "date": report_day,
+        "revision": "v02",
+        "cutoff": v2_cutoff.isoformat(),
+        "board_date": DAY,
+        "board_version": f"{report_day} 08:30",
+        "collection": {
+            "parent_board": {
+                "state": "verified",
+                "complete": True,
+                "source": "private/board.json",
+                "data_date": DAY,
+                "version": f"{report_day} 08:30",
+                "row_count": 1,
+                "observed_at": v2_cutoff.isoformat(),
+                "groups": [{"name": "Verified board group", "strength": 62}],
+            },
+        },
+        "short": [],
+        "long": [],
+    }
+    proj_path = private_input(edition_v2, "reader-projection.json", proj_doc)
+    private_input(
+        edition_v2,
+        "selection-draft.json",
+        {
+            "report_date": report_day,
+            "revision": "v02",
+            "cutoff": v2_cutoff.isoformat(),
+            "source": {"commit": RELEASE},
+            "sources": {},
+            "source_sha256": {},
+        },
+    )
+    fees = private_input(edition_v2, "fees.json", {})
+    env = {**os.environ, "HOME": str(tmp_path), "PYTHONPATH": str(service_root / "src")}
+
+    # P1-1 (unsealed missing selection-evidence.json): must fail closed.
+    missing_sel_out = tmp_path / "missing-sel.html"
+    res_missing = subprocess.run(
+        [
+            sys.executable, str(renderer), str(proj_path), str(missing_sel_out),
+            "--report-revision", "v02",
+        ],
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert res_missing.returncode == 0, res_missing.stderr
+    missing_html = missing_sel_out.read_text(encoding="utf-8")
+    assert "309987" not in missing_html
+    assert '<table class="kelly-stats">' not in missing_html
+
+    # Prepare selection-evidence.json and verify P1-4 (publish_report bridge):
+    # direct render(..., kelly=report_kelly(...)) without paper_status renders holdings.
+    selection = prepare_report_evidence(root, report_day, "v02", RELEASE)
+    selected = edition_v2 / "selection-evidence.json"
+    frozen_sel = json.loads(selected.read_text(encoding="utf-8"))
+    pre_scope = FrozenReport(
+        proj_doc,
+        frozen_sel,
+        selection | {
+            "report_date": report_day,
+            "revision": "v02",
+            "cutoff": v2_cutoff.isoformat(),
+            "source": {"commit": RELEASE},
+            "report_sha256": None,
+        },
+    )
+    bridge_kelly = report_kelly(root, edition_v2, pre_scope, v2_cutoff)
+    bridge_html = render_mod.render(
+        copy.deepcopy(proj_doc),
+        render_mod.TEMPLATE_PATH.read_text(encoding="utf-8"),
+        report_revision="v02",
+        kelly=bridge_kelly,
+    )
+    sim_bridge = bridge_html.split('<section id="simulation"', 1)[1].split(
+        "</section>", 1,
+    )[0]
+    assert "<td>309987</td><td>700 股</td>" in sim_bridge
+    assert "¥595.00" in sim_bridge
+
+    # Seal v02 using the ACTUAL generated initial HTML containing 700 shares.
+    reader_path = root / "reports" / f"{report_day}.html"
+    reader_path.write_text(bridge_html, encoding="utf-8")
+    reader_path.chmod(0o600)
+    info_v2 = {
+        "report_date": report_day,
+        "revision": "v02",
+        "cutoff": v2_cutoff.isoformat(),
+        "source": {"commit": RELEASE},
+        "status": "reader_verified",
+        "checks": dict.fromkeys(
+            ("template", "privacy", "allowlist", "evidence_consistency"), True,
+        ),
+        "projection_sha256": selection["projection_sha256"],
+        "selection_sha256": sha256(selected.read_bytes()).hexdigest(),
+        "fees_sha256": sha256(fees.read_bytes()).hexdigest(),
+        "report_sha256": sha256(reader_path.read_bytes()).hexdigest(),
+    }
+    private_input(edition_v2, "report-verification.json", info_v2)
+
+    # P1-1 (sealed tampered selection-evidence.json): ordinary CLI must fail closed.
+    orig_sel_bytes = selected.read_bytes()
+    selected.write_bytes(orig_sel_bytes + b"\n")
+    tampered_out = tmp_path / "tampered-sealed.html"
+    res_tampered = subprocess.run(
+        [
+            sys.executable, str(renderer), str(proj_path), str(tampered_out),
+            "--report-revision", "v02",
+        ],
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert res_tampered.returncode == 0, res_tampered.stderr
+    tampered_html = tampered_out.read_text(encoding="utf-8")
+    assert "309987" not in tampered_html
+    assert '<table class="kelly-stats">' not in tampered_html
+    selected.write_bytes(orig_sel_bytes)
+
+    # P2-12: Unattributed / mixed rows alongside verified 700 shares must NOT leak.
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    at_mixed = v2_cutoff + timedelta(minutes=2)
+    with paper_entry.transaction(database) as store:
+        store.execute(
+            "INSERT INTO position_history VALUES (?, ?, ?)",
+            (
+                "mixed-unattr",
+                at_mixed.isoformat(),
+                json.dumps({
+                    "code": "US.MIX",
+                    "market": "US",
+                    "product": "stock",
+                    "currency": "USD",
+                    "quantity": None,
+                    "average_entry": None,
+                    "unrealized_pnl": None,
+                    "attribution_verified": False,
+                    "as_of": at_mixed.isoformat(),
+                }),
+            ),
+        )
+        store.execute(
+            "INSERT INTO position_history VALUES (?, ?, ?)",
+            (
+                "stale-unconf",
+                at_mixed.isoformat(),
+                json.dumps({
+                    "code": "US.OLD",
+                    "market": "US",
+                    "product": "stock",
+                    "currency": "USD",
+                    "quantity": "5",
+                    "average_entry": "10",
+                    "unrealized_pnl": None,
+                    "attribution_verified": False,
+                    "as_of": at_mixed.isoformat(),
+                }),
+            ),
+        )
+    mixed_status = stored_status(
+        root, report_day, at_mixed, info_v2, selection=frozen_sel,
+        standalone_holdings=True,
+    )
+    assert mixed_status is not None
+    assert [row["code"] for row in mixed_status["holdings"]["positions"]] == [
+        "SZ.309987",
+    ]
+    assert mixed_status["holdings"]["verified_flat"] is False
+
+    # P1-3 (negative): Lost/unconfirmed snapshot for 309987 must NOT claim flat.
+    at_lost = v2_cutoff + timedelta(minutes=4)
+    with paper_entry.transaction(database) as store:
+        (pos_key, pos_body) = store.execute(
+            "SELECT identity, body FROM position_history "
+            "WHERE identity NOT IN ('mixed-unattr', 'stale-unconf') "
+            "ORDER BY as_of DESC LIMIT 1",
+        ).fetchone()
+        base_pos = json.loads(pos_body)
+        lost_pos = base_pos | {
+            "unrealized_pnl": None,
+            "attribution_verified": False,
+            "as_of": at_lost.isoformat(),
+        }
+        store.execute(
+            "INSERT INTO position_history VALUES (?, ?, ?)",
+            (pos_key, at_lost.isoformat(), json.dumps(lost_pos)),
+        )
+    lost_status = stored_status(
+        root, report_day, at_lost, info_v2, selection=frozen_sel,
+        standalone_holdings=True,
+    )
+    assert lost_status is not None
+    assert lost_status["holdings"]["positions"] == []
+    assert lost_status["holdings"]["verified_flat"] is False
+    lost_manifest = refresh_report(root, report_day, RELEASE, at_lost)
+    assert lost_manifest is not None
+    lost_html = reader_path.read_text(encoding="utf-8")
+    assert "700 股" not in lost_html and "¥595.00" not in lost_html
+    assert "持仓证据待核" in lost_html
+    assert "已核实的 V3 头寸已归零" not in lost_html
+    assert verified_display(root, info_v2, manifest=lost_manifest) == (
+        reader_path.read_bytes()
+    )
+
+    # P1-3 (positive): Verified flat clears the frozen 700 shares on refresh_report().
+    at_flat = v2_cutoff + timedelta(minutes=6)
+    with paper_entry.transaction(database) as store:
+        store.execute(
+            "DELETE FROM position_history "
+            "WHERE identity IN ('mixed-unattr', 'stale-unconf')",
+        )
+        flat_pos = base_pos | {
+            "quantity": "0",
+            "unrealized_pnl": None,
+            "attribution_verified": True,
+            "as_of": at_flat.isoformat(),
+        }
+        store.execute(
+            "INSERT INTO position_history VALUES (?, ?, ?)",
+            (pos_key, at_flat.isoformat(), json.dumps(flat_pos)),
+        )
+    flat_manifest = refresh_report(root, report_day, RELEASE, at_flat)
+    assert flat_manifest is not None
+    flat_html = reader_path.read_text(encoding="utf-8")
+    sim_flat = flat_html.split('<section id="simulation"', 1)[1].split(
+        "</section>", 1,
+    )[0]
+    assert "700 股" not in sim_flat
+    assert "已核实的 V3 头寸已归零；其他市场待核" in sim_flat
+    assert verified_display(root, info_v2, manifest=flat_manifest) == (
+        reader_path.read_bytes()
+    )
+
+    # P2-11: Creating a same-revision plan AFTER at_flat must NOT invalidate
+    # the earlier v7 manifest verified at as_of=at_flat.
+    at_plan = at_flat + timedelta(minutes=2)
+    with paper_entry.transaction(database) as store:
+        plan_body = {
+            "id": "later-plan-v02",
+            "date": report_day,
+            "report_version": "v02",
+            "report_hash": sha256(
+                (info_v2["projection_sha256"] + info_v2["selection_sha256"]).encode()
+            ).hexdigest(),
+            "owner": "owner",
+            "session": "sess-v02",
+            "lines": [],
+            "skipped": [],
+        }
+        plan_body["content_hash"] = paper_entry.fingerprint(
+            {key: value for key, value in plan_body.items() if key != "id"}
+        )
+        store.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?)",
+            ("later-plan-v02", report_day, json.dumps(plan_body), at_plan.isoformat()),
+        )
+        store.execute(
+            "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
+            (report_day, "later-plan-v02"),
+        )
+    assert verified_display(root, info_v2, manifest=flat_manifest) == (
+        reader_path.read_bytes()
+    )
+
+    # P2-13: Embedded mismatched v01 paper_entry must not mask standalone manual trade.
+    at_manual = at_plan + timedelta(minutes=2)
+    manual_fixture.record(
+        tmp_path,
+        manual_fixture.trade(trade_day=report_day, contract="EX2703", quantity=2),
+        now=at_manual.isoformat(),
+    )
+    from trend_v3.paper_report import manual_snapshot
+
+    snap_manual = manual_snapshot(root, report_day, at_manual)
+    proj_with_old = copy.deepcopy(proj_doc)
+    proj_with_old["paper_entry"] = {
+        "schema": "trend-v3-paper-entry.v1",
+        "date": report_day,
+        "report_version": "v01",
+        "results": [],
+        "skipped": [],
+    }
+    html_old = render_mod.render(
+        proj_with_old,
+        render_mod.TEMPLATE_PATH.read_text(encoding="utf-8"),
+        report_revision="v02",
+        kelly={"manual_snapshot": snap_manual},
+    )
+    sim_old = html_old.split('<section id="simulation"', 1)[1].split(
+        "</section>", 1,
+    )[0]
+    assert "EX2703" in sim_old and "2 手" in sim_old and "未接入" not in sim_old
+
+    # P1-2: Stripping manual_snapshot and manual_events (even if downgraded to v7)
+    # must fail verified_display when the manual journal is unavailable.
+    manual_manifest = refresh_report(root, report_day, RELEASE, at_manual)
+    assert manual_manifest is not None and "manual_snapshot" in manual_manifest
+    # Corrupt manual journal so it becomes unavailable (no host attestation saved).
+    journal_db = root / "manual-paper/trades.sqlite3"
+    journal_db.write_bytes(b"corrupt")
+    with pytest.raises(ValueError):
+        verified_display(root, info_v2, manifest=manual_manifest)
+    stripped = {
+        k: v for k, v in manual_manifest.items()
+        if k not in ("manual_snapshot", "manual_events")
+    }
+    with pytest.raises(ValueError):
+        verified_display(root, info_v2, manifest=stripped)
+    downgraded = stripped | {"presentation": DECOUPLED_PRESENTATION}
+    with pytest.raises(ValueError):
+        verified_display(root, info_v2, manifest=downgraded)
+
+
+def test_standalone_holdings_round2_invariants(tmp_path, monkeypatch, capsys):
+    import test_manual_trade as manual_fixture
+
+    from trend_v3 import paper_futu
+    from trend_v3.paper_report import (
+        DECOUPLED_PRESENTATION,
+        KELLY_PRESENTATION,
+        prepare_report_evidence,
+        refresh_report,
+        stored_status,
+        verified_display,
+    )
+    from trend_v3.paper_store import retained_holdings
+
+    service_root = Path(__file__).resolve().parents[1]
+    renderer = service_root / ".agents/skills/trend-v3-daily-report/render_report.py"
+
+    root, _, _, open_at, sdk, _, _, _ = kelly_report_capture(
+        tmp_path, monkeypatch, capsys, minute=45,
+    )
+    sdk.writes.clear()
+    monkeypatch.setattr(
+        paper_futu,
+        "FutuPaperBroker",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("OpenD must not run")),
+    )
+    report_day = open_at.date().isoformat()
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    env = {**os.environ, "HOME": str(tmp_path), "PYTHONPATH": str(service_root / "src")}
+
+    # Round-2 #12a: retained_holdings() (used by publish-report when optional
+    # files exist and by manual merge) must filter out unattributed rows.
+    at_mix = open_at + timedelta(minutes=10)
+    with paper_entry.transaction(database) as store:
+        store.execute(
+            "INSERT INTO position_history VALUES (?, ?, ?)",
+            (
+                "unattr-5",
+                at_mix.isoformat(),
+                json.dumps({
+                    "code": "US.OLD",
+                    "market": "US",
+                    "product": "stock",
+                    "currency": "USD",
+                    "quantity": "5",
+                    "average_entry": "10",
+                    "unrealized_pnl": None,
+                    "attribution_verified": False,
+                    "as_of": at_mix.isoformat(),
+                }),
+            ),
+        )
+    filtered = retained_holdings(root, report_day, "v02", at_mix)
+    assert [row["code"] for row in filtered["positions"]] == ["SZ.309987"]
+
+    # Round-2 #11 (reverse): v01 with valid bound plan -> verified manifest ->
+    # authentic v02 with its own bound plan in current_plan -> v01 manifest MUST
+    # still verify cleanly!
+    v1_dir = root / "reports/_evidence" / report_day / "v01"
+    v1_info = json.loads(
+        (v1_dir / "report-verification.json").read_text(encoding="utf-8")
+    )
+    v1_refresh_at = open_at + timedelta(minutes=12)
+    v1_manifest = refresh_report(root, report_day, RELEASE, v1_refresh_at)
+    assert v1_manifest is not None and v1_manifest["revision"] == "v01"
+    v1_bytes = (root / "reports" / f"{report_day}.html").read_bytes()
+    assert verified_display(root, v1_info, manifest=v1_manifest) == v1_bytes
+
+    # Publish authentic v02 and replace current_plan with a v02-bound plan.
+    v2_cutoff = open_at + timedelta(minutes=20)
+    ed_v2 = root / "reports/_evidence" / report_day / "v02"
+    ed_v2.mkdir(mode=0o700, parents=True)
+    proj_v2_doc = {
+        "date": report_day,
+        "revision": "v02",
+        "cutoff": v2_cutoff.isoformat(),
+        "board_date": DAY,
+        "board_version": f"{report_day} 09:10",
+        "collection": {},
+        "short": [],
+        "long": [],
+        "paper_entry": {
+            "schema": "trend-v3-paper-entry.v1",
+            "date": report_day,
+            "report_version": "v02",
+            "results": [],
+            "skipped": [],
+            "holdings": {
+                "schema": "trend-v3-paper-holdings.v1",
+                "date": report_day,
+                "report_version": "v02",
+                "verified_flat": False,
+                "positions": [
+                    {
+                        "code": "US.OLD",
+                        "market": "US",
+                        "product": "stock",
+                        "currency": "USD",
+                        "quantity": "5",
+                        "average_entry": "10",
+                        "unrealized_pnl": None,
+                    },
+                ],
+            },
+        },
+    }
+    proj_v2 = private_input(ed_v2, "reader-projection.json", proj_v2_doc)
+    private_input(
+        ed_v2,
+        "selection-draft.json",
+        {
+            "report_date": report_day,
+            "revision": "v02",
+            "cutoff": v2_cutoff.isoformat(),
+            "source": {"commit": RELEASE},
+            "sources": {},
+            "source_sha256": {},
+        },
+    )
+    fees_v2 = private_input(ed_v2, "fees.json", {})
+    sel_v2 = prepare_report_evidence(root, report_day, "v02", RELEASE)
+    reader_path = root / "reports" / f"{report_day}.html"
+    orig_v2_html = (
+        '<section id="simulation"><h2>模拟盘持仓情况</h2>'
+        '<div class="holdings"><h3>A股</h3><table><tbody>'
+        "<tr><td>309987</td><td>700 股</td><td>¥27.35</td><td>—</td></tr>"
+        "</tbody></table></div></section>"
+        '<section id="kelly"><h2>当前凯利胜率</h2>'
+        '<p class="positions-note">未接入</p></section>'
+    ).encode("utf-8")
+    reader_path.write_bytes(orig_v2_html)
+    reader_path.chmod(0o600)
+    info_v2 = {
+        "report_date": report_day,
+        "revision": "v02",
+        "cutoff": v2_cutoff.isoformat(),
+        "source": {"commit": RELEASE},
+        "status": "reader_verified",
+        "checks": dict.fromkeys(
+            ("template", "privacy", "allowlist", "evidence_consistency"), True,
+        ),
+        "projection_sha256": sel_v2["projection_sha256"],
+        "selection_sha256": sel_v2["selection_sha256"],
+        "fees_sha256": sha256(fees_v2.read_bytes()).hexdigest(),
+        "report_sha256": sha256(orig_v2_html).hexdigest(),
+    }
+    ver_v2 = private_input(ed_v2, "report-verification.json", info_v2)
+
+    # Round-2 #1: Sealed edition with mismatched projection digest and embedded
+    # matching paper_entry must NOT render embedded US.OLD; also missing
+    # report-verification.json with reader-original.html trace must fail closed.
+    raw_proj_bytes = proj_v2.read_bytes()
+    proj_v2.write_bytes(raw_proj_bytes + b"\n")
+    tampered_emb = tmp_path / "tampered-embedded.html"
+    res_emb = subprocess.run(
+        [
+            sys.executable, str(renderer), str(proj_v2), str(tampered_emb),
+            "--report-revision", "v02",
+        ],
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert res_emb.returncode == 0, res_emb.stderr
+    assert "US.OLD" not in tampered_emb.read_text(encoding="utf-8")
+    assert "309987" not in tampered_emb.read_text(encoding="utf-8")
+    proj_v2.write_bytes(raw_proj_bytes)
+
+    # Round-2 #3 (mixed verified zero + unattributed row): must clear stale
+    # 700 shares with 持仓证据待核 (not return None leaving stale 700 shares).
+    at_mixed_flat = v2_cutoff + timedelta(minutes=2)
+    with paper_entry.transaction(database) as store:
+        (pos_key, pos_body) = store.execute(
+            "SELECT identity, body FROM position_history "
+            "WHERE identity != 'unattr-5' ORDER BY as_of DESC LIMIT 1",
+        ).fetchone()
+        flat_pos = json.loads(pos_body) | {
+            "quantity": "0",
+            "unrealized_pnl": None,
+            "attribution_verified": True,
+            "as_of": at_mixed_flat.isoformat(),
+        }
+        store.execute(
+            "INSERT INTO position_history VALUES (?, ?, ?)",
+            (pos_key, at_mixed_flat.isoformat(), json.dumps(flat_pos)),
+        )
+    mixed_flat_manifest = refresh_report(root, report_day, RELEASE, at_mixed_flat)
+    assert mixed_flat_manifest is not None
+    assert mixed_flat_manifest["presentation"] == DECOUPLED_PRESENTATION
+    mixed_flat_html = reader_path.read_text(encoding="utf-8")
+    assert "700 股" not in mixed_flat_html
+    assert "持仓证据待核" in mixed_flat_html
+    assert "已核实的 V3 头寸已归零" not in mixed_flat_html
+    assert verified_display(root, info_v2, manifest=mixed_flat_manifest) == (
+        reader_path.read_bytes()
+    )
+
+    # Round-2 #1 (missing report-verification.json while reader-original.html &
+    # paper-display.json exist): ordinary CLI must NOT treat as fresh draft.
+    ver_v2_bytes = ver_v2.read_bytes()
+    ver_v2.unlink()
+    missing_ver = tmp_path / "missing-ver-with-trace.html"
+    res_mv = subprocess.run(
+        [
+            sys.executable, str(renderer), str(proj_v2), str(missing_ver),
+            "--report-revision", "v02",
+        ],
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert res_mv.returncode == 0, res_mv.stderr
+    assert "US.OLD" not in missing_ver.read_text(encoding="utf-8")
+    assert "309987" not in missing_ver.read_text(encoding="utf-8")
+    ver_v2.write_bytes(ver_v2_bytes)
+    ver_v2.chmod(0o600)
+
+    # Round-2 N2: Pure-auto v7 manifest created BEFORE any manual journal exists
+    # must stay verifiable even after a later manual trade is recorded AND the
+    # manual journal subsequently becomes unavailable/corrupted!
+    at_later_manual = at_mixed_flat + timedelta(minutes=10)
+    manual_fixture.record(
+        tmp_path,
+        manual_fixture.trade(trade_day=report_day, contract="EX2703", quantity=2),
+        now=at_later_manual.isoformat(),
+    )
+    assert verified_display(root, info_v2, manifest=mixed_flat_manifest) == (
+        mixed_flat_html.encode("utf-8")
+    )
+    journal_db = root / "manual-paper/trades.sqlite3"
+    saved_journal = journal_db.read_bytes()
+    journal_db.write_bytes(b"corrupt")
+    assert verified_display(root, info_v2, manifest=mixed_flat_manifest) == (
+        mixed_flat_html.encode("utf-8")
+    )
+    journal_db.write_bytes(saved_journal)
+
+    # Round-2 #11: Replace current_plan with a v02 plan and re-verify v01!
+    at_v2_plan = at_later_manual + timedelta(minutes=2)
+    with paper_entry.transaction(database) as store:
+        v2_plan = {
+            "id": "plan-v02-replaces-v01",
+            "date": report_day,
+            "report_version": "v02",
+            "report_hash": sha256(
+                (info_v2["projection_sha256"] + info_v2["selection_sha256"]).encode()
+            ).hexdigest(),
+            "owner": "owner",
+            "session": "sess-v02",
+            "lines": [],
+            "skipped": [],
+        }
+        v2_plan["content_hash"] = paper_entry.fingerprint(
+            {key: value for key, value in v2_plan.items() if key != "id"}
+        )
+        store.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?)",
+            (v2_plan["id"], report_day, json.dumps(v2_plan), at_v2_plan.isoformat()),
+        )
+        store.execute(
+            "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
+            (report_day, v2_plan["id"]),
+        )
+    assert verified_display(root, v1_info, manifest=v1_manifest) == v1_bytes
+
+    # Round-2 #2: Manual display whose reader-original.html already embeds
+    # manual futures MUST reject v5 downgrade when manual journal is unavailable.
+    v3_cutoff = at_v2_plan + timedelta(minutes=5)
+    ed_v3 = root / "reports/_evidence" / report_day / "v03"
+    ed_v3.mkdir(mode=0o700, parents=True)
+    proj_v3 = private_input(
+        ed_v3,
+        "reader-projection.json",
+        {
+            "date": report_day,
+            "revision": "v03",
+            "cutoff": v3_cutoff.isoformat(),
+            "board_date": DAY,
+            "board_version": f"{report_day} 09:30",
+            "collection": {},
+            "short": [],
+            "long": [],
+        },
+    )
+    private_input(
+        ed_v3,
+        "selection-draft.json",
+        {
+            "report_date": report_day,
+            "revision": "v03",
+            "cutoff": v3_cutoff.isoformat(),
+            "source": {"commit": RELEASE},
+            "sources": {},
+            "source_sha256": {},
+        },
+    )
+    fees_v3 = private_input(ed_v3, "fees.json", {})
+    sel_v3 = prepare_report_evidence(root, report_day, "v03", RELEASE)
+    v3_html_path = tmp_path / "v03-init.html"
+    res_v3 = subprocess.run(
+        [
+            sys.executable, str(renderer), str(proj_v3), str(v3_html_path),
+            "--report-revision", "v03",
+        ],
+        capture_output=True, text=True, timeout=10, env=env,
+    )
+    assert res_v3.returncode == 0, res_v3.stderr
+    v3_init_html = v3_html_path.read_text(encoding="utf-8")
+    # Round-2 #12b: unattributed US.OLD 5 shares must NOT leak into manual merge!
+    assert "US.OLD" not in v3_init_html
+    assert "EX2703" in v3_init_html and "2 手" in v3_init_html
+    reader_path.write_bytes(v3_html_path.read_bytes())
+    reader_path.chmod(0o600)
+    info_v3 = {
+        "report_date": report_day,
+        "revision": "v03",
+        "cutoff": v3_cutoff.isoformat(),
+        "source": {"commit": RELEASE},
+        "status": "reader_verified",
+        "checks": dict.fromkeys(
+            ("template", "privacy", "allowlist", "evidence_consistency"), True,
+        ),
+        "projection_sha256": sel_v3["projection_sha256"],
+        "selection_sha256": sel_v3["selection_sha256"],
+        "fees_sha256": sha256(fees_v3.read_bytes()).hexdigest(),
+        "report_sha256": sha256(reader_path.read_bytes()).hexdigest(),
+    }
+    private_input(ed_v3, "report-verification.json", info_v3)
+    v3_manifest = refresh_report(
+        root, report_day, RELEASE, v3_cutoff + timedelta(minutes=1),
+    )
+    assert v3_manifest is not None
+    # Corrupt manual journal (no host attestation) and try v5 downgrade shape.
+    journal_db.write_bytes(b"corrupt")
+    v5_forged = {
+        k: v for k, v in v3_manifest.items()
+        if k not in ("manual_snapshot", "manual_events")
+    } | {"presentation": KELLY_PRESENTATION}
+    with pytest.raises(ValueError):
+        verified_display(root, info_v3, manifest=v5_forged)
+    v2_with_plan = stored_status(
+        root, report_day, at_v2_plan, info_v2, standalone_holdings=True,
+    )
+    assert v2_with_plan is not None
+    assert v2_with_plan["holdings"]["positions"] == []
+    assert v2_with_plan["holdings"]["verified_flat"] is False
+
+
+@pytest.mark.parametrize("field", ["content_hash", "id"])
+def test_replaced_display_plan_rejects_corrupt_identity(tmp_path, monkeypatch, field):
+    import test_manual_trade as manual_fixture
+
+    from trend_v3.paper_report import refresh_report, verified_display
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+    report_day = manual_fixture.D
+    release = manual_fixture.RELEASE
+    _, reader, info, cutoff, _ = manual_fixture.edition(home, report_day)
+    root = manual_fixture.rooted(home)
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    database.parent.mkdir(mode=0o700)
+
+    def plan_for(binding):
+        return {
+            "date": report_day,
+            "report_version": binding["revision"],
+            "report_hash": sha256(
+                (binding["projection_sha256"] + binding["selection_sha256"]).encode()
+            ).hexdigest(),
+            "owner": "owner",
+            "session": "session",
+            "lines": [],
+            "skipped": [],
+            "held_exits": [],
+        }
+
+    def save_current(plan, plan_id, created):
+        body = plan | {"id": plan_id, "content_hash": paper_entry.fingerprint(plan)}
+        with paper_entry.transaction(database) as store:
+            store.execute(
+                "INSERT INTO plans VALUES (?, ?, ?, ?)",
+                (plan_id, report_day, json.dumps(body), created.isoformat()),
+            )
+            store.execute(
+                "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
+                (report_day, plan_id),
+            )
+        return body
+
+    v1 = save_current(plan_for(info), "v01-plan", cutoff)
+    manifest = refresh_report(root, report_day, release, cutoff + timedelta(minutes=1))
+    assert verified_display(root, info, manifest=manifest) == reader.read_bytes()
+    with paper_entry.transaction(database) as store:
+        store.execute(
+            "UPDATE plans SET body=? WHERE id=?",
+            (json.dumps(v1 | {field: "f" * 64}), v1["id"]),
+        )
+    binding_error = "daily display evidence binding does not match"
+    with pytest.raises(ValueError, match=binding_error):
+        verified_display(root, info, manifest=manifest)
+
+    later = cutoff + timedelta(minutes=5)
+    _, _, info_v2, _, _ = manual_fixture.edition(
+        home, report_day, revision="v02", cutoff=later,
+    )
+    save_current(plan_for(info_v2), "v02-plan", later)
+    with pytest.raises(ValueError, match=binding_error):
+        verified_display(root, info, manifest=manifest)

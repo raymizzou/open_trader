@@ -1258,3 +1258,280 @@ def test_unavailable_manual_display_requires_independent_prior_evidence(tmp_path
     _, _, _, _, no_prior = edition(untrusted_home, NEXT)
     assert "持仓证据待核" in no_prior and "1 手</td>" not in no_prior
     assert "头寸已归零" not in no_prior
+
+
+def test_closed_manual_round_still_binds_next_day_display(tmp_path):
+    from trend_v3.paper_report import refresh_report, verified_display
+
+    home = tmp_path / "home"
+    record(home, trade(), now=D + "T08:40:00+08:00")
+    record(
+        home, trade(action="close_all", quantity=None), now=D + "T09:10:00+08:00",
+    )
+    _, reader, info, cutoff, _ = edition(home, NEXT)
+    root = rooted(home)
+    manifest = refresh_report(root, NEXT, RELEASE, cutoff + timedelta(minutes=5))
+    assert manifest["presentation"] == "kelly-table-v8"
+    snapshot = manifest["manual_snapshot"]
+    assert len(snapshot["rounds"]) == 1
+    assert snapshot["positions"] == snapshot["display_fills"] == []
+    assert b'class="manual-fills"' not in reader.read_bytes()
+    assert "手</td>" not in reader.read_text()
+    assert verified_display(root, info) == reader.read_bytes()
+
+    journal = root / "manual-paper/trades.sqlite3"
+    journal.write_bytes(b"corrupt")
+    stripped = dict(manifest)
+    del stripped["manual_snapshot"], stripped["manual_events"]
+    rejected = []
+    for candidate in (
+        manifest,
+        stripped,
+        stripped | {"presentation": "kelly-table-v7"},
+        stripped | {"presentation": "kelly-table-v5"},
+        stripped | {"presentation": None},
+        stripped | {"presentation": "kelly-table-v7", "as_of": cutoff.isoformat()},
+    ):
+        try:
+            verified_display(root, info, manifest=candidate)
+        except ValueError:
+            rejected.append((candidate["presentation"], candidate["as_of"]))
+    assert rejected == [
+        (manifest["presentation"], manifest["as_of"]),
+        ("kelly-table-v8", manifest["as_of"]),
+        ("kelly-table-v7", manifest["as_of"]),
+        ("kelly-table-v5", manifest["as_of"]),
+        (None, manifest["as_of"]),
+        ("kelly-table-v7", cutoff.isoformat()),
+    ]
+
+
+def frozen_legacy_manual_reader(home):
+    record(home, trade(), now=D + "T08:40:00+08:00")
+    path, info, cutoff = frozen_input(home, D)
+    original = (
+        '<section id="simulation"><h2>模拟盘持仓情况</h2><p>未接入</p></section>'
+        '<section id="kelly"><h2>当前凯利胜率</h2>'
+        '<p class="positions-note">未接入</p></section>'
+        '<!-- paper-display: kelly-table-v8 -->'
+    ).encode()
+    reader = rooted(home) / "reports" / f"{D}.html"
+    for artifact in (reader, path.parent / "reader-original.html"):
+        artifact.write_bytes(original)
+        artifact.chmod(0o600)
+    info["report_sha256"] = hashlib.sha256(original).hexdigest()
+    private_json(path.parent / "report-verification.json", info)
+    private_json(
+        path.parent.parent / "latest-revision.json",
+        {"report_date": D, "revision": "v01"},
+    )
+    return path, reader, info, cutoff
+
+
+def assert_manual_display_downgrades_rejected(root, info, manifest, *times):
+    import pytest
+
+    from trend_v3.paper_report import verified_display
+
+    stripped = dict(manifest)
+    del stripped["manual_snapshot"], stripped["manual_events"]
+    presentations = (None, *(f"kelly-table-v{version}" for version in range(1, 8)))
+    for as_of in times:
+        for presentation in presentations:
+            downgraded = stripped | {
+                "presentation": presentation, "as_of": as_of.isoformat(),
+            }
+            with pytest.raises(ValueError):
+                verified_display(root, info, manifest=downgraded)
+
+
+def test_legacy_manual_display_survives_v8_refresh(tmp_path):
+    from trend_v3.paper_report import manual_snapshot, refresh_report, verified_display
+
+    home = tmp_path / "home"
+    path, reader, info, cutoff = frozen_legacy_manual_reader(home)
+    root = rooted(home)
+    legacy_at = cutoff + timedelta(minutes=5)
+    snapshot = manual_snapshot(root, D, legacy_at)
+    # Captured from c55de86c refresh_report() for this frozen reader and fill.
+    legacy_digest = "260a48a907d405a3430d71dd6e5b482fb2246a719727a7403afa4bbd34ed0b9c"
+    legacy = {
+        "report_date": D,
+        "revision": "v01",
+        "source": info["source"],
+        "source_sha256": info["report_sha256"],
+        "display_sha256": legacy_digest,
+        "as_of": legacy_at.isoformat(),
+        "presentation": "kelly-table-v6",
+        "manual_events": snapshot["event_ids"],
+        "manual_snapshot": snapshot,
+        "kelly": True,
+    }
+    old_bytes = verified_display(root, info, manifest=legacy)
+    assert "CN.EX2703" in old_bytes.decode() and "1 手</td>" in old_bytes.decode()
+    reader.write_bytes(old_bytes)
+    manifest_path = private_json(path.parent / "paper-display.json", legacy)
+
+    refreshed_at = legacy_at + timedelta(minutes=1)
+    refreshed = refresh_report(root, D, RELEASE, refreshed_at)
+    assert refreshed["presentation"] == "kelly-table-v8"
+    new_bytes = reader.read_bytes()
+    assert verified_display(root, info, manifest=refreshed) == new_bytes
+    assert verified_display(root, info, manifest=legacy) == old_bytes
+    # There is already one marker in the frozen source, with no closing body tag.
+    marker = b"<!-- paper-display: kelly-table-v8 -->"
+    assert old_bytes.count(marker) == 1
+    assert new_bytes == old_bytes + marker
+
+    inodes = reader.stat().st_ino, manifest_path.stat().st_ino
+    repeated = refresh_report(root, D, RELEASE, refreshed_at + timedelta(minutes=1))
+    assert repeated == refreshed
+    assert (reader.stat().st_ino, manifest_path.stat().st_ino) == inodes
+    journal = root / "manual-paper/trades.sqlite3"
+    journal.rename(journal.with_suffix(".missing"))
+    assert_manual_display_downgrades_rejected(root, info, refreshed, refreshed_at)
+
+
+def test_unchanged_auto_display_survives_v8_refresh_after_manual_round(tmp_path):
+    from trend_v3.paper_report import refresh_report, verified_display
+    from trend_v3.paper_store import transaction
+
+    home = tmp_path / "home"
+    cutoff = datetime.fromisoformat(D + "T19:00:00+08:00")
+    root = rooted(home)
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    database.parent.mkdir(mode=0o700, parents=True)
+    observed = cutoff.isoformat()
+    position = {
+        "code": "US.ABC",
+        "market": "US",
+        "product": "stock",
+        "currency": "USD",
+        "quantity": "7",
+        "average_entry": "10",
+        "unrealized_pnl": "123.45",
+        "attribution_verified": True,
+        "as_of": observed,
+    }
+    with transaction(database) as store:
+        store.execute(
+            "INSERT INTO position_history VALUES (?, ?, ?)",
+            ("US.ABC", observed, json.dumps(position)),
+        )
+    _, reader, info, _, html = edition(home, NEXT, cutoff=cutoff)
+    original = html.encode()
+    assert "<td>ABC</td><td>7 股</td>" in html
+
+    auto_at = cutoff + timedelta(minutes=1)
+    auto = refresh_report(root, NEXT, RELEASE, auto_at)
+    assert auto["presentation"] == "kelly-table-v7"
+    assert auto["display_sha256"] == auto["source_sha256"]
+    assert verified_display(root, info, manifest=auto) == original
+    assert reader.read_bytes() == original
+
+    record(home, trade(), now=D + "T19:05:00+08:00")
+    record(home, trade(action="close_all", quantity=None), now=D + "T19:10:00+08:00")
+    manual_at = cutoff + timedelta(minutes=11)
+    manual = refresh_report(root, NEXT, RELEASE, manual_at)
+    assert manual["presentation"] == "kelly-table-v8"
+    snapshot = manual["manual_snapshot"]
+    assert len(snapshot["rounds"]) == 1
+    assert snapshot["positions"] == snapshot["display_fills"] == []
+    new_bytes = reader.read_bytes()
+    assert verified_display(root, info, manifest=manual) == new_bytes
+    assert verified_display(root, info, manifest=auto) == original
+    head, tail = original.rsplit(b"</body>", 1)
+    assert new_bytes == head + b"<!-- paper-display: kelly-table-v8 --></body>" + tail
+
+    (root / "manual-paper/trades.sqlite3").write_bytes(b"corrupt")
+    assert verified_display(root, info, manifest=auto) == original
+    assert_manual_display_downgrades_rejected(root, info, manual, manual_at, auto_at)
+
+
+def test_cold_archive_with_manual_original_keeps_legacy_display(tmp_path, monkeypatch):
+    from shutil import copytree
+
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+    from trend_v3.paper_entry import fingerprint
+    from trend_v3.paper_report import (
+        display_bytes,
+        refresh_report,
+        stored_status,
+        verified_display,
+    )
+    from trend_v3.paper_store import transaction
+
+    home = tmp_path / "home"
+    record(home, trade(), now=D + "T08:40:00+08:00")
+    path, _, info, cutoff, _ = edition(home, D)
+    original = (path.parent / "reader-original.html").read_bytes()
+    assert "1 手</td>" in original.decode()
+
+    archive_home = tmp_path / "archive"
+    root = rooted(archive_home)
+    copytree(rooted(home) / "reports", root / "reports")
+    monkeypatch.setenv("HOME", str(archive_home))
+    evidence = root / "reports/_evidence" / D / "v01"
+    database = evidence.parents[1] / ".paper-entry/state.sqlite3"
+    database.parent.mkdir(mode=0o700)
+    plan = {
+        "date": D,
+        "report_version": "v01",
+        "report_hash": hashlib.sha256(
+            (info["projection_sha256"] + info["selection_sha256"]).encode()
+        ).hexdigest(),
+        "owner": "owner",
+        "session": "session",
+        "lines": [],
+        "skipped": [],
+        "held_exits": [],
+    }
+    plan_id = "archive-plan"
+    body = plan | {"id": plan_id, "content_hash": fingerprint(plan)}
+    with transaction(database) as store:
+        store.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?)",
+            (plan_id, D, json.dumps(body), cutoff.isoformat()),
+        )
+        store.execute("INSERT INTO current_plan VALUES (?, ?)", (D, plan_id))
+
+    source = frozen_report(root, D, "v01", RELEASE)
+    as_of = cutoff + timedelta(minutes=5)
+    paper = stored_status(root, D, as_of, info, selection=source.selection)
+    kelly = report_kelly(root, evidence, source, as_of, allow_fallback=False)
+    legacy = display_bytes(
+        original, paper, D, "v01", kelly=kelly, presentation="kelly-table-v5",
+    )
+    legacy_manifest = {
+        "report_date": D,
+        "revision": "v01",
+        "source": info["source"],
+        "source_sha256": info["report_sha256"],
+        "display_sha256": hashlib.sha256(legacy).hexdigest(),
+        "presentation": "kelly-table-v5",
+        "as_of": as_of.isoformat(),
+    }
+    if b'<table class="kelly-stats">' in legacy:
+        legacy_manifest["kelly"] = True
+    private_json(evidence / "paper-display.json", legacy_manifest)
+    assert verified_display(root, info) == legacy
+    manifest = refresh_report(root, D, RELEASE, as_of)
+    assert manifest["presentation"] == "kelly-table-v7"
+    assert verified_display(root, info) == (root / "reports" / f"{D}.html").read_bytes()
+    assert verified_display(root, info, manifest=legacy_manifest) == legacy
+
+
+def test_preseal_render_rejects_draft_in_selection_evidence(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    path, _, _ = frozen_input(home, D)
+    selected = path.parent / "selection-evidence.json"
+    prepared_html = render_daily(home, path, home / "prepared.html")
+    assert '<table class="kelly-stats">' in prepared_html
+
+    draft = json.loads((path.parent / "selection-draft.json").read_bytes())
+    assert "schema" not in draft and "projection_sha256" not in draft
+    private_json(selected, draft)
+    draft_html = render_daily(home, path, home / "draft.html")
+    assert '<table class="kelly-stats">' not in draft_html

@@ -16,7 +16,7 @@ from .paper_authority import (
     require_private_dir,
     strict_json,
 )
-from .paper_entry import encode
+from .paper_entry import encode, plan_identity_matches
 from .paper_evidence import (
     BRIDGE_REPORT_SCHEMA,
     REPORT_SCHEMA,
@@ -44,9 +44,22 @@ _KELLY_LABEL = re.compile(r'<dt\b[^>]*>\s*模拟盘\s*</dt>', re.I)
 _KELLY_HEADING = re.compile(r'\s*<h2\b[^<>]*>[^<>]+</h2>')
 KELLY_PRESENTATION = "kelly-table-v5"
 MANUAL_PRESENTATION = "kelly-table-v6"
+DECOUPLED_PRESENTATION = "kelly-table-v7"
+DECOUPLED_MANUAL_PRESENTATION = "kelly-table-v8"
+_MANUAL_DISPLAY_MARKER = "<!-- paper-display: kelly-table-v8 -->"
+_DECOUPLED_PRESENTATIONS = (
+    DECOUPLED_PRESENTATION, DECOUPLED_MANUAL_PRESENTATION,
+)
+_MODERN_PRESENTATIONS = (
+    KELLY_PRESENTATION,
+    MANUAL_PRESENTATION,
+    DECOUPLED_PRESENTATION,
+    DECOUPLED_MANUAL_PRESENTATION,
+)
 _KELLY_TABLE_VERSIONS = {
     "kelly-table-v1": 1, "kelly-table-v2": 2, "kelly-table-v3": 3,
     "kelly-table-v4": 4, KELLY_PRESENTATION: 5, MANUAL_PRESENTATION: 5,
+    DECOUPLED_PRESENTATION: 5, DECOUPLED_MANUAL_PRESENTATION: 5,
 }
 
 
@@ -320,7 +333,7 @@ def display_bytes(
             + "\n"
             + simulation_section(
                 paper, report_day, revision, favorite_heat,
-                modern=presentation in (KELLY_PRESENTATION, MANUAL_PRESENTATION),
+                modern=presentation in _MODERN_PRESENTATIONS,
             )
             + "\n      "
             + match[2],
@@ -346,70 +359,263 @@ def display_bytes(
             + render_legacy_kelly(kelly, report_day, revision)
             + result[slot.end():]
         )
+    if presentation == DECOUPLED_MANUAL_PRESENTATION:
+        # Bind the manual proof requirement to the digest even when the visible
+        # display is identical to an older presentation.
+        head, closing_body, tail = result.rpartition("</body>")
+        if closing_body:
+            result = head + _MANUAL_DISPLAY_MARKER + closing_body + tail
+        else:
+            result += _MANUAL_DISPLAY_MARKER
     return result.encode("utf-8")
 
 
-def stored_status(root, report_day, now, info=None, *, selection=None, completed=True):
+def stored_status(
+    root,
+    report_day,
+    now,
+    info=None,
+    *,
+    selection=None,
+    completed=True,
+    standalone_holdings=False,
+    revision=None,
+):
     from .kelly_paper_source import has_position_history, read_execution
     from .paper_entry import PaperEntry
     from .paper_exit import public_exits
-    from .paper_store import project_holdings, retained_holdings
+    from .paper_store import (
+        project_holdings,
+        project_verified_holdings,
+        retained_holdings,
+    )
 
     exits = public_exits((selection or {}).get("held_exits", {}).get("rows", []))
+    target_revision = info["revision"] if info is not None else revision
 
-    def project_completed(status, execution=None):
-        if status is None or not completed or selection is None:
+    def merge_standalone_exits(status, execution=None):
+        if (
+            status is None
+            or not completed
+            or not standalone_holdings
+            or execution is None
+        ):
             return status
-        from .kelly_report import completed_held_exits
+        from .kelly_report import standalone_completed_exits
 
-        matches = completed_held_exits(root, selection, now, execution=execution)
-        frozen = selection.get("held_exits", {}).get("rows", [])
-        for row in status.get("held_exits", []):
-            candidates = [item for item in frozen if item["code"] == row["code"]]
-            if len(candidates) == 1 and candidates[0]["position"] in matches:
-                row.update(matches[candidates[0]["position"]])
+        extra = standalone_completed_exits(root, report_day, now, execution=execution)
+        if not extra:
+            return status
+        known_positions = {
+            item.get("position")
+            for item in (selection or {}).get("held_exits", {}).get("rows", [])
+            if isinstance(item, dict) and item.get("position")
+        }
+        existing_rows = list(status.get("held_exits", []))
+        existing_keys = {
+            (
+                row.get("code"),
+                row.get("state"),
+                row.get("closed_at"),
+                row.get("filled"),
+            )
+            for row in existing_rows
+            if isinstance(row, dict)
+        }
+        added = []
+        for pos_key, exit_row in extra.items():
+            if pos_key in known_positions:
+                continue
+            sig = (
+                exit_row.get("code"),
+                exit_row.get("state"),
+                exit_row.get("closed_at"),
+                exit_row.get("filled"),
+            )
+            if sig in existing_keys:
+                continue
+            existing_keys.add(sig)
+            added.append(dict(exit_row))
+        if added:
+            if info is not None:
+                with_exit_results(root, info, added, now)
+            status["held_exits"] = [*existing_rows, *added]
         return status
 
+    def project_completed(status, execution=None):
+        if status is None or not completed:
+            return status
+        if selection is not None:
+            from .kelly_report import completed_held_exits
+
+            matches = completed_held_exits(root, selection, now, execution=execution)
+            frozen = selection.get("held_exits", {}).get("rows", [])
+            for row in status.get("held_exits", []):
+                candidates = [item for item in frozen if item["code"] == row["code"]]
+                if len(candidates) == 1 and candidates[0]["position"] in matches:
+                    row.update(matches[candidates[0]["position"]])
+        return merge_standalone_exits(status, execution=execution)
+
     def frozen_status(execution=None):
-        if not exits:
+        if target_revision is None:
             return None
-        revision = info["revision"]
-        return {
-            "schema": "trend-v3-paper-entry.v1",
-            "date": report_day, "report_version": revision,
-            "results": [], "skipped": [], "held_exits": exits,
-            "holdings": (
-                retained_holdings(root, report_day, revision, now)
-                if execution is None else project_holdings(
-                    execution[0].execute("SELECT * FROM position_history"),
-                    report_day, revision, now,
+        combined_exits = [dict(row) for row in exits]
+        if standalone_holdings:
+            has_observation = False
+            if execution is None:
+                holdings = None
+            else:
+                store, schema = execution
+                if has_position_history(schema):
+                    rows = store.execute(
+                        "SELECT identity, as_of, body FROM position_history"
+                    )
+                    holdings, has_observation = project_verified_holdings(
+                        rows, report_day, target_revision, now,
+                    )
+                else:
+                    holdings = None
+                if completed:
+                    from .kelly_report import standalone_completed_exits
+
+                    extra = standalone_completed_exits(
+                        root, report_day, now, execution=execution,
+                    )
+                    known_positions = {
+                        item.get("position")
+                        for item in (selection or {}).get("held_exits", {}).get(
+                            "rows", [],
+                        )
+                        if isinstance(item, dict) and item.get("position")
+                    }
+                    for pos_key, exit_row in extra.items():
+                        if pos_key not in known_positions:
+                            combined_exits.append(dict(exit_row))
+            has_positions = bool(holdings and holdings["positions"])
+            is_verified_flat = bool(holdings and holdings.get("verified_flat") is True)
+            if (
+                not combined_exits
+                and not has_positions
+                and not is_verified_flat
+                and not has_observation
+            ):
+                return None
+            if holdings is None:
+                holdings = {
+                    "schema": "trend-v3-paper-holdings.v1",
+                    "date": report_day,
+                    "report_version": target_revision,
+                    "verified_flat": False,
+                    "positions": [],
+                }
+        else:
+            if not combined_exits:
+                return None
+            if execution is None:
+                holdings = retained_holdings(
+                    root, report_day, target_revision, now, verified_only=False,
                 )
-            ),
+            else:
+                store, schema = execution
+                holdings = (
+                    project_holdings(
+                        store.execute("SELECT * FROM position_history"),
+                        report_day, target_revision, now,
+                    )
+                    if has_position_history(schema)
+                    else None
+                )
+        status = {
+            "schema": "trend-v3-paper-entry.v1",
+            "date": report_day,
+            "report_version": target_revision,
+            "results": [],
+            "skipped": [],
+            "holdings": holdings,
         }
+        if combined_exits:
+            status["held_exits"] = combined_exits
+            if info is not None:
+                with_exit_results(root, info, status["held_exits"], now)
+        return status
 
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
     if not database.exists():
         return project_completed(frozen_status())
     with read_execution(database) as execution:
         store, schema = execution
+        if info is None and target_revision is not None:
+            return project_completed(frozen_status(execution), execution)
         row = store.execute(
             "SELECT body FROM plans JOIN current_plan ON plans.id=current_plan.id "
             "WHERE current_plan.report_day=?",
             (report_day,),
         ).fetchone()
-        if row is None:
-            return project_completed(frozen_status(execution), execution)
-        plan = strict_json(row["body"])
-        if info is not None and plan["report_version"] != info["revision"]:
-            return project_completed(frozen_status(execution), execution)
-        if info is not None and (
-            plan["date"] != report_day
-            or plan["report_hash"]
-            != sha256(
-                (info["projection_sha256"] + info["selection_sha256"]).encode()
-            ).hexdigest()
-        ):
-            raise ValueError("daily display evidence binding does not match")
+        plan = None
+        historical_plan_id = None
+        if not standalone_holdings:
+            if row is None:
+                return project_completed(frozen_status(execution), execution)
+            plan = strict_json(row["body"])
+            if info is not None and plan["report_version"] != info["revision"]:
+                return project_completed(frozen_status(execution), execution)
+            if info is not None and (
+                plan["date"] != report_day
+                or plan["report_hash"]
+                != sha256(
+                    (info["projection_sha256"] + info["selection_sha256"]).encode()
+                ).hexdigest()
+            ):
+                raise ValueError("daily display evidence binding does not match")
+        else:
+            expected_hash = (
+                sha256(
+                    (info["projection_sha256"] + info["selection_sha256"]).encode()
+                ).hexdigest()
+                if info is not None
+                else None
+            )
+            if row is not None:
+                cur = strict_json(row["body"])
+                if info is None or cur["report_version"] == info["revision"]:
+                    meta = store.execute(
+                        "SELECT plans.id, plans.created FROM plans JOIN current_plan "
+                        "ON plans.id=current_plan.id WHERE current_plan.report_day=?",
+                        (report_day,),
+                    ).fetchone()
+                    created = instant(meta["created"]) if meta is not None else None
+                    if created is not None and created <= now:
+                        if info is not None and (
+                            not plan_identity_matches(cur, meta["id"], report_day)
+                            or cur["report_hash"] != expected_hash
+                        ):
+                            raise ValueError(
+                                "daily display evidence binding does not match"
+                            )
+                        plan = cur
+            if plan is None and info is not None:
+                for cand_row in store.execute(
+                    "SELECT id, body, created FROM plans "
+                    "WHERE report_day=? ORDER BY created DESC, rowid DESC",
+                    (report_day,),
+                ):
+                    cand_created = instant(cand_row["created"])
+                    if cand_created is None or cand_created > now:
+                        continue
+                    cand = strict_json(cand_row["body"])
+                    if (
+                        cand.get("report_version") == info["revision"]
+                        and cand.get("report_hash") == expected_hash
+                    ):
+                        if not plan_identity_matches(cand, cand_row["id"], report_day):
+                            raise ValueError(
+                                "daily display evidence binding does not match"
+                            )
+                        plan = cand
+                        historical_plan_id = cand_row["id"]
+                        break
+            if plan is None:
+                return project_completed(frozen_status(execution), execution)
         scope = {
             "owner": plan["owner"],
             "id": plan["session"],
@@ -418,7 +624,12 @@ def stored_status(root, report_day, now, info=None, *, selection=None, completed
         }
         broker = type("ReadOnly", (), {"environment": "SIMULATE"})()
         status = PaperEntry(database, broker, scope).read_status(
-            store, now, has_position_history=has_position_history(schema),
+            store,
+            now,
+            has_position_history=has_position_history(schema),
+            plan=plan if historical_plan_id is not None else None,
+            plan_id=historical_plan_id,
+            verified_holdings=standalone_holdings,
         )
         if info is not None and status.get("held_exits"):
             with_exit_results(root, info, status["held_exits"], now)
@@ -522,13 +733,15 @@ def manual_paper(paper, snapshot, report_day, revision):
     }
 
 
-def _retained_for_manual(root, report_day, as_of):
+def _retained_for_manual(root, report_day, as_of, *, verified_only=True):
     from sqlite3 import Error as SQLiteError
 
     from .paper_store import retained_holdings
 
     try:
-        return retained_holdings(root, report_day, "v01", as_of)
+        return retained_holdings(
+            root, report_day, "v01", as_of, verified_only=verified_only,
+        )
     except (OSError, SQLiteError, ValueError):
         return None
 
@@ -656,7 +869,7 @@ def _unavailable_manual(reason, ref=None, prior=None):
     }
 
 
-def manual_snapshot(root, report_day, as_of):
+def manual_snapshot(root, report_day, as_of, *, verified_only=True):
     """Read the journal or retain the last verified holdings as pending."""
     from sqlite3 import Error as SQLiteError
 
@@ -677,7 +890,9 @@ def manual_snapshot(root, report_day, as_of):
         return None
     if not snapshot["fills"]:
         return None
-    holdings = _retained_for_manual(root, report_day, as_of)
+    holdings = _retained_for_manual(
+        root, report_day, as_of, verified_only=verified_only,
+    )
     automatic = _automatic_futures(holdings)
     automatic_rounds = _automatic_round_openings(root, as_of)
     overlapping = {
@@ -769,7 +984,9 @@ def _retain_manual_attestation(root, manifest):
         return
 
 
-def _verify_manual_snapshot(root, report_day, as_of, manifest):
+def _verify_manual_snapshot(
+    root, report_day, as_of, manifest, *, verified_only=True,
+):
     from .manual_trade import manual_host_evidence
 
     snapshot = manifest.get("manual_snapshot")
@@ -779,7 +996,9 @@ def _verify_manual_snapshot(root, report_day, as_of, manifest):
         raise ValueError("manual display source is unverified")
     store = manual_host_evidence(root)
     if snapshot.get("state") == "verified":
-        current = manual_snapshot(root, report_day, as_of)
+        current = manual_snapshot(
+            root, report_day, as_of, verified_only=verified_only,
+        )
         if (current or {}).get("state") != "unavailable":
             if current == snapshot:
                 return snapshot
@@ -813,6 +1032,8 @@ def verified_display(root, info, *, manifest=None):
     if (
         sha256(original).hexdigest() != info["report_sha256"]
         or manifest.get("source_sha256") != info["report_sha256"]
+        or not isinstance(manifest.get("display_sha256"), str)
+        or not HEX_DIGEST.fullmatch(manifest["display_sha256"])
         or manifest.get("source") != info["source"]
         or manifest.get("revision") != revision
         or manifest.get("report_date") != report_day
@@ -821,22 +1042,31 @@ def verified_display(root, info, *, manifest=None):
         raise ValueError("daily display source binding does not match")
     as_of = instant(manifest["as_of"])
     source = frozen_report(root, report_day, revision, info["source"]["commit"])
-    paper = stored_status(
-        root, report_day, as_of, info, selection=source.selection,
-        completed=manifest.get("presentation") in (
-            KELLY_PRESENTATION, MANUAL_PRESENTATION,
-        ),
-    )
     with_kelly = manifest.get("kelly") is True
     presentation = manifest.get("presentation")
     if presentation is not None and (
         not isinstance(presentation, str) or presentation not in _KELLY_TABLE_VERSIONS
     ):
         raise ValueError("daily display presentation is unavailable")
+    is_decoupled = presentation in _DECOUPLED_PRESENTATIONS
+    paper = stored_status(
+        root, report_day, as_of, info, selection=source.selection,
+        completed=presentation in _MODERN_PRESENTATIONS,
+        standalone_holdings=is_decoupled,
+    )
     snapshot = None
-    if presentation == MANUAL_PRESENTATION:
-        snapshot = _verify_manual_snapshot(root, report_day, as_of, manifest)
+    if presentation in (MANUAL_PRESENTATION, DECOUPLED_MANUAL_PRESENTATION):
+        snapshot = _verify_manual_snapshot(
+            root,
+            report_day,
+            as_of,
+            manifest,
+            verified_only=presentation == DECOUPLED_MANUAL_PRESENTATION,
+        )
         paper = manual_paper(paper, snapshot, report_day, revision)
+    elif presentation == DECOUPLED_PRESENTATION:
+        if "manual_snapshot" in manifest or "manual_events" in manifest:
+            raise ValueError("manual display source is unverified")
     kelly = None
     if with_kelly:
         if source.info != info:
@@ -845,6 +1075,8 @@ def verified_display(root, info, *, manifest=None):
             root, evidence, source, as_of,
             gross=_KELLY_TABLE_VERSIONS.get(presentation, 0) >= 4,
             manual=snapshot,
+            allow_fallback=is_decoupled,
+            standalone=None,
         )
     if paper is None and not with_kelly and presentation is None:
         raise ValueError("daily display state does not match")
@@ -883,14 +1115,22 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
             *latest_report(root, report_day, release, source_only=True)
         )
         info = source.info
-        paper = stored_status(root, report_day, now, info, selection=source.selection)
+        paper = stored_status(
+            root, report_day, now, info, selection=source.selection,
+            standalone_holdings=True,
+        )
         presentation = (
-            MANUAL_PRESENTATION if snapshot is not None else KELLY_PRESENTATION
+            DECOUPLED_MANUAL_PRESENTATION
+            if snapshot is not None
+            else DECOUPLED_PRESENTATION
         )
         paper = manual_paper(paper, snapshot, report_day, info["revision"])
         reader = root / "reports" / f"{report_day}.html"
         evidence = root / "reports/_evidence" / report_day / info["revision"]
-        kelly = report_kelly(root, evidence, source, now, manual=snapshot)
+        kelly = report_kelly(
+            root, evidence, source, now,
+            manual=snapshot, allow_fallback=True, standalone=None,
+        )
         original_path = evidence / "reader-original.html"
         previous = None
         try:
@@ -932,6 +1172,7 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
         # Preserve authenticated evidence when this evaluation changes nothing.
         # Validate even when the reader equals the frozen original: source-only
         # verification intentionally does not authenticate a display manifest.
+        unchanged = False
         try:
             evaluated_at = instant(previous.get("as_of")) if previous else None
             if (
@@ -944,20 +1185,22 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
                     stored_status(
                         root, report_day, evaluated_at, info,
                         selection=source.selection,
+                        standalone_holdings=True,
                     ),
                     previous.get("manual_snapshot"),
                     report_day, info["revision"],
                 ) == paper
             ):
-                if trusted_manual:
-                    _retain_manual_attestation(root, previous)
-                return previous
+                unchanged = True
         except (OSError, ValueError, KeyError, TypeError):
             # Regenerate missing/stale/tampered evidence from verified frozen
             # source and the current evaluated durable state.
             pass
-        atomic_private(evidence / "paper-display.json", encode(manifest).encode())
-        atomic_private(reader, output)
+        if unchanged:
+            manifest = previous
+        if not unchanged:
+            atomic_private(evidence / "paper-display.json", encode(manifest).encode())
+            atomic_private(reader, output)
         if trusted_manual and private_bytes(reader) == output:
             _retain_manual_attestation(root, manifest)
         return manifest

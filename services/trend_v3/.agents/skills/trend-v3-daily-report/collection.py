@@ -759,6 +759,7 @@ def dated_projection(report):
     result = deepcopy(report)
     collection = report.get("collection") or {}
     evidence_bearing = "collection" in report
+    basis = (report_date(report["date"]) - timedelta(days=1)).isoformat()
     targets = collection.get("targets", {})
     obligations = {
         item.get("path"): item for item in collection.get("worklist", [])
@@ -794,24 +795,75 @@ def dated_projection(report):
                     # These annotations are derived anew from this report's proofs.
                     asset.pop("_strength_field_scopes", None)
                     asset.pop("_strength_withdrawals", None)
+                    asset.pop("_card_current", None)
                     actual = valid_date(asset.get("data_date"))
                     market = asset.get("market")
-                    target = valid_date(targets.get(market))
-                    try:
-                        validate_targets(
-                            report["date"],
-                            {
-                                "targets": {market: target},
-                                "target_evidence": {
-                                    market: collection["target_evidence"][market]
-                                }
-                                if market in collection.get("target_evidence", {})
-                                else {},
-                            },
-                        )
-                    except ValueError:
-                        target = None
+                    raw_target = targets.get(market)
+                    target = valid_date(raw_target)
+                    target_contradictory = raw_target is not None and target is None
+                    if not target_contradictory:
+                        try:
+                            validate_targets(
+                                report["date"],
+                                {
+                                    "targets": {market: target},
+                                    "target_evidence": {
+                                        market: collection["target_evidence"][market]
+                                    }
+                                    if market in collection.get("target_evidence", {})
+                                    else {},
+                                },
+                            )
+                        except ValueError:
+                            target = None
+                            target_contradictory = True
+                    if not target_contradictory and target is None:
+                        proof = collection.get("target_evidence", {}).get(market)
+                        if proof is not None:
+                            through = (
+                                valid_date(proof.get("covered_through"))
+                                if isinstance(proof, dict)
+                                else None
+                            )
+                            sessions = (
+                                proof.get("sessions", [])
+                                if isinstance(proof, dict)
+                                else None
+                            )
+                            coherent_undercovered = (
+                                isinstance(proof, dict)
+                                and proof.get("state") == "verified"
+                                and proof.get("kind") == "equity"
+                                and proof.get("report_date") == report["date"]
+                                and proof.get("basis_date") == basis
+                                and isinstance(proof.get("source"), str)
+                                and bool(proof["source"].strip())
+                                and isinstance(through, str)
+                                and through < basis
+                                and isinstance(sessions, list)
+                                and all(
+                                    isinstance(value, str)
+                                    and valid_date(value) == value
+                                    and value <= through
+                                    for value in sessions
+                                )
+                                and target_dates(report["date"], {market: proof}).get(
+                                    market
+                                )
+                                is None
+                            )
+                            if not coherent_undercovered:
+                                target_contradictory = True
                     card_current = bool(actual and target and actual == target)
+                    asset["_card_current"] = card_current
+                    card_retainable = bool(
+                        evidence_bearing
+                        and not card_current
+                        and not target_contradictory
+                        and actual
+                        and actual <= basis
+                        and (target is None or actual < target)
+                    )
                     # Display freshness is separate from publication/watch eligibility.
                     display_target = target
                     try:
@@ -866,20 +918,31 @@ def dated_projection(report):
                         field_verified = field in asset and field_proof_matches(
                             asset, field, proof, target
                         )
+                        retained_verified = (
+                            card_retainable
+                            and field in asset
+                            and field_proof_matches(asset, field, proof, actual)
+                        )
+                        display_verified = (
+                            (card_current and field_verified) or retained_verified
+                        )
                         if evidence_bearing and field == "signal_events":
                             # Retain the original verdict before masking to [].
                             # A missing/mismatched signal is not verified absence.
-                            asset["_signal_pending"] = not (
-                                card_current and field_verified
-                            )
+                            asset["_signal_pending"] = not display_verified
+                        scope_target = (
+                            target
+                            if card_current
+                            else (actual if card_retainable else None)
+                        )
                         current_strength_scope = (
                             field in ("strength", "local_strength")
-                            and card_current
+                            and scope_target is not None
                             and field_evidence_matches(
                                 asset,
                                 field,
                                 proof,
-                                target,
+                                scope_target,
                                 states=("verified", "withdrawn"),
                             )
                         )
@@ -918,7 +981,7 @@ def dated_projection(report):
                                 supplied and not missing_strength
                             ):
                                 fields_current = False
-                            if evidence_bearing:
+                            if evidence_bearing and not display_verified:
                                 # Filter each source before identity dedup/ranking.
                                 # Explicit invalid input remains a withdrawal; mere
                                 # omission can still use a verified split-field donor.

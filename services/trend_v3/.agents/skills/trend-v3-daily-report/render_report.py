@@ -234,11 +234,28 @@ def global_strength(asset):
 
 def instrument_sections(group, direction):
     sections = reconciled_instruments(group)
+
     def order(asset):
         strength = global_strength(asset)
-        return (strength is None,
-                -strength if direction == "long" and strength is not None else
-                strength if strength is not None else Decimal(0), asset["code"])
+        tier = (
+            0
+            if strength is not None and asset.get("_freshness") == "fresh"
+            else 1
+            if strength is not None and asset.get("_card_current") is True
+            else 2
+            if strength is not None
+            else 3
+        )
+        return (
+            tier,
+            -strength
+            if direction == "long" and strength is not None
+            else strength
+            if strength is not None
+            else Decimal(0),
+            asset["code"],
+        )
+
     for section in sections:
         section.sort(key=order)
     return sections
@@ -374,6 +391,30 @@ def render_direction(
 
 
 
+def merge_held_exits(paper, standalone):
+    extra = standalone.get("held_exits")
+    if not isinstance(extra, list) or not extra:
+        return paper
+    existing = paper.get("held_exits")
+    if not isinstance(existing, list):
+        existing = []
+    rows = [row for row in existing if isinstance(row, dict)]
+    identity_fields = ("code", "state", "closed_at", "filled")
+    for row in extra:
+        if not isinstance(row, dict):
+            continue
+        position = row.get("position")
+        if any(
+            all(prior.get(key) == row.get(key) for key in identity_fields)
+            or (prior.get("code") == row.get("code") and prior.get("state") == "filled")
+            or (position and prior.get("position") == position)
+            for prior in rows
+        ):
+            continue
+        rows.append(row)
+    return paper | {"held_exits": rows}
+
+
 def render(
     report,
     template,
@@ -384,9 +425,11 @@ def render(
     favorite_target_days=None,
     instrument_heat=None,
     kelly=None,
+    paper_status=None,
+    allow_embedded_paper=True,
 ):
     assessment = assess(report)
-    paper = report.get("paper_entry")
+    paper = report.get("paper_entry") if allow_embedded_paper else None
     if isinstance(paper, dict):
         paper = {key: value for key, value in paper.items()
                  if key not in ("manual_fills", "manual_status")}
@@ -405,6 +448,24 @@ def render(
         cutoff = report.get("cutoff")
         cutoff_note = "截至 " + (cutoff if observed_by(cutoff, cutoff) else "待核")
     day = report_date(report["date"])
+    matching_paper = (
+        isinstance(paper, dict)
+        and isinstance(report_revision, str)
+        and paper.get("schema") == "trend-v3-paper-entry.v1"
+        and paper.get("date") == day.isoformat()
+        and paper.get("report_version") == report_revision
+        and isinstance(paper.get("results"), list)
+        and isinstance(paper.get("skipped"), list)
+    )
+    standalone = (
+        paper_status
+        if paper_status is not None
+        else (kelly or {}).get("standalone_paper")
+    )
+    if not matching_paper:
+        paper = standalone
+    elif isinstance(standalone, dict):
+        paper = merge_held_exits(paper, standalone)
     if (snapshot := (kelly or {}).get("manual_snapshot")) is not None:
         from trend_v3.paper_report import manual_paper
 
@@ -495,28 +556,63 @@ def main():
 
 def render_input(args, raw):
     kelly = None
+    paper_status = None
+    allow_embedded_paper = True
+    input_digest = sha256(raw).hexdigest()
+    has_delivery_trace = False
     if args.verified_reader or (
         args.report_revision and args.input.name == "reader-projection.json"
     ):
         sys.path.insert(0, str(TEMPLATE_PATH.parents[4] / "src"))
-        from trend_v3.kelly_report import offline_kelly, offline_verified_reader
+        from trend_v3.kelly_report import (
+            offline_render_context,
+            offline_verified_reader,
+        )
 
         evidence = (
             args.input.absolute(), json.loads(raw)["date"], args.report_revision,
-            sha256(raw).hexdigest(),
+            input_digest,
         )
         if args.verified_reader:
             return offline_verified_reader(*evidence)
-        kelly = offline_kelly(*evidence)
+        parent = args.input.absolute().parent
+        has_delivery_trace = any(
+            os.path.lexists(parent / name)
+            for name in (
+                "report-verification.json",
+                "reader-original.html",
+                "paper-display.json",
+                "history",
+            )
+        )
+        if has_delivery_trace:
+            authenticated, kelly, paper_status = offline_render_context(*evidence)
+            if not authenticated:
+                allow_embedded_paper = False
     report = load_report(args.input, parse_float=Decimal, raw=raw)
     if (
-        kelly is None and args.report_revision
+        not has_delivery_trace and args.report_revision
         and args.input.name == "reader-projection.json"
     ):
+        import sqlite3
+
+        from trend_v3.kelly_paper_source import FrozenReport
+        from trend_v3.kelly_report import report_kelly
         from trend_v3.manual_trade import home_root
-        from trend_v3.paper_authority import REVISION
-        from trend_v3.paper_evidence import day, instant
-        from trend_v3.paper_report import manual_snapshot
+        from trend_v3.paper_authority import (
+            HEX_SHA,
+            REVISION,
+            check_selection_identity,
+            private_bytes,
+            strict_json,
+        )
+        from trend_v3.paper_evidence import (
+            BRIDGE_REPORT_SCHEMA,
+            REPORT_SCHEMA,
+            day,
+            instant,
+        )
+        from trend_v3.paper_report import manual_snapshot, stored_status
 
         root = home_root(Path.home())
         expected = (
@@ -529,11 +625,81 @@ def render_input(args, raw):
             and REVISION.fullmatch(args.report_revision)
             and args.input.absolute() == expected
         ):
-            kelly = {"manual_snapshot": manual_snapshot(root, report["date"], cutoff)}
+            selection = None
+            sel_digest = None
+            raw_projection = json.loads(raw)
+            sel_path = expected.parent / "selection-evidence.json"
+            if sel_path.exists():
+                try:
+                    sel_bytes = private_bytes(sel_path)
+                    cand_sel = strict_json(sel_bytes)
+                    if not isinstance(cand_sel, dict):
+                        raise ValueError("daily selection evidence must be an object")
+                    source = cand_sel.get("source")
+                    release = source.get("commit") if isinstance(source, dict) else None
+                    schema = cand_sel.get("schema")
+                    if (
+                        isinstance(release, str)
+                        and HEX_SHA.fullmatch(release)
+                        and schema in (REPORT_SCHEMA, BRIDGE_REPORT_SCHEMA)
+                        and cand_sel.get("projection_sha256") == input_digest
+                        and cand_sel.get("cutoff") == report.get("cutoff")
+                    ):
+                        check_selection_identity(
+                            cand_sel,
+                            raw_projection,
+                            report["date"],
+                            args.report_revision,
+                            release,
+                            input_digest,
+                        )
+                        selection = cand_sel
+                        sel_digest = sha256(sel_bytes).hexdigest()
+                except (OSError, ValueError, KeyError, TypeError):
+                    selection = None
+            if selection is not None:
+                snapshot = manual_snapshot(root, report["date"], cutoff)
+                pre_info = {
+                    "report_date": report["date"],
+                    "revision": args.report_revision,
+                    "cutoff": report.get("cutoff"),
+                    "source": selection["source"],
+                    "projection_sha256": input_digest,
+                    "selection_sha256": sel_digest,
+                    "report_sha256": None,
+                }
+                try:
+                    kelly = report_kelly(
+                        root,
+                        expected.parent,
+                        FrozenReport(raw_projection, selection, pre_info),
+                        cutoff,
+                        manual=snapshot,
+                        standalone=None,
+                    )
+                except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                    kelly = None
+                if kelly is None and snapshot is not None:
+                    kelly = {"manual_snapshot": snapshot}
+                try:
+                    paper_status = stored_status(
+                        root,
+                        report["date"],
+                        cutoff,
+                        selection=selection,
+                        standalone_holdings=True,
+                        revision=args.report_revision,
+                    )
+                except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                    paper_status = None
+            else:
+                allow_embedded_paper = False
     return render(
         report, TEMPLATE_PATH.read_text(encoding="utf-8"),
         report_revision=args.report_revision,
         kelly=kelly,
+        paper_status=paper_status,
+        allow_embedded_paper=allow_embedded_paper,
         instrument_heat=(
             recorded_instrument_heat(args.input, report)
             if args.report_revision in (None, report.get("revision"))

@@ -34,6 +34,7 @@ from .paper_store import (
     exit_receipt,
     has_danger_authorizations,
     project_holdings,
+    project_verified_holdings,
     save_exit_receipt,
     transaction,
 )
@@ -71,6 +72,19 @@ def encode(value):
 
 def fingerprint(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
+
+
+def plan_identity_matches(plan, plan_id, report_day):
+    return (
+        isinstance(plan_id, str)
+        and bool(plan_id)
+        and plan.get("id") == plan_id
+        and plan.get("date") == report_day
+        and plan.get("content_hash") == fingerprint({
+            key: value for key, value in plan.items()
+            if key not in {"id", "content_hash"}
+        })
+    )
 
 
 def late_trade_date(line, at):
@@ -358,11 +372,8 @@ class PaperEntry:
         if row is None:
             return None, None
         plan = json.loads(row["body"])
-        if "held_exits" in plan and (
-            plan["id"] != plan_id or plan["content_hash"] != fingerprint({
-                key: value for key, value in plan.items()
-                if key not in {"id", "content_hash"}
-            })
+        if "held_exits" in plan and not plan_identity_matches(
+            plan, plan_id, self.session["date"],
         ):
             return None, None
         if (plan["date"], plan["owner"], plan["session"]) != (
@@ -1289,9 +1300,24 @@ class PaperEntry:
         with transaction(self.database) as store:
             return self.read_status(store, now)
 
-    def read_status(self, store, now, *, has_position_history=True):
+    def read_status(
+        self,
+        store,
+        now,
+        *,
+        has_position_history=True,
+        plan=None,
+        plan_id=None,
+        verified_holdings=False,
+    ):
         """Project status from an already-open state snapshot."""
-        plan = self.latest_plan(store)
+        explicit_plan = plan is not None
+        if explicit_plan and not plan_identity_matches(
+            plan, plan_id, self.session["date"],
+        ):
+            raise ValueError("daily display evidence binding does not match")
+        if plan is None:
+            plan = self.latest_plan(store)
         if plan is None:
             return None
         results = []
@@ -1322,12 +1348,17 @@ class PaperEntry:
             pending_codes.add(line["code"])
         has_danger = has_danger_authorizations(store)
         history = store.execute(
-            """SELECT attempts.*, plans.body FROM attempts
+            """SELECT attempts.*, plans.body, plans.created AS plan_created
+               FROM attempts
                JOIN plans ON plans.id = attempts.plan
                WHERE plans.report_day = ? ORDER BY plans.created, attempts.rowid""",
             (self.session["date"],),
         )
         for ordinal, attempt in enumerate(history, 1):
+            if explicit_plan:
+                plan_created = instant(attempt["plan_created"])
+                if plan_created is not None and plan_created > now:
+                    continue
             if attempt["token"] in replaced:
                 continue
             old_plan = json.loads(attempt["body"])
@@ -1392,7 +1423,19 @@ class PaperEntry:
             "date": plan["date"],
             "report_version": plan["report_version"],
             "holdings": (
-                self.holdings_projection(store, plan, now) if has_position_history
+                (
+                    project_verified_holdings(
+                        store.execute(
+                            "SELECT identity, as_of, body FROM position_history"
+                        ),
+                        plan["date"],
+                        plan["report_version"],
+                        now,
+                    )[0]
+                    if verified_holdings
+                    else self.holdings_projection(store, plan, now)
+                )
+                if has_position_history
                 else project_holdings([], plan["date"], plan["report_version"], now)
             ),
             "results": results,

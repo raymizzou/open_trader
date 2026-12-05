@@ -2567,3 +2567,140 @@ def test_gross_round_once_across_reports_and_fee_import(
     assert cohort["metrics"] == expected
     with closing(sqlite3.connect(root / "kelly-paper/paper-kelly.sqlite")) as db:
         assert db.execute("SELECT net_pnl FROM rounds").fetchall() == [("-143",)]
+
+
+def test_standalone_completed_exit_displays_without_selection_held_exits(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    # P2-9: A verified same-day completed stock exit (with zero remaining open
+    # positions and no held_exits rows in the new revision's selection) must still
+    # surface in standalone_holdings status.
+    root, settled_at = settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host)
+    closed_day = settled_at.astimezone(
+        __import__("trend_v3.paper_evidence", fromlist=["TAIPEI"]).TAIPEI
+    ).date().isoformat()
+    status = paper_report.stored_status(
+        root,
+        closed_day,
+        settled_at,
+        selection={"report_date": closed_day, "cutoff": settled_at.isoformat()},
+        standalone_holdings=True,
+        revision="v09",
+    )
+    assert status is not None
+    exits = status.get("held_exits", [])
+    assert len(exits) == 1
+    assert exits[0]["code"] == "US.ABC"
+    assert exits[0]["state"] == "filled"
+    assert exits[0]["closed_at"] == closed_day
+    assert exits[0]["filled"] == 100
+    assert exits[0]["remaining"] == 0
+
+    # Round-2 #9: When an empty same-revision plan arrives on closed_day, the
+    # verified same-day completed exit MUST still be retained (not dropped!).
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    later = settled_at + timedelta(minutes=5)
+    from trend_v3.paper_entry import fingerprint
+    from trend_v3.paper_store import transaction
+
+    plan_hash = sha256(b"empty-v09").hexdigest()
+    empty_plan = {
+        "id": "empty-v09-plan",
+        "date": closed_day,
+        "report_version": "v09",
+        "report_hash": plan_hash,
+        "owner": "owner",
+        "session": "sess-v09",
+        "lines": [],
+        "skipped": [],
+    }
+    empty_plan["content_hash"] = fingerprint(
+        {k: v for k, v in empty_plan.items() if k != "id"}
+    )
+    with transaction(database) as store:
+        store.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?)",
+            (empty_plan["id"], closed_day, json.dumps(empty_plan), later.isoformat()),
+        )
+        store.execute(
+            "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
+            (closed_day, empty_plan["id"]),
+        )
+    info_v09 = {
+        "report_date": closed_day,
+        "revision": "v09",
+        "projection_sha256": "empty-",
+        "selection_sha256": "v09",
+    }
+    status_with_plan = paper_report.stored_status(
+        root,
+        closed_day,
+        later,
+        info_v09,
+        selection={"report_date": closed_day, "cutoff": later.isoformat()},
+        standalone_holdings=True,
+    )
+    assert status_with_plan is not None
+    plan_exits = status_with_plan.get("held_exits", [])
+    assert len(plan_exits) == 1
+    assert plan_exits[0]["code"] == "US.ABC"
+    assert plan_exits[0]["state"] == "filled"
+    assert plan_exits[0]["filled"] == 100
+
+
+def test_first_render_keeps_completed_exit_with_prefilled_holdings(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    import importlib.util
+
+    from test_manual_trade import SKILL, frozen_input
+
+    from trend_v3.kelly_paper_source import FrozenReport
+    from trend_v3.paper_evidence import TAIPEI
+    from trend_v3.paper_store import retained_holdings
+
+    root, settled_at = settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host)
+    cutoff = settled_at.astimezone(TAIPEI)
+    report_day = cutoff.date().isoformat()
+    path, info, _ = frozen_input(tmp_path, report_day, revision="v09", cutoff=cutoff)
+    projection = json.loads(path.read_bytes())
+    selection = json.loads((path.parent / "selection-evidence.json").read_bytes())
+    assert not selection.get("held_exits", {}).get("rows")
+    kelly = report_kelly(
+        root, path.parent, FrozenReport(projection, selection, info), cutoff,
+    )
+
+    renderer = SKILL / "render_report.py"
+    monkeypatch.syspath_prepend(str(SKILL))
+    spec = importlib.util.spec_from_file_location("held_exit_render", renderer)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    template = module.TEMPLATE_PATH.read_text(encoding="utf-8")
+    without_observations = module.render(
+        projection, template, report_revision="v09", kelly=kelly,
+    )
+    prefilled = {
+        "schema": "trend-v3-paper-entry.v1",
+        "date": report_day,
+        "report_version": "v09",
+        "results": [],
+        "skipped": [],
+        "holdings": retained_holdings(root, report_day, "v09", cutoff),
+    }
+
+    def simulation(html):
+        return html.split('<section id="simulation"', 1)[1].split("</section>", 1)[0]
+
+    baseline = simulation(without_observations)
+    for text in ("US.ABC", "已平仓", "卖出 100 股"):
+        assert text in baseline
+
+    completed_exits = kelly["standalone_paper"]["held_exits"]
+    for paper in (prefilled, prefilled | {"held_exits": completed_exits}):
+        with_observations = module.render(
+            projection | {"paper_entry": paper},
+            template,
+            report_revision="v09",
+            kelly=kelly,
+        )
+        assert simulation(with_observations) == baseline
