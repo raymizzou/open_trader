@@ -8540,7 +8540,30 @@ def test_evening_delivery_hands_off_planning_only(
     assert len(boundary.wakes) == 2 and sdk.writes == []
 
 
-@pytest.mark.parametrize("delivery", ["sent", "unknown", "not_sent", "receipt_lost"])
+def interrupt_handoff_receipt_update(monkeypatch, path, phase):
+    """Lose the settled receipt write once while leaving the journal intact."""
+    handoff = sys.modules["daily_handoff"]
+    write = handoff.atomic_json
+    interrupted = False
+
+    def write_receipt(destination, data):
+        nonlocal interrupted
+        if (
+            not interrupted and destination == path
+            and data.get("phase") == phase
+            and data.get("request_outcome") in ("sent", "not_sent")
+        ):
+            interrupted = True
+            raise OSError("synthetic interruption after settling the journal")
+        write(destination, data)
+
+    monkeypatch.setattr(handoff, "atomic_json", write_receipt)
+
+
+@pytest.mark.parametrize("delivery", [
+    "sent", "unknown", "not_sent", "receipt_lost",
+    "lost_not_sent", "split_not_sent", "split_sent",
+])
 def test_midnight_planning_card_cannot_complete_execution_handoff(
     tmp_path, monkeypatch, capsys, delivery_host, delivery,
 ):
@@ -8577,11 +8600,15 @@ def test_midnight_planning_card_cannot_complete_execution_handoff(
 
     ordinary_process = subprocess.run
     attempts = []
+    first_unsent = delivery in {"not_sent", "lost_not_sent", "split_not_sent"}
+    split = delivery in {"split_not_sent", "split_sent"}
+    if split:
+        interrupt_handoff_receipt_update(monkeypatch, path, "execution")
 
     def send_boundary(argv, **kwargs):
         if "send" in argv:
             attempts.append(argv[-1])
-            if delivery == "not_sent" and len(attempts) == 1:
+            if first_unsent and len(attempts) == 1:
                 raise FileNotFoundError("synthetic command did not start")
             if delivery == "unknown":
                 ordinary_process(argv, **kwargs)
@@ -8593,17 +8620,29 @@ def test_midnight_planning_card_cannot_complete_execution_handoff(
     assert (request["phase"], request["status"]) == ("execution", "requested")
     [notice_text] = attempts
     assert "scheduled-danger" in notice_text
+    expected_outcome = (
+        "not_sent" if first_unsent else "unknown" if delivery == "unknown" else "sent"
+    )
+    journal = path.with_name(f"{DAY}.paper-handoff-sends.json")
+    assert json.loads(journal.read_bytes())[f"{request['token']}:execution"][
+        "request_outcome"
+    ] == expected_outcome
+    assert request["request_outcome"] == ("unknown" if split else expected_outcome)
     if delivery == "receipt_lost":
         tab_record(home, "user", notice_text, at(3))
+    if delivery in {"receipt_lost", "lost_not_sent"}:
         path.unlink()
+    if first_unsent:
+        # A card later than the first attempt cannot complete an unsent notice.
+        tab_record(home, "assistant", plan["display"], at(3, 30), phase="final_answer")
     current = scan(at(4))
     assert current["status"] == "requested" and len(attempts) == 1
+    assert current["request_outcome"] == expected_outcome
+    assert current["requested_at"] == at(3).timestamp()
     if delivery == "unknown":
         assert scan(at(5))["request_outcome"] == "unknown" and len(attempts) == 1
-    elif delivery == "not_sent":
-        # Even a fresh-looking card cannot prove a known-unsent execution notice.
-        tab_record(home, "assistant", plan["display"], at(4, 1), phase="final_answer")
-        assert scan(at(4, 2))["request_outcome"] == "not_sent"
+    elif first_unsent:
+        assert scan(at(4, 59))["request_outcome"] == "not_sent" and len(attempts) == 1
         assert scan(at(5))["request_outcome"] == "sent" and len(attempts) == 2
 
     tab_record(home, "assistant", plan["display"], at(5, 1), phase="final_answer")
@@ -8611,8 +8650,64 @@ def test_midnight_planning_card_cannot_complete_execution_handoff(
     assert (displayed["phase"], displayed["status"]) == ("execution", "displayed")
     assert displayed["displayed_at"] == at(5, 1).isoformat()
     assert scan(at(8)) == displayed
-    assert len(attempts) == (2 if delivery == "not_sent" else 1)
+    assert len(attempts) == (2 if first_unsent else 1)
     assert sdk.writes == []
+
+
+@pytest.mark.parametrize("delivery", ["sent", "unknown", "split_not_sent"])
+def test_planning_handoff_reconciles_lost_or_unsettled_receipt(
+    tmp_path, monkeypatch, delivery_host, delivery,
+):
+    home = tmp_path.resolve()
+    root, live, evening, _, _ = previous_close_bridge(home)
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    state = home / ".config/trend-animals/daily-state"
+    path = state / f"{DAY}.paper-handoff.json"
+    native = subprocess.run
+    attempts = []
+    split = delivery == "split_not_sent"
+    if split:
+        interrupt_handoff_receipt_update(monkeypatch, path, "planning")
+
+    def send_boundary(argv, **kwargs):
+        if "send" not in argv:
+            return native(argv, **kwargs)
+        attempts.append(argv[-1])
+        if split and len(attempts) == 1:
+            raise FileNotFoundError("synthetic command did not start")
+        result = native(argv, **kwargs)
+        if delivery == "unknown":
+            raise subprocess.TimeoutExpired(argv, 8)
+        return result
+
+    def scan(seconds):
+        at = evening + timedelta(seconds=seconds)
+        assert delivery_host.host_sync_once(
+            home, DAY, NATIVE_LAUNCH, at.timestamp(),
+        )["uploaded"]
+        return json.loads(path.read_bytes())
+
+    monkeypatch.setattr(subprocess, "run", send_boundary)
+    requested = scan(0)
+    assert requested["status"] == "requested" and requested["phase"] == "planning"
+    assert "planning-only" in attempts[0]
+    if split:
+        assert requested["request_outcome"] == "unknown"
+    else:
+        path.unlink()
+    recovered = scan(60)
+    expected_outcome = "not_sent" if split else delivery
+    assert (recovered["status"], recovered["request_outcome"]) == (
+        "requested", expected_outcome,
+    )
+    assert recovered["requested_at"] == evening.timestamp()
+    assert scan(119) == recovered and len(attempts) == 1
+    if split:
+        assert scan(120)["request_outcome"] == "sent"
+        assert len(attempts) == 2 and len(boundary.wakes) == 1
+    else:
+        assert scan(240) == recovered
+        assert len(attempts) == len(boundary.wakes) == 1
 
 
 @pytest.mark.parametrize("saved_plan", [False, True])
@@ -8643,9 +8738,10 @@ def test_lost_execution_notice_is_recovered_on_report_day(
             key = f"{intent['token']}:execution"
             record = json.loads(journal_path.read_bytes())[key]
             assert journal_path.stat().st_mode & 0o077 == 0
-            assert record | {"status": "requested"} == intent
+            assert all(intent[key] == value for key, value in record.items())
             assert record["message_sha256"] == sha256(argv[-1].encode()).hexdigest()
             assert record["request_outcome"] == "unknown"
+            assert "completed_at" not in record
         result = ordinary_process(argv, **kwargs)
         if outcome == "unknown" and "send" in argv:
             raise subprocess.TimeoutExpired(argv, 8)
@@ -8661,6 +8757,10 @@ def test_lost_execution_notice_is_recovered_on_report_day(
     journal_key = f"{request['token']}:execution"
     record = json.loads(journal_path.read_bytes())[journal_key]
     assert record["request_outcome"] == outcome
+    if outcome == "sent":
+        assert record["completed_at"] == sent_at.timestamp()
+    else:
+        assert "completed_at" not in record
     path.unlink()
     if saved_plan:
         private_input(state, upload.name, early_upload)
@@ -8677,19 +8777,18 @@ def test_lost_execution_notice_is_recovered_on_report_day(
     notice_at = sent_at + timedelta(seconds=7)
     if outcome == "sent":
         tab_record(home, "user", notice, notice_at)
+    recover_at = sent_at + timedelta(minutes=3)
     delivery_host.host_sync_once(
-        home, DAY, NATIVE_LAUNCH, (sent_at + timedelta(minutes=1)).timestamp(),
+        home, DAY, NATIVE_LAUNCH, recover_at.timestamp(),
     )
     recovered = json.loads(path.read_bytes())
     assert (recovered["status"], recovered["request_outcome"]) == ("requested", outcome)
-    assert recovered["requested_at"] == (
-        notice_at if outcome == "sent" else sent_at
-    ).timestamp()
+    assert recovered["requested_at"] == sent_at.timestamp()
     assert recovered["message_sha256"] == request["message_sha256"]
     assert boundary.wakes == [notice] and sdk.writes == []
     if outcome == "unknown":
         delivery_host.host_sync_once(
-            home, DAY, NATIVE_LAUNCH, (sent_at + timedelta(minutes=3)).timestamp(),
+            home, DAY, NATIVE_LAUNCH, (recover_at + timedelta(seconds=1)).timestamp(),
         )
         assert json.loads(path.read_bytes()) == recovered
         assert boundary.wakes == [notice] and sdk.writes == []
@@ -8714,7 +8813,8 @@ def test_lost_execution_notice_is_recovered_on_report_day(
 
 @pytest.mark.parametrize(("verbatim", "proof"), [
     (False, "absent"), (True, "absent"), (True, "wrong-session"),
-    (True, "invalid-digest"), (True, "public-file"), (True, "symlink"),
+    (True, "invalid-digest"), (True, "completion-before-request"),
+    (True, "public-file"), (True, "symlink"),
 ])
 def test_operator_transcript_quotation_cannot_promote_execution_handoff(
     tmp_path, monkeypatch, capsys, delivery_host, verbatim, proof,
@@ -8753,6 +8853,8 @@ def test_operator_transcript_quotation_cannot_promote_execution_handoff(
         key = f"{token}:execution"
         if proof == "wrong-session":
             journal[key]["session"] = "11111111-1111-1111-1111-111111111111"
+        elif proof == "completion-before-request":
+            journal[key]["completed_at"] = journal[key]["requested_at"] - 1
         else:
             journal[key]["message_sha256"] = "not a digest"
         private_input(path.parent, journal_path.name, journal)
@@ -8793,6 +8895,58 @@ def test_operator_transcript_quotation_cannot_promote_execution_handoff(
     assert boundary.wakes == [emitted] and sdk.writes == []
 
 
+@pytest.mark.parametrize("transcript", ["recorded", "missing", "delayed"])
+def test_execution_display_uses_first_delivery_in_attempt_window(
+    tmp_path, monkeypatch, capsys, delivery_host, transcript,
+):
+    home = tmp_path.resolve()
+    root, live, _, _, _ = previous_close_bridge(home)
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    sdk = BridgeOpenD()
+    midnight = datetime.fromisoformat(f"{DAY}T00:00+08:00")
+    assert delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, midnight.timestamp(), manual_only=True,
+    )["uploaded"]
+    with monkeypatch.context() as tab:
+        assert run_daily_plan(
+            home, sdk, midnight + timedelta(minutes=1), live, tab,
+        ) == 0
+    plan = json.loads(capsys.readouterr().out)
+    path = home / ".config/trend-animals/daily-state" / f"{DAY}.paper-handoff.json"
+
+    def scan(at):
+        assert delivery_host.host_sync_once(
+            home, DAY, NATIVE_LAUNCH, at.timestamp(),
+        )["uploaded"]
+        return json.loads(path.read_bytes())
+
+    send_at = midnight + timedelta(minutes=3)
+    assert scan(send_at)["request_outcome"] == "sent"
+    [notice] = boundary.wakes
+    if transcript == "delayed":
+        tab_record(
+            home, "assistant", plan["display"], send_at + timedelta(seconds=2),
+            phase="final_answer",
+        )
+        tab_record(home, "user", notice, send_at + timedelta(seconds=5))
+        assert scan(send_at + timedelta(seconds=5))["status"] == "requested"
+        card_at = send_at + timedelta(seconds=6)
+        quote_at = send_at + timedelta(seconds=8)
+        checked_at = send_at + timedelta(seconds=9)
+    else:
+        if transcript == "recorded":
+            tab_record(home, "user", notice, send_at)
+        card_at = send_at + timedelta(minutes=1)
+        quote_at = send_at + timedelta(seconds=90)
+        checked_at = send_at + timedelta(seconds=121)
+    tab_record(home, "assistant", plan["display"], card_at, phase="final_answer")
+    tab_record(home, "user", notice, quote_at)
+    displayed = scan(checked_at)
+    assert displayed["status"] == "displayed"
+    assert displayed["displayed_at"] == card_at.isoformat()
+    assert boundary.wakes == [notice] and sdk.writes == []
+
+
 @pytest.mark.parametrize("via_boot", [False, True])
 def test_execution_receipt_uses_send_time_after_upload(
     tmp_path, monkeypatch, capsys, delivery_host, via_boot,
@@ -8811,6 +8965,7 @@ def test_execution_receipt_uses_send_time_after_upload(
     plan = json.loads(capsys.readouterr().out)
     upload_at = midnight + timedelta(minutes=3)
     send_at = upload_at + timedelta(seconds=7)
+    completed_at = send_at + timedelta(seconds=2)
     tab_record(
         home, "assistant", plan["display"], upload_at + timedelta(seconds=2),
         phase="final_answer",
@@ -8841,6 +8996,7 @@ def test_execution_receipt_uses_send_time_after_upload(
         result = ordinary_process(argv, **kwargs)
         if "send" in argv:
             tab_record(home, "user", argv[-1], clock.at)
+            clock.at = completed_at
         return result
 
     monkeypatch.setattr(subprocess, "run", advance_at_final_read)
@@ -8856,11 +9012,17 @@ def test_execution_receipt_uses_send_time_after_upload(
         result = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH)
     assert result["timestamp"] == upload_at.timestamp() and len(boundary.wakes) == 2
     path = home / ".config/trend-animals/daily-state" / f"{DAY}.paper-handoff.json"
-    assert json.loads(path.read_bytes())["requested_at"] == send_at.timestamp()
-    clock.at = send_at + timedelta(seconds=1)
+    receipt = json.loads(path.read_bytes())
+    assert receipt["requested_at"] == send_at.timestamp()
+    assert receipt["completed_at"] == completed_at.timestamp()
+    journal = path.with_name(f"{DAY}.paper-handoff-sends.json")
+    assert json.loads(journal.read_bytes())[f"{receipt['token']}:execution"][
+        "completed_at"
+    ] == completed_at.timestamp()
+    clock.at = completed_at
     delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH)
     assert json.loads(path.read_bytes())["status"] == "requested"
-    displayed_at = send_at + timedelta(seconds=2)
+    displayed_at = completed_at + timedelta(seconds=1)
     tab_record(home, "assistant", plan["display"], displayed_at, phase="final_answer")
     clock.at = displayed_at + timedelta(seconds=1)
     delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH)
@@ -8870,9 +9032,12 @@ def test_execution_receipt_uses_send_time_after_upload(
     assert len(boundary.wakes) == 2 and sdk.writes == []
 
 
-@pytest.mark.parametrize("evidence_gap", [None, "late-update", "stale-parent"])
+@pytest.mark.parametrize("case", [
+    "green", "late-update", "stale-parent", "native-omitted",
+    "parent-null", "parent-yellow", "observation-null", "observation-yellow",
+])
 def test_futures_only_evening_handoff_defers_dated_broker_close(
-    tmp_path, monkeypatch, delivery_host, evidence_gap,
+    tmp_path, monkeypatch, delivery_host, case,
 ):
     from trend_v3.paper_authority import latest_report, scheduled_launch
     from trend_v3.paper_facts import (
@@ -8903,7 +9068,7 @@ def test_futures_only_evening_handoff_defers_dated_broker_close(
     collection["targets"]["US"] = prior
     collection["target_evidence"]["US"]["sessions"] = [prior]
     [parent] = collection["parent_board"]["groups"]
-    parent["row_date"] = DATA_DAY if evidence_gap == "stale-parent" else prior
+    parent["row_date"] = DATA_DAY if case == "stale-parent" else prior
     native = revision / "bridge-fixture-native.json"
     document = json.loads(native.read_bytes())
     [record] = document["data"]
@@ -8914,10 +9079,17 @@ def test_futures_only_evening_handoff_defers_dated_broker_close(
     record.update(
         asOfDate=prior, indicator="green", brokerContract=contract,
         updated_at=(
-            (cutoff + timedelta(seconds=1)).isoformat() if evidence_gap == "late-update"
+            (cutoff + timedelta(seconds=1)).isoformat() if case == "late-update"
             else f"{prior}T16:05-05:00"
         ),
     )
+    if case == "native-omitted":
+        # Native dated facts can omit the field. Visual reads record it explicitly.
+        del parent["indicator"]
+        del record["indicator"]
+    elif case.endswith(("-null", "-yellow")):
+        visual = parent if case.startswith("parent-") else record
+        visual["indicator"] = None if case.endswith("-null") else "flashing_yellow"
     [row] = selection["daily_bridge"]["observations"]
     row.update(instrument_type="future", target_day=prior, actual_day=prior)
     row["facts"]["brokerContract"] = {
@@ -8942,13 +9114,14 @@ def test_futures_only_evening_handoff_defers_dated_broker_close(
         delivery_host.handoff_phase(home, root, owner, info, at)
         for at in (evening, midnight)
     ]
-    assert phases == ([None, None] if evidence_gap else ["planning", "execution"])
+    eligible = case in {"green", "native-omitted"}
+    assert phases == (["planning", "execution"] if eligible else [None, None])
     for at in (evening, midnight):
         assert delivery_host.host_sync_once(
             home, DAY, NATIVE_LAUNCH, at.timestamp(),
         )["uploaded"]
     assert broker.calls == broker.quote_calls == broker.writes == []
-    if evidence_gap:
+    if not eligible:
         assert boundary.wakes == []
         return
     planning, execution = boundary.wakes

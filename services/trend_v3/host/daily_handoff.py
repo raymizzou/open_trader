@@ -8,7 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -182,26 +182,45 @@ def verified_send(record, binding, session, phase):
         or any(record.get(key) != value for key, value in binding.items())
         or record.get("session") != session
         or record.get("phase") != phase
-        or record.get("request_outcome") not in ("sent", "unknown")
+        or record.get("request_outcome") not in ("sent", "unknown", "not_sent")
         or not isinstance(record.get("message_sha256"), str)
         or not re.fullmatch(r"[0-9a-f]{64}", record["message_sha256"])
-        or type(record.get("requested_at")) not in (float, int)
+    ):
+        return {}
+    requested_at = record.get("requested_at")
+    completed_at = record.get("completed_at", requested_at)
+    if (
+        type(requested_at) not in (float, int)
+        or type(completed_at) not in (float, int)
+        or completed_at < requested_at
     ):
         return {}
     try:
-        datetime.fromtimestamp(record["requested_at"], UTC)
+        datetime.fromtimestamp(requested_at, UTC)
+        datetime.fromtimestamp(completed_at, UTC)
     except (OSError, ValueError, OverflowError):
         return {}
     return record
 
 
-def transcript_handoffs(home, root, session, binding, midnight, checked_at, digest):
-    """Use unverified notices only to require a fresh display."""
+def transcript_handoffs(
+    home, root, session, binding, midnight, checked_at, attempt=None,
+):
+    """Correlate the first exact delivery within the host send window."""
     token = binding["token"]
     header = f"Trend V3 host delivery {binding['day']} {binding['revision']} {token}. "
     execution_command = f"paper_cli scheduled-danger --handoff {token}"
     needs_notice = False
     execution_at = None
+    attempt_start = attempt_end = None
+    if attempt and attempt.get("request_outcome") in ("sent", "unknown"):
+        requested_at = attempt["requested_at"]
+        completed_at = max(requested_at, attempt.get("completed_at", requested_at))
+        attempt_start = max(midnight, datetime.fromtimestamp(requested_at, UTC))
+        attempt_end = min(
+            checked_at,
+            datetime.fromtimestamp(completed_at, UTC) + timedelta(seconds=10),
+        )
     for record in session_records(home, session, root):
         if record.get("type") != "response_item":
             continue
@@ -216,8 +235,12 @@ def transcript_handoffs(home, root, session, binding, midnight, checked_at, dige
             needs_notice = True
         elif midnight <= at and execution_command in message:
             needs_notice = True
-            if digest and sha256(message.encode()).hexdigest() == digest:
-                execution_at = max(execution_at or at, at)
+            if (
+                attempt_start is not None and attempt_start <= at <= attempt_end
+                and (execution_at is None or at < execution_at)
+                and sha256(message.encode()).hexdigest() == attempt["message_sha256"]
+            ):
+                execution_at = at
     return needs_notice, execution_at
 
 
@@ -275,43 +298,51 @@ def check_handoff(
         session, info = original_owner(home, root, launch)
         if previous.get("session") not in (None, session):
             return
+        recorded = verified_send(
+            journal.get(f"{token}:{phase}"), binding, session, phase,
+        )
+        status = previous.get("status")
+        reconciled = recorded and (
+            status == "pending"
+            or (
+                status == "requested"
+                and (
+                    recorded["requested_at"] > previous.get("requested_at", 0)
+                    or (
+                        recorded["requested_at"] == previous.get("requested_at")
+                        and recorded["message_sha256"] == previous.get("message_sha256")
+                        and previous.get("request_outcome") == "unknown"
+                        and recorded["request_outcome"] in ("sent", "not_sent")
+                    )
+                )
+            )
+        )
+        if reconciled:
+            previous.pop("completed_at", None)
+            previous = previous | recorded | {"status": "requested"}
+            atomic_json(path, previous)
+
         if phase == "execution":
             midnight = datetime.fromisoformat(day).replace(tzinfo=TAIPEI)
             cutoff = instant(verification.get("cutoff"))
             planning = verified_send(
                 journal.get(f"{token}:planning"), binding, session, "planning",
             )
-            execution = verified_send(
-                journal.get(f"{token}:execution"), binding, session, phase,
-            )
-            receipt_send = verified_send(previous, binding, session, phase)
-            recover = execution and (
-                previous.get("status") == "pending"
-                or (
-                    previous.get("status") == "requested"
-                    and execution["requested_at"] > previous.get("requested_at", 0)
-                )
-            )
-            send = execution if recover else receipt_send or execution
+            send = verified_send(previous, binding, session, phase) or recorded
             strict_display, notice_at = transcript_handoffs(
-                home, root, session, binding, midnight, checked_at,
-                send.get("message_sha256"),
+                home, root, session, binding, midnight, checked_at, send,
             )
             needs_notice = (
-                previous.get("needs_notice") or planning or strict_display
+                previous.get("needs_notice") or strict_display
+                or planning.get("request_outcome") in ("sent", "unknown")
                 or (cutoff is not None and cutoff < midnight)
             )
-            if recover:
-                previous = previous | execution | {"status": "requested"}
-                if execution["request_outcome"] == "sent" and notice_at is not None:
-                    previous["requested_at"] = max(
-                        execution["requested_at"], notice_at.timestamp(),
-                    )
-                if needs_notice:
-                    previous["needs_notice"] = True
-                atomic_json(path, previous)
-            elif (
-                previous.get("status") == "pending"
+            if (
+                (
+                    status == "pending"
+                    or reconciled
+                    or previous.get("request_outcome") == "not_sent"
+                )
                 and needs_notice and not previous.get("needs_notice")
             ):
                 previous = previous | {"needs_notice": True}
@@ -330,6 +361,8 @@ def check_handoff(
                     previous = previous | {"needs_notice": True}
                     atomic_json(path, previous)
                 display_from = execution_display_from(previous, created, notice_at)
+            elif previous.get("request_outcome") == "not_sent":
+                display_from = None
             at = (
                 plan_displayed_at(home, root, session, plan, display_from, checked_at)
                 if display_from is not None else None
@@ -352,6 +385,8 @@ def check_handoff(
                 return
         if (
             (not wake and not previous.get("needs_notice"))
+            # Adopting a confirmed send is itself the recovery action for this scan.
+            or (reconciled and previous.get("request_outcome") == "sent")
             or (
                 previous.get("status") == "requested"
                 and (
@@ -427,11 +462,15 @@ def check_handoff(
                 intent["needs_notice"] = True
 
             def save_send(outcome):
-                journal[send_key] = send | {"request_outcome": outcome}
+                record = send | {"request_outcome": outcome}
+                if outcome == "sent":
+                    record["completed_at"] = max(send_at, read_time())
+                journal[send_key] = record
                 # A missing receipt must leave the independent intent recoverable.
-                atomic_json(journal_path, journal)
-                atomic_json(path, intent | journal[send_key])
                 with directory(state) as fd:
+                    atomic_json(journal_path, journal)
+                    os.fsync(fd)
+                    atomic_json(path, intent | journal[send_key])
                     os.fsync(fd)
 
             save_send("unknown")
