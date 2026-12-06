@@ -65,6 +65,13 @@ preserving the earlier file. An ordinary sync or holdings refresh with no
 trusted destination stops, even when the bytes match the frozen source. An
 unexpected collision at the first or next versioned name also stops.
 
+After a scheduled release upgrade, the host can verify the latest delivered
+revision against the release and launch recorded for that revision. It retains
+the uploaded file at its existing path and suppresses paper wakes for a
+superseded launch or older release. A verified formal revision under the active
+release reserves the next path. Later holdings refreshes update that revision
+at the same path.
+
 `upload.json` describes the current attempt. The reader returns the actual
 verified delivery `path`. A pending upload returns `uploaded=false` and can
 offer a still-matching confirmed path for historical reading. The old receipt
@@ -78,6 +85,14 @@ the original scheduled tab. It checks launch, process, space/tab/pane and
 original transcript identity before sending a planning notice. A verified
 transcript final reply must match the stored plan display before the host marks
 it displayed. The next existing host run can recover a pending notice.
+An execution notice can be sent up to three times, with waits of 120 and
+300 seconds. If the exact card still has not appeared 120 seconds after the
+last send, the host records a block and sends one Chinese reminder when the
+tab is idle. A known unsent request can retry after 120, 300 and 600 seconds
+before it stops. An unknown send outcome stops replay. An unrecoverable plan
+owner conflict blocks immediately and sends one reminder when the tab is idle.
+The reminders carry no order authority. The send journal preserves retry and
+reminder state if the current handoff receipt is lost.
 The tab shows the exact card and runs `paper_cli --report-date DATE cycle PLAN` after
 an explicit reply. DATE stays tied to the original report across Taipei
 midnight. The handle waits for preopen approvals, checks fresh same-market-day
@@ -96,6 +111,21 @@ source/display binding and previous-day continuation. Actual installation,
 iCloud upload and broker acceptance require their own authorized verification.
 
 ## Hourly original-tab schedule
+
+On the host, run the installed `~/.config/trend-animals/run-daily.py --replace-tab`
+to reopen the active Taipei report day after upgrading the scheduled release.
+An optional `--day YYYY-MM-DD` must equal that day. Use tomorrow's date from
+16:00 Taipei and today's date before 16:00. Replacement checks the same
+verified Herdr space, pinned SOP, idle original session, and dispatch and sync
+locks. It stops for protective markers, active processes, an unknown handoff,
+a running scheduled exit, an actionable plan or saved trading activity.
+
+The host opens and verifies the replacement before closing the old tab. It
+archives the old launch and dispatch marker, preserves delivery history under
+its original launch, and permits the new tab to submit its own board observation
+in the same hour. Only a verified empty prior-owner plan can be superseded.
+If the result is uncertain or the old tab cannot close, inspect the two tabs
+and the private launch receipts before taking further action.
 
 Prepare the schedule with
 `prepare.py RELEASE NEW_OUTPUT --with-lifecycle --with-schedule` after choosing

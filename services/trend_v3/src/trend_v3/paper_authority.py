@@ -553,6 +553,25 @@ def transcript_replies(home, root, scope, plan, created, now):
     return replies
 
 
+def valid_prior_launch(item):
+    return (
+        isinstance(item, dict)
+        and isinstance(item.get("launch"), str)
+        and re.fullmatch(r"[0-9a-f]{32}", item["launch"]) is not None
+        and isinstance(item.get("tab"), str)
+        and bool(item["tab"])
+        and isinstance(item.get("terminal"), str)
+        and re.fullmatch(r"t[0-9a-z]+", item["terminal"]) is not None
+        and "session" in item
+        and (
+            item.get("session") is None
+            or isinstance(item["session"], str)
+            and SESSION_ID.fullmatch(item["session"]) is not None
+        )
+        and instant(item.get("replaced_at")) is not None
+    )
+
+
 def scheduled_launch(home, root, report_day):
     stored = home / ".config/trend-animals/daily-state"
     launch = read_json(stored / f"{report_day}.launch.json")
@@ -570,6 +589,14 @@ def scheduled_launch(home, root, report_day):
         or not launch["argv"]
         or not launch.get("tab")
         or not launch.get("space")
+        or (
+            "prior_launches" in launch and (
+                not isinstance(launch["prior_launches"], list)
+                or not all(
+                    valid_prior_launch(item) for item in launch["prior_launches"]
+                )
+            )
+        )
     ):
         raise ValueError("scheduled launch receipt does not match this day and session")
     return launch
@@ -605,7 +632,7 @@ def scheduled_scope(home, root, report_day, session):
         or not original_prompt(home, session, root, launch["launch"], report_day)
     ):
         raise ValueError("native scheduled tab or original launch prompt is unverified")
-    return {
+    scope = {
         "owner": launch["tab"],
         "id": session,
         "date": report_day,
@@ -613,6 +640,11 @@ def scheduled_scope(home, root, report_day, session):
         "launch": launch["launch"],
         "author": "scheduled_tab_user",
     }
+    if launch.get("prior_launches"):
+        scope["prior_owners"] = tuple(
+            (item["tab"], item.get("session")) for item in launch["prior_launches"]
+        )
+    return scope
 
 
 def release_pin(home):

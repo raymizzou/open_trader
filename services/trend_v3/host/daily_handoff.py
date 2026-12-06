@@ -35,10 +35,23 @@ from trend_v3.paper_authority import (  # noqa: E402
     session_records,
 )
 from trend_v3.paper_evidence import day as valid_day  # noqa: E402
-from trend_v3.paper_evidence import instant
-from trend_v3.paper_store import handoff_plan  # noqa: E402
+from trend_v3.paper_evidence import instant  # noqa: E402
+from trend_v3.paper_store import handoff_plan, handoff_plan_conflict  # noqa: E402
 
 TAIPEI = ZoneInfo("Asia/Taipei")
+SENT_BACKOFF_SECONDS = (120, 300)
+MAX_SENT_ATTEMPTS = 3
+BLOCK_SETTLE_SECONDS = 120
+UNSENT_BACKOFF_SECONDS = (120, 300, 600)
+MAX_UNSENT_ATTEMPTS = 4
+BLOCKED_REMINDERS = {
+    "undisplayed_after_max_attempts": (
+        "多次请求后仍未核实模拟盘计划卡。请在本页人工检查当前日报和计划卡。"
+    ),
+    "plan_owner_conflict": (
+        "当前日报的模拟盘计划仍归属其他会话。请人工核对计划归属后再处理交接。"
+    ),
+}
 
 
 def original_owner(home, root, launch):
@@ -202,7 +215,34 @@ def verified_send(record, binding, session, phase):
         or record.get("session") != session
         or record.get("phase") != phase
         or record.get("request_outcome") not in ("sent", "unknown", "not_sent")
-        or not isinstance(record.get("message_sha256"), str)
+        or any(
+            key in record and (type(record[key]) is not int or record[key] < 0)
+            for key in ("sent_attempts", "unsent_attempts")
+        )
+        or (
+            "blocked_reason" in record and record["blocked_reason"] not in (
+                "undisplayed_after_max_attempts", "send_unavailable_after_max_attempts",
+                "plan_owner_conflict",
+            )
+        )
+        or (
+            "alert_outcome" in record and record["alert_outcome"] not in (
+                "pending", "unknown", "sent", "not_sent",
+            )
+        )
+        or (record.get("status") == "blocked" and not record.get("blocked_reason"))
+    ):
+        return {}
+    if (
+        record.get("status") == "blocked"
+        and record.get("blocked_reason") == "plan_owner_conflict"
+        and record["request_outcome"] == "not_sent"
+        and "requested_at" not in record
+    ):
+        if attempt_completed_at({"requested_at": record.get("blocked_at")}) is None:
+            return {}
+    elif (
+        not isinstance(record.get("message_sha256"), str)
         or not re.fullmatch(r"[0-9a-f]{64}", record["message_sha256"])
         or attempt_completed_at(record) is None
     ):
@@ -235,12 +275,84 @@ def transcript_handoffs(home, root, session, binding, midnight, checked_at):
 
 def execution_display_from(previous, created):
     """Use the host's clock to determine when a card can answer the notice."""
+    if previous.get("status") == "blocked":
+        if "completed_at" not in previous:
+            return created
+        completed_at = attempt_completed_at(previous)
+        return max(created, completed_at) if completed_at is not None else None
     if previous.get("status") != "requested":
         return None if previous.get("needs_notice") else created
     if previous.get("request_outcome") == "not_sent":
         return None
     completed_at = attempt_completed_at(previous)
     return max(created, completed_at) if completed_at is not None else None
+
+
+def send_counts(record):
+    outcome = record.get("request_outcome")
+    return {
+        "sent_attempts": record.get("sent_attempts", int(outcome == "sent")),
+        "unsent_attempts": record.get("unsent_attempts", int(outcome == "not_sent")),
+    }
+
+
+def retry_policy(record, counts, now):
+    outcome = record.get("request_outcome")
+    if outcome == "sent":
+        attempts = counts["sent_attempts"]
+        if attempts >= MAX_SENT_ATTEMPTS:
+            reason = "undisplayed_after_max_attempts"
+            delay = BLOCK_SETTLE_SECONDS
+        else:
+            reason = None
+            delay = SENT_BACKOFF_SECONDS[max(0, attempts - 1)]
+    elif outcome == "not_sent":
+        attempts = counts["unsent_attempts"]
+        if attempts >= MAX_UNSENT_ATTEMPTS:
+            return False, "send_unavailable_after_max_attempts"
+        reason = None
+        delay = UNSENT_BACKOFF_SECONDS[max(0, attempts - 1)]
+    else:
+        return outcome is None, None
+    if now - record["requested_at"] < delay:
+        return False, None
+    return reason is None, reason
+
+
+def save_handoff_record(path, journal_path, journal, key, record):
+    journal[key] = record
+    # The journal commits first so a missing notice cannot replay a send.
+    with directory(path.parent) as fd:
+        atomic_json(journal_path, journal)
+        os.fsync(fd)
+        atomic_json(path, record)
+        os.fsync(fd)
+
+
+def send_native_notice(home, terminal, message):
+    try:
+        subprocess.run(
+            [
+                str(home / ".local/bin/hc"), "send", "--json", terminal, message,
+            ],
+            capture_output=True, check=True, timeout=8,
+        )
+    except FileNotFoundError:
+        return "not_sent"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return "sent"
+
+
+def alert_blocked(home, terminal, previous, now, save):
+    reminder = BLOCKED_REMINDERS.get(previous.get("blocked_reason"))
+    if not reminder or previous.get("alert_outcome") != "pending":
+        return
+    intent = previous | {"alert_outcome": "unknown", "alert_requested_at": now}
+    save(intent)
+    outcome = send_native_notice(home, terminal, reminder)
+    if outcome != "unknown":
+        save(intent | {"alert_outcome": outcome})
 
 
 def check_handoff(
@@ -282,17 +394,23 @@ def check_handoff(
             return
 
         token = binding["token"]
+        send_key = f"{token}:{phase}"
         journal = read_send_journal(journal_path)
         checked_at = datetime.fromtimestamp(read_time(), UTC)
         session, info = original_owner(home, root, launch)
         if previous.get("session") not in (None, session):
             return
-        recorded = verified_send(
-            journal.get(f"{token}:{phase}"), binding, session, phase,
-        )
+        saved_record = journal.get(send_key, {})
+        recorded = verified_send(saved_record, binding, session, phase)
+        if not recorded and isinstance(saved_record, dict) and (
+            saved_record.get("request_outcome") == "unknown"
+            or saved_record.get("status") == "blocked"
+        ):
+            return
         status = previous.get("status")
         reconciled = recorded and (
-            status == "pending"
+            recorded.get("status") == "blocked"
+            or status == "pending"
             or (
                 status == "requested"
                 and (
@@ -308,7 +426,9 @@ def check_handoff(
         )
         if reconciled:
             previous.pop("completed_at", None)
-            previous = previous | recorded | {"status": "requested"}
+            previous = previous | recorded | {
+                "status": recorded.get("status", "requested"),
+            }
             atomic_json(path, previous)
 
         if phase == "execution":
@@ -339,6 +459,10 @@ def check_handoff(
                 previous = previous | {"needs_notice": True}
                 atomic_json(path, previous)
         scope = {"date": day, "id": session, "owner": launch["tab"]}
+        scope["prior_owners"] = tuple(
+            (item["tab"], item.get("session"))
+            for item in launch.get("prior_launches", ())
+        )
         database = root / "reports/_evidence/.paper-entry/state.sqlite3"
         plan, created = handoff_plan(database, scope, verification)
         if plan is not None and created is not None:
@@ -352,16 +476,26 @@ def check_handoff(
                     previous = previous | {"needs_notice": True}
                     atomic_json(path, previous)
                 display_from = execution_display_from(previous, created)
-            elif previous.get("request_outcome") == "not_sent":
+            elif (
+                previous.get("status") != "blocked"
+                and previous.get("request_outcome") == "not_sent"
+            ):
                 display_from = None
             at = (
                 plan_displayed_at(home, root, session, plan, display_from, checked_at)
                 if display_from is not None else None
             )
             if at is not None and authorize():
+                no_request = (
+                    {"request_outcome": "not_sent"}
+                    if previous.get("status") == "blocked"
+                    and previous.get("request_outcome") == "not_sent"
+                    else {}
+                )
                 atomic_json(
                     path,
                     binding
+                    | no_request
                     | {
                         "status": "displayed",
                         "phase": phase,
@@ -374,28 +508,27 @@ def check_handoff(
                     },
                 )
                 return
-        retry_unsent = (
-            previous.get("status") == "requested"
-            and previous.get("request_outcome") == "not_sent"
-            and verified_send(previous, binding, session, phase)
-        )
-        if (
-            (not wake and not previous.get("needs_notice") and not retry_unsent)
-            # Adopting a confirmed send is itself the recovery action for this scan.
-            or (reconciled and previous.get("request_outcome") == "sent")
-            or (
-                previous.get("status") == "requested"
-                and (
-                    previous.get("request_outcome") == "unknown"
-                    or (
-                        phase == "planning"
-                        and previous.get("request_outcome") != "not_sent"
-                    )
-                )
+        blocked = previous.get("status") == "blocked"
+        outcome = previous.get("request_outcome")
+        verified_previous = verified_send(previous, binding, session, phase)
+        if outcome == "unknown" or (outcome is not None and not verified_previous):
+            return
+        conflict = not blocked and handoff_plan_conflict(database, scope) is not None
+        idle = info["status"]["state"] in ("idle", "done")
+        retry_unsent = outcome == "not_sent" and verified_previous
+        if not conflict and (
+            (
+                not blocked and not wake and not previous.get("needs_notice")
+                and not retry_unsent
             )
-            or info["status"]["state"] not in ("idle", "done")
-            or not authorize()
+            # Adopting a confirmed send is itself the recovery action for this scan.
+            or (reconciled and not blocked and outcome == "sent")
+            or (not blocked and phase == "planning" and outcome == "sent")
+            or (blocked and previous.get("alert_outcome") != "pending")
+            or not idle
         ):
+            return
+        if not authorize():
             return
         now_info = native_terminal(home, launch["terminal"])
         if not native_tab_matches(now_info, launch) or any(
@@ -444,47 +577,62 @@ def check_handoff(
             ) or not native_tab_matches(current, launch):
                 return
             send_at = read_time()
-            requested_at = previous.get("requested_at")
-            if requested_at is not None and send_at - requested_at < 120:
+            saved = read_send_journal(journal_path)
+            if saved.get(send_key) != journal.get(send_key):
                 return
-            send_key = f"{token}:{phase}"
+
+            def save(record):
+                save_handoff_record(path, journal_path, saved, send_key, record)
+
+            if conflict:
+                counts = send_counts(previous)
+                previous = previous | binding | counts | {
+                    "phase": phase, "session": session, "request_outcome": "not_sent",
+                    "status": "blocked", "blocked_reason": "plan_owner_conflict",
+                    "blocked_at": send_at, "alert_requested_at": None,
+                    "alert_outcome": "pending",
+                }
+                save(previous)
+                blocked = True
+            if blocked:
+                if idle:
+                    alert_blocked(home, launch["terminal"], previous, send_at, save)
+                return
+            counts = send_counts(previous)
+            retry, reason = retry_policy(previous, counts, send_at)
+            if reason is not None:
+                notice = previous | counts | {
+                    "status": "blocked", "blocked_reason": reason,
+                    "blocked_at": send_at, "alert_requested_at": None,
+                    "alert_outcome": (
+                        "pending" if reason in BLOCKED_REMINDERS else "not_sent"
+                    ),
+                }
+                save(notice)
+                alert_blocked(home, launch["terminal"], notice, send_at, save)
+                return
+            if not retry:
+                return
             send = binding | {
                 "phase": phase, "session": session,
                 "requested_at": send_at, "request_outcome": "unknown",
                 "message_sha256": sha256(message.encode()).hexdigest(),
-            }
-            intent = {"status": "requested"}
+            } | counts | {"status": "requested"}
             if previous.get("needs_notice"):
-                intent["needs_notice"] = True
-
-            def save_send(outcome):
-                record = send | {"request_outcome": outcome}
-                if outcome == "sent":
-                    record["completed_at"] = max(send_at, read_time())
-                journal[send_key] = record
-                # A missing receipt must leave the independent intent recoverable.
-                with directory(state) as fd:
-                    atomic_json(journal_path, journal)
-                    os.fsync(fd)
-                    atomic_json(path, intent | journal[send_key])
-                    os.fsync(fd)
-
-            save_send("unknown")
-            try:
-                subprocess.run(
-                    [
-                        str(home / ".local/bin/hc"), "send", "--json",
-                        launch["terminal"], message,
-                    ],
-                    capture_output=True, check=True, timeout=8,
-                )
-            except FileNotFoundError:
-                save_send("not_sent")
-            except (OSError, subprocess.SubprocessError):
-                # A lost result is not evidence that the send failed.
-                return
-            else:
-                save_send("sent")
+                send["needs_notice"] = True
+            save(send)
+            outcome = send_native_notice(home, launch["terminal"], message)
+            if outcome == "sent":
+                save(send | {
+                    "request_outcome": outcome,
+                    "sent_attempts": counts["sent_attempts"] + 1,
+                    "completed_at": max(send_at, read_time()),
+                })
+            elif outcome == "not_sent":
+                save(send | {
+                    "request_outcome": outcome,
+                    "unsent_attempts": counts["unsent_attempts"] + 1,
+                })
 
     except (
         KeyError,

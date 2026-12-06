@@ -1,3 +1,4 @@
+import fcntl
 import importlib.util
 import json
 import os
@@ -6,7 +7,7 @@ import shlex
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
@@ -37,7 +38,8 @@ def host(tmp_path, monkeypatch):
     actions = SimpleNamespace(
         tabs=tabs, launches=launches, events=events, status="done",
         focus="outside-tab", send_timeout=False, on_send=lambda: None,
-        native_wakes=[], send_args=[],
+        native_wakes=[], send_args=[], tab_mutations=[], process_rows=[],
+        terminal_labels={},
     )
 
     def write_private(path, value):
@@ -78,8 +80,12 @@ def host(tmp_path, monkeypatch):
         exe, *args = map(str, argv)
         assert exe in {
             str(home / ".local/bin/herdr-app"), str(home / ".local/bin/hc"),
-            "/usr/sbin/lsof",
+            "/usr/sbin/lsof", "/bin/ps",
         }, (exe, args)
+        if exe == "/bin/ps":
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="\n".join(actions.process_rows).encode(),
+            )
         reply = {}
         if exe.endswith("/herdr-app"):
             if args == ["ls"]:
@@ -90,15 +96,29 @@ def host(tmp_path, monkeypatch):
             elif args == ["status"]:
                 reply = {"tab": actions.focus}
             else:
-                assert args[:2] == ["do", "tab.new"]
+                assert args[0] == "do"
                 request = json.loads(args[2])
+                actions.tab_mutations.append(args[1])
+                if args[1] == "tab.rename":
+                    tab = next(tab for tab in tabs if tab["id"] == request["id"])
+                    tab["name"] = request["name"]
+                    return subprocess.CompletedProcess(argv, 0, stdout=b"{}")
+                if args[1] == "tab.close":
+                    assert request["confirmed"] is True and len(tabs) >= 2
+                    tab = next(tab for tab in tabs if tab["id"] == request["id"])
+                    tabs.remove(tab)
+                    return subprocess.CompletedProcess(argv, 0, stdout=b"{}")
+                assert args[1] == "tab.new"
                 terminal = f"t{len(tabs) + 1}"
                 tab_id = f"tab-{terminal}"
                 tabs.append(dict(
                     id=tab_id, name=request["name"],
                     terminals=[{"terminal": terminal, "pane": f"pane-{terminal}"}],
                 ))
-                launches[terminal] = request["argv"]
+                launches[terminal] = [
+                    "/bin/zsh", "-lic", '"$@"; exec "$0" -li', "/bin/zsh",
+                    *request["argv"],
+                ]
                 events.append((terminal, request["argv"][-1]))
                 session = f"00000000-0000-0000-0000-{len(tabs):012d}"
                 target = home / f".codex/sessions/rollout-{session}.jsonl"
@@ -135,10 +155,13 @@ def host(tmp_path, monkeypatch):
                 reply = dict(
                     state="live", status={"app": "codex", "state": actions.status},
                     created_ms=123, cwd=str(root), argv=launches[terminal],
-                    address=terminal, turn=len(events),
-                    labels={"herdr.tab": tab["id"], "herdr.space": SPACE},
+                    address=terminal, pid=int(terminal[1:]), turn=len(events),
+                    labels={
+                        "herdr.tab": tab["id"], "herdr.space": SPACE,
+                    } | actions.terminal_labels,
                     foreground={
                         "name": "codex", "cwd": str(root), "pid": int(terminal[1:]),
+                        "argv": launches[terminal][4:],
                     },
                 )
             else:
@@ -272,7 +295,8 @@ def host(tmp_path, monkeypatch):
 
     return SimpleNamespace(
         tick=tick, native_tick=native_tick, root=root, config=config, actions=actions,
-        skill=skill, closeout=closeout, diagnostics=diagnostics,
+        skill=skill, closeout=closeout, diagnostics=diagnostics, home=home,
+        launcher=launcher, state=state, write_private=write_private,
     )
 
 
@@ -953,3 +977,171 @@ def test_evening_formal_pass_selects_only_newly_ready_classes(host):
     assert partial["status"] == "partial"
     assert partial["publishable_classes"] == ["假日"]
     assert partial["candidates"] == []
+
+
+@pytest.fixture
+def replacement(host):
+    from trend_v3.paper_entry import fingerprint
+    from trend_v3.paper_store import transaction
+
+    day = "2026-12-02"
+    host.tick("2026-12-01T16:00:00")
+    launch_path = host.state / f"{day}.launch.json"
+    launch = json.loads(launch_path.read_bytes())
+    session = "00000000-0000-0000-0000-000000000001"
+    history_path = host.state / f"{day}.deliveries.json"
+    entry = {
+        "revision": "v01", "status": "uploaded", "basename": f"{day}.html",
+        "origin": "host Foundation", "release": PIN, **dict.fromkeys(
+            ("sha256", "source_sha256", "projection_sha256", "selection_sha256",
+             "fees_sha256"),
+            "a" * 64,
+        ),
+    }
+    identity = {"path": "/cloud", "device": 1, "inode": 2, "owner": "owner",
+                "role": "participant"}
+    history = {"schema": 1, "day": day, "identity": identity,
+               "launch": launch["launch"], "entries": [entry]}
+    host.write_private(history_path, history)
+    attempted = host.root / ".dispatch" / f"trend507-{day}.attempted"
+    database = host.root / "reports/_evidence/.paper-entry/state.sqlite3"
+    database.parent.mkdir(mode=0o700, parents=True)
+    plan = {
+        "owner": launch["tab"], "session": session, "date": day, "lines": [],
+        "report_version": "v01",
+    }
+    plan.update(id="original-plan", content_hash=fingerprint(plan))
+    host.actions.process_rows[:] = [
+        "1 0 codex", "3 1 /Applications/ChatGPT.app/Contents/Resources/"
+        "cua_node/bin/node_repl --require-browser-access",
+    ]
+    with transaction(database) as store:
+        store.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?)",
+            (plan["id"], day, json.dumps(plan), "2026-12-01T16:05:00+08:00"),
+        )
+        store.execute("INSERT INTO current_plan VALUES (?, ?)", (day, plan["id"]))
+    host.actions.tab_mutations.clear()
+    return SimpleNamespace(
+        day=day, at=datetime.fromisoformat("2026-12-01T16:20:00+08:00"),
+        launch=launch, launch_path=launch_path, history_path=history_path,
+        attempted=attempted, database=database, plan=plan, entry=entry, history=history,
+    )
+
+
+def test_replace_tab_preserves_single_tab_space_and_hands_over_state(host, replacement):
+    earlier = board(
+        "2026-12-01T16:10:00", "2026-12-01T16:01:00+08:00", [group("英镑")],
+    )
+    assert host.skill("board", earlier)["status"] == "baseline"
+    launch_bytes = replacement.launch_path.read_bytes()
+    marker_bytes = replacement.attempted.read_bytes()
+    old = replacement.launch
+
+    host.launcher.replace_tab(host.home, host.root, replacement.day, replacement.at)
+
+    assert host.actions.tab_mutations == ["tab.rename", "tab.new", "tab.close"]
+    [tab] = host.actions.tabs
+    assert tab["name"] == f"trend507-{replacement.day}"
+    assert tab["id"] != old["tab"]
+    new = json.loads(replacement.launch_path.read_bytes())
+    assert new["tab"] == tab["id"] and new["launch"] != old["launch"]
+    assert new["prior_launches"] == [{
+        "launch": old["launch"], "tab": old["tab"], "terminal": old["terminal"],
+        "session": "00000000-0000-0000-0000-000000000001",
+        "replaced_at": "2026-12-01T16:20:00+08:00",
+    }]
+    assert (
+        host.state / f"{replacement.day}.launch.replaced-{old['launch'][:8]}.json"
+    ).read_bytes() == launch_bytes
+    assert replacement.attempted.with_suffix(
+        f".attempted.replaced-{old['launch'][:8]}",
+    ).read_bytes() == marker_bytes
+    assert replacement.attempted.exists()
+    assert json.loads(replacement.history_path.read_bytes()) == replacement.history | {
+        "launch": new["launch"], "prior_launches": [old["launch"]],
+        "entries": [replacement.entry | {"launch": old["launch"]}],
+    }
+    later = earlier | {"observed_at": "2026-12-01T16:21:00+08:00"}
+    assert host.skill("board", later)["status"] == "baseline"
+    assert host.skill("board", later)["status"] == "board_already_observed"
+
+
+@pytest.mark.parametrize(("blocker", "reason"), [
+    ("working_tab", "tab is active"),
+    ("active_child_process", "active or unverified child processes"),
+    ("actionable_plan", "actionable_paper_plan_exists"),
+    ("approval", "paper_approvals_exist"),
+    ("active_attempt", "paper_attempts_exist"),
+    ("unknown_attempt", "paper_attempts_exist"),
+    ("danger_auth", "danger_authorizations_exist"),
+    ("unknown_handoff", "handoff outcome is unknown"),
+    ("protected_tab", "tab is protected"),
+    ("danger_lock_held", "scheduled danger exit is currently running"),
+])
+def test_replace_tab_fails_closed_on_active_or_trading_state(
+    host, replacement, blocker, reason,
+):
+    from trend_v3.paper_entry import fingerprint
+    from trend_v3.paper_store import DANGER_AUTHORIZATIONS, transaction
+
+    database, plan = replacement.database, replacement.plan
+    with ExitStack() as locks:
+        if blocker == "working_tab":
+            host.actions.status = "working"
+        elif blocker == "active_child_process":
+            host.actions.process_rows.append("2 1 active-command")
+        elif blocker == "protected_tab":
+            host.actions.terminal_labels["daily.protect"] = "true"
+        elif blocker == "unknown_handoff":
+            host.write_private(host.state / f"{replacement.day}.paper-handoff.json", {
+                "launch": replacement.launch["launch"], "request_outcome": "unknown",
+            })
+        elif blocker == "danger_lock_held":
+            lock = locks.enter_context(
+                database.with_name("scheduled-danger-example.lock").open("w"),
+            )
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            with transaction(database) as store:
+                if blocker == "actionable_plan":
+                    actionable = {k: v for k, v in plan.items()
+                                  if k not in {"id", "content_hash"}}
+                    actionable["lines"] = [{"id": "actionable"}]
+                    actionable.update(
+                        id=plan["id"], content_hash=fingerprint(actionable),
+                    )
+                    store.execute(
+                        "UPDATE plans SET body = ? WHERE id = ?",
+                        (json.dumps(actionable), plan["id"]),
+                    )
+                elif blocker == "approval":
+                    store.execute(
+                        "INSERT INTO approvals VALUES (?, 'item', 1, ?)",
+                        (plan["id"], replacement.at.isoformat()),
+                    )
+                else:
+                    state = "unknown" if blocker == "unknown_attempt" else "active"
+                    store.execute(
+                        "INSERT INTO attempts (token, economic_key, plan, item, "
+                        "quantity, number, state) VALUES "
+                        "('attempt', 'economy', ?, 'item', 1, 1, ?)",
+                        (plan["id"], state),
+                    )
+                    if blocker == "danger_auth":
+                        store.execute(DANGER_AUTHORIZATIONS)
+                        store.execute(
+                            "INSERT INTO danger_authorizations (token, body) "
+                            "VALUES ('attempt', '{}')",
+                        )
+        before = {
+            path: path.read_bytes()
+            for path in (replacement.launch_path, replacement.history_path,
+                         replacement.attempted, database)
+        }
+        with pytest.raises(host.launcher.DispatchError, match=reason):
+            host.launcher.replace_tab(
+                host.home, host.root, replacement.day, replacement.at,
+            )
+        assert not host.actions.tab_mutations
+        assert {path: path.read_bytes() for path in before} == before

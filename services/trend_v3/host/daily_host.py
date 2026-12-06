@@ -19,10 +19,12 @@ from daily_support import SyncDenied, retry_sync, sync_allowed
 from daily_sync import (
     PIN,
     VersionedCopy,
+    current_delivery,
     delivery_history,
     directory,
     folder_identity,
     latest_report,
+    latest_revision_name,
     metadata,
     previous_delivery,
     read_file,
@@ -136,8 +138,19 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 datetime.fromtimestamp(now, TAIPEI)
                 if manual_only and now is not None else None
             )
-            manifest = refresh_display(root, day, at)
-            source, digest, revision = latest_report(root, day)
+            rev_name = latest_revision_name(root, day)
+            existing = current_delivery(history, rev_name)
+            expected_release = existing["release"] if existing is not None else PIN
+            entry_launch = existing.get("launch", launch) if existing else launch
+            is_current = expected_release == PIN and entry_launch == launch
+            manifest = refresh_display(root, day, at) if is_current else None
+            source, digest, revision = latest_report(
+                root, day, release=expected_release,
+            )
+            if revision != rev_name:
+                raise SyncDenied("report revision changed during verification")
+            if not is_current and digest != existing["sha256"]:
+                raise SyncDenied("retained report delivery bytes changed")
 
             def authorize():
                 current = folder_identity(folder)
@@ -147,7 +160,8 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                         current.get(k) == identity[k]
                         for k in ("path", "device", "inode", "owner", "role")
                     )
-                    and latest_report(root, day)[1:] == (digest, revision)
+                    and latest_report(root, day, release=expected_release)[1:]
+                    == (digest, revision)
                 )
 
             def uploaded(path):
@@ -169,7 +183,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             )
             binding = dict(
                 revision=revision,
-                release=PIN,
+                release=expected_release,
                 source_sha256=verification["report_sha256"],
                 sha256=digest,
             )
@@ -215,13 +229,13 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             entry["timestamp"] = time.time() if now is None else now
             save_history(home, history)
             result.update(
-                release=PIN,
+                release=expected_release,
                 basename=entry["basename"],
                 path=str(folder / entry["basename"]),
                 last_confirmed_path=previous_delivery(folder, history),
                 source_sha256=verification["report_sha256"],
                 day=day,
-                launch=launch,
+                launch=entry_launch,
                 revision=revision,
                 identity=identity,
                 timestamp=time.time() if now is None else now,
@@ -247,7 +261,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     # Keep the independently verified report upload. Pending
                     # manual acknowledgements are retried from the same edition.
                     result["manual_delivery"] = "pending"
-            if result["uploaded"] and not manual_only:
+            if result["uploaded"] and not manual_only and is_current:
                 try:
                     from trend_v3.paper_authority import scheduled_launch
 
@@ -325,7 +339,8 @@ def companion(home, day, launch, window=86400, interval=60):
                 pass
             # Copy the last terminal update before stopping after midnight.
             # The original report identity and launch remain fixed.
-            if not continuing(root, day, datetime.now(TAIPEI)):
+            release = companion_release(home, root, day, launch)
+            if not continuing(root, day, datetime.now(TAIPEI), release=release):
                 break
             atomic_json(
                 state / f"{day}.companion.json",
@@ -344,6 +359,23 @@ def companion(home, day, launch, window=86400, interval=60):
             dict(day=day, launch=launch, status="stopped", timestamp=time.time()),
         )
     return "stopped"
+
+
+def companion_release(home, root, day, launch):
+    from trend_v3.paper_authority import HEX_SHA, read_json
+
+    try:
+        revision = latest_revision_name(root, day)
+        history = read_json(
+            home / ".config/trend-animals/daily-state" / f"{day}.deliveries.json"
+        )
+        if (history["day"], history["launch"]) == (day, launch):
+            entry = current_delivery(history, revision)
+            if entry is not None and HEX_SHA.fullmatch(entry["release"]):
+                return entry["release"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return PIN
 
 
 def ensure_companion(home, day, launch):

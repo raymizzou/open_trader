@@ -286,6 +286,7 @@ PUBLIC_ERRORS = {
     "original scheduled Codex session is unavailable",
     "original scheduled report date is unavailable",
     "report date must match the current scheduled report",
+    "this report date already has a different scheduled owner or session",
     "scheduled launch receipt does not match this day and session",
     "native scheduled tab or original launch prompt is unverified",
     "paper code is outside the pinned daily skill release",

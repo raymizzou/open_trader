@@ -418,7 +418,7 @@ def apply_observation(state, args, payload, slot, observed):
         state.pop("active", None)
         return empty | {"status": "login_security", "notice": LOGIN_NOTICE}
     if args.action == "board":
-        if state.get("active"):
+        if state.get("active") and state["active"].get("launch") == args.launch:
             return empty | {"status": "board_already_observed"}
         return board_observation(state, args, payload, observed)
     return members_observation(state, args, payload, observed)

@@ -31,8 +31,10 @@ from .paper_risk import (
 )
 from .paper_store import (
     DANGER_AUTHORIZATIONS,
+    day_replacement_blocker,
     exit_receipt,
     has_danger_authorizations,
+    prior_owner_matches,
     project_holdings,
     project_verified_holdings,
     save_exit_receipt,
@@ -180,7 +182,8 @@ class PaperEntry:
             else:
                 skipped.append(candidate_gap(row, "missed_open"))
         with transaction(self.database) as store:
-            previous = self.latest_plan(store)
+            superseded = self.supersedable_prior_plan(store)
+            previous = superseded[0] if superseded else self.latest_plan(store)
             report_hash = facts.get("daily_evidence_hash") or fingerprint(
                 [report, facts]
             )
@@ -305,6 +308,29 @@ class PaperEntry:
                 "this report date already has a different scheduled owner or session"
             )
         return plan
+
+    def supersedable_prior_plan(self, store):
+        prior_owners = self.session.get("prior_owners")
+        if self.session.get("kind") != "scheduled" or not prior_owners:
+            return None
+        day = self.session["date"]
+        row = store.execute(
+            "SELECT plans.id, plans.body, plans.created FROM current_plan "
+            "JOIN plans ON current_plan.id = plans.id "
+            "WHERE current_plan.report_day = ?",
+            (day,),
+        ).fetchone()
+        if row is None or day_replacement_blocker(store, day) is not None:
+            return None
+        plan = json.loads(row["body"])
+        if (
+            not plan_identity_matches(plan, row["id"], day)
+            or (plan["owner"], plan["session"])
+            == (self.session["owner"], self.session["id"])
+            or not prior_owner_matches(self.session, plan)
+        ):
+            return None
+        return plan, instant(row["created"])
 
     def size_candidates(self, store, rows, skipped, now):
         if not rows:
@@ -1317,6 +1343,8 @@ class PaperEntry:
         ):
             raise ValueError("daily display evidence binding does not match")
         if plan is None:
+            if self.supersedable_prior_plan(store) is not None:
+                return None
             plan = self.latest_plan(store)
         if plan is None:
             return None

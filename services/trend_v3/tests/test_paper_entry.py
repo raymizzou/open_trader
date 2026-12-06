@@ -10591,3 +10591,393 @@ def test_replaced_display_plan_rejects_corrupt_identity(tmp_path, monkeypatch, f
     save_current(plan_for(info_v2), "v02-plan", later)
     with pytest.raises(ValueError, match=binding_error):
         verified_display(root, info, manifest=manifest)
+
+
+@pytest.mark.parametrize("blocker", [
+    None, "foreign_owner", "foreign_session", "actionable", "approvals",
+    "replies", "decisions", "active", "unknown",
+])
+def test_replaced_tab_supersedes_empty_plan_without_weakening_guards(
+    tmp_path, monkeypatch, capsys, blocker,
+):
+    from trend_v3.kelly_paper_source import read_execution
+    from trend_v3.paper_store import transaction
+
+    data, _ = report("ABC")
+    add_verified_empty_board_seats(data)
+    root, live, _ = daily_files(tmp_path, data)
+    old_session = "00000000-0000-0000-0000-000000000003"
+    old_owner = "prior-tab"
+    prior = {
+        "launch": "a" * 32, "tab": old_owner, "terminal": "t0",
+        "session": old_session, "replaced_at": PREOPEN.isoformat(),
+    }
+    if blocker == "foreign_owner":
+        prior["tab"] = "unrelated-tab"
+    if blocker == "foreign_session":
+        prior["session"] = "00000000-0000-0000-0000-000000000002"
+    launch_path = (
+        tmp_path / ".config/trend-animals/daily-state" / f"{DAY}.launch.json"
+    )
+    launch = json.loads(launch_path.read_bytes())
+    private_input(
+        launch_path.parent, launch_path.name, launch | {"prior_launches": [prior]},
+    )
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    database.parent.mkdir(mode=0o700)
+    plan = {
+        "date": DAY, "owner": old_owner, "session": old_session,
+        "lines": [{"item": "old"}] if blocker == "actionable" else [],
+        "report_hash": "b" * 64, "revision": 1, "report_version": "v01",
+    }
+    plan.update(id="old-empty-plan", content_hash=paper_entry.fingerprint(plan))
+    with transaction(database) as store:
+        store.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?)",
+            (plan["id"], DAY, paper_entry.encode(plan), PREOPEN.isoformat()),
+        )
+        store.execute("INSERT INTO current_plan VALUES (?, ?)", (DAY, plan["id"]))
+        if blocker == "approvals":
+            store.execute(
+                "INSERT INTO approvals VALUES (?, 'old', 1, ?)",
+                (plan["id"], PREOPEN.isoformat()),
+            )
+        elif blocker == "replies":
+            store.execute(
+                "INSERT INTO replies VALUES ('event', ?, '{}')", (plan["id"],),
+            )
+        elif blocker == "decisions":
+            store.execute(
+                "INSERT INTO decisions VALUES (?, 'old', 'denied', 'fixture')",
+                (plan["id"],),
+            )
+        elif blocker in ("active", "unknown"):
+            store.execute(
+                "INSERT INTO attempts (token, economic_key, plan, item, quantity, "
+                "number, state) VALUES ('attempt', 'key', ?, 'old', 1, 1, ?)",
+                (plan["id"], blocker),
+            )
+
+    sdk = PlanningOpenD()
+    if blocker:
+        for command in ("status", "plan"):
+            with pytest.raises(SystemExit) as stopped:
+                run_daily_plan(
+                    tmp_path, sdk, PREOPEN, live, monkeypatch, command=(command,),
+                )
+            assert stopped.value.code == 2
+            assert (
+                "this report date already has a different scheduled owner or session"
+                in capsys.readouterr().err
+            )
+    else:
+        assert run_daily_plan(
+            tmp_path, sdk, PREOPEN, live, monkeypatch, command=("status",),
+        ) == 0
+        assert json.loads(capsys.readouterr().out) is None
+        assert run_daily_plan(tmp_path, sdk, PREOPEN, live, monkeypatch) == 0
+        planned = json.loads(capsys.readouterr().out)
+        assert planned["report_version"] == "v02"
+        assert planned["id"] != plan["id"]
+    assert sdk.writes == []
+    with read_execution(database) as (store, _schemas):
+        assert json.loads(store.execute(
+            "SELECT body FROM plans WHERE id = ?", (plan["id"],),
+        ).fetchone()[0]) == plan
+        current_id = store.execute(
+            "SELECT id FROM current_plan WHERE report_day = ?", (DAY,),
+        ).fetchone()[0]
+        if blocker:
+            assert current_id == plan["id"]
+        else:
+            assert current_id == planned["id"]
+            current = json.loads(store.execute(
+                "SELECT body FROM plans WHERE id = ?", (current_id,),
+            ).fetchone()[0])
+            assert (current["owner"], current["session"]) == (
+                "official-tab", NATIVE_SESSION,
+            )
+
+
+def test_intraday_upgrade_verifies_v1_and_formal_rerun_publishes_v2(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    home = tmp_path.resolve()
+    host = delivery_host
+    root, live, boundary = versioned_setup(home, host, monkeypatch)
+    sync = sys.modules["daily_sync"]
+    paper = sys.modules["daily_paper"]
+    state = home / ".config/trend-animals/daily-state"
+    evidence = root / "reports/_evidence" / DAY
+    reader = root / "reports" / f"{DAY}.html"
+    first_edition = evidence / "v01"
+    (evidence / "v02").rename(first_edition)
+    old_release = "1" * 40
+    old_info = json.loads((first_edition / "report-verification.json").read_bytes())
+    old_info.update(revision="v01", source={"commit": old_release})
+    private_input(first_edition, "report-verification.json", old_info)
+    private_input(
+        evidence, "latest-revision.json", {"report_date": DAY, "revision": "v01"},
+    )
+    stamp = PREOPEN.timestamp()
+    with monkeypatch.context() as old:
+        for module in (host, sync, paper):
+            old.setattr(module, "PIN", old_release)
+        first = host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp, manual_only=True)
+    v1 = boundary.cloud / f"{DAY}.html"
+    assert first["uploaded"] is True and first["release"] == old_release
+    bytes_v1, inode_v1 = v1.read_bytes(), v1.stat().st_ino
+    monkeypatch.setattr(sync.time, "time", lambda: stamp + 2)
+
+    ordinary = host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 1)
+    assert ordinary["uploaded"] is True and ordinary["release"] == old_release
+    assert sync.sync_report(home, DAY, "v01", None, NATIVE_LAUNCH)["uploaded"] is True
+    assert (v1.read_bytes(), v1.stat().st_ino) == (bytes_v1, inode_v1)
+    assert {path.name for path in boundary.cloud.iterdir()} == {v1.name}
+
+    new_launch = "4" * 32
+    launch_path = state / f"{DAY}.launch.json"
+    old_launch = json.loads(launch_path.read_bytes())
+    new_argv = [*old_launch["argv"][:-1],
+                old_launch["argv"][-1].replace(NATIVE_LAUNCH, new_launch)]
+    live["argv"] = new_argv
+    live["labels"]["herdr.tab"] = boundary.tab = "replacement-tab"
+    (transcript,) = (home / ".codex/sessions").glob("*.jsonl")
+    transcript.write_bytes(transcript.read_bytes().replace(
+        NATIVE_LAUNCH.encode(), new_launch.encode(),
+    ))
+    private_input(state, launch_path.name, old_launch | {
+        "launch": new_launch, "tab": boundary.tab, "argv": new_argv,
+        "prior_launches": [{
+            "launch": NATIVE_LAUNCH, "tab": old_launch["tab"], "terminal": "t1",
+            "session": None, "replaced_at": PREOPEN.isoformat(),
+        }],
+    })
+    history_path = state / f"{DAY}.deliveries.json"
+    history = json.loads(history_path.read_bytes())
+    history["entries"][0].setdefault("launch", NATIVE_LAUNCH)
+    private_input(state, history_path.name, history | {
+        "launch": new_launch, "prior_launches": [NATIVE_LAUNCH],
+    })
+    after_replacement = host.host_sync_once(home, DAY, new_launch, stamp + 2)
+    assert after_replacement["uploaded"] is True
+    assert after_replacement["launch"] == NATIVE_LAUNCH
+    assert sync.sync_report(home, DAY, "v01", None, new_launch)["path"] == str(v1)
+    assert sync.receipt_destination(home, DAY, new_launch, after_replacement) == v1
+    assert not boundary.wakes
+    assert (v1.read_bytes(), v1.stat().st_ino) == (bytes_v1, inode_v1)
+
+    # Changes to either the old frozen release binding or its reader bytes fail.
+    good_reader = reader.read_bytes()
+    reader.write_bytes(b"tampered old reader")
+    assert not sync.sync_report(home, DAY, "v01", None, new_launch)["uploaded"]
+    reader.write_bytes(good_reader)
+    private_input(first_edition, "report-verification.json", old_info | {
+        "source": {"commit": RELEASE},
+    })
+    assert not sync.sync_report(home, DAY, "v01", None, new_launch)["uploaded"]
+    private_input(first_edition, "report-verification.json", old_info)
+
+    next_body = (
+        b'<html>V2<section id="simulation"><h2>paper</h2>'
+        b'<p>pending paper display</p></section></html>'
+    )
+    followup_planning_edition(root, "v01", "v02", next_body, PREOPEN)
+    next_edition = evidence / "v02"
+    next_info = json.loads((next_edition / "report-verification.json").read_bytes())
+    private_input(next_edition, "report-verification.json", next_info | {
+        "source": {"commit": old_release},
+    })
+    with pytest.raises(ValueError):
+        host.host_sync_once(home, DAY, new_launch, stamp + 2)
+    v2 = boundary.cloud / f"{DAY}-v2.html"
+    assert not v2.exists()
+    private_input(next_edition, "report-verification.json", next_info)
+    private_input(state, f"{DAY}.upload.json", after_replacement)
+    assert not sync.sync_report(home, DAY, "v02", None, new_launch)["uploaded"]
+    with pytest.raises(ValueError):
+        sync.receipt_destination(home, DAY, new_launch, after_replacement)
+
+    next_receipt = host.host_sync_once(home, DAY, new_launch, stamp + 2)
+    assert (next_receipt["release"], next_receipt["launch"]) == (RELEASE, new_launch)
+    assert next_receipt["uploaded"] is True and next_receipt["path"] == str(v2)
+    initial_v2 = v2.read_bytes()
+    sdk = PlanningOpenD()
+    with monkeypatch.context() as tab:
+        assert run_daily_plan(home, sdk, PREOPEN, live, tab) == 0
+    capsys.readouterr()
+    record_test_holdings(
+        home, sdk, live, monkeypatch, "v02", "0.025", PREOPEN + timedelta(seconds=1),
+    )
+    capsys.readouterr()
+    refreshed = host.host_sync_once(home, DAY, new_launch, stamp + 2)
+    assert refreshed["path"] == str(v2) and refreshed["uploaded"] is True
+    assert v2.read_bytes() != initial_v2 and b"0.025 BTC" in v2.read_bytes()
+    assert sync.sync_report(home, DAY, "v02", None, new_launch)["path"] == str(v2)
+    assert (v1.read_bytes(), v1.stat().st_ino) == (bytes_v1, inode_v1)
+    assert {path.name for path in boundary.cloud.iterdir()} == {v1.name, v2.name}
+
+
+@pytest.mark.parametrize("outcome", ["sent", "not_sent", "unknown"])
+def test_handoff_backoff_cap_and_one_time_blocked_reminder(
+    tmp_path, monkeypatch, capsys, delivery_host, outcome,
+):
+    home = tmp_path.resolve()
+    host = delivery_host
+    root, live, boundary = versioned_setup(home, host, monkeypatch)
+    state = home / ".config/trend-animals/daily-state"
+    notice_path = state / f"{DAY}.paper-handoff.json"
+    sends_path = state / f"{DAY}.paper-handoff-sends.json"
+    stamp = PREOPEN.timestamp()
+    attempts = []
+    clock = SimpleNamespace(offset=0)
+    system_process = subprocess.run
+
+    def send_process(argv, **kwargs):
+        if "send" in argv and argv[-1].startswith("Trend V3 host delivery "):
+            attempts.append(clock.offset)
+            if outcome == "not_sent":
+                raise FileNotFoundError(argv[0])
+            if outcome == "unknown":
+                raise subprocess.TimeoutExpired(argv, 8)
+        return system_process(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", send_process)
+
+    def scan(offset, *, busy=False):
+        clock.offset = offset
+        live["status"]["state"] = "working" if busy else "done"
+        assert host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + offset)["uploaded"]
+        return json.loads(notice_path.read_bytes())
+
+    assert scan(0, busy=True)["status"] == "pending"
+    assert attempts == []
+    assert scan(0)["request_outcome"] == outcome
+    for offset in (60, 120, 240, 419, 420, 539):
+        notice = scan(offset)
+        assert notice["status"] == "requested"
+
+    if outcome == "sent":
+        assert attempts == [0, 120, 420]
+        assert scan(540, busy=True)["status"] == "requested"
+        assert len(boundary.wakes) == 3
+        notice = scan(540)
+        assert notice["status"] == "blocked"
+        assert notice["blocked_reason"] == "undisplayed_after_max_attempts"
+        assert notice["sent_attempts"] == 3 and notice["alert_outcome"] == "sent"
+        assert len(boundary.wakes) == 4
+        reminder = boundary.wakes[-1]
+        assert re.search(r"[\u4e00-\u9fff]", reminder)
+        assert "Trend V3 host delivery" not in reminder
+        assert "scheduled-danger" not in reminder
+        send = json.loads(sends_path.read_bytes())[f"{notice['token']}:execution"]
+        for key in (
+            "sent_attempts", "unsent_attempts", "blocked_reason", "blocked_at",
+            "alert_outcome", "alert_requested_at",
+        ):
+            assert send[key] == notice[key]
+        monkeypatch.setattr(
+            paper_cli, "utc_now", lambda: PREOPEN + timedelta(seconds=540),
+        )
+        scope = {"date": DAY, "launch": NATIVE_LAUNCH, "id": NATIVE_SESSION}
+        info = json.loads((
+            root / "reports/_evidence" / DAY / "v02/report-verification.json"
+        ).read_bytes())
+        with pytest.raises(ValueError, match="matching host planning notice"):
+            paper_cli.verify_host_handoff(
+                home, scope, info, notice["token"], fresh=True, execution=True,
+            )
+        notice_path.unlink()
+        recovered = scan(900)
+        assert recovered["status"] == "blocked" and recovered["sent_attempts"] == 3
+        assert scan(1500)["status"] == "blocked"
+        assert attempts == [0, 120, 420] and len(boundary.wakes) == 4
+
+        sdk = PlanningOpenD()
+        later = PREOPEN + timedelta(seconds=1501)
+        with monkeypatch.context() as tab:
+            assert run_daily_plan(home, sdk, later, live, tab) == 0
+        plan = json.loads(capsys.readouterr().out)
+        tab_record(home, "assistant", plan["display"], later, phase="final_answer")
+        assert scan(1502)["status"] == "displayed"
+        assert len(boundary.wakes) == 4
+        versioned_edition(root, revision="v03")
+        fresh = scan(1503, busy=True)
+        assert fresh["status"] == "pending" and fresh["token"] != notice["token"]
+        assert scan(1503)["status"] == "requested"
+        assert len(boundary.wakes) == 5
+    elif outcome == "not_sent":
+        for offset in (540, 900, 1019):
+            assert scan(offset)["status"] == "requested"
+        scan(1020)
+        notice = scan(1500)
+        assert attempts == [0, 120, 420, 1020]
+        assert notice["status"] == "blocked" and notice["unsent_attempts"] == 4
+        assert notice["blocked_reason"] == "send_unavailable_after_max_attempts"
+        assert boundary.wakes == []
+    else:
+        for offset in (540, 900, 1500):
+            assert scan(offset)["request_outcome"] == "unknown"
+        assert attempts == [0] and boundary.wakes == []
+
+
+@pytest.mark.parametrize("prior_owner", [False, True])
+def test_handoff_immediately_blocks_unrecoverable_plan_owner_conflict(
+    tmp_path, monkeypatch, delivery_host, prior_owner,
+):
+    from trend_v3.paper_store import transaction
+
+    home = tmp_path.resolve()
+    host = delivery_host
+    root, _, boundary = versioned_setup(home, host, monkeypatch)
+    state = home / ".config/trend-animals/daily-state"
+    old_session = "00000000-0000-0000-0000-000000000003"
+    if prior_owner:
+        launch_path = state / f"{DAY}.launch.json"
+        launch = json.loads(launch_path.read_bytes())
+        private_input(state, launch_path.name, launch | {
+            "prior_launches": [{
+                "launch": "9" * 32, "tab": "old-tab", "terminal": "t0",
+                "session": old_session, "replaced_at": PREOPEN.isoformat(),
+            }],
+        })
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    database.parent.mkdir(mode=0o700)
+    plan = {
+        "date": DAY, "owner": "old-tab", "session": old_session,
+        "report_version": "v01", "report_hash": "a" * 64,
+        "lines": [{"item": "unapproved-item"}] if prior_owner else [],
+    }
+    plan.update(id="old-plan", content_hash=paper_entry.fingerprint(plan))
+    with transaction(database) as store:
+        store.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?)",
+            (plan["id"], DAY, paper_entry.encode(plan), PREOPEN.isoformat()),
+        )
+        store.execute("INSERT INTO current_plan VALUES (?, ?)", (DAY, plan["id"]))
+
+    stamp = PREOPEN.timestamp()
+    uploaded = host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp)
+    assert uploaded["uploaded"] is True
+    path = state / f"{DAY}.paper-handoff.json"
+    blocked = json.loads(path.read_bytes())
+    assert blocked["status"] == "blocked"
+    assert blocked["blocked_reason"] == "plan_owner_conflict"
+    assert blocked["request_outcome"] == "not_sent"
+    assert blocked["sent_attempts"] == blocked["unsent_attempts"] == 0
+    [reminder] = boundary.wakes
+    assert re.search(r"[\u4e00-\u9fff]", reminder)
+    assert "Trend V3 host delivery" not in reminder
+    assert "scheduled-danger" not in reminder
+    path.unlink()
+    host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 300)
+    assert json.loads(path.read_bytes()) == blocked and boundary.wakes == [reminder]
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: PREOPEN + timedelta(seconds=300))
+    scope = {"date": DAY, "launch": NATIVE_LAUNCH, "id": NATIVE_SESSION}
+    info = json.loads((
+        root / "reports/_evidence" / DAY / "v02/report-verification.json"
+    ).read_bytes())
+    with pytest.raises(ValueError, match="matching host planning notice"):
+        paper_cli.verify_host_handoff(
+            home, scope, info, blocked["token"], fresh=True, execution=True,
+        )

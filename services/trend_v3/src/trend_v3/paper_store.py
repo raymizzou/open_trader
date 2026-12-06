@@ -6,6 +6,7 @@ import sqlite3
 import stat
 from contextlib import closing, contextmanager
 from hashlib import sha256
+from pathlib import Path
 
 from .paper_authority import require_private_dir, strict_json
 from .paper_evidence import decimal, instant, text
@@ -76,21 +77,131 @@ def has_danger_authorizations(store):
 
 
 
-def handoff_plan(path, scope, verification):
-    """Read the currently saved plan only when the owner and evidence still match."""
+@contextmanager
+def readonly_store(path):
     try:
         info = path.lstat()
     except FileNotFoundError:
-        return None, None
+        yield None
+        return
     require_private_dir(path.parent)
     if (
         path.resolve() != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
         or info.st_uid != os.geteuid() or info.st_mode & 0o077
     ):
         raise PermissionError("paper state must be owned by the caller and private")
-    with closing(
-        sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)
-    ) as database:
+    database = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)
+    try:
+        database.execute("BEGIN")
+        yield database
+    finally:
+        database.close()
+
+
+def day_replacement_blocker(source, report_day):
+    """Reject replacement when any saved plan for the day has trading state."""
+    from .paper_entry import plan_identity_matches
+
+    if isinstance(source, Path):
+        with readonly_store(source) as database:
+            return day_replacement_blocker(database, report_day) if database else None
+    tables = {
+        row[0] for row in source.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table'"
+        )
+    }
+    if "plans" not in tables:
+        return None
+    actionable = False
+    for plan_id, raw in source.execute(
+        "SELECT id, body FROM plans WHERE report_day = ?", (report_day,),
+    ):
+        try:
+            plan = strict_json(raw)
+            if (
+                not isinstance(plan, dict)
+                or not plan_identity_matches(plan, plan_id, report_day)
+                or not isinstance(plan.get("lines"), list)
+            ):
+                return "corrupt_paper_plan"
+        except (TypeError, ValueError):
+            return "corrupt_paper_plan"
+        actionable = actionable or bool(plan["lines"])
+    if actionable:
+        return "actionable_paper_plan_exists"
+
+    for table, reason in (
+        ("danger_authorizations", "danger_authorizations_exist"),
+        ("retries", "paper_dispatches_exist"),
+        ("attempt_dispatches", "paper_dispatches_exist"),
+        ("attempts", "paper_attempts_exist"),
+        ("approvals", "paper_approvals_exist"),
+        ("replies", "paper_replies_exist"),
+        ("decisions", "paper_decisions_exist"),
+    ):
+        if table not in tables:
+            continue
+        if table in ("danger_authorizations", "retries", "attempt_dispatches"):
+            if "attempts" not in tables:
+                if source.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                    return reason
+                continue
+            relation = f"{table} JOIN attempts ON {table}.token = attempts.token"
+            plan_ref = "attempts.plan"
+        else:
+            relation = table
+            plan_ref = f"{table}.plan"
+        if source.execute(
+            f"SELECT 1 FROM {relation} JOIN plans ON {plan_ref} = plans.id "
+            "WHERE plans.report_day = ? LIMIT 1", (report_day,),
+        ).fetchone():
+            return reason
+    return None
+
+
+def prior_owner_matches(scope, plan):
+    return any(
+        tab == plan["owner"] and session in (None, plan["session"])
+        for tab, session in scope.get("prior_owners", ())
+    )
+
+
+def handoff_plan_conflict(path, scope):
+    """Detect a current plan whose slot cannot safely pass to this tab."""
+    from .paper_entry import plan_identity_matches
+
+    with readonly_store(path) as database:
+        if database is None or database.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='current_plan'"
+        ).fetchone() is None:
+            return None
+        row = database.execute(
+            "SELECT current_plan.id, plans.body FROM current_plan "
+            "LEFT JOIN plans ON plans.id = current_plan.id "
+            "WHERE current_plan.report_day = ?", (scope["date"],),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            plan = strict_json(row[1])
+            if not isinstance(plan, dict) or not plan_identity_matches(
+                plan, row[0], scope["date"],
+            ):
+                return "corrupt_paper_plan"
+            if (plan["owner"], plan["session"]) == (scope["owner"], scope["id"]):
+                return None
+            if prior_owner_matches(scope, plan):
+                return day_replacement_blocker(database, scope["date"])
+        except (KeyError, TypeError, ValueError):
+            return "corrupt_paper_plan"
+        return "plan_owner_conflict"
+
+
+def handoff_plan(path, scope, verification):
+    """Read the currently saved plan only when the owner and evidence still match."""
+    with readonly_store(path) as database:
+        if database is None:
+            return None, None
         row = database.execute(
             "SELECT body, created FROM plans "
             "JOIN current_plan ON plans.id = current_plan.id "
