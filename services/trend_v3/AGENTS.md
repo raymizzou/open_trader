@@ -259,13 +259,16 @@ Defer switch or rollback until original-tab work, uploads, and manual delivery
 acknowledgments bound to the release have settled. Keep the private backup
 directory from the switch receipt. Rollback requires a manifest that identifies
 the current installed transition, including host files the switch left untouched.
-Use `--sync-host`
-when installing changed host scripts and add `--with-lifecycle` only for the
-audited lifecycle update. For an approved schedule change, use
-`--sync-host --with-schedule --reload-launchd`. Rollback can use
-`--reload-launchd` when the backup includes the prior plist and the schedule
-must be restored. See the [host instructions](host/README.md). Release actions
-must not send real notices, place orders, or backfill missed hourly slots.
+Use `--sync-host` when installing changed host scripts. Add
+`--with-lifecycle` only for the audited lifecycle update. A change to the
+launchd plist requires `--reload-launchd` for switch and rollback. For an
+approved switch that changes the schedule, use
+`--sync-host --with-schedule --reload-launchd`. Switch verifies the loaded
+job before replacing files. If rollback restored the prior files but the job
+is unloaded or still matches the candidate schedule, retry that backup with
+`--reload-launchd`. See the [host instructions](host/README.md).
+Release actions must not send real notices, place orders, or backfill missed
+hourly slots.
 
 Prune keeps the active snapshot and the two most recent prior snapshots by
 default. It also retains snapshots referenced by the SOP, active-window
