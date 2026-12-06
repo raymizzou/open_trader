@@ -79,6 +79,42 @@ def test_complete_visual_board_includes_zero_and_needs_no_api(tmp_path):
     assert acquisition["board_version"] == EDITION
 
 
+def test_reconciled_header_count_closes_without_api_and_rejects_unproven_mismatch(
+    tmp_path,
+):
+    proof = visual_proof() | {"header_count": 3}
+    removed = {"removed_count": 1, "removed_evidence": "screens/removed.png"}
+    tail = {
+        "tail_reconciled": True, "reconciliation_evidence": "screens/overlap-tail.png",
+    }
+    for reconciliation in (removed, tail):
+        result, receipt = closeout(tmp_path, proof | reconciliation)
+        assert result.returncode == 0, result.stderr
+        saved = json.loads(receipt.read_bytes())
+        assert saved["collection"] == "complete"
+        acquisition = saved["acquisition"]
+        assert acquisition["visual_status"] == "complete"
+        assert acquisition["method"] == "visual"
+        assert acquisition["board_api_calls"] == 0
+        assert acquisition["rows"] == proof["rows"]
+
+    for invalid in (
+        {"removed_count": 1},
+        removed | {"removed_count": True},
+        removed | {"removed_count": -1},
+        removed | {"removed_count": 2},
+        {"tail_reconciled": True},
+        tail | {"tail_seen": False},
+        tail | {"tail_evidence": ""},
+        tail | {"rows": [visual_row("Class A", 0), visual_row("Class B", None)]},
+        tail | {"rows": [visual_row("Class A", 0), visual_row("Class A", 80)]},
+        tail | {"rows": []},
+    ):
+        result, receipt = closeout(tmp_path, proof | invalid)
+        assert result.returncode == 1, invalid
+        assert json.loads(receipt.read_bytes())["collection"] == "workflow_failed"
+
+
 def test_unattempted_fresh_board_records_workflow_failure(tmp_path):
     proof = visual_proof() | {
         "attempted": False,

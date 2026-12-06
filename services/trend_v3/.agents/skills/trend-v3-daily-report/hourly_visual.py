@@ -11,12 +11,18 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from collection import (
+    MEMBER_IDENTITY,
+    archive_visual_observation,
     board_text,
+    count_reconciled,
+    reconciliation_fields,
     save,
     state_lock,
     strength_value,
     valid_date,
     validate_targets,
+    visual_board_row,
+    visual_member_record,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
@@ -79,9 +85,7 @@ def full_board_rows(board):
     rows = board.get("rows")
     if (
         isinstance(rows, list) and rows
-        and type(board.get("header_count")) is int
-        and board["header_count"] == len(rows)
-        and board.get("tail_seen") is True and board_text(board.get("tail_evidence"))
+        and count_reconciled(board, board.get("header_count"), len(rows))
         and all(
             isinstance(row, dict) and board_text(row.get("name"))
             and row["name"] == row["name"].strip()
@@ -89,6 +93,11 @@ def full_board_rows(board):
         )
         and len({row["name"] for row in rows}) == len(rows)
     ):
+        if (board.get("removed_count") or board.get("tail_reconciled")) and any(
+            row.get("strength") is not None and strength_value(row["strength"]) is None
+            for row in rows
+        ):
+            return []
         return rows
     return []
 
@@ -116,6 +125,45 @@ def applicable_class(board, row, report_day, observed):
         return target is not None and valid_date(row.get("row_date")) == target
     except (AttributeError, TypeError, ValueError):
         return False
+
+
+def archive_board(args, board, observed, result):
+    page_day = instant(result["page_timestamp"]).date().isoformat()
+    raw_rows = board.get("rows")
+    if not isinstance(raw_rows, list):
+        return
+    names = [row.get("name") for row in raw_rows if isinstance(row, dict)]
+    rows = []
+    for row in raw_rows:
+        if not visual_board_row(row, page_day) or names.count(row["name"]) != 1:
+            continue
+        rows.append({
+            key: row[key] for key in (
+                "name", "strength", "row_date", "source", "market",
+                "indicator", "version",
+            ) if key in row
+        } | {"applicable": row["name"] in result["publishable_classes"]})
+    if rows:
+        page_evidence = next(
+            board[key] for key in ("page_evidence", "head_evidence", "source")
+            if board_text(board.get(key))
+        )
+        archive_visual_observation(args, "board_observations", observed, {
+            **{key: board[key] for key in (
+                "app", "page", "group", "head_evidence", "source",
+            ) if key in board},
+            "header_count": board.get("header_count"),
+            "tail_seen": board.get("tail_seen"),
+            "tail_evidence": board.get("tail_evidence"),
+            **reconciliation_fields(board),
+            "page_timestamp": result["page_timestamp"],
+            "page_timestamp_display": board.get("page_timestamp"),
+            "board_version": board.get("board_version", result["page_timestamp"]),
+            "page_update": result["page_update"],
+            "page_evidence": page_evidence,
+            "complete": result["status"] != "partial" and len(rows) == len(raw_rows),
+            "rows": rows,
+        })
 
 
 def board_observation(state, args, board, observed):
@@ -218,51 +266,45 @@ def board_observation(state, args, board, observed):
     }
 
 
-IDENTITY = ("market", "instrument_type", "instrument_id")
 FIELDS = ("temperature", "strength", "signals")
 
 
-def verified_members(proof, row_date):
+def verified_members(proof, row_date, observed_date=None):
+    if observed_date is None:
+        observed = instant(proof.get("observed_at"))
+        observed_date = observed.date().isoformat() if observed else None
     members = proof.get("members")
     if (
-        not isinstance(members, list) or proof.get("page") != "class_components"
+        not valid_date(observed_date)
+        or not isinstance(members, list) or proof.get("page") != "class_components"
         or not board_text(proof.get("source"))
     ):
-        return {}, False
-    facts = {}
-    conflicting = set()
+        return {}, {}, False
+    facts, stale_facts = {}, {}
+    seen, conflicting = set(), set()
     for row in members:
         if not (
             isinstance(row, dict)
-            and all(board_text(row.get(field)) for field in (*IDENTITY, "source"))
-            and row.get("data_date") == row_date
-            and type(row.get("removed")) is bool
+            and all(board_text(row.get(field)) for field in MEMBER_IDENTITY)
         ):
             continue
-        identity = tuple(row[field] for field in IDENTITY)
-        if identity in facts:
+        identity = tuple(row[field] for field in MEMBER_IDENTITY)
+        if identity in seen:
             conflicting.add(identity)
-        if row["removed"]:
-            facts[identity] = {"removed": True}
+        seen.add(identity)
+        record = visual_member_record(row, observed_date)
+        if record is None:
             continue
-        strength = strength_value(row.get("strength"))
-        signals = row.get("signals")
-        if (
-            board_text(row.get("temperature")) and strength is not None
-            and isinstance(signals, list)
-            and all(board_text(signal) for signal in signals)
-        ):
-            facts[identity] = {
-                "temperature": row["temperature"], "strength": strength,
-                "signals": sorted(set(signals)), "removed": False,
-            }
-    facts = {key: fact for key, fact in facts.items() if key not in conflicting}
-    complete = (
-        type(proof.get("member_count")) is int
-        and proof["member_count"] == len(facts) == len(members)
-        and proof.get("tail_seen") is True and board_text(proof.get("tail_evidence"))
+        destination = facts if record["data_date"] == row_date else stale_facts
+        destination[identity] = record
+    for identity in conflicting:
+        facts.pop(identity, None)
+        stale_facts.pop(identity, None)
+    scanned_count = len(facts) + len(stale_facts)
+    complete = not conflicting and scanned_count == len(members) and count_reconciled(
+        proof, proof.get("member_count"), scanned_count, allow_zero_visible=True,
     )
-    return facts, complete
+    return facts, stale_facts, complete
 
 
 def daily_boards(state_path, day, before):
@@ -322,14 +364,22 @@ def prior_members(args, name, candidate, observed):
             if at and instant(board["observed_at"]) <= at < observed:
                 matching.append((at, verified_members(proof, dates[0])))
     if not matching:
-        return {}, False
+        return {}, {}, False
     return max(matching, key=lambda item: item[0])[1]
 
 
-def member_changes(current, complete, previous, previous_complete):
+def member_changes(
+    current, complete, previous, previous_complete, *,
+    current_stale=None, previous_stale=None,
+):
+    current_stale = current_stale or {}
+    previous_stale = previous_stale or {}
     changes = []
     for identity, actual in current.items():
         old = previous.get(identity)
+        stale = previous_stale.get(identity)
+        if old is None and stale and not stale["removed"]:
+            old = stale
         row = {"instrument_id": identity[-1], "kind": "current"}
         if actual["removed"]:
             row["kind"] = "removed"
@@ -348,6 +398,7 @@ def member_changes(current, complete, previous, previous_complete):
             {"instrument_id": identity[-1], "kind": "removed"}
             for identity, fact in previous.items()
             if identity not in current and not fact["removed"]
+            and current_stale.get(identity, {"removed": True})["removed"]
         )
     return changes
 
@@ -373,17 +424,49 @@ def members_observation(state, args, payload, observed):
         )
     ):
         return {"status": "version_unverified", "complete": False}
-    facts, complete = verified_members(payload, candidate["row_date"])
-    previous, previous_complete = prior_members(args, name, candidate, observed)
+    facts, stale_facts, complete = verified_members(
+        payload, candidate["row_date"], observed.date().isoformat(),
+    )
+    previous, previous_stale, previous_complete = prior_members(
+        args, name, candidate, observed,
+    )
+    members = [
+        dict(zip(MEMBER_IDENTITY, identity), **fact) for identity, fact in facts.items()
+    ]
+    stale_members = [
+        dict(
+            zip(MEMBER_IDENTITY, identity), status="stale_date", applicable=False,
+            **fact,
+        )
+        for identity, fact in sorted(stale_facts.items())
+    ]
+    if members or stale_members or complete:
+        archive_visual_observation(args, "member_observations", observed, {
+            **{key: payload.get(key) for key in (
+                "source", "member_count", "tail_seen", "tail_evidence", "class_version",
+            )},
+            **reconciliation_fields(payload),
+            "group": name,
+            "row_date": candidate["row_date"],
+            "page_timestamp": active["page_timestamp"],
+            "page_timestamp_display": payload.get("page_timestamp"),
+            "version_key": candidate["version"],
+            "complete": complete,
+            "members": members,
+            "stale_members": stale_members,
+        })
     if complete:
         state["completed"][name] = candidate["version"]
         del active["candidates"][name]
     return {
         "status": "complete" if complete else "partial", "complete": complete,
-        "changes": member_changes(facts, complete, previous, previous_complete),
-        "members": [
-            dict(zip(IDENTITY, identity), data_date=candidate["row_date"], **fact)
-            for identity, fact in facts.items()
+        "changes": member_changes(
+            facts, complete, previous, previous_complete,
+            current_stale=stale_facts, previous_stale=previous_stale,
+        ),
+        "members": [{k: v for k, v in row.items() if k != "source"} for row in members],
+        "stale_members": [
+            {k: v for k, v in row.items() if k != "source"} for row in stale_members
         ],
     }
 
@@ -420,7 +503,10 @@ def apply_observation(state, args, payload, slot, observed):
     if args.action == "board":
         if state.get("active"):
             return empty | {"status": "board_already_observed"}
-        return board_observation(state, args, payload, observed)
+        result = board_observation(state, args, payload, observed)
+        if result["status"] in {"baseline", "current", "partial"}:
+            archive_board(args, payload, observed, result)
+        return result
     return members_observation(state, args, payload, observed)
 
 

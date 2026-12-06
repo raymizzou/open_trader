@@ -272,7 +272,7 @@ def host(tmp_path, monkeypatch):
 
     return SimpleNamespace(
         tick=tick, native_tick=native_tick, root=root, config=config, actions=actions,
-        skill=skill, closeout=closeout, diagnostics=diagnostics,
+        skill=skill, closeout=closeout, diagnostics=diagnostics, run=offline,
     )
 
 
@@ -470,8 +470,15 @@ def test_hourly_board_version_triggers_scoped_member_check_without_history(host)
     assert host.skill("members", membership(
         "黄金", "2026-12-02T11:02:00", [member("GLD")], class_version="different",
     ))["status"] == "version_unverified"
-    assert host.skill("members", membership(
+    stale = host.skill("members", membership(
         "黄金", "2026-12-02T11:02:00", [member("GLD", data_date="2026-11-30")],
+    ))
+    assert stale["complete"] is True
+    assert stale["members"] == []
+    assert stale["stale_members"][0]["instrument_id"] == "GLD"
+    assert stale["stale_members"][0]["status"] == "stale_date"
+    assert host.skill("members", membership(
+        "日元", "2026-12-02T11:03:00", [member("FXY", data_date="2026-12-03")],
     ))["complete"] is False
     sent = len(host.actions.events)
     host.tick("2026-12-02T11:00:10")
@@ -480,7 +487,7 @@ def test_hourly_board_version_triggers_scoped_member_check_without_history(host)
     host.tick("2026-12-02T12:00:00")
     observed["observed_at"] = "2026-12-02T12:01:00+08:00"
     observed["rows"][1]["indicator"] = "green"
-    assert host.skill("board", observed)["candidates"] == ["油", "黄金", "日元"]
+    assert host.skill("board", observed)["candidates"] == ["油", "日元"]
     host.tick("2026-12-02T13:00:00")
     observed["observed_at"] = "2026-12-02T13:01:00+08:00"
     observed["page_timestamp"] = "2026-12-02T09:30:00+08:00"
@@ -495,6 +502,322 @@ def test_hourly_board_version_triggers_scoped_member_check_without_history(host)
     observed["tail_seen"] = False
     assert host.skill("board", observed)["status"] == "partial"
     assert len(list(host.root.rglob("*hourly*.json"))) == 1
+
+
+def test_stale_date_member_completes_scan_without_hourly_loop_or_current_signal(host):
+    host.tick("2026-12-01T08:00:00")
+    host.closeout("2026-12-01", board(
+        "2026-12-01T15:14:00", "2026-12-01T09:30+08:00",
+        [group("黄金", data_date="2026-11-30")],
+    ) | {
+        "page_evidence": "fixture/screen",
+        "hourly_comparison_members": [membership(
+            "黄金", "2026-12-01T15:15:00", [member("HOLIDAY", data_date="2026-11-30")],
+        )],
+    })
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-02T11:00:00")
+    payload = board(
+        "2026-12-02T11:01:00", "2026-12-02T10:30+08:00",
+        [group("黄金", version="v01")],
+    )
+    assert host.skill("board", payload)["candidates"] == ["黄金"]
+    current = [member(f"ETF{i}") for i in range(9)]
+    holiday = member("HOLIDAY", data_date="2026-11-30", signals=["温转热"])
+    result = host.skill("members", membership(
+        "黄金", "2026-12-02T11:02:00", [*current, holiday],
+    ))
+    assert result["status"] == "complete"
+    assert result["complete"] is True
+    assert len(result["members"]) == 9
+    assert all(row["instrument_id"] != "HOLIDAY" for row in result["members"])
+    assert all(row["instrument_id"] != "HOLIDAY" for row in result["changes"])
+    assert result["stale_members"] == [{
+        "market": "US", "instrument_type": "ETF", "instrument_id": "HOLIDAY",
+        "data_date": "2026-11-30", "status": "stale_date", "applicable": False,
+        "removed": False, "temperature": "温", "strength": "83", "signals": ["温转热"],
+    }]
+    state = host.root / "reports/_evidence/.hourly-visual.json"
+    assert json.loads(state.read_bytes())["completed"]["黄金"] == ["class", "v01"]
+
+    host.tick("2026-12-02T12:00:00")
+    payload["observed_at"] = "2026-12-02T12:01:00+08:00"
+    assert host.skill("board", payload)["candidates"] == []
+    host.tick("2026-12-02T13:00:00")
+    payload["observed_at"] = "2026-12-02T13:01:00+08:00"
+    payload["rows"][0]["version"] = "v02"
+    assert host.skill("board", payload)["candidates"] == ["黄金"]
+    for rows, tail in (
+        ([member("FUTURE", data_date="2026-12-03")], {}),
+        ([current[0], current[0] | {"data_date": "2026-11-30"}], {}),
+        (current, {"tail_seen": False}),
+        (current, {"tail_evidence": ""}),
+    ):
+        partial = host.skill("members", membership(
+            "黄金", "2026-12-02T13:02:00", rows, **tail,
+        ))
+        assert partial["status"] == "partial"
+        assert partial["complete"] is False
+
+
+def test_board_and_members_reconcile_removed_or_tail_count_differences(host):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T09:30+08:00",
+        [group("美元"), group("黄金")],
+    ))
+    removed = {"removed_count": 1, "removed_evidence": "fixture/removed-row.png"}
+    tail = {
+        "tail_reconciled": True, "reconciliation_evidence": "fixture/overlap-tail.png",
+    }
+    for hour, proof, duplicate in (
+        (0, {}, False),
+        (1, {"removed_count": 1}, False),
+        (2, {"tail_reconciled": True}, False),
+        (3, tail | {"tail_seen": False}, False),
+        (4, tail | {"tail_evidence": ""}, False),
+        (5, tail, True),
+    ):
+        slot = f"2026-12-02T{hour:02d}"
+        host.tick(slot + ":00:00")
+        result = host.skill("board", board(
+            slot + ":01:00", "2026-12-02T00:00+08:00",
+            [group("美元"), group("美元" if duplicate else "黄金")],
+        ) | {"header_count": 3} | proof)
+        assert result["status"] == "partial"
+        assert result["candidates"] == []
+
+    for hour, proof in ((6, removed), (7, tail)):
+        slot = f"2026-12-02T{hour:02d}"
+        host.tick(slot + ":00:00")
+        result = host.skill("board", board(
+            slot + ":01:00", slot + ":00+08:00", [group("美元"), group("黄金")],
+        ) | {"header_count": 3} | proof)
+        assert result["status"] == "current"
+        assert result["candidates"] == ["美元", "黄金"]
+
+    for name, proof in (
+        ("美元", {
+            "removed_count": 1, "removed_evidence": "fixture/member-removed.png",
+        }),
+        ("黄金", {
+            "tail_reconciled": True,
+            "reconciliation_evidence": "fixture/member-overlap.png",
+        }),
+    ):
+        members = membership(
+            name, "2026-12-02T07:02:00", [member("A"), member("B")], member_count=3,
+        )
+        for incomplete in ({"removed_count": 1}, {"tail_reconciled": True},
+                           proof | {"tail_seen": False}):
+            assert host.skill("members", members | incomplete)["complete"] is False
+        assert host.skill("members", members | proof)["complete"] is True
+
+
+def export_visual_pool(host, pool, cutoff, *, day="2026-12-02", launch=None, extra=()):
+    if launch is None:
+        receipt = host.config / "daily-state/2026-12-02.launch.json"
+        launch = json.loads(receipt.read_bytes())["launch"]
+    script = SERVICE / ".agents/skills/trend-v3-daily-report/collection.py"
+    return host.run([
+        sys.executable, str(script), "export-visual-evidence", str(pool),
+        "--day", day, "--launch", launch, "--cutoff", cutoff,
+        "--launched-at", "2026-12-01T16:00:00+08:00", *extra,
+    ], capture_output=True, text=True, timeout=10)
+
+
+def test_incremental_visual_pool_survives_login_stop_for_cutoff_export(host, tmp_path):
+    host.tick("2026-12-01T16:00:00")
+    # Use a closed baseline with its own class to establish the page watermark.
+    assert host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("基线")],
+    ))["status"] == "baseline"
+    host.tick("2026-12-01T21:00:00")
+    rows = [group("大类A", version="a1"), group("大类B", version="b1")]
+    assert host.skill("board", board(
+        "2026-12-01T21:01:00", "2026-12-01T20:30+08:00", rows,
+    ))["candidates"] == ["大类A", "大类B"]
+    assert host.skill("members", membership(
+        "大类A", "2026-12-01T21:02:00", [member("AAA")],
+    ))["complete"] is True
+    host.tick("2026-12-01T22:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T22:01:00", "2026-12-01T20:30+08:00", rows,
+    ))["candidates"] == ["大类B"]
+    assert host.skill("members", membership(
+        "大类B", "2026-12-01T22:02:00", [member("BBB")],
+    ))["complete"] is True
+    host.tick("2026-12-02T01:00:00")
+    assert host.skill("board", {
+        "observed_at": "2026-12-02T01:01:00+08:00", "blocker": "login_security",
+        "source": "fixture/login",
+    })["status"] == "login_security"
+
+    pool = host.root / "reports/_evidence/2026-12-02/visual-evidence-pool.json"
+    assert pool.is_file()
+    assert len(list(host.root.rglob("*hourly*.json"))) == 1
+    cutoff = "2026-12-02T08:30:00+08:00"
+    result = export_visual_pool(host, pool, cutoff)
+    assert result.returncode == 0, result.stderr
+    exported = json.loads(result.stdout)
+    assert exported["board_api_calls"] == 0
+    assert exported["board"]["complete"] is True
+    rows = {row["name"]: row for row in exported["board"]["rows"]}
+    for name, code, at in (
+        ("大类A", "AAA", "2026-12-01T21:02:00+08:00"),
+        ("大类B", "BBB", "2026-12-01T22:02:00+08:00"),
+    ):
+        assert rows[name]["first_observed_at"] == "2026-12-01T21:01:00+08:00"
+        scan = exported["classes"][name]
+        assert scan["observed_at"] == at
+        assert [row["instrument_id"] for row in scan["members"]] == [code]
+
+    acquisition = exported["board_acquisition"]
+    skill = SERVICE / ".agents/skills/trend-v3-daily-report"
+    context = tmp_path / "context.json"
+    context.write_text(json.dumps({"mode": "fresh", "completed_at": cutoff}))
+    proof = tmp_path / "board.json"
+    proof.write_text(json.dumps(acquisition))
+    receipt = tmp_path / "completion.json"
+    result = host.run([
+        sys.executable, str(skill / "collection.py"), "closeout", str(context),
+        "--proof", str(proof), "--day", "2026-12-02", "--launch", exported["launch"],
+        "--launched-at", "2026-12-01T16:00:00+08:00", "--state", str(receipt),
+    ], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    closed = json.loads(receipt.read_bytes())
+    assert closed["collection"] == "complete"
+    assert closed["acquisition"]["board_api_calls"] == 0
+
+    projection = tmp_path / "reader-projection.json"
+    projection.write_text(json.dumps({
+        "date": "2026-12-02", "board_date": "2026-12-01", "cutoff": cutoff,
+        "board_version": acquisition["board_version"], "selection_mode": "threshold-v1",
+        "collection": {"parent_board": {
+            "state": "verified", "complete": True,
+            "source": acquisition["page_evidence"],
+            "data_date": "2026-12-01",
+            "version": acquisition["board_version"],
+            "observed_at": acquisition["observed_at"],
+            "row_count": len(acquisition["rows"]), "groups": acquisition["rows"],
+        }},
+        "short": [],
+        "long": [
+            {
+                "name": name, "seat": seat, "board_strength": rows[name]["strength"],
+                "data_date": scan["row_date"],
+                "direct": [
+                    {"code": row["instrument_id"], "name": row["instrument_id"],
+                     "trend": row["temperature"], "direct_verified": True, **row}
+                    for row in scan["members"]
+                ],
+                "coverage": {
+                    "state": "complete",
+                    "instrument_ids": [row["instrument_id"] for row in scan["members"]],
+                },
+            }
+            for seat, (name, scan) in enumerate(exported["classes"].items(), 1)
+        ],
+    }))
+    result = host.run([
+        sys.executable, str(skill / "collection.py"), "assess", str(projection),
+    ], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    pending = json.loads(result.stdout)["pending"]
+    assert "完整独立母榜待核" not in pending
+    assert all("成分及查询覆盖待核" not in reason for reason in pending)
+    html = tmp_path / "report.html"
+    result = host.run([
+        sys.executable, str(skill / "render_report.py"), str(projection), str(html),
+    ], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert all(name in html.read_text() for name in ("大类A", "大类B"))
+
+
+def test_incremental_visual_pool_enforces_cutoff_day_launch_and_tamper_guards(
+    host, tmp_path,
+):
+    host.tick("2026-12-01T16:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("基线")],
+    ))["status"] == "baseline"
+    evening_rows = [
+        group("大类A", strength=82, version="a1"), group("大类B", version="b1"),
+    ]
+    for hour, name, code in ((21, "大类A", "AAA"), (22, "大类B", "BBB")):
+        slot = f"2026-12-01T{hour}:"
+        host.tick(slot + "00:00")
+        assert name in host.skill("board", board(
+            slot + "01:00", "2026-12-01T20:30+08:00", evening_rows,
+        ))["candidates"]
+        assert host.skill("members", membership(
+            name, slot + "02:00", [member(code, strength=80)],
+        ))["complete"] is True
+
+    latest = board(
+        "2026-12-02T10:01:00", "2026-12-02T09:30+08:00",
+        [group("大类A", strength=91, version="a2"), evening_rows[1]],
+    )
+    host.tick("2026-12-02T10:00:00")
+    assert host.skill("board", latest)["candidates"] == ["大类A"]
+    assert host.skill("members", membership(
+        "大类A", "2026-12-02T10:02:00", [member("AAA", strength=92)],
+    ))["complete"] is True
+
+    pool = host.root / "reports/_evidence/2026-12-02/visual-evidence-pool.json"
+    morning = "2026-12-02T08:30:00+08:00"
+    later = "2026-12-02T11:00:00+08:00"
+    earlier = "2026-12-01T21:30:00+08:00"
+    for cutoff, board_strength, member_strength, version, at, has_b in (
+        (morning, 82, "80", "a1", "2026-12-01T21:02:00+08:00", True),
+        (later, 91, "92", "a2", "2026-12-02T10:02:00+08:00", True),
+        (earlier, 82, "80", "a1", "2026-12-01T21:02:00+08:00", False),
+    ):
+        result = export_visual_pool(host, pool, cutoff)
+        assert result.returncode == 0, result.stderr
+        exported = json.loads(result.stdout)
+        rows = {row["name"]: row for row in exported["board"]["rows"]}
+        assert rows["大类A"]["strength"] == board_strength
+        expected_board_at = {
+            morning: "2026-12-01T22:01:00+08:00",
+            later: "2026-12-02T10:01:00+08:00",
+            earlier: "2026-12-01T21:01:00+08:00",
+        }[cutoff]
+        assert rows["大类A"]["observed_at"] == expected_board_at
+        classes = exported["classes"]
+        assert set(classes) == ({"大类A", "大类B"} if has_b else {"大类A"})
+        assert classes["大类A"]["observed_at"] == at
+        assert classes["大类A"]["class_version"] == version
+        assert classes["大类A"]["first_observed_at"] == "2026-12-01T21:02:00+08:00"
+        assert classes["大类A"]["members"][0]["strength"] == member_strength
+        if has_b:
+            assert classes["大类B"]["observed_at"] == "2026-12-01T22:02:00+08:00"
+
+    assert export_visual_pool(
+        host, pool, "2026-12-03T08:30:00+08:00", day="2026-12-03",
+        extra=("--launched-at", "2026-12-02T16:00:00+08:00"),
+    ).returncode != 0
+    assert export_visual_pool(host, pool, morning, launch="b" * 32).returncode != 0
+    original = pool.read_bytes()
+    tampered = tmp_path / "tampered-pool.json"
+    for field, invalid in (
+        ("launch", "b" * 32),
+        ("observed_at", "2026-12-02T16:00:00+08:00"),
+        ("rows", [latest["rows"][0] | {"strength": 150, "applicable": True}]),
+    ):
+        contents = json.loads(original)
+        contents["board_observations"][-1][field] = invalid
+        tampered.write_text(json.dumps(contents))
+        result = export_visual_pool(host, tampered, morning)
+        assert result.returncode != 0, f"accepted tampered {field}"
+
+    different_launch = json.loads(original) | {"launch": "b" * 32}
+    encoded = json.dumps(different_launch).encode()
+    pool.write_bytes(encoded)
+    host.tick("2026-12-02T12:00:00")
+    host.skill("board", latest | {"observed_at": "2026-12-02T12:01:00+08:00"},
+               expected_error="pool identity or schema mismatch")
+    assert pool.read_bytes() == encoded
 
 
 def test_hourly_member_collection_respects_class_strength_boundaries(host):
