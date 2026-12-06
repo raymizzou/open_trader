@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from collection import (
     MEMBER_IDENTITY,
+    applicable_class,
     archive_visual_observation,
     board_text,
     count_reconciled,
@@ -20,9 +21,12 @@ from collection import (
     state_lock,
     strength_value,
     valid_date,
-    validate_targets,
+    validate_hourly_state_path,
     visual_board_row,
+    visual_candidate_strength,
     visual_member_record,
+    visual_report_day,
+    visual_report_window,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
@@ -93,38 +97,18 @@ def full_board_rows(board):
         )
         and len({row["name"] for row in rows}) == len(rows)
     ):
-        if (board.get("removed_count") or board.get("tail_reconciled")) and any(
-            row.get("strength") is not None and strength_value(row["strength"]) is None
+        reconciled = (
+            board.get("removed_count") or board.get("tail_reconciled") is True
+            or board.get("header_count") != len(rows)
+        )
+        if reconciled and not all(
+            strength_value(row.get("strength")) is not None
+            and valid_date(row.get("row_date")) and board_text(row.get("source"))
             for row in rows
         ):
             return []
         return rows
     return []
-
-
-def applicable_class(board, row, report_day, observed):
-    """Use the original-day verified calendar for this row's proven market.
-
-    Page clocks, green dots and newer child quotes cannot supply a parent day.
-    Observation-only legacy payloads remain readable but authorize no actions.
-    """
-    market = row.get("market")
-    scope = board.get("applicability")
-    if not board_text(market) or not isinstance(scope, dict):
-        return False
-    try:
-        target = scope.get("targets", {}).get(market)
-        proof = scope.get("target_evidence", {}).get(market)
-        validate_targets(report_day, {
-            "targets": {market: target}, "target_evidence": {market: proof},
-        }, require_proof=(market,))
-        if isinstance(proof, dict) and "observed_at" in proof:
-            at = instant(proof["observed_at"])
-            if at is None or at > observed:
-                return False
-        return target is not None and valid_date(row.get("row_date")) == target
-    except (AttributeError, TypeError, ValueError):
-        return False
 
 
 def archive_board(args, board, observed, result):
@@ -144,13 +128,14 @@ def archive_board(args, board, observed, result):
             ) if key in row
         } | {"applicable": row["name"] in result["publishable_classes"]})
     if rows:
+        version = board.get("board_version")
         page_evidence = next(
             board[key] for key in ("page_evidence", "head_evidence", "source")
             if board_text(board.get(key))
         )
         archive_visual_observation(args, "board_observations", observed, {
             **{key: board[key] for key in (
-                "app", "page", "group", "head_evidence", "source",
+                "app", "page", "group", "head_evidence", "source", "applicability",
             ) if key in board},
             "header_count": board.get("header_count"),
             "tail_seen": board.get("tail_seen"),
@@ -158,7 +143,7 @@ def archive_board(args, board, observed, result):
             **reconciliation_fields(board),
             "page_timestamp": result["page_timestamp"],
             "page_timestamp_display": board.get("page_timestamp"),
-            "board_version": board.get("board_version", result["page_timestamp"]),
+            "board_version": result["page_timestamp"] if version is None else version,
             "page_update": result["page_update"],
             "page_evidence": page_evidence,
             "complete": result["status"] != "partial" and len(rows) == len(raw_rows),
@@ -243,12 +228,10 @@ def board_observation(state, args, board, observed):
         # An opaque class version and the page clock belong to distinct domains.
         key = ["class", version] if version is not None else ["page", current]
         completed = state["completed"].get(name)
-        strength = strength_value(row.get("strength"))
         if (
             state["advanced"]
             and applicable
-            and strength is not None
-            and (Decimal(strength) >= 80 or Decimal(strength) < 20)
+            and visual_candidate_strength(row.get("strength"))
             and update == "updated"
             and board_text(row.get("source"))
             and (version is None or version != previous_class)
@@ -274,10 +257,12 @@ def verified_members(proof, row_date, observed_date=None):
         observed = instant(proof.get("observed_at"))
         observed_date = observed.date().isoformat() if observed else None
     members = proof.get("members")
+    recorded_complete = proof.get("complete")
     if (
         not valid_date(observed_date)
         or not isinstance(members, list) or proof.get("page") != "class_components"
         or not board_text(proof.get("source"))
+        or (recorded_complete is not None and type(recorded_complete) is not bool)
     ):
         return {}, {}, False
     facts, stale_facts = {}, {}
@@ -301,8 +286,12 @@ def verified_members(proof, row_date, observed_date=None):
         facts.pop(identity, None)
         stale_facts.pop(identity, None)
     scanned_count = len(facts) + len(stale_facts)
-    complete = not conflicting and scanned_count == len(members) and count_reconciled(
-        proof, proof.get("member_count"), scanned_count, allow_zero_visible=True,
+    complete = (
+        recorded_complete is not False and not conflicting
+        and scanned_count == len(members)
+        and count_reconciled(
+            proof, proof.get("member_count"), scanned_count, allow_zero_visible=True,
+        )
     )
     return facts, stale_facts, complete
 
@@ -523,20 +512,21 @@ def main():
     try:
         if slot is None:
             raise ValueError("visual observation needs a timezone-aware slot")
-        report_day = slot.date() + timedelta(days=int(slot.hour >= 16))
         if (
             slot.minute or slot.second or slot.microsecond
-            or report_day.isoformat() != args.day
+            or visual_report_day(slot) != args.day
             or not re.fullmatch(r"[0-9a-f]{32}", args.launch)
         ):
             raise ValueError("invalid original report day, slot or launch")
         home = Path.home()
         root = home / ".local/share/trend-animals"
+        receipt = scheduled_launch(home, root, args.day)
         if (
             args.state != root / "reports/_evidence/.hourly-visual.json"
-            or scheduled_launch(home, root, args.day)["launch"] != args.launch
+            or receipt["launch"] != args.launch
         ):
             raise ValueError("host launch receipt does not match this hourly command")
+        validate_hourly_state_path(args.state)
         if args.action == "status":
             state = read_json(args.state) if args.state.exists() else {}
             print(json.dumps({
@@ -549,6 +539,13 @@ def main():
         observed = instant(payload.get("observed_at"))
         if not (observed and slot <= observed < slot + timedelta(hours=1)):
             raise ValueError("visual evidence is outside its slot")
+        start, end = visual_report_window(args.day)
+        created = datetime.fromtimestamp(receipt["created_ms"] / 1000, TAIPEI)
+        args.launched_at = None
+        if start <= created < end:
+            if observed < created:
+                raise ValueError("visual observation predates host launch")
+            args.launched_at = created.isoformat()
         if args.state.resolve() == args.input.resolve():
             raise ValueError("visual input and state paths must differ")
         args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -556,7 +553,7 @@ def main():
             state = read_json(args.state) if args.state.exists() else {}
             result = apply_observation(state, args, payload, slot, observed)
             save(args.state, state)
-    except (OSError, ValueError, TypeError, AttributeError) as error:
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError) as error:
         print(f"Hourly visual evidence rejected: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False))

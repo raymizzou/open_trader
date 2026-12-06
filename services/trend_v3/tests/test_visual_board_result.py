@@ -115,6 +115,15 @@ def test_reconciled_header_count_closes_without_api_and_rejects_unproven_mismatc
         assert json.loads(receipt.read_bytes())["collection"] == "workflow_failed"
 
 
+def test_closeout_tail_reconciliation_requires_its_own_evidence(tmp_path):
+    result, receipt = closeout(tmp_path, visual_proof() | {
+        "header_count": 90, "tail_reconciled": True,
+        "removed_evidence": "screens/removed.png",
+    })
+    assert result.returncode == 1
+    assert json.loads(receipt.read_bytes())["collection"] == "workflow_failed"
+
+
 def test_unattempted_fresh_board_records_workflow_failure(tmp_path):
     proof = visual_proof() | {
         "attempted": False,
@@ -227,6 +236,35 @@ def test_fallback_fills_only_proven_gaps(tmp_path):
         saved = json.loads(receipt.read_bytes())
         assert saved["collection"] != "complete"
         assert saved["acquisition"]["rows"] == [visual_row("Class A", 0)]
+
+
+def test_verified_fallback_can_fill_a_recorded_gap_omitted_from_visual_rows(tmp_path):
+    gap = {"name": "Class B", "row_date": BOARD_DAY, "field": "strength"}
+    proof = visual_proof() | {
+        "rows": [visual_row("Class A", 0)],
+        "coverage": "partial",
+        "gaps": [gap],
+        "board_api_calls": 1,
+        "fallback": {
+            "state": "verified", "source": "private/official-board-response.json",
+            "authorization": "private/confirmed-free", "group": "金融资产",
+            "version": EDITION, "observed_at": "2025-01-02T08:29:00+08:00",
+            "rows": [gap | {"strength": "82.70"}],
+        },
+    }
+    result, receipt = closeout(tmp_path, proof)
+    assert result.returncode == 0, result.stderr
+    saved = json.loads(receipt.read_bytes())
+    assert saved["collection"] == "complete"
+    assert saved["acquisition"]["method"] == "visual_api"
+    assert saved["acquisition"]["board_api_calls"] == 1
+    assert saved["acquisition"]["rows"] == visual_proof()["rows"]
+
+    result, receipt = closeout(tmp_path, proof | {"gaps": []})
+    assert result.returncode == 0, result.stderr
+    saved = json.loads(receipt.read_bytes())
+    assert saved["collection"] == "partial"
+    assert saved["acquisition"]["rows"] == [visual_row("Class A", 0)]
 
 
 def test_invalid_complete_claim_cannot_close_fresh_run(tmp_path):

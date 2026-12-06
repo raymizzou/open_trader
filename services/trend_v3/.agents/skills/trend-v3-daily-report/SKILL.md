@@ -88,7 +88,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 3. 只下钻程序返回的 `candidates`。门槛为同一母榜行分数 ≥80 或 <20，零分有效。先核实页面时刻前移或同版仍待核，再核实本类可用的独立版次及当日绿点。页头绿点不代表该类更新。黄点留待本版后续小时。首次没有可比时刻时只建立基准。同版已完整扫描的类不重读，范围残缺则保持待核。
 4. 逐一对每个候选提交 `members <输入文件>`。核实是同版的该类成分页，记 `page: "class_components"`、`group`、当前画面的 `source`、实际 `observed_at`、同本轮的 `page_timestamp` 与可核实时的 `page_time_iso`，有独立类版次时填实际 `class_version`。记实际 `member_count`、`tail_seen`、`tail_evidence`，逐行填 `instrument_id`、`market`、`instrument_type`、实际 `data_date`、`temperature`、`strength`、完整 `signals` 和可核实的 `removed` 布尔值、该行 `source`。只有确认无信号才写空数组。扫描完整性按组首、组尾及所有已核实的可见行判断。数据日有效且不晚于观察日的行均计入扫描，父类数据日相同的行进入 `members`，其他行进入 `stale_members`，标 `status: "stale_date"` 和 `applicable: false`。当期信号和开仓核验只用适用成分。身份冲突、未来日期、字段缺项或范围未核实均保留待核。只在前后范围都完整或有独立逐行明确标记时判新增／移出，仍可见的陈旧行不会因日期差异被判移出。
 
-   母榜和成分页均须核实组首和组尾。标题或成员计数含已移出行时，填 `removed_count` 和 `removed_evidence`。其他已确认的固定计数差异填 `tail_reconciled: true` 和 `reconciliation_evidence`，注明差异来源及现场证据。无法证明差异时按部分覆盖处理。
+   母榜和成分页均须核实组首和组尾。标题或成员计数含已移出行时，填 `removed_count` 和 `removed_evidence`。其他已确认的固定计数差异填 `tail_reconciled: true` 和专门的 `reconciliation_evidence`，注明差异来源及现场证据。当移出计数不足以独立对账时，移出截图不能代替组尾对账证据。对账的母榜须逐行核实强度、数据日及来源。无法证明差异或有缺项时按部分覆盖处理。
 5. `publishable_classes` 仅表示本轮有独立来源、已核实归属、匹配实证市场目标日和数值的母榜行，独立于用于避免重复下钻的 `candidates` 和页面版次前移。它不替代正式发布中的身份、适用市场日历、字段日期和证据校验；页头或个股更新不能证明父类更新。首次已有适用事实就发布，只有时刻标签而无可刊事实时留待下一轮。进入成稿时，方向区也显示同版冻结母榜已核实的陈旧或日期待核类，见「固定渲染入口」。
 
    依「读取、修订与同步」通过同版私有 SOP 的 `generate.py publish-report` 正常入口发布完整 HTML。每一版独立暂存完整输入，重新绑定仍有效的旧原件和本轮新增、更正或撤回原件。报告日不变，版截至为本轮实际时刻，逐项保留真实观察时刻，页面更新时间另记。前版须在报告日锁内核实；重复观察、仅观察时刻／截至变化或重启沿用当前版，不预占新文件。撤回、适用性或事实实质变化才出下一版。旧版和旧文件保留，晚到旧轮不得覆盖新版。中断先对账冻结版、发布意图及主机回执，仅恢复该版未完成交付。
@@ -117,7 +117,9 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
   --output "$evidence_dir/visual-evidence-export.json"
 ```
 
-`--cutoff` 接受报告日窗口内任意带时区的真实截至，包括整点和如 `08:30+08:00` 的时刻。命令零 API 调用，保留所取证据的实际观察时刻，只纳入截至时已观察到且属于原启动的记录。若导出含 `board_acquisition`，按该对象形成私有母榜回执；兼容的 `hourly_comparison_members` 保留在其中。正式投影还须核实进入本版的原件、行日期与市场日历。较早截至的已交付版本保留原样。
+`--launched-at` 必须使用可信主机回执中的实际启动时刻。`--cutoff` 接受报告日窗口内任意带时区的真实截至，包括整点和如 `08:30+08:00` 的时刻。命令零 API 调用，保留各行实际观察时刻，只纳入截至时已观察到且属于原启动和对应整点窗口的记录。每份成分观察须有同小时、同版次且已证实适用的母榜行。
+
+若导出含 `board_acquisition`，用该对象形成私有母榜回执。它保留一次母榜扫描的原行、来源和时间，兼容的 `hourly_comparison_members` 随附。最近一轮母榜读到部分行时，`board.partial_rows` 保留上次完整扫描后新读到的行。不同日期或版次的成分在新扫描完成前可见于 `prior_version_members`；当期成分只使用本版的适用成员。正式投影还须核实进入本版的原件、行日期与市场日历。较早截至的已交付版本保留原样。
 
 普通整点启动本轮有新采集、实际阻断或已授权补缺证据时，准备私有 `closeout-context.json`，填 `mode: "fresh"`、`completed_at`、原会话 UUID（`session`）和已核实的文件、复查及上传信息。执行：
 
