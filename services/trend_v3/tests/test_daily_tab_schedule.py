@@ -43,9 +43,10 @@ def host(tmp_path, monkeypatch):
         on_lsof=lambda _: None,
         on_close=lambda: None, before_close=lambda: None, close_payloads=[],
         on_tab_mutation=lambda _: None,
-        terminal_states={}, terminal_keep={}, on_kill=lambda _: None, core_mutations=[],
+        terminal_states={}, terminal_keep={}, on_keep=lambda _: None,
+        on_kill=lambda _: None, core_mutations=[],
         on_write=lambda _: None,
-        terminal_errors={},
+        terminal_errors={}, on_get=lambda _: None,
     )
 
     def write_private(path, value):
@@ -165,6 +166,7 @@ def host(tmp_path, monkeypatch):
                 )
             elif args[0] == "get":
                 terminal = args[1]
+                actions.on_get(terminal)
                 if terminal in actions.terminal_errors:
                     code, error = actions.terminal_errors[terminal]
                     raise subprocess.CalledProcessError(code, argv, stderr=error)
@@ -192,6 +194,7 @@ def host(tmp_path, monkeypatch):
                 assert args[2:] == ["--off", "--json"]
                 actions.core_mutations.append(("keep", args[1]))
                 actions.terminal_keep[args[1]] = False
+                actions.on_keep(args[1])
             elif args[0] == "kill":
                 assert args[2:] == ["--json"]
                 actions.core_mutations.append(("kill", args[1]))
@@ -1669,7 +1672,10 @@ def test_replace_tab_verifies_all_sop_release_bindings(
 
 @pytest.mark.parametrize(
     "denial",
-    ["duplicate_tab", "handoff", "active_tab", "plan", "lock", "public_owner_lock"],
+    [
+        "duplicate_tab", "handoff", "active_tab", "plan", "lock",
+        "public_owner_lock", "readonly_owner_lock",
+    ],
 )
 def test_replace_tab_denied_preflight_creates_no_files(host, replacement, denial):
     from trend_v3.paper_entry import fingerprint
@@ -1701,11 +1707,12 @@ def test_replace_tab_denied_preflight_creates_no_files(host, replacement, denial
             host.write_private(host.state / f"{replacement.day}.paper-handoff.json", {
                 "launch": replacement.launch["launch"], "request_outcome": "unknown",
             })
-        elif denial == "public_owner_lock":
+        elif denial in ("public_owner_lock", "readonly_owner_lock"):
             paper.mkdir(mode=0o700)
             lock_path = paper / f"day-owner-{replacement.day}.lock"
-            lock_path.touch(mode=0o644)
-            lock_path.chmod(0o644)
+            mode = 0o644 if denial == "public_owner_lock" else 0o400
+            lock_path.touch()
+            lock_path.chmod(mode)
             for name in ("hourly.lock", f"{replacement.day}.sync.lock"):
                 (host.state / name).unlink(missing_ok=True)
         elif denial == "lock":
@@ -1757,6 +1764,30 @@ def test_replace_tab_persists_outgoing_pid_across_resume(host, replacement):
     assert host.actions.core_mutations == [("keep", "t1"), ("kill", "t1")]
 
 
+def test_replace_tab_retains_old_terminal_if_replacement_disappears_during_keep(
+    host, replacement,
+):
+    set_prelock_release(host, replacement)
+    old_tab = host.actions.tabs[0]
+
+    def lose_replacement(terminal):
+        assert terminal == "t1"
+        assert host.actions.tabs.pop()["id"] == "tab-t2"
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    host.actions.on_keep = lose_replacement
+    host.actions.on_kill = kill
+    with pytest.raises(host.launcher.DispatchError, match="replacement Codex session"):
+        host.launcher.replace_tab(host.home, host.root, replacement.day, replacement.at)
+    assert host.actions.core_mutations == [("keep", "t1")]
+    assert host.actions.tabs == [old_tab]
+    assert host.actions.terminal_states.get("t1", "live") == "live"
+    assert json.loads(replacement.launch_path.read_bytes()) == replacement.launch
+
+
 @pytest.mark.parametrize(("command", "blocks"), [
     ("less /repo/services/trend_v3/src/trend_v3/paper_cli.py", False),
     ("python3 -m trend_v3.paper_cli plan", True),
@@ -1767,6 +1798,13 @@ def test_replace_tab_persists_outgoing_pid_across_resume(host, replacement):
         True,
     ),
     ("python3 -c 'import trend_v3.paper_cli' paper_cli.py", False),
+    ("python3 -um trend_v3.paper_cli plan", True),
+    ("python3 -Bm trend_v3.paper_cli plan", True),
+    ("python3 -Bumtrend_v3.paper_cli plan", True),
+    ("python3 -uWignore -Bm trend_v3.paper_cli plan", True),
+    ("python3 -BX dev -uW ignore -um trend_v3.paper_cli plan", True),
+    ("""python3 -Bc 'print("paper_cli.py")'""", False),
+    ("python3 --unknown -m trend_v3.paper_cli plan", True),
 ])
 def test_replace_tab_distinguishes_paper_cli_invocations(
     host, replacement, command, blocks,
@@ -1893,6 +1931,40 @@ def test_replacement_hourly_resume_respects_delivery_disposition(
     assert len(host.actions.tabs) == 1
 
 
+def test_replacement_hourly_slot_expires_while_waiting_for_readiness(
+    host, replacement, monkeypatch,
+):
+    at = datetime.fromisoformat(f"{replacement.day}T10:59:59+08:00")
+    intent_path = host.state / f"{replacement.day}.replace-intent.json"
+    clock = SimpleNamespace(seconds=0)
+    polls = []
+    dispositions = []
+
+    def observe(terminal):
+        current = json.loads(replacement.launch_path.read_bytes())
+        if terminal == "t2" and current["terminal"] == "t2":
+            host.actions.status = "working" if clock.seconds == 0 else "done"
+            polls.append(host.actions.status)
+
+    def advance(_):
+        clock.seconds += 3
+
+    monkeypatch.setattr(host.launcher, "time", SimpleNamespace(
+        monotonic=lambda: clock.seconds, sleep=advance,
+    ))
+    host.actions.on_get = observe
+    host.actions.before_close = lambda: dispositions.append(
+        json.loads(intent_path.read_bytes())["hourly_sent"],
+    )
+    result = host.launcher.replace_tab(host.home, host.root, replacement.day, at)
+    assert polls[:2] == ["working", "done"]
+    assert host.actions.send_args == []
+    assert dispositions == ["skipped_expired"]
+    assert "opening hour elapsed" in result
+    assert [tab["id"] for tab in host.actions.tabs] == ["tab-t2"]
+    assert not intent_path.exists()
+
+
 @pytest.mark.parametrize(
     "outcome", ["rename_not_executed", "prepared", "renaming", "renamed", "creating"],
 )
@@ -1941,3 +2013,81 @@ def test_replace_tab_recovers_only_known_opening_stages(host, replacement, outco
         assert [tab["name"] for tab in host.actions.tabs] == [old_name]
         assert not intent_path.exists()
         assert host.actions.tab_mutations.count("tab.new") == 1
+
+
+@pytest.mark.parametrize("changed", ["executable", "flags", "cwd", "prompt"])
+def test_replace_tab_rejects_noncanonical_resume_command(host, replacement, changed):
+    intent_path = host.state / f"{replacement.day}.replace-intent.json"
+
+    def stop_before_rename(path):
+        if path == intent_path and path.exists():
+            raise KeyboardInterrupt
+
+    args = host.home, host.root, replacement.day, replacement.at
+    host.actions.on_write = stop_before_rename
+    with pytest.raises(KeyboardInterrupt):
+        host.launcher.replace_tab(*args)
+    host.actions.on_write = lambda _: None
+    intent = json.loads(intent_path.read_bytes())
+    assert intent["opening_stage"] == "prepared"
+    argv = intent["argv"]
+    position, value = {
+        "executable": (0, "/unexpected/other-codex"),
+        "flags": (1, "--unexpected"),
+        "cwd": (argv.index("--cd") + 1, str(host.home)),
+        "prompt": (-1, argv[-1] + " Unexpected instruction."),
+    }[changed]
+    argv[position] = value
+    host.write_private(intent_path, intent)
+    for lock in (
+        host.root / ".dispatch" / f"{replacement.launch['name']}.lock",
+        host.state / "hourly.lock",
+        host.state / f"{replacement.day}.sync.lock",
+    ):
+        lock.unlink(missing_ok=True)
+    before = {
+        path: path.read_bytes() for path in host.home.rglob("*") if path.is_file()
+    }
+    with pytest.raises(host.launcher.DispatchError, match="cannot be safely resumed"):
+        host.launcher.replace_tab(*args)
+    assert host.actions.tab_mutations == []
+    assert host.actions.core_mutations == []
+    assert {p: p.read_bytes() for p in host.home.rglob("*") if p.is_file()} == before
+
+
+def test_replace_tab_finishes_rollback_after_herdr_recovers(host, replacement):
+    intent_path = host.state / f"{replacement.day}.replace-intent.json"
+    marker = replacement.attempted
+    before = marker.read_bytes()
+    old_name = replacement.launch["name"]
+    attempted_create = False
+
+    def fail_after_initial_rename(operation):
+        nonlocal attempted_create
+        if operation == "tab.new":
+            attempted_create = True
+        if attempted_create:
+            path = str(host.home / ".local/bin/herdr-app")
+            raise FileNotFoundError(2, "herdr unavailable", path)
+
+    args = host.home, host.root, replacement.day, replacement.at
+    host.actions.on_tab_mutation = fail_after_initial_rename
+    with pytest.raises(host.launcher.HerdrNotExecuted, match="old tab rename"):
+        host.launcher.replace_tab(*args)
+    assert json.loads(intent_path.read_bytes())["opening_stage"] == "rolling_back"
+    assert marker.read_bytes() == before
+    assert not list(marker.parent.glob(f"{marker.name}.replaced-*"))
+
+    host.actions.on_tab_mutation = lambda _: None
+    assert host.launcher.replace_tab(*args) == (
+        "aborted replacement rolled back; old tab retained"
+    )
+    assert host.actions.tab_mutations.count("tab.new") == 1
+    assert not intent_path.exists()
+    assert [tab["name"] for tab in host.actions.tabs] == [old_name]
+    assert marker.read_bytes() == before
+    assert json.loads(replacement.launch_path.read_bytes()) == replacement.launch
+
+    assert host.launcher.replace_tab(*args) == "replacement active; terminal=t2"
+    assert host.actions.tab_mutations.count("tab.new") == 2
+    assert [tab["name"] for tab in host.actions.tabs] == [old_name]

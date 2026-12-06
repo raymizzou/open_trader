@@ -628,6 +628,19 @@ def check_handoff(
             def save(record):
                 save_handoff_record(path, journal_path, saved, send_key, record)
 
+            saved_entry = saved.get(send_key)
+            unresolved = {}
+            for record in (saved_entry, previous):
+                if (
+                    isinstance(record, dict)
+                    and record.get("alert_outcome") == "unknown"
+                ):
+                    unresolved = {
+                        "alert_outcome": "unknown",
+                        "alert_requested_at": record.get("alert_requested_at"),
+                    }
+                    break
+
             if conflict:
                 reason = (
                     "corrupt_paper_plan" if plan_conflict == "corrupt_paper_plan"
@@ -638,7 +651,7 @@ def check_handoff(
                     "status": "blocked", "blocked_reason": reason,
                     "blocked_at": send_at, "alert_requested_at": None,
                     "alert_outcome": "pending",
-                }
+                } | unresolved
                 save(previous)
                 blocked = True
             if blocked:
@@ -653,7 +666,7 @@ def check_handoff(
                     "alert_outcome": (
                         "pending" if reason in BLOCKED_REMINDERS else "not_sent"
                     ),
-                }
+                } | unresolved
                 save(notice)
                 alert_blocked(home, launch["terminal"], notice, send_at, save)
                 return

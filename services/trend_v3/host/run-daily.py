@@ -24,6 +24,9 @@ from daily_release import PIN, SERVICE_ROOT, SPACE_ID
 TAIPEI = ZoneInfo("Asia/Taipei")
 HERDR_BUNDLE = Path("/Applications/Herdr.app")
 HERDR_STARTUP_SECONDS = 12
+RESUME_ERROR = (
+    "interrupted replacement cannot be safely resumed; inspect tabs and state"
+)
 
 
 class DispatchError(Exception):
@@ -770,21 +773,29 @@ def is_paper_cli_command(command):
         executable = next(args, "")
     if not re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", Path(executable).name, re.I):
         return False
+    cli_hint = "trend_v3.paper_cli" in command or "paper_cli.py" in command
     for arg in args:
-        if arg.startswith("-m"):
-            return (arg[2:] or next(args, None)) == "trend_v3.paper_cli"
-        if arg.startswith("-c"):
-            return False
         if arg == "--":
             return Path(next(args, "")).name == "paper_cli.py"
-        if arg in ("-W", "-X", "--check-hash-based-pycs"):
+        if arg == "--check-hash-based-pycs":
             next(args, None)
-        elif not arg.startswith("-") or arg == "-":
+            continue
+        if not arg.startswith("-") or arg == "-":
             return Path(arg).name == "paper_cli.py"
-        elif not (
-            arg.startswith(("-W", "-X")) or re.fullmatch(r"-[bBEiIOPqRsSuvx]+", arg)
-        ):
-            return False
+        if arg.startswith("--"):
+            return cli_hint
+        for offset, flag in enumerate(arg[1:], start=2):
+            if flag in "bBdEiIOPqRsSuvx":
+                continue
+            if flag == "m":
+                return (arg[offset:] or next(args, None)) == "trend_v3.paper_cli"
+            if flag == "c":
+                return False
+            if flag in "WX":
+                if offset == len(arg):
+                    next(args, None)
+                break
+            return cli_hint
     return False
 
 
@@ -816,7 +827,7 @@ def outgoing_pids(info):
     }
 
 
-def quiesce_outgoing_terminal(home, old, info, dead_pids):
+def quiesce_outgoing_terminal(home, old, info, dead_pids, *, before_kill=None):
     hc = home / ".local/bin/hc"
     terminal = old["terminal"]
     if info.get("keep") is True:
@@ -829,6 +840,10 @@ def quiesce_outgoing_terminal(home, old, info, dead_pids):
             raise DispatchError(
                 "outgoing terminal keep could not be disabled",
             ) from None
+    if before_kill is not None:
+        fresh_info = before_kill()
+        if fresh_info is None or fresh_info.get("state") != "live":
+            return
     try:
         subprocess.run(
             [hc, "kill", terminal, "--json"], check=True,
@@ -879,19 +894,33 @@ def verify_original_before_commit(app, home, root, old, new, old_id, session):
     return info if tab is not None else None
 
 
-def deliver_replacement_hourly(home, intent_path, intent, at):
+def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
     from trend_v3.paper_authority import native_tab_matches, native_terminal
     from trend_v3.paper_evidence import instant
 
     slot = instant(intent["slot"])
-    if not slot <= at < slot + timedelta(hours=1):
+    wait_started = time.monotonic()
+    read_at = clock
+    if read_at is None and callable(at):
+        read_at = at
+
+    def skip_if_expired():
+        current = (
+            read_at().astimezone(TAIPEI) if read_at is not None else
+            at + timedelta(seconds=max(0.0, time.monotonic() - wait_started))
+        )
+        if slot <= current < slot + timedelta(hours=1):
+            return False
         intent["hourly_sent"] = "skipped_expired"
         reserve_slot(intent_path, intent)
+        return True
+
+    if skip_if_expired():
         return "skipped_expired"
 
     new = intent["new"]
     terminal = new["terminal"]
-    deadline = time.monotonic() + 10
+    deadline = wait_started + 10
     while True:
         try:
             info = native_terminal(home, terminal)
@@ -911,6 +940,8 @@ def deliver_replacement_hourly(home, intent_path, intent, at):
 
     notice = hourly_prompt(home, new["day"], new["launch"], slot)
     guards = ("--if", "idle") if status == "idle" else ()
+    if skip_if_expired():
+        return "skipped_expired"
     intent["hourly_sent"] = "unknown"
     reserve_slot(intent_path, intent)
     try:
@@ -930,7 +961,7 @@ def deliver_replacement_hourly(home, intent_path, intent, at):
     return intent["hourly_sent"] is True
 
 
-def commit_replacement(home, root, day, app, intent_path, intent, at):
+def commit_replacement(home, root, day, app, intent_path, intent, at, *, clock=None):
     from trend_v3.paper_authority import read_json, scheduled_launch
 
     state = intent_path.parent
@@ -967,16 +998,24 @@ def commit_replacement(home, root, day, app, intent_path, intent, at):
             if old_info is not None and old_info.get("state") == "live":
                 if not no_running_paper_cli():
                     raise DispatchError("outgoing paper_cli is still running")
-                fresh_info = verify_original_before_commit(
-                    app, home, root, old, new, old_id, intent["old_session"],
-                )
-                dead_pids.update(outgoing_pids(old_info), outgoing_pids(fresh_info))
+                dead_pids.update(outgoing_pids(old_info))
                 intent["outgoing_pids"] = sorted(dead_pids)
                 reserve_slot(intent_path, intent)
-                if fresh_info is not None and fresh_info.get("state") == "live":
+
+                def before_kill():
+                    fresh_info = verify_original_before_commit(
+                        app, home, root, old, new, old_id, intent["old_session"],
+                    )
+                    dead_pids.update(outgoing_pids(fresh_info))
+                    intent["outgoing_pids"] = sorted(dead_pids)
+                    reserve_slot(intent_path, intent)
                     if not no_running_paper_cli():
                         raise DispatchError("outgoing paper_cli is still running")
-                    quiesce_outgoing_terminal(home, old, fresh_info, dead_pids)
+                    return fresh_info
+
+                quiesce_outgoing_terminal(
+                    home, old, old_info, dead_pids, before_kill=before_kill,
+                )
             if not no_running_paper_cli(dead_pids):
                 raise DispatchError("outgoing terminal or paper_cli is still running")
             verify_replacement_paper_state(home, root, old)
@@ -1004,7 +1043,7 @@ def commit_replacement(home, root, day, app, intent_path, intent, at):
 
     result = f"replacement active; terminal={new['terminal']}"
     if intent["hourly_sent"] is False:
-        deliver_replacement_hourly(home, intent_path, intent, at)
+        deliver_replacement_hourly(home, intent_path, intent, at, clock=clock)
     if intent["hourly_sent"] == "skipped_expired":
         result += "; opening hour elapsed; waiting for next hourly slot"
     elif intent["hourly_sent"] is not True:
@@ -1026,6 +1065,27 @@ def replacement_opening_prompt(day, launch):
         "observation command before starting visual observation, publishing a "
         "report, or running paper commands."
     )
+
+
+def replacement_command(home, root, day, launch):
+    return [
+        str(home / ".local/bin/codex"), "--no-daemon", "--model", "gpt-6.2-sol",
+        "-c", 'model_reasoning_effort="high"', "-c", 'service_tier="default"',
+        "--yolo", "--cd", str(root),
+        replacement_opening_prompt(day, launch),
+    ]
+
+
+def read_replacement_intent(home, root, day, path):
+    from trend_v3.paper_authority import read_json
+
+    try:
+        intent = read_json(path)
+        if intent["argv"] != replacement_command(home, root, day, intent["new_launch"]):
+            raise ValueError
+    except (OSError, KeyError, ValueError):
+        raise DispatchError(RESUME_ERROR) from None
+    return intent
 
 
 def replacement_prior_launch(intent):
@@ -1068,16 +1128,15 @@ def adopt_replacement_tab(home, root, app, intent_path, intent):
     reserve_slot(intent_path, intent)
 
 
-def resume_replacement(home, root, day, app, intent_path, at):
+def resume_replacement(home, root, day, app, intent_path, at, *, clock=None):
     from daily_handoff import original_owner
     from daily_sync import native_launch_id
 
-    from trend_v3.paper_authority import SESSION_ID, read_json, scheduled_launch
+    from trend_v3.paper_authority import SESSION_ID, scheduled_launch
     from trend_v3.paper_evidence import instant
 
-    message = "interrupted replacement cannot be safely resumed; inspect tabs and state"
+    intent = read_replacement_intent(home, root, day, intent_path)
     try:
-        intent = read_json(intent_path)
         old, new = intent["old"], intent["new"]
         old_id = intent["old_tab_id"]
         old_session = intent["old_session"]
@@ -1100,9 +1159,6 @@ def resume_replacement(home, root, day, app, intent_path, at):
             or slot is None or replaced is None or active_report_day(slot) != day
             or slot.minute or slot.second or slot.microsecond
             or not slot <= replaced < slot + timedelta(hours=1)
-            or not isinstance(argv, list) or not argv
-            or not all(isinstance(arg, str) for arg in argv)
-            or intent["new_launch"] not in argv[-1]
             or not (
                 type(hourly_sent) is bool
                 or hourly_sent in ("unknown", "skipped_expired")
@@ -1118,6 +1174,7 @@ def resume_replacement(home, root, day, app, intent_path, at):
                 or hourly_sent is not False or scheduled_launch(home, root, day) != old
                 or intent["opening_stage"] not in (
                     "prepared", "renaming", "renamed", "creating", "created",
+                    "rolling_back",
                 )
             ):
                 raise ValueError
@@ -1137,16 +1194,55 @@ def resume_replacement(home, root, day, app, intent_path, at):
                 ]
             ):
                 raise ValueError
-            verify_replacement_tab(app, home, new, old_id, message)
+            verify_replacement_tab(app, home, new, old_id, RESUME_ERROR)
             original_owner(home, root, new)
     except (
         DispatchError, OSError, ValueError, KeyError, TypeError, IndexError,
         subprocess.SubprocessError,
     ):
-        raise DispatchError(message) from None
+        raise DispatchError(RESUME_ERROR) from None
     if intent["phase"] == "opening":
+        if intent["opening_stage"] == "rolling_back":
+            rollback_opening(home, root, app, intent_path, intent)
+            return "aborted replacement rolled back; old tab retained"
         open_replacement_tab(home, root, app, intent_path, intent)
-    return commit_replacement(home, root, day, app, intent_path, intent, at)
+    return commit_replacement(
+        home, root, day, app, intent_path, intent, at, clock=clock,
+    )
+
+
+def rename_old_tab(app, old_id, name):
+    herdr(
+        app, "Herdr old tab rename", "do", "tab.rename",
+        json.dumps({"id": old_id, "name": name}),
+    )
+
+
+def rollback_opening(home, root, app, intent_path, intent):
+    name, old_id = intent["old"]["name"], intent["old_tab_id"]
+    prefix = intent["old_prefix"]
+    inventory = read_inventory(app)
+    space = verified_space(inventory, home)
+    allowed = {old_id} if old_id is not None else set()
+    verify_unique_day_tabs(inventory, space["id"], name, allowed_ids=allowed)
+    old_tab = next((tab for tab in space["tabs"] if tab["id"] == old_id), None)
+    renamed = f"{name}-replacing-{prefix}"
+    if old_tab is not None and old_tab["name"] not in (name, renamed):
+        raise DispatchError("original tab rename is unverified")
+
+    marker = root / ".dispatch" / f"{name}.attempted"
+    archived_marker = marker.with_suffix(f".attempted.replaced-{prefix}")
+    if intent["had_marker"]:
+        if archived_marker.exists():
+            marker.unlink(missing_ok=True)
+            archived_marker.rename(marker)
+    else:
+        marker.unlink(missing_ok=True)
+    sync_directory(marker.parent)
+    if old_tab is not None and old_tab["name"] == renamed:
+        rename_old_tab(app, old_id, name)
+    intent_path.unlink()
+    sync_directory(intent_path.parent)
 
 
 def open_replacement_tab(home, root, app, intent_path, intent):
@@ -1187,26 +1283,17 @@ def open_replacement_tab(home, root, app, intent_path, intent):
     if stage != "renamed" and os.path.lexists(archived_marker):
         raise DispatchError("earlier replacement outcome is unresolved")
 
-    def rename(value):
-        herdr(
-            app, "Herdr old tab rename", "do", "tab.rename",
-            json.dumps({"id": old_id, "name": value}),
-        )
-
     def advance(value):
         intent["opening_stage"] = value
         reserve_slot(intent_path, intent)
 
-    def clear_intent():
-        intent_path.unlink()
-        sync_directory(intent_path.parent)
-
     if old_tab is not None and old_tab["name"] == name:
         advance("renaming")
         try:
-            rename(renamed)
+            rename_old_tab(app, old_id, renamed)
         except HerdrNotExecuted:
-            clear_intent()
+            intent_path.unlink()
+            sync_directory(intent_path.parent)
             raise
     if stage != "renamed":
         advance("renamed")
@@ -1225,13 +1312,8 @@ def open_replacement_tab(home, root, app, intent_path, intent):
             app, "Herdr replacement tab creation", "do", "tab.new", json.dumps(payload),
         )
     except HerdrNotExecuted:
-        marker.unlink()
-        if intent["had_marker"]:
-            archived_marker.rename(marker)
-        if old_tab is not None:
-            rename(name)
-        sync_directory(marker.parent)
-        clear_intent()
+        advance("rolling_back")
+        rollback_opening(home, root, app, intent_path, intent)
         raise
     except DispatchError as error:
         raise DispatchError(f"{error}; replacement outcome unknown") from None
@@ -1240,7 +1322,9 @@ def open_replacement_tab(home, root, app, intent_path, intent):
     adopt_replacement_tab(home, root, app, intent_path, intent)
 
 
-def replacement_launch(home, root, day, at, app, old, tab, session, info, had_history):
+def replacement_launch(
+    home, root, day, at, app, old, tab, session, info, had_history, *, clock=None,
+):
     state = home / ".config/trend-animals/daily-state"
     name = old["name"]
     prefix = old["launch"][:8]
@@ -1255,17 +1339,14 @@ def replacement_launch(home, root, day, at, app, old, tab, session, info, had_hi
         "old_session": session, "outgoing_pids": sorted(outgoing_pids(info)),
         "old_prefix": prefix, "had_history": had_history, "had_marker": marker.exists(),
         "slot": slot.isoformat(timespec="minutes"), "replaced_at": at.isoformat(),
-        "argv": [
-            str(home / ".local/bin/codex"), "--no-daemon", "--model", "gpt-6.2-sol",
-            "-c", 'model_reasoning_effort="high"', "-c", 'service_tier="default"',
-            "--yolo", "--cd", str(root),
-            replacement_opening_prompt(day, launch),
-        ],
+        "argv": replacement_command(home, root, day, launch),
         "hourly_sent": False,
     }
     reserve_slot(intent_path, intent)
     open_replacement_tab(home, root, app, intent_path, intent)
-    return commit_replacement(home, root, day, app, intent_path, intent, at)
+    return commit_replacement(
+        home, root, day, app, intent_path, intent, at, clock=clock,
+    )
 
 
 def require_known_handoff(state, day, old_launch):
@@ -1318,10 +1399,12 @@ def require_private_lock_directory(path):
         raise DispatchError("replacement lock directory is unverified")
 
 
-def lock_replacement_file(stack, path, *, create=False, busy=None, private=False):
+def lock_replacement_file(
+    stack, path, *, create=False, busy=None, private=False, access=os.O_RDWR,
+):
     if private and os.path.lexists(path.parent):
         require_private_lock_directory(path.parent)
-    flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+    flags = os.O_RDWR | os.O_CREAT if create else access
     try:
         fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     except FileNotFoundError:
@@ -1350,7 +1433,7 @@ def take_replacement_paper_locks(stack, root, day):
     paper = root / "reports/_evidence/.paper-entry"
     for lock in sorted(paper.glob("scheduled-danger-*.lock")):
         lock_replacement_file(
-            stack, lock, private=True,
+            stack, lock, private=True, access=os.O_RDONLY,
             busy="scheduled danger exit is currently running",
         )
 
@@ -1365,7 +1448,10 @@ def verify_replacement_candidate(
     candidate = None
     if old["space"] != space["id"]:
         raise DispatchError("original launch space is unverified")
-    resuming = os.path.lexists(state / f"{day}.replace-intent.json")
+    intent_path = state / f"{day}.replace-intent.json"
+    resuming = os.path.lexists(intent_path)
+    if resuming and check_existing_locks:
+        read_replacement_intent(home, root, day, intent_path)
     allowed = {tab["id"] for tab in space["tabs"]} if resuming else {old["tab"]}
     verify_unique_day_tabs(inventory, space["id"], old["name"], allowed_ids=allowed)
     if not resuming:
@@ -1395,13 +1481,13 @@ def verify_replacement_candidate(
             lock_replacement_file(probe, paper / f"day-owner-{day}.lock", private=True)
             for lock in sorted(paper.glob("scheduled-danger-*.lock")):
                 lock_replacement_file(
-                    probe, lock, private=True,
+                    probe, lock, private=True, access=os.O_RDONLY,
                     busy="scheduled danger exit is currently running",
                 )
     return candidate
 
 
-def replace_tab(home, root, day, now):
+def replace_tab(home, root, day, now, *, clock=None):
     at = now.astimezone(TAIPEI)
     if day != active_report_day(at):
         raise DispatchError("replacement requires the active Taipei report date")
@@ -1418,8 +1504,10 @@ def replace_tab(home, root, day, now):
             candidate = verify_replacement_candidate(home, root, state, day, app)
             if candidate is None:
                 intent_path = state / f"{day}.replace-intent.json"
-                return resume_replacement(home, root, day, app, intent_path, at)
-            return replacement_launch(home, root, day, at, app, *candidate)
+                return resume_replacement(
+                    home, root, day, app, intent_path, at, clock=clock,
+                )
+            return replacement_launch(home, root, day, at, app, *candidate, clock=clock)
     except (
         OSError, ValueError, KeyError, TypeError, sqlite3.Error,
         subprocess.SubprocessError,
@@ -1546,6 +1634,7 @@ def main():
         if args.replace_tab:
             result = replace_tab(
                 home, home / ".local/share/trend-animals", day, started,
+                clock=lambda: datetime.now(TAIPEI),
             )
         elif smoke:
             result = run(home, day, tab_name, smoke)

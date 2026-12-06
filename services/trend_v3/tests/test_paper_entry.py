@@ -10819,14 +10819,20 @@ def test_intraday_upgrade_verifies_v1_and_formal_rerun_publishes_v2(
 
 
 @pytest.mark.parametrize(
-    "outcome", ["sent", "not_sent", "unknown", "holdings_refresh", "unknown_reminder"],
+    "outcome", [
+        "sent", "not_sent", "unknown", "holdings_refresh", "unknown_reminder",
+        "unknown_reminder_then_corruption",
+    ],
 )
 def test_handoff_backoff_cap_and_one_time_blocked_reminder(
     tmp_path, monkeypatch, capsys, delivery_host, outcome,
 ):
+    from trend_v3.paper_store import transaction
+
     home = tmp_path.resolve()
     holdings_refresh = outcome == "holdings_refresh"
-    unknown_reminder = outcome == "unknown_reminder"
+    corrupt_after_recovery = outcome == "unknown_reminder_then_corruption"
+    unknown_reminder = outcome == "unknown_reminder" or corrupt_after_recovery
     if holdings_refresh or unknown_reminder:
         outcome = "sent"
     host = delivery_host
@@ -10950,6 +10956,25 @@ def test_handoff_backoff_cap_and_one_time_blocked_reminder(
                 command=("plan", "--handoff", notice["token"]),
             ) == 0
         assert len(boundary.wakes) == 4
+        if corrupt_after_recovery:
+            database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+            with transaction(database) as store:
+                store.execute("UPDATE plans SET body='{' WHERE id = ?", (plan["id"],))
+            with pytest.raises(ValueError):
+                host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 1503)
+            assert len(boundary.wakes) == 4
+            receipt = json.loads(notice_path.read_bytes())
+            entry = json.loads(sends_path.read_bytes())[f"{notice['token']}:execution"]
+            for record in (receipt, entry):
+                assert record["status"] == "blocked"
+                assert record["blocked_reason"] == "corrupt_paper_plan"
+                assert record["alert_outcome"] == "unknown"
+                assert record["alert_requested_at"] == stamp + 540
+            with pytest.raises(
+                launcher.DispatchError, match="handoff outcome is unknown",
+            ):
+                launcher.require_known_handoff(state, DAY, NATIVE_LAUNCH)
+            return
         versioned_edition(root, revision="v03")
         fresh = scan(1503, busy=True)
         assert fresh["status"] == "pending" and fresh["token"] != notice["token"]
