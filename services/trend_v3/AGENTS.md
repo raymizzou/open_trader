@@ -237,6 +237,12 @@ Trend V3 uses a rolling snapshot on Mini. It is exempt from existing-stack
 Deployment Preflight, Host Readiness, Production Smoke, `scripts/deploy_release.py`,
 and the existing-stack release checklist.
 
+Use [host/release.py](host/README.md#mini-release-cli) from a verified
+checkout to inspect, plan, apply, and verify an authorized Mini release. Run
+`status` and a dry-run `switch <SHA>` in the idle window before applying the
+switch. Record the reported backup directory and use it for an authorized
+rollback. Run the appropriate read-only checks below after either operation.
+
 1. Confirm that the commit is merged to GitHub `main` and that `CI / required`
    is `SUCCESS` for that exact main SHA. This check includes Trend V3 Ruff and
    pytest. Obtain Ray's explicit approval to switch to that SHA.
