@@ -272,7 +272,8 @@ rollback. Run the appropriate read-only checks below after either operation.
    scheduled SOP release SHA reference from Step 3 identify `<SHA>`. Check all
    snapshot paths, the actual `publish-report --release` value, the evidence-source
    commit, and the `git -C` verification commit. Confirm that the SHA of the
-   release being replaced is absent from the SOP.
+   release being replaced is absent from the SOP (outside any unchanged
+   `private-entry-releases/` reference).
    Use the actual scheduled and SOP Python interpreters with their configured
    import paths. Verify the required dependencies and confirm that the imported
    `trend_v3` module resolves to the approved snapshot. If you reloaded launchd,

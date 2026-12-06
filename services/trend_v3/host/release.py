@@ -465,6 +465,17 @@ def verify_launchd(home, *, strict):
         require_hourly_schedule(plist)
 
     output = command("launchctl", "print", job_target()).stdout
+    if strict:
+        properties = re.findall(r"(?m)^\s*properties\s*=\s*(.+)$", output)
+        streams = re.findall(r"(?m)^\s*stream\s*=\s*(\S+)\s*$", output)
+        competing_property = r"\b(?:keepalive|runatload)\b"
+        if (
+            any(re.search(competing_property, line, re.I) for line in properties)
+            or re.search(r"(?m)^\s*keepalive\s*=\s*1\s*$", output)
+            or any(stream != "com.apple.launchd.calendarinterval" for stream in streams)
+            or re.search(r"(?m)^\s*(?:sockets|endpoints)\s*=\s*\{", output)
+        ):
+            raise ReleaseError("loaded daily launchd job has a competing trigger")
     argv = re.search(r"(?m)^\s*arguments = \{\n([^}]+)\}", output)
     env = re.search(r"(?m)^\s*environment = \{\n([^}]+)\}", output)
     calendar = [

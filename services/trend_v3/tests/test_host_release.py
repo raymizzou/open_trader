@@ -294,6 +294,9 @@ elif verb == "print":
         print("  }")
     if "StartInterval" in job:
         print(f'  run interval = {job["StartInterval"]} seconds')
+    loaded_trigger = root / "loaded-trigger-output"
+    if loaded_trigger.exists():
+        print(loaded_trigger.read_text().rstrip())
     print("}")
 else:
     sys.exit(99)
@@ -882,3 +885,24 @@ def test_switch_preserves_private_reader_sharing_the_prior_release_sha(mini):
     code, result = run(mini, "verify", "--prior-sha", mini.sha)
     assert code == 1, result
     assert "prior SHA" in result["error"]
+
+
+@pytest.mark.parametrize("loaded_trigger", (
+    "  properties = KeepAlive | RunAtLoad",
+    "    keepalive = 1",
+    "    stream = com.apple.launchd.pathwatch",
+    "  sockets = {\n    Listener = 1\n  }",
+    "  endpoints = {\n    Listener = 1\n  }",
+), ids=("properties", "keepalive", "extra-stream", "sockets", "endpoints"))
+def test_strict_verify_rejects_loaded_competing_triggers(mini, loaded_trigger):
+    install_fake_launchd(mini)
+    plist_bytes = mini.plist.read_bytes()
+    mini.loaded.write_bytes(plist_bytes)
+    (mini.home.parent / "loaded-trigger-output").write_text(loaded_trigger)
+
+    code, result = run(mini, "verify", "--check-launchd")
+
+    assert code == 1, result
+    assert "loaded daily launchd job has a competing trigger" in result["error"]
+    assert mini.plist.read_bytes() == plist_bytes
+    assert mini.launch_calls() == ["print"]
