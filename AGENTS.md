@@ -14,9 +14,11 @@ deployment; documentation and configuration-only tasks may use the stated exempt
 
 On the first repository action of each session, silently verify the repository
 root, current worktree, branch, HEAD SHA, and working-tree status. Treat the
-Development Verification, Deployment Preflight, Host Readiness, Production Smoke,
-merge, push, and deployment boundaries in the linked runbook as standing rules.
-Do not ask the user to restate or confirm them.
+Development Verification, merge, push, and deployment boundaries in the linked
+runbook as standing rules. Deployment Preflight, Host Readiness, and Production
+Smoke apply to the Legacy OpenTrader four-service stack. Trend V3 follows its
+own [Mini release rules](services/trend_v3/AGENTS.md#deployment-on-mini).
+Do not ask the user to restate or confirm these rules.
 
 Before claiming PASS, READY, deployed, or healthy, verify evidence for the
 exact current SHA. Evidence from another SHA does not transfer. Prior-session
@@ -200,14 +202,21 @@ job. Follow the [restoration procedure](docs/operations/ci.md#restore-the-full-b
 and the normal PR and merge authorization rules. Release advisory runs by
 manual dispatch only while the legacy jobs are off.
 
-Deployment of the existing OpenTrader stack still requires a clean main
-release with trusted exact-SHA full-backend CI from the latest eligible push
-or main-only manual attempt and all required artifacts. Existing-stack deployments also require source, lock and runtime
-identity checks, explicit authorization, fresh Host Readiness and Production
-Smoke. A Trend V3-only result cannot satisfy this contract. Select an older main ancestor only
-with its own valid evidence. See [Deployment Preflight](docs/operations/deployment-preflight.md).
-The [Mini deployment workflow](services/trend_v3/AGENTS.md#deployment-on-mini)
-applies only to Trend V3 and requires explicit deployment authorization.
+**Trend V3** uses a Skill-driven rolling snapshot on Mini. Switching to a SHA
+requires explicit authorization and `CI / required` success for that exact SHA
+on GitHub `main`. The Mini release is exempt from existing-stack Deployment
+Preflight, Host Readiness, Production Smoke, and `scripts/deploy_release.py`.
+Follow the [Trend V3 Mini release rules](services/trend_v3/AGENTS.md#deployment-on-mini).
+
+**Legacy OpenTrader** (`gateway`, `legacy`, `account`, and `prediction`) requires
+explicit deployment authorization and a clean main release. Deployment Preflight
+requires trusted exact-SHA full-backend main CI from the latest eligible push
+or main-only manual run, complete artifacts, and source, lock, and runtime
+identity checks. Trend V3-only CI cannot satisfy preflight. An older main ancestor
+needs its own valid evidence. Run fresh Host Readiness, deploy through
+`scripts/deploy_release.py`, and run Production Smoke for the same release.
+Follow [Deployment Preflight](docs/operations/deployment-preflight.md) and the
+[existing-stack release checklist](ops/release-deployment.md).
 
 ## Test design and stability
 
