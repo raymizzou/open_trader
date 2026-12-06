@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1525,16 +1526,67 @@ def save(path, value):
 
 
 @contextmanager
-def state_lock(path):
+def state_lock(path, *, nofollow=False):
     # NB: never wait holding another lock. This is not a billing/run-lock token.
-    fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    flags = os.O_CREAT | os.O_RDWR
+    if nofollow:
+        flags |= os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(str(path) + ".lock", flags, 0o600)
     with os.fdopen(fd, "w") as stream:
+        if nofollow and not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("visual evidence lock is not a regular file")
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def check_evidence_path(path):
+    if any(part.is_symlink() for part in (path, *path.absolute().parents)):
+        raise ValueError(f"symlinked visual evidence path: {path}")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"visual evidence path is not a regular file: {path}")
+
+
+@contextmanager
+def visual_pool_lock(path):
+    check_evidence_path(path.with_name(path.name + ".lock"))
+    with state_lock(path, nofollow=True):
         yield
 
 
 def board_text(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+def count_reconciled(
+    proof, expected_count, visible_count, *,
+    allow_zero_visible=False, visual_count=None,
+):
+    minimum = 0 if allow_zero_visible else 1
+    if (
+        not isinstance(proof, dict)
+        or type(expected_count) is not int or expected_count < minimum
+        or type(visible_count) is not int or visible_count < minimum
+        or proof.get("tail_seen") is not True
+        or not board_text(proof.get("tail_evidence"))
+        or not any(board_text(proof.get(key)) for key in (
+            "head_evidence", "page_evidence", "source",
+        ))
+    ):
+        return False
+    removed = proof.get("removed_count")
+    if removed is not None and (type(removed) is not int or removed < 0):
+        return False
+    reconciliation = board_text(proof.get("reconciliation_evidence"))
+    actual_visual = visible_count if visual_count is None else visual_count
+    return (
+        visible_count == expected_count and removed in (None, 0)
+    ) or (
+        bool(removed) and visible_count + removed == expected_count
+        and (board_text(proof.get("removed_evidence")) or reconciliation)
+    ) or (
+        actual_visual > 0 and visible_count > 0
+        and proof.get("tail_reconciled") is True and reconciliation
+    )
 
 
 def board_rows(values):
@@ -1691,7 +1743,10 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
         and proof.get("tail_seen") is True
         and board_text(proof.get("tail_evidence"))
     )
-    visual_complete = closed_scope and count == len(rows) == len(values)
+    visual_complete = (
+        closed_scope and len(rows) == len(values)
+        and count_reconciled(proof, count, len(rows))
+    )
     fallback = {}
     if not visual_complete:
         evidence = board_api_evidence(proof, observed_at, version, cutoff)
@@ -1700,8 +1755,9 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
     complete = (
         visual_complete and calls == 0
     ) or (
-        bool(fallback) and closed_scope and count == len(combined)
+        bool(fallback) and closed_scope
         and row_dates.keys() <= combined.keys()
+        and count_reconciled(proof, count, len(combined), visual_count=len(rows))
     )
     result = {
         "status": "complete" if complete else "partial",
@@ -2809,11 +2865,16 @@ def main():
         choices=(
             "targets", "init", "claim", "assess", "confirm", "search-plan", "closeout",
             "component-observations", "favorite-membership", "favorite-seal",
+            "export-visual-evidence",
         ),
     )
     parser.add_argument(
-        "input", type=Path, help="Verified projection, or calendar JSON for targets"
+        "input", type=Path, nargs="?",
+        help="Verified projection, or calendar JSON for targets",
     )
+    parser.add_argument("--input", dest="pool_input", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--cutoff")
     parser.add_argument("--state", type=Path)
     parser.add_argument(
         "--now", help="Timezone-aware observation time; no waiting or requests"
@@ -2835,6 +2896,15 @@ def main():
     parser.add_argument("--observation", type=Path)
     args = parser.parse_args()
     try:
+        if args.action == "export-visual-evidence":
+            from hourly_visual import export_visual_evidence
+
+            print(json.dumps(export_visual_evidence(args), ensure_ascii=False))
+            return
+        if args.input is None or any(
+            value is not None for value in (args.pool_input, args.output, args.cutoff)
+        ):
+            parser.error("this action requires a positional input")
         if args.action in {"favorite-membership", "favorite-seal"}:
             print(json.dumps(favorite_control(args), ensure_ascii=False))
             return
