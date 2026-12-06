@@ -232,68 +232,48 @@ Follow the [repository PR workflow](../../AGENTS.md#review-and-merge).
 
 ## Deployment on Mini
 
-Skills and Python scripts run Trend V3 without a persistent backend HTTP service.
-Trend V3 uses a rolling snapshot on Mini. It is exempt from existing-stack
-Deployment Preflight, Host Readiness, Production Smoke, `scripts/deploy_release.py`,
-and the existing-stack release checklist.
+Trend V3 runs Skills and Python scripts from a rolling snapshot on Mini. From
+the repository root, use [host/release.py](host/release.py) for release operations.
 
-1. Confirm that the commit is merged to GitHub `main` and that `CI / required`
-   is `SUCCESS` for that exact main SHA. This check includes Trend V3 Ruff and
-   pytest. Obtain Ray's explicit approval to switch to that SHA.
-2. Check out or reuse a clean detached snapshot at
-   `~/.config/trend-animals/skill-releases/<SHA>`. Verify that `git rev-parse HEAD`
-   returns `<SHA>` and `git status --porcelain` is empty. Identify the Python
-   interpreters in the scheduled launchd job's `ProgramArguments` and the SOP. If runtime
-   dependencies or the Python requirement in `services/trend_v3/pyproject.toml`
-   changed, verify an explicitly authorized runtime update and a compatible
-   rollback environment for each affected interpreter before switching. Defer
-   the switch if either is unverified.
-3. Before changing the active pin or its runtime, perform a read-only check for
-   pending uploads, holdings refreshes, and active or pending original-tab handoffs.
-   Include any companion still running from the previous report day. Let work
-   bound to the active pin settle. Defer the switch if you cannot confirm that
-   this work has finished. Back up the installed files you will change. Point
-   `PIN` and `SERVICE_ROOT` in `daily_release.py` to the approved release. In the
-   same switch, follow the scheduled SOP's full replacement rule. Update every
-   release SHA reference in the SOP as one set, including all `skill-releases/<SHA>/`
-   paths, `report_sha` passed to `publish-report --release`, the evidence-source
-   commit, and the `git -C` verification commit. Only if scripts in
-   `services/trend_v3/host/` changed, generate the candidate host files with
-   [host/prepare.py](host/prepare.py) and copy the updated files to the installed paths.
-   Unload and reload `com.ray.trend507-daily` only when its schedule plist changed.
-   See the host-file, lifecycle, and schedule candidate details in [host/README.md](host/README.md).
-4. Verify read-only that `daily_release.py` (`PIN` and `SERVICE_ROOT`) and every
-   scheduled SOP release SHA reference from Step 3 identify `<SHA>`. Check all
-   snapshot paths, the actual `publish-report --release` value, the evidence-source
-   commit, and the `git -C` verification commit. Confirm that the SHA of the
-   release being replaced is absent from the SOP.
-   Use the actual scheduled and SOP Python interpreters with their configured
-   import paths. Verify the required dependencies and confirm that the imported
-   `trend_v3` module resolves to the approved snapshot. If you reloaded launchd,
-   also read back the loaded plist.
-   Do not send real notices, place orders, or backfill missed hourly slots.
+```sh
+python3 services/trend_v3/host/release.py status
+python3 services/trend_v3/host/release.py switch <SHA>
+python3 services/trend_v3/host/release.py switch <SHA> --apply
+python3 services/trend_v3/host/release.py verify <SHA> --replaced-sha <OLD_SHA>
+python3 services/trend_v3/host/release.py rollback <BACKUP_DIR> [--apply]
+python3 services/trend_v3/host/release.py prune [--keep 3] [--apply]
+```
 
-With explicit rollback authorization, repeat the read-only check for in-flight
-work bound to the active pin. Defer rollback until that work has settled. If
-dependencies or Python requirements changed, reuse or restore the compatible
-prior interpreter and runtime environment. Restore `daily_release.py` (`PIN`
-and `SERVICE_ROOT`) and every scheduled SOP release SHA reference together to
-the retained snapshot at `~/.config/trend-animals/skill-releases/<PREV_SHA>`.
-Apply the same full replacement rule from Step 3. Restore any changed host files
-or schedule plist from the backups. Reload the job only if the schedule plist
-changed. Repeat Step 4 read-only against `<PREV_SHA>` with the restored scheduled
-and SOP interpreters.
+Read the JSON receipt. Switch, rollback and prune are read-only by default.
+Obtain Ray's explicit approval for the exact action and target before using
+`--apply`. A switch requires the exact commit on GitHub `main` and a successful
+`CI / required` check from its latest eligible main run. Use an up-to-date
+`origin/main` in the source repository. The CLI verifies the clean snapshot,
+the installed release and all scheduled SOP bindings, and both actual
+interpreters. If the runtime changed, verify an explicitly authorized runtime
+update and a compatible rollback environment before switching. Use
+`--no-create-snapshot` to require an existing target worktree.
 
-By default keep three snapshots in total, the active snapshot and the two most
-recent prior snapshots. Also keep any snapshot referenced by the active `PIN`,
-a running or pending same-day report tab, an open paper position, or a pending
-paper close verification. Also keep the opening snapshot of any closed paper
-trade whose opening SHA is still used to recalculate cumulative Kelly statistics
-in later reports. Exit verification and cumulative Kelly calculations can need
-`纪律.md` from the opening snapshot after the original report tab closes. Prune
-an older snapshot only when you can verify that none of these references exist.
-Keep it if any reference is unknown.
+Defer switch or rollback until in-flight work bound to the active pin settles.
+Keep the private backup directory from the switch receipt. Use `--sync-host`
+when installing changed host scripts and add `--with-lifecycle` only for the
+audited lifecycle update. For an approved schedule change, use
+`--sync-host --with-schedule --reload-launchd`. Rollback can use
+`--reload-launchd` when the backup includes the prior plist and the schedule
+must be restored. See the [host instructions](host/README.md). Release actions
+must not send real notices, place orders, or backfill missed hourly slots.
 
-Legacy OpenTrader services (`gateway`, `legacy`, `account`, and `prediction`)
-follow [Deployment Preflight](../../docs/operations/deployment-preflight.md) and
-the [existing-stack release checklist](../../ops/release-deployment.md).
+Prune keeps the active snapshot and the two most recent prior snapshots by
+default. It also retains snapshots referenced by the SOP, active-window
+report state, and paper ledgers. The window covers today and yesterday.
+It includes tomorrow from 16:00 Taipei time or when next-day state or report
+evidence already exists. Protected paper references include open positions, pending
+close verification, and opening snapshots still needed to recalculate
+cumulative Kelly statistics for closed trades. Keep snapshots when reference
+checks are incomplete or Git status is unverified.
+
+The Trend V3 release is exempt from Legacy Deployment Preflight, Host
+Readiness, Production Smoke, and `scripts/deploy_release.py`. Legacy OpenTrader
+services (`gateway`, `legacy`, `account`, and `prediction`) follow
+[Deployment Preflight](../../docs/operations/deployment-preflight.md) and the
+[existing-stack release checklist](../../ops/release-deployment.md).

@@ -4,6 +4,10 @@
 
 # Changelog
 
+## 2026-12-06 — Trend V3 Mini 发布命令
+
+- 新增 `services/trend_v3/host/release.py` 的 `status`、`verify`、`switch`、`rollback` 和 `prune` 命令，并更新 `services/trend_v3/AGENTS.md` 发布流程。切换、回滚和清理默认只预览，执行时核对版本、在途状态或快照引用，并为版本切换保留可验证的备份。
+
 ## 2026-12-06 — 统一 Mini Neon Main 默认启动为方式 1
 
 - 同步仓库内三角色工作流文档（`AGENTS.md`、`docs/operations/agent-verification.md`、`services/trend_v3/AGENTS.md`）：Mini 启动 Neon Main（AGY）改为默认使用 `agy --dangerously-skip-permissions`（不传 `--agent mini-main`，避免 AGY CLI 丢失 shell/写工具），并在任务启动时显式读取 `/Users/ray/.gemini/config/agents/mini-main/agent.md`、`/Users/ray/.codex/AGENTS.md` 与当前 checkout 的 `AGENTS.md`。本变更仅限文档，不涉及业务代码、CI 或主机部署。
