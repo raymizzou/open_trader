@@ -2039,6 +2039,23 @@ def parent_scope_update(entry, row, closed_boards):
     row_observed = visual_instant(row["observed_at"]) if row is not None else None
     if row_observed is None or (latest_removal and row_observed < latest_removal[0]):
         if latest_removal:
+            present_board = next(
+                (board for at, board, names in closed_boards
+                 if at > latest_removal[0] and entry["group"] in names),
+                None,
+            )
+            if present_board:
+                return {
+                    "status": "pending_rescan", "complete": False,
+                    "board_row_pending": True,
+                    "page_timestamp": present_board["page_timestamp"],
+                    "page_timestamp_display": (
+                        present_board.get("page_timestamp_display")
+                        or present_board["page_timestamp"]
+                    ),
+                    "board_observed_at": present_board["observed_at"],
+                    "removed_by_board_at": latest_removal[1],
+                }
             return {
                 "status": "removed_from_board", "complete": False,
                 "removed_by_board_at": latest_removal[1],
@@ -2090,7 +2107,6 @@ def export_classes(entries, board, board_entries):
         snapshot = members_by_group.setdefault(name, {})
         prior = prior_by_group.setdefault(name, {})
         previous = classes.get(name)
-        scope = (entry["row_date"], entry["version_key"])
         if entry["complete"]:
             # A complete scan supersedes all previous membership for this group.
             snapshot.clear()
@@ -2103,7 +2119,10 @@ def export_classes(entries, board, board_entries):
                 previous["row_date"],
             )
             if (
-                scope != (previous["row_date"], previous["version_key"])
+                not same_board_class_scope(
+                    *previous_scope,
+                    entry["version_key"], entry["page_timestamp"], entry["row_date"],
+                )
                 or closed_board_broke_scope(
                     closed_boards, name, previous_scope, previous_at, observed,
                 )
@@ -2262,10 +2281,19 @@ def export_visual_evidence(args):
     board, last_complete = export_board(boards)
     acquisition = None
     if boards:
-        # Use a single closed scan for formal proof, even if later partial rows exist.
-        acquisition = export_board_acquisition(
-            last_complete or boards[-1][2], member_scans,
-        )
+        selected = boards[-1][2]
+        if last_complete:
+            complete_at = visual_instant(last_complete["observed_at"])
+            complete_roster = closed_board_roster(last_complete)
+            roster_changed = any(
+                at > complete_at
+                and (roster := closed_board_roster(entry)) is not None
+                and roster != complete_roster
+                for _, at, entry in boards
+            )
+            if not roster_changed:
+                selected = last_complete
+        acquisition = export_board_acquisition(selected, member_scans)
     classes, historical_classes = export_classes(member_scans, board, boards)
     value = {
         "schema_version": 1, "report_date": args.day, "launch": args.launch,

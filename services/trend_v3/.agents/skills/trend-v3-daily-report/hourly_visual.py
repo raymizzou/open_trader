@@ -252,10 +252,11 @@ def board_observation(state, args, board, observed):
                 state["class_versions"].pop(name, None)
             if previous_class is not None and not already_known_prior:
                 state["prior_classes"].pop(name, None)
+        strength_eligible = visual_candidate_strength(row.get("strength"))
         is_candidate = (
             state["advanced"]
             and applicable
-            and visual_candidate_strength(row.get("strength"))
+            and strength_eligible
             and update == "updated"
             and board_text(row.get("source"))
             and not already_known_prior and not already_completed
@@ -263,7 +264,14 @@ def board_observation(state, args, board, observed):
         )
         if is_candidate:
             candidates[name] = {"version": key, "row_date": row_date}
-        elif marker is not None and row.get("indicator") == "green" and applicable:
+        elif (
+            marker is not None and row.get("indicator") == "green" and applicable
+            and (
+                (not state["advanced"] and strength_eligible)
+                or already_known_prior
+                or already_completed
+            )
+        ):
             state["class_versions"][name] = marker
     state["active"] = dict(
         slot=args.slot, launch=args.launch, day=args.day,
@@ -362,6 +370,14 @@ def daily_boards(state_path, day, before):
             yield value
 
 
+def same_member_fact(first, second):
+    return first.keys() == second.keys() and all(
+        Decimal(value) == Decimal(second[key]) if key == "strength"
+        else value == second[key]
+        for key, value in first.items()
+    )
+
+
 def prior_members(args, name, candidate, observed):
     matching = []
     for board in daily_boards(args.state, args.day, observed):
@@ -383,7 +399,25 @@ def prior_members(args, name, candidate, observed):
                 matching.append((at, verified_members(proof, dates[0])))
     if not matching:
         return {}, {}, False
-    return max(matching, key=lambda item: item[0])[1]
+    latest_at = max(at for at, _ in matching)
+    merged, merged_stale = {}, {}
+    complete_proofs = []
+    for at, (facts, stale_facts, complete) in matching:
+        if at != latest_at:
+            continue
+        if complete:
+            complete_proofs.append((facts, stale_facts, complete))
+        for source, target in ((facts, merged), (stale_facts, merged_stale)):
+            for identity, fact in source.items():
+                if identity in target and not same_member_fact(target[identity], fact):
+                    return {}, {}, False
+                target[identity] = fact
+    if merged.keys() & merged_stale.keys() or any(
+        facts.keys() != merged.keys() or stale_facts.keys() != merged_stale.keys()
+        for facts, stale_facts, _ in complete_proofs
+    ):
+        return {}, {}, False
+    return complete_proofs[0] if complete_proofs else (merged, merged_stale, False)
 
 
 def member_changes(
