@@ -387,6 +387,68 @@ def test_gap_fill_and_count_reconciliation_use_their_own_coverage(tmp_path, case
         assert json.loads(receipt.read_bytes())["collection"] == "workflow_failed"
 
 
+@pytest.mark.parametrize("page, date_a, date_b, gap_fill, expected_names", [
+    pytest.param(
+        "2025-01-01T20:00:00+08:00", "2099-01-01", BOARD_DAY, True, ["Class B"],
+        id="future-visual-with-gap-fill",
+    ),
+    pytest.param("01-01 20:00", BOARD_DAY, DAY, True, ["Class A"],
+                 id="fallback-newer-than-page"),
+    pytest.param("01-01 20:00", BOARD_DAY, "2099-01-01", True, ["Class A"],
+                 id="future-fallback"),
+    pytest.param("01-01 20:00", DAY, BOARD_DAY, False, ["Class B"],
+                 id="visual-newer-than-page"),
+    pytest.param("01-01 20:00", "2099-01-01", BOARD_DAY, False, ["Class B"],
+                 id="future-visual-only"),
+    pytest.param("上午更新", BOARD_DAY, DAY, True, ["Class A", "Class B"],
+                 id="opaque-exact-gap-fill"),
+    pytest.param("上午更新", BOARD_DAY, DAY, False, ["Class A", "Class B"],
+                 id="opaque-exact-visual"),
+    pytest.param("上午更新", BOARD_DAY, "2099-01-01", True, ["Class A"],
+                 id="opaque-future-gap-fill"),
+    pytest.param("上午更新", BOARD_DAY, "2099-01-01", False, ["Class A"],
+                 id="opaque-future-visual"),
+])
+def test_exact_count_board_excludes_rows_newer_than_its_evidence(
+    tmp_path, page, date_a, date_b, gap_fill, expected_names,
+):
+    row_a = visual_row("Class A", 0) | {"row_date": date_a}
+    row_b = visual_row("Class B", "82.70") | {"row_date": date_b}
+    proof = visual_proof() | {
+        "page_timestamp": page, "rows": [row_a, row_b], "coverage": "partial",
+    }
+    if gap_fill:
+        gap = {"name": "Class B", "row_date": date_b, "field": "strength"}
+        proof.update(
+            rows=[row_a, row_b | {"strength": None}],
+            gaps=[gap], board_api_calls=1,
+            fallback={
+                "state": "verified", "source": "private/official-board-response.json",
+                "authorization": "private/confirmed-free", "group": "金融资产",
+                "version": EDITION, "observed_at": "2025-01-02T08:29:00+08:00",
+                "rows": [gap | {"strength": "82.70"}],
+            },
+        )
+
+    result, receipt = closeout(tmp_path, proof)
+    assert result.returncode == 0, result.stderr
+    saved = json.loads(receipt.read_bytes())
+    complete = len(expected_names) == 2
+    assert saved["collection"] == ("complete" if complete else "partial")
+    expected_rows = [row for row in (row_a, row_b) if row["name"] in expected_names]
+    assert saved["acquisition"]["rows"] == expected_rows
+    assert saved["acquisition"]["visual_rows"] == (
+        [row for row in expected_rows if row["name"] == "Class A"]
+        if gap_fill else expected_rows
+    )
+    if not complete:
+        result, receipt = closeout(tmp_path, proof | {"coverage": "complete"})
+        assert result.returncode == 1
+        failed = json.loads(receipt.read_bytes())
+        assert failed["collection"] == "workflow_failed"
+        assert failed["acquisition"]["rows"] == expected_rows
+
+
 def test_verified_fallback_can_fill_a_recorded_gap_omitted_from_visual_rows(tmp_path):
     gap = {"name": "Class B", "row_date": BOARD_DAY, "field": "strength"}
     proof = visual_proof() | {

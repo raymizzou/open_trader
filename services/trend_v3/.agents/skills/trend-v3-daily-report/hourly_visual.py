@@ -18,6 +18,7 @@ from collection import (
     board_text,
     count_reconciled,
     reconciliation_fields,
+    same_board_class_scope,
     save,
     state_lock,
     strength_value,
@@ -86,12 +87,19 @@ def full_board_rows(board):
         )
         and len({row["name"] for row in rows}) == len(rows)
     ):
-        if board_count_needs_reconciliation(board, len(rows)):
-            page = page_time(board)
-            if page is None or not all(
-                visual_board_row(row, page.date().isoformat()) for row in rows
-            ):
-                return []
+        page = page_time(board)
+        if page is None:
+            return []
+        page_day = page.date().isoformat()
+        for row in rows:
+            if row.get("row_date") is not None:
+                row_day = valid_date(row["row_date"])
+                if not row_day or row_day > page_day:
+                    return []
+        if board_count_needs_reconciliation(board, len(rows)) and not all(
+            visual_board_row(row, page_day) for row in rows
+        ):
+            return []
         return rows
     return []
 
@@ -116,9 +124,8 @@ def archive_board(args, board, observed, result):
         board[key] for key in ("page_evidence", "head_evidence", "source")
         if board_text(board.get(key))
     )
-    complete = (
-        bool(rows) and result["status"] != "partial" and len(rows) == len(raw_rows)
-    )
+    full_rows = full_board_rows(board) if result["status"] != "partial" else []
+    complete = bool(rows) and bool(full_rows) and len(rows) == len(raw_rows)
     archive_visual_observation(args, "board_observations", observed, {
         **{key: board[key] for key in (
             "app", "page", "group", "head_evidence", "source", "applicability",
@@ -133,6 +140,8 @@ def archive_board(args, board, observed, result):
         "page_update": result["page_update"],
         "page_evidence": page_evidence,
         "complete": complete,
+        "roster_complete": bool(full_rows),
+        **({"roster_names": [row["name"] for row in full_rows]} if full_rows else {}),
         "rows": rows,
     })
 
@@ -149,6 +158,7 @@ def board_observation(state, args, board, observed):
     if updated is None or updated > observed:
         return empty | {"status": "unknown_version"}
     current = updated.isoformat()
+    page_day = updated.date().isoformat()
     today = updated.date() == observed.date()
     empty.update(
         page_timestamp=current,
@@ -171,7 +181,7 @@ def board_observation(state, args, board, observed):
         and strength_value(row.get("strength")) is not None
         and update_status(row.get("indicator"), today) == "updated"
         and applicable_class(board, row, args.day, observed)
-        and row["row_date"] <= updated.date().isoformat()
+        and row["row_date"] <= page_day
     ]
     empty["publishable_classes"] = publishable
     rows = full_board_rows(board)
@@ -232,10 +242,16 @@ def board_observation(state, args, board, observed):
         # An opaque class version and the page clock belong to distinct domains.
         key = ["class", version] if version is not None else ["page", current]
         completed = state["completed"].get(name)
-        completed_matches = (
-            completed == key or (version is None and completed is not None)
+        already_completed = same_board_class_scope(
+            completed, current, completed_dates.get(name), key, current, row_date,
         )
-        already_completed = completed_matches and completed_dates.get(name) == row_date
+        if visual_board_row(row, page_day):
+            if completed is not None and not already_completed:
+                state["completed"].pop(name, None)
+                completed_dates.pop(name, None)
+                state["class_versions"].pop(name, None)
+            if previous_class is not None and not already_known_prior:
+                state["prior_classes"].pop(name, None)
         is_candidate = (
             state["advanced"]
             and applicable
@@ -243,7 +259,7 @@ def board_observation(state, args, board, observed):
             and update == "updated"
             and board_text(row.get("source"))
             and not already_known_prior and not already_completed
-            and row_date and row_date <= updated.date().isoformat()
+            and row_date and row_date <= page_day
         )
         if is_candidate:
             candidates[name] = {"version": key, "row_date": row_date}
