@@ -29,11 +29,16 @@ SHA = r"[0-9a-f]{40}"
 SHA_WORD = rf"\b{SHA}\b"
 RELEASE_REF = rf"skill-releases/({SHA})\b"
 PRIVATE_REF = rf"private-entry-releases/({SHA})\b"
+PRIVATE_SOP = rf"(?:{PRIVATE_REF}|分组阅读器版本为\s*\x60?{SHA}\b)"
 CONFIG = Path(".config/trend-animals")
 SERVICE = Path("services/trend_v3")
 AGENTS = Path("Library/LaunchAgents")
 DAILY = "com.ray.trend507-daily"
 DAILY_PLIST = f"{DAILY}.plist"
+COMPETING_TRIGGERS = (
+    "RunAtLoad", "KeepAlive", "WatchPaths", "QueueDirectories", "StartOnMount",
+    "Sockets", "MachServices", "LaunchEvents",
+)
 SOP = "daily-report-sop.md"
 PIN_FILE = "daily_release.py"
 HOST_SOURCES = ("run-daily.py", "daily_sync.py", "daily_host.py", "daily_paper.py",
@@ -103,7 +108,7 @@ def verify_sop(text, sha, prior=None):
         raise ReleaseError("SOP skill-releases bindings do not match the release")
     if set(re.findall(SHA_WORD, text)) - allowed:
         raise ReleaseError("SOP contains an unexpected SHA")
-    if prior and prior != sha and prior in text:
+    if prior and prior != sha and prior in re.sub(PRIVATE_SOP, "", text):
         raise ReleaseError("SOP still contains the prior SHA")
 
 
@@ -166,9 +171,33 @@ def within_report_window(name, cutoff):
     return prefix is None or prefix[1] >= cutoff
 
 
+def delivery_pending(entry):
+    status = entry["status"]
+    if status not in ("reserved", "pending", "uploaded"):
+        raise ReleaseError("delivery status is unknown")
+    return status in ("reserved", "pending")
+
+
+def host_lock_blocker(path):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    except FileNotFoundError:
+        return None
+    except BlockingIOError:
+        return "lock"
+    except OSError:
+        return "unknown"
+    return None
+
+
 def inflight(config):
     specs = {
-        "deliveries": lambda entry: entry["status"] in ("reserved", "pending"),
+        "deliveries": delivery_pending,
         "host-status": lambda entry: entry["status"] == "pending",
         "upload": lambda entry: entry.get("manual_delivery") == "pending",
         "paper-handoff": lambda entry: (
@@ -183,6 +212,14 @@ def inflight(config):
     blockers = []
     cutoff = report_cutoff_day()
     for path in sorted(state.iterdir()):
+        if path.name == "hourly.lock" or (
+            path.name.endswith((".sync.lock", ".host.lock"))
+            and within_report_window(path.name, cutoff)
+        ):
+            blocker = host_lock_blocker(path)
+            if blocker:
+                blockers.append({"file": path.name, "kind": blocker})
+            continue
         kind = next((name for name in specs if path.name.endswith(f".{name}.json")),
                     None)
         if not kind:
@@ -193,6 +230,10 @@ def inflight(config):
             continue
         try:
             value = read_object(path)
+            if kind in {"host-status", "paper-handoff", "companion"} and not isinstance(
+                value.get("status"), str
+            ):
+                raise ReleaseError(f"{kind} status must be a string")
             entries = value["entries"] if kind == "deliveries" else [value]
             if not isinstance(entries, list):
                 raise ReleaseError("delivery entries must be a list")
@@ -401,6 +442,13 @@ def calendar_counts(entries):
     return Counter(tuple(sorted(entry.items())) for entry in entries)
 
 
+def require_hourly_schedule(plist):
+    if any(plist.get(trigger) for trigger in COMPETING_TRIGGERS):
+        raise ReleaseError("daily launchd plist has a competing trigger")
+    if calendar_entries(plist) != [{"Minute": 0}] or "StartInterval" in plist:
+        raise ReleaseError("daily launchd plist must use only the minute-00 calendar")
+
+
 def verify_launchd(home, *, strict):
     path = daily_plist(home)
     command("plutil", "-lint", path)
@@ -413,8 +461,8 @@ def verify_launchd(home, *, strict):
             or expected_argv[-1] != launcher
             or plist.get("EnvironmentVariables", {}).get("TZ") != "Asia/Taipei"):
         raise ReleaseError("daily launchd plist identity, launcher argv or TZ mismatch")
-    if strict and (expected_calendar != [{"Minute": 0}] or "StartInterval" in plist):
-        raise ReleaseError("daily launchd plist must use only the minute-00 calendar")
+    if strict:
+        require_hourly_schedule(plist)
 
     output = command("launchctl", "print", job_target()).stdout
     argv = re.search(r"(?m)^\s*arguments = \{\n([^}]+)\}", output)
@@ -490,11 +538,18 @@ def mutate(home, apply, action, *args):
 def switch(home, repo, args):
     config = home / CONFIG
     sha = require_sha(args.sha)
+    if args.reload_launchd and not args.with_schedule:
+        require_hourly_schedule(plistlib.loads(daily_plist(home).read_bytes()))
     snapshot = config / "skill-releases" / sha
     service = snapshot / SERVICE
     prior, _, space = installed_pin(config)
     current_sop = (config / SOP).read_text()
-    sop = re.sub(SHA_WORD, lambda m: sha if m[0] == prior else m[0], current_sop)
+    sop = re.sub(
+        rf"{PRIVATE_SOP}|{SHA_WORD}", lambda m: sha if m[0] == prior else m[0],
+        current_sop,
+    )
+    if re.findall(PRIVATE_REF, sop) != re.findall(PRIVATE_REF, current_sop):
+        raise ReleaseError("SOP private reader bindings changed")
     verify_sop(sop, sha, prior)
     files = {
         PIN_FILE: (
@@ -544,26 +599,21 @@ def switch(home, repo, args):
     plan = {"dry_run": not args.apply, "target_pin": sha, "prior_pin": prior,
             "checkout": checkout, "runtime": runtime, "files": sorted(planned_files),
             "reload_launchd": args.reload_launchd}
-    if args.reload_launchd and not args.with_schedule:
-        # A reload without a new plist must still target the approved schedule.
-        current_plist = plistlib.loads(daily_plist(home).read_bytes())
-        if (calendar_entries(current_plist) != [{"Minute": 0}]
-                or "StartInterval" in current_plist):
-            raise ReleaseError("reload needs a minute-00 schedule or --with-schedule")
     if not args.apply:
         return plan
     backup, manifest = backup_release(home, files, prior, sha)
     paths = host_paths(home)
     try:
         if args.reload_launchd:
+            # Rollback must reload even if this switch stops during launchd work.
+            manifest["launchd_reloaded"] = True
+            atomic_write(backup / "backup-manifest.json", json.dumps(manifest).encode())
             bootout()
         for name in (*sorted(files.keys() - {PIN_FILE}), PIN_FILE):
             mode = 0o700 if name == "run-daily.py" else 0o600
             atomic_write(paths[name], files[name], mode)
         if args.reload_launchd:
             bootstrap(home)
-            manifest["launchd_reloaded"] = True
-            atomic_write(backup / "backup-manifest.json", json.dumps(manifest).encode())
         plan["verification"] = verify(home, sha, prior, args.reload_launchd)
     except (OSError, ValueError) as exc:
         plan["error"] = str(exc)
@@ -585,6 +635,16 @@ def rollback(home, args):
     backup = args.backup.resolve() if args.backup else latest_backup(home)
     manifest = read_object(backup / "backup-manifest.json")
     prior = require_sha(manifest["prior_pin"])
+    target = require_sha(manifest["target_pin"])
+    try:
+        active, _, _ = installed_pin(home / CONFIG)
+    except FileNotFoundError as exc:
+        raise ReleaseError(f"{PIN_FILE} is missing during rollback") from exc
+    if active not in {prior, target}:
+        raise ReleaseError("installed PIN does not match either release in the backup")
+    for name, baseline in manifest.get("unchanged_baseline", {}).items():
+        if name in paths and file_info(paths[name]) != baseline:
+            raise ReleaseError(f"installed {name} differs from the backup baseline")
     changed = manifest["prior_changed_files"]
     allowed = {*HOST_SOURCES, "daily_lifecycle.py", SOP, PIN_FILE, DAILY_PLIST}
     if not {PIN_FILE, SOP} <= changed.keys() <= allowed:
@@ -603,7 +663,8 @@ def rollback(home, args):
             restore[name] = (data, mode)
         else:
             raise ReleaseError(f"invalid backup entry for {name}")
-    reload_job = args.reload_launchd or daily_plist(home).name in changed
+    reload_job = (args.reload_launchd or DAILY_PLIST in changed
+                  or bool(manifest.get("launchd_reloaded")))
     snapshot = home / CONFIG / "skill-releases" / prior
     require_snapshot(snapshot, prior)
     service = snapshot / SERVICE
@@ -716,11 +777,22 @@ def frozen_references(evidence, day, revision, reason, *, optional=False):
     yield from ((sha, "frozen held-exit discipline") for sha in disciplines)
 
 
-def paper_report_refs(db, tables):
-    def report(body, day):
-        plan = json.loads(body)
-        return day, plan["report_version"]
+def close_origin_refs(line):
+    if line.get("action") != "exit-long" and "origin" not in line:
+        return
+    try:
+        origin = line["origin"]
+        if not isinstance(origin, dict):
+            raise ValueError("origin must be an object")
+        day, revision = round_scope(origin["report"])
+        discipline = require_sha(origin["discipline"]["release"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ReleaseError(f"pending paper close origin is invalid: {exc}") from exc
+    yield day, revision, "pending paper close opening report"
+    yield discipline, None, "pending paper close discipline"
 
+
+def paper_report_refs(db, tables):
     positions = {}
     if "position_history" in tables:
         positions.update(db.execute(
@@ -746,18 +818,29 @@ def paper_report_refs(db, tables):
             "LEFT JOIN plans ON plans.id=current_plan.id "
             "AND plans.report_day=current_plan.report_day"
         ):
-            yield *report(body, day), "current paper plan"
+            plan = json.loads(body)
+            yield day, plan["report_version"], "current paper plan"
+            for line in plan["lines"]:
+                yield from close_origin_refs(line)
     resolved = set()
     if "attempts" in tables:
         for token, item, state, filled, body, day in db.execute(
             "SELECT attempts.token, item, state, filled, body, report_day "
             "FROM attempts LEFT JOIN plans ON plans.id=attempts.plan"
         ):
-            if state not in {"filled", "rejected", "cancelled"}:
-                yield *report(body, day), "pending paper attempt"
+            check_close = state not in {"rejected", "cancelled"}
+            if not check_close and not (filled and unresolved):
+                continue
+            plan = json.loads(body)
+            matches = [line for line in plan["lines"] if line["item"] == item]
+            if len(matches) != 1:
+                raise ReleaseError("paper attempt plan line is missing or ambiguous")
+            (line,) = matches
+            if check_close:
+                yield from close_origin_refs(line)
+                if state != "filled":
+                    yield day, plan["report_version"], "pending paper attempt"
             if filled and unresolved:
-                plan = json.loads(body)
-                (line,) = (line for line in plan["lines"] if line["item"] == item)
                 identity = sha256(json.dumps([
                     line[field] for field in (
                         "account_identity", "code", "market", "product", "currency",
@@ -767,7 +850,7 @@ def paper_report_refs(db, tables):
                 flat = unresolved.get(identity, {}).get("flat_attempts", {})
                 if identity in unresolved and filled > flat.get(token, 0):
                     resolved.add(identity)
-                    yield *report(body, day), "open paper position"
+                    yield day, plan["report_version"], "open paper position"
     if "danger_authorizations" in tables and db.execute(
         "SELECT 1 FROM danger_authorizations AS d LEFT JOIN attempts AS a "
         "ON d.token=a.token WHERE a.token IS NULL LIMIT 1"
@@ -777,8 +860,14 @@ def paper_report_refs(db, tables):
         raise ReleaseError("opening report for a paper position is unknown")
 
 
-def database_refs(path, kind, evidence):
+def database_refs(path, kind, evidence, *, config=None):
     if not path.exists():
+        if kind == "manual" and (
+            os.path.lexists(path.with_name(".initialized"))
+            or (config is not None
+                and any(config.glob("daily-state/manual-display/latest-*.json")))
+        ):
+            raise ReleaseError("previously initialized manual paper ledger is missing")
         return
     uri = f"{path.as_uri()}?mode=ro"
     with path.open("rb") as header:
@@ -810,8 +899,11 @@ def database_refs(path, kind, evidence):
             refs = []
     yield from ((sha, "Kelly held-exit discipline") for (sha,) in refs)
     for day, revision, reason in reports:
-        yield from frozen_references(evidence, day, revision, reason,
-                                     optional=kind == "manual")
+        if revision is None and kind == "paper":
+            yield day, reason
+        else:
+            yield from frozen_references(evidence, day, revision, reason,
+                                         optional=kind == "manual")
 
 
 def round_scope(ref):
@@ -848,7 +940,8 @@ def prune(home, repo, keep):
         ("paper-kelly.sqlite",
          database_refs(data / "kelly-paper/paper-kelly.sqlite", "kelly", evidence)),
         ("trades.sqlite3",
-         database_refs(data / "manual-paper/trades.sqlite3", "manual", evidence)),
+         database_refs(data / "manual-paper/trades.sqlite3", "manual", evidence,
+                       config=config)),
     ):
         try:
             for sha, reason in references:

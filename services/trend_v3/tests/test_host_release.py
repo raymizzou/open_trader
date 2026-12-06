@@ -8,6 +8,7 @@ import plistlib
 import sqlite3
 import subprocess
 import sys
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -98,6 +99,7 @@ def mini(tmp_path):
 
 
 def test_status_reports_active_pin_sop_digests_and_inflight_blockers(mini):
+    install_fake_launchd(mini)
     launcher = mini.config / "run-daily.py"
     launcher.write_bytes(b"#!/usr/bin/env python3\n")
     launcher.chmod(0o700)
@@ -126,6 +128,8 @@ def test_status_reports_active_pin_sop_digests_and_inflight_blockers(mini):
         "sha256": hashlib.sha256(launcher.read_bytes()).hexdigest(),
     }
     assert report["host_files"]["daily_sync.py"] == {"present": False}
+    assert mini.launch_calls() == ["print"]
+    assert report["launchd"] == {"available": True, "loaded": False}
     assert {item["file"] for item in report["blockers"]} == {
         f"{mini.today}.deliveries.json", f"{mini.today}.paper-handoff.json",
         f"{mini.history}.companion.json", f"{mini.history}.replace-intent.json",
@@ -264,6 +268,11 @@ loaded = root / "loaded.plist"
 if verb == "bootout":
     loaded.unlink(missing_ok=True)
 elif verb == "bootstrap":
+    failure = root / "fail-bootstrap-once"
+    if failure.exists():
+        failure.unlink()
+        print("simulated bootstrap failure", file=sys.stderr)
+        sys.exit(1)
     loaded.write_bytes(Path(args[0]).read_bytes())
 elif verb == "print":
     if not loaded.exists():
@@ -395,6 +404,21 @@ def test_switch_blocks_on_inflight_work_and_mutation_lock(mini):
     assert code == 1, result
     assert result["blockers"] == [{"file": broken.name, "kind": "unknown"}]
     broken.unlink()
+
+    for kind, invalid in (
+        ("deliveries", {"entries": [{"status": None}]}),
+        ("deliveries", {"entries": [{"status": "reserved"}, {"status": "unexpected"}]}),
+        ("host-status", {"status": 4}),
+        ("paper-handoff", {"status": None}),
+        ("companion", {"status": []}),
+    ):
+        path = mini.state / f"{mini.today}.{kind}.json"
+        write_json(path, invalid)
+        code, result = run(mini, "switch", target, "--apply")
+        assert code == 1, result
+        assert result["blockers"] == [{"file": path.name, "kind": "unknown"}]
+        assert (mini.pin.read_bytes(), mini.sop.read_bytes()) == before
+        path.unlink()
 
     with (mini.config / ".release.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -609,3 +633,252 @@ def test_prune_fails_closed_on_unreadable_ledger_or_unknown_ref(mini):
     assert result["eligible_shas"] == result["suggested_commands"] == []
     assert any("2026-12-05/v01" in item for item in result["unknown_references"])
     assert tree_contents(mini.home) == before
+
+
+def test_rollback_rejects_mixed_release_and_allows_partial_switch_retry(mini):
+    target = next_release(mini)
+    helper = mini.config / "daily_sync.py"
+    helper.write_bytes(b"# original helper\n")
+    prior_pin = mini.pin.read_bytes()
+    original_sop = mini.sop.read_bytes()
+    code, switched = run(mini, "switch", target, "--apply")
+    assert code == 0, switched
+    backup = switched["backup_dir"]
+    target_pin = mini.pin.read_bytes()
+
+    helper.write_bytes(b"# newer helper\n")
+    before = tree_contents(mini.home)
+    code, result = run(mini, "rollback", backup, "--apply")
+    assert code == 1, result
+    assert helper.name in result["error"]
+    assert tree_contents(mini.home) == before
+    helper.write_bytes(b"# original helper\n")
+
+    mini.pin.write_bytes(target_pin.replace(target.encode(), PRIVATE_SHA.encode()))
+    before = tree_contents(mini.home)
+    code, result = run(mini, "rollback", backup, "--apply")
+    assert code == 1, result
+    assert "PIN" in result["error"]
+    assert tree_contents(mini.home) == before
+
+    mini.pin.unlink()
+    before = tree_contents(mini.home)
+    code, result = run(mini, "rollback", backup, "--apply")
+    assert code == 1, result
+    assert "daily_release.py" in result["error"]
+    assert tree_contents(mini.home) == before
+
+    mini.pin.write_bytes(prior_pin)
+    assert target.encode() in mini.sop.read_bytes()
+    code, result = run(mini, "rollback", backup, "--apply")
+    assert code == 0, result
+    assert mini.pin.read_bytes() == prior_pin
+    assert mini.sop.read_bytes() == original_sop
+
+
+def test_prune_protects_opening_evidence_of_flat_position_with_exit_attempt(mini):
+    unrelated, opening, discipline, closing, _ = retained_snapshots(mini, 5)
+    opening_info = ledger_path(
+        mini, f"reports/_evidence/{mini.history}/v01/report-verification.json"
+    )
+    write_json(opening_info, {"source": {"commit": opening}})
+    closing_info = ledger_path(
+        mini, f"reports/_evidence/{mini.today}/v01/report-verification.json"
+    )
+    write_json(closing_info, {"source": {"commit": closing}})
+    close_line = {
+        "item": "exit", "action": "exit-long",
+        "origin": {
+            "report": f"{mini.history}/v01/{'a' * 64}",
+            "discipline": {"release": discipline},
+        },
+    }
+    paper = ledger_path(mini, "reports/_evidence/.paper-entry/state.sqlite3")
+    with sqlite3.connect(paper) as db:
+        db.executescript("""
+            CREATE TABLE positions (identity TEXT, body TEXT);
+            CREATE TABLE plans (id TEXT, report_day TEXT, body TEXT);
+            CREATE TABLE current_plan (report_day TEXT, id TEXT);
+            CREATE TABLE attempts (token TEXT, item TEXT, state TEXT, filled INTEGER,
+                                   plan TEXT);
+            INSERT INTO positions VALUES ('flat', '{"quantity": "0"}');
+            INSERT INTO attempts VALUES ('attempt', 'exit', 'unknown', 0, 'close');
+        """)
+        db.executemany("INSERT INTO plans VALUES (?, ?, ?)", [
+            ("open", mini.history, json.dumps({
+                "report_version": "v01", "lines": [{"item": "entry"}],
+            })),
+            ("close", mini.today, json.dumps({
+                "report_version": "v01", "lines": [close_line],
+            })),
+        ])
+
+    before = tree_contents(mini.home)
+    code, result = run(mini, "prune", "--keep", "1")
+    assert code == 0, result
+    assert result["eligible_shas"] == [unrelated]
+    assert "pending paper close opening report" in result["protected_reasons"][opening]
+    assert "pending paper close discipline" in result["protected_reasons"][discipline]
+    assert tree_contents(mini.home) == before
+
+    with sqlite3.connect(paper) as db:
+        db.execute("UPDATE attempts SET state='filled', filled=1")
+    code, result = run(mini, "prune", "--keep", "1")
+    assert code == 0, result
+    assert {opening, discipline}.isdisjoint(result["eligible_shas"])
+
+    with sqlite3.connect(paper) as db:
+        db.execute("DELETE FROM attempts")
+        db.execute("INSERT INTO current_plan VALUES (?, 'close')", (mini.today,))
+    code, result = run(mini, "prune", "--keep", "1")
+    assert code == 0, result
+    assert {opening, discipline}.isdisjoint(result["eligible_shas"])
+
+    opening_info.unlink()
+    code, result = run(mini, "prune", "--keep", "1")
+    assert code == 1, result
+    assert result["eligible_shas"] == result["suggested_commands"] == []
+    assert "opening source.commit" in result["unknown_references"][0]
+
+    write_json(opening_info, {"source": {"commit": opening}})
+    close_line.pop("origin")
+    with sqlite3.connect(paper) as db:
+        db.execute("UPDATE plans SET body=? WHERE id='close'", (json.dumps({
+            "report_version": "v01", "lines": [close_line],
+        }),))
+    code, result = run(mini, "prune", "--keep", "1")
+    assert code == 1, result
+    assert result["eligible_shas"] == result["suggested_commands"] == []
+    assert "origin" in result["unknown_references"][0]
+
+    with sqlite3.connect(paper) as db:
+        db.execute("DELETE FROM current_plan")
+        db.execute(
+            "INSERT INTO attempts VALUES ('lost', 'missing', 'unknown', 0, 'close')"
+        )
+    code, result = run(mini, "prune", "--keep", "1")
+    assert code == 1, result
+    assert result["eligible_shas"] == result["suggested_commands"] == []
+    assert "plan line" in result["unknown_references"][0]
+
+
+@pytest.mark.parametrize("marker", ["initialized", "receipt"])
+def test_prune_fails_closed_when_initialized_manual_ledger_is_missing(mini, marker):
+    retained_snapshots(mini, 3)
+    manual = ledger_path(mini, "manual-paper/trades.sqlite3")
+    if marker == "initialized":
+        manual.with_name(".initialized").touch()
+    else:
+        display = mini.state / "manual-display"
+        display.mkdir()
+        write_json(display / f"latest-{mini.today}.json", {})
+    before = tree_contents(mini.home)
+
+    code, result = run(mini, "prune", "--keep", "1")
+
+    assert code == 1, result
+    assert result["eligible_shas"] == result["suggested_commands"] == []
+    assert any(
+        "trades.sqlite3" in item and "previously initialized" in item
+        for item in result["unknown_references"]
+    )
+    assert tree_contents(mini.home) == before
+
+
+def test_competing_launchd_trigger_rejects_verify_and_switch_reload(mini):
+    install_fake_launchd(mini)
+    target = next_release(mini)
+    plist = plistlib.loads(mini.plist.read_bytes())
+    plist["RunAtLoad"] = True
+    mini.plist.write_bytes(plistlib.dumps(plist))
+    mini.loaded.write_bytes(mini.plist.read_bytes())
+    (mini.config / ".release.lock").touch()
+    before = tree_contents(mini.home)
+
+    code, result = run(mini, "verify", "--check-launchd")
+    assert code == 1, result
+    assert "competing trigger" in result["error"]
+
+    for mode in ([], ["--apply"]):
+        code, result = run(mini, "switch", target, "--reload-launchd", *mode)
+        assert code == 1, result
+        assert "competing trigger" in result["error"]
+        assert tree_contents(mini.home) == before
+    assert not mini.launch_log.exists()
+
+
+def test_status_and_switch_detect_live_host_locks_read_only(mini):
+    install_fake_launchd(mini)
+    target = next_release(mini)
+    names = ["hourly.lock", f"{mini.today}.sync.lock", f"{mini.today}.host.lock"]
+    with ExitStack() as stack:
+        for name in (*names, f"{mini.history}.sync.lock"):
+            stream = stack.enter_context((mini.state / name).open("wb"))
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        before = tree_contents(mini.home)
+        expected = [{"file": name, "kind": "lock"} for name in sorted(names)]
+
+        code, result = run(mini, "status")
+        assert code == 0, result
+        assert result["blockers"] == expected
+        code, result = run(mini, "switch", target, "--apply")
+        assert code == 1, result
+        assert result["blockers"] == expected
+        assert tree_contents(mini.home) == before
+
+    code, result = run(mini, "status")
+    assert code == 0, result
+    assert result["blockers"] == []
+    assert tree_contents(mini.home) == before
+
+
+def test_default_rollback_reloads_after_failed_switch_bootstrap(mini):
+    install_fake_launchd(mini)
+    target = next_release(mini)
+    prior_pin = mini.pin.read_bytes()
+    original_plist = mini.plist.read_bytes()
+    mini.loaded.write_bytes(original_plist)
+    (mini.home.parent / "fail-bootstrap-once").touch()
+
+    code, switched = run(mini, "switch", target, "--reload-launchd", "--apply")
+    assert code == 1, switched
+    assert "bootstrap" in switched["error"]
+    assert not mini.loaded.exists()
+    assert mini.launch_calls() == ["bootout", "bootstrap"]
+
+    code, result = run(mini, "rollback", "--apply")
+
+    assert code == 0, result
+    assert result["reload_launchd"] is True
+    assert result["verification"]["launchd"]["loaded"] is True
+    assert mini.loaded.read_bytes() == original_plist
+    assert mini.pin.read_bytes() == prior_pin
+    assert mini.launch_calls() == [
+        "bootout", "bootstrap", "bootout", "bootstrap", "print",
+    ]
+    manifest = Path(switched["backup_dir"]) / "backup-manifest.json"
+    data = json.loads(manifest.read_text())
+    assert mini.plist.name not in data["prior_changed_files"]
+    assert data["launchd_reloaded"] is True
+
+
+def test_switch_preserves_private_reader_sharing_the_prior_release_sha(mini):
+    target = next_release(mini)
+    private = (
+        f"private-entry-releases/{mini.sha}/reader.py\n"
+        f"分组阅读器版本为 `{mini.sha}`\n"
+    )
+    mini.sop.write_text(mini.sop.read_text() + private)
+
+    code, result = run(mini, "switch", target, "--apply")
+
+    assert code == 0, result
+    expected = f"Use skill-releases/{target}/services/trend_v3\n" + private
+    assert mini.sop.read_text() == expected
+    code, result = run(mini, "verify", "--sha", target, "--prior-sha", mini.sha)
+    assert code == 0, result
+
+    mini.sop.write_text(mini.sop.read_text() + f"Stale release {mini.sha}\n")
+    code, result = run(mini, "verify", "--prior-sha", mini.sha)
+    assert code == 1, result
+    assert "prior SHA" in result["error"]
