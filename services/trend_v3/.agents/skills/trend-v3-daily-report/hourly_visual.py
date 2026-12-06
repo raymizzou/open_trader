@@ -19,6 +19,7 @@ from collection import (
     count_reconciled,
     reconciliation_fields,
     same_board_class_scope,
+    same_member_fact,
     save,
     state_lock,
     strength_value,
@@ -196,14 +197,17 @@ def board_observation(state, args, board, observed):
             default=None,
         )
         if baseline is not None:
-            previous = page_time(baseline).isoformat()
+            baseline_page = page_time(baseline)
+            previous = baseline_page.isoformat()
+            baseline_day = baseline_page.date().isoformat()
             old_versions = {
-                row["name"]: class_marker(
-                    row["version"], valid_date(row.get("row_date")),
-                )
+                row["name"]: class_marker(row["version"], row_date)
                 for row in full_board_rows(baseline)
                 if board_text(row.get("source")) and board_text(row.get("version"))
-                and valid_date(row.get("row_date"))
+                and (row_date := valid_date(row.get("row_date")))
+                and row_date <= baseline_day
+                and visual_candidate_strength(row.get("strength"))
+                and row.get("indicator", "green") == "green"
             }
             # The daily proof can supply a watermark but cannot itself claim
             # any member read for the current version.
@@ -368,14 +372,6 @@ def daily_boards(state_path, day, before):
             and isinstance(value.get("rows"), list)
         ):
             yield value
-
-
-def same_member_fact(first, second):
-    return first.keys() == second.keys() and all(
-        Decimal(value) == Decimal(second[key]) if key == "strength"
-        else value == second[key]
-        for key, value in first.items()
-    )
 
 
 def prior_members(args, name, candidate, observed):

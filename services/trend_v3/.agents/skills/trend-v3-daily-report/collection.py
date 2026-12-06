@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from itertools import combinations
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -1763,6 +1764,19 @@ def visual_member_record(row, observed_day):
     }
 
 
+def same_member_fact(first, second):
+    if (
+        first["removed"] != second["removed"]
+        or first["data_date"] != second["data_date"]
+    ):
+        return False
+    return first["removed"] or (
+        first["temperature"] == second["temperature"]
+        and Decimal(str(first["strength"])) == Decimal(str(second["strength"]))
+        and sorted(set(first["signals"])) == sorted(set(second["signals"]))
+    )
+
+
 def validate_board_roster(entry, rows):
     complete = entry["complete"]
     roster_complete = entry.get("roster_complete", complete)
@@ -2092,6 +2106,59 @@ def parent_scope_update(entry, row, closed_boards):
     return update
 
 
+def reconcile_class_scans(scans):
+    # Prefer verified complete evidence, with stable metadata and row provenance
+    # when independently sourced scans share the same observation time.
+    if len(scans) > 1:
+        scans = sorted(
+            scans, reverse=True, key=lambda scan: (
+                scan["complete"], scan["page_timestamp"],
+                scan["version_key"][0] == "class", json.dumps(scan, sort_keys=True),
+            ),
+        )
+    scopes = [
+        (scan["version_key"], scan["page_timestamp"], scan["row_date"])
+        for scan in scans
+    ]
+    compatible = all(
+        same_board_class_scope(*first, *second)
+        or same_board_class_scope(*second, *first)
+        for first, second in combinations(scopes, 2)
+    )
+    merged, conflicts = {}, set()
+    complete_sets = []
+    for scan in scans:
+        identities = set()
+        version = {
+            key: scan.get(key) for key in ("row_date", "version_key", "class_version")
+        }
+        for kind in VISUAL_MEMBER_LISTS:
+            for row in scan[kind]:
+                identity = tuple(row[key] for key in MEMBER_IDENTITY)
+                identities.add((identity, kind))
+                member = row | {"observed_at": scan["observed_at"]}
+                old_kind, old_member, _ = merged.setdefault(
+                    identity, (kind, member, version),
+                )
+                if old_kind != kind or not same_member_fact(old_member, member):
+                    conflicts.add(identity)
+        if scan["complete"]:
+            complete_sets.append(identities)
+    for identity in conflicts:
+        merged.pop(identity)
+    merged_set = {(identity, kind) for identity, (kind, _, _) in merged.items()}
+    complete = bool(complete_sets) and compatible and not conflicts and all(
+        identities == merged_set for identities in complete_sets
+    )
+    entry = {
+        key: value for key, value in scans[0].items() if key not in VISUAL_MEMBER_LISTS
+    }
+    entry["complete"] = complete
+    if not complete:
+        entry["status"] = "partial"
+    return entry, merged, conflicts
+
+
 def export_classes(entries, board, board_entries):
     closed_boards = sorted(
         ((observed, entry, names) for _, observed, entry in board_entries
@@ -2099,18 +2166,23 @@ def export_classes(entries, board, board_entries):
         key=lambda board: board[0], reverse=True,
     )
     classes, first, members_by_group, first_members = {}, {}, {}, {}
-    prior_by_group = {}
+    prior_by_group, conflicts_by_group = {}, {}
     last_complete = {}
+    batches = {}
     for _, observed, entry in entries:
-        name = entry["group"]
+        batches.setdefault((observed, entry["group"]), []).append(entry)
+    for (observed, name), scans in sorted(batches.items()):
+        entry, merged, batch_conflicts = reconcile_class_scans(scans)
         include_first(first, name, observed)
         snapshot = members_by_group.setdefault(name, {})
         prior = prior_by_group.setdefault(name, {})
+        conflicts = conflicts_by_group.setdefault(name, {})
         previous = classes.get(name)
         if entry["complete"]:
             # A complete scan supersedes all previous membership for this group.
             snapshot.clear()
             prior.clear()
+            conflicts.clear()
             last_complete[name] = entry["observed_at"]
         elif previous:
             previous_at = visual_instant(previous["observed_at"])
@@ -2128,32 +2200,29 @@ def export_classes(entries, board, board_entries):
                 )
             ):
                 retain_prior_members(snapshot, prior)
+                conflicts.clear()
 
         first_by_identity = first_members.setdefault(name, {})
-        version = {key: entry[key] for key in ("row_date", "version_key")}
-        version["class_version"] = entry.get("class_version")
-        for members in (entry["members"], entry["stale_members"]):
-            for row in members:
-                member = row | {"observed_at": entry["observed_at"]}
-                identity = tuple(member[key] for key in MEMBER_IDENTITY)
-                include_first(first_by_identity, identity, observed)
-                prior.pop(identity, None)
-                kind = "members"
-                if member["data_date"] != entry["row_date"]:
-                    kind = "stale_members"
-                    member.update(status="stale_date", applicable=False)
-                snapshot[identity] = (kind, member, version)
-        classes[name] = {
-            key: value for key, value in entry.items() if key not in VISUAL_MEMBER_LISTS
-        }
+        for identity, member in merged.items():
+            include_first(first_by_identity, identity, observed)
+            prior.pop(identity, None)
+            conflicts.pop(identity, None)
+            snapshot[identity] = member
+        for identity in batch_conflicts:
+            include_first(first_by_identity, identity, observed)
+            snapshot.pop(identity, None)
+            conflicts[identity] = observed.isoformat()
+        classes[name] = entry
     latest_rows = {row["name"]: row for row in board["rows"] + board["partial_rows"]}
     active, historical = {}, {}
     for name, entry in classes.items():
         snapshot = members_by_group[name]
         prior = prior_by_group[name]
+        conflicts = conflicts_by_group[name]
         scope_update = parent_scope_update(entry, latest_rows.get(name), closed_boards)
         if scope_update:
             retain_prior_members(snapshot, prior)
+            conflicts.clear()
             entry = {
                 **{key: entry[key] for key in (
                     "report_date", "launch", "group", "observed_at",
@@ -2179,6 +2248,12 @@ def export_classes(entries, board, board_entries):
         entry["prior_version_members"] = [
             member | {"first_observed_at": first_members[name][identity].isoformat()}
             for identity, member in prior.items()
+        ]
+        if conflicts:
+            entry.update(complete=False, status="partial")
+        entry["conflicting_members"] = [
+            dict(zip(MEMBER_IDENTITY, identity), observed_at=at, status="conflicting")
+            for identity, at in sorted(conflicts.items())
         ]
         destination = (
             historical if scope_update.get("status") == "removed_from_board" else active
@@ -2281,7 +2356,12 @@ def export_visual_evidence(args):
     board, last_complete = export_board(boards)
     acquisition = None
     if boards:
-        selected = boards[-1][2]
+        selected = max(
+            boards,
+            key=lambda item: (
+                item[1], item[0], closed_board_roster(item[2]) is not None,
+            ),
+        )[2]
         if last_complete:
             complete_at = visual_instant(last_complete["observed_at"])
             complete_roster = closed_board_roster(last_complete)

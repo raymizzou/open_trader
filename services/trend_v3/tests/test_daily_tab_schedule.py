@@ -651,6 +651,38 @@ def equity_board_target(payload, target):
     return payload
 
 
+@pytest.mark.parametrize(("strength", "indicator"), [
+    pytest.param(50, "green", id="midrange"),
+    pytest.param(None, "green", id="unreadable"),
+    pytest.param(85, "flashing_yellow", id="non-green"),
+])
+def test_recovered_daily_baseline_only_dedupes_eligible_classes(
+    host, strength, indicator,
+):
+    host.tick("2026-12-01T16:00:00")
+    legacy_row = group("C", version="v1", strength=85)
+    del legacy_row["indicator"]
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:01:00", "2026-12-01T20:30+08:00",
+        [group("A", version="v1", strength=strength, indicator=indicator),
+         group("B", version="v1", strength=85), legacy_row],
+    ) | {"page_evidence": "fixture/formal-daily-baseline"})
+    state = visual_pool_path(host).parent.parent / ".hourly-visual.json"
+    assert not state.exists()
+
+    host.tick("2026-12-01T22:00:00")
+    current = host.skill("board", board(
+        "2026-12-01T22:01:00", "2026-12-01T21:30+08:00",
+        [group("A", version="v1", strength=83),
+         group("B", version="v1", strength=85),
+         group("C", version="v1", strength=85)],
+    ))
+    assert current["candidates"] == ["A"]
+    assert host.skill("members", membership(
+        "A", "2026-12-01T22:02:00", [member("NEW")],
+    ))["complete"] is True
+
+
 @pytest.mark.parametrize(
     "intervening_strength", [None, 50], ids=["unreadable", "midrange"],
 )
@@ -968,6 +1000,43 @@ def test_exported_board_closeout_does_not_recycle_scores_after_roster_change(
         assert receipt["collection"] == acquisition["coverage"] == "partial"
         assert acquisition["rows"] == receipt["acquisition"]["rows"] == []
         assert acquisition["observed_at"] == f"2026-12-01T{cutoff_hour}:01:00+08:00"
+
+
+def test_acquisition_uses_latest_observation_after_roster_change(host):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("基线")],
+    ))
+    host.tick("2026-12-01T21:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T21:01:00", "2026-12-01T20:30+08:00",
+        [group("A", version="v1")],
+    ))["candidates"] == ["A"]
+    assert host.skill("members", membership(
+        "A", "2026-12-01T21:02:00", [member("OLD")],
+    ))["complete"] is True
+    host.tick("2026-12-01T22:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T22:01:00", "2026-12-01T21:59+08:00", [group("A")],
+        complete=False,
+    ))["status"] == "partial"
+    host.tick("2026-12-01T23:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T23:01:00", "2026-12-01T21:30+08:00", [group("B", strength=None)],
+    ))["status"] == "current"
+
+    pool = visual_pool_path(host)
+    result = export_visual_pool(host, pool, "2026-12-01T23:30:00+08:00")
+    assert result.returncode == 0, result.stderr
+    exported = json.loads(result.stdout)
+    assert "A" not in exported["classes"]
+    assert exported["historical_classes"]["A"]["status"] == "removed_from_board"
+    acquisition = exported["board_acquisition"]
+    host.closeout("2026-12-02", acquisition)
+    receipt = json.loads(pool.with_name("daily-completion.json").read_bytes())
+    assert receipt["collection"] == acquisition["coverage"] == "partial"
+    assert acquisition["observed_at"] == "2026-12-01T23:01:00+08:00"
+    assert receipt["acquisition"]["rows"] == acquisition["rows"] == []
 
 
 def test_unreadable_class_reenters_closed_roster_pending_rescan(host):
@@ -2512,8 +2581,8 @@ def test_hourly_member_collection_respects_class_strength_boundaries(host):
 
 
 @pytest.mark.parametrize(
-    "tie", ["compatible", "strength-conflict", "extra-partial", "stale-conflict",
-            "all-partial"],
+    "tie", ["compatible", "different-sources", "strength-conflict", "signal-conflict",
+            "extra-partial", "stale-conflict", "all-partial"],
 )
 def test_member_changes_resolve_same_time_daily_comparisons(host, tie):
     host.tick("2026-12-01T16:00:00")
@@ -2528,6 +2597,8 @@ def test_member_changes_resolve_same_time_daily_comparisons(host, tie):
         "X", strength="80.00",
         data_date="2026-11-30" if tie == "stale-conflict" else "2026-12-01",
     )]
+    if tie == "different-sources":
+        first[0]["source"] = "fixture/screenshot-partial"
     if tie == "extra-partial":
         first.append(member("W"))
     first_scan = host.skill("members", membership(
@@ -2539,6 +2610,10 @@ def test_member_changes_resolve_same_time_daily_comparisons(host, tie):
     second = [member("Y", strength=85)]
     if second_complete:
         second.insert(0, member("X", strength=strength_x))
+        if tie == "different-sources":
+            second[0]["source"] = "fixture/screenshot-complete"
+        if tie == "signal-conflict":
+            second[0]["signals"] = ["温转热"]
     second_scan = host.skill("members", membership(
         "A", "2026-12-01T21:02:00", second, complete=second_complete,
     ))
@@ -2559,7 +2634,10 @@ def test_member_changes_resolve_same_time_daily_comparisons(host, tie):
     ))["candidates"] == ["A"]
     current = host.skill("members", membership(
         "A", "2026-12-01T22:02:00",
-        [member("X", strength=90 if tie == "extra-partial" else strength_x),
+        [member("X", strength=(
+            90 if tie in ("extra-partial", "different-sources", "signal-conflict")
+            else strength_x
+         )),
          member("Y", strength=91 if tie == "all-partial" else 85), member("Z")],
     ))
     assert current["complete"] is True
@@ -2568,11 +2646,104 @@ def test_member_changes_resolve_same_time_daily_comparisons(host, tie):
         {"instrument_id": "Y", "kind": "current"},
         {"instrument_id": "Z", "kind": "current"},
     ]
-    if tie == "compatible":
+    if tie in ("compatible", "different-sources"):
         expected[2]["kind"] = "added"
+        if tie == "different-sources":
+            expected[0].update(kind="changed", fields=["strength"])
     elif tie == "all-partial":
         expected[1].update(kind="changed", fields=["strength"])
     assert current["changes"] == expected
+
+
+@pytest.mark.parametrize("scenario", ["conflict", "compatible", "extra", "scope"])
+def test_export_reconciles_tied_member_scans_in_either_order(host, scenario):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("基线")],
+    ))
+    page = "2026-12-01T20:30+08:00"
+    row_a = group("A", version="v1")
+    host.tick("2026-12-01T21:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T21:01:00", page, [row_a],
+    ))["candidates"] == ["A"]
+    tied_at = "2026-12-01T21:02:00"
+    first_x = member("X", strength=80, source="fixture/partial-screenshot")
+    second_x = member("X", strength="80.00", source="fixture/other-screenshot")
+    row_y = member("Y", strength=85, signals=["s"])
+    if scenario == "conflict":
+        assert host.skill("members", membership(
+            "A", "2026-12-01T21:01:30", [first_x], complete=False,
+        ))["complete"] is False
+        first = [first_x, row_y]
+        second = [second_x | {"strength": 90, "signals": ["温转热"]}, row_y]
+    elif scenario == "extra":
+        first, second = [member("W")], [second_x]
+    else:
+        first, second = [first_x], [second_x, row_y]
+    assert host.skill("members", membership(
+        "A", tied_at, first, complete=False,
+    ))["complete"] is False
+    second_complete = scenario != "conflict"
+    assert host.skill("members", membership(
+        "A", tied_at, second, complete=second_complete,
+    ))["complete"] is second_complete
+
+    pool = visual_pool_path(host)
+    value = json.loads(pool.read_bytes())
+    scans = value["member_observations"]
+    if scenario == "scope":
+        # The exporter accepts separately sourced scans with verified parents.
+        parent = value["board_observations"][-1]
+        value["board_observations"].append(parent | {
+            "rows": [parent["rows"][0] | {"version": "v2"}],
+        })
+        scans[-1].update(class_version="v2", version_key=["class", "v2"])
+
+    snapshots = []
+    for ordered in (scans, list(reversed(scans))):
+        pool.write_text(json.dumps(value | {"member_observations": ordered}))
+        result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+        assert result.returncode == 0, result.stderr
+        snapshots.append(json.loads(result.stdout)["classes"]["A"])
+    assert snapshots[0] == snapshots[1]
+    scan = snapshots[0]
+    assert scan["complete"] is (scenario == "compatible")
+    if scenario != "compatible":
+        assert scan["status"] == "partial"
+    if scenario == "conflict":
+        assert [row["instrument_id"] for row in scan["members"]] == ["Y"]
+        assert scan["conflicting_members"] == [{
+            "market": "US", "instrument_type": "ETF", "instrument_id": "X",
+            "observed_at": tied_at + "+08:00", "status": "conflicting",
+        }]
+        assert scan["stale_members"] == scan["prior_version_members"] == []
+        host.tick("2026-12-01T22:00:00")
+        assert host.skill("board", board(
+            "2026-12-01T22:01:00", page, [row_a],
+        ))["candidates"] == ["A"]
+        assert host.skill("members", membership(
+            "A", "2026-12-01T22:02:00",
+            [member("X", strength=93, signals=["缩量"])], complete=False,
+        ))["complete"] is False
+        result = export_visual_pool(host, pool, "2026-12-01T22:30:00+08:00")
+        assert result.returncode == 0, result.stderr
+        scan = json.loads(result.stdout)["classes"]["A"]
+        assert scan["conflicting_members"] == []
+        assert {row["instrument_id"]: row["signals"] for row in scan["members"]} == {
+            "X": ["缩量"], "Y": ["s"],
+        }
+        x = next(row for row in scan["members"] if row["instrument_id"] == "X")
+        assert x["observed_at"] == "2026-12-01T22:02:00+08:00"
+        assert x["first_observed_at"] == "2026-12-01T21:01:30+08:00"
+    else:
+        assert scan["conflicting_members"] == []
+        expected = {"W", "X"} if scenario == "extra" else {"X", "Y"}
+        assert {row["instrument_id"] for row in scan["members"]} == expected
+        if scenario == "compatible":
+            assert [row["instrument_id"] for row in scan["members"]] == ["X", "Y"]
+            assert scan["members"][0]["source"] == "fixture/other-screenshot"
+            assert scan["member_count"] == 2
 
 
 def test_member_changes_use_comparable_daily_evidence(host):
