@@ -539,8 +539,11 @@ hc run --bg --json --name <task-reviewer> --cwd <approved-worktree>
 ```
 
 Verify the effective `gpt-6.2-astra`, `xhigh` and default tier, and the read-only
-policy. Give the reviewer the exact target, approved contract, and focused
-verification evidence. The reviewer uses Git read-only and reports to Main.
+policy. Give the reviewer the exact target, approved design intent, real
+operating flow/assumptions, explicit non-goals, approved contract, and focused
+verification evidence. Instruct the reviewer to evaluate the diff against that
+approved design intent rather than inventing out-of-scope threat models or
+unplanned subsystems or files. The reviewer uses Git read-only and reports to Main.
 Main collects external dots/Opus GitHub feedback in parallel. Preserve findings
 from earlier reviews and assess them against the current candidate.
 
@@ -591,8 +594,10 @@ unresolved blockers prevent a review-ready claim; advisory items may remain with
 a recorded nonblocking disposition and owner.
 
 Assign routine scope-local findings as one whole repair batch to the existing
-worker. Preserve TDD, financial/identity/UNKNOWN/no-replay protections, negative
-assertions and directly affected consumer verification. After focused checks,
+worker. Small real bugs that fit the approved scope and design flow are fixed
+automatically without artificial round limits, preserving TDD,
+financial/identity/UNKNOWN/no-replay protections, negative assertions and
+directly affected consumer verification. After focused checks,
 Main stages/commits/pushes only task changes to the same open PR under standing
 publication authority and refreshes independent review and feedback. Main replies
 in each relevant thread with the fix, published commit and validation evidence.
@@ -602,13 +607,26 @@ thread state. Never resolve merely because a finding was read, assigned, outdate
 or disputed. Reply with and track the disposition of top-level/review-body findings.
 A review result is not GitHub APPROVE or merge authority.
 
-Pause architectural, complex, materially expanded or uncertain-contract repairs.
-Present the concrete issue, proposed paths/impact, risk and validation in concise
-normal chat and obtain the user's decision before expanded implementation.
-Continue independent in-scope work where possible. A comment is evidence to assess,
-not authority to alter the approved contract. Report disputed or externally blocked
-decisions with the reason, decision needed and next owner; do not weaken tests,
-retry until green or run duplicate full suites.
+Treat design-intent drift and expectation changes as the required confirmation
+breakpoint. Specifically, pause and confirm with Ray in concise normal chat
+before implementing whenever:
+
+- A review finding conflicts with the approved scope, operating flow, or explicit
+  non-goals (indicating the reviewer did not apply the approved design intent or
+  asks to defend out-of-scope scenarios or add unplanned persistence, migrations,
+  or subsystems). If the request is clearly outside the approved design intent,
+  Main records a nonblocking out-of-scope rationale and clarifies the approved
+  design intent to the reviewer rather than patching blindly; if the finding
+  exposes a real gap that warrants expanding the design, obtain Ray's approval
+  first.
+- A proposed repair would change any design expectation, contract, or existing
+  test expectation or fixture semantics. Never silently adjust design or test
+  expectations to satisfy a review comment.
+
+Continue independent in-scope work where possible. A comment is evidence to
+assess, not authority to alter the approved contract. Report disputed or
+externally blocked decisions with the reason, decision needed and next owner;
+do not weaken tests, retry until green or run duplicate full suites.
 
 After merge, repairs require a new isolated branch and PR and separate merge
 authorization. Track final exact main SHA, run, attempt and actual CI result;
@@ -623,13 +641,18 @@ hold for the current PR candidate:
 
 - The local `gpt-6.2-astra` reviewer (`xhigh`, default tier) has completed the
   independent review of the current published head and base.
-- Every confirmed P0/P1 finding has a published fix with focused verification
-  and refreshed independent review, or an explicit disposition from Ray.
+- Every confirmed P0/P1 finding within the approved scope and design intent has a
+  published fix with focused verification and refreshed independent review, or
+  an explicit disposition from Ray.
 - The exact PR candidate for the current head has `CI / required` at `SUCCESS`.
 
-Record fresh complete feedback and its dispositions. Unfinished verification,
-review and repair work remains Main-owned. Continue pending dots/Opus collection
-alongside delivery.
+Review does not require proving that every imagined or out-of-scope failure mode
+is impossible; it ends once the approved simple, working design passes focused
+verification, confirmed in-scope blockers are resolved, and `CI / required` is
+`SUCCESS`. Record fresh complete feedback, declined out-of-scope items with
+their rationale, and all dispositions concisely in the merge handoff. Unfinished
+verification, review and repair work remains Main-owned. Continue pending
+dots/Opus collection alongside delivery.
 
 After explicit user authorization for that PR's GitHub merge, Main verifies the
 repository, base `main`, open state, expected head SHA and absence of conflicts,

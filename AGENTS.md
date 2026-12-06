@@ -109,10 +109,12 @@ same task tab. The worker uses `gpt-6.2-sol` with `high` reasoning and
 worker's explicit brief ACK before editing starts. See
 [implementation setup](docs/operations/agent-verification.md#implementation-and-tdd).
 
-Before requesting plan approval, explain the current problem, intended behavior,
-key tradeoff or risk, and focused validation in plain language. Once approved,
-continue within that scope without repeated approval requests; material scope
-or risk changes and the existing action-specific approval boundaries still apply.
+Before requesting plan approval, explain the current problem, intended design
+flow and operating assumptions, explicit non-goals, key tradeoff or risk, and
+focused validation in plain language. Once approved, continue within that scope
+without repeated approval requests; material scope, design-flow, expectation,
+or risk changes and the existing action-specific approval boundaries still
+apply.
 
 Main owns investigation, planning, acceptance, Git and publication. Before
 implementation, include one concise [impact map](docs/operations/agent-verification.md#implementation-impact-map)
@@ -287,8 +289,10 @@ visible pane in the same task tab. Use `gpt-6.2-astra`, `xhigh` reasoning,
 `service_tier="default"`, `--sandbox read-only`, and `--ask-for-approval never`.
 The reviewer examines the exact published `base...head` diff and reports to Main.
 Main collects GitHub feedback from dots and Opus in parallel. Preserve confirmed
-findings from earlier reviews. Pin issue scope, PR URL, head/base SHAs and
-verification. Record local Astra review, external dots/Opus feedback, unresolved
+findings from earlier reviews. Pin issue scope, the approved design intent,
+operating flow, explicit non-goals, PR URL, head/base SHAs and verification so
+review stays anchored to the approved design rather than imagined out-of-scope
+scenarios. Record local Astra review, external dots/Opus feedback, unresolved
 findings and exact-SHA CI results separately.
 No comments means no feedback observed, not completed review. A missing head CI
 run is not PASS. Follow the
@@ -306,14 +310,25 @@ assertions, then publish focused-check evidence and the fix commit in the releva
 thread. Main may reply and resolve verified addressed threads only after the fix
 is published and verified; reading, assignment, outdated status or dispute is not
 resolution. Reply and track dispositions for top-level/review-body findings.
-Pause architectural, complex, materially expanded or uncertain-contract repairs
-for the user's decision in normal chat. Keep ownership until the defined handoff
+Small real bugs that fit the approved scope and design flow are fixed
+automatically without artificial round limits. The required breakpoint for user
+confirmation is when a review finding conflicts with the approved scope,
+operating flow, or explicit non-goals (showing the reviewer expanded beyond the
+approved design intent) or when a repair would alter any design expectation or
+test expectation: decline clearly out-of-scope demands with a recorded rationale
+and clarify the approved design intent instead of adding unplanned subsystems,
+and pause for Ray's confirmation before expanding the design or changing any
+design or test expectation. Keep ownership until the defined handoff
 or recorded stopping condition. Completed review and repaired blockers remain
 Main's responsibility. Report unfinished review, feedback and verification.
 Main requests Ray's merge approval only after local Astra review of the current
-head is complete, every confirmed P0/P1 finding has a published fix with focused
-verification and refreshed review or an explicit Ray disposition, and
-`CI / required` for the current PR candidate is `SUCCESS`. After explicit
+head is complete, every confirmed P0/P1 finding within the approved scope and
+design intent has a published fix with focused verification and refreshed review
+or an explicit Ray disposition, and `CI / required` for the current PR candidate
+is `SUCCESS`. Review ends when the approved simple, working design is verified
+and confirmed in-scope blockers are fixed; do not expand code solely to defend
+every hypothetical scenario. Record declined out-of-scope or nonblocking items
+concisely in the merge handoff. After explicit
 authorization for that PR's merge, verify repository, base `main`, open state,
 expected head SHA and absence of conflicts. Then merge through GitHub with the
 expected head. Unknown mergeability needs a bounded metadata refresh. An actual
