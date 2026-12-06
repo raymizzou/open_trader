@@ -207,6 +207,11 @@ def board_observation(state, args, board, observed):
             prior_classes=old_versions, class_versions={},
             completed={}, completed_dates={},
         )
+    present = {row["name"] for row in rows}
+    for field in ("completed", "completed_dates", "prior_classes", "class_versions"):
+        watermarks = state.setdefault(field, {})
+        for name in watermarks.keys() - present:
+            del watermarks[name]
     completed_dates = state.get("completed_dates", {})
     candidates, classes = {}, []
     for row in rows:
@@ -223,16 +228,14 @@ def board_observation(state, args, board, observed):
             if version is not None and row_date else None
         )
         previous_class = state["prior_classes"].get(name)
-        already_known_prior = marker is not None and (
-            previous_class == marker
-            or (isinstance(previous_class, str) and previous_class == version)
-        )
+        already_known_prior = marker is not None and previous_class == marker
         # An opaque class version and the page clock belong to distinct domains.
         key = ["class", version] if version is not None else ["page", current]
         completed = state["completed"].get(name)
-        already_completed = (
-            completed == key and completed_dates.get(name, row_date) == row_date
+        completed_matches = (
+            completed == key or (version is None and completed is not None)
         )
+        already_completed = completed_matches and completed_dates.get(name) == row_date
         is_candidate = (
             state["advanced"]
             and applicable
@@ -240,7 +243,6 @@ def board_observation(state, args, board, observed):
             and update == "updated"
             and board_text(row.get("source"))
             and not already_known_prior and not already_completed
-            and (version is not None or completed is None)
             and row_date and row_date <= updated.date().isoformat()
         )
         if is_candidate:

@@ -1659,6 +1659,11 @@ def visual_instant(value):
     return datetime.fromisoformat(stamp).astimezone(TAIPEI) if stamp else None
 
 
+SHORT_PAGE_TIME = re.compile(
+    r"(?:(?:更新日期|更新时间)[:：]\s*)?(\d\d)[/-](\d\d)\s+(\d\d):(\d\d)"
+)
+
+
 def visual_page_time(displayed, normalized=None):
     clock = visual_instant(displayed)
     if normalized is None:
@@ -1667,11 +1672,10 @@ def visual_page_time(displayed, normalized=None):
     if clock is not None:
         return clock if clock == full else None
     if full is not None and isinstance(displayed, str):
-        short = re.fullmatch(
-            r"(?:(?:更新日期|更新时间)[:：]\s*)?(\d\d/\d\d \d\d:\d\d)",
-            displayed.strip(),
-        )
-        if short and short[1] == full.strftime("%m/%d %H:%M"):
+        short = SHORT_PAGE_TIME.fullmatch(displayed.strip())
+        if short and tuple(map(int, short.groups())) == (
+            full.month, full.day, full.hour, full.minute,
+        ):
             return full
     return None
 
@@ -1680,10 +1684,9 @@ def fresh_board_page_time(displayed, normalized, observed):
     page = visual_page_time(displayed, normalized)
     if normalized is not None or page is not None:
         return (page, True) if page is not None and page <= observed else (None, False)
-    short = re.fullmatch(
-        r"(?:(?:更新日期|更新时间)[:：]\s*)?(\d\d)[/-](\d\d)\s+(\d\d):(\d\d)",
-        displayed.strip(),
-    ) if isinstance(displayed, str) else None
+    short = None
+    if isinstance(displayed, str):
+        short = SHORT_PAGE_TIME.fullmatch(displayed.strip())
     if short is None:
         return None, True
     month, day, hour, minute = map(int, short.groups())
@@ -2005,6 +2008,11 @@ def parent_scope_update(entry, row, closed_board_at, closed_boards):
 
 
 def export_classes(entries, board, last_complete_board, board_entries):
+    closed_boards = sorted(
+        ((observed, entry["observed_at"], {row["name"] for row in entry["rows"]})
+         for _, observed, entry in board_entries if entry["complete"]),
+        key=lambda board: board[0], reverse=True,
+    )
     classes, first, members_by_group, first_members = {}, {}, {}, {}
     prior_by_group = {}
     last_complete = {}
@@ -2020,8 +2028,13 @@ def export_classes(entries, board, last_complete_board, board_entries):
             snapshot.clear()
             prior.clear()
             last_complete[name] = entry["observed_at"]
-        elif previous and scope != (previous["row_date"], previous["version_key"]):
-            retain_prior_members(snapshot, prior)
+        elif previous:
+            previous_at = visual_instant(previous["observed_at"])
+            if scope != (previous["row_date"], previous["version_key"]) or any(
+                previous_at <= board_at <= observed and name not in names
+                for board_at, _, names in closed_boards
+            ):
+                retain_prior_members(snapshot, prior)
 
         first_by_identity = first_members.setdefault(name, {})
         version = {key: entry[key] for key in ("row_date", "version_key")}
@@ -2043,11 +2056,6 @@ def export_classes(entries, board, last_complete_board, board_entries):
     latest_rows = {row["name"]: row for row in board["rows"] + board["partial_rows"]}
     closed_board_at = (
         last_complete_board["observed_at"] if last_complete_board else None
-    )
-    closed_boards = sorted(
-        ((observed, entry["observed_at"], {row["name"] for row in entry["rows"]})
-         for _, observed, entry in board_entries if entry["complete"]),
-        key=lambda board: board[0], reverse=True,
     )
     active, historical = {}, {}
     for name, entry in classes.items():
@@ -2351,11 +2359,14 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
 
     values = proof.get("rows")
     values = values if isinstance(values, list) else []
-    rows = board_rows(values)
-    needs_reconciliation = board_count_needs_reconciliation(proof, len(rows))
-    max_row_day = None
-    if needs_reconciliation and page is not None:
-        max_row_day = min(day, observed.date().isoformat(), page.date().isoformat())
+    raw_rows = board_rows(values)
+    rows = raw_rows
+    visual_needs_reconciliation = board_count_needs_reconciliation(proof, len(raw_rows))
+    observed_day = observed.date().isoformat()
+    page_day = page.date().isoformat() if page is not None else observed_day
+    max_row_day = min(day, observed_day, page_day)
+    visual_page_ok = not visual_needs_reconciliation or page is not None
+    if visual_needs_reconciliation and page is not None:
         rows = {
             name: row for name, row in rows.items() if row["row_date"] <= max_row_day
         }
@@ -2364,31 +2375,41 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
         for row in values
         if isinstance(row, dict) and board_text(row.get("name"))
     }
-    closed_scope = (
+    base_closed_scope = (
         type(count) is int
         and count > 0
-        and (not needs_reconciliation or page is not None)
         and len(row_dates) == len(values)
         and proof.get("tail_seen") is True
         and board_text(proof.get("tail_evidence"))
     )
     visual_complete = (
-        closed_scope and len(rows) == len(values)
+        base_closed_scope and visual_page_ok and len(rows) == len(values)
         and count_reconciled(proof, count, len(rows))
     )
     fallback = {}
+    combined = rows
+    combined_page_ok = True
     if not visual_complete:
         evidence = board_api_evidence(proof, observed_at, version, cutoff)
-        fallback = board_fallback(evidence, proof.get("gaps"), rows, row_dates)
-        if max_row_day and any(
-            row["row_date"] > max_row_day for row in fallback.values()
-        ):
-            fallback = {}
-    combined = rows | fallback
+        fallback = board_fallback(evidence, proof.get("gaps"), raw_rows, row_dates)
+        if fallback:
+            combined = raw_rows | fallback
+            if board_count_needs_reconciliation(proof, len(combined)):
+                in_date = {
+                    name: row for name, row in combined.items()
+                    if row["row_date"] <= max_row_day
+                }
+                combined_page_ok = page is not None and len(in_date) == len(combined)
+                combined = in_date
+                rows = {name: row for name, row in rows.items() if name in combined}
+                fallback = {
+                    name: row for name, row in fallback.items() if name in combined
+                }
     complete = (
         visual_complete and calls == 0
     ) or (
-        bool(fallback) and closed_scope and row_dates.keys() <= combined.keys()
+        bool(fallback) and base_closed_scope and combined_page_ok
+        and row_dates.keys() <= combined.keys()
         and count_reconciled(proof, count, len(combined))
     )
     result = {

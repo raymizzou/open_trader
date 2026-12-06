@@ -158,6 +158,18 @@ def test_closeout_rejects_contradictory_normalized_page_timestamp(tmp_path):
     assert json.loads(receipt.read_bytes())["collection"] == "workflow_failed"
 
 
+@pytest.mark.parametrize("displayed, expected", [
+    ("01-02 08:00", "complete"), ("01-02 08:10", "workflow_failed"),
+])
+def test_closeout_verifies_hyphenated_page_display(tmp_path, displayed, expected):
+    result, receipt = closeout(tmp_path, visual_proof() | {
+        "page_timestamp": displayed,
+        "page_time_iso": "2025-01-02T08:00:00+08:00",
+    })
+    assert result.returncode == (0 if expected == "complete" else 1), result.stderr
+    assert json.loads(receipt.read_bytes())["collection"] == expected
+
+
 @pytest.mark.parametrize("displayed, normalized", [
     ("2025-01-01T23:00:00+08:00", "2025-01-01T23:00:00+08:00"),
     ("2025-01-01T23:00:00+08:00", None),
@@ -328,6 +340,51 @@ def test_fallback_fills_only_proven_gaps(tmp_path):
         saved = json.loads(receipt.read_bytes())
         assert saved["collection"] != "complete"
         assert saved["acquisition"]["rows"] == [visual_row("Class A", 0)]
+
+
+@pytest.mark.parametrize("case", ["exact", "opaque-discrepancy", "future-fallback"])
+def test_gap_fill_and_count_reconciliation_use_their_own_coverage(tmp_path, case):
+    fallback_day = DAY if case == "future-fallback" else BOARD_DAY
+    gap = {"name": "Class B", "row_date": fallback_day, "field": "strength"}
+    proof = visual_proof() | {
+        "page_timestamp": (
+            "2025-01-01T20:00:00+08:00" if case == "future-fallback" else "上午更新"
+        ),
+        "rows": [
+            visual_row("Class A", 0),
+            visual_row("Class B", None) | {"row_date": fallback_day},
+        ],
+        "coverage": "partial",
+        "gaps": [gap],
+        "board_api_calls": 1,
+        "fallback": {
+            "state": "verified", "source": "private/official-board-response.json",
+            "authorization": "private/confirmed-free", "group": "金融资产",
+            "version": EDITION, "observed_at": "2025-01-02T08:29:00+08:00",
+            "rows": [gap | {"strength": "82.70"}],
+        },
+    }
+    if case != "exact":
+        proof.update(
+            header_count=3, removed_count=1, removed_evidence="screens/removed.png",
+        )
+    result, receipt = closeout(tmp_path, proof)
+    assert result.returncode == 0, result.stderr
+    saved = json.loads(receipt.read_bytes())
+    assert saved["collection"] == ("complete" if case == "exact" else "partial")
+    acquisition = saved["acquisition"]
+    assert acquisition["visual_rows"] == [visual_row("Class A", 0)]
+    assert acquisition["rows"] == (
+        [visual_row("Class A", 0)]
+        if case == "future-fallback" else visual_proof()["rows"]
+    )
+    if case == "exact":
+        assert acquisition["method"] == "visual_api"
+        assert acquisition["board_api_calls"] == 1
+    if case == "opaque-discrepancy":
+        result, receipt = closeout(tmp_path, proof | {"coverage": "complete"})
+        assert result.returncode == 1
+        assert json.loads(receipt.read_bytes())["collection"] == "workflow_failed"
 
 
 def test_verified_fallback_can_fill_a_recorded_gap_omitted_from_visual_rows(tmp_path):
