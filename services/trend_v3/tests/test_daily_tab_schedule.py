@@ -2913,9 +2913,9 @@ def test_member_changes_resolve_same_time_daily_comparisons(host, tie):
     )
     assert result.returncode == 0, result.stderr
     receipt = json.loads(result.stdout)["board_acquisition"]
-    assert [scan["complete"] for scan in receipt["hourly_comparison_members"]] == [
-        False, second_complete,
-    ]
+    proofs = receipt["hourly_comparison_members"]
+    assert [scan["complete"] for scan in proofs] == [False, comparable]
+    assert [scan["tail_seen"] for scan in proofs] == [False, second_complete]
     if tie == "null-row-date":
         receipt["hourly_comparison_members"][0]["row_date"] = None
     host.closeout("2026-12-02", receipt)
@@ -4334,7 +4334,10 @@ def test_acquisition_keeps_explicit_scan_from_unversioned_board(host, prior_vers
     ]
 
 
-@pytest.mark.parametrize("case", ["later-other-version", "reconfirmed-version"])
+@pytest.mark.parametrize("case", [
+    "later-other-version", "explicit-same-page", "explicit-new-page",
+    "reconfirmed-version",
+])
 def test_recovered_hourly_scan_uses_explicit_scope(host, case):
     host.tick("2026-12-01T16:00:00")
     host.skill("board", board(
@@ -4346,7 +4349,7 @@ def test_recovered_hourly_scan_uses_explicit_scope(host, case):
     host.tick("2026-12-01T21:00:00")
     assert host.skill("board", unversioned)["candidates"] == ["A"]
     pool = visual_pool_path(host)
-    if case == "later-other-version":
+    if case != "reconfirmed-version":
         assert host.skill("members", membership(
             "A", "2026-12-01T21:20:00", [member("LATER_V1")],
             class_version="v1", complete=False,
@@ -4370,6 +4373,25 @@ def test_recovered_hourly_scan_uses_explicit_scope(host, case):
     assert recovered["complete"] is True
     assert [row["instrument_id"] for row in recovered["members"]] == ["VALID_V2"]
     assert recovered["changes"] == [{"instrument_id": "VALID_V2", "kind": "current"}]
+    if case != "reconfirmed-version":
+        exported = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+        assert exported.returncode == 0, exported.stderr
+        current = json.loads(exported.stdout)["classes"]["A"]
+        assert current["complete"] is False
+        assert [row["instrument_id"] for row in current["members"]] == ["LATER_V1"]
+        next_page = "2026-12-01T21:30:00+08:00" if case == "explicit-new-page" else page
+        version = "v2" if case.startswith("explicit-") else None
+        host.tick("2026-12-01T22:00:00")
+        assert host.skill("board", board(
+            "2026-12-01T22:01:00", next_page, [group("A", version=version)],
+        ))["candidates"] == ["A"]
+        if version:
+            exported = export_visual_pool(host, pool, "2026-12-01T22:05:00+08:00")
+            assert exported.returncode == 0, exported.stderr
+            current = json.loads(exported.stdout)["classes"]["A"]
+            assert current["status"] == "pending_rescan"
+            assert current["complete"] is False
+            assert current["members"] == []
 
 
 @pytest.mark.parametrize("new_page", [False, True], ids=["same-page", "new-page"])
@@ -4410,7 +4432,7 @@ def test_hourly_completion_preserves_verified_component_version(
     assert current["candidates"] == ([] if next_version == "v2" else ["A"])
 
 
-@pytest.mark.parametrize("submit", ["valid", "ineligible"])
+@pytest.mark.parametrize("submit", ["valid", "ineligible", "no-restoration"])
 def test_recovered_member_submission_requires_eligible_parent_at_scan(host, submit):
     page = "2026-12-01T20:30+08:00"
     pool, value = archived_class_scan(host, "VALID", observed="21:03:00")
@@ -4425,6 +4447,12 @@ def test_recovered_member_submission_requires_eligible_parent_at_scan(host, subm
     value["member_observations"].append(valid | {
         "observed_at": "2026-12-01T21:20:00+08:00", "members": [member("INELIGIBLE")],
     })
+    if submit != "no-restoration":
+        value["board_observations"].append(
+            eligible | {"observed_at": "2026-12-01T21:25:00+08:00"},
+        )
+    else:
+        value["member_observations"].remove(valid)
     pool.write_text(json.dumps(value))
     host.closeout("2026-12-02", baseline)
     (pool.parent.parent / ".hourly-visual.json").unlink()
@@ -4444,6 +4472,24 @@ def test_recovered_member_submission_requires_eligible_parent_at_scan(host, subm
     accepted = host.skill("members", membership(
         "A", "2026-12-01T21:03:00", [member("VALID", signals=["温转热"])],
     ))
+    if submit == "no-restoration":
+        assert accepted["status"] == "partial"
+        assert accepted["complete"] is False
+        assert accepted["members"] == accepted["stale_members"] == []
+        assert accepted["changes"] == []
+        saved = json.loads((pool.parent.parent / ".hourly-visual.json").read_bytes())
+        assert "A" not in saved["completed"]
+        for cutoff, complete in (("21:04:00", True), ("21:21:00", False)):
+            exported = export_visual_pool(host, pool, f"2026-12-01T{cutoff}+08:00")
+            assert exported.returncode == 0, exported.stderr
+            current = json.loads(exported.stdout)["classes"]["A"]
+            assert current["complete"] is complete
+            if complete:
+                assert [row["instrument_id"] for row in current["members"]] == ["VALID"]
+            else:
+                assert current["status"] == "parent_not_applicable"
+                assert current["members"] == []
+        return
     assert accepted["complete"] is True
     assert [row["instrument_id"] for row in accepted["members"]] == ["VALID"]
     assert accepted["changes"] == [{"instrument_id": "VALID", "kind": "current"}]
@@ -4679,7 +4725,9 @@ def test_comparison_receipt_preserves_scope_of_selected_unversioned_board(host, 
 
 @pytest.mark.parametrize(
     "case", ["wrong-version", "contradictory-version", "no-continuity", "other-page",
-             "bad-page", "bad-page-iso", "future-page", "bad-date", "wrong-page-key"],
+             "bad-page", "bad-page-iso", "future-page", "bad-date", "wrong-page-key",
+             "wrong-launch", "wrong-day", "null-launch", "null-day",
+             "earlier-legacy-identity"],
 )
 def test_prior_members_rejects_proof_outside_receipt_scope(host, case):
     host.tick("2026-12-01T16:00:00")
@@ -4690,7 +4738,8 @@ def test_prior_members_rejects_proof_outside_receipt_scope(host, case):
     payload = board(
         "2026-12-01T21:01:00", page, [group("A", version=board_version)],
     ) | {"page_evidence": "fixture/formal"}
-    earlier = case in ("wrong-version", "no-continuity", "other-page")
+    earlier = case in ("wrong-version", "no-continuity", "other-page",
+                       "earlier-legacy-identity")
     at = "2026-12-01T20:32:00" if earlier else "2026-12-01T21:02:00"
     proof = membership(
         "A", at, [member("OLD")], class_version=board_version,
@@ -4712,6 +4761,12 @@ def test_prior_members_rejects_proof_outside_receipt_scope(host, case):
         proof["page_timestamp"] = "2026-12-01T21:15:00+08:00"
     elif case == "bad-date":
         proof["row_date"] = "invalid"
+    elif case in ("wrong-launch", "null-launch"):
+        proof["launch"] = "f" * 32 if case == "wrong-launch" else None
+    elif case in ("wrong-day", "null-day"):
+        proof["report_date"] = "2026-12-01" if case == "wrong-day" else None
+    elif case == "earlier-legacy-identity":
+        proof["scope_continuous"] = True
     host.closeout("2026-12-02", payload | {"hourly_comparison_members": [proof]})
 
     host.tick("2026-12-01T22:00:00")
@@ -5610,3 +5665,293 @@ def test_evening_formal_pass_selects_only_newly_ready_classes(host):
     assert partial["status"] == "partial"
     assert partial["publishable_classes"] == ["假日"]
     assert partial["candidates"] == []
+
+
+@pytest.mark.parametrize(
+    "interruption", ["removed", "version-change", "board-conflict"],
+)
+def test_b19_board_rescan_after_pool_write_without_state_save(host, interruption):
+    pool, _ = archived_class_scan(host, "X")
+    state_path = pool.parent.parent / ".hourly-visual.json"
+    saved = state_path.read_bytes()
+    rows = {
+        "removed": [group("B", strength=50)],
+        "version-change": [group("A", version="v2")],
+        "board-conflict": [group("A", version="v1"), group("A", version="v2")],
+    }[interruption]
+    page = "2026-12-01T20:30:00+08:00"
+    host.tick("2026-12-01T22:00:00")
+    host.skill("board", board("2026-12-01T22:01:00", page, rows))
+    clean_state = state_path.read_bytes()
+    host.tick("2026-12-01T23:00:00")
+    next_board = board("2026-12-01T23:01:00", page, [group("A", version="v1")])
+    state_path.write_bytes(saved)
+    assert host.skill("board", next_board)["candidates"] == ["A"]
+    state_path.write_bytes(clean_state)
+    assert host.skill("board", next_board)["candidates"] == ["A"]
+    exported = export_visual_pool(host, pool, "2026-12-01T23:02:00+08:00")
+    assert exported.returncode == 0, exported.stderr
+    current = json.loads(exported.stdout)["classes"]["A"]
+    assert current["status"] == "pending_rescan"
+    assert current["members"] == []
+
+
+@pytest.mark.parametrize(
+    "reverse", [False, True], ids=["partial-first", "complete-first"],
+)
+@pytest.mark.parametrize("retained", ["v1", "v0"], ids=["disputed", "unrelated"])
+def test_b19_incomplete_hourly_scan_clears_only_disputed_markers(
+    host, reverse, retained,
+):
+    start_hourly_candidate(host)
+    pool = visual_pool_path(host)
+    state_path = pool.parent.parent / ".hourly-visual.json"
+    original = json.loads(state_path.read_bytes())
+    marker = [retained, "2026-12-01"]
+    marker_at = "2026-12-01T20:55:00+08:00"
+    for field in ("class_versions", "prior_classes"):
+        original[field]["A"] = marker
+    for field in ("watermark_at", "prior_watermark_at"):
+        original[field] = {"A": marker_at}
+    state_path.write_text(json.dumps(original))
+
+    at = "2026-12-01T21:02:00"
+    partial = membership("A", at, [member("X", strength=80)], class_version="v1",
+                         complete=False)
+    complete = membership("A", at, [member("X", strength=90)], class_version="v1")
+    first, second = (complete, partial) if reverse else (partial, complete)
+    assert host.skill("members", first)["complete"] is reverse
+    result = host.skill("members", second)
+    assert result["complete"] is False
+    assert result["members"] == result["changes"] == []
+    saved = json.loads(state_path.read_bytes())
+    assert "A" not in saved["completed"]
+    assert "A" not in saved.get("completed_at", {})
+    persisted = [saved.get(field, {}).get("A") for field in (
+        "class_versions", "prior_classes", "watermark_at", "prior_watermark_at",
+    )]
+    expected = [None] * 4 if retained == "v1" else [marker] * 2 + [marker_at] * 2
+    assert persisted == expected
+    host.tick("2026-12-01T22:00:00")
+    result = host.skill("board", board(
+        "2026-12-01T22:01:00", "2026-12-01T21:30+08:00", [group("A", version="v1")],
+    ))
+    assert result["candidates"] == ["A"]
+
+
+@pytest.mark.parametrize(
+    "include_later_v2", [False, True], ids=["control", "mixed-scope"],
+)
+def test_b19_recovered_scan_checks_reconciled_later_batch_scope(host, include_later_v2):
+    start_hourly_candidate(host)
+    at = "2026-12-01T21:20:00"
+    for version in ("v1", "v2") if include_later_v2 else ("v1",):
+        result = host.skill("members", membership(
+            "A", at, [member(f"LATER_{version}")],
+            class_version=version, complete=False,
+        ))
+        assert result["complete"] is False
+    pool = visual_pool_path(host)
+    value = json.loads(pool.read_bytes())
+    earlier = value["board_observations"][-1]
+    value["board_observations"].append(earlier | {
+        "observed_at": "2026-12-01T21:25:00+08:00",
+        "rows": [earlier["rows"][0] | {"version": "v1"}],
+    })
+    pool.write_text(json.dumps(value))
+    recovered = host.skill("members", membership(
+        "A", "2026-12-01T21:03:00", [member("VALID_V2")], class_version="v2",
+    ))
+    assert recovered["status"] == "partial"
+    assert recovered["complete"] is False
+    assert recovered["members"] == recovered["stale_members"] == []
+    assert recovered["changes"] == []
+
+
+def test_b19_cutoff_parent_inapplicability_reopens_completed_scan(host):
+    pool, value = archived_class_scan(host, "VALID", observed="21:03:00")
+    eligible = value["board_observations"][-1]
+    value["board_observations"].append(eligible | {
+        "observed_at": "2026-12-01T21:10:00+08:00",
+        "rows": [eligible["rows"][0] | {
+            "indicator": "flashing_yellow", "applicable": False,
+        }],
+    })
+    pool.write_text(json.dumps(value))
+    result = host.skill("members", membership(
+        "A", "2026-12-01T21:03:00", [member("VALID", signals=["温转热"])],
+    ))
+    assert result["status"] == "partial"
+    assert result["complete"] is False
+    assert result["members"] == result["changes"] == result["stale_members"] == []
+    saved = json.loads((pool.parent.parent / ".hourly-visual.json").read_bytes())
+    assert "A" not in saved["completed"]
+    assert "A" not in saved["active"].get("completions", {})
+    assert "A" in saved["active"]["candidates"]
+    for cutoff, complete in (("21:04:00", True), ("21:11:00", False)):
+        exported = export_visual_pool(host, pool, f"2026-12-01T{cutoff}+08:00")
+        assert exported.returncode == 0, exported.stderr
+        current = json.loads(exported.stdout)["classes"]["A"]
+        assert current["complete"] is complete
+        if complete:
+            assert [row["instrument_id"] for row in current["members"]] == ["VALID"]
+        else:
+            assert current["status"] == "parent_not_applicable"
+            assert current["members"] == []
+
+
+@pytest.mark.parametrize("duplicate_strength", [80, 90], ids=["different", "identical"])
+def test_b19_intra_scan_member_duplicates_dispute_tied_complete_scan(
+    host, duplicate_strength,
+):
+    start_hourly_candidate(host, "v1")
+    at = "2026-12-01T21:02:00"
+    result = host.skill("members", membership(
+        "A", at, [member("X", strength=duplicate_strength), member("X", strength=90)],
+        complete=False,
+    ))
+    assert result["complete"] is False
+    result = host.skill("members", membership("A", at, [member("X", strength=90)]))
+    assert result["complete"] is False
+    assert result["members"] == result["changes"] == []
+    assert [row["instrument_id"] for row in result["conflicting_members"]] == ["X"]
+
+    pool = visual_pool_path(host)
+    first, _ = json.loads(pool.read_bytes())["member_observations"]
+    assert first["conflicting_members"] == [
+        {"instrument_id": "X", "market": "US", "instrument_type": "ETF"},
+    ]
+    exported = export_visual_pool(host, pool, "2026-12-01T21:15:00+08:00")
+    assert exported.returncode == 0, exported.stderr
+    current = json.loads(exported.stdout)["classes"]["A"]
+    assert current["complete"] is False
+    assert current["members"] == []
+    assert [row["instrument_id"] for row in current["conflicting_members"]] == ["X"]
+
+
+def test_b19_single_board_scan_preserves_duplicate_class_scope_conflict(host):
+    pool, _ = archived_class_scan(host, "X")
+    host.tick("2026-12-01T22:00:00")
+    result = host.skill("board", board(
+        "2026-12-01T22:01:00", "2026-12-01T21:30+08:00",
+        [group("A", version="v1"), group("A", version="v2")],
+    ))
+    assert result["status"] == "partial"
+    exported = export_visual_pool(host, pool, "2026-12-01T22:15:00+08:00")
+    assert exported.returncode == 0, exported.stderr
+    current = json.loads(exported.stdout)["classes"]["A"]
+    assert current["status"] == "pending_rescan"
+    assert current["complete"] is False
+    assert current["board_scope_conflict"] is True
+    assert current["members"] == []
+    assert [row["instrument_id"] for row in current["prior_version_members"]] == ["X"]
+    saved = json.loads((pool.parent.parent / ".hourly-visual.json").read_bytes())
+    assert all("A" not in saved.get(field, {}) for field in (
+        "completed", "completed_dates", "completed_at", "class_versions",
+        "watermark_at", "prior_classes", "prior_watermark_at",
+    ))
+    last = json.loads(pool.read_bytes())["board_observations"][-1]
+    assert last["conflicting_classes"] == ["A"]
+    conflicts = last["conflicting_rows"]
+    assert [(row["version"], row["applicable"]) for row in conflicts] == [
+        ("v1", False), ("v2", False),
+    ]
+
+
+@pytest.mark.parametrize(
+    "later_complete", [False, True], ids=["partial-update", "complete-replacement"],
+)
+def test_b19_daily_comparison_replays_continuous_scans(host, later_complete):
+    page = start_hourly_candidate(host, "v1")
+    assert host.skill("members", membership(
+        "A", "2026-12-01T21:02:00", [member("X", strength=80)], complete=False,
+    ))["complete"] is False
+    host.tick("2026-12-01T22:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T22:01:00", page, [group("A", version="v1")],
+    ))["candidates"] == ["A"]
+    assert host.skill("members", membership(
+        "A", "2026-12-01T22:02:00", [member("Y", strength=85)], complete=later_complete,
+    ))["complete"] is later_complete
+    exported = export_visual_pool(
+        host, visual_pool_path(host), "2026-12-01T22:15:00+08:00",
+    )
+    assert exported.returncode == 0, exported.stderr
+    receipt = json.loads(exported.stdout)["board_acquisition"]
+    assert [scan["members"][0]["instrument_id"]
+            for scan in receipt["hourly_comparison_members"]] == ["X", "Y"]
+    host.closeout("2026-12-02", receipt)
+
+    host.tick("2026-12-01T23:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T23:01:00", "2026-12-01T22:30+08:00", [group("A", version="v2")],
+    ))["candidates"] == ["A"]
+    scan = host.skill("members", membership(
+        "A", "2026-12-01T23:02:00",
+        [member("X", strength=90), member("Y", strength=86), member("Z")],
+    ))
+    x = {"instrument_id": "X", "kind": "added"}
+    if not later_complete:
+        x.update(kind="changed", fields=["strength"])
+    assert scan["changes"] == [
+        x, {"instrument_id": "Y", "kind": "changed", "fields": ["strength"]},
+        {"instrument_id": "Z", "kind": "added" if later_complete else "current"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "earlier_partial", [False, True], ids=["single-batch", "replaces-earlier-partial"],
+)
+def test_b19_comparison_receipt_preserves_raw_tail_but_uses_reconciled_coverage(
+    host, earlier_partial,
+):
+    page = start_hourly_candidate(host)
+    if earlier_partial:
+        assert host.skill("members", membership(
+            "A", "2026-12-01T21:01:30", [member("OLD", strength=80)],
+            class_version="v1", complete=False,
+        ))["complete"] is False
+    at = "2026-12-01T21:02:00"
+    host.skill("members", membership(
+        "A", at, [member("Z", strength=80)], class_version="v2", complete=False,
+    ))
+    host.skill("members", membership(
+        "A", at, [member("X", strength=90)], class_version="v1",
+    ))
+    host.tick("2026-12-01T22:00:00")
+    host.skill("board", board("2026-12-01T22:01:00", page, [group("A", version="v1")]))
+    exported = export_visual_pool(
+        host, visual_pool_path(host), "2026-12-01T22:15:00+08:00",
+    )
+    assert exported.returncode == 0, exported.stderr
+    value = json.loads(exported.stdout)
+    current = value["classes"]["A"]
+    assert current["complete"] is False
+    assert [row["instrument_id"] for row in current["members"]] == ["X"]
+    receipt = value["board_acquisition"]
+    *earlier, proof = receipt["hourly_comparison_members"]
+    assert [scan["members"][0]["instrument_id"] for scan in earlier] == (
+        ["OLD"] if earlier_partial else []
+    )
+    assert proof["class_version"] == "v1"
+    assert proof["tail_seen"] is True
+    assert proof["tail_evidence"] == "fixture/member-tail"
+    assert proof["member_count"] == 1
+    assert proof["complete"] is False
+    host.closeout("2026-12-02", receipt)
+
+    host.tick("2026-12-01T23:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T23:01:00", "2026-12-01T22:30+08:00", [group("A", version="v3")],
+    ))["candidates"] == ["A"]
+    members = [member("X", strength=92), member("Y", strength=85)]
+    expected = [
+        {"instrument_id": "X", "kind": "changed", "fields": ["strength"]},
+        {"instrument_id": "Y", "kind": "current"},
+    ]
+    if earlier_partial:
+        members.insert(0, member("OLD", strength=95))
+        expected.insert(0, {"instrument_id": "OLD", "kind": "current"})
+    scan = host.skill("members", membership("A", "2026-12-01T23:02:00", members))
+    assert scan["complete"] is True
+    assert scan["changes"] == expected

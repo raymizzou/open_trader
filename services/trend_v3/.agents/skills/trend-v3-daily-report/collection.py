@@ -1984,6 +1984,22 @@ def validate_visual_board(entry, day, page_day, observed):
         if row["applicable"] is not expected_applicable:
             raise ValueError("unverified applicable board row")
     validate_board_roster(entry, rows)
+    conflicts = entry.get("conflicting_classes", [])
+    conflicting_rows = entry.get("conflicting_rows", [])
+    if not (
+        isinstance(conflicts, list)
+        and all(board_text(name) and name == name.strip() for name in conflicts)
+        and len(set(conflicts)) == len(conflicts)
+        and not set(conflicts).intersection(row["name"] for row in rows)
+        and (not conflicts or not (entry["complete"] or entry.get("roster_complete")))
+        and isinstance(conflicting_rows, list)
+        and all(
+            visual_board_row(row, page_day) and row["name"] in conflicts
+            and row.get("applicable") is False
+            for row in conflicting_rows
+        )
+    ):
+        raise ValueError("invalid visual board conflicts")
 
 
 def validate_visual_members(entry, page_day, observed_day):
@@ -2015,6 +2031,18 @@ def validate_visual_members(entry, page_day, observed_day):
             if identity in seen:
                 raise ValueError("conflicting visual member identity")
             seen.add(identity)
+    conflicts = entry.get("conflicting_members", [])
+    if not isinstance(conflicts, list) or (conflicts and entry["complete"]):
+        raise ValueError("invalid visual member conflicts")
+    for row in conflicts:
+        if not isinstance(row, dict) or not all(
+            board_text(row.get(key)) for key in MEMBER_IDENTITY
+        ):
+            raise ValueError("invalid visual member conflict identity")
+        identity = tuple(row[key] for key in MEMBER_IDENTITY)
+        if identity in seen:
+            raise ValueError("duplicate visual member conflict identity")
+        seen.add(identity)
     if entry["complete"] and not count_reconciled(
         entry, entry.get("member_count"), len(seen), allow_zero_visible=True,
     ):
@@ -2284,6 +2312,10 @@ def reconcile_board_batches(board_entries):
             for row in board["rows"]:
                 observation = observed_board_row(board, row), board["complete"]
                 rows_by_name.setdefault(row["name"], []).append(observation)
+            for row in board.get("conflicting_rows", ()):
+                rows_by_name.setdefault(row["name"], []).append((
+                    observed_board_row(board, row), False,
+                ))
 
         conflicts = {
             name for name, observations in rows_by_name.items()
@@ -2293,11 +2325,14 @@ def reconcile_board_batches(board_entries):
                 for (first, _), (second, _) in combinations(observations, 2)
             )
         }
+        for board in boards:
+            conflicts.update(board.get("conflicting_classes", ()))
         for first, second in combinations(closed_rosters, 2):
             conflicts.update(first ^ second)
         roster = closed_rosters[0] if closed_rosters and not conflicts else None
         present_roster = (
-            set().union(*closed_rosters, rows_by_name) if closed_rosters else None
+            set().union(*closed_rosters, rows_by_name, conflicts) if closed_rosters
+            else None
         )
 
         for name in conflicts:
@@ -2557,6 +2592,10 @@ def reconcile_compatible_scans(scans):
     merged, conflicts = {}, set()
     complete_sets = []
     for scan in scans:
+        conflicts.update(
+            tuple(row[field] for field in MEMBER_IDENTITY)
+            for row in scan.get("conflicting_members", ())
+        )
         identities = set()
         for identity, observation in class_scan_members(scan):
             kind, member, _ = observation
@@ -2570,7 +2609,7 @@ def reconcile_compatible_scans(scans):
     for identities in complete_sets:
         conflicts.update(identity for identity, _ in merged_set - identities)
     for identity in conflicts:
-        merged.pop(identity)
+        merged.pop(identity, None)
     roster_closed = bool(complete_sets)
     complete = roster_closed and not conflicts
     return class_scan_metadata(scans[0], complete), merged, conflicts, roster_closed
@@ -2892,9 +2931,10 @@ def export_board_acquisition(entry, class_entries, timeline):
         name: effective_parent_at(timeline, name, board_observed)
         for name in parent_rows
     }
-    group_candidates = {}
+    group_candidates, scan_batches = {}, {}
     for index, (_, at, scan) in enumerate(class_entries):
         name = scan["group"]
+        scan_batches.setdefault((name, at), []).append(scan)
         selected = selected_parents.get(name)
         if selected is None or selected[0] != "present":
             continue
@@ -2917,7 +2957,7 @@ def export_board_acquisition(entry, class_entries, timeline):
         ):
             continue
         group_candidates.setdefault(name, []).append((index, at, scan))
-    comparisons = []
+    comparisons, batch_coverage = [], {}
     for name, candidates in group_candidates.items():
         if not board_text(selected_parents[name][1].get("version")):
             candidates = anchored_epoch_comparisons(
@@ -2926,6 +2966,21 @@ def export_board_acquisition(entry, class_entries, timeline):
             )
         for index, at, scan in candidates:
             proof = comparison_member_proof(scan)
+            if scan["complete"]:
+                batch_key = name, at
+                if batch_key not in batch_coverage:
+                    parent = effective_parent_at(timeline, name, at)
+                    resolved = (
+                        next_resolved_parent(timeline, name, at)
+                        if parent[0] == "ambiguous" else None
+                    )
+                    live, _ = partition_member_scans(
+                        scan_batches[batch_key], parent, resolved,
+                    )
+                    batch_coverage[batch_key] = bool(live) and reconcile_class_scans(
+                        live, selected_parents[name][1],
+                    )[0]["complete"]
+                proof["complete"] = batch_coverage[batch_key]
             if at < board_observed:
                 proof["scope_continuous"] = True
             comparisons.append((index, proof))

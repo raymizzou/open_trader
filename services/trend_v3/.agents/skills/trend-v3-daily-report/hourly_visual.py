@@ -22,6 +22,7 @@ from collection import (
     board_timeline_broke_scope,
     count_reconciled,
     effective_parent_at,
+    export_classes,
     identical_visual_files,
     locked_file_dir,
     member_conflict_rows,
@@ -42,6 +43,7 @@ from collection import (
     scan_matches_parent_scope,
     strength_value,
     valid_date,
+    validate_visual_pool,
     visual_board_row,
     visual_candidate_strength,
     visual_instant,
@@ -127,17 +129,19 @@ def archive_board(args, board, observed, result):
     page_day = instant(result["page_timestamp"]).date().isoformat()
     raw_rows = board.get("rows")
     raw_rows = raw_rows if isinstance(raw_rows, list) else []
-    names = [row.get("name") for row in raw_rows if isinstance(row, dict)]
-    rows = []
+    conflicts = duplicate_board_classes(raw_rows)
+    rows, conflicting_rows = [], []
     for row in raw_rows:
-        if not visual_board_row(row, page_day) or names.count(row["name"]) != 1:
+        if not visual_board_row(row, page_day):
             continue
-        rows.append({
+        name = row["name"]
+        destination = conflicting_rows if name in conflicts else rows
+        destination.append({
             key: row[key] for key in (
                 "name", "strength", "row_date", "source", "market",
                 "indicator", "version",
             ) if key in row
-        } | {"applicable": row["name"] in result["publishable_classes"]})
+        } | {"applicable": name in result["publishable_classes"]})
     version = board.get("board_version")
     page_evidence = next(
         board[key] for key in ("page_evidence", "head_evidence", "source")
@@ -161,8 +165,21 @@ def archive_board(args, board, observed, result):
         "complete": complete,
         "roster_complete": bool(full_rows),
         **({"roster_names": [row["name"] for row in full_rows]} if full_rows else {}),
+        **({"conflicting_classes": sorted(conflicts)} if conflicts else {}),
+        **({"conflicting_rows": conflicting_rows} if conflicting_rows else {}),
         "rows": rows,
     })
+
+
+def duplicate_board_classes(rows):
+    seen, conflicts = set(), set()
+    for row in rows:
+        name = row.get("name") if isinstance(row, dict) else None
+        if board_text(name) and name == name.strip():
+            if name in seen:
+                conflicts.add(name)
+            seen.add(name)
+    return conflicts
 
 
 def class_marker(version, row_date):
@@ -175,12 +192,27 @@ def marker_matches_scope(marker, previous_page, scope):
     )
 
 
-def invalidate_partial_board_watermarks(state, raw_rows, names, current, page_day):
+WATERMARK_FIELDS = {
+    "completed": ("completed", "completed_dates", "completed_at"),
+    "class_versions": ("class_versions", "watermark_at"),
+    "prior_classes": ("prior_classes", "prior_watermark_at"),
+}
+
+
+def clear_watermark(state, name, *kinds):
+    for kind in kinds:
+        for field in WATERMARK_FIELDS[kind]:
+            state.get(field, {}).pop(name, None)
+
+
+def invalidate_partial_board_watermarks(state, raw_rows, conflicts, current, page_day):
     previous_page = state.get("page_timestamp") or current
     completed = state.get("completed", {})
     completed_dates = state.get("completed_dates", {})
+    for name in conflicts:
+        clear_watermark(state, name, *WATERMARK_FIELDS)
     for row in raw_rows:
-        if not visual_board_row(row, page_day) or names.count(row["name"]) != 1:
+        if not visual_board_row(row, page_day) or row["name"] in conflicts:
             continue
         name, version, row_date = row["name"], row.get("version"), row["row_date"]
         key = ["class", version] if board_text(version) else ["page", current]
@@ -189,15 +221,56 @@ def invalidate_partial_board_watermarks(state, raw_rows, names, current, page_da
         if completed_version is not None and not same_board_class_scope(
             completed_version, previous_page, completed_dates.get(name), *scope,
         ):
-            completed.pop(name)
-            completed_dates.pop(name, None)
-            state.get("class_versions", {}).pop(name, None)
+            clear_watermark(state, name, "completed", "class_versions")
         for field in ("prior_classes", "class_versions"):
             markers = state.get(field, {})
             if name in markers and not marker_matches_scope(
                 markers[name], previous_page, scope,
             ):
-                markers.pop(name)
+                clear_watermark(state, name, field)
+
+
+def archived_board_context(args, observed):
+    try:
+        with open_nofollow_dir(args.day, parent_fd=args.state_dir_fd) as fd:
+            raw = read_nofollow_bytes(
+                fd, "visual-evidence-pool.json", missing_ok=True, private=True,
+            )
+    except FileNotFoundError:
+        raw = None
+    if raw is None:
+        return [], []
+    start, end = visual_report_window(args.day)
+    validated = validate_visual_pool(
+        json.loads(raw), args.day, args.launch, start, end, instant(args.launched_at),
+    )
+    boards, members = (
+        [entry for entry in validated[kind] if entry[1] < observed]
+        for kind in ("board_observations", "member_observations")
+    )
+    return reconcile_board_batches(boards), members
+
+
+def invalidate_archived_watermarks(state, timeline, observed):
+    page = state.get("page_timestamp")
+    if not timeline or page is None:
+        return
+    fallback = (
+        instant(state.get("last_observed_at"))
+        or instant(state.get("active", {}).get("observed_at"))
+    )
+    for kind, fields in WATERMARK_FIELDS.items():
+        timestamps = state.get(fields[-1], {})
+        for name, marker in list(state.get(kind, {}).items()):
+            since = instant(timestamps.get(name)) or fallback
+            scope = (
+                (marker, page, state.get("completed_dates", {}).get(name))
+                if kind == "completed" else (["class", marker[0]], page, marker[1])
+            )
+            if since is not None and board_timeline_broke_scope(
+                timeline, name, scope, since, observed, inclusive_end=False,
+            ):
+                clear_watermark(state, name, kind)
 
 
 def board_observation(state, args, board, observed):
@@ -234,7 +307,6 @@ def board_observation(state, args, board, observed):
         and row["row_date"] <= page_day
     ]
     empty["publishable_classes"] = publishable
-    old_versions = state.get("class_versions", {})
     first_baseline = previous_time is None
     if first_baseline:
         baseline = max(
@@ -266,24 +338,39 @@ def board_observation(state, args, board, observed):
             # Only a closed roster can supply class watermarks.
             state.update(
                 page_timestamp=previous_time.isoformat(), advanced=not baseline_rows,
-                class_versions=old_versions,
-                prior_classes={}, completed={}, completed_dates={},
+                class_versions=old_versions, watermark_at=dict.fromkeys(
+                    old_versions, baseline_observed.isoformat(),
+                ),
+                prior_classes={}, prior_watermark_at={},
+                completed={}, completed_dates={}, completed_at={},
             )
+    timeline, archived_members = archived_board_context(args, observed)
+    invalidate_archived_watermarks(state, timeline, observed)
+    active_classes, historical_classes = (
+        export_classes(archived_members, timeline) if archived_members else ({}, {})
+    )
+    for name in historical_classes:
+        clear_watermark(state, name, *WATERMARK_FIELDS)
     rows = full_board_rows(board)
     if not rows:
-        invalidate_partial_board_watermarks(state, raw_rows, names, current, page_day)
+        invalidate_partial_board_watermarks(
+            state, raw_rows, duplicate_board_classes(raw_rows), current, page_day,
+        )
         return empty | {"status": "partial"}
     if updated != previous_time:
         state.update(
             page_timestamp=current, advanced=previous_time is not None,
-            prior_classes=old_versions, class_versions={},
-            completed={}, completed_dates={},
+            prior_classes=state.get("class_versions", {}),
+            prior_watermark_at=state.get("watermark_at", {}),
+            class_versions={}, watermark_at={},
+            completed={}, completed_dates={}, completed_at={},
         )
     present = {row["name"] for row in rows}
-    for field in ("completed", "completed_dates", "prior_classes", "class_versions"):
-        watermarks = state.setdefault(field, {})
-        for name in watermarks.keys() - present:
-            del watermarks[name]
+    for kind, fields in WATERMARK_FIELDS.items():
+        for field in fields:
+            watermarks = state.setdefault(field, {})
+            for name in watermarks.keys() - present:
+                clear_watermark(state, name, kind)
     completed_dates = state.get("completed_dates", {})
     candidates, classes = {}, []
     for row in rows:
@@ -308,16 +395,20 @@ def board_observation(state, args, board, observed):
             completed, current, completed_dates.get(name), key, current, row_date,
         )
         if visual_board_row(row, page_day):
+            archived = active_classes.get(name)
+            if (
+                archived is not None and not archived["complete"]
+                and archived.get("status") != "parent_not_applicable"
+            ):
+                already_completed = already_known_prior = False
             if completed is not None and not already_completed:
-                state["completed"].pop(name, None)
-                completed_dates.pop(name, None)
-                state["class_versions"].pop(name, None)
+                clear_watermark(state, name, "completed", "class_versions")
             if previous_class is not None and not already_known_prior:
-                state["prior_classes"].pop(name, None)
+                clear_watermark(state, name, "prior_classes")
             if name in state["class_versions"] and not marker_matches_scope(
                 state["class_versions"][name], current, (key, current, row_date),
             ):
-                state["class_versions"].pop(name)
+                clear_watermark(state, name, "class_versions")
         strength_eligible = visual_candidate_strength(row.get("strength"))
         is_candidate = (
             state["advanced"]
@@ -338,7 +429,7 @@ def board_observation(state, args, board, observed):
                 or already_completed
             )
         ):
-            state["class_versions"][name] = marker
+            record_class_version(state, name, marker, observed.isoformat())
     state["active"] = dict(
         slot=args.slot, launch=args.launch, day=args.day,
         observed_at=observed.isoformat(), candidates=candidates, page_timestamp=current,
@@ -357,6 +448,10 @@ def visual_member_scope(proof):
 
 
 def verified_members(proof, row_date, observed_date=None):
+    return verified_members_with_conflicts(proof, row_date, observed_date)[:3]
+
+
+def verified_members_with_conflicts(proof, row_date, observed_date=None):
     if observed_date is None:
         observed = instant(proof.get("observed_at"))
         observed_date = observed.date().isoformat() if observed else None
@@ -367,7 +462,7 @@ def verified_members(proof, row_date, observed_date=None):
         or not isinstance(members, list) or not visual_member_scope(proof)
         or (recorded_complete is not None and type(recorded_complete) is not bool)
     ):
-        return {}, {}, False
+        return {}, {}, False, set()
     facts, stale_facts = {}, {}
     seen, conflicting = set(), set()
     for row in members:
@@ -396,7 +491,7 @@ def verified_members(proof, row_date, observed_date=None):
             proof, proof.get("member_count"), scanned_count, allow_zero_visible=True,
         )
     )
-    return facts, stale_facts, complete
+    return facts, stale_facts, complete, conflicting
 
 
 def daily_boards(state_dir_fd, day, before):
@@ -435,6 +530,11 @@ def daily_boards(state_dir_fd, day, before):
 
 
 def comparison_proof_scope(proof, board, row_date, at, *, earlier=False):
+    if any(
+        (earlier or field in proof) and proof.get(field) != board[field]
+        for field in ("launch", "report_date")
+    ):
+        return None
     proof_row_date = proof.get("row_date")
     own_date = valid_date(proof_row_date)
     if proof_row_date is not None and own_date is None:
@@ -479,6 +579,63 @@ def comparison_scopes_agree(scopes):
     )
 
 
+def merge_comparison_snapshots(snapshots):
+    merged, merged_stale = {}, {}
+    rosters = []
+    complete = False
+    for facts, stale_facts, covered, roster_closed in snapshots:
+        complete |= covered
+        if roster_closed:
+            rosters.append((facts.keys(), stale_facts.keys()))
+        for source, target in ((facts, merged), (stale_facts, merged_stale)):
+            for identity, fact in source.items():
+                if identity in target and not same_member_fact(target[identity], fact):
+                    return None
+                target[identity] = fact
+    if merged.keys() & merged_stale.keys() or any(
+        keys != (merged.keys(), merged_stale.keys()) for keys in rosters
+    ):
+        return None
+    return merged, merged_stale, complete, bool(rosters)
+
+
+def comparison_snapshot(proof, row_date):
+    facts, stale, complete, conflicts = verified_members_with_conflicts(proof, row_date)
+    if conflicts or proof.get("conflicting_members"):
+        return None
+    # Raw closed rosters can still dispute tied facts after coverage was downgraded.
+    roster_closed = complete or (
+        proof.get("complete") is False and proof.get("tail_seen") is True
+        and verified_members(proof | {"complete": True}, row_date)[2]
+    )
+    return facts, stale, complete, roster_closed
+
+
+def replay_comparison_receipt(by_time):
+    running, running_stale = {}, {}
+    complete = False
+    for at in sorted(by_time):
+        snapshots = by_time[at]
+        batch = (
+            None if any(snapshot is None for snapshot in snapshots)
+            else merge_comparison_snapshots(snapshots)
+        )
+        if batch is None:
+            running, running_stale, complete = {}, {}, False
+            continue
+        facts, stale_facts, complete, roster_closed = batch
+        if complete or roster_closed:
+            running, running_stale = facts, stale_facts
+        else:
+            for source, target, other in (
+                (facts, running, running_stale), (stale_facts, running_stale, running),
+            ):
+                for identity, fact in source.items():
+                    other.pop(identity, None)
+                    target[identity] = fact
+    return None if batch is None else (running, running_stale, complete)
+
+
 def prior_members(args, name, candidate, observed):
     matching = []
     for board in daily_boards(args.state_dir_fd, args.day, observed):
@@ -500,7 +657,7 @@ def prior_members(args, name, candidate, observed):
         board_scope = board_class_version(row, board_page), board_page, row_date
         board_observed = instant(board["observed_at"])
         start, end = visual_report_window(board["report_date"])
-        board_matching = []
+        by_time, scopes = {}, []
         for proof in lists:
             if not isinstance(proof, dict) or proof.get("group") != name:
                 continue
@@ -511,36 +668,28 @@ def prior_members(args, name, candidate, observed):
                 proof, board, row_date, at, earlier=at < board_observed,
             )
             if scope is not None and same_board_class_scope(*scope, *board_scope):
-                board_matching.append((at, scope, verified_members(proof, row_date)))
-        if board_matching:
-            matching.append(board_matching)
+                scopes.append(scope)
+                by_time.setdefault(at, []).append(comparison_snapshot(proof, row_date))
+        if by_time:
+            snapshot = (
+                replay_comparison_receipt(by_time) if comparison_scopes_agree(scopes)
+                else None
+            )
+            matching.append((max(by_time), scopes, snapshot))
     if not matching:
         return {}, {}, False
-    latest_at = max(at for batch in matching for at, *_ in batch)
-    latest = []
-    for batch in matching:
-        tied = [item for item in batch if item[0] == latest_at]
-        if tied and not comparison_scopes_agree(scope for _, scope, _ in batch):
-            return {}, {}, False
-        latest.extend(tied)
-    if not comparison_scopes_agree(scope for _, scope, _ in latest):
-        return {}, {}, False
-    merged, merged_stale = {}, {}
-    complete_proofs = []
-    for *_, (facts, stale_facts, complete) in latest:
-        if complete:
-            complete_proofs.append((facts, stale_facts, complete))
-        for source, target in ((facts, merged), (stale_facts, merged_stale)):
-            for identity, fact in source.items():
-                if identity in target and not same_member_fact(target[identity], fact):
-                    return {}, {}, False
-                target[identity] = fact
-    if merged.keys() & merged_stale.keys() or any(
-        facts.keys() != merged.keys() or stale_facts.keys() != merged_stale.keys()
-        for facts, stale_facts, _ in complete_proofs
+    latest_at = max(at for at, _, _ in matching)
+    latest = [
+        (scopes, snapshot) for at, scopes, snapshot in matching if at == latest_at
+    ]
+    if any(snapshot is None for _, snapshot in latest) or not comparison_scopes_agree(
+        scope for scopes, _ in latest for scope in scopes
     ):
         return {}, {}, False
-    return complete_proofs[0] if complete_proofs else (merged, merged_stale, False)
+    merged = merge_comparison_snapshots(
+        (*snapshot, snapshot[2]) for _, snapshot in latest
+    )
+    return merged[:3] if merged is not None else ({}, {}, False)
 
 
 def member_changes(
@@ -578,22 +727,42 @@ def member_changes(
     return changes
 
 
-def restore_class_version(state, name, previous):
-    versions = state.setdefault("class_versions", {})
-    if previous is None:
-        versions.pop(name, None)
+def record_class_version(state, name, marker, at):
+    if marker is None:
+        clear_watermark(state, name, "class_versions")
+        return
+    state.setdefault("class_versions", {})[name] = marker
+    if at is not None:
+        state.setdefault("watermark_at", {})[name] = at
     else:
-        versions[name] = previous
+        state.get("watermark_at", {}).pop(name, None)
 
 
-def reopen_completion(state, name, candidate, previous_class_version=None):
+def reopen_completion(state, name, candidate):
     active = state["active"]
     for field in ("completions", "page_completions"):
         active.get(field, {}).pop(name, None)
     active["candidates"][name] = candidate
-    for field in ("completed", "completed_dates"):
-        state.get(field, {}).pop(name, None)
-    restore_class_version(state, name, previous_class_version)
+    clear_watermark(state, name, "completed")
+
+
+def record_incomplete_scan(
+    state, name, candidate, disputed_scopes, *, rechecking, previous_version,
+):
+    page = state["active"]["page_timestamp"]
+
+    def disputed(marker):
+        return any(
+            marker_matches_scope(marker, page, scope) for scope in disputed_scopes
+        )
+
+    if rechecking:
+        reopen_completion(state, name, candidate)
+        marker, at = previous_version
+        record_class_version(state, name, None if disputed(marker) else marker, at)
+    for kind in ("class_versions", "prior_classes"):
+        if disputed(state.get(kind, {}).get(name)):
+            clear_watermark(state, name, kind)
 
 
 def live_hourly_batches(scans, timeline, name, observed):
@@ -616,14 +785,20 @@ def live_hourly_batches(scans, timeline, name, observed):
     return live
 
 
-def later_hourly_batch(batches, timeline, name, observed, scopes, *, page_candidate):
+def later_hourly_batch(
+    batches, timeline, name, observed, scopes, *, page_candidate, target_row,
+):
     for at in sorted(batches, reverse=True):
         if at <= observed:
             break
         parent, scans = batches[at]
         if not scans:
             continue
-        scan_scopes = [member_scan_scope(scan) for scan in scans]
+        reconciled, _, _, _, resolved, _ = reconcile_class_scans(scans, target_row)
+        scan_scopes = (
+            [member_scan_scope(reconciled)] if resolved
+            else [member_scan_scope(scan) for scan in scans]
+        )
         for scope in scopes:
             if board_timeline_broke_scope(timeline, name, scope, observed, at):
                 continue
@@ -657,6 +832,7 @@ def members_observation(state, args, payload, observed):
     candidate = active["candidates"].get(name)
     rechecking = candidate is None
     previous_class_version = state.get("class_versions", {}).get(name)
+    previous_watermark_at = state.get("watermark_at", {}).get(name)
     if rechecking:
         completion = active.get("completions", {}).get(name)
         if completion is None:
@@ -668,6 +844,7 @@ def members_observation(state, args, payload, observed):
             return {"status": "unverified", "complete": False}
         candidate = completion["candidate"]
         previous_class_version = completion.get("previous_class_version")
+        previous_watermark_at = completion.get("previous_watermark_at")
     page_candidate = candidate["version"][0] == "page"
     page_stamp = page_time(payload)
     if (
@@ -679,7 +856,7 @@ def members_observation(state, args, payload, observed):
     ):
         return {"status": "version_unverified", "complete": False}
     observed_day = observed.date().isoformat()
-    facts, stale_facts, complete = verified_members(
+    facts, stale_facts, complete, conflicting = verified_members_with_conflicts(
         payload, candidate["row_date"], observed_day,
     )
     members = [
@@ -706,6 +883,10 @@ def members_observation(state, args, payload, observed):
         "members": members,
         "stale_members": stale_members,
     }
+    if conflicting:
+        evidence["conflicting_members"] = [
+            dict(zip(MEMBER_IDENTITY, identity)) for identity in sorted(conflicting)
+        ]
     pool, current_entry = archive_visual_observation(
         args, "member_observations", observed, evidence,
     )
@@ -723,6 +904,7 @@ def members_observation(state, args, payload, observed):
     cutoff = timeline[-1].at if timeline else observed
     cutoff_parent = effective_parent_at(timeline, name, cutoff)
     target_row = cutoff_parent[1] if cutoff_parent[0] == "present" else None
+    parent_inapplicable = target_row is not None and not target_row["applicable"]
     live_batches = live_hourly_batches(
         pool["member_observations"], timeline, name, observed,
     )
@@ -730,9 +912,17 @@ def members_observation(state, args, payload, observed):
     obs_reconciliation = (
         reconcile_class_scans(live_obs, target_row) if live_obs else None
     )
+    incomplete_options = {
+        "rechecking": rechecking,
+        "previous_version": (previous_class_version, previous_watermark_at),
+    }
     if current_entry not in live_obs:
+        scopes = [member_scan_scope(scan) for scan in live_obs]
+        live_complete = (
+            obs_reconciliation is not None and obs_reconciliation[0]["complete"]
+        )
         if rechecking and (
-            obs_reconciliation is None or not obs_reconciliation[0]["complete"]
+            parent_inapplicable or not live_complete
             or board_timeline_broke_scope(
                 timeline, name, member_scan_scope(obs_reconciliation[0]),
                 observed, cutoff,
@@ -740,10 +930,19 @@ def members_observation(state, args, payload, observed):
             or later_hourly_batch(
                 live_batches, timeline, name, observed,
                 [member_scan_scope(obs_reconciliation[0])],
-                page_candidate=page_candidate,
+                page_candidate=page_candidate, target_row=target_row,
             )[0] != observed
         ):
-            reopen_completion(state, name, candidate, previous_class_version)
+            completion_scope = (
+                state["completed"][name], active["page_timestamp"],
+                candidate["row_date"],
+            )
+            record_incomplete_scan(
+                state, name, candidate, [*scopes, completion_scope],
+                **incomplete_options,
+            )
+        elif scopes and (parent_inapplicable or not live_complete):
+            record_incomplete_scan(state, name, candidate, scopes, **incomplete_options)
         return withheld
     obs_rec, _, _, _, obs_resolved, _ = obs_reconciliation
     obs_scopes = (
@@ -752,18 +951,20 @@ def members_observation(state, args, payload, observed):
     )
     latest_at, latest_scans = later_hourly_batch(
         live_batches, timeline, name, observed, obs_scopes,
-        page_candidate=page_candidate,
+        page_candidate=page_candidate, target_row=target_row,
     )
     reconciled, merged, conflicts, _, scope_resolved, _ = (
         obs_reconciliation if latest_at == observed
         else reconcile_class_scans(latest_scans, target_row)
     )
     reconciled_scope = member_scan_scope(reconciled)
-    if scope_resolved and board_timeline_broke_scope(
+    if parent_inapplicable or (scope_resolved and board_timeline_broke_scope(
         timeline, name, reconciled_scope, latest_at, cutoff,
-    ):
-        if rechecking:
-            reopen_completion(state, name, candidate, previous_class_version)
+    )):
+        record_incomplete_scan(
+            state, name, candidate, [member_scan_scope(scan) for scan in latest_scans],
+            **incomplete_options,
+        )
         return withheld
     complete = observed == latest_at and reconciled["complete"]
     if observed < latest_at or len(latest_scans) > 1:
@@ -783,20 +984,29 @@ def members_observation(state, args, payload, observed):
         effective_version = reconciled_scope[0]
         state["completed"][name] = effective_version
         state.setdefault("completed_dates", {})[name] = candidate["row_date"]
+        state.setdefault("completed_at", {})[name] = observed.isoformat()
         kind, version = effective_version
         if kind == "class":
-            marker = class_marker(version, candidate["row_date"])
+            record_class_version(
+                state, name, class_marker(version, candidate["row_date"]),
+                observed.isoformat(),
+            )
         else:
-            marker = previous_class_version
-        restore_class_version(state, name, marker)
+            record_class_version(
+                state, name, previous_class_version, previous_watermark_at,
+            )
         active["candidates"].pop(name, None)
         active.get("page_completions", {}).pop(name, None)
         active.setdefault("completions", {})[name] = {
             "observed_at": observed.isoformat(), "candidate": candidate,
             "previous_class_version": previous_class_version,
+            "previous_watermark_at": previous_watermark_at,
         }
-    elif rechecking:
-        reopen_completion(state, name, candidate, previous_class_version)
+    else:
+        record_incomplete_scan(
+            state, name, candidate, [member_scan_scope(scan) for scan in latest_scans],
+            **incomplete_options,
+        )
     previous, previous_stale, previous_complete = prior_members(
         args, name, candidate, latest_at,
     )
@@ -841,6 +1051,8 @@ def apply_observation(state, args, payload, slot, observed):
     if state.get("login_blocked"):
         return empty | {"status": "login_security"}
     if slot != latest:
+        if (active_at := state.get("active", {}).get("observed_at")) is not None:
+            state.setdefault("last_observed_at", active_at)
         state["slot"] = args.slot
         state.pop("active", None)
     if payload.get("blocker") == "login_security" and board_text(payload.get("source")):
@@ -853,8 +1065,14 @@ def apply_observation(state, args, payload, slot, observed):
         result = board_observation(state, args, payload, observed)
         if result["status"] in {"baseline", "current", "partial"}:
             archive_board(args, payload, observed, result)
-        return result
-    return members_observation(state, args, payload, observed)
+            state["last_observed_at"] = observed.isoformat()
+    else:
+        result = members_observation(state, args, payload, observed)
+        if result["status"] in {"complete", "partial"} and (
+            instant(state.get("last_observed_at")) or observed
+        ) <= observed:
+            state["last_observed_at"] = observed.isoformat()
+    return result
 
 
 def visual_object(raw):
