@@ -19,7 +19,9 @@ import tomllib
 import uuid
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
+from itertools import chain
 from pathlib import Path
+from typing import NamedTuple
 from xml.parsers.expat import ExpatError
 from zoneinfo import ZoneInfo
 
@@ -57,16 +59,24 @@ BINDINGS = {
     "snapshot_paths": re.compile(r"skill-releases/([0-9a-f]{40})/"),
     "evidence_source": re.compile(r"raymizzou/open_trader@([0-9a-f]{40})\b"),
 }
-SOP_TOKEN = re.compile(
-    r"""(?P<comment>\#[^\r\n]*)|"""
-    r"""(?P<continuation>\\\r?\n)|"""
-    r"""(?P<redirect>(?:[0-9]+)?(?:&>>|&>|<<-|<<<|<<|>>|<&|>&|<>|>\||[<>]))|"""
-    r"""(?P<control>\r?\n|&&|\|\||\|&|[();|&])|"""
-    r"""(?P<word>(?:\\(?:\r?\n|.)|"(?:\\(?:\r?\n|.)|[^"\\\r\n])*"|'[^'\r\n]*'|"""
-    r"""[^\s'"\\;&|<>()])+)|"""
-    r"""(?P<invalid>\S)"""
+SHELL_REDIRECT = re.compile(
+    r"(?:&>>|&>|(?:[0-9]+)?(?:<<<|<<-|<<|>>|<&|>&|<>|>\||[<>]))"
 )
-SOP_CONTINUATION = re.compile(r"\\\r?\n")
+SHELL_OPERATORS = (";;&", ";;", ";&", "&&", "||", "|&", ";", "|", "&", "(", ")", "\n")
+SHELL_COMPOUNDS = {
+    "if": "fi",
+    "for": "done",
+    "while": "done",
+    "until": "done",
+    "case": "esac",
+}
+SHELL_JOINS = {"&&", "||", "|", "|&"}
+ASSIGNMENT_NAME = re.compile(r"[a-zA-Z_][a-zA-Z_0-9]*")
+SOP_FENCE = re.compile(r"^[ \t]{0,3}(\x60{3,}|~{3,})(.*)$")
+SHELL_FENCES = {"", "sh", "bash", "zsh", "shell", "posix"}
+SOP_PROSE_BINDING = re.compile(
+    r"""(?<![\w$])(report_sha|trend_python)=("[^"\n]*"|'[^'\n]*'|[^\s\x60<>;。，；：]*)"""
+)
 STATE_FILE_CHECKS = {
     "upload.json": lambda value: value.get("uploaded") is True
     and value.get("manual_delivery") != "pending",
@@ -320,7 +330,7 @@ def fsync_directory(directory):
         os.close(fd)
 
 
-def atomic_file(path, raw, mode):
+def atomic_file(path, raw, mode, *, restore_on_sync_error=None):
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -329,7 +339,15 @@ def atomic_file(path, raw, mode):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
-        fsync_directory(path.parent)
+        try:
+            fsync_directory(path.parent)
+        except OSError:
+            if restore_on_sync_error is not None:
+                try:
+                    atomic_file(path, restore_on_sync_error, mode)
+                except OSError:
+                    pass
+            raise
     finally:
         Path(temporary).unlink(missing_ok=True)
 
@@ -642,6 +660,8 @@ def publisher_releases(args, report_shas):
                 value = raw[0] + value
         else:
             continue
+        if releases:
+            return set()
         sha = unquote(value)
         if valid_sha(sha):
             releases.add(sha)
@@ -657,64 +677,481 @@ def publisher_releases(args, report_shas):
     return releases
 
 
-def sop_commands(content):
-    command = []
-    redirect_operand = False
-    for token in SOP_TOKEN.finditer(content):
-        kind = token.lastgroup
-        if kind in ("comment", "continuation"):
-            continue
-        if kind == "control":
-            if command:
-                yield command
-            command = []
-            redirect_operand = False
-        elif kind == "redirect":
-            redirect_operand = True
-        elif redirect_operand:
-            redirect_operand = False
+class ShellWord(NamedTuple):
+    raw: str
+    expands: bool
+    invalid: bool
+    has_subst: bool = False
+
+
+class ShellCommand(NamedTuple):
+    words: list[ShellWord]
+    redirect_words: list[ShellWord]
+    unconditional: bool
+
+
+def sop_sections(content):
+    chunks, prose, block = [], [], []
+    fence = None
+    language = ""
+    fenced = False
+    for line in content.splitlines(keepends=True):
+        marker = SOP_FENCE.fullmatch(line.rstrip("\r\n"))
+        if fence is None:
+            if marker:
+                fence, language = marker.groups()
+                language = language.strip().lower()
+                fenced = True
+            else:
+                prose.append(line)
+        elif marker and marker[1].startswith(fence) and not marker[2].strip():
+            if language in SHELL_FENCES:
+                chunks.append("".join(block))
+            block = []
+            fence = None
         else:
-            command.append((SOP_CONTINUATION.sub("", token[0]), token.start(), kind))
-    if command:
-        yield command
+            block.append(line)
+    if fence is not None:
+        raise ReleaseError("SOP has an unclosed code fence")
+    return (chunks, "".join(prose)) if fenced else ([content], "")
 
 
-def publisher_binding(commands, report_assignments):
-    shas = set()
-    for command in commands:
-        for index, (word, _, _) in enumerate(command):
-            if Path(shell_word(word)).name != "publish-report":
+def shell_substitution_end(source, start):
+    backtick = "`"
+    close = backtick if source[start] == backtick else ")"
+    position = start + (1 if close == backtick else 2)
+    depth = 1
+    quote = None
+    word_start = True
+    while position < len(source):
+        char = source[position]
+        if char == "\\" and quote != "'":
+            position += 2
+            word_start = False
+            continue
+        if char == quote:
+            quote = None
+        elif quote is None and char in ("'", '"'):
+            quote = char
+        elif quote != "'" and char == backtick and close == backtick:
+            return position + 1
+        elif quote != "'" and (source.startswith("$(", position) or char == backtick):
+            position = shell_substitution_end(source, position)
+            word_start = False
+            continue
+        elif quote is None and close == ")":
+            if char == "#" and word_start:
+                end = source.find("\n", position)
+                position = end if end != -1 else len(source)
                 continue
-            prior_shas = {
-                sha
-                for offset, sha in report_assignments
-                if offset < command[0][1] and valid_sha(sha)
-            }
-            if any(kind == "invalid" for _, _, kind in command):
-                return []
-            releases = publisher_releases(
-                (value for value, _, _ in command[index + 1 :]), prior_shas
-            )
-            if len(releases) != 1:
-                return []
-            shas.update(releases)
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    return position + 1
+        word_start = quote is None and char in " \t\n;&|()<>"
+        position += 1
+    raise ReleaseError("SOP has an unclosed shell substitution")
+
+
+def read_shell_word(source, position):
+    raw = []
+    quote = None
+    expands = False
+    invalid = False
+    has_subst = False
+    while position < len(source):
+        char = source[position]
+        if quote is None and char in " \t\n;&|()<>":
             break
-    return sorted(shas)
+        if char == "\\" and quote != "'":
+            pair = source[position : position + 2]
+            if len(pair) == 1:
+                invalid = True
+            if pair != "\\\n":
+                raw.append(pair)
+            position += len(pair)
+            continue
+        if quote != "'" and (source.startswith("$(", position) or char == "`"):
+            end = shell_substitution_end(source, position)
+            raw.append(source[position:end])
+            position = end
+            has_subst = True
+            continue
+        if char == quote:
+            quote = None
+        elif quote is None and char in ("'", '"'):
+            quote = char
+        elif char == "$" and quote != "'":
+            expands = True
+        raw.append(char)
+        position += 1
+    return ShellWord(
+        "".join(raw), expands, invalid or quote is not None, has_subst
+    ), position
+
+
+def heredoc_end(source, position, delimiter, strip_tabs):
+    while position < len(source):
+        end = source.find("\n", position)
+        if end == -1:
+            end = len(source)
+        line = source[position:end]
+        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+            return min(end + 1, len(source))
+        position = end + 1
+    raise ReleaseError("SOP has an unclosed here-document")
+
+
+def shell_tokens(source):
+    source = source.replace("\r\n", "\n")
+    position = 0
+    heredocs = []
+    here = None
+    while position < len(source):
+        char = source[position]
+        if char in " \t":
+            position += 1
+            continue
+        if source.startswith("\\\n", position):
+            position += 2
+            continue
+        if char == "#":
+            end = source.find("\n", position)
+            position = end if end != -1 else len(source)
+            continue
+        redirect = SHELL_REDIRECT.match(source, position)
+        operator = (
+            redirect[0]
+            if redirect
+            else next(
+                (op for op in SHELL_OPERATORS if source.startswith(op, position)), None
+            )
+        )
+        if operator is not None:
+            if here is not None:
+                raise ReleaseError("SOP here-document lacks a delimiter")
+            position += len(operator)
+            if redirect and operator.lstrip("0123456789") in ("<<", "<<-"):
+                here = operator.endswith("-")
+            if operator == "\n":
+                for delimiter, strip_tabs in heredocs:
+                    position = heredoc_end(source, position, delimiter, strip_tabs)
+                heredocs.clear()
+            yield operator
+            continue
+        word, position = read_shell_word(source, position)
+        if here is not None:
+            if word.invalid:
+                raise ReleaseError("SOP has an invalid here-document delimiter")
+            heredocs.append((shell_word(word.raw), here))
+            here = None
+        if word.raw:
+            yield word
+    if heredocs or here is not None:
+        raise ReleaseError("SOP has an unclosed here-document")
+
+
+def shell_command_prefix(words, compounds, groups):
+    conditional = False
+    index = 0
+    while index < len(words):
+        raw = words[index].raw
+        if raw in SHELL_COMPOUNDS:
+            compounds.append(SHELL_COMPOUNDS[raw])
+        elif raw == "{":
+            groups.append("}")
+        elif raw == "}":
+            if not groups or groups.pop() != "}":
+                raise ReleaseError("SOP shell group is unbalanced")
+            conditional = True
+        elif raw in ("fi", "done", "esac"):
+            if not compounds or compounds.pop() != raw:
+                raise ReleaseError("SOP shell compound is unbalanced")
+            conditional = True
+        elif raw in ("then", "do", "else", "elif"):
+            if not compounds:
+                raise ReleaseError("SOP shell compound has a clause without an opener")
+        elif raw == "!":
+            conditional = True
+        else:
+            break
+        index += 1
+    return words[index:], conditional
+
+
+def sop_commands(content):
+    words, operands = [], []
+    groups, compounds = [], []
+    joined = redirected = False
+    for token in chain(shell_tokens(content), ("\n",)):
+        if isinstance(token, ShellWord):
+            (operands if redirected else words).append(token)
+            redirected = False
+            continue
+        if SHELL_REDIRECT.fullmatch(token):
+            if redirected:
+                raise ReleaseError("SOP shell redirection lacks an operand")
+            redirected = True
+            continue
+        if redirected:
+            raise ReleaseError("SOP shell redirection lacks an operand")
+
+        argv, conditional = shell_command_prefix(words, compounds, groups)
+        top = not groups and not compounds
+        if argv:
+            yield ShellCommand(
+                argv,
+                operands,
+                top
+                and not conditional
+                and not joined
+                and token not in SHELL_JOINS | {"&"},
+            )
+        if words or token in SHELL_JOINS:
+            joined = token in SHELL_JOINS
+        words, operands = [], []
+        if token == "(":
+            groups.append(")")
+        elif token == ")":
+            if (
+                compounds
+                and compounds[-1] == "esac"
+                and (not groups or groups[-1] != ")")
+            ):
+                continue
+            if not groups or groups.pop() != ")":
+                raise ReleaseError("SOP shell group is unbalanced")
+    if groups or compounds:
+        raise ReleaseError("SOP shell compound or group is unclosed")
+
+
+def posix_assignment(word):
+    name, separator, _ = word.raw.partition("=")
+    return bool(separator and ASSIGNMENT_NAME.fullmatch(name))
+
+
+def command_assignments(words):
+    index = 0
+    while index < len(words) and posix_assignment(words[index]):
+        index += 1
+    prefix, argv = words[:index], words[index:]
+    if not argv:
+        return prefix, prefix, argv
+    command = shell_word(argv[0].raw)
+    if command not in ("export", "readonly", "declare", "typeset", "local"):
+        return prefix, [], argv
+
+    arguments = argv[1:]
+    if arguments and shell_word(arguments[0].raw) == "--":
+        arguments = arguments[1:]
+    declared = [
+        word
+        for word in arguments
+        if ASSIGNMENT_NAME.fullmatch(shell_word(word.raw).partition("=")[0])
+        and "=" in shell_word(word.raw)
+    ]
+    proof = (
+        declared
+        if not prefix
+        and command in ("export", "readonly")
+        and all(
+            ASSIGNMENT_NAME.fullmatch(shell_word(word.raw).partition("=")[0])
+            for word in arguments
+        )
+        else []
+    )
+    return prefix + declared, proof, argv
+
+
+def unsets_report_sha(argv):
+    args = [shell_word(word.raw) for word in argv[1:]]
+    if args and args[0] == "-f":
+        return False
+    if args and args[0] == "-v":
+        args = args[1:]
+    if args and args[0] == "--":
+        args = args[1:]
+    return "report_sha" in args
+
+
+LAUNCHER_FLAGS = {
+    "exec": {"-c", "-l"},
+    "command": {"-p"},
+    "env": {"-", "-i", "--ignore-environment", "-v", "--debug"},
+}
+LAUNCHER_VALUE_FLAGS = {
+    "exec": {"-a"},
+    "command": set(),
+    "env": {"-u", "--unset", "-C", "--chdir", "-P"},
+}
+PYTHON_FLAGS = {"-B", "-u", "-E", "-s", "-S", "-I", "-O", "-OO", "-P"}
+TREND_PYTHON_WORDS = {
+    "$trend_python",
+    "${trend_python}",
+    '"$trend_python"',
+    '"${trend_python}"',
+}
+
+
+def launcher_command_index(words):
+    index = 0
+    while index < len(words):
+        launcher = words[index]
+        if Path(launcher).name == "env":
+            launcher = "env"
+        if launcher not in LAUNCHER_FLAGS:
+            break
+        index += 1
+        while index < len(words) and words[index].startswith("-"):
+            flag = words[index]
+            index += 1
+            if flag == "--":
+                break
+            if flag == "-" or flag.startswith("--"):
+                option, equals, _ = flag.partition("=")
+                if not equals and option in LAUNCHER_FLAGS[launcher]:
+                    continue
+                if option not in LAUNCHER_VALUE_FLAGS[launcher]:
+                    return None
+                if not equals:
+                    if index == len(words):
+                        return None
+                    index += 1
+                continue
+
+            short_options = iter(flag[1:])
+            for short in short_options:
+                option = "-" + short
+                if launcher == "command" and option in ("-v", "-V"):
+                    return len(words)
+                if option in LAUNCHER_VALUE_FLAGS[launcher]:
+                    if next(short_options, None) is None:
+                        if index == len(words):
+                            return None
+                        index += 1
+                    break
+                if option not in LAUNCHER_FLAGS[launcher]:
+                    return None
+        if launcher == "env":
+            while index < len(words):
+                name, equals, _ = words[index].partition("=")
+                if not equals or not ASSIGNMENT_NAME.fullmatch(name):
+                    break
+                index += 1
+    return index
+
+
+def publisher_arguments(argv):
+    words = [shell_word(word.raw) for word in argv]
+    index = launcher_command_index(words)
+    if index is None:
+        # An unsupported launcher option cannot prove a publisher or hide a
+        # possible invocation from verification.
+        return [] if any("publish-report" in word for word in words) else None
+    if index == len(words):
+        return None
+    executable = Path(words[index]).name
+    if executable == "publish-report":
+        return argv[index + 1 :]
+    if argv[index].raw not in TREND_PYTHON_WORDS and not executable.startswith(
+        "python"
+    ):
+        return None
+
+    index += 1
+    while index < len(words) and words[index] in PYTHON_FLAGS:
+        index += 1
+    if index == len(words):
+        return None
+    if Path(words[index]).name != "generate.py":
+        possible_runner = (
+            words[index].startswith("-")
+            and "publish-report" in words[index + 1 :]
+            and any(Path(word).name == "generate.py" for word in words[index + 1 :])
+        )
+        return [] if possible_runner else None
+
+    index += 1
+    while index < len(words):
+        if words[index] == "--service-dir":
+            index += 2
+        elif words[index].startswith("--service-dir="):
+            index += 1
+        else:
+            break
+    if index >= len(words):
+        return None
+    if words[index] == "publish-report":
+        return argv[index + 1 :]
+    if words[index].startswith("-") and "publish-report" in words[index + 1 :]:
+        return []
+    return None
+
+
+def sop_shell_bindings(content, pin):
+    chunks, prose = sop_sections(content)
+    assignments = {"report_sha": set(), "trend_python": set()}
+    for name, raw in SOP_PROSE_BINDING.findall(prose):
+        assignments[name].add(shell_word(raw))
+
+    bound_report = set()
+    top_level_publisher = False
+    publisher_invalid = False
+    for chunk in chunks:
+        for command in sop_commands(chunk):
+            conflicts, proof, argv = command_assignments(command.words)
+            if argv:
+                decoded = [shell_word(word.raw) for word in argv]
+                target = launcher_command_index(decoded)
+                if decoded[0] in ("eval", ".", "source") or (
+                    target is not None
+                    and target < len(decoded)
+                    and decoded[target] in ("eval", ".", "source")
+                ):
+                    raise ReleaseError(
+                        "SOP contains unsupported dynamic shell evaluation"
+                    )
+            for word in conflicts:
+                name, _, value = shell_word(word.raw).partition("=")
+                if name in assignments:
+                    assignments[name].add(value if not word.invalid else "")
+
+            words = command.words + command.redirect_words
+            args = publisher_arguments(argv)
+            if args is not None:
+                releases = publisher_releases((word.raw for word in args), bound_report)
+                if releases != {pin} or any(
+                    word.invalid or word.has_subst for word in words
+                ):
+                    publisher_invalid = True
+                elif command.unconditional:
+                    top_level_publisher = True
+
+            if argv and shell_word(argv[0].raw) == "unset" and unsets_report_sha(argv):
+                bound_report.clear()
+            if command.unconditional and not any(
+                word.invalid or word.expands or word.has_subst for word in words
+            ):
+                for word in proof:
+                    name, _, value = shell_word(word.raw).partition("=")
+                    if name == "report_sha":
+                        bound_report = {value} if valid_sha(value) else set()
+
+    return assignments, [pin] if top_level_publisher and not publisher_invalid else []
 
 
 def sop_details(path, content, pin):
     bindings = {
         key: sorted(set(pattern.findall(content))) for key, pattern in BINDINGS.items()
     }
-    assignments = {"report_sha": [], "trend_python": []}
-    commands = list(sop_commands(content))
-    for command in commands:
-        malformed = any(kind == "invalid" for _, _, kind in command)
-        for word, position, _ in command:
-            name, equals, value = shell_word(word).partition("=")
-            if equals and name in assignments:
-                assignments[name].append((position, "" if malformed else value))
-    bindings["report_sha"] = sorted({value for _, value in assignments["report_sha"]})
+    try:
+        assignments, publish_release = sop_shell_bindings(content, pin)
+    except (ReleaseError, RecursionError):
+        assignments = {"report_sha": set(), "trend_python": set()}
+        publish_release = []
+    bindings["report_sha"] = sorted(assignments["report_sha"])
     snapshot_path = BINDINGS["snapshot_paths"]
     bindings["git_verify"] = sorted(
         {
@@ -724,8 +1161,8 @@ def sop_details(path, content, pin):
             for sha in SHA_REFERENCE.findall(snapshot_path.sub("", line))
         }
     )
-    bindings["publish_release"] = publisher_binding(commands, assignments["report_sha"])
-    interpreters = {value for _, value in assignments["trend_python"]}
+    bindings["publish_release"] = publish_release
+    interpreters = assignments["trend_python"]
     return {
         "path": str(path),
         "present": exists(path),
@@ -1826,9 +2263,14 @@ class Release:
             for path, version in versions.items()
         }
 
-    def write_transitions(self, slots):
+    def write_transitions(self, slots, *, restore_on_sync_error=None):
         raw = json.dumps(slots).encode()
-        atomic_file(self.latest_transition, raw, 0o600)
+        recovery = (
+            json.dumps(restore_on_sync_error).encode()
+            if restore_on_sync_error is not None
+            else None
+        )
+        atomic_file(self.latest_transition, raw, 0o600, restore_on_sync_error=recovery)
 
     def read_transitions(self):
         slots = {"applied": None, "pending": None}
@@ -1983,8 +2425,8 @@ class Release:
 
     def switch(self):
         args = self.options
-        slots = self.read_transitions() if args.apply else None
-        if slots is not None and slots["pending"] is not None:
+        slots = self.read_transitions()
+        if slots["pending"] is not None:
             raise ReleaseError(
                 "roll back the pending release transition before switching"
             )
@@ -2175,6 +2617,7 @@ class Release:
             loaded_schedules=(launchd,),
             readback=live_readback if skip_reload else None,
             starting_slots=slots,
+            pending_transition=transition,
         )
 
     def install_release(
@@ -2191,13 +2634,21 @@ class Release:
         allow_unloaded=False,
         readback=None,
         starting_slots=None,
+        pending_transition=None,
     ):
         files_installed = False
+        pending_written = False
+        pending_slots = starting_slots
         try:
-            if starting_slots is not None:
+            if (
+                starting_slots is not None
+                and starting_slots["pending"] != pending_transition
+            ):
+                pending_slots = starting_slots | {"pending": pending_transition}
                 self.write_transitions(
-                    starting_slots | {"pending": completed_slots["applied"]}
+                    pending_slots, restore_on_sync_error=starting_slots
                 )
+                pending_written = True
             update_files(updates, original)
             files_installed = True
             readback = (
@@ -2212,12 +2663,12 @@ class Release:
             )
             sha = plan["sha"]
             verified = self.verify(sha, replaced if sha != replaced else None)
-            self.write_transitions(completed_slots)
+            self.write_transitions(completed_slots, restore_on_sync_error=pending_slots)
         except RELEASE_ERRORS as e:
             details = dict(getattr(e, "details", {}))
             details["backup_dir"] = str(backup)
             if (
-                starting_slots is not None
+                pending_written
                 and not files_installed
                 and not details.get("recovery_failures")
             ):
@@ -2428,7 +2879,11 @@ class Release:
         if not args.apply:
             return plan
         completed = {
-            "applied": slots["applied"] if slots["pending"] else None,
+            "applied": (
+                slots["applied"]
+                if slots["pending"] is not None and slots["applied"] != transition
+                else None
+            ),
             "pending": None,
         }
         return self.install_release(
@@ -2442,6 +2897,8 @@ class Release:
             loaded_schedules=(target_launchd, launchd),
             allow_unloaded=True,
             readback=readback,
+            starting_slots=slots,
+            pending_transition=transition,
         )
 
     def manual_ledger(self):

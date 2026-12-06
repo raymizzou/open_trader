@@ -1357,11 +1357,14 @@ def test_rollback_finishes_when_final_transition_write_failed(
         backup = mini.run("switch", candidate(mini), "--apply")["backup_dir"]
     flags = ("--reload-launchd",) if scheduled else ()
     pointer = Path(backup).parent / "latest-transition.json"
-    original_pointer = pointer.read_bytes()
+    applied = json.loads(pointer.read_bytes())["applied"]
     replace = os.replace
 
     def fail_marker(source, destination, *args, **kwargs):
-        if Path(destination) == pointer:
+        if (
+            Path(destination) == pointer
+            and json.loads(Path(source).read_bytes())["pending"] is None
+        ):
             raise OSError("injected rollback marker failure")
         return replace(source, destination, *args, **kwargs)
 
@@ -1373,7 +1376,10 @@ def test_rollback_finishes_when_final_transition_write_failed(
     assert "injected rollback marker failure" in failure["error"]
     assert mini.old.encode() in mini.pin.read_bytes()
     assert mini.plist.read_bytes() == prior
-    assert pointer.read_bytes() == original_pointer
+    assert json.loads(pointer.read_bytes()) == {"applied": applied, "pending": applied}
+    for switch_flags in ((), ("--apply",)):
+        blocked = mini.run("switch", applied["target_sha"], *switch_flags, expected=2)
+        assert "pending release transition" in blocked["error"]
     assert (
         mini.run("rollback", backup, "--apply", *flags)["verification"]["sha"]
         == mini.old
@@ -1382,6 +1388,51 @@ def test_rollback_finishes_when_final_transition_write_failed(
         "backup does not match"
         in mini.run("rollback", backup, "--apply", *flags, expected=2)["error"]
     )
+
+
+def test_rollback_restores_pending_marker_when_final_directory_sync_fails(
+    mini, monkeypatch, capsys
+):
+    target = candidate(mini)
+    backup = mini.run("switch", target, "--apply")["backup_dir"]
+    root = Path(backup).parent
+    pointer = root / "latest-transition.json"
+    applied = json.loads(pointer.read_bytes())["applied"]
+    directory = root.stat()
+    fsync = os.fsync
+    injected = False
+
+    def fail_directory_sync(fd):
+        nonlocal injected
+        info = os.fstat(fd)
+        if (
+            not injected
+            and (info.st_dev, info.st_ino) == (directory.st_dev, directory.st_ino)
+            and json.loads(pointer.read_bytes()) == {"applied": None, "pending": None}
+        ):
+            injected = True
+            raise OSError("injected final transition directory sync failure")
+        return fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_directory_sync)
+        failure = release_entry(
+            mini, patch, capsys, "rollback", backup, "--apply", expected=2
+        )
+    assert (
+        injected
+        and "injected final transition directory sync failure" in failure["error"]
+    )
+    assert mini.old.encode() in mini.pin.read_bytes()
+    assert json.loads(pointer.read_bytes()) == {"applied": applied, "pending": applied}
+    for switch_flags in ((), ("--apply",)):
+        assert (
+            "pending release transition"
+            in mini.run("switch", target, *switch_flags, expected=2)["error"]
+        )
+    assert mini.run("rollback", backup, "--apply")["verification"]["sha"] == mini.old
+    assert json.loads(pointer.read_bytes()) == {"applied": None, "pending": None}
+    assert "backup does not match" in mini.run("rollback", backup, expected=2)["error"]
 
 
 def test_rollback_recovers_mode_only_plist_after_failed_bootout(mini):
@@ -1409,6 +1460,44 @@ def test_rollback_recovers_mode_only_plist_after_failed_bootout(mini):
     assert mini.plist.read_bytes() == original
 
 
+def test_interrupted_host_sync_rollback_blocks_switch_and_can_finish(
+    mini, monkeypatch, capsys
+):
+    target = host_target(mini)
+    for name in ("daily_sync.py", "daily_paper.py", "daily_handoff.py"):
+        put(mini.config / name, f"# old {name}\n")
+    paths = (mini.pin, mini.sop, *(mini.config / name for name in HOST_SOURCES))
+    prior = {path: path.read_bytes() for path in paths}
+    backup = mini.run("switch", target, "--sync-host", "--apply")["backup_dir"]
+    candidate_files = {path: path.read_bytes() for path in paths}
+    pointer = Path(backup).parent / "latest-transition.json"
+    applied = json.loads(pointer.read_bytes())["applied"]
+    replace = os.replace
+
+    def interrupt(source, destination, *args, **kwargs):
+        if Path(destination) == mini.config / "daily_host.py":
+            raise KeyboardInterrupt("injected interruption midway through restoration")
+        return replace(source, destination, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        with pytest.raises(KeyboardInterrupt, match="midway through restoration"):
+            release_entry(mini, patch, capsys, "rollback", backup, "--apply")
+    restored = {mini.pin, mini.sop, mini.config / "daily_sync.py"}
+    for path in paths:
+        assert (
+            path.read_bytes() == (prior if path in restored else candidate_files)[path]
+        )
+    for switch_flags in ((), ("--apply",)):
+        blocked = mini.run("switch", target, "--sync-host", *switch_flags, expected=2)
+        assert "pending release transition" in blocked["error"]
+    assert json.loads(pointer.read_bytes()) == {"applied": applied, "pending": applied}
+    assert mini.run("rollback", backup, "--apply")["verification"]["sha"] == mini.old
+    assert {path: path.read_bytes() for path in paths} == prior
+    assert json.loads(pointer.read_bytes()) == {"applied": None, "pending": None}
+    assert "backup does not match" in mini.run("rollback", backup, expected=2)["error"]
+
+
 def test_recovering_pending_switch_preserves_applied_backup(mini):
     mini.schedule([str(mini.config / "run-daily.py")])
     b = candidate(mini, "B")
@@ -1429,10 +1518,11 @@ def test_recovering_pending_switch_preserves_applied_backup(mini):
     assert "bootstrap" in failure["error"]
     bc = failure["backup_dir"]
     assert "backup does not match" in mini.run("rollback", ab, expected=2)["error"]
-    assert (
-        "pending release transition"
-        in mini.run("switch", c, "--apply", expected=2)["error"]
-    )
+    for switch_flags in ((), ("--apply",)):
+        assert (
+            "pending release transition"
+            in mini.run("switch", c, *switch_flags, expected=2)["error"]
+        )
     assert (
         mini.run("rollback", bc, "--reload-launchd", "--apply")["verification"]["sha"]
         == b
@@ -2401,6 +2491,231 @@ def test_publish_report_release_binding_accepts_pinned_arguments(mini):
         )
         sop = mini.run("verify", mini.old)["sop"]
         assert sop["matches_pin"] and sop["bindings"]["publish_release"] == [mini.old]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'echo report_sha="{pin}"',
+        'printf "%s" "report_sha={pin}" >/dev/null',
+        'report_sha="{pin}" true',
+        '(report_sha="{pin}")',
+        'if true; then report_sha="{pin}"; fi',
+        'report_sha="{pin}" | cat',
+        'false && report_sha="{pin}"',
+        '(false) && report_sha="{pin}"',
+        '{{ true; }} || report_sha="{pin}"',
+        '(true) | report_sha="{pin}"',
+        'report_sha="{pin}" &',
+        '{{ report_sha="{pin}"; }}',
+        "cat <<- 'END'\n\treport_sha=\"{pin}\"\n\tEND",
+        'report_sha="{pin}"\nunset report_sha',
+        'report_sha="{pin}"\nunset -v report_sha',
+    ],
+)
+def test_publisher_variable_requires_persistent_shell_assignment(mini, statement):
+    original = mini.sop.read_text()
+    assignment = f'report_sha="{mini.old}"'
+    put(mini.sop, original.replace(assignment, statement.format(pin=mini.old)))
+    sop = mini.run("status")["sop"]
+    assert sop["bindings"]["publish_release"] == []
+    assert not sop["matches_pin"]
+    assert any(
+        "publish_release" in reason
+        for reason in mini.run("verify", mini.old, expected=2)["failures"]
+    )
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        f"--favorite-from $(printf capture) --release={OTHER_SHA}",
+        f'--favorite-from "$(printf "%s" "a)b")" --release={OTHER_SHA}',
+        f"--favorite-from `printf capture` --release={OTHER_SHA}",
+        "--favorite-from $(printf capture)",
+        "--favorite-from `printf capture`",
+        '--favorite-from "$(printf "%s" "$(printf ")")")"',
+        "--favorite-from $((1 + (2)))",
+        "> $(printf destination)",
+    ],
+)
+def test_publisher_rejects_command_substitution_in_any_argument(mini, argument):
+    original = mini.sop.read_text()
+    option = '--release "$report_sha"'
+    put(mini.sop, original.replace(option, f"{option} {argument}"))
+    sop = mini.run("status")["sop"]
+    assert sop["bindings"]["publish_release"] == []
+    assert not sop["matches_pin"]
+    assert any(
+        "publish_release" in reason
+        for reason in mini.run("verify", mini.old, expected=2)["failures"]
+    )
+
+
+def fenced_sop(mini):
+    original = mini.sop.read_text().splitlines()
+    return "\n".join(
+        [
+            "# Mini daily release",
+            f"解释器使用 `trend_python={mini.sop_python}`。"
+            "调用 `publish-report` 发布。",
+            original[3],
+            original[-1],
+            "```sh",
+            *original[:3],
+            "```",
+            "~~~bash",
+            '"$trend_python" "$private_entry_groups_dir/collection.py" "$root"',
+            "~~~",
+            "```sh",
+            '"$trend_python" "$private_entry_groups_dir/generate.py" '
+            'held-exit-targets "$root"',
+            "```",
+            "```sh",
+            '"$trend_python" "$private_entry_groups_dir/generate.py" '
+            '--service-dir "$service_dir" '
+            'publish-report "$root" "$capture_revision" --release "$report_sha"',
+            "```",
+            "",
+        ]
+    )
+
+
+def test_fenced_sop_requires_executable_binding_and_uses_prose_for_drift(mini):
+    source = fenced_sop(mini)
+    put(mini.sop, source)
+    assert mini.run("verify", mini.old)["sop"]["matches_pin"]
+
+    assignment = f'report_sha="{mini.old}"'
+    prose_only = source.replace(assignment + "\n", "") + f"\n说明 `{assignment}`\n"
+    put(mini.sop, prose_only)
+    sop = mini.run("status")["sop"]
+    assert sop["bindings"]["report_sha"] == [mini.old]
+    assert sop["bindings"]["publish_release"] == []
+    assert not sop["matches_pin"]
+
+    put(mini.sop, source + "\n已过期 `trend_python=/usr/bin/false`。\n")
+    assert mini.run("status")["sop"]["trend_python"] is None
+    mini.run("verify", mini.old, expected=2)
+
+    put(mini.sop, source + "```sh\n# unclosed shell block\n")
+    sop = mini.run("status")["sop"]
+    assert not sop["matches_pin"]
+
+
+def test_ordinary_sop_arguments_and_heredocs_do_not_contribute_bindings(mini):
+    original = mini.sop.read_text()
+    extras = (
+        f'printf "%s" "report_sha={OTHER_SHA}" >/dev/null\n'
+        f"cat <<'END'\nreport_sha={OTHER_SHA}\n"
+        'publish-report "$root" "$capture_revision" --release unmatched\nEND\n'
+        "unset -f report_sha\n"
+    )
+    original = original.replace(
+        'publish-report "$root"', extras + 'publish-report "$root"'
+    )
+    put(mini.sop, original)
+    sop = mini.run("verify", mini.old)["sop"]
+    assert sop["bindings"]["report_sha"] == [mini.old]
+    assert sop["bindings"]["publish_release"] == [mini.old]
+
+
+PUBLISH = 'publish-report "$root" "$capture_revision" --release "$report_sha"'
+
+
+def replace_sop_publisher(mini, statement):
+    source = mini.sop.read_text()
+    start = source.index('publish-report "$root"')
+    end = source.index("\n", source.index('--release "$report_sha"', start))
+    put(mini.sop, source[:start] + statement + source[end:])
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        f'printf "%s" {PUBLISH}',
+        f"echo {PUBLISH}",
+        "python3 -c 'publish-report' --release \"$report_sha\"",
+        f"if true; then {PUBLISH}; fi",
+        f"({PUBLISH})",
+        f"{{ {PUBLISH}; }}",
+        f"false && {PUBLISH}",
+        f"true || {PUBLISH}",
+        f"! {PUBLISH}",
+        f"{PUBLISH} &",
+        f"{PUBLISH} | cat",
+        f'python3 "$private_entry_groups_dir/generate.py" --unknown fake {PUBLISH}',
+    ],
+)
+def test_sop_requires_real_top_level_publisher_invocation(mini, statement):
+    replace_sop_publisher(mini, statement)
+    sop = mini.run("status")["sop"]
+    assert sop["bindings"]["publish_release"] == []
+    assert not sop["matches_pin"]
+    assert any(
+        "publish_release" in problem
+        for problem in mini.run("verify", mini.old, expected=2)["failures"]
+    )
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        'command -p env -i TEST=value "$trend_python" -B '
+        '"$private_entry_groups_dir/generate.py" --service-dir "$service_dir" ',
+        'exec -- python3 -u "$private_entry_groups_dir/generate.py" '
+        '--service-dir="$service_dir" ',
+        "/usr/bin/env -iuRAY_BATCH09_UNUSED TEST=value ",
+    ],
+)
+def test_sop_verifies_direct_and_supported_runner_publishers(mini, prefix):
+    replace_sop_publisher(mini, prefix + PUBLISH)
+    sop = mini.run("verify", mini.old)["sop"]
+    assert sop["bindings"]["publish_release"] == [mini.old]
+
+
+@pytest.mark.parametrize(
+    "nested_release",
+    ["", f"--release={OTHER_SHA}", '--release "$report_sha" --release "$report_sha"'],
+)
+def test_valid_top_level_publisher_does_not_hide_an_invalid_nested_one(
+    mini, nested_release
+):
+    replace_sop_publisher(
+        mini, PUBLISH + f"; if false; then publish-report {nested_release}; fi"
+    )
+    assert mini.run("status")["sop"]["bindings"]["publish_release"] == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        f"--note {{ }} --release={OTHER_SHA}",
+        f"--note {{ --release={OTHER_SHA}",
+    ],
+)
+def test_publisher_mid_command_braces_do_not_hide_conflicting_release(mini, extra):
+    replace_sop_publisher(mini, f"{PUBLISH} {extra}")
+    sop = mini.run("status")["sop"]
+    assert sop["bindings"]["publish_release"] == []
+    assert not sop["matches_pin"]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        f'eval "report_sha={OTHER_SHA}"',
+        ". /tmp/override.sh",
+        "source /tmp/override.sh",
+    ],
+)
+def test_sop_rejects_dynamic_shell_evaluation(mini, statement):
+    put(mini.sop, mini.sop.read_text() + f"\n{statement}\n")
+    sop = mini.run("status")["sop"]
+    assert not sop["matches_pin"]
+    assert sop["bindings"]["publish_release"] == []
+    mini.run("verify", mini.old, expected=2)
 
 
 def test_verify_rejects_plain_string_service_root(mini):
