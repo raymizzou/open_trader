@@ -240,29 +240,50 @@ and the existing-stack release checklist.
    pytest. Obtain Ray's explicit approval to switch to that SHA.
 2. Check out or reuse a clean detached snapshot at
    `~/.config/trend-animals/skill-releases/<SHA>`. Verify that `git rev-parse HEAD`
-   returns `<SHA>` and `git status --porcelain` is empty. Update the service
-   `.venv` only when dependencies in `services/trend_v3/pyproject.toml` changed.
-3. Before switching, back up the installed files you will change. Set `PIN` and
-   `SERVICE_ROOT` in `daily_release.py` and the `skill-releases/<SHA>/` pin in the
-   scheduled SOP to the same snapshot. Only if scripts in `services/trend_v3/host/`
-   changed, generate the candidate host files with [host/prepare.py](host/prepare.py)
-   and copy the updated files to the installed paths.
+   returns `<SHA>` and `git status --porcelain` is empty. Identify the Python
+   interpreters in the scheduled launchd job's `ProgramArguments` and the SOP. If runtime
+   dependencies or the Python requirement in `services/trend_v3/pyproject.toml`
+   changed, verify an explicitly authorized runtime update and a compatible
+   rollback environment for each affected interpreter before switching. Defer
+   the switch if either is unverified.
+3. Before changing the active pin or its runtime, perform a read-only check for
+   pending uploads, holdings refreshes, and active or pending original-tab handoffs.
+   Include any companion still running from the previous report day. Let work
+   bound to the active pin settle. Defer the switch if you cannot confirm that
+   this work has finished. Back up the installed files you will change. Set
+   `PIN` and `SERVICE_ROOT` in `daily_release.py`, all `skill-releases/<SHA>/`
+   paths in the scheduled SOP, and the SOP's `report_sha` passed to
+   `publish-report --release` to the same release. Only if scripts in
+   `services/trend_v3/host/` changed, generate the candidate host files with
+   [host/prepare.py](host/prepare.py) and copy the updated files to the installed paths.
    Unload and reload `com.ray.trend507-daily` only when its schedule plist changed.
    See the host-file, lifecycle, and schedule candidate details in [host/README.md](host/README.md).
-4. Use a read-only check to verify that `daily_release.py` (`PIN` and
-   `SERVICE_ROOT`), the SOP pin, and the imported `trend_v3` module path all
-   identify `<SHA>`. If you reloaded launchd, also read back the loaded plist.
+4. Verify read-only that `daily_release.py` (`PIN` and `SERVICE_ROOT`), the SOP's
+   `skill-releases/<SHA>/` template and Skill paths, and the actual
+   `publish-report --release` value from `report_sha` all identify `<SHA>`.
+   Use the actual scheduled and SOP Python interpreters with their configured
+   import paths. Verify the required dependencies and confirm that the imported
+   `trend_v3` module resolves to the approved snapshot. If you reloaded launchd,
+   also read back the loaded plist.
    Do not send real notices, place orders, or backfill missed hourly slots.
 
-With explicit rollback authorization, switch the pointer back to the retained
-immutable snapshot at `~/.config/trend-animals/skill-releases/<PREV_SHA>`.
-Restore the matching SOP pin and any host files or schedule plist that changed,
-using the backups. Reload the job only if the plist was restored. Repeat the
-same read-only consistency check against `<PREV_SHA>`.
+With explicit rollback authorization, repeat the read-only check for in-flight
+work bound to the active pin. Defer rollback until that work has settled. If
+dependencies or Python requirements changed, reuse or restore the compatible
+prior interpreter and runtime environment. Restore `daily_release.py` (`PIN`
+and `SERVICE_ROOT`), all scheduled SOP snapshot paths, and `report_sha` (the
+`publish-report --release` value) together for the retained snapshot at
+`~/.config/trend-animals/skill-releases/<PREV_SHA>`. Restore any changed host
+files or schedule plist from the backups. Reload the job only if the schedule
+plist changed. Repeat Step 4 read-only against `<PREV_SHA>` with the restored
+scheduled and SOP interpreters.
 
 By default keep three snapshots in total, the active snapshot and the two most
-recent prior snapshots. Prune only older unused snapshots. Keep any snapshot
-that the active `PIN` or a running or pending same-day report tab references.
+recent prior snapshots. Also keep any snapshot referenced by the active `PIN`,
+a running or pending same-day report tab, an open paper position, or a pending
+paper close verification. Exit verification can need `纪律.md` from the opening
+snapshot after the report tab closes. Prune an older snapshot only when you can
+verify that none of these references exist. Keep it if any reference is unknown.
 
 Legacy OpenTrader services (`gateway`, `legacy`, `account`, and `prediction`)
 follow [Deployment Preflight](../../docs/operations/deployment-preflight.md) and

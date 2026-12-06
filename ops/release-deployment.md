@@ -73,13 +73,14 @@ Python 3.12 虚拟环境解释器的绝对路径。
 ```bash
 export OPEN_TRADER_PYTHON="<release-python>"
 make deployment-preflight EXPECTED_SHA="<SHA>" PYTHON_BIN="$OPEN_TRADER_PYTHON"
-PYTHONDONTWRITEBYTECODE=1 make host-readiness \
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" make host-readiness \
   RELEASE_SERVICES='<选定服务>' REPOSITORY_ROOT="<运行时根>" PYTHON_BIN="$OPEN_TRADER_PYTHON"
 ```
 
 使用 `--config` 部署 Prediction 时，Host Readiness 通过 `PREDICTION_CONFIG` 指定同一配置。
-全新主机使用 `make host-readiness FIRST_DEPLOY=1`，并传入相同的服务范围、运行时根和
-解释器。必须没有任何 `com.open-trader.*` launchd 服务或 plist，且所选服务的监听端口
+全新主机在上述命令中加 `FIRST_DEPLOY=1`，沿用 `PYTHONDONTWRITEBYTECODE=1`、
+`PYTHONPATH="$PWD/src"`、服务范围、运行时根和解释器。必须没有任何
+`com.open-trader.*` launchd 服务或 plist，且所选服务的监听端口
 均未被占用。该模式跳过旧 Account 状态检查，其余适用预检仍须通过。现有主机使用默认模式。
 
 正向部署只通过 `scripts/deploy_release.py` 执行。将下方与本次 `RELEASE_SERVICES`
