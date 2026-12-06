@@ -19,22 +19,25 @@ from collection import (
     board_class_version,
     board_text,
     board_timeline_broke_scope,
-    count_reconciled,
+    comparison_proof_scope,
+    comparison_snapshot,
     effective_parent_at,
     export_classes,
-    formal_day_board_observation,
+    formal_board_observation,
+    formal_day_board_observations,
     full_board_rows,
     identical_visual_files,
     locked_file_dir,
     member_conflict_rows,
     member_scan_scope,
     merge_board_observations,
+    merge_comparison_snapshots,
     next_resolved_parent,
     open_nofollow_dir,
     open_regular_file,
     page_time,
     partition_member_scans,
-    read_formal_board_receipt,
+    read_formal_board_receipts,
     read_nofollow_bytes,
     read_visual_bytes,
     reconcile_board_batches,
@@ -42,17 +45,17 @@ from collection import (
     reconciliation_fields,
     regular_file_stat,
     same_board_class_scope,
-    same_member_fact,
     save_in_dir,
     scan_matches_parent_scope,
     strength_value,
     valid_date,
-    valid_visual_slot,
     validate_visual_pool,
+    verified_members_with_conflicts,
     visual_board_row,
     visual_candidate_strength,
     visual_instant,
     visual_member_record,
+    visual_member_scope,
     visual_observation_entry,
     visual_report_day,
     visual_report_window,
@@ -130,6 +133,43 @@ def advance_board_watermarks(state, page, *, advanced):
     )
 
 
+def board_page_snapshot(state):
+    fields = (
+        "page_timestamp", "advanced",
+        *(field for related in WATERMARK_FIELDS.values() for field in related),
+    )
+    return {
+        field: value.copy() if isinstance(value := state.get(field), dict) else value
+        for field in fields if field in state
+    }
+
+
+def reconcile_board_clock(state, preview, observed, earlier_page):
+    same_instant = instant(state.get("page_observed_at")) == observed
+    if preview.verified_page is not None:
+        if instant(state.get("page_timestamp")) != preview.verified_page:
+            if not same_instant:
+                state["page_snapshot"] = board_page_snapshot(state)
+            advance_board_watermarks(
+                state, preview.verified_page.isoformat(),
+                advanced=earlier_page is not None or state.get("advanced", False),
+            )
+            state["page_observed_at"] = observed.isoformat()
+        return
+    if same_instant and "page_snapshot" in state:
+        snapshot = state.pop("page_snapshot")
+        state.pop("page_observed_at")
+        state.pop("page_timestamp", None)
+        state.pop("advanced", None)
+        for related in WATERMARK_FIELDS.values():
+            for field in related:
+                state.pop(field, None)
+        state.update(snapshot)
+    if earlier_page is None:
+        state["advanced"] = True
+    replay_board_watermarks(state, preview)
+
+
 def prune_board_watermarks(state, present):
     for kind, fields in WATERMARK_FIELDS.items():
         for field in fields:
@@ -171,7 +211,7 @@ def archived_board_context(args, observed):
                 fd, "visual-evidence-pool.json", missing_ok=True,
                 private=True, max_bytes=None,
             )
-            formal = formal_day_board_observation(
+            receipts = read_formal_board_receipts(
                 fd, args.day, args.launch, launched_at,
             )
     except FileNotFoundError:
@@ -181,6 +221,7 @@ def archived_board_context(args, observed):
         start, end = visual_report_window(args.day)
         validated = validate_visual_pool(
             json.loads(raw), args.day, args.launch, start, end, launched_at,
+            extra_boards=[formal_board_observation(receipt) for receipt in receipts],
         )
         boards = [
             entry for entry in validated["board_observations"] if entry[1] <= observed
@@ -188,9 +229,12 @@ def archived_board_context(args, observed):
         members = [
             entry for entry in validated["member_observations"] if entry[1] <= observed
         ]
-    if formal is not None and formal[1] <= observed:
-        boards = merge_board_observations(boards, formal)
-    return boards, members
+    return merge_board_observations(
+        boards, (
+            formal_board_observation(receipt, cutoff=observed)
+            for receipt in receipts if receipt.observed <= observed
+        ),
+    ), members
 
 
 def invalidate_archived_watermarks(state, timeline, observed):
@@ -233,10 +277,13 @@ def raw_publishable_classes(board, args, observed, page_day, today):
 
 def replay_board_watermarks(state, batch):
     batch_page = page_time(batch.board)
-    if batch.verified_page is not None and batch.verified_page > instant(
-        state["page_timestamp"],
+    current = instant(state.get("page_timestamp"))
+    if batch.verified_page is not None and (
+        current is None or batch.verified_page > current
     ):
-        advance_board_watermarks(state, batch.verified_page.isoformat(), advanced=True)
+        advance_board_watermarks(
+            state, batch.verified_page.isoformat(), advanced=current is not None,
+        )
     if batch.roster is None:
         if batch.present_roster is not None:
             prune_board_watermarks(state, batch.present_roster - batch.conflicts)
@@ -246,7 +293,7 @@ def replay_board_watermarks(state, batch):
         )
         return
     prune_board_watermarks(state, batch.roster - batch.conflicts)
-    page = state["page_timestamp"]
+    page = state.get("page_timestamp") or batch_page.isoformat()
     for name, row in batch.rows.items():
         version = row.get("version")
         row_date = valid_date(row.get("row_date"))
@@ -261,7 +308,7 @@ def replay_board_watermarks(state, batch):
             if not same_marker:
                 clear_watermark(state, name, "prior_classes")
             elif (
-                row.get("indicator", "green") == "green"
+                row.get("indicator") == "green"
                 and row.get("applicable") is True
             ):
                 record_class_version(state, name, previous, batch.at.isoformat())
@@ -271,27 +318,22 @@ def replay_board_watermarks(state, batch):
 
 
 def recover_board_baseline(state, args, observed, timeline):
-    # Today's formal receipt already participates in the reconciled timeline.
-    earlier_receipts = sorted(
-        (board for board, _ in daily_boards(
-            args.state_dir_fd, args.day, observed,
-            launch=args.launch, launched_at=instant(args.launched_at),
-        ) if board["report_date"] != args.day),
-        key=lambda board: (instant(board["observed_at"]), page_time(board)),
-    )
-    if earlier_receipts:
-        baseline = earlier_receipts[0]
-        baseline_at = instant(baseline["observed_at"])
-        rows = full_board_rows(baseline)
-        advanced = not rows
-    elif timeline:
-        hourly = timeline[0]
-        baseline, baseline_at = hourly.board, hourly.at
-        advanced = hourly.roster is None
-        rows = () if advanced else hourly.rows.values()
-    else:
+    earlier_day = (date.fromisoformat(args.day) - timedelta(days=1)).isoformat()
+    earlier = formal_receipts_in_dir(args.state_dir_fd, earlier_day)
+    earlier_timeline = reconcile_board_batches([
+        formal_board_observation(receipt)
+        for receipt in earlier if receipt.observed < observed
+    ])
+    timeline = [*earlier_timeline, *timeline]
+    if not timeline:
         return None
-    page = page_time(baseline)
+    seed = next((batch for batch in timeline if batch.verified_page is not None), None)
+    if seed is None:
+        state["advanced"] = True
+        return None
+    page, baseline_at = seed.verified_page, seed.at
+    advanced = seed is not timeline[0] or seed.roster is None
+    rows = () if advanced else seed.rows.values()
     page_day = page.date().isoformat()
     versions = {
         row["name"]: class_marker(row["version"], row_date)
@@ -299,17 +341,10 @@ def recover_board_baseline(state, args, observed, timeline):
         if board_text(row.get("source")) and board_text(row.get("version"))
         and (row_date := valid_date(row.get("row_date"))) and row_date <= page_day
         and visual_candidate_strength(row.get("strength"))
-        and row.get("indicator", "green") == "green"
-        and (
-            (
-                page.date() == baseline_at.date()
-                and applicable_class(baseline, row, args.day, baseline_at)
-            )
-            if earlier_receipts else row.get("applicable") is True
-        )
+        and row.get("indicator") == "green"
+        and row.get("applicable") is True
     }
-    # A partial baseline establishes the page clock. Only a closed roster
-    # can supply class watermarks.
+    # Only an agreed page seeds the clock. Class watermarks also need a closed roster.
     state.update(
         page_timestamp=page.isoformat(), advanced=advanced, class_versions=versions,
         watermark_at=dict.fromkeys(versions, baseline_at.isoformat()),
@@ -337,7 +372,9 @@ def board_observation(state, args, board, observed):
         page_timestamp_display=board.get("page_timestamp"),
         page_update=update_status(board.get("page_indicator"), today),
     )
-    previous_time = instant(state.get("page_timestamp"))
+    tentative_page = instant(state.get("page_observed_at")) == observed
+    saved_page = state.get("page_snapshot", {}) if tentative_page else state
+    previous_time = instant(saved_page.get("page_timestamp"))
     boards, archived_members = archived_board_context(args, observed)
     earlier_timeline = reconcile_board_batches([
         item for item in boards if item[1] < observed
@@ -349,7 +386,7 @@ def board_observation(state, args, board, observed):
         ),
         default=None,
     )
-    if previous_time is None:
+    if previous_time is None and not tentative_page:
         previous_time = recover_board_baseline(
             state, args, observed, earlier_timeline,
         )
@@ -367,10 +404,13 @@ def board_observation(state, args, board, observed):
         board, current, empty["page_update"], publishable, rows,
     ))
     observation = updated, observed, preview_entry
+    if observation in boards and state.get("active"):
+        return empty | {"status": "board_already_observed"}
     if observation not in boards:
         boards.append(observation)
     preview_timeline = reconcile_board_batches(boards)
     preview_batch = preview_timeline[-1]
+    reconcile_board_clock(state, preview_batch, observed, previous_time)
     empty["publishable_classes"] = [
         name for name in publishable if name in preview_batch.rows
     ]
@@ -386,11 +426,17 @@ def board_observation(state, args, board, observed):
         invalidate_partial_board_watermarks(
             state, raw_rows, preview_batch.conflicts, current, page_day,
         )
+    if not rows or preview_batch.verified_page is None:
+        if preview_batch.verified_page is None:
+            state.pop("active", None)
         archive_visual_observation(args, "board_observations", observed, preview_entry)
         return empty | {"status": "partial"}
-    if updated != previous_time:
-        advance_board_watermarks(state, current, advanced=previous_time is not None)
-    prune_board_watermarks(state, {row["name"] for row in rows})
+    if preview_batch.roster is not None:
+        prune_board_watermarks(state, preview_batch.roster)
+    else:
+        for field in ("prior_classes", "class_versions", "completed",
+                      "completed_dates", "completed_at", "watermark_at"):
+            state.setdefault(field, {})
     completed_dates = state.get("completed_dates", {})
     candidates, classes, restored_completions = {}, [], {}
     for row in rows:
@@ -491,116 +537,23 @@ def board_observation(state, args, board, observed):
 FIELDS = ("temperature", "strength", "signals")
 
 
-def visual_member_scope(proof):
-    return proof.get("page") == "class_components" and board_text(proof.get("source"))
-
-
-def verified_members(proof, row_date, observed_date=None):
-    return verified_members_with_conflicts(proof, row_date, observed_date)[:3]
-
-
-def verified_members_with_conflicts(proof, row_date, observed_date=None):
-    if observed_date is None:
-        observed = instant(proof.get("observed_at"))
-        observed_date = observed.date().isoformat() if observed else None
-    members = proof.get("members")
-    recorded_complete = proof.get("complete")
-    if (
-        not valid_date(observed_date)
-        or not isinstance(members, list) or not visual_member_scope(proof)
-        or (recorded_complete is not None and type(recorded_complete) is not bool)
-    ):
-        return {}, {}, False, set()
-    facts, stale_facts = {}, {}
-    seen, conflicting = set(), set()
-    for row in members:
-        if not (
-            isinstance(row, dict)
-            and all(board_text(row.get(field)) for field in MEMBER_IDENTITY)
-        ):
-            continue
-        identity = tuple(row[field] for field in MEMBER_IDENTITY)
-        if identity in seen:
-            conflicting.add(identity)
-        seen.add(identity)
-        record = visual_member_record(row, observed_date)
-        if record is None:
-            continue
-        destination = facts if record["data_date"] == row_date else stale_facts
-        destination[identity] = record
-    for identity in conflicting:
-        facts.pop(identity, None)
-        stale_facts.pop(identity, None)
-    scanned_count = len(facts) + len(stale_facts)
-    complete = (
-        recorded_complete is not False and not conflicting
-        and scanned_count == len(members)
-        and count_reconciled(
-            proof, proof.get("member_count"), scanned_count, allow_zero_visible=True,
-        )
-    )
-    return facts, stale_facts, complete, conflicting
-
-
 def daily_boards(state_dir_fd, day, before, *, launch=None, launched_at=None):
     for report_day in (day, (date.fromisoformat(day) - timedelta(days=1)).isoformat()):
         same_day = report_day == day
-        try:
-            with open_nofollow_dir(report_day, parent_fd=state_dir_fd) as fd:
-                receipt = read_formal_board_receipt(
-                    fd, report_day, launch if same_day else None,
-                    launched_at if same_day else None,
-                )
-        except (OSError, ValueError):
-            continue
-        if receipt is not None and receipt.observed < before:
-            yield receipt.proof, receipt.completed
+        for receipt in formal_receipts_in_dir(
+            state_dir_fd, report_day, launch if same_day else None,
+            launched_at if same_day else None,
+        ):
+            if receipt.observed < before:
+                yield receipt.proof, receipt.completed
 
 
-def comparison_proof_scope(proof, board, row_date, at, *, earlier=False):
-    if any(
-        (earlier or field in proof) and proof.get(field) != board[field]
-        for field in ("launch", "report_date")
-    ):
-        return None
-    if (earlier or "slot" in proof) and not valid_visual_slot(
-        proof.get("slot"), board["report_date"], at,
-    ):
-        return None
-    proof_row_date = proof.get("row_date")
-    own_date = valid_date(proof_row_date)
-    if proof_row_date is not None and own_date is None:
-        return None
-    if "page_timestamp" in proof:
-        page_dt = page_time(proof)
-    else:
-        page_dt = instant(proof.get("page_time_iso"))
-    if (
-        ("page_time_iso" in proof and instant(proof["page_time_iso"]) is None)
-        or ("page_timestamp" in proof and page_dt is None)
-        or (page_dt is not None and page_dt > at)
-        or (
-            earlier and (
-                proof.get("scope_continuous") is not True or not page_dt or not own_date
-            )
-        )
-    ):
-        return None
-    page = (page_dt or page_time(board)).isoformat()
-    key = proof.get("version_key", ["page", page])
-    if not (
-        isinstance(key, list) and len(key) == 2 and key[0] in ("class", "page")
-        and board_text(key[1])
-        and (key[0] != "page" or instant(key[1]) == instant(page))
-    ):
-        return None
-    class_version = proof.get("class_version")
-    if key[0] == "class" and board_text(class_version) and class_version != key[1]:
-        return None
-    return member_scan_scope(proof | {
-        "version_key": key, "page_timestamp": page,
-        "row_date": own_date or row_date,
-    })
+def formal_receipts_in_dir(state_dir_fd, day, launch=None, launched_at=None):
+    try:
+        with open_nofollow_dir(day, parent_fd=state_dir_fd) as fd:
+            return read_formal_board_receipts(fd, day, launch, launched_at)
+    except FileNotFoundError:
+        return []
 
 
 def comparison_scopes_agree(scopes):
@@ -609,39 +562,6 @@ def comparison_scopes_agree(scopes):
         or same_board_class_scope(*second, *first)
         for first, second in combinations(scopes, 2)
     )
-
-
-def merge_comparison_snapshots(snapshots):
-    merged, merged_stale = {}, {}
-    rosters = []
-    complete = False
-    for facts, stale_facts, covered, roster_closed in snapshots:
-        complete |= covered
-        if roster_closed:
-            rosters.append((facts.keys(), stale_facts.keys()))
-        for source, target in ((facts, merged), (stale_facts, merged_stale)):
-            for identity, fact in source.items():
-                if identity in target and not same_member_fact(target[identity], fact):
-                    return None
-                target[identity] = fact
-    if merged.keys() & merged_stale.keys() or any(
-        keys != (merged.keys(), merged_stale.keys()) for keys in rosters
-    ):
-        return None
-    return merged, merged_stale, complete, bool(rosters)
-
-
-def comparison_snapshot(proof, row_date):
-    facts, stale, complete, conflicts = verified_members_with_conflicts(proof, row_date)
-    if conflicts or proof.get("conflicting_members"):
-        return None
-    # Raw closed rosters can still dispute tied facts after coverage was downgraded.
-    roster_closed = complete or (
-        proof.get("complete") is False and proof.get("roster_closed") is True
-        and proof.get("tail_seen") is True
-        and verified_members(proof | {"complete": True}, row_date)[2]
-    )
-    return facts, stale, complete, roster_closed
 
 
 def replay_comparison_receipt(by_time):
@@ -945,7 +865,7 @@ def members_observation(state, args, payload, observed):
         ) for board in pool["board_observations"]
     ]
     with open_nofollow_dir(args.day, parent_fd=args.state_dir_fd) as fd:
-        formal = formal_day_board_observation(
+        formal = formal_day_board_observations(
             fd, args.day, args.launch, instant(args.launched_at),
         )
     timeline = reconcile_board_batches(merge_board_observations(boards, formal))
@@ -1112,10 +1032,17 @@ def apply_observation(state, args, payload, slot, observed):
         state.pop("active", None)
         return empty | {"status": "login_security", "notice": LOGIN_NOTICE}
     if args.action == "board":
-        if state.get("active"):
+        active = state.get("active")
+        if active and (
+            instant(active.get("observed_at")) != observed
+            or active.get("completions") or active.get("page_completions")
+            or (instant(state.get("last_observed_at")) or observed) != observed
+        ):
             return empty | {"status": "board_already_observed"}
         result = board_observation(state, args, payload, observed)
-        if result["status"] in {"baseline", "current", "partial"}:
+        if result["status"] in {"baseline", "current", "partial"} and (
+            instant(state.get("last_observed_at")) or observed
+        ) <= observed:
             state["last_observed_at"] = observed.isoformat()
     else:
         result = members_observation(state, args, payload, observed)

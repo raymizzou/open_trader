@@ -733,7 +733,7 @@ def test_recovered_daily_baseline_only_dedupes_eligible_classes(
          group("B", version="v1", strength=85),
          group("C", version="v1", strength=85)],
     ))
-    assert current["candidates"] == ["A"]
+    assert current["candidates"] == ["A", "C"]
     assert host.skill("members", membership(
         "A", "2026-12-01T22:02:00", [member("NEW")],
     ))["complete"] is True
@@ -6838,3 +6838,531 @@ def test_formal_receipt_consumers_require_success_and_valid_present_cutoff(host,
     assert result.returncode == 0, result.stderr
     row, = json.loads(result.stdout)["board"]["rows"]
     assert row["strength"] == (95 if trusted else 80)
+
+
+@pytest.mark.parametrize("later_closeout", ["complete", "failed"])
+def test_formal_history_preserves_removal_across_later_closeouts(host, later_closeout):
+    page = start_hourly_candidate(host, "v1")
+    pool = visual_pool_path(host)
+    assert host.skill("members", membership(
+        "A", "2026-12-01T21:02:00", [member("OLD")],
+    ))["complete"] is True
+    b = group("B", strength=50)
+    host.closeout("2026-12-02", board("2026-12-01T21:15:00", page, [b]) | {
+        "page_evidence": "fixture/formal",
+    }, completed_at="2026-12-01T21:16:00+08:00")
+    cutoff = "2026-12-01T21:30:00+08:00"
+    earlier = export_visual_pool(host, pool, cutoff)
+    assert earlier.returncode == 0, earlier.stderr
+    assert "A" in json.loads(earlier.stdout)["historical_classes"]
+    failed = later_closeout == "failed"
+    host.closeout("2026-12-02", board(
+        "2026-12-01T22:15:00", "2026-12-01T21:30+08:00",
+        [group("A", version="v1"), b],
+    ) | {"page_evidence": "fixture/formal", "board_api_calls": int(failed)},
+        completed_at="2026-12-01T22:16:00+08:00",
+        reason="invalid_complete_visual_call_count" if failed else None)
+    repeated = export_visual_pool(host, pool, cutoff)
+    assert repeated.returncode == 0, repeated.stderr
+    assert json.loads(repeated.stdout) == json.loads(earlier.stdout)
+    latest = export_visual_pool(host, pool, "2026-12-01T22:30:00+08:00")
+    assert latest.returncode == 0, latest.stderr
+    value = json.loads(latest.stdout)
+    current = value["historical_classes" if failed else "classes"]["A"]
+    assert current["status"] == ("removed_from_board" if failed else "pending_rescan")
+    assert [row["instrument_id"] for row in current["prior_version_members"]] == ["OLD"]
+    host.tick("2026-12-01T23:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T23:01:00", "2026-12-01T22:30+08:00", [group("A", version="v1"), b],
+    ))["candidates"] == ["A"]
+
+
+@pytest.mark.parametrize("conflict", [False, True], ids=["verified", "conflicted"])
+def test_export_keeps_formal_only_comparison_through_recloseout(host, conflict):
+    page = start_hourly_candidate(host, "v1")
+    pool = visual_pool_path(host)
+    observations = [member("X", strength=80)]
+    if conflict:
+        observations.append(member("X", strength=81))
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:01:00", page, [group("A", version="v1")],
+    ) | {
+        "page_evidence": "fixture/formal",
+        "hourly_comparison_members": [membership(
+            "A", "2026-12-01T21:02:00", observations, class_version="v1",
+        )],
+    }, completed_at="2026-12-01T21:10:00+08:00")
+    result = export_visual_pool(host, pool, "2026-12-01T21:20:00+08:00")
+    assert result.returncode == 0, result.stderr
+    acquisition = json.loads(result.stdout)["board_acquisition"]
+    evidence, = acquisition["hourly_comparison_members"]
+    assert evidence["observed_at"] == "2026-12-01T21:02:00+08:00"
+    assert evidence["members"] == observations
+    if conflict:
+        assert evidence["complete"] is False
+    host.closeout("2026-12-02", acquisition, completed_at="2026-12-01T21:21:00+08:00")
+    host.tick("2026-12-01T22:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T22:01:00", "2026-12-01T21:30+08:00", [group("A", version="v2")],
+    ))["candidates"] == ["A"]
+    scan = host.skill("members", membership(
+        "A", "2026-12-01T22:02:00", [member("X", strength=90), member("Y")],
+    ))
+    assert scan["complete"] is True
+    assert scan["changes"] == (
+        [{"instrument_id": "X", "kind": "current"},
+         {"instrument_id": "Y", "kind": "current"}]
+        if conflict else
+        [{"instrument_id": "X", "kind": "changed", "fields": ["strength"]},
+         {"instrument_id": "Y", "kind": "added"}]
+    )
+
+
+@pytest.mark.parametrize(
+    "same_hour", [True, False], ids=["same-hour", "different-hour"],
+)
+def test_formal_parent_allows_members_only_in_verified_hour(host, same_hour):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("B", strength=50)],
+    ))
+    host.tick("2026-12-01T21:00:00")
+    page = "2026-12-01T20:30+08:00"
+    formal_at = "2026-12-01T21:01:00" if same_hour else "2026-12-01T20:59:00"
+    host.closeout("2026-12-02", board(formal_at, page, [group("A", version="v1")]) | {
+        "page_evidence": "fixture/formal",
+    }, completed_at="2026-12-01T21:01:30+08:00")
+    assert host.skill("board", board(
+        "2026-12-01T21:01:00", page, [group("A")],
+    ))["candidates"] == ["A"]
+    pool = visual_pool_path(host)
+    path = pool.parent.parent / ".hourly-visual.json"
+    saved = json.loads(path.read_bytes())
+    candidate = saved["active"]["candidates"]["A"]
+    payload = membership("A", "2026-12-01T21:02:00", [member("X")], class_version="v1")
+    if not same_hour:
+        assert candidate["version"][0] == "page"
+        candidate["version"] = ["class", "v1"]
+        path.write_text(json.dumps(saved))
+        host.skill("members", payload, expected_error="lacks verified parent board")
+        return
+    assert candidate["version"] == ["class", "v1"]
+    assert host.skill("members", payload)["complete"] is True
+    result = export_visual_pool(host, pool, "2026-12-01T21:15:00+08:00")
+    assert result.returncode == 0, result.stderr
+    observed = json.loads(result.stdout)["classes"]["A"]
+    assert observed["complete"] is True
+    assert [row["instrument_id"] for row in observed["members"]] == ["X"]
+    host.tick("2026-12-01T22:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T22:01:00", page, [group("A", version="v1")],
+    ))["candidates"] == []
+
+
+def test_formal_roundtrip_does_not_upgrade_missing_indicator(host):
+    host.tick("2026-12-01T21:00:00")
+    row = group("A", version="v1")
+    del row["indicator"]
+    host.skill("board", board(
+        "2026-12-01T21:01:00", "2026-12-01T20:30+08:00", [row],
+    ))
+    pool = visual_pool_path(host)
+    cutoff = "2026-12-01T21:10:00+08:00"
+    first = export_visual_pool(host, pool, cutoff)
+    assert first.returncode == 0, first.stderr
+    host.closeout("2026-12-02", json.loads(first.stdout)["board_acquisition"],
+                  completed_at=cutoff)
+    result = export_visual_pool(host, pool, cutoff)
+    assert result.returncode == 0, result.stderr
+    current = json.loads(result.stdout)["board"]
+    assert current["complete"] is True
+    archived, = current["rows"]
+    assert archived["name"] == "A"
+    assert "indicator" not in archived
+    assert archived["applicable"] is False
+
+
+def test_sourceless_formal_parent_supersedes_hourly_scope_without_authorizing_scan(
+    host,
+):
+    page = start_hourly_candidate(host, "v1")
+    pool = visual_pool_path(host)
+    target = group("A", version="v2", strength=95)
+    del target["source"]
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:15:00", page, [target],
+    ) | {"head_evidence": "fixture/verified-head"},
+        completed_at="2026-12-01T21:16:00+08:00")
+    withheld = host.skill("members", membership(
+        "A", "2026-12-01T21:17:00", [member("OLD")],
+    ))
+    assert withheld["status"] == "partial"
+    assert withheld["members"] == []
+    result = export_visual_pool(host, pool, "2026-12-01T21:20:00+08:00")
+    assert result.returncode == 0, result.stderr
+    projected = json.loads(result.stdout)
+    row, = projected["board"]["rows"]
+    assert (row["version"], row["strength"], row["applicable"]) == ("v2", 95, False)
+    assert projected["classes"]["A"]["complete"] is False
+    host.tick("2026-12-01T22:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T22:01:00", page, [group("A", version="v2", strength=95)],
+    ))["candidates"] == ["A"]
+
+
+@pytest.mark.parametrize("style", ["iso", "short", "cross-year"])
+def test_formal_display_page_time_preserves_removal_and_page_clock(host, style):
+    cross_year = style == "cross-year"
+    data_date = "2026-12-31" if cross_year else "2026-12-01"
+    report_day = "2027-01-01" if cross_year else "2026-12-02"
+    launch_time = f"{data_date}T16:00:00+08:00"
+    if cross_year:
+        host.tick("2026-12-31T16:00:00")
+        host.skill("board", board(
+            "2026-12-31T16:01:00", "2026-12-31T15:30+08:00", [group("B")],
+        ))
+        host.tick("2026-12-31T23:00:00")
+        old_page = "2026-12-31T22:30+08:00"
+        assert host.skill("board", board(
+            "2026-12-31T23:01:00", old_page,
+            [group("A", version="v1", data_date=data_date)],
+        ))["candidates"] == ["A"]
+        assert host.skill("members", membership(
+            "A", "2026-12-31T23:02:00", [member("OLD", data_date=data_date)],
+        ))["complete"] is True
+        formal_at, completed = "2027-01-01T00:15:00", "2027-01-01T00:16:00+08:00"
+        displayed = "12/31 23:55"
+    else:
+        old_page = start_hourly_candidate(host, "v1")
+        formal_at, completed = "2026-12-01T21:15:00", "2026-12-01T21:16:00+08:00"
+        displayed = "12/01 21:10" if style == "short" else "2026-12-01T21:10+08:00"
+    pool = host.root / "reports/_evidence" / report_day / "visual-evidence-pool.json"
+    host.closeout(report_day, board(
+        formal_at, displayed, [group("B", strength=50, data_date=data_date)],
+    ) | {"page_evidence": "fixture/formal"}, completed_at=completed)
+    if not cross_year:
+        result = host.skill("members", membership(
+            "A", "2026-12-01T21:17:00", [member("WITHHELD")],
+        ))
+        assert result["status"] == "partial"
+        assert result["members"] == []
+    cutoff = completed if cross_year else "2026-12-01T21:20:00+08:00"
+    exported = export_visual_pool(
+        host, pool, cutoff, day=report_day, launched_at=launch_time,
+        launch=json.loads(pool.read_bytes())["launch"],
+    )
+    assert exported.returncode == 0, exported.stderr
+    value = json.loads(exported.stdout)
+    assert "A" not in value["classes"]
+    assert value["historical_classes"]["A"]["status"] == "removed_from_board"
+    assert value["board_acquisition"]["page_timestamp"] == displayed
+    at = "2027-01-01T01" if cross_year else "2026-12-01T22"
+    host.tick(at + ":00:00")
+    stale = host.skill("board", board(
+        at + ":01:00", old_page, [group("A", version="v1", data_date=data_date)],
+    ))
+    assert stale["status"] == "older_version"
+
+
+@pytest.mark.parametrize("mode", [
+    "early-first", "late-first", "recovered",
+    "unseeded-live", "unseeded-recovered",
+])
+def test_live_page_clock_reconciles_tied_cross_page_boards(host, mode):
+    host.tick("2026-12-01T16:00:00")
+    baseline = None
+    if not mode.startswith("unseeded"):
+        host.skill("board", board(
+            "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("B", strength=50)],
+        ))
+        host.tick("2026-12-01T21:00:00")
+        baseline = "2026-12-01T20:00:00+08:00"
+        host.skill("board", board(
+            "2026-12-01T21:01:00", baseline, [group("B", strength=50)],
+        ))
+    pool = visual_pool_path(host)
+    path = pool.parent.parent / ".hourly-visual.json"
+    host.tick("2026-12-01T22:00:00")
+    pages = ["2026-12-01T21:00+08:00", "2026-12-01T21:30+08:00"]
+    if mode == "late-first":
+        pages.reverse()
+    results = []
+    for page, version in zip(pages, ("v2", "v3"), strict=True):
+        result = host.skill("board", board(
+            "2026-12-01T22:01:00", page, [group("A", version=version)],
+        ))
+        results.append(result["status"])
+    assert results == ["current" if baseline else "baseline", "partial"]
+    assert result["publishable_classes"] == result["candidates"] == []
+    archived = json.loads(pool.read_bytes())["board_observations"]
+    assert len([entry for entry in archived if entry["observed_at"].endswith(
+        "22:01:00+08:00",
+    )]) == 2
+    assert json.loads(path.read_bytes()).get("page_timestamp") == baseline
+    if mode.endswith("recovered"):
+        path.unlink()
+    host.tick("2026-12-01T23:00:00")
+    latest = host.skill("board", board(
+        "2026-12-01T23:01:00", "2026-12-01T21:15+08:00", [group("A", version="v4")],
+    ))
+    assert (latest["status"], latest["candidates"]) == ("current", ["A"])
+
+
+def formal_api_board(page, row, *, fallback_name="B", fallback_at="21:18:00"):
+    gap = {"name": fallback_name, "row_date": "2026-12-01", "field": "strength"}
+    return board("2026-12-01T21:15:00", page, [row]) | {
+        "header_count": 2, "board_api_calls": 1, "board_version": "fixture/edition",
+        "coverage": "partial", "page_evidence": "fixture/formal",
+        "gaps": [gap],
+        "fallback": {
+            "state": "verified", "group": "金融资产", "version": "fixture/edition",
+            "observed_at": f"2026-12-01T{fallback_at}+08:00",
+            "source": "fixture/api-evidence", "authorization": "fixture/free-approval",
+            "rows": [gap | {"strength": 85}],
+        },
+    }
+
+
+def test_export_preserves_formal_api_fallback_only_at_eligible_cutoff(host):
+    page = start_hourly_candidate(host, "v1")
+    acquisition = formal_api_board(page, group("A", version="v1"))
+    fallback = acquisition["fallback"]
+    host.closeout("2026-12-02", acquisition, completed_at="2026-12-01T21:20:00+08:00")
+    pool = visual_pool_path(host)
+    for clock, complete in (("21:16", False), ("21:21", True)):
+        result = export_visual_pool(host, pool, f"2026-12-01T{clock}:00+08:00")
+        assert result.returncode == 0, result.stderr
+        value = json.loads(result.stdout)
+        assert value["board_api_calls"] == 0
+        proof = value["board_acquisition"]
+        assert proof["board_api_calls"] == int(complete)
+        assert proof["coverage"] == ("complete" if complete else "partial")
+        if complete:
+            assert proof["gaps"] == acquisition["gaps"]
+            assert proof["fallback"] == fallback
+            host.closeout("2026-12-02", proof, completed_at="2026-12-01T21:22:00+08:00")
+            receipt = json.loads(pool.with_name("daily-completion.json").read_bytes())
+            assert receipt["collection"] == "complete"
+            assert receipt["acquisition"]["method"] == "visual_api"
+            assert receipt["acquisition"]["board_api_calls"] == 1
+            assert [row["name"] for row in receipt["acquisition"]["rows"]] == ["A", "B"]
+        else:
+            assert "fallback" not in proof
+
+
+@pytest.mark.parametrize("defect", ["missing-fallback", "forged-rows", "forged-calls"])
+def test_export_reverifies_current_formal_api_receipt(host, defect):
+    page = start_hourly_candidate(host, "v1")
+    row = group("X", version="v1")
+    proof = (
+        board("2026-12-01T21:15:00", page, [row]) | {"page_evidence": "fixture/formal"}
+        if defect != "forged-rows" else formal_api_board(page, row)
+    )
+    host.closeout("2026-12-02", proof, completed_at="2026-12-01T21:26:00+08:00")
+    pool = visual_pool_path(host)
+    path = pool.with_name("daily-completion.json")
+    receipt = json.loads(path.read_bytes())
+    if defect == "forged-rows":
+        receipt["acquisition"]["rows"].append({"name": "FORGED"})
+    else:
+        receipt["acquisition"]["board_api_calls"] = 1
+        if defect == "missing-fallback":
+            receipt["acquisition"]["method"] = "visual_api"
+    path.write_text(json.dumps(receipt))
+
+    exported = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert exported.returncode == 0, exported.stderr
+    acquisition = json.loads(exported.stdout)["board_acquisition"]
+    assert acquisition["board_api_calls"] == 0
+    assert [row["name"] for row in acquisition["rows"]] == ["A"]
+
+
+def test_export_reverifies_legacy_formal_api_receipt_with_comparisons(host):
+    page = start_hourly_candidate(host, "v1")
+    proof = formal_api_board(page, group("A", version="v1")) | {
+        "hourly_comparison_members": [membership(
+            "A", "2026-12-01T21:15:00", [member("X")], class_version="v1",
+        )],
+    }
+    host.closeout("2026-12-02", proof, completed_at="2026-12-01T21:26:00+08:00")
+    pool = visual_pool_path(host)
+    path = pool.with_name("daily-completion.json")
+    receipt = json.loads(path.read_bytes())
+    receipt.pop("completed_at")
+    path.write_text(json.dumps(receipt))
+
+    exported = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert exported.returncode == 0, exported.stderr
+    acquisition = json.loads(exported.stdout)["board_acquisition"]
+    assert acquisition["board_api_calls"] == 1
+    assert acquisition["fallback"] == proof["fallback"]
+    comparison, = acquisition["hourly_comparison_members"]
+    assert comparison["members"] == proof["hourly_comparison_members"][0]["members"]
+
+
+@pytest.mark.parametrize("clock", ["21:18:00", "21:26:00"])
+def test_live_board_respects_formal_fallback_cutoff(host, clock):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("B", strength=50)],
+    ))
+    host.tick("2026-12-01T20:00:00")
+    page = "2026-12-01T19:30+08:00"
+    row = group("A", version="v1")
+    initial = host.skill("board", board("2026-12-01T20:01:00", page, [row]))
+    assert initial["candidates"] == ["A"]
+    assert host.skill("members", membership(
+        "A", "2026-12-01T20:02:00", [member("X")],
+    ))["complete"] is True
+    proof = formal_api_board(
+        page, group("B", strength=50), fallback_name="C", fallback_at="21:25:00",
+    )
+    host.closeout("2026-12-02", proof, completed_at="2026-12-01T21:26:00+08:00")
+
+    host.tick("2026-12-01T21:00:00")
+    result = host.skill("board", board(f"2026-12-01T{clock}", page, [row]))
+    assert result["status"] == "current"
+    assert result["candidates"] == ([] if clock == "21:18:00" else ["A"])
+
+
+@pytest.mark.parametrize("across_receipts", [False, True], ids=["one", "two"])
+def test_export_downgrades_tied_formal_comparison_proofs(host, across_receipts):
+    page = start_hourly_candidate(host, "v1")
+    proofs = [
+        membership(
+            "A", "2026-12-01T21:03:00", [member("X", strength=strength)],
+            class_version="v1",
+        )
+        for strength in (80, 90)
+    ]
+    receipts = [proofs[:1], proofs[1:]] if across_receipts else [proofs]
+    for at, batch in zip(("21:01:00", "21:02:00"), receipts):
+        host.closeout("2026-12-02", board(
+            f"2026-12-01T{at}", page, [group("A", version="v1")],
+        ) | {
+            "page_evidence": "fixture/formal",
+            "hourly_comparison_members": batch,
+        }, completed_at="2026-12-01T21:10:00+08:00")
+    result = export_visual_pool(
+        host, visual_pool_path(host), "2026-12-01T21:15:00+08:00",
+    )
+    assert result.returncode == 0, result.stderr
+    acquisition = json.loads(result.stdout)["board_acquisition"]
+    comparisons = acquisition["hourly_comparison_members"]
+    assert {item["members"][0]["strength"] for item in comparisons} == {80, 90}
+    assert all(
+        item["complete"] is False and item["roster_closed"] is True
+        for item in comparisons
+    )
+
+
+@pytest.mark.parametrize("seeded", [False, True], ids=["unseeded", "seeded"])
+@pytest.mark.parametrize("version", [None, "v1"], ids=["unversioned", "versioned"])
+def test_live_tied_board_state_is_independent_of_page_order(host, seeded, version):
+    host.tick("2026-12-01T16:00:00")
+    if seeded:
+        host.skill("board", board(
+            "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("B", strength=50)],
+        ))
+    host.tick("2026-12-01T22:00:00")
+    pool = visual_pool_path(host)
+    path = pool.parent.parent / ".hourly-visual.json"
+    saved = {p: p.read_bytes() for p in (pool, path) if p.exists()}
+    pages = ("2026-12-01T21:00+08:00", "2026-12-01T21:30+08:00")
+    outcomes = []
+    for order in (pages, pages[::-1]):
+        for file in (pool, path):
+            if file in saved:
+                file.write_bytes(saved[file])
+            else:
+                file.unlink(missing_ok=True)
+        for page in order:
+            result = host.skill("board", board(
+                "2026-12-01T22:01:00", page, [group("A", version=version)],
+            ))
+        state = json.loads(path.read_bytes())
+        outcomes.append((result["status"], result["candidates"], state))
+    assert [outcome[:2] for outcome in outcomes] == [("partial", [])] * 2
+    assert outcomes[0][2] == outcomes[1][2]
+    assert "active" not in outcomes[0][2]
+
+
+@pytest.mark.parametrize("member_at, complete", [
+    ("21:01:00", True), ("21:02:00", True), ("21:02:00", False),
+], ids=["tied-complete", "later-complete", "later-partial"])
+def test_hourly_board_rejects_retroactive_same_slot_after_member_scan(
+    host, member_at, complete,
+):
+    page = start_hourly_candidate(host, "v1")
+    result = host.skill("members", membership(
+        "A", f"2026-12-01T{member_at}", [member("X")], complete=complete,
+    ))
+    assert result["status"] == ("complete" if complete else "partial")
+    pool = visual_pool_path(host)
+    path = pool.parent.parent / ".hourly-visual.json"
+    saved = path.read_bytes(), pool.read_bytes()
+
+    replay = host.skill("board", board(
+        "2026-12-01T21:01:00", page, [group("A", version="v2")],
+    ))
+    assert replay["status"] == "board_already_observed"
+    assert replay["candidates"] == []
+    assert (path.read_bytes(), pool.read_bytes()) == saved
+
+
+@pytest.mark.parametrize("name", [
+    "board-acquisition.json", "daily-completion.json", "formal-board-history.json",
+])
+@pytest.mark.parametrize("defect", ["mode", "hardlink"])
+def test_formal_receipt_files_require_private_handles(host, name, defect):
+    page = start_hourly_candidate(host, "v1")
+    pool = visual_pool_path(host)
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:15:00", page, [group("B", strength=50)],
+    ) | {"page_evidence": "fixture/formal"}, completed_at="2026-12-01T21:16:00+08:00")
+    path = pool.with_name(name)
+    if name == "formal-board-history.json" and not path.exists():
+        receipt = json.loads(pool.with_name("daily-completion.json").read_bytes())
+        proof = json.loads(pool.with_name("board-acquisition.json").read_bytes())
+        path.write_text(json.dumps({
+            "schema_version": 1, "launch": receipt["launch"],
+            "report_date": "2026-12-02",
+            "receipts": [receipt | {
+                "proof": proof, "proof_sha256": receipt["acquisition"]["proof_sha256"],
+            }],
+        }))
+        path.chmod(0o600)
+    if defect == "mode":
+        path.chmod(0o644)
+    else:
+        os.link(path, path.with_name("receipt-alias.json"))
+    result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    if name == "formal-board-history.json":
+        assert result.returncode != 0
+        assert "ownership, type or permissions" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        current = json.loads(result.stdout)["board"]["rows"]
+        assert [row["name"] for row in current] == ["A"]
+
+
+@pytest.mark.parametrize("reserved", [
+    "board-acquisition.json", "daily-completion.json", "daily-completion.json.lock",
+    "formal-board-history.json", "formal-board-history.json.lock",
+])
+@pytest.mark.parametrize("alias", [False, True], ids=["direct", "hardlink"])
+def test_visual_export_cannot_replace_formal_receipt_or_lock(host, reserved, alias):
+    pool, _ = archived_class_scan(host)
+    target = pool.with_name(reserved)
+    target.write_bytes(b"original")
+    target.chmod(0o600)
+    output = target
+    if alias:
+        output = target.with_name("reserved-alias.json")
+        os.link(target, output)
+    result = export_visual_pool(
+        host, pool, "2026-12-01T21:30:00+08:00", extra=("--output", str(output)),
+    )
+    assert result.returncode != 0
+    assert "must differ" in result.stderr
+    assert target.read_bytes() == output.read_bytes() == b"original"
