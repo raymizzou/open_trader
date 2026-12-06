@@ -1,21 +1,24 @@
 """Offline collection assessment and run-day control. No network or fee authority."""
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from itertools import combinations
 from pathlib import Path
 from typing import NamedTuple
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 
@@ -1600,44 +1603,165 @@ def visual_report_day(slot):
     return (slot.date() + timedelta(days=int(slot.hour >= 16))).isoformat()
 
 
-def reject_visual_symlinks(*paths):
-    if any(path.is_symlink() for path in paths):
-        raise ValueError("visual evidence paths must not be symlinks")
+SYMLINK_ERROR = "visual evidence paths must not be symlinks"
+REGULAR_FILE_ERROR = "visual evidence path must be a regular file"
 
 
-def path_with_ancestors(path):
-    absolute = Path(os.path.abspath(path))
-    return (absolute, *absolute.parents)
+@contextmanager
+def open_nofollow_dir(path, *, create_missing=False, mode=0o700, parent_fd=None):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if parent_fd is None:
+        parts = Path(os.path.abspath(path)).parts[1:]
+        fd = os.open("/", flags)
+    else:
+        path = Path(path)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("visual evidence path is outside its directory")
+        parts = path.parts
+        fd = os.dup(parent_fd)
+    try:
+        for part in parts:
+            if create_missing:
+                try:
+                    os.mkdir(part, mode, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            try:
+                child_fd = os.open(part, flags, dir_fd=fd)
+            except OSError as error:
+                if error.errno == errno.ELOOP or (
+                    error.errno == errno.ENOTDIR
+                    and stat.S_ISLNK(os.lstat(part, dir_fd=fd).st_mode)
+                ):
+                    raise ValueError(SYMLINK_ERROR) from error
+                raise
+            os.close(fd)
+            fd = child_fd
+        yield fd
+    finally:
+        os.close(fd)
 
 
-def validate_hourly_state_path(path):
-    absolute, *ancestors = path_with_ancestors(path)
-    lock = absolute.with_name(absolute.name + ".lock")
-    reject_visual_symlinks(absolute, *ancestors, lock)
+def regular_file_stat(dir_fd, filename):
+    try:
+        info = os.lstat(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(SYMLINK_ERROR)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(REGULAR_FILE_ERROR)
+    return info
+
+
+@contextmanager
+def open_regular_file(dir_fd, filename, flags=os.O_RDONLY, *, missing_ok=False):
+    try:
+        fd = os.open(
+            filename, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd,
+        )
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+        yield None, None
+        return
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError(SYMLINK_ERROR) from error
+        if error.errno == errno.EISDIR:
+            raise ValueError(REGULAR_FILE_ERROR) from error
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(REGULAR_FILE_ERROR)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            yield stream, info
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def locked_file_dir(dir_fd, lock_name):
+    with open_regular_file(dir_fd, lock_name, os.O_CREAT | os.O_RDWR) as (stream, _):
+        # Preserve the non-blocking lock order of state_lock().
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def read_visual_bytes(stream, info, *, private=False):
+    if not private:
+        return stream.read()
+    limit = 16_000_000
+    if (
+        info.st_uid != os.geteuid() or info.st_nlink != 1
+        or info.st_mode & 0o077 or info.st_size > limit
+    ):
+        raise PermissionError(
+            "visual input ownership, type or permissions do not match"
+        )
+    raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("visual input exceeds the supported size")
+    return raw
+
+
+def read_nofollow_bytes(dir_fd, filename, *, missing_ok=False, private=False):
+    with open_regular_file(dir_fd, filename, missing_ok=missing_ok) as (stream, info):
+        if stream is None:
+            return None
+        return read_visual_bytes(stream, info, private=private)
+
+
+def identical_visual_files(input_dir, input_name, info, output_dir, output_name):
+    target = regular_file_stat(output_dir, output_name)
+    same_dir = os.path.samestat(os.fstat(input_dir), os.fstat(output_dir))
+    return (same_dir and input_name == output_name) or (
+        target is not None and os.path.samestat(info, target)
+    )
+
+
+def save_in_dir(dir_fd, filename, value):
+    regular_file_stat(dir_fd, filename)
+    temp_name = f".visual-{uuid4().hex}.tmp"
+    fd = os.open(
+        temp_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+        0o600, dir_fd=dir_fd,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        regular_file_stat(dir_fd, filename)
+        os.replace(temp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        temp_name = None
+        os.fsync(dir_fd)
+    finally:
+        if temp_name is not None:
+            try:
+                os.unlink(temp_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
 
 
 def archive_visual_observation(args, kind, observed, evidence):
-    validate_hourly_state_path(args.state)
-    root = args.state.parent
-    directory = root / args.day
-    path = directory / "visual-evidence-pool.json"
-    lock_path = path.with_suffix(".json.lock")
-    reject_visual_symlinks(directory, path, lock_path)
-    if (
-        directory.resolve().parent != root.resolve()
-        or path.resolve().parent != directory.resolve()
-    ):
-        raise ValueError("visual evidence pool paths escape their directories")
-    directory.mkdir(mode=0o700, exist_ok=True)
+    filename = "visual-evidence-pool.json"
     entry = evidence | {
         "report_date": args.day, "launch": args.launch, "slot": args.slot,
         "observed_at": observed.isoformat(),
     }
     start, end = visual_report_window(args.day)
     launched_at = visual_instant(args.launched_at)
-    with state_lock(path):
-        if path.exists():
-            pool = json.loads(path.read_bytes())
+    with (
+        open_nofollow_dir(
+            args.day, create_missing=True, parent_fd=args.state_dir_fd,
+        ) as fd,
+        locked_file_dir(fd, filename + ".lock"),
+    ):
+        raw = read_nofollow_bytes(fd, filename, missing_ok=True)
+        if raw is not None:
+            pool = json.loads(raw)
             validate_visual_pool(pool, args.day, args.launch, start, end, launched_at)
         else:
             pool = {
@@ -1653,13 +1777,18 @@ def archive_visual_observation(args, kind, observed, evidence):
                 updated, args.day, args.launch, start, end, launched_at,
                 require_bound_launch=True,
             )
-            save(path, updated)
+            save_in_dir(fd, filename, updated)
         return updated, entry
 
 
 def visual_instant(value):
     stamp = confirmation_time(value)
     return datetime.fromisoformat(stamp).astimezone(TAIPEI) if stamp else None
+
+
+def canonical_page_timestamp(value):
+    parsed = visual_instant(value)
+    return parsed.isoformat() if parsed is not None else value
 
 
 SHORT_PAGE_TIME = re.compile(
@@ -1871,7 +2000,13 @@ def validate_visual_members(entry, page_day, observed_day):
 
 def board_class_version(row, page_timestamp):
     version = row.get("version")
-    return ["class", version] if board_text(version) else ["page", page_timestamp]
+    if board_text(version):
+        return ["class", version]
+    return ["page", canonical_page_timestamp(page_timestamp)]
+
+
+def canonical_version_key(key):
+    return ["page", canonical_page_timestamp(key[1])] if key[0] == "page" else key
 
 
 def same_board_class_scope(
@@ -1880,9 +2015,13 @@ def same_board_class_scope(
 ):
     if completed_date != current_date or completed_version_key is None:
         return False
-    if completed_version_key == current_version_key:
+    if canonical_version_key(completed_version_key) == canonical_version_key(
+        current_version_key,
+    ):
         return True
-    return current_version_key[0] == "page" and completed_page == current_page
+    return current_version_key[0] == "page" and canonical_page_timestamp(
+        completed_page,
+    ) == canonical_page_timestamp(current_page)
 
 
 def parent_row_eligible(row):
@@ -1896,7 +2035,8 @@ def validate_member_parents(boards, scans):
             if not parent_row_eligible(row):
                 continue
             key = (
-                board["slot"], board["page_timestamp"], row["name"], row["row_date"],
+                board["slot"], canonical_page_timestamp(board["page_timestamp"]),
+                row["name"], row["row_date"],
                 *board_class_version(row, board["page_timestamp"]),
             )
             include_first(parents, key, observed)
@@ -1912,8 +2052,8 @@ def validate_member_parents(boards, scans):
         ):
             raise ValueError("member observation lacks verified parent board")
         key = (
-            scan["slot"], scan["page_timestamp"], scan["group"], scan["row_date"],
-            *version_key,
+            scan["slot"], canonical_page_timestamp(scan["page_timestamp"]),
+            scan["group"], scan["row_date"], *canonical_version_key(version_key),
         )
         if key not in parents or parents[key] > observed:
             raise ValueError("member observation lacks verified parent board")
@@ -2051,6 +2191,10 @@ def board_row_scope(row):
     return board_class_version(row, page), page, row["row_date"]
 
 
+def board_row_page_date(row):
+    return canonical_page_timestamp(row["page_timestamp"]), row["row_date"]
+
+
 class BoardBatch(NamedTuple):
     at: datetime
     board: dict
@@ -2058,6 +2202,7 @@ class BoardBatch(NamedTuple):
     present_roster: set | None
     conflicts: set
     rows: dict
+    observed_rows: dict
 
 
 def board_rows_agree(first, second):
@@ -2076,17 +2221,18 @@ def board_rows_agree(first, second):
 
 def reconciled_board_row(observations):
     return max(observations, key=lambda item: (
-        board_text(item[0].get("version")), item[1], item[0]["page_timestamp"],
+        board_text(item[0].get("version")), item[1],
+        canonical_page_timestamp(item[0]["page_timestamp"]),
         json.dumps(item[0], sort_keys=True),
     ))[0]
 
 
 def representative_rows(original, rows_by_name, valid_names):
-    page = original["page_timestamp"]
+    page = canonical_page_timestamp(original["page_timestamp"])
     return [
         reconciled_board_row([
             observation for observation in rows_by_name[name]
-            if observation[0]["page_timestamp"] == page
+            if canonical_page_timestamp(observation[0]["page_timestamp"]) == page
         ])
         for row in original["rows"] if (name := row["name"]) in valid_names
     ]
@@ -2101,7 +2247,8 @@ def reconcile_board_batches(board_entries):
         if len(boards) > 1:
             boards.sort(reverse=True, key=lambda board: (
                 board["complete"], closed_board_roster(board) is not None,
-                board["page_timestamp"], json.dumps(board, sort_keys=True),
+                canonical_page_timestamp(board["page_timestamp"]),
+                json.dumps(board, sort_keys=True),
             ))
         closed_rosters = [
             roster for board in boards
@@ -2131,7 +2278,7 @@ def reconcile_board_batches(board_entries):
         for name in conflicts:
             versioned_scopes = unresolved.setdefault(name, set())
             versioned_scopes.update(
-                (row["page_timestamp"], row["row_date"])
+                board_row_page_date(row)
                 for row, _ in rows_by_name.get(name, ())
                 if board_text(row.get("version"))
             )
@@ -2147,7 +2294,7 @@ def reconcile_board_batches(board_entries):
             if name in unresolved:
                 if (
                     not board_text(row.get("version"))
-                    and (row["page_timestamp"], row["row_date"]) in unresolved[name]
+                    and board_row_page_date(row) in unresolved[name]
                 ):
                     continue
                 del unresolved[name]
@@ -2156,7 +2303,10 @@ def reconcile_board_batches(board_entries):
         complete_boards = [board for board in boards if board["complete"]]
         complete = (
             bool(complete_boards) and roster is not None and not unresolved
-            and len({board["page_timestamp"] for board in complete_boards}) == 1
+            and len({
+                canonical_page_timestamp(board["page_timestamp"])
+                for board in complete_boards
+            }) == 1
         )
         if complete:
             original = complete_boards[0]
@@ -2174,22 +2324,47 @@ def reconcile_board_batches(board_entries):
             representative.pop("roster_names", None)
             if roster is not None:
                 representative["roster_names"] = sorted(roster)
-        timeline.append(
-            BoardBatch(at, representative, roster, present_roster, conflicts, rows),
-        )
+        observed_rows = {
+            name: [row for row, _ in observations]
+            for name, observations in rows_by_name.items()
+        }
+        timeline.append(BoardBatch(
+            at, representative, roster, present_roster, conflicts, rows, observed_rows,
+        ))
     return timeline
 
 
 def effective_parent_at(timeline, name, limit_at):
     state = ("none",)
     removed_at = None
+    superseded = {}
     for batch in timeline:
         if batch.at > limit_at:
             break
         if name in batch.conflicts:
-            state = ("ambiguous", batch.at)
+            state = ("ambiguous", batch.at, batch.observed_rows.get(name, ()))
         elif name in batch.rows:
-            state = ("present", batch.rows[name], removed_at)
+            row = batch.rows[name]
+            key = board_row_page_date(row)
+            version = row.get("version")
+            previous = state[1] if state[0] == "present" else None
+            previous_version = (
+                previous.get("version")
+                if previous is not None and board_row_page_date(previous) == key
+                else None
+            )
+            inherited = not board_text(version) and board_text(previous_version)
+            if board_text(version):
+                if board_text(previous_version) and previous_version != version:
+                    superseded.setdefault(key, set()).add(previous_version)
+                if key in superseded:
+                    superseded[key].discard(version)
+            elif inherited:
+                row = row | {"version": previous_version}
+            excluded = () if board_text(row.get("version")) else superseded.get(key, ())
+            state = ("present", row, removed_at, frozenset(excluded), inherited)
+        elif state[0] == "ambiguous" and name in batch.observed_rows:
+            state = ("ambiguous", state[1], batch.observed_rows[name])
         elif batch.present_roster is not None:
             if name not in batch.present_roster:
                 removed_at = batch.at
@@ -2233,6 +2408,13 @@ def board_timeline_broke_scope(
     return False
 
 
+def scan_matches_parent_scope(scan_scope, row, *, inherited):
+    if inherited and scan_scope[0][0] == "page":
+        page, row_date = board_row_page_date(row)
+        return same_board_class_scope(*scan_scope, ["page", page], page, row_date)
+    return same_board_class_scope(*scan_scope, *board_row_scope(row))
+
+
 def parent_scope_update(entry, parent, timeline, *, stale_scan=False):
     kind = parent[0]
     if kind == "removed":
@@ -2259,7 +2441,7 @@ def parent_scope_update(entry, parent, timeline, *, stale_scan=False):
         }
     if kind == "none":
         return {}
-    _, row, removed_at = parent
+    _, row, removed_at, _, inherited = parent
     observed = visual_instant(entry["observed_at"])
     row_observed = visual_instant(row["observed_at"])
     reentered = removed_at is not None and (stale_scan or removed_at >= observed)
@@ -2267,7 +2449,7 @@ def parent_scope_update(entry, parent, timeline, *, stale_scan=False):
     completed_scope = member_scan_scope(entry)
     if (
         not stale_scan and row["applicable"] and not reentered
-        and same_board_class_scope(*completed_scope, *target_scope)
+        and scan_matches_parent_scope(completed_scope, row, inherited=inherited)
         and (
             row_observed <= observed
             or not board_timeline_broke_scope(
@@ -2407,14 +2589,25 @@ def reconcile_class_scans(scans, target_row=None):
 def partition_member_scans(scans, parent, resolved_parent=None):
     if parent[0] == "none":
         return scans, []
-    if parent[0] == "ambiguous" and resolved_parent is not None:
-        parent = resolved_parent
-    if parent[0] != "present" or not parent_row_eligible(parent[1]):
+    ambiguous = parent[0] == "ambiguous"
+    target = resolved_parent if ambiguous else parent
+    if target is None or target[0] != "present" or not parent_row_eligible(target[1]):
         return [], scans
-    scope = board_row_scope(parent[1])
+    excluded = () if ambiguous else parent[3]
+    inherited = not ambiguous and parent[4]
     live, stale = [], []
     for scan in scans:
-        matches = same_board_class_scope(*member_scan_scope(scan), *scope)
+        scan_scope = member_scan_scope(scan)
+        kind, version = scan_scope[0]
+        matches = (
+            not (kind == "class" and version in excluded)
+            and scan_matches_parent_scope(scan_scope, target[1], inherited=inherited)
+            and (not ambiguous or any(
+                parent_row_eligible(row)
+                and same_board_class_scope(*scan_scope, *board_row_scope(row))
+                for row in parent[2]
+            ))
+        )
         destination = live if matches else stale
         destination.append(scan)
     return live, stale
@@ -2443,6 +2636,7 @@ def export_classes(entries, timeline):
         for name in {name for _, name in batches}
     }
     for (observed, name), scans in sorted(batches.items()):
+        raw_last = ordered_class_scans(scans)[0]
         parent = effective_parent_at(timeline, name, observed)
         resolved_parent = (
             next_resolved_parent(timeline, name, observed)
@@ -2456,7 +2650,8 @@ def export_classes(entries, timeline):
         if stale:
             stale = ordered_class_scans(stale)
         if not live:
-            latest_scan[name] = reconcile_class_scans(stale)[0]
+            raw_conflicts = reconcile_class_scans(scans)[2]
+            latest_scan[name] = raw_last, raw_conflicts
             retain_stale_members(stale, snapshot, prior, first_by_identity, observed)
             continue
         cutoff_parent = cutoff_parents[name]
@@ -2504,11 +2699,12 @@ def export_classes(entries, timeline):
             conflicts[identity] = observed.isoformat()
         retain_stale_members(stale, snapshot, prior, first_by_identity, observed)
         classes[name] = entry
-        latest_scan[name] = entry
+        latest_scan[name] = raw_last, batch_conflicts
     active, historical = {}, {}
     for name in sorted(latest_scan):
+        raw_last, raw_conflicts = latest_scan[name]
         stale_scan = name not in classes
-        entry = latest_scan[name] if stale_scan else classes[name]
+        entry = raw_last if stale_scan else classes[name]
         snapshot = members_by_group.get(name, {})
         prior = prior_by_group.get(name, {})
         conflicts = conflicts_by_group.get(name, {})
@@ -2518,7 +2714,6 @@ def export_classes(entries, timeline):
         if scope_update:
             retain_prior_members(snapshot, prior)
             conflicts.clear()
-            raw_last = latest_scan[name]
             entry = {
                 **{key: raw_last[key] for key in (
                     "report_date", "launch", "group", "observed_at",
@@ -2534,6 +2729,10 @@ def export_classes(entries, timeline):
                     ) if key in raw_last
                 },
             }
+            if raw_conflicts:
+                entry["last_scan_conflicts"] = member_conflict_rows({
+                    identity: raw_last["observed_at"] for identity in raw_conflicts
+                })
         entry["first_observed_at"] = first[name].isoformat()
         if name in last_complete:
             entry["last_complete_observed_at"] = last_complete[name]
@@ -2573,11 +2772,11 @@ def comparison_matches_parent(scan, parent, page_timestamp):
     if parent is None or parent["row_date"] != scan["row_date"]:
         return False
     version = board_class_version(parent, page_timestamp)
-    if scan["version_key"] != version:
+    if canonical_version_key(scan["version_key"]) != version:
         return False
     if version[0] == "class":
         return scan.get("class_version") == version[1]
-    return scan["page_timestamp"] == page_timestamp
+    return canonical_page_timestamp(scan["page_timestamp"]) == version[1]
 
 
 def export_board_acquisition(entry, class_entries, timeline):
@@ -2632,20 +2831,31 @@ def export_visual_evidence(args):
     launched_at = visual_instant(args.launched_at)
     if not (launched_at and start <= launched_at <= cutoff < end):
         raise ValueError("launch or cutoff is outside the report window")
-    input_path, *ancestors = path_with_ancestors(args.input)
-    input_lock = input_path.with_name(input_path.name + ".lock")
-    reject_visual_symlinks(input_path, *ancestors, input_lock)
-    output_path = None
-    if args.output is not None:
-        output_path, *ancestors = path_with_ancestors(args.output)
-        reject_visual_symlinks(output_path, *ancestors)
-        if output_path.resolve() == input_path.resolve():
-            raise ValueError("visual evidence input and output paths must differ")
-    with state_lock(input_path):
-        pool = json.loads(input_path.read_bytes())
-        validated = validate_visual_pool(
-            pool, args.day, args.launch, start, end, launched_at,
+    with ExitStack() as dirs:
+        input_fd = dirs.enter_context(open_nofollow_dir(args.input.parent))
+        output_fd = (
+            dirs.enter_context(open_nofollow_dir(args.output.parent))
+            if args.output is not None else None
         )
+        with (
+            locked_file_dir(input_fd, args.input.name + ".lock"),
+            open_regular_file(input_fd, args.input.name) as (stream, info),
+        ):
+            pool = json.loads(stream.read())
+            validated = validate_visual_pool(
+                pool, args.day, args.launch, start, end, launched_at,
+            )
+        value = visual_export_value(args, cutoff, validated)
+        if output_fd is not None:
+            if identical_visual_files(
+                input_fd, args.input.name, info, output_fd, args.output.name,
+            ):
+                raise ValueError("visual evidence input and output paths must differ")
+            save_in_dir(output_fd, args.output.name, value)
+        return value
+
+
+def visual_export_value(args, cutoff, validated):
     boards = [item for item in validated["board_observations"] if item[1] <= cutoff]
     member_scans = [
         item for item in validated["member_observations"] if item[1] <= cutoff
@@ -2669,15 +2879,12 @@ def export_visual_evidence(args):
                 selected = last_complete
         acquisition = export_board_acquisition(selected, member_scans, timeline)
     classes, historical_classes = export_classes(member_scans, timeline)
-    value = {
+    return {
         "schema_version": 1, "report_date": args.day, "launch": args.launch,
         "cutoff": args.cutoff, "board_api_calls": 0, "board": board,
         "board_acquisition": acquisition, "classes": classes,
         "historical_classes": historical_classes,
     }
-    if output_path is not None:
-        save(output_path, value)
-    return value
 
 
 def board_rows(values):

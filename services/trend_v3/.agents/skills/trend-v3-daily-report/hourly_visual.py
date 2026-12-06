@@ -16,20 +16,26 @@ from collection import (
     archive_visual_observation,
     board_count_needs_reconciliation,
     board_text,
+    board_timeline_broke_scope,
     count_reconciled,
+    identical_visual_files,
     live_member_scan,
+    locked_file_dir,
     member_conflict_rows,
     member_scan_scope,
+    open_nofollow_dir,
+    open_regular_file,
+    read_nofollow_bytes,
+    read_visual_bytes,
     reconcile_board_batches,
     reconcile_class_scans,
     reconciliation_fields,
+    regular_file_stat,
     same_board_class_scope,
     same_member_fact,
-    save,
-    state_lock,
+    save_in_dir,
     strength_value,
     valid_date,
-    validate_hourly_state_path,
     visual_board_row,
     visual_candidate_strength,
     visual_instant,
@@ -40,7 +46,7 @@ from collection import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
-from trend_v3.paper_authority import read_json, scheduled_launch  # noqa: E402
+from trend_v3.paper_authority import scheduled_launch, strict_json  # noqa: E402
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 LOGIN_NOTICE = (
@@ -226,7 +232,7 @@ def board_observation(state, args, board, observed):
     first_baseline = previous is None
     if first_baseline:
         baseline = max(
-            (value for value in daily_boards(args.state, args.day, observed)
+            (value for value in daily_boards(args.state_dir_fd, args.day, observed)
              if page_time(value) <= updated),
             key=page_time,
             default=None,
@@ -387,16 +393,14 @@ def verified_members(proof, row_date, observed_date=None):
     return facts, stale_facts, complete
 
 
-def daily_boards(state_path, day, before):
+def daily_boards(state_dir_fd, day, before):
     for report_day in (day, (date.fromisoformat(day) - timedelta(days=1)).isoformat()):
-        path = state_path.parent / report_day / "board-acquisition.json"
-        if not path.is_file():
-            continue
         try:
-            raw = path.read_bytes()
-            value = json.loads(raw)
-            receipt_path = path.with_name("daily-completion.json")
-            completion = json.loads(receipt_path.read_bytes())
+            with open_nofollow_dir(report_day, parent_fd=state_dir_fd) as fd:
+                raw = read_nofollow_bytes(fd, "board-acquisition.json")
+                value = json.loads(raw)
+                receipt = read_nofollow_bytes(fd, "daily-completion.json")
+                completion = json.loads(receipt)
         except (OSError, ValueError):
             continue
         if not isinstance(value, dict) or not isinstance(completion, dict):
@@ -426,7 +430,7 @@ def daily_boards(state_path, day, before):
 
 def prior_members(args, name, candidate, observed):
     matching = []
-    for board in daily_boards(args.state, args.day, observed):
+    for board in daily_boards(args.state_dir_fd, args.day, observed):
         dates = [
             valid_date(row.get("row_date"))
             for row in board["rows"]
@@ -561,11 +565,12 @@ def members_observation(state, args, payload, observed):
             board,
         ) for board in pool["board_observations"]
     ])
+    withheld = {
+        "status": "partial", "complete": False, "changes": [], "members": [],
+        "stale_members": [],
+    }
     if not live_member_scan(current_entry, timeline):
-        return {
-            "status": "partial", "complete": False, "changes": [], "members": [],
-            "stale_members": [],
-        }
+        return withheld
     candidate_scope = (
         candidate["version"], active["page_timestamp"], candidate["row_date"],
     )
@@ -576,6 +581,10 @@ def members_observation(state, args, payload, observed):
         and live_member_scan(scan, timeline)
     ]
     latest_at = max(at for at, _ in group_scans)
+    if timeline and board_timeline_broke_scope(
+        timeline, name, candidate_scope, latest_at, timeline[-1].at,
+    ):
+        return withheld
     latest_scans = [scan for at, scan in group_scans if at == latest_at]
     reconciled, merged, conflicts, *_ = reconcile_class_scans(latest_scans)
     complete = observed == latest_at and reconciled["complete"]
@@ -661,6 +670,58 @@ def apply_observation(state, args, payload, slot, observed):
     return members_observation(state, args, payload, observed)
 
 
+def visual_object(raw):
+    value = strict_json(raw)
+    if not isinstance(value, dict):
+        raise ValueError("visual input must be an object")
+    return value
+
+
+def hourly_state(fd, name):
+    raw = read_nofollow_bytes(fd, name, missing_ok=True, private=True)
+    return {} if raw is None else visual_object(raw)
+
+
+def hourly_status(path):
+    try:
+        with open_nofollow_dir(path.parent) as fd:
+            regular_file_stat(fd, path.name + ".lock")
+            state = hourly_state(fd, path.name)
+    except FileNotFoundError:
+        state = {}
+    return {"status": "login_security" if state.get("login_blocked") else "ready"}
+
+
+def apply_hourly_input(args, slot, created, launch_error):
+    if args.input is None:
+        raise ValueError("visual evidence path is required")
+    if not args.input.is_absolute() or ".." in args.input.parts:
+        raise ValueError("visual input path is not canonical")
+    # Read and validate input before creating state directories.
+    with (
+        open_nofollow_dir(args.input.parent) as input_fd,
+        open_regular_file(input_fd, args.input.name) as (stream, info),
+    ):
+        payload = visual_object(read_visual_bytes(stream, info, private=True))
+        observed = instant(payload.get("observed_at"))
+        if not (observed and slot <= observed < slot + timedelta(hours=1)):
+            raise ValueError("visual evidence is outside its slot")
+        if observed < created:
+            raise ValueError(launch_error)
+        args.launched_at = created.isoformat()
+        with open_nofollow_dir(args.state.parent, create_missing=True) as state_fd:
+            if identical_visual_files(
+                input_fd, args.input.name, info, state_fd, args.state.name,
+            ):
+                raise ValueError("visual input and state paths must differ")
+            args.state_dir_fd = state_fd
+            with locked_file_dir(state_fd, args.state.name + ".lock"):
+                state = hourly_state(state_fd, args.state.name)
+                result = apply_observation(state, args, payload, slot, observed)
+                save_in_dir(state_fd, args.state.name, state)
+                return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)
@@ -693,29 +754,10 @@ def main():
         launch_error = "visual observation predates or falls outside host launch"
         if not start <= created < end:
             raise ValueError(launch_error)
-        validate_hourly_state_path(args.state)
-        if args.action == "status":
-            state = read_json(args.state) if args.state.exists() else {}
-            print(json.dumps({
-                "status": "login_security" if state.get("login_blocked") else "ready"
-            }))
-            return 0
-        if args.input is None:
-            raise ValueError("visual evidence path is required")
-        payload = read_json(args.input)
-        observed = instant(payload.get("observed_at"))
-        if not (observed and slot <= observed < slot + timedelta(hours=1)):
-            raise ValueError("visual evidence is outside its slot")
-        if observed < created:
-            raise ValueError(launch_error)
-        args.launched_at = created.isoformat()
-        if args.state.resolve() == args.input.resolve():
-            raise ValueError("visual input and state paths must differ")
-        args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with state_lock(args.state):
-            state = read_json(args.state) if args.state.exists() else {}
-            result = apply_observation(state, args, payload, slot, observed)
-            save(args.state, state)
+        result = (
+            hourly_status(args.state) if args.action == "status"
+            else apply_hourly_input(args, slot, created, launch_error)
+        )
     except (OSError, ValueError, TypeError, AttributeError, OverflowError) as error:
         print(f"Hourly visual evidence rejected: {error}", file=sys.stderr)
         return 1

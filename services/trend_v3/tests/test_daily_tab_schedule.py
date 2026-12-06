@@ -2500,6 +2500,55 @@ def test_visual_export_rejects_symlinked_ancestors(host, tmp_path, redirected):
     assert set(target.rglob("*")) == before
 
 
+@pytest.mark.parametrize("target", ["input", "lock", "output"])
+def test_visual_export_requires_regular_files(host, target):
+    host.tick("2026-12-01T21:00:00")
+    host.skill("board", board(
+        "2026-12-01T21:01:00", "2026-12-01T21:00+08:00", [group("A")],
+    ))
+    pool = visual_pool_path(host)
+    extra = ()
+    if target == "output":
+        invalid = pool.with_name("output.json")
+        os.mkfifo(invalid, 0o600)
+        extra = ("--output", str(invalid))
+    else:
+        invalid = pool if target == "input" else pool.with_suffix(".json.lock")
+        invalid.unlink()
+        invalid.mkdir()
+    result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00", extra=extra)
+    assert result.returncode != 0
+    assert "regular file" in result.stderr
+    assert invalid.is_fifo() if target == "output" else invalid.is_dir()
+
+
+@pytest.mark.parametrize("target", ["missing", "ancestor", "state", "nonregular"])
+def test_hourly_status_checks_evidence_path_without_creating_it(host, target):
+    host.tick("2026-12-01T21:00:00")
+    evidence = visual_pool_path(host).parent.parent
+    state = evidence / ".hourly-visual.json"
+    assert not evidence.exists()
+    if target == "missing":
+        assert host.skill("status", {})["status"] == "ready"
+        assert not evidence.exists()
+        return
+
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    destination = host.root / "fixture-target"
+    if target == "ancestor":
+        destination.mkdir()
+        evidence.symlink_to(destination, target_is_directory=True)
+    else:
+        evidence.mkdir()
+        if target == "state":
+            destination.write_text("{}")
+            state.symlink_to(destination)
+        else:
+            state.mkdir()
+    expected_error = "regular file" if target == "nonregular" else "symlink"
+    host.skill("status", {}, expected_error=expected_error)
+
+
 def test_incremental_visual_pool_survives_login_stop_for_cutoff_export(host, tmp_path):
     host.tick("2026-12-01T16:00:00")
     # Use a closed baseline with its own class to establish the page watermark.
@@ -2966,6 +3015,8 @@ def test_export_reconciles_tied_member_scans_in_either_order(host, scenario):
             },
             "2026-12-01",
         )
+        if scenario == "scope-unknown":
+            new_parent["observed_at"] = parent["observed_at"]
         value["board_observations"].append(new_parent)
         scans[-1].update(
             class_version="v2", version_key=["class", "v2"], row_date="2026-12-01",
@@ -2980,10 +3031,18 @@ def test_export_reconciles_tied_member_scans_in_either_order(host, scenario):
                 tail_seen=complete_old["tail_seen"],
                 tail_evidence=complete_old["tail_evidence"],
             )
-            unversioned = {key: val for key, val in new_row.items() if key != "version"}
-            value["board_observations"].append(new_parent | {
-                "rows": [unversioned], "observed_at": "2026-12-01T21:01:40+08:00",
-            })
+            script = SERVICE / ".agents/skills/trend-v3-daily-report/collection.py"
+            spec = importlib.util.spec_from_file_location("visual_collection", script)
+            collection = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(collection)
+            tied = scans[-2:]
+            for ordered in (tied, list(reversed(tied))):
+                entry, merged, _, _, scope_resolved, _ = (
+                    collection.reconcile_class_scans(ordered, target_row=None)
+                )
+                assert entry["complete"] is False
+                assert scope_resolved is False
+                assert merged == {}
 
     snapshots = []
     for ordered in (scans, list(reversed(scans))):
@@ -2997,7 +3056,10 @@ def test_export_reconciles_tied_member_scans_in_either_order(host, scenario):
     # evidence at the same instant moves to prior membership.
     complete = scenario in ("compatible", "ratio", "scope", "scope-date")
     assert scan["complete"] is complete
-    if not complete:
+    if scenario == "scope-unknown":
+        assert scan["status"] == "pending_rescan"
+        assert scan["board_scope_conflict"] is True
+    elif not complete:
         assert scan["status"] == "partial"
     if scenario == "conflict":
         assert [row["instrument_id"] for row in scan["members"]] == ["Y"]
@@ -3034,7 +3096,7 @@ def test_export_reconciles_tied_member_scans_in_either_order(host, scenario):
         assert scan["conflicting_members"] == []
         prior = {row["instrument_id"]: row for row in scan["prior_version_members"]}
         if scenario == "scope-unknown":
-            assert scan["version_key"] == ["class", "v1"]
+            assert scan["last_scan"]["version_key"] == ["class", "v1"]
             assert scan["members"] == []
             assert set(prior) == {"EARLIER_OLD", "OLD", "NEW"}
             earlier = prior["EARLIER_OLD"]
@@ -3462,6 +3524,79 @@ def test_removed_class_history_reports_latest_raw_scan(host):
     }
 
 
+def test_removed_class_keeps_raw_scan_coverage_separate_from_conflicts(host):
+    pool, value = archived_class_scan(host)
+    parent = value["board_observations"][-1]
+    value["board_observations"].append(parent | {
+        "observed_at": "2026-12-01T21:03:00+08:00",
+        "rows": [group("B") | {"applicable": True}], "roster_names": ["B"],
+    })
+    old, = value["member_observations"]
+    at = "2026-12-01T21:04:00+08:00"
+    tied = [
+        old | {"observed_at": at, "members": [member("X", strength=strength)]}
+        for strength in (80, 90)
+    ]
+    snapshots = []
+    for ordered in (tied, list(reversed(tied))):
+        pool.write_text(json.dumps(value | {"member_observations": [old, *ordered]}))
+        result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+        assert result.returncode == 0, result.stderr
+        snapshots.append(json.loads(result.stdout)["historical_classes"]["A"])
+    history, reversed_history = snapshots
+    assert history == reversed_history
+    assert history["status"] == "removed_from_board"
+    assert history["complete"] is False
+    assert history["last_scan"]["observed_at"] == at
+    assert history["last_scan"]["tail_seen"] is True
+    assert history["last_scan"]["complete"] is True
+    assert history["last_scan_conflicts"] == [{
+        "market": "US", "instrument_type": "ETF", "instrument_id": "X",
+        "observed_at": at, "status": "conflicting",
+    }]
+    assert history["last_complete_observed_at"] == "2026-12-01T21:02:00+08:00"
+
+
+def test_recovery_does_not_complete_a_scan_from_before_reentry(host):
+    pool, value = archived_class_scan(host, observed="21:03:00")
+    baseline, original = value["board_observations"]
+    value["board_observations"].extend([
+        original | {
+            "observed_at": "2026-12-01T21:10:00+08:00",
+            "rows": [group("B") | {"applicable": True}], "roster_names": ["B"],
+        },
+        original | {"observed_at": "2026-12-01T21:20:00+08:00"},
+    ])
+    pool.write_text(json.dumps(value))
+    host.closeout("2026-12-02", baseline)
+    state_path = pool.parent.parent / ".hourly-visual.json"
+    state_path.unlink()
+    row = group("A", version="v1", strength=83)
+    assert host.skill("board", board(
+        "2026-12-01T21:01:00", "2026-12-01T20:30+08:00", [row],
+    ))["candidates"] == ["A"]
+    scan = host.skill("members", membership(
+        "A", "2026-12-01T21:03:00", [member("OLD", signals=["温转热"])],
+    ))
+    assert scan["status"] == "partial"
+    assert scan["complete"] is False
+    assert scan["members"] == scan["changes"] == scan["stale_members"] == []
+    state = json.loads(state_path.read_bytes())
+    for field in ("completed", "completed_dates", "class_versions"):
+        assert "A" not in state[field]
+    assert list(state["active"]["candidates"]) == ["A"]
+
+    cutoff = export_visual_pool(host, pool, "2026-12-01T21:05:00+08:00")
+    assert cutoff.returncode == 0, cutoff.stderr
+    early = json.loads(cutoff.stdout)["classes"]["A"]
+    assert early["complete"] is True
+    assert [member["instrument_id"] for member in early["members"]] == ["OLD"]
+    host.tick("2026-12-01T22:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T22:01:00", "2026-12-01T21:30+08:00", [row],
+    ))["candidates"] == ["A"]
+
+
 @pytest.mark.parametrize("submit", ["valid", "ineligible"])
 def test_recovered_member_submission_requires_eligible_parent_at_scan(host, submit):
     page = "2026-12-01T20:30+08:00"
@@ -3780,6 +3915,36 @@ def test_tied_cross_page_acquisition_keeps_agreeing_version(host, reverse):
     assert visible["page_timestamp"] == later_page
 
 
+@pytest.mark.parametrize("reverse", [False, True], ids=["local-first", "utc-first"])
+def test_equivalent_page_offsets_preserve_complete_board_and_comparison(host, reverse):
+    pool, value = archived_class_scan(host, version=None)
+    initial = value["board_observations"].pop()
+    local = "2026-12-01T21:00:00+08:00"
+    utc = "2026-12-01T13:00:00+00:00"
+    tied = [
+        initial | {"page_timestamp": page, "page_timestamp_display": page}
+        for page in ((utc, local) if reverse else (local, utc))
+    ]
+    value["board_observations"].extend(tied)
+    scan, = value["member_observations"]
+    scan.update(
+        page_timestamp=utc, page_timestamp_display=utc, version_key=["page", utc],
+    )
+    pool.write_text(json.dumps(value))
+
+    result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert result.returncode == 0, result.stderr
+    exported = json.loads(result.stdout)
+    assert exported["board"]["complete"] is True
+    assert [row["name"] for row in exported["board"]["rows"]] == ["A"]
+    acquisition = exported["board_acquisition"]
+    assert acquisition["coverage"] == "complete"
+    assert [row["name"] for row in acquisition["rows"]] == ["A"]
+    comparison, = acquisition["hourly_comparison_members"]
+    assert comparison["page_timestamp"] == utc
+    assert [row["instrument_id"] for row in comparison["members"]] == ["OLD"]
+
+
 def test_later_unversioned_dispute_keeps_prior_version_conflict_open(host):
     pool, value = archived_class_scan(host)
     first = value["board_observations"][-1]
@@ -3868,6 +4033,64 @@ def test_ambiguous_parent_resolved_below_strength_keeps_scan_in_history(host):
     old, = current["prior_version_members"]
     assert old["instrument_id"] == "OLD"
     assert old["observed_at"] == "2026-12-01T21:02:00+08:00"
+
+
+@pytest.mark.parametrize("other_strength", [50, 83], ids=["neither", "other-only"])
+def test_ambiguity_resolution_requires_eligible_matching_observation(
+    host, other_strength,
+):
+    pool, value = archived_class_scan(host)
+    prior = value["board_observations"][-1]
+    row, = prior["rows"]
+    disputed_at = "2026-12-01T21:01:30+08:00"
+    value["board_observations"].extend([
+        prior | {"observed_at": disputed_at, "rows": [row | {"strength": 50}]},
+        prior | {
+            "observed_at": disputed_at,
+            "rows": [row | {"strength": other_strength, "version": "v2"}],
+        },
+        prior | {"observed_at": "2026-12-01T21:05:00+08:00"},
+    ])
+    pool.write_text(json.dumps(value))
+    result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert result.returncode == 0, result.stderr
+    current = json.loads(result.stdout)["classes"]["A"]
+    assert current["status"] == "pending_rescan"
+    assert current["complete"] is False
+    assert current["members"] == []
+    old, = current["prior_version_members"]
+    assert old["instrument_id"] == "OLD"
+    assert old["observed_at"] == "2026-12-01T21:02:00+08:00"
+
+
+@pytest.mark.parametrize("remove", [False, True], ids=["continuity", "reentry"])
+def test_same_page_unversioned_parent_cannot_revive_superseded_scan(host, remove):
+    pool, value = archived_class_scan(host, observed="21:04:00")
+    first = value["board_observations"][-1]
+    row = first["rows"][0].copy()
+    del row["version"]
+    value["board_observations"].append(first | {
+        "observed_at": "2026-12-01T21:02:00+08:00", "rows": [row | {"version": "v2"}],
+    })
+    if remove:
+        value["board_observations"].append(first | {
+            "observed_at": "2026-12-01T21:02:30+08:00",
+            "rows": [group("B") | {"applicable": True}], "roster_names": ["B"],
+        })
+    value["board_observations"].append(first | {
+        "observed_at": "2026-12-01T21:03:00+08:00", "rows": [row],
+    })
+    pool.write_text(json.dumps(value))
+    result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert result.returncode == 0, result.stderr
+    current = json.loads(result.stdout)["classes"]["A"]
+    assert current["status"] == "pending_rescan"
+    assert current["complete"] is False
+    assert current["members"] == []
+    expected = ["page", "2026-12-01T20:30:00+08:00"] if remove else ["class", "v2"]
+    assert current["version_key"] == expected
+    old, = current["prior_version_members"]
+    assert (old["instrument_id"], old["version_key"]) == ("OLD", ["class", "v1"])
 
 
 def test_tied_board_rows_with_different_verified_markets_conflict(host):
