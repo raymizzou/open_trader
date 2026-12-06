@@ -9,6 +9,10 @@
 - 核实到组尾的陈旧成分计入扫描覆盖，只按实见日期保留。同版已扫全的大类无需重复下钻。母榜和成分页的计数差异可凭已移出行或组尾对账证据完成核验。
 - 同报告日、同启动的已核实视觉结果按实际观察时刻增量保存。登录暂停后仍可按任意有效截至离线导出，母榜 API 调用为零，晚到证据只进入后续适用版次。
 
+## 2026-12-06 — 统一 Mini Neon Main 默认启动为方式 1
+
+- 同步仓库内三角色工作流文档（`AGENTS.md`、`docs/operations/agent-verification.md`、`services/trend_v3/AGENTS.md`）：Mini 启动 Neon Main（AGY）改为默认使用 `agy --dangerously-skip-permissions`（不传 `--agent mini-main`，避免 AGY CLI 丢失 shell/写工具），并在任务启动时显式读取 `/Users/ray/.gemini/config/agents/mini-main/agent.md`、`/Users/ray/.codex/AGENTS.md` 与当前 checkout 的 `AGENTS.md`。本变更仅限文档，不涉及业务代码、CI 或主机部署。
+
 ## 2026-12-06 — Trend V3 与 Legacy OpenTrader 分开发布
 
 - Trend V3 在 Mini 通过 Skill 切换滚动快照。切换或回滚前须确认旧版本绑定的日报工作已结清。默认保留当前版和最近两个旧版。日报 tab、未平模拟仓位和待核平仓引用的旧版，以及累计凯利统计仍需读取的已平仓模拟交易开仓快照，均须保留。无法确认无引用时保留快照。只在调度 plist 变更时重载 launchd。该流程豁免 Legacy 的 Deployment Preflight、Host Readiness 和 Production Smoke。
