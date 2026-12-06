@@ -1607,6 +1607,9 @@ def test_replace_tab_quiesces_prelock_outgoing_terminal(
         assert json.loads(replacement.launch_path.read_bytes()) == old
         assert host.actions.close_payloads == []
     quiesce = [("keep", terminal), ("kill", terminal)]
+    if outcome == "not_finished":
+        quiesce.append(("restore-keep", terminal))
+        assert host.actions.terminal_keep[terminal] is True
     expected = [] if outcome == "current_pin" else quiesce
     assert host.actions.core_mutations == expected
 
@@ -1772,10 +1775,14 @@ def test_replace_tab_persists_outgoing_pid_across_resume(host, replacement):
     assert host.actions.core_mutations == [("keep", "t1"), ("kill", "t1")]
 
 
-@pytest.mark.parametrize("failure", ["interrupted_write", "conflicting_archive"])
+@pytest.mark.parametrize(
+    "failure", ["interrupted_write", "conflicting_archive", "hard_exit_after_publish"],
+)
 def test_replace_tab_publishes_launch_archive_atomically(
     host, replacement, monkeypatch, failure,
 ):
+    from trend_v3.paper_authority import read_json
+
     set_prelock_release(host, replacement)
     archive = host.state / (
         f"{replacement.day}.launch.replaced-{replacement.launch['launch'][:8]}.json"
@@ -1798,6 +1805,8 @@ def test_replace_tab_publishes_launch_archive_atomically(
             assert host.actions.terminal_states["t1"] == "finished"
             if failure == "conflicting_archive":
                 host.write_private(archive, conflict)
+            elif failure == "hard_exit_after_publish":
+                raise KeyboardInterrupt
             archive_fd = open_file(path, flags, *args, **kwargs)
             return archive_fd
         return open_file(path, flags, *args, **kwargs)
@@ -1813,7 +1822,7 @@ def test_replace_tab_publishes_launch_archive_atomically(
     with monkeypatch.context() as fault:
         fault.setattr(os, "open", open_archive)
         fault.setattr(os, "fdopen", interrupt_before_write)
-        if failure == "interrupted_write":
+        if failure != "conflicting_archive":
             with pytest.raises(KeyboardInterrupt):
                 host.launcher.replace_tab(*args)
             assert not archive.exists()
@@ -1825,7 +1834,43 @@ def test_replace_tab_publishes_launch_archive_atomically(
             assert archive.read_bytes() == json.dumps(conflict).encode()
     assert len(caught) == 1 and not list(host.state.glob(f".{archive.name}-*"))
     assert json.loads(replacement.launch_path.read_bytes()) == replacement.launch
-    if failure == "interrupted_write":
+    if failure == "hard_exit_after_publish":
+        child = """
+import os
+import runpy
+import stat
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.modules["daily_lifecycle"] = SimpleNamespace(
+    cleanup_old_tabs=None, record_launch=None,
+)
+sys.modules["daily_release"] = SimpleNamespace(
+    PIN=None, SERVICE_ROOT=None, SPACE_ID=None,
+)
+write_exclusive = runpy.run_path(sys.argv[1])["write_exclusive"]
+fsync = os.fsync
+
+def exit_after_directory_sync(fd):
+    fsync(fd)
+    if stat.S_ISDIR(os.fstat(fd).st_mode):
+        os._exit(23)
+
+os.fsync = exit_after_directory_sync
+write_exclusive(Path(sys.argv[2]), Path(sys.argv[3]).read_bytes())
+"""
+        result = host.run_offline(
+            [sys.executable, "-c", child, str(SERVICE / "host/run-daily.py"),
+             str(archive), str(replacement.launch_path)],
+            capture_output=True, timeout=10,
+        )
+        assert result.returncode == 23, result.stderr.decode()
+        assert read_json(archive) == replacement.launch
+        assert archive.stat().st_nlink == 1
+        assert not list(host.state.glob(f".{archive.name}-*"))
+
+    if failure != "conflicting_archive":
         assert host.launcher.replace_tab(*args) == "replacement active; terminal=t2"
         assert json.loads(archive.read_bytes()) == replacement.launch
         assert host.actions.core_mutations == [("keep", "t1"), ("kill", "t1")]
@@ -1857,6 +1902,54 @@ def test_replace_tab_retains_old_terminal_if_replacement_disappears_during_keep(
     assert host.actions.core_mutations == [("keep", "t1"), ("restore-keep", "t1")]
     assert host.actions.terminal_keep["t1"] is not restore_fails
     assert host.actions.tabs == [old_tab]
+    assert host.actions.terminal_states.get("t1", "live") == "live"
+    assert json.loads(replacement.launch_path.read_bytes()) == replacement.launch
+
+
+@pytest.mark.parametrize(("failure", "restore_fails"), [
+    ("interrupt", False),
+    ("interrupt", True),
+    ("rejected", False),
+    ("rejected", True),
+    ("timed_out", False),
+])
+def test_replace_tab_restores_keep_when_quiescence_aborts(
+    host, replacement, failure, restore_fails,
+):
+    set_prelock_release(host, replacement)
+    old_tab = host.actions.tabs[0]
+
+    def check_terminal(terminal):
+        if (
+            failure == "interrupt" and terminal == "t2"
+            and not host.actions.terminal_keep["t1"]
+        ):
+            raise KeyboardInterrupt
+
+    def abort_kill(terminal):
+        command = ["hc", "kill", terminal]
+        if failure == "timed_out":
+            raise subprocess.TimeoutExpired(command, 5)
+        raise subprocess.CalledProcessError(1, command)
+
+    host.actions.on_get = check_terminal
+    host.actions.on_kill = abort_kill
+    host.actions.keep_restore_error = restore_fails
+    args = host.home, host.root, replacement.day, replacement.at
+    if failure == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            host.launcher.replace_tab(*args)
+        expected = [("keep", "t1"), ("restore-keep", "t1")]
+    else:
+        message = "outgoing terminal did not reach verified quiescence"
+        if restore_fails:
+            message += "; original terminal keep setting could not be restored"
+        with pytest.raises(host.launcher.DispatchError, match=message):
+            host.launcher.replace_tab(*args)
+        expected = [("keep", "t1"), ("kill", "t1"), ("restore-keep", "t1")]
+    assert host.actions.core_mutations == expected
+    assert host.actions.terminal_keep["t1"] is not restore_fails
+    assert host.actions.tabs[0] is old_tab
     assert host.actions.terminal_states.get("t1", "live") == "live"
     assert json.loads(replacement.launch_path.read_bytes()) == replacement.launch
 
@@ -2157,7 +2250,10 @@ def test_replace_tab_rejects_noncanonical_resume_command(host, replacement, chan
 
 @pytest.mark.parametrize(
     "outcome",
-    ["retained", "disappeared", "different_panes", "different_session", "absent"],
+    [
+        "retained", "disappeared", "different_panes", "different_session", "absent",
+        "changed_pane_before_retry", "changed_session_before_retry",
+    ],
 )
 def test_replace_tab_finishes_rollback_after_herdr_recovers(
     host, replacement, monkeypatch, outcome,
@@ -2218,13 +2314,27 @@ def test_replace_tab_finishes_rollback_after_herdr_recovers(
         "disappeared": "original tab disappeared — no active daily tab",
         "different_panes": "could not verify restored original tab",
         "different_session": "could not verify restored original tab",
+        "changed_pane_before_retry": "could not verify restored original tab",
+        "changed_session_before_retry": "could not verify restored original tab",
     }
     if outcome in errors:
         recorded = intent_path.read_bytes()
+        prior_mutations = host.actions.tab_mutations.copy()
+        temporary_name = old_tab["name"]
         if outcome == "disappeared":
             host.actions.tabs.clear()
+        elif outcome == "changed_pane_before_retry":
+            old_tab["terminals"][:] = [{"terminal": "t9", "pane": "pane-t9"}]
+        elif outcome == "changed_session_before_retry":
+            old_tab["session_path"] = old_tab["session_path"].with_name(
+                "rollout-00000000-0000-0000-0000-000000000009.jsonl",
+            )
         with pytest.raises(host.launcher.DispatchError, match=errors[outcome]):
             host.launcher.replace_tab(*args)
+        if outcome.endswith("_before_retry"):
+            assert temporary_name.startswith(f"{old_name}-replacing-")
+            assert old_tab["name"] == temporary_name
+            assert host.actions.tab_mutations == prior_mutations
         assert intent_path.read_bytes() == recorded
         assert marker.read_bytes() == before
         assert json.loads(replacement.launch_path.read_bytes()) == replacement.launch

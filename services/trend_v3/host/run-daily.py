@@ -2,6 +2,7 @@
 """Dispatch the Trend V3 report to the existing local trend_v3 Herdr space."""
 
 import argparse
+import ctypes
 import fcntl
 import json
 import os
@@ -26,6 +27,9 @@ HERDR_BUNDLE = Path("/Applications/Herdr.app")
 HERDR_STARTUP_SECONDS = 12
 RESUME_ERROR = (
     "interrupted replacement cannot be safely resumed; inspect tabs and state"
+)
+ROLLBACK_IDENTITY_ERROR = (
+    "aborted replacement rollback could not verify restored original tab"
 )
 
 
@@ -628,6 +632,27 @@ def replacement_tab(app, home, name, *, old_id):
     return space, tabs[0]
 
 
+def rename_exclusive(dir_fd, source_name, target_name):
+    library = ctypes.CDLL(None, use_errno=True)
+    symbol, flag = {
+        "darwin": ("renameatx_np", 4),  # RENAME_EXCL
+        "linux": ("renameat2", 1),  # RENAME_NOREPLACE
+    }.get(sys.platform, (None, None))
+    rename = getattr(library, symbol, None) if symbol else None
+    if rename is None:
+        raise DispatchError("atomic exclusive rename is unavailable")
+    rename.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    if rename(dir_fd, os.fsencode(source_name), dir_fd, os.fsencode(target_name), flag):
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
+
 def write_exclusive(path, data):
     tmp = path.with_name(f".{path.name}-{uuid.uuid4().hex}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -636,8 +661,12 @@ def write_exclusive(path, data):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.link(tmp, path)
-        sync_directory(path.parent)
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            rename_exclusive(dir_fd, tmp.name, path.name)
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -879,43 +908,43 @@ def quiesce_outgoing_terminal(home, old, info, dead_pids, *, before_kill=None):
             raise DispatchError(
                 "outgoing terminal keep could not be disabled",
             ) from None
-    if before_kill is not None:
-        try:
+    try:
+        if before_kill is not None:
             fresh_info = before_kill()
-        except Exception as error:
-            if keep_disabled:
-                try:
-                    restore_outgoing_keep(home, old)
-                except (
-                    DispatchError, OSError, ValueError, KeyError, TypeError,
-                    AttributeError, subprocess.SubprocessError,
-                ):
+            if fresh_info is None or fresh_info.get("state") != "live":
+                return
+        try:
+            subprocess.run(
+                [hc, "kill", terminal, "--json"], check=True,
+                capture_output=True, stdin=subprocess.DEVNULL, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            if not outgoing_finished(home, terminal):
+                raise DispatchError(
+                    "outgoing terminal did not reach verified quiescence",
+                ) from None
+
+        deadline = time.monotonic() + 5
+        while not outgoing_finished(home, terminal):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DispatchError(
+                    "outgoing terminal did not reach verified quiescence",
+                )
+            time.sleep(min(0.2, remaining))
+        if not no_running_paper_cli(dead_pids):
+            raise DispatchError("outgoing terminal or paper_cli is still running")
+    except BaseException as error:
+        if keep_disabled:
+            try:
+                restore_outgoing_keep(home, old)
+            except BaseException:
+                if isinstance(error, Exception):
                     raise DispatchError(
                         f"{error}; original terminal keep setting "
                         "could not be restored",
                     ) from None
-            raise
-        if fresh_info is None or fresh_info.get("state") != "live":
-            return
-    try:
-        subprocess.run(
-            [hc, "kill", terminal, "--json"], check=True,
-            capture_output=True, stdin=subprocess.DEVNULL, timeout=5,
-        )
-    except subprocess.CalledProcessError:
-        if not outgoing_finished(home, terminal):
-            raise DispatchError(
-                "outgoing terminal did not reach verified quiescence",
-            ) from None
-
-    deadline = time.monotonic() + 5
-    while not outgoing_finished(home, terminal):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise DispatchError("outgoing terminal did not reach verified quiescence")
-        time.sleep(min(0.2, remaining))
-    if not no_running_paper_cli(dead_pids):
-        raise DispatchError("outgoing terminal or paper_cli is still running")
+        raise
 
 
 def verify_replacement_paper_state(home, root, old):
@@ -1280,32 +1309,44 @@ def rename_old_tab(app, old_id, name):
     )
 
 
-def verify_restored_original(app, home, root, old):
+def verify_original_tab_identity(home, root, old, tab):
     from daily_handoff import original_owner
 
     from trend_v3.paper_authority import native_tab_matches, native_terminal
 
+    panes = tab.get("terminals") or ()
+    try:
+        if (
+            len(panes) != 1 or panes[0].get("terminal") != old["terminal"]
+            or not panes[0].get("pane")
+        ):
+            raise ValueError
+        info = native_terminal(home, old["terminal"])
+        if info.get("state") == "finished":
+            verified = terminal_matches_launch(info, old)
+        else:
+            verified = (
+                native_tab_matches(info, old)
+                and original_owner(home, root, old)[0] == old["session"]
+            )
+        if not verified:
+            raise ValueError
+    except (
+        OSError, ValueError, KeyError, TypeError, AttributeError,
+        subprocess.SubprocessError,
+    ):
+        raise DispatchError(ROLLBACK_IDENTITY_ERROR) from None
+
+
+def verify_restored_original(app, home, root, old):
     inventory = read_inventory(app)
     space = verified_space(inventory, home)
     old_id = old["tab"]
     verify_unique_day_tabs(inventory, space["id"], old["name"], allowed_ids={old_id})
     restored = next((tab for tab in space["tabs"] if tab["id"] == old_id), None)
-    panes = (restored.get("terminals") or ()) if restored is not None else ()
-    if (
-        restored is None or restored["name"] != old["name"] or len(panes) != 1
-        or panes[0].get("terminal") != old["terminal"] or not panes[0].get("pane")
-    ):
+    if restored is None or restored["name"] != old["name"]:
         raise ValueError
-    info = native_terminal(home, old["terminal"])
-    if info.get("state") == "finished":
-        verified = terminal_matches_launch(info, old)
-    else:
-        verified = (
-            native_tab_matches(info, old)
-            and original_owner(home, root, old)[0] == old["session"]
-        )
-    if not verified:
-        raise ValueError
+    verify_original_tab_identity(home, root, old, restored)
 
 
 def rollback_opening(home, root, app, intent_path, intent):
@@ -1336,6 +1377,7 @@ def rollback_opening(home, root, app, intent_path, intent):
         if old_tab["name"] not in (name, renamed):
             raise DispatchError("original tab rename is unverified")
         if old_tab["name"] == renamed:
+            verify_original_tab_identity(home, root, old | {"name": renamed}, old_tab)
             rename_old_tab(app, old_id, name)
 
     try:
@@ -1350,9 +1392,7 @@ def rollback_opening(home, root, app, intent_path, intent):
         DispatchError, OSError, ValueError, KeyError, TypeError, AttributeError,
         subprocess.SubprocessError,
     ):
-        raise DispatchError(
-            "aborted replacement rollback could not verify restored original tab",
-        ) from None
+        raise DispatchError(ROLLBACK_IDENTITY_ERROR) from None
     intent_path.unlink()
     sync_directory(intent_path.parent)
     return f"aborted replacement rolled back; {status}"
