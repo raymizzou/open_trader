@@ -2,7 +2,9 @@
 
 import argparse
 import fcntl
+import math
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -38,7 +40,7 @@ from .paper_exit import danger_authorization, matches_frozen_exit, retained_exit
 from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable, FutuPaperBroker
 from .paper_report import prepare_report_evidence, refresh_report
-from .paper_store import handoff_plan
+from .paper_store import day_owner_lock, handoff_plan
 
 
 def utc_now():
@@ -286,6 +288,7 @@ PUBLIC_ERRORS = {
     "original scheduled Codex session is unavailable",
     "original scheduled report date is unavailable",
     "report date must match the current scheduled report",
+    "this report date already has a different scheduled owner or session",
     "scheduled launch receipt does not match this day and session",
     "native scheduled tab or original launch prompt is unverified",
     "paper code is outside the pinned daily skill release",
@@ -303,6 +306,62 @@ PUBLIC_ERRORS = {
 }
 
 
+def valid_send_timestamp(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        if not math.isfinite(value):
+            return False
+        datetime.fromtimestamp(value, UTC)
+    except (OSError, OverflowError, ValueError):
+        return False
+    return True
+
+
+def valid_handoff_journal_entry(entry, binding, session, phase, notice, now_ts):
+    if not isinstance(entry, dict):
+        return False
+    status = entry.get("status", "requested")
+    outcome = entry.get("request_outcome")
+    requested = entry.get("requested_at")
+    completed = entry.get("completed_at", requested)
+    digest = entry.get("message_sha256")
+    if notice["status"] == "requested":
+        notice_outcome = notice.get("request_outcome")
+        if (
+            status != "requested"
+            or requested != notice.get("requested_at")
+            or digest != notice.get("message_sha256")
+            or (
+                "completed_at" in notice
+                and entry.get("completed_at") != notice["completed_at"]
+            )
+            or (notice_outcome not in (None, "unknown") and outcome != notice_outcome)
+        ):
+            return False
+    if notice["status"] == status == "displayed" and any(
+        entry.get(field) != notice.get(field)
+        for field in ("plan", "displayed_at", "display_sha256")
+    ):
+        return False
+    return (
+        all(entry.get(field) == value for field, value in binding.items())
+        and (entry.get("session"), entry.get("phase")) == (session, phase)
+        and status in ("requested", "displayed")
+        and outcome in ("sent", "unknown")
+        and "blocked_reason" not in entry
+        and isinstance(digest, str)
+        and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+        and valid_send_timestamp(requested) and valid_send_timestamp(completed)
+        and 0 <= requested <= completed <= now_ts
+        and all(
+            field not in entry or (type(entry[field]) is int and entry[field] >= 0)
+            for field in ("sent_attempts", "unsent_attempts")
+        )
+        and (outcome != "sent" or entry.get("sent_attempts", 1) >= 1)
+    )
+
+
 def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
     binding = handoff_identity(scope["date"], scope["launch"], info)
     path = home / ".config/trend-animals/daily-state" / (
@@ -311,6 +370,7 @@ def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
     notice = read_json(path)
     upload = upload_receipt(home, scope, info)
     checked_at = utc_now()
+    now_ts = checked_at.timestamp()
     if (
         token != binding["token"]
         or any(notice.get(key) != value for key, value in binding.items())
@@ -319,8 +379,23 @@ def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
         or notice.get("request_outcome") == "not_sent"
         or (execution and notice.get("phase", "execution") != "execution")
         or upload.get("source") != "host Foundation"
-        or not 0 <= checked_at.timestamp() - upload.get("timestamp", 0)
-        or (fresh and checked_at.timestamp() - upload["timestamp"] > 300)
+        or not 0 <= now_ts - upload.get("timestamp", 0)
+        or (fresh and now_ts - upload["timestamp"] > 300)
+    ):
+        raise ValueError("matching host planning notice is unavailable")
+    journal_path = path.with_name(f"{scope['date']}.paper-handoff-sends.json")
+    phase = "execution" if execution else notice.get("phase", "execution")
+    key = f"{token}:{phase}"
+    try:
+        journal = read_json(journal_path)
+    except FileNotFoundError:
+        return binding
+    except (OSError, ValueError):
+        raise ValueError("matching host planning notice is unavailable") from None
+    if not isinstance(journal, dict):
+        raise ValueError("matching host planning notice is unavailable")
+    if key in journal and not valid_handoff_journal_entry(
+        journal[key], binding, scope["id"], phase, notice, now_ts,
     ):
         raise ValueError("matching host planning notice is unavailable")
     return binding
@@ -383,14 +458,23 @@ def scheduled_exit_request(root, binding):
 
 
 def run_daily(args):
-    if args.command != "scheduled-danger":
+    if args.command == "status":
         return run_daily_once(args)
     home = Path.home().resolve(strict=True)
     root = home / ".local/share/trend-animals"
     today = utc_now().astimezone(TAIPEI).date()
     report_day = args.report_date or today.isoformat()
-    if report_day not in {today.isoformat(), (today - timedelta(days=1)).isoformat()}:
+    if report_day not in allowed_report_days(today, args.command):
         raise ValueError("original scheduled report date is unavailable")
+    bound = argparse.Namespace(**(vars(args) | {"report_date": report_day}))
+    with day_owner_lock(root, report_day):
+        if args.command != "scheduled-danger":
+            return run_daily_once(bound)
+        return run_daily_danger(bound, home, root)
+
+
+def run_daily_danger(args, home, root):
+    report_day = args.report_date
     scope = scheduled_scope(home, root, report_day, args.session)
     artifacts = latest_report(root, report_day, release_pin(home), source_only=True)
     binding = verify_host_handoff(
@@ -400,8 +484,16 @@ def run_daily(args):
     with scheduled_exit_request(root, binding):
         # Re-read all authority, time, frozen artifacts, current plan and broker
         # state after waiting. Never carry a pre-lock plan or approval forward.
-        bound = argparse.Namespace(**(vars(args) | {"report_date": report_day}))
-        return run_daily_once(bound)
+        return run_daily_once(args)
+
+
+def allowed_report_days(today, command):
+    allowed = {today.isoformat()}
+    if command != "manual-holdings":
+        allowed.add((today - timedelta(days=1)).isoformat())
+    if command == "plan":
+        allowed.add((today + timedelta(days=1)).isoformat())
+    return allowed
 
 
 def run_daily_once(args):
@@ -409,13 +501,8 @@ def run_daily_once(args):
     root = home / ".local/share/trend-animals"
     now = utc_now()
     today = now.astimezone(TAIPEI).date()
-    allowed = {today.isoformat()}
-    if args.command != "manual-holdings":
-        allowed.add((today - timedelta(days=1)).isoformat())
-    if args.command == "plan":
-        allowed.add((today + timedelta(days=1)).isoformat())
     report_day = args.report_date or today.isoformat()
-    if report_day not in allowed:
+    if report_day not in allowed_report_days(today, args.command):
         raise ValueError("original scheduled report date is unavailable")
     scope = scheduled_scope(home, root, report_day, args.session)
     pin = release_pin(home)

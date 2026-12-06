@@ -17,9 +17,10 @@ from trend_v3.paper_report import (  # noqa: E402
 )
 
 
-def source_digest(root, day, revision, verification, body):
+def source_digest(root, day, revision, verification, body, *, release=None):
+    release = PIN if release is None else release
     if (
-        verification.get("source", {}).get("commit") != PIN
+        verification.get("source", {}).get("commit") != release
         or verification.get("report_date") != day
         or verification.get("revision") != revision
     ):
@@ -31,18 +32,20 @@ def source_digest(root, day, revision, verification, body):
     return verification["report_sha256"]
 
 
-def display_digest(root, day, revision, verification, body):
+def display_digest(root, day, revision, verification, body, *, release=None):
+    release = PIN if release is None else release
     # Also verify all original frozen artifacts and latest pointer through the
     # same authority used by the scheduled paper entry, independent of digest claims.
-    info = latest_report(root, day, PIN)[2]
+    info = latest_report(root, day, release)[2]
     if info != verification or info["revision"] != revision:
         raise ValueError("paper display verification changed")
-    source_digest(root, day, revision, verification, body)
+    source_digest(root, day, revision, verification, body, release=release)
 
 
-def refresh_display(root, day, at=None):
+def refresh_display(root, day, at=None, *, release=None):
     return refresh_report(
-        root, day, PIN, at if at is not None else datetime.now(UTC),
+        root, day, PIN if release is None else release,
+        at if at is not None else datetime.now(UTC),
         trusted_manual=True,
     )
 
@@ -58,7 +61,7 @@ def acknowledge_manual_display(root, day, revision, digest, basename, manifest):
 
 
 
-def continuing(root, day, now):
+def continuing(root, day, now, *, release=None):
     from datetime import date, timedelta
     from zoneinfo import ZoneInfo
 
@@ -69,5 +72,5 @@ def continuing(root, day, now):
         return True
     if report_day != today - timedelta(days=1):
         return False
-    closes = pending_until(root, day, PIN)
+    closes = pending_until(root, day, PIN if release is None else release)
     return closes is not None and now < closes

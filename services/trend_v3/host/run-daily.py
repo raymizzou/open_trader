@@ -2,16 +2,19 @@
 """Dispatch the Trend V3 report to the existing local trend_v3 Herdr space."""
 
 import argparse
+import ctypes
 import fcntl
 import json
 import os
 import re
 import shlex
+import sqlite3
 import stat
 import subprocess
 import sys
 import time
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -22,6 +25,12 @@ from daily_release import PIN, SERVICE_ROOT, SPACE_ID
 TAIPEI = ZoneInfo("Asia/Taipei")
 HERDR_BUNDLE = Path("/Applications/Herdr.app")
 HERDR_STARTUP_SECONDS = 12
+RESUME_ERROR = (
+    "interrupted replacement cannot be safely resumed; inspect tabs and state"
+)
+ROLLBACK_IDENTITY_ERROR = (
+    "aborted replacement rollback could not verify restored original tab"
+)
 
 
 class DispatchError(Exception):
@@ -196,6 +205,45 @@ def hourly_prompt(home, day, launch, at, *, opening=False):
     )
 
 
+def pinned_daily_sop(sop):
+    if not sop.is_file():
+        return False
+    text = sop.read_text()
+    sha = r"\b[0-9a-f]{40}\b"
+    paths = re.findall(r"skill-releases/([0-9a-f]{40})(?:/|\b)", text)
+    private = set(re.findall(r"private-entry-releases/([0-9a-f]{40})(?:/|\b)", text))
+    if set(paths) != {PIN} or set(re.findall(sha, text)) - ({PIN} | private):
+        return False
+    shell = re.sub(r"\\\n", " ", text)
+    report_refs = re.findall(r"open_trader@([0-9a-f]{40})\b", text)
+    report_refs += re.findall(r"指定的完整提交为\s*\x60?([0-9a-f]{40})", text)
+    for command in re.findall(r"\bgit\s+-C\b[^\n;]+", shell):
+        report_refs.extend(re.findall(sha, command))
+    if any(ref != PIN for ref in report_refs):
+        return False
+
+    value = r"""(?:"([^"\n]*)"|'([^'\n]*)'|([^\s"'\x60;]*))"""
+    assignments = [
+        next(part for part in match.groups() if part is not None)
+        for match in re.finditer(r"\breport_sha\s*=[^\S\n]*" + value, shell)
+    ]
+    if any(assigned != PIN for assigned in assignments):
+        return False
+    allowed = {PIN, "$report_sha", "${report_sha}"} if assignments else {PIN}
+    for command in re.findall(r"\bpublish-report\b[^\n\x60;]*", shell):
+        args = list(re.finditer(r"\s--release(?:\s+|=)" + value, command))
+        if len(args) != len(re.findall(r"\s--release(?=\s|=|$)", command)):
+            return False
+        for match in args:
+            double, single, bare = match.groups()
+            if single is not None:
+                if single != PIN:
+                    return False
+            elif (double if double is not None else bare) not in allowed:
+                return False
+    return True
+
+
 def dispatch(home, root, day, tab_name, attempted, smoke, *, observation_at=None):
     app = home / ".local/bin/herdr-app"
     codex = home / ".local/bin/codex"
@@ -227,10 +275,7 @@ def dispatch(home, root, day, tab_name, attempted, smoke, *, observation_at=None
         )
     if not os.access(codex, os.X_OK):
         raise DispatchError("Codex executable is missing or cannot be executed")
-    if not smoke and (
-        not sop.is_file()
-        or set(re.findall(r"skill-releases/([0-9a-f]{40})/", sop.read_text())) != {PIN}
-    ):
+    if not smoke and not pinned_daily_sop(sop):
         raise DispatchError("daily report SOP is missing")
     report.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     permission_args = ["--yolo"]
@@ -391,11 +436,1238 @@ def reserve_slot(path, value):
     from daily_lifecycle import atomic_json
 
     atomic_json(path, value)
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    sync_directory(path.parent)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def active_report_day(at):
+    return (at.date() + timedelta(days=int(at.hour >= 16))).isoformat()
+
+
+def process_table():
+    result = subprocess.run(
+        ["/bin/ps", "-axo", "pid=,ppid=,args="],
+        capture_output=True, check=True, timeout=5,
+    )
+    for row in result.stdout.decode().splitlines():
+        pid, parent, command = row.split(None, 2)
+        yield int(pid), int(parent), command
+
+
+def idle_codex_processes(info):
+    root_pid = info.get("pid")
+    foreground = info["foreground"]
+    codex_pid = foreground["pid"]
+    argv = foreground.get("argv") or []
+    if type(root_pid) is not int or root_pid <= 0 or not argv:
+        return False
+    starts = [i for i, arg in enumerate(info["argv"]) if Path(arg).name == "codex"]
+    if len(starts) != 1 or info["argv"][starts[0] + 1:] != argv[1:]:
+        return False
+    parents, commands = {}, {}
+    for pid, parent, command in process_table():
+        parents[pid], commands[pid] = parent, command
+    chain = {codex_pid}
+    current = codex_pid
+    while current != root_pid:
+        current = parents.get(current)
+        if current is None or current in chain:
+            return False
+        chain.add(current)
+
+    # Codex can be idle while its own fixed MCP servers remain connected.
+    node = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+    review_graph = (
+        "/opt/homebrew/Cellar/python@3.12/3.12.12/Frameworks/Python.framework/"
+        "Versions/3.12/Resources/Python.app/Contents/MacOS/Python"
+        " -m code_review_graph serve"
+    )
+    mode_host = (
+        str(Path(argv[0]).with_name("codex-code-mode-host")) + " --listen grpc+stdio://"
+    )
+    app_server = (
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/"
+        "CodexCLI.app/Contents/MacOS/codex app-server --listen stdio://"
+    )
+    nodes = {node, f"{node} --require-browser-access"}
+    allowed = chain | {
+        pid for pid, parent in parents.items()
+        if parent == codex_pid and commands[pid] in nodes | {review_graph, mode_host}
+    }
+    allowed.update(
+        pid for pid, parent in parents.items()
+        if parent in allowed and commands[parent] in nodes
+        and commands[pid] == app_server
+    )
+    return root_pid in parents and not any(
+        parent in allowed and pid not in allowed for pid, parent in parents.items()
+    )
+
+
+def idle_transcript(records):
+    active = False
+    calls = set()
+    for record in records:
+        item = record.get("payload", {})
+        kind = item.get("type")
+        if record.get("type") == "event_msg":
+            if kind == "task_started":
+                active = True
+            elif kind == "task_complete":
+                active = False
+        elif record.get("type") == "response_item":
+            if kind in ("function_call", "custom_tool_call"):
+                calls.add(item.get("call_id"))
+            elif kind in ("function_call_output", "custom_tool_call_output"):
+                calls.discard(item.get("call_id"))
+    return not active and not calls
+
+
+def is_terminal_not_found(error, terminal):
+    from trend_v3.paper_authority import strict_json
+
+    if error.returncode != 3:
+        return False
+    try:
+        payload = strict_json(error.stderr)
+    except (ValueError, TypeError):
+        return False
+    detail = payload.get("error") if isinstance(payload, dict) else None
+    return (
+        isinstance(detail, dict) and detail.get("kind") == "not_found"
+        and re.search(rf"\b{re.escape(terminal)}\b", str(detail.get("message", "")))
+        is not None
+    )
+
+
+def terminal_matches_launch(info, launch):
+    labels = info.get("labels") or {}
+    return isinstance(labels, dict) and (
+        info.get("address"), info.get("argv"), info.get("created_ms"),
+        labels.get("herdr.tab"), labels.get("herdr.space"),
+    ) == (
+        launch["terminal"], launch.get("argv"), launch.get("created_ms"),
+        launch["tab"], launch["space"],
+    )
+
+
+def replacement_owner(home, root, launch, tab):
+    from daily_handoff import original_owner
+
+    from trend_v3.paper_authority import (
+        native_tab_matches,
+        native_terminal,
+        session_records,
+    )
+
+    terminal = launch["terminal"]
+    if tab is None:
+        try:
+            info = native_terminal(home, terminal)
+        except subprocess.CalledProcessError as error:
+            if is_terminal_not_found(error, terminal):
+                return launch.get("session"), None
+            raise DispatchError(
+                "original terminal closure could not be verified",
+            ) from None
+        if (
+            not isinstance(info, dict) or info.get("state") != "finished"
+            or info.get("address") != terminal
+        ):
+            raise DispatchError("original terminal is not confirmed closed")
+        return launch.get("session"), info
+    if (
+        tab["name"] != launch["name"] or len(tab["terminals"]) != 1
+        or tab["terminals"][0].get("terminal") != terminal
+        or not tab["terminals"][0].get("pane")
+    ):
+        raise DispatchError("original tab ownership is unverified")
+    info = native_terminal(home, terminal)
+    labels = info.get("labels") or {}
+    if (
+        info.get("pinned") or labels.get("daily.protect") in ("true", "1")
+        or labels.get("daily.cleanup") == "off" or info.get("children")
+    ):
+        raise DispatchError("original tab is protected or has child terminals")
+    if info.get("state") == "finished":
+        if not terminal_matches_launch(info, launch | {"tab": tab["id"]}):
+            raise DispatchError("finished original terminal identity is unverified")
+        return launch.get("session"), info
+    if (
+        not native_tab_matches(info, launch) or info.get("address") != terminal
+        or (info.get("status") or {}).get("state") not in ("idle", "done")
+    ):
+        raise DispatchError("original tab is active or ownership is unverified")
+    if not idle_codex_processes(info):
+        raise DispatchError("original tab has active or unverified child processes")
+    session, checked = original_owner(home, root, launch)
+    if checked != info or not idle_transcript(session_records(home, session, root)):
+        raise DispatchError("original tab transcript or activity is unsettled")
+    return session, info
+
+
+def verify_unique_day_tabs(inventory, space_id, name, *, allowed_ids):
+    if any(
+        tab["name"] == name
+        and (space["id"] != space_id or tab["id"] not in allowed_ids)
+        for space in inventory["spaces"] for tab in space["tabs"]
+    ):
+        raise DispatchError("another same-day tab already exists")
+
+
+def replacement_tab(app, home, name, *, old_id):
+    inventory = read_inventory(app)
+    space = verified_space(inventory, home)
+    tabs = [tab for tab in space["tabs"] if tab["name"] == name]
+    if len(tabs) != 1 or tabs[0]["id"] == old_id:
+        raise DispatchError("unique new tab readback is unverified")
+    verify_unique_day_tabs(inventory, space["id"], name, allowed_ids={tabs[0]["id"]})
+    return space, tabs[0]
+
+
+def rename_exclusive(dir_fd, source_name, target_name):
+    library = ctypes.CDLL(None, use_errno=True)
+    symbol, flag = {
+        "darwin": ("renameatx_np", 4),  # RENAME_EXCL
+        "linux": ("renameat2", 1),  # RENAME_NOREPLACE
+    }.get(sys.platform, (None, None))
+    rename = getattr(library, symbol, None) if symbol else None
+    if rename is None:
+        raise DispatchError("atomic exclusive rename is unavailable")
+    rename.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    if rename(dir_fd, os.fsencode(source_name), dir_fd, os.fsencode(target_name), flag):
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
+
+def write_exclusive(path, data):
+    tmp = path.with_name(f".{path.name}-{uuid.uuid4().hex}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            rename_exclusive(dir_fd, tmp.name, path.name)
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def wait_for_replacement_owner(home, root, new):
+    from daily_handoff import original_owner
+
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            session, _ = original_owner(home, root, new)
+            return session
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DispatchError("replacement Codex session is unverified") from None
+            time.sleep(min(0.2, remaining))
+
+
+def verify_replacement_tab(app, home, new, old_id, error):
+    from trend_v3.paper_authority import native_tab_matches, native_terminal
+
+    try:
+        space, tab = replacement_tab(app, home, new["name"], old_id=old_id)
+        if (
+            tab["id"] != new["tab"] or len(tab["terminals"]) != 1
+            or tab["terminals"][0].get("terminal") != new["terminal"]
+            or not tab["terminals"][0].get("pane")
+        ):
+            raise ValueError
+        info = native_terminal(home, new["terminal"])
+        if info.get("address") != new["terminal"] or not native_tab_matches(info, new):
+            raise ValueError
+        return space
+    except (
+        DispatchError, OSError, ValueError, KeyError, TypeError,
+        subprocess.SubprocessError,
+    ):
+        raise DispatchError(error) from None
+
+
+def close_replaced_tab(app, home, root, old, new, old_id, session):
+    before_close = (
+        "replacement tab disappeared before closing original; old tab retained"
+    )
+    space = verify_replacement_tab(app, home, new, old_id, before_close)
+    closing_tab = next((tab for tab in space["tabs"] if tab["id"] == old_id), None)
+    if closing_tab is None:
+        return True
+
+    renamed = old | {
+        "name": f"{old['name']}-replacing-{old['launch'][:8]}", "session": session,
+    }
+    try:
+        same_session = replacement_owner(home, root, renamed, closing_tab)[0] == session
+    except (
+        DispatchError, OSError, ValueError, KeyError, TypeError,
+        subprocess.SubprocessError,
+    ):
+        same_session = False
+
+    fresh = verify_replacement_tab(app, home, new, old_id, before_close)
+    fresh_old = next((tab for tab in fresh["tabs"] if tab["id"] == old_id), None)
+    if fresh_old is None:
+        return True
+    if len(fresh["tabs"]) < 2:
+        raise DispatchError(before_close)
+    closing_terminals = closing_tab.get("terminals") or []
+    if not same_session or len(closing_terminals) != 1:
+        return False
+    old_pane = closing_terminals[0].get("pane")
+    if (
+        fresh_old["name"] != renamed["name"]
+        or len(fresh_old["terminals"]) != 1
+        or fresh_old["terminals"][0].get("terminal") != old["terminal"]
+        or fresh_old["terminals"][0].get("pane") != old_pane
+    ):
+        return False
+    try:
+        same_session = replacement_owner(home, root, renamed, fresh_old)[0] == session
+    except (
+        DispatchError, OSError, ValueError, KeyError, TypeError,
+        subprocess.SubprocessError,
+    ):
+        same_session = False
+    final = verify_replacement_tab(app, home, new, old_id, before_close)
+    final_old = next((tab for tab in final["tabs"] if tab["id"] == old_id), None)
+    if final_old is None:
+        return True
+    if not same_session or final_old != fresh_old:
+        return False
+    try:
+        herdr(
+            app, "Herdr old tab close", "do", "tab.close",
+            json.dumps({"id": old_id}),
+        )
+    except DispatchError:
+        # Resolve the actual outcome before reporting an active replacement.
+        pass
+    current = verify_replacement_tab(
+        app, home, new, old_id,
+        "replacement tab could not be verified after closing original",
+    )
+    return not any(tab["id"] == old_id for tab in current["tabs"])
+
+
+def replacement_history(home, state, day, *launches):
+    from daily_sync import delivery_history
+
+    from trend_v3.paper_authority import read_json
+
+    try:
+        ledger = read_json(state / f"{day}.deliveries.json")
+    except FileNotFoundError:
+        return None
+    if ledger.get("launch") not in launches:
+        raise DispatchError("host delivery history scope changed")
+    return delivery_history(home, day, ledger["launch"], ledger["identity"])
+
+
+def outgoing_has_day_owner_lock(old):
+    shas = re.findall(
+        r"skill-releases/([0-9a-f]{40})/", " ".join(old.get("argv") or ()),
+    )
+    return bool(shas) and set(shas) == {PIN}
+
+
+def is_paper_cli_command(command):
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        argv = command.split()
+    args = iter(argv)
+    executable = next(args, "")
+    if Path(executable).name == "env":
+        executable = next(args, "")
+        while executable in ("-", "-i", "-u", "--ignore-environment", "--unset"):
+            if executable in ("-u", "--unset"):
+                next(args, None)
+            executable = next(args, "")
+        if executable == "--":
+            executable = next(args, "")
+    while re.match(r"[A-Za-z_][A-Za-z0-9_]*=", executable):
+        executable = next(args, "")
+    if not re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", Path(executable).name, re.I):
+        return False
+    cli_hint = "trend_v3.paper_cli" in command or "paper_cli.py" in command
+    for arg in args:
+        if arg == "--":
+            return Path(next(args, "")).name == "paper_cli.py"
+        if arg == "--check-hash-based-pycs":
+            next(args, None)
+            continue
+        if not arg.startswith("-") or arg == "-":
+            return Path(arg).name == "paper_cli.py"
+        if arg.startswith("--"):
+            return cli_hint
+        for offset, flag in enumerate(arg[1:], start=2):
+            if flag in "bBdEiIOPqRsSuvx":
+                continue
+            if flag == "m":
+                return (arg[offset:] or next(args, None)) == "trend_v3.paper_cli"
+            if flag == "c":
+                return False
+            if flag in "WX":
+                if offset == len(arg):
+                    next(args, None)
+                break
+            return cli_hint
+    return False
+
+
+def no_running_paper_cli(dead_pids=()):
+    return not any(
+        pid in dead_pids or parent in dead_pids or is_paper_cli_command(command)
+        for pid, parent, command in process_table()
+    )
+
+
+def outgoing_finished(home, terminal):
+    from trend_v3.paper_authority import native_terminal
+
+    try:
+        info = native_terminal(home, terminal)
+    except subprocess.CalledProcessError as error:
+        if is_terminal_not_found(error, terminal):
+            return True
+        raise
+    return info.get("address") == terminal and info.get("state") == "finished"
+
+
+def outgoing_pids(info):
+    if info is None:
+        return set()
+    return {
+        pid for pid in (info.get("pid"), (info.get("foreground") or {}).get("pid"))
+        if type(pid) is int and pid > 0
+    }
+
+
+def restore_outgoing_keep(home, old):
+    from trend_v3.paper_authority import native_terminal
+
+    terminal = old["terminal"]
+    try:
+        info = native_terminal(home, terminal)
+    except subprocess.CalledProcessError as error:
+        if is_terminal_not_found(error, terminal):
+            return
+        raise
+    if isinstance(info, dict) and info.get("address") == terminal:
+        if info.get("state") == "finished":
+            return
+        if info.get("state") == "live" and terminal_matches_launch(info, old):
+            try:
+                subprocess.run(
+                    [home / ".local/bin/hc", "keep", terminal, "--json"], check=True,
+                    capture_output=True, stdin=subprocess.DEVNULL, timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                if not outgoing_finished(home, terminal):
+                    raise
+            return
+    raise DispatchError("original terminal identity is unverified")
+
+
+def quiesce_outgoing_terminal(home, old, info, dead_pids, *, before_kill=None):
+    hc = home / ".local/bin/hc"
+    terminal = old["terminal"]
+    keep_disabled = False
+    if info.get("keep") is True:
+        try:
+            subprocess.run(
+                [hc, "keep", terminal, "--off", "--json"], check=True,
+                capture_output=True, stdin=subprocess.DEVNULL, timeout=5,
+            )
+            keep_disabled = True
+        except (OSError, subprocess.SubprocessError):
+            raise DispatchError(
+                "outgoing terminal keep could not be disabled",
+            ) from None
+    try:
+        if before_kill is not None:
+            fresh_info = before_kill()
+            if fresh_info is None or fresh_info.get("state") != "live":
+                return
+        try:
+            subprocess.run(
+                [hc, "kill", terminal, "--json"], check=True,
+                capture_output=True, stdin=subprocess.DEVNULL, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            if not outgoing_finished(home, terminal):
+                raise DispatchError(
+                    "outgoing terminal did not reach verified quiescence",
+                ) from None
+
+        deadline = time.monotonic() + 5
+        while not outgoing_finished(home, terminal):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DispatchError(
+                    "outgoing terminal did not reach verified quiescence",
+                )
+            time.sleep(min(0.2, remaining))
+        if not no_running_paper_cli(dead_pids):
+            raise DispatchError("outgoing terminal or paper_cli is still running")
+    except BaseException as error:
+        if keep_disabled:
+            try:
+                restore_outgoing_keep(home, old)
+            except BaseException:
+                if isinstance(error, Exception):
+                    raise DispatchError(
+                        f"{error}; original terminal keep setting "
+                        "could not be restored",
+                    ) from None
+        raise
+
+
+def verify_replacement_paper_state(home, root, old):
+    from trend_v3.paper_store import day_replacement_blocker
+
+    state = home / ".config/trend-animals/daily-state"
+    require_known_handoff(state, old["day"], old["launch"])
+    if blocker := day_replacement_blocker(
+        root / "reports/_evidence/.paper-entry/state.sqlite3", old["day"],
+    ):
+        raise DispatchError(f"paper state blocks tab replacement: {blocker}")
+
+
+def verify_original_before_commit(app, home, root, old, new, old_id, session):
+    from daily_handoff import original_owner
+
+    error = "replacement Codex session is unverified"
+    verify_replacement_tab(app, home, new, old_id, error)
+    verify_replacement_paper_state(home, root, old)
+    space = verify_replacement_tab(app, home, new, old_id, error)
+    original_owner(home, root, new)
+    tab = next((item for item in space["tabs"] if item["id"] == old_id), None)
+    original = old | {
+        "name": f"{old['name']}-replacing-{old['launch'][:8]}", "session": session,
+    }
+    checked_session, info = replacement_owner(home, root, original, tab)
+    if checked_session != session:
+        raise DispatchError("original session changed before ownership transfer")
+    return info if tab is not None else None
+
+
+def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
+    from trend_v3.paper_authority import native_tab_matches, native_terminal
+    from trend_v3.paper_evidence import instant
+
+    slot = instant(intent["slot"])
+    wait_started = time.monotonic()
+    read_at = clock
+    if read_at is None and callable(at):
+        read_at = at
+
+    def skip_if_expired():
+        current = (
+            read_at().astimezone(TAIPEI) if read_at is not None else
+            at + timedelta(seconds=max(0.0, time.monotonic() - wait_started))
+        )
+        if slot <= current < slot + timedelta(hours=1):
+            return False
+        intent["hourly_sent"] = "skipped_expired"
+        reserve_slot(intent_path, intent)
+        return True
+
+    if skip_if_expired():
+        return "skipped_expired"
+
+    new = intent["new"]
+    terminal = new["terminal"]
+    deadline = wait_started + 10
+    while True:
+        try:
+            info = native_terminal(home, terminal)
+            status = (info.get("status") or {}).get("state")
+            ready = (
+                info.get("address") == terminal and native_tab_matches(info, new)
+                and status in ("idle", "done")
+            )
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            ready = False
+        if ready:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.2, remaining))
+
+    notice = hourly_prompt(home, new["day"], new["launch"], slot)
+    guards = ("--if", "idle") if status == "idle" else ()
+    if skip_if_expired():
+        return "skipped_expired"
+    intent["hourly_sent"] = "unknown"
+    reserve_slot(intent_path, intent)
+    if skip_if_expired():
+        return "skipped_expired"
+    try:
+        reply = herdr(
+            home / ".local/bin/hc", "replacement hourly notice", "send", "--json",
+            *guards, terminal, notice,
+        )
+    except HerdrNotExecuted:
+        intent["hourly_sent"] = False
+    except DispatchError:
+        return False
+    else:
+        if reply.get("started") is not True:
+            return False
+        intent["hourly_sent"] = True
+    reserve_slot(intent_path, intent)
+    return intent["hourly_sent"] is True
+
+
+def commit_replacement(home, root, day, app, intent_path, intent, at, *, clock=None):
+    from trend_v3.paper_authority import read_json, scheduled_launch
+
+    state = intent_path.parent
+    old, new = intent["old"], intent["new"]
+    old_id = intent["old_tab_id"]
+    archive = state / f"{day}.launch.replaced-{intent['old_prefix']}.json"
+    receipt = state / f"{day}.launch.json"
+    current = scheduled_launch(home, root, day)
+    if current not in (old, new):
+        raise DispatchError("replacement launch receipt changed")
+    history = replacement_history(home, state, day, old["launch"], new["launch"])
+    if intent["had_history"] and history is None:
+        raise DispatchError("replacement delivery history chain is unverified")
+    if history is not None and history["launch"] == new["launch"]:
+        if current == old or (
+            intent["had_history"]
+            and old["launch"] not in history.get("prior_launches", ())
+        ) or (
+            not intent["had_history"] and any(
+                entry.get("launch") != new["launch"] for entry in history["entries"]
+            )
+        ):
+            raise DispatchError("replacement delivery history chain is unverified")
+    if current == old and history is not None and not intent["had_history"]:
+        intent["had_history"] = True
+        reserve_slot(intent_path, intent)
+
+    if current == old:
+        old_info = verify_original_before_commit(
+            app, home, root, old, new, old_id, intent["old_session"],
+        )
+        if not outgoing_has_day_owner_lock(old):
+            dead_pids = set(intent["outgoing_pids"])
+            if old_info is not None and old_info.get("state") == "live":
+                if not no_running_paper_cli():
+                    raise DispatchError("outgoing paper_cli is still running")
+                dead_pids.update(outgoing_pids(old_info))
+                intent["outgoing_pids"] = sorted(dead_pids)
+                reserve_slot(intent_path, intent)
+
+                def before_kill():
+                    fresh_info = verify_original_before_commit(
+                        app, home, root, old, new, old_id, intent["old_session"],
+                    )
+                    dead_pids.update(outgoing_pids(fresh_info))
+                    intent["outgoing_pids"] = sorted(dead_pids)
+                    reserve_slot(intent_path, intent)
+                    if not no_running_paper_cli():
+                        raise DispatchError("outgoing paper_cli is still running")
+                    return fresh_info
+
+                quiesce_outgoing_terminal(
+                    home, old, old_info, dead_pids, before_kill=before_kill,
+                )
+            if not no_running_paper_cli(dead_pids):
+                raise DispatchError("outgoing terminal or paper_cli is still running")
+            verify_replacement_paper_state(home, root, old)
+            verify_replacement_tab(
+                app, home, new, old_id, "replacement Codex session is unverified",
+            )
+    try:
+        try:
+            saved = read_json(archive)
+        except FileNotFoundError:
+            data = (
+                receipt.read_bytes() if current == old
+                else json.dumps(old, sort_keys=True).encode()
+            )
+            try:
+                write_exclusive(archive, data)
+            except FileExistsError:
+                saved = read_json(archive)
+            else:
+                saved = old
+    except ValueError:
+        raise DispatchError("replacement launch archive changed") from None
+    if saved != old:
+        raise DispatchError("replacement launch archive changed")
+    if current == old:
+        reserve_slot(receipt, new)
+    if history is not None and history["launch"] == old["launch"]:
+        for entry in history["entries"]:
+            entry.setdefault("launch", old["launch"])
+        history.setdefault("prior_launches", []).append(old["launch"])
+        history["launch"] = new["launch"]
+        reserve_slot(state / f"{day}.deliveries.json", history)
+
+    result = f"replacement active; terminal={new['terminal']}"
+    if intent["hourly_sent"] is False:
+        deliver_replacement_hourly(home, intent_path, intent, at, clock=clock)
+    if intent["hourly_sent"] == "skipped_expired":
+        result += "; opening hour elapsed; waiting for next hourly slot"
+    elif intent["hourly_sent"] is not True:
+        result += "; hourly observation delivery unverified"
+    if not close_replaced_tab(app, home, root, old, new, old_id, intent["old_session"]):
+        return result + "; inspect and close the old tab manually"
+    if intent["hourly_sent"] in (True, "skipped_expired"):
+        intent_path.unlink()
+        sync_directory(state)
+    return result
+
+
+def replacement_opening_prompt(day, launch):
+    return (
+        f"Initialize the scheduled daily session for {day} (Asia/Taipei). "
+        f"Original immutable host launch ID: {launch}. "
+        f"Scheduled release: skill-releases/{PIN}/. "
+        "Acknowledge initialization and wait for the host's post-commit hourly "
+        "observation command before starting visual observation, publishing a "
+        "report, or running paper commands."
+    )
+
+
+def replacement_command(home, root, day, launch):
+    return [
+        str(home / ".local/bin/codex"), "--no-daemon", "--model", "gpt-6.2-sol",
+        "-c", 'model_reasoning_effort="high"', "-c", 'service_tier="default"',
+        "--yolo", "--cd", str(root),
+        replacement_opening_prompt(day, launch),
+    ]
+
+
+def read_replacement_intent(home, root, day, path):
+    from trend_v3.paper_authority import read_json
+
+    try:
+        intent = read_json(path)
+        if intent["argv"] != replacement_command(home, root, day, intent["new_launch"]):
+            raise ValueError
+    except (OSError, KeyError, ValueError):
+        raise DispatchError(RESUME_ERROR) from None
+    return intent
+
+
+def replacement_prior_launch(intent):
+    old = intent["old"]
+    return {
+        "launch": old["launch"], "tab": old["tab"], "terminal": old["terminal"],
+        "session": intent["old_session"], "replaced_at": intent["replaced_at"],
+    }
+
+
+def adopt_replacement_tab(home, root, app, intent_path, intent):
+    from trend_v3.paper_authority import native_terminal
+
+    old = intent["old"]
+    space, tab = replacement_tab(app, home, old["name"], old_id=intent["old_tab_id"])
+    if len(tab["terminals"]) != 1 or not tab["terminals"][0].get("pane"):
+        raise DispatchError("replacement pane readback is unverified")
+    terminal = tab["terminals"][0]["terminal"]
+    info = native_terminal(home, terminal)
+    argv = intent["argv"]
+    labels = info.get("labels") or {}
+    if (
+        terminal == old["terminal"] or info.get("address") != terminal
+        or type(info.get("created_ms")) is not int
+        or not isinstance(info.get("argv"), list) or info["argv"][-len(argv):] != argv
+        or info.get("state") != "live" or info.get("cwd") != str(root)
+        or labels.get("herdr.tab") != tab["id"]
+        or labels.get("herdr.space") != space["id"]
+    ):
+        raise DispatchError("replacement terminal identity is unverified")
+    new = old | {
+        "launch": intent["new_launch"], "tab": tab["id"], "terminal": terminal,
+        "created_ms": info["created_ms"], "argv": info["argv"], "session": None,
+        "prior_launches": [
+            *old.get("prior_launches", ()), replacement_prior_launch(intent),
+        ],
+    }
+    new["session"] = wait_for_replacement_owner(home, root, new)
+    intent.update(phase="verified", new=new, new_tab_id=new["tab"])
+    reserve_slot(intent_path, intent)
+
+
+def resume_replacement(home, root, day, app, intent_path, at, *, clock=None):
+    from daily_handoff import original_owner
+    from daily_sync import native_launch_id
+
+    from trend_v3.paper_authority import SESSION_ID, scheduled_launch
+    from trend_v3.paper_evidence import instant
+
+    intent = read_replacement_intent(home, root, day, intent_path)
+    try:
+        old, new = intent["old"], intent["new"]
+        old_id = intent["old_tab_id"]
+        old_session = intent["old_session"]
+        slot = instant(intent["slot"])
+        replaced = instant(intent["replaced_at"])
+        argv = intent["argv"]
+        hourly_sent = intent["hourly_sent"]
+        pids = intent["outgoing_pids"]
+        if (
+            intent["phase"] not in ("opening", "verified")
+            or type(intent["had_history"]) is not bool
+            or not native_launch_id(old["launch"])
+            or not native_launch_id(intent["new_launch"])
+            or old["launch"] == intent["new_launch"]
+            or intent["old_prefix"] != old["launch"][:8]
+            or old_id not in (None, old["tab"])
+            or old_session is not None and not SESSION_ID.fullmatch(old_session)
+            or (old["day"], old["name"], old["root"], old["home"])
+            != (day, f"trend507-{day}", str(root), str(home))
+            or slot is None or replaced is None or active_report_day(slot) != day
+            or slot.minute or slot.second or slot.microsecond
+            or not slot <= replaced < slot + timedelta(hours=1)
+            or not (
+                type(hourly_sent) is bool
+                or hourly_sent in ("unknown", "skipped_expired")
+            )
+            or not isinstance(pids, list)
+            or not all(type(pid) is int and pid > 0 for pid in pids)
+            or type(intent["had_marker"]) is not bool
+        ):
+            raise ValueError
+        if intent["phase"] == "opening":
+            if (
+                new is not None or intent["new_tab_id"] is not None
+                or hourly_sent is not False or scheduled_launch(home, root, day) != old
+                or intent["opening_stage"] not in (
+                    "prepared", "renaming", "renamed", "creating", "created",
+                    "rolling_back",
+                )
+            ):
+                raise ValueError
+        else:
+            if (
+                new["launch"] != intent["new_launch"] or new["tab"] == old["tab"]
+                or intent["new_tab_id"] != new["tab"]
+                or new["terminal"] == old["terminal"]
+                or not SESSION_ID.fullmatch(new["session"])
+                or new["argv"][-len(argv):] != argv
+                or any(
+                    new[key] != old[key]
+                    for key in ("day", "name", "root", "home", "space")
+                )
+                or new["prior_launches"] != [
+                    *old.get("prior_launches", ()), replacement_prior_launch(intent),
+                ]
+            ):
+                raise ValueError
+            verify_replacement_tab(app, home, new, old_id, RESUME_ERROR)
+            original_owner(home, root, new)
+    except (
+        DispatchError, OSError, ValueError, KeyError, TypeError, IndexError,
+        subprocess.SubprocessError,
+    ):
+        raise DispatchError(RESUME_ERROR) from None
+    if intent["phase"] == "opening":
+        if intent["opening_stage"] == "rolling_back":
+            return rollback_opening(home, root, app, intent_path, intent)
+        open_replacement_tab(home, root, app, intent_path, intent)
+    return commit_replacement(
+        home, root, day, app, intent_path, intent, at, clock=clock,
+    )
+
+
+def rename_old_tab(app, old_id, name):
+    herdr(
+        app, "Herdr old tab rename", "do", "tab.rename",
+        json.dumps({"id": old_id, "name": name}),
+    )
+
+
+def verify_original_tab_identity(home, root, old, tab):
+    from daily_handoff import original_owner
+
+    from trend_v3.paper_authority import native_tab_matches, native_terminal
+
+    panes = tab.get("terminals") or ()
+    try:
+        if (
+            len(panes) != 1 or panes[0].get("terminal") != old["terminal"]
+            or not panes[0].get("pane")
+        ):
+            raise ValueError
+        info = native_terminal(home, old["terminal"])
+        if info.get("state") == "finished":
+            verified = terminal_matches_launch(info, old)
+        else:
+            verified = (
+                native_tab_matches(info, old)
+                and original_owner(home, root, old)[0] == old["session"]
+            )
+        if not verified:
+            raise ValueError
+    except (
+        OSError, ValueError, KeyError, TypeError, AttributeError,
+        subprocess.SubprocessError,
+    ):
+        raise DispatchError(ROLLBACK_IDENTITY_ERROR) from None
+
+
+def verify_restored_original(app, home, root, old):
+    inventory = read_inventory(app)
+    space = verified_space(inventory, home)
+    old_id = old["tab"]
+    verify_unique_day_tabs(inventory, space["id"], old["name"], allowed_ids={old_id})
+    restored = next((tab for tab in space["tabs"] if tab["id"] == old_id), None)
+    if restored is None or restored["name"] != old["name"]:
+        raise ValueError
+    verify_original_tab_identity(home, root, old, restored)
+
+
+def rollback_opening(home, root, app, intent_path, intent):
+    old = intent["old"] | {"session": intent["old_session"]}
+    name, old_id = old["name"], intent["old_tab_id"]
+    prefix = intent["old_prefix"]
+    inventory = read_inventory(app)
+    space = verified_space(inventory, home)
+    allowed = {old_id} if old_id is not None else set()
+    verify_unique_day_tabs(inventory, space["id"], name, allowed_ids=allowed)
+    old_tab = next((tab for tab in space["tabs"] if tab["id"] == old_id), None)
+    renamed = f"{name}-replacing-{prefix}"
+    marker = root / ".dispatch" / f"{name}.attempted"
+    archived_marker = marker.with_suffix(f".attempted.replaced-{prefix}")
+    if intent["had_marker"]:
+        if archived_marker.exists():
+            marker.unlink(missing_ok=True)
+            archived_marker.rename(marker)
+    else:
+        marker.unlink(missing_ok=True)
+    sync_directory(marker.parent)
+    if old_id is not None:
+        if old_tab is None:
+            raise DispatchError(
+                "aborted replacement rollback incomplete; original tab disappeared — "
+                "no active daily tab; inspect launch and attempted state",
+            )
+        if old_tab["name"] not in (name, renamed):
+            raise DispatchError("original tab rename is unverified")
+        if old_tab["name"] == renamed:
+            verify_original_tab_identity(home, root, old | {"name": renamed}, old_tab)
+            rename_old_tab(app, old_id, name)
+
+    try:
+        if old_id is None:
+            if replacement_owner(home, root, old, None)[0] != old["session"]:
+                raise ValueError
+            status = "original tab was already absent"
+        else:
+            verify_restored_original(app, home, root, old)
+            status = "old tab retained"
+    except (
+        DispatchError, OSError, ValueError, KeyError, TypeError, AttributeError,
+        subprocess.SubprocessError,
+    ):
+        raise DispatchError(ROLLBACK_IDENTITY_ERROR) from None
+    intent_path.unlink()
+    sync_directory(intent_path.parent)
+    return f"aborted replacement rolled back; {status}"
+
+
+def open_replacement_tab(home, root, app, intent_path, intent):
+    old, old_id = intent["old"], intent["old_tab_id"]
+    name, prefix = old["name"], intent["old_prefix"]
+    stage = intent["opening_stage"]
+    inventory = read_inventory(app)
+    space = verified_space(inventory, home)
+    tabs = space["tabs"]
+    old_tab = next((tab for tab in tabs if tab["id"] == old_id), None)
+    renamed = f"{name}-replacing-{prefix}"
+    if stage in ("creating", "created"):
+        if old_tab is not None and old_tab["name"] != renamed:
+            raise DispatchError("original tab rename is unverified")
+        owner = old | {"name": renamed, "session": intent["old_session"]}
+        if replacement_owner(home, root, owner, old_tab)[0] != intent["old_session"]:
+            raise DispatchError("original session changed before ownership transfer")
+        verify_replacement_paper_state(home, root, old)
+        adopt_replacement_tab(home, root, app, intent_path, intent)
+        return
+
+    allowed = {old_id} if stage != "renamed" else set()
+    verify_unique_day_tabs(inventory, space["id"], name, allowed_ids=allowed)
+    names = {
+        "prepared": {name}, "renaming": {name, renamed}, "renamed": {renamed},
+    }
+    if old_id is not None and (old_tab is None or old_tab["name"] not in names[stage]):
+        raise DispatchError("original tab rename is unverified")
+    owner = old | {
+        "name": old_tab["name"] if old_tab else name, "session": intent["old_session"],
+    }
+    if replacement_owner(home, root, owner, old_tab)[0] != intent["old_session"]:
+        raise DispatchError("original session changed before ownership transfer")
+    verify_replacement_paper_state(home, root, old)
+
+    marker = root / ".dispatch" / f"{name}.attempted"
+    archived_marker = marker.with_suffix(f".attempted.replaced-{prefix}")
+    if stage != "renamed" and os.path.lexists(archived_marker):
+        raise DispatchError("earlier replacement outcome is unresolved")
+
+    def advance(value):
+        intent["opening_stage"] = value
+        reserve_slot(intent_path, intent)
+
+    if old_tab is not None and old_tab["name"] == name:
+        advance("renaming")
+        try:
+            rename_old_tab(app, old_id, renamed)
+        except HerdrNotExecuted:
+            intent_path.unlink()
+            sync_directory(intent_path.parent)
+            raise
+    if stage != "renamed":
+        advance("renamed")
+    if intent["had_marker"] and not archived_marker.exists():
+        marker.rename(archived_marker)
+    if not marker.exists():
+        write_exclusive(marker, (intent["replaced_at"] + "\n").encode())
+    sync_directory(marker.parent)
+    advance("creating")
+    payload = {
+        "name": name, "space": space["id"], "focus": False, "folder": str(root),
+        "argv": intent["argv"],
+    }
+    try:
+        herdr(
+            app, "Herdr replacement tab creation", "do", "tab.new", json.dumps(payload),
+        )
+    except HerdrNotExecuted:
+        advance("rolling_back")
+        rollback_opening(home, root, app, intent_path, intent)
+        raise
+    except DispatchError as error:
+        raise DispatchError(f"{error}; replacement outcome unknown") from None
+
+    advance("created")
+    adopt_replacement_tab(home, root, app, intent_path, intent)
+
+
+def replacement_launch(
+    home, root, day, at, app, old, tab, session, info, had_history, *, clock=None,
+):
+    state = home / ".config/trend-animals/daily-state"
+    name = old["name"]
+    prefix = old["launch"][:8]
+    marker = root / ".dispatch" / f"{name}.attempted"
+    launch = uuid.uuid4().hex
+    slot = at.replace(minute=0, second=0, microsecond=0)
+    intent_path = state / f"{day}.replace-intent.json"
+    intent = {
+        "phase": "opening", "opening_stage": "prepared",
+        "old": old, "new_launch": launch, "new": None,
+        "old_tab_id": tab["id"] if tab else None, "new_tab_id": None,
+        "old_session": session, "outgoing_pids": sorted(outgoing_pids(info)),
+        "old_prefix": prefix, "had_history": had_history, "had_marker": marker.exists(),
+        "slot": slot.isoformat(timespec="minutes"), "replaced_at": at.isoformat(),
+        "argv": replacement_command(home, root, day, launch),
+        "hourly_sent": False,
+    }
+    reserve_slot(intent_path, intent)
+    open_replacement_tab(home, root, app, intent_path, intent)
+    return commit_replacement(
+        home, root, day, app, intent_path, intent, at, clock=clock,
+    )
+
+
+def require_known_handoff(state, day, old_launch):
+    from daily_sync import native_launch_id
+
+    from trend_v3.paper_authority import read_json
+
+    for suffix in ("paper-handoff", "paper-handoff-sends"):
+        try:
+            stored = read_json(state / f"{day}.{suffix}.json")
+        except FileNotFoundError:
+            continue
+        records = stored.values() if suffix.endswith("-sends") else (stored,)
+        for record in records:
+            if not isinstance(record, dict):
+                raise DispatchError("handoff send journal is corrupt")
+            launch = record.get("launch")
+            if (launch == old_launch or not native_launch_id(launch)) and (
+                record.get("request_outcome") == "unknown"
+                or record.get("alert_outcome") == "unknown"
+            ):
+                raise DispatchError("original handoff outcome is unknown")
+
+
+def replacement_preflight(home, root, state, day):
+    from trend_v3.paper_authority import scheduled_launch
+
+    if not os.access(home / ".local/bin/codex", os.X_OK):
+        raise DispatchError("Codex executable is missing or cannot be executed")
+    if not pinned_daily_sop(state.parent / "daily-report-sop.md"):
+        raise DispatchError("daily report SOP release does not match the host")
+    if os.path.lexists(state / f"{day}.protect"):
+        raise DispatchError("report day is protected")
+    return scheduled_launch(home, root, day)
+
+
+def replacement_locks(root, state, day):
+    return (
+        root / ".dispatch" / f"trend507-{day}.lock",
+        state / "hourly.lock",
+        state / f"{day}.sync.lock",
+    )
+
+
+def require_private_lock_directory(path):
+    from trend_v3.paper_authority import require_private_dir
+
+    require_private_dir(path)
+    if path.resolve(strict=True) != path:
+        raise DispatchError("replacement lock directory is unverified")
+
+
+def lock_replacement_file(
+    stack, path, *, create=False, busy=None, private=False, access=os.O_RDWR,
+):
+    if private and os.path.lexists(path.parent):
+        require_private_lock_directory(path.parent)
+    flags = os.O_RDWR | os.O_CREAT if create else access
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except FileNotFoundError:
+        if create:
+            raise
+        return
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or private and (
+        info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077
+    ):
+        raise DispatchError(f"replacement lock is unverified: {path.name}")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise DispatchError(busy or f"replacement lock is busy: {path.name}") from None
+
+
+def take_replacement_paper_locks(stack, root, day):
+    from trend_v3.paper_store import day_owner_lock
+
+    try:
+        stack.enter_context(day_owner_lock(root, day, exclusive=True))
+    except BlockingIOError:
+        raise DispatchError(f"replacement lock is busy: day-owner-{day}.lock") from None
+    paper = root / "reports/_evidence/.paper-entry"
+    for lock in sorted(paper.glob("scheduled-danger-*.lock")):
+        lock_replacement_file(
+            stack, lock, private=True, access=os.O_RDONLY,
+            busy="scheduled danger exit is currently running",
+        )
+
+
+def verify_replacement_candidate(
+    home, root, state, day, app, *, check_existing_locks=False,
+):
+    old = replacement_preflight(home, root, state, day)
+    # Starting Herdr here could mutate state before the safety checks.
+    inventory = read_inventory(app)
+    space = verified_space(inventory, home)
+    candidate = None
+    if old["space"] != space["id"]:
+        raise DispatchError("original launch space is unverified")
+    intent_path = state / f"{day}.replace-intent.json"
+    resuming = os.path.lexists(intent_path)
+    if resuming and check_existing_locks:
+        read_replacement_intent(home, root, day, intent_path)
+    allowed = {tab["id"] for tab in space["tabs"]} if resuming else {old["tab"]}
+    verify_unique_day_tabs(inventory, space["id"], old["name"], allowed_ids=allowed)
+    if not resuming:
+        matches = [tab for tab in space["tabs"] if tab["id"] == old["tab"]]
+        if len(matches) > 1:
+            raise DispatchError("another same-day tab already exists")
+        marker = root / ".dispatch" / f"trend507-{day}.attempted"
+        prefix = old["launch"][:8]
+        archive = state / f"{day}.launch.replaced-{prefix}.json"
+        if os.path.lexists(archive) or os.path.lexists(
+            marker.with_suffix(f".attempted.replaced-{prefix}"),
+        ):
+            raise DispatchError("earlier replacement outcome is unresolved")
+        tab = matches[0] if matches else None
+        history = replacement_history(home, state, day, old["launch"])
+        session, info = replacement_owner(home, root, old, tab)
+        verify_replacement_paper_state(home, root, old)
+        candidate = old, tab, session, info, history is not None
+
+    if check_existing_locks:
+        paper = root / "reports/_evidence/.paper-entry"
+        if os.path.lexists(paper):
+            require_private_lock_directory(paper)
+        with ExitStack() as probe:
+            for lock in replacement_locks(root, state, day):
+                lock_replacement_file(probe, lock)
+            lock_replacement_file(probe, paper / f"day-owner-{day}.lock", private=True)
+            for lock in sorted(paper.glob("scheduled-danger-*.lock")):
+                lock_replacement_file(
+                    probe, lock, private=True, access=os.O_RDONLY,
+                    busy="scheduled danger exit is currently running",
+                )
+    return candidate
+
+
+def replace_tab(home, root, day, now, *, clock=None):
+    at = now.astimezone(TAIPEI)
+    if day != active_report_day(at):
+        raise DispatchError("replacement requires the active Taipei report date")
+    app = home / ".local/bin/herdr-app"
+    state = home / ".config/trend-animals/daily-state"
+    try:
+        verify_replacement_candidate(
+            home, root, state, day, app, check_existing_locks=True,
+        )
+        with ExitStack() as stack:
+            for lock in replacement_locks(root, state, day):
+                lock_replacement_file(stack, lock, create=True)
+            take_replacement_paper_locks(stack, root, day)
+            candidate = verify_replacement_candidate(home, root, state, day, app)
+            if candidate is None:
+                intent_path = state / f"{day}.replace-intent.json"
+                return resume_replacement(
+                    home, root, day, app, intent_path, at, clock=clock,
+                )
+            return replacement_launch(home, root, day, at, app, *candidate, clock=clock)
+    except (
+        OSError, ValueError, KeyError, TypeError, sqlite3.Error,
+        subprocess.SubprocessError,
+    ) as error:
+        raise DispatchError(
+            f"replacement could not verify local state ({type(error).__name__})"
+        ) from None
 
 
 def scheduled(home, now):
@@ -404,7 +1676,7 @@ def scheduled(home, now):
         return "outside scheduled slot"
     from trend_v3.paper_authority import read_json, scheduled_launch
 
-    day = (at.date() + timedelta(days=int(at.hour >= 16))).isoformat()
+    day = active_report_day(at)
     root = home / ".local/share/trend-animals"
     state = home / ".config/trend-animals/daily-state"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -495,16 +1767,29 @@ def main():
         "--smoke", action="store_true", help="open an offline rehearsal tab"
     )
     parser.add_argument("--native-host", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--replace-tab", action="store_true")
+    parser.add_argument("--day")
     args = parser.parse_args()
+    if args.replace_tab and (args.smoke or args.native_host):
+        parser.error("--replace-tab cannot be combined with --smoke or --native-host")
+    if args.day is not None and not args.replace_tab:
+        parser.error("--day requires --replace-tab")
     smoke = args.smoke
     os.umask(0o077)
     started = datetime.now(TAIPEI)
-    day = started.date().isoformat()
+    day = (
+        args.day if args.day is not None else active_report_day(started)
+    ) if args.replace_tab else started.date().isoformat()
     tab_name = f"trend507-smoke-{day}" if smoke else f"trend507-{day}"
     prefix = f"{started.isoformat(timespec='seconds')} {tab_name}"
     try:
         home = Path.home()
-        if smoke:
+        if args.replace_tab:
+            result = replace_tab(
+                home, home / ".local/share/trend-animals", day, started,
+                clock=lambda: datetime.now(TAIPEI),
+            )
+        elif smoke:
             result = run(home, day, tab_name, smoke)
         elif args.native_host:
             result = scheduled(home, started)

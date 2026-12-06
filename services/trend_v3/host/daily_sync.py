@@ -81,8 +81,9 @@ def folder_identity(folder):
     return v
 
 
-def verified_report(root, day, revision):
-    if date.fromisoformat(day).isoformat() != day or not __import__("re").fullmatch(
+def verified_report(root, day, revision, *, release=None):
+    release = PIN if release is None else release
+    if date.fromisoformat(day).isoformat() != day or not re.fullmatch(
         r"v[0-9]{2,}", revision
     ):
         raise ValueError("invalid date/revision")
@@ -91,12 +92,14 @@ def verified_report(root, day, revision):
     digest = hashlib.sha256(body).hexdigest()
     evidence = root / "reports/_evidence" / day / revision
     verification = json.loads(read_file(evidence / "report-verification.json"))
-    original_digest = source_digest(root, day, revision, verification, body)
+    original_digest = source_digest(
+        root, day, revision, verification, body, release=release,
+    )
     if (
         verification.get("report_date") != day
         or verification.get("revision") != revision
         or verification.get("status") != "reader_verified"
-        or verification.get("source", {}).get("commit") != PIN
+        or verification.get("source", {}).get("commit") != release
         or verification.get("report_sha256") != original_digest
         or any(
             verification.get("checks", {}).get(k) is not True
@@ -113,16 +116,18 @@ def verified_report(root, day, revision):
             read_file(evidence / filename)
         ).hexdigest() != verification.get(field):
             raise ValueError("evidence hash mismatch")
-    display_digest(root, day, revision, verification, body)
+    display_digest(root, day, revision, verification, body, release=release)
     return report, digest
 
 
-def latest_report(root, day):
+def latest_revision_name(root, day):
+    if date.fromisoformat(day).isoformat() != day:
+        raise ValueError("invalid report date")
     evidence = root / "reports/_evidence" / day
     revisions = [
         p.name
         for p in evidence.iterdir()
-        if __import__("re").fullmatch(r"v[0-9]{2,}", p.name)
+        if re.fullmatch(r"v[0-9]{2,}", p.name)
     ]
     if not revisions:
         raise ValueError("no verified revision")
@@ -132,7 +137,12 @@ def latest_report(root, day):
         current = json.loads(read_file(pointer))
         if current.get("report_date") != day or current.get("revision") != revision:
             raise ValueError("latest revision pointer not current")
-    report, digest = verified_report(root, day, revision)
+    return revision
+
+
+def latest_report(root, day, *, release=None):
+    revision = latest_revision_name(root, day)
+    report, digest = verified_report(root, day, revision, release=release)
     return report, digest, revision
 
 
@@ -156,6 +166,10 @@ def delivery_number(day, name):
     if not match:
         raise ValueError("invalid host delivery basename")
     return int(match[1] or "1")
+
+
+def native_launch_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
 
 
 def delivery_history(home, day, launch, identity):
@@ -184,10 +198,18 @@ def delivery_history(home, day, launch, identity):
         or not isinstance(history.get("entries"), list)
     ):
         raise SyncDenied("host delivery history scope changed")
+    prior = history.get("prior_launches", [])
+    if not isinstance(prior, list) or not all(native_launch_id(item) for item in prior):
+        raise ValueError("invalid host delivery launch history")
     names = set()
     for entry in history["entries"]:
         if not isinstance(entry, dict):
             raise ValueError("invalid host delivery entry")
+        if (
+            "launch" in entry and not native_launch_id(entry["launch"])
+            or prior and entry.get("launch") not in (launch, *prior)
+        ):
+            raise ValueError("invalid host delivery launch")
         name = entry.get("basename")
         delivery_number(day, name)
         if name in names or entry.get("origin") != "host Foundation":
@@ -380,6 +402,23 @@ def current_delivery(history, revision):
     )
 
 
+def delivery_release(folder, entry, *, active_release, active_launch=None):
+    if entry is None:
+        return active_release
+    same_release = entry["release"] == active_release
+    same_launch = (
+        active_launch is None or entry.get("launch", active_launch) == active_launch
+    )
+    if same_release and same_launch:
+        return active_release
+    if entry["status"] != "uploaded" or not target_matches(folder, entry):
+        raise SyncDenied(
+            "interrupted older-release or superseded-launch delivery requires "
+            "active-release revision or reconciliation"
+        )
+    return entry["release"]
+
+
 def reserve_delivery(home, folder, history, binding):
     entries = history["entries"]
     revision = int(binding["revision"][1:])
@@ -421,6 +460,9 @@ def reserve_delivery(home, folder, history, binding):
         else:
             raise SyncDenied("formal report destination is already occupied")
     entry = dict(binding, basename=name, origin="host Foundation", status="reserved")
+    # Preserve the older non-native host recovery route without a native label.
+    if native_launch_id(history["launch"]):
+        entry["launch"] = history["launch"]
     history["entries"].append(entry)
     save_history(home, history)
     return entry
@@ -442,6 +484,7 @@ class VersionedCopy:
         history,
         expected,
         invalidate_receipt,
+        allow_publish=True,
     ):
         self.source, self.dest = source, folder / entry["basename"]
         self.authorize, self.uploaded = authorize, uploaded
@@ -449,6 +492,7 @@ class VersionedCopy:
         self.invalidate_receipt = invalidate_receipt
         self.entry, self.remember = entry, remember
         self.stage, self.history = staging_path, history
+        self.allow_publish = allow_publish
 
     def clear_stage(self, fd):
         """Remove only the recorded private inode; never scan the shared folder."""
@@ -640,6 +684,19 @@ class VersionedCopy:
         body = read_file(self.source)
         if hashlib.sha256(body).hexdigest() != self.expected:
             raise ValueError("report changed after verification")
+        if self.allow_publish:
+            self.copy_current_delivery(body)
+        elif self.expected != self.entry["sha256"]:
+            raise SyncDenied("retained report delivery bytes changed")
+        if (
+            not target_matches(self.dest.parent, self.entry)
+            or read_file(self.source) != body
+            or not self.authorize()
+        ):
+            raise SyncDenied("host destination identity/bytes changed")
+        return self.expected
+
+    def copy_current_delivery(self, body):
         with directory(self.dest.parent) as fd, directory(self.stage.parent) as private:
             owner = os.fstat(private)
             if (
@@ -664,13 +721,6 @@ class VersionedCopy:
                     if self.entry["status"] != "reserved":
                         raise SyncDenied("published host file is missing") from None
                     self.publish(fd, private, body, refresh=False)
-        if (
-            not target_matches(self.dest.parent, self.entry)
-            or read_file(self.source) != body
-            or not self.authorize()
-        ):
-            raise SyncDenied("host destination identity/bytes changed")
-        return self.expected
 
     def upload(self, digest):
         return (
@@ -698,10 +748,16 @@ def receipt_destination(home, day, launch, receipt):
 
     if not sync_allowed(identity, None, day, launch):
         raise SyncDenied("fresh folder permission denied")
-    _, digest, latest = latest_report(root, day)
+    history = delivery_history(home, day, launch, identity)
+    revision = latest_revision_name(root, day)
+    entry = current_delivery(history, revision)
+    expected_release = delivery_release(
+        folder, entry, active_release=PIN, active_launch=launch,
+    )
+    _, digest, latest = latest_report(root, day, release=expected_release)
     if (
         receipt.get("day") != day
-        or receipt.get("launch") != launch
+        or latest != revision
         or receipt.get("uploaded") is not True
         or receipt.get("bytes_verified") is not True
         or receipt.get("source") != "host Foundation"
@@ -712,17 +768,16 @@ def receipt_destination(home, day, launch, receipt):
         raise SyncDenied("current host delivery receipt mismatch")
     if "basename" not in receipt:
         raise SyncDenied("legacy receipt has no original target file identity")
-    history = delivery_history(home, day, launch, identity)
     name = receipt["basename"]
     delivery_number(day, name)
-    entry = current_delivery(history, latest)
     if (
         entry is None
         or entry["basename"] != name
         or entry["status"] != "uploaded"
         or entry["sha256"] != digest
         or entry["source_sha256"] != receipt.get("source_sha256")
-        or entry["release"] != receipt.get("release")
+        or not entry["release"] == expected_release == receipt.get("release")
+        or receipt.get("launch") != entry.get("launch", launch)
         or receipt.get("path") != str(folder / name)
         or not target_matches(folder, entry)
         or read_json(state / f"{day}.upload.json") != receipt
@@ -777,23 +832,38 @@ def sync_report(home, day, revision, proof, launch):
         status="pending",
     )
     try:
-        _, digest, latest = latest_report(root, day)
+        selected = latest_revision_name(root, day)
+        entry = current_delivery(history, selected)
+        expected_release = delivery_release(
+            folder, entry, active_release=PIN, active_launch=launch,
+        )
+        _, digest, latest = latest_report(root, day, release=expected_release)
     except (OSError, ValueError, KeyError, TypeError):
+        return pending
+    if selected != latest:
         return pending
     if revision != latest:
         raise ValueError("requested revision is stale")
+    entry_launch = (entry or {}).get("launch", launch)
+    stamp = receipt.get("timestamp", 0)
+    verified_at = (
+        receipt.get("verified_at", stamp)
+        if expected_release != PIN or entry_launch != launch else stamp
+    )
     if (
         receipt.get("day") != day
-        or receipt.get("launch") != launch
+        or receipt.get("launch") != entry_launch
         or receipt.get("revision") != latest
         or receipt.get("sha256") != digest
         or receipt.get("uploaded") is not True
-        or not 0 <= time.time() - receipt.get("timestamp", 0) <= 300
+        or type(stamp) not in (int, float)
+        or type(verified_at) not in (int, float)
+        or not stamp <= verified_at
+        or not 0 <= time.time() - verified_at <= 300
     ):
         return pending
     name = receipt.get("basename")
     delivery_number(day, name)
-    entry = current_delivery(history, latest)
     if entry is None or entry["basename"] != name:
         raise SyncDenied("unrecognized current host delivery")
     info = json.loads(
@@ -805,7 +875,7 @@ def sync_report(home, day, revision, proof, launch):
         entry["status"] != "uploaded"
         or entry["sha256"] != digest
         or entry["revision"] != latest
-        or entry["release"] != PIN
+        or not entry["release"] == expected_release == info["source"]["commit"]
         or entry["source_sha256"] != info["report_sha256"]
         or receipt.get("source_sha256") != entry["source_sha256"]
         or receipt.get("release") != entry["release"]

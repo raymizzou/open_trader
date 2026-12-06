@@ -3,7 +3,9 @@
 import argparse
 import fcntl
 import json
+import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -19,10 +21,13 @@ from daily_support import SyncDenied, retry_sync, sync_allowed
 from daily_sync import (
     PIN,
     VersionedCopy,
+    current_delivery,
     delivery_history,
+    delivery_release,
     directory,
     folder_identity,
     latest_report,
+    latest_revision_name,
     metadata,
     previous_delivery,
     read_file,
@@ -52,7 +57,7 @@ def report_day_edition(verification, day):
         return False
 
 
-def handoff_phase(home, root, owner, verification, at):
+def handoff_phase(home, root, owner, verification, at, *, frozen=None):
     """Classify verified facts separately from the current notification window."""
     from trend_v3.paper_authority import latest_report as paper_report
     from trend_v3.paper_evidence import instant
@@ -76,7 +81,7 @@ def handoff_phase(home, root, owner, verification, at):
         or not start <= at < midnight.replace(hour=16)
     ):
         return None
-    report, selected, info = paper_report(root, day, PIN)
+    report, selected, info = paper_report(root, day, PIN) if frozen is None else frozen
     evidence = root / "reports/_evidence"
     rows = retained_bridge(report, selected, info, evidence, for_paper=True)
     has_opening = rows is not None and any(
@@ -100,7 +105,87 @@ def handoff_phase(home, root, owner, verification, at):
     return None
 
 
+def original_confirmation(path, folder, entry, day, launch, stamp):
+    try:
+        prior = json.loads(read_file(path))
+    except (OSError, ValueError):
+        return 0
+    if (
+        not isinstance(prior, dict)
+        or prior.get("day") != day
+        or prior.get("launch") != launch
+        or prior.get("uploaded") is not True
+        or prior.get("source") != "host Foundation"
+        or prior.get("path") != str(folder / entry["basename"])
+        or any(prior.get(key) != entry[key] for key in (
+            "basename", "release", "revision", "source_sha256", "sha256",
+        ))
+    ):
+        return 0
+    basename = re.escape(day) + r"(?:-v(?:[2-9]|[1-9][0-9]+))?\.html"
+    if not re.fullmatch(basename, prior["basename"]):
+        return 0
+    published = prior.get("timestamp")
+    if not (type(published) in (int, float) and 0 <= published <= stamp
+            and math.isfinite(published)):
+        return 0
+    confirmed = entry.get("confirmed_at")
+    if type(confirmed) in (int, float) and 0 <= confirmed <= stamp and math.isfinite(
+        confirmed,
+    ):
+        return min(published, confirmed)
+    return published
+
+
+def record_corrupt_plan_block(home, root, day, launch, folder, entry, authorize, now):
+    from trend_v3.paper_authority import latest_report as frozen_report
+    from trend_v3.paper_authority import scheduled_launch
+    from trend_v3.paper_store import handoff_plan_conflict
+
+    if entry is None or entry["status"] != "uploaded" or not authorize():
+        return
+    owner = scheduled_launch(home, root, day)
+    if owner["launch"] != launch:
+        return
+    frozen = frozen_report(root, day, PIN, source_only=True)
+    _, _, verification = frozen
+    if (
+        entry["revision"] != verification["revision"]
+        or entry["source_sha256"] != verification["report_sha256"]
+        or any(entry[field] != verification[field] for field in (
+            "projection_sha256", "selection_sha256", "fees_sha256",
+        ))
+    ):
+        return
+    stamp = time.time() if now is None else now
+    at = datetime.fromtimestamp(stamp, TAIPEI)
+    phase = handoff_phase(home, root, owner, verification, at, frozen=frozen)
+    if phase is None:
+        return
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    scope = {"date": day, "owner": owner["tab"], "id": owner.get("session")}
+    # This binding may revoke the displayed handoff. It cannot authorize a wake
+    # if the corrupt plan has since been repaired.
+    def authorize_block():
+        return (
+            authorize()
+            and handoff_plan_conflict(database, scope) == "corrupt_paper_plan"
+        )
+
+    check_handoff(
+        home, root, owner,
+        entry | {"day": day, "launch": launch, "uploaded": True,
+                 "path": str(folder / entry["basename"])},
+        verification,
+        authorize_block,
+        wake=False, phase=phase, clock=lambda: stamp,
+    )
+
+
 def host_sync_once(home, day, launch, now=None, *, manual_only=False):
+    from trend_v3.paper_authority import read_json
+    from trend_v3.paper_store import handoff_plan_conflict
+
     # Validate date before constructing any path.
     if datetime.fromisoformat(day).date().isoformat() != day:
         raise ValueError("invalid date")
@@ -109,6 +194,12 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / f"{day}.sync.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            record = read_json(state / f"{day}.launch.json")
+        except FileNotFoundError:
+            record = None
+        if record is not None and record.get("launch") != launch:
+            raise SyncDenied("stale host launch caller")
         retain_legacy_receipt(home, day, launch)
         try:
             if not (root / "reports" / f"{day}.html").is_file():
@@ -119,11 +210,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 raise SyncDenied("fresh host share identity/permission denied")
             keys = ("path", "device", "inode", "owner", "role")
             pinned = state / f"{day}.share.json"
-            launch_path = state / f"{day}.launch.json"
-            anchor = None
-            if launch_path.exists():
-                record = json.loads(read_file(launch_path))
-                anchor = record.get("cloud_identity")
+            anchor = (record or {}).get("cloud_identity")
             if pinned.exists():
                 anchor = json.loads(read_file(pinned))
             if anchor and any(identity.get(k) != anchor.get(k) for k in keys):
@@ -136,8 +223,59 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 datetime.fromtimestamp(now, TAIPEI)
                 if manual_only and now is not None else None
             )
-            manifest = refresh_display(root, day, at)
-            source, digest, revision = latest_report(root, day)
+            rev_name = latest_revision_name(root, day)
+            existing = current_delivery(history, rev_name)
+            expected_release = delivery_release(
+                folder, existing, active_release=PIN, active_launch=launch,
+            )
+            entry_launch = existing.get("launch", launch) if existing else launch
+            is_current = expected_release == PIN and entry_launch == launch
+            manifest = None
+            corrupt_plan = False
+            if is_current:
+                try:
+                    manifest = refresh_display(root, day, at)
+                except (KeyError, TypeError, ValueError):
+                    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+                    scope = {
+                        "date": day, "owner": (record or {}).get("tab"),
+                        "id": (record or {}).get("session"),
+                    }
+                    if handoff_plan_conflict(database, scope) != "corrupt_paper_plan":
+                        raise
+                    corrupt_plan = True
+                    # Only the independently verified reader can be published.
+                    # The handoff records the corrupt plan without waking execution.
+            try:
+                source, digest, revision = latest_report(
+                    root, day, release=expected_release,
+                )
+            except (KeyError, TypeError, ValueError):
+                if corrupt_plan and not manual_only:
+                    def same_published_target():
+                        current = folder_identity(folder)
+                        return (
+                            sync_allowed(current, None, day, launch)
+                            and all(current.get(k) == identity[k] for k in keys)
+                            and existing is not None
+                            and target_matches(folder, existing)
+                        )
+
+                    try:
+                        record_corrupt_plan_block(
+                            home, root, day, launch, folder, existing,
+                            same_published_target, now,
+                        )
+                    except (
+                        OSError, ValueError, KeyError, TypeError, sqlite3.Error,
+                        subprocess.SubprocessError,
+                    ):
+                        pass
+                raise
+            if revision != rev_name:
+                raise SyncDenied("report revision changed during verification")
+            if not is_current and digest != existing["sha256"]:
+                raise SyncDenied("retained report delivery bytes changed")
 
             def authorize():
                 current = folder_identity(folder)
@@ -147,7 +285,8 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                         current.get(k) == identity[k]
                         for k in ("path", "device", "inode", "owner", "role")
                     )
-                    and latest_report(root, day)[1:] == (digest, revision)
+                    and latest_report(root, day, release=expected_release)[1:]
+                    == (digest, revision)
                 )
 
             def uploaded(path):
@@ -169,7 +308,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             )
             binding = dict(
                 revision=revision,
-                release=PIN,
+                release=expected_release,
                 source_sha256=verification["report_sha256"],
                 sha256=digest,
             )
@@ -201,53 +340,68 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     history=history,
                     expected=digest,
                     invalidate_receipt=invalidate_receipt,
+                    allow_publish=is_current,
                 ),
                 sleep=time.sleep,
             )
             if not authorize() or not target_matches(folder, entry):
                 raise SyncDenied("report/share/destination changed after upload check")
+            stamp = time.time() if now is None else now
+            upload_path = state / f"{day}.upload.json"
             if result["uploaded"]:
                 entry["status"] = "uploaded"
                 history["last_confirmed"] = entry["basename"]
-                entry["confirmed_at"] = time.time() if now is None else now
+                if is_current:
+                    entry["confirmed_at"] = stamp
             elif entry["status"] != "uploaded":
                 entry["status"] = "pending"
-            entry["timestamp"] = time.time() if now is None else now
+            if is_current:
+                entry["timestamp"] = stamp
+                receipt_stamp = stamp
+            else:
+                receipt_stamp = original_confirmation(
+                    upload_path, folder, entry, day, entry_launch, stamp,
+                )
+                entry["verified_at"] = result["verified_at"] = stamp
             save_history(home, history)
             result.update(
-                release=PIN,
+                release=expected_release,
                 basename=entry["basename"],
                 path=str(folder / entry["basename"]),
                 last_confirmed_path=previous_delivery(folder, history),
                 source_sha256=verification["report_sha256"],
                 day=day,
-                launch=launch,
+                launch=entry_launch,
                 revision=revision,
                 identity=identity,
-                timestamp=time.time() if now is None else now,
+                timestamp=receipt_stamp,
                 source="host Foundation",
                 other_device_receipt="UNVERIFIED",
             )
-            atomic_json(state / f"{day}.upload.json", result)
+            atomic_json(upload_path, result)
             atomic_json(
                 state / f"{day}.host-status.json",
                 dict(
                     status="uploaded" if result["uploaded"] else "pending",
                     day=day,
                     launch=launch,
-                    timestamp=result["timestamp"],
+                    timestamp=stamp,
                 ),
             )
             if result["uploaded"]:
-                try:
-                    acknowledge_manual_display(
-                        root, day, revision, digest, entry["basename"], manifest,
-                    )
-                except (OSError, ValueError, sqlite3.Error):
-                    # Keep the independently verified report upload. Pending
-                    # manual acknowledgements are retried from the same edition.
-                    result["manual_delivery"] = "pending"
-            if result["uploaded"] and not manual_only:
+                if manifest is None or (
+                    manifest.get("revision"), manifest.get("display_sha256")
+                ) != (revision, digest):
+                    if manual_only:
+                        result["manual_delivery"] = "pending"
+                else:
+                    try:
+                        acknowledge_manual_display(
+                            root, day, revision, digest, entry["basename"], manifest,
+                        )
+                    except (OSError, ValueError, sqlite3.Error):
+                        result["manual_delivery"] = "pending"
+            if result["uploaded"] and not manual_only and is_current:
                 try:
                     from trend_v3.paper_authority import scheduled_launch
 
@@ -325,7 +479,8 @@ def companion(home, day, launch, window=86400, interval=60):
                 pass
             # Copy the last terminal update before stopping after midnight.
             # The original report identity and launch remain fixed.
-            if not continuing(root, day, datetime.now(TAIPEI)):
+            release = companion_release(home, root, day, launch)
+            if not continuing(root, day, datetime.now(TAIPEI), release=release):
                 break
             atomic_json(
                 state / f"{day}.companion.json",
@@ -344,6 +499,23 @@ def companion(home, day, launch, window=86400, interval=60):
             dict(day=day, launch=launch, status="stopped", timestamp=time.time()),
         )
     return "stopped"
+
+
+def companion_release(home, root, day, launch):
+    from trend_v3.paper_authority import HEX_SHA, read_json
+
+    try:
+        revision = latest_revision_name(root, day)
+        history = read_json(
+            home / ".config/trend-animals/daily-state" / f"{day}.deliveries.json"
+        )
+        if (history["day"], history["launch"]) == (day, launch):
+            entry = current_delivery(history, revision)
+            if entry is not None and HEX_SHA.fullmatch(entry["release"]):
+                return entry["release"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return PIN
 
 
 def ensure_companion(home, day, launch):

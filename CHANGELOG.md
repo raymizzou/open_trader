@@ -4,6 +4,13 @@
 
 # Changelog
 
+## 2026-12-06 — Trend V3 日内升级安全换 tab、旧版保留核验与交接退避上限（#603 / #569）
+
+- 新增宿主显式入口 `run-daily.py --replace-tab [--day YYYY-MM-DD]`，用于同日升级后安全重开当前台北报告日原 tab：先以只读体检核对原 tab 空闲、无子进程、无保护标记、无活跃 `scheduled-danger` 锁、无 `unknown` 交接，且当日模拟盘库严格为空计划（`lines=[]`）并无任何审批、回复、决策或委托记录；随后按「旧 tab 改名 → 归档 `.attempted` 并开新 tab → 交接 `launch.json`（含 `prior_launches`）与 `deliveries.json` → 确认空间多于一个 tab 后关闭旧 tab」顺序执行，保护单 tab 空间并支持同小时内继续观察母榜。
+- 模拟盘计划库保持原有表结构不变，仅在 `paper_cli plan` 核实宿主 `prior_launches` 血缘且当日无可执行行及交易痕迹时允许新 tab 推进 `current_plan`（保留历史空计划行）；未授权异会话或存在可执行行、审批、在途及 `unknown` 委托时一律失败关闭，并将归属冲突原因纳入公开错误提示。
+- 主机同步（`daily_host.py`、`daily_sync.py`、`daily_paper.py`）对已登记于 `deliveries.json` 的旧版交付继续按其原记录 `release` 与 `launch` 核验并保持原文件字节不动、不向新 tab 发送旧版唤醒；新版正式重跑仍强制匹配当前 `PIN` 并写入下一版本号路径（`-v2.html`），后续持仓刷新仅更新最新版。
+- `daily_handoff.py` 持久化已送达与未送达重试计数，执行阶段已送达未展示按 120 秒、300 秒退避且上限 3 次，`not_sent` 按 120、300、600 秒退避且上限 4 次，识别到不可接管的计划归属冲突时直接阻断；阻断后在原 tab 空闲时发送一次性普通中文提醒（不含执行指令、不授予下单权限），`unknown` 发送结果继续永不重放。此为源码和主机候选，尚未安装或切换定时发布。
+
 ## 2026-12-06 — 统一 Mini Neon Main 默认启动为方式 1
 
 - 同步仓库内三角色工作流文档（`AGENTS.md`、`docs/operations/agent-verification.md`、`services/trend_v3/AGENTS.md`）：Mini 启动 Neon Main（AGY）改为默认使用 `agy --dangerously-skip-permissions`（不传 `--agent mini-main`，避免 AGY CLI 丢失 shell/写工具），并在任务启动时显式读取 `/Users/ray/.gemini/config/agents/mini-main/agent.md`、`/Users/ray/.codex/AGENTS.md` 与当前 checkout 的 `AGENTS.md`。本变更仅限文档，不涉及业务代码、CI 或主机部署。
