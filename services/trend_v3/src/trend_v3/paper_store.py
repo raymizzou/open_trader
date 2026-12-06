@@ -1,10 +1,12 @@
 """Private durable paper plans, replies, and submission attempts."""
 
+import fcntl
 import json
 import os
 import sqlite3
 import stat
 from contextlib import closing, contextmanager
+from datetime import date
 from hashlib import sha256
 from pathlib import Path
 
@@ -76,6 +78,32 @@ def has_danger_authorizations(store):
     ).fetchone() is not None
 
 
+@contextmanager
+def day_owner_lock(root, report_day, *, exclusive=False):
+    """Keep scheduled paper writes and tab ownership transfers mutually exclusive."""
+    if date.fromisoformat(report_day).isoformat() != report_day:
+        raise ValueError("invalid report date")
+    directory = root / "reports/_evidence/.paper-entry"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require_private_dir(directory)
+    path = directory / f"day-owner-{report_day}.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_nlink != 1 or info.st_mode & 0o077
+        ):
+            raise PermissionError("daily owner lock must be owned and private")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB if exclusive else fcntl.LOCK_SH)
+        current = path.lstat()
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise PermissionError("daily owner lock identity changed")
+        yield
+    finally:
+        os.close(fd)
+
+
 
 @contextmanager
 def readonly_store(path):
@@ -98,6 +126,39 @@ def readonly_store(path):
         database.close()
 
 
+def orphaned_paper_record(store, tables, report_day):
+    if "current_plan" in tables:
+        missing = (
+            "AND NOT EXISTS (SELECT 1 FROM plans WHERE plans.id = current_plan.id "
+            "AND plans.report_day = current_plan.report_day)"
+            if "plans" in tables else ""
+        )
+        if store.execute(
+            f"SELECT 1 FROM current_plan WHERE report_day = ? {missing} LIMIT 1",
+            (report_day,),
+        ).fetchone():
+            return "corrupt_paper_plan"
+    for table, column, parent, target in (
+        ("attempts", "plan", "plans", "id"),
+        ("approvals", "plan", "plans", "id"),
+        ("replies", "plan", "plans", "id"),
+        ("decisions", "plan", "plans", "id"),
+        ("danger_authorizations", "token", "attempts", "token"),
+        ("retries", "token", "attempts", "token"),
+        ("attempt_dispatches", "token", "attempts", "token"),
+    ):
+        if table not in tables:
+            continue
+        missing = (
+            f"WHERE NOT EXISTS (SELECT 1 FROM {parent} "
+            f"WHERE {parent}.{target} = {table}.{column})"
+            if parent in tables else ""
+        )
+        if store.execute(f"SELECT 1 FROM {table} {missing} LIMIT 1").fetchone():
+            return "dangling_paper_execution_record"
+    return None
+
+
 def day_replacement_blocker(source, report_day):
     """Reject replacement when any saved plan for the day has trading state."""
     from .paper_entry import plan_identity_matches
@@ -110,6 +171,8 @@ def day_replacement_blocker(source, report_day):
             "SELECT name FROM sqlite_schema WHERE type='table'"
         )
     }
+    if blocker := orphaned_paper_record(source, tables, report_day):
+        return blocker
     if "plans" not in tables:
         return None
     actionable = False
@@ -143,8 +206,6 @@ def day_replacement_blocker(source, report_day):
             continue
         if table in ("danger_authorizations", "retries", "attempt_dispatches"):
             if "attempts" not in tables:
-                if source.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
-                    return reason
                 continue
             relation = f"{table} JOIN attempts ON {table}.token = attempts.token"
             plan_ref = "attempts.plan"

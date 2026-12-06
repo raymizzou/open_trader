@@ -51,6 +51,9 @@ BLOCKED_REMINDERS = {
     "plan_owner_conflict": (
         "当前日报的模拟盘计划仍归属其他会话。请人工核对计划归属后再处理交接。"
     ),
+    "corrupt_paper_plan": (
+        "当前日报的模拟盘计划记录无法核验。请人工核对计划后再处理交接。"
+    ),
 }
 
 
@@ -223,6 +226,7 @@ def verified_send(record, binding, session, phase):
             "blocked_reason" in record and record["blocked_reason"] not in (
                 "undisplayed_after_max_attempts", "send_unavailable_after_max_attempts",
                 "plan_owner_conflict",
+                "corrupt_paper_plan",
             )
         )
         or (
@@ -235,7 +239,9 @@ def verified_send(record, binding, session, phase):
         return {}
     if (
         record.get("status") == "blocked"
-        and record.get("blocked_reason") == "plan_owner_conflict"
+        and record.get("blocked_reason") in (
+            "plan_owner_conflict", "corrupt_paper_plan",
+        )
         and record["request_outcome"] == "not_sent"
         and "requested_at" not in record
     ):
@@ -464,7 +470,11 @@ def check_handoff(
             for item in launch.get("prior_launches", ())
         )
         database = root / "reports/_evidence/.paper-entry/state.sqlite3"
-        plan, created = handoff_plan(database, scope, verification)
+        plan_conflict = handoff_plan_conflict(database, scope)
+        plan, created = (
+            (None, None) if plan_conflict == "corrupt_paper_plan"
+            else handoff_plan(database, scope, verification)
+        )
         if plan is not None and created is not None:
             display_from = created
             if phase == "execution":
@@ -513,14 +523,21 @@ def check_handoff(
         verified_previous = verified_send(previous, binding, session, phase)
         if outcome == "unknown" or (outcome is not None and not verified_previous):
             return
-        conflict = not blocked and handoff_plan_conflict(database, scope) is not None
+        conflict = not blocked and plan_conflict is not None
         idle = info["status"]["state"] in ("idle", "done")
         retry_unsent = outcome == "not_sent" and verified_previous
-        if not conflict and (
-            (
-                not blocked and not wake and not previous.get("needs_notice")
-                and not retry_unsent
+        counts = send_counts(previous)
+        cap_exhausted = not blocked and (
+            (outcome == "sent" and phase == "execution"
+             and counts["sent_attempts"] >= MAX_SENT_ATTEMPTS)
+            or (
+                outcome == "not_sent"
+                and counts["unsent_attempts"] >= MAX_UNSENT_ATTEMPTS
             )
+        )
+        may_wake = wake or previous.get("needs_notice") or retry_unsent
+        if not conflict and (
+            (not blocked and not may_wake and not cap_exhausted)
             # Adopting a confirmed send is itself the recovery action for this scan.
             or (reconciled and not blocked and outcome == "sent")
             or (not blocked and phase == "planning" and outcome == "sent")
@@ -585,10 +602,13 @@ def check_handoff(
                 save_handoff_record(path, journal_path, saved, send_key, record)
 
             if conflict:
-                counts = send_counts(previous)
+                reason = (
+                    "corrupt_paper_plan" if plan_conflict == "corrupt_paper_plan"
+                    else "plan_owner_conflict"
+                )
                 previous = previous | binding | counts | {
                     "phase": phase, "session": session, "request_outcome": "not_sent",
-                    "status": "blocked", "blocked_reason": "plan_owner_conflict",
+                    "status": "blocked", "blocked_reason": reason,
                     "blocked_at": send_at, "alert_requested_at": None,
                     "alert_outcome": "pending",
                 }
@@ -598,7 +618,6 @@ def check_handoff(
                 if idle:
                     alert_blocked(home, launch["terminal"], previous, send_at, save)
                 return
-            counts = send_counts(previous)
             retry, reason = retry_policy(previous, counts, send_at)
             if reason is not None:
                 notice = previous | counts | {
@@ -611,7 +630,7 @@ def check_handoff(
                 save(notice)
                 alert_blocked(home, launch["terminal"], notice, send_at, save)
                 return
-            if not retry:
+            if not retry or not may_wake:
                 return
             send = binding | {
                 "phase": phase, "session": session,

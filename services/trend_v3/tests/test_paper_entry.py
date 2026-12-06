@@ -10818,11 +10818,14 @@ def test_intraday_upgrade_verifies_v1_and_formal_rerun_publishes_v2(
     assert {path.name for path in boundary.cloud.iterdir()} == {v1.name, v2.name}
 
 
-@pytest.mark.parametrize("outcome", ["sent", "not_sent", "unknown"])
+@pytest.mark.parametrize("outcome", ["sent", "not_sent", "unknown", "holdings_refresh"])
 def test_handoff_backoff_cap_and_one_time_blocked_reminder(
     tmp_path, monkeypatch, capsys, delivery_host, outcome,
 ):
     home = tmp_path.resolve()
+    holdings_refresh = outcome == "holdings_refresh"
+    if holdings_refresh:
+        outcome = "sent"
     host = delivery_host
     root, live, boundary = versioned_setup(home, host, monkeypatch)
     state = home / ".config/trend-animals/daily-state"
@@ -10859,6 +10862,11 @@ def test_handoff_backoff_cap_and_one_time_blocked_reminder(
 
     if outcome == "sent":
         assert attempts == [0, 120, 420]
+        if holdings_refresh:
+            history = state / f"{DAY}.deliveries.json"
+            ledger = json.loads(history.read_bytes())
+            ledger["entries"][0]["holdings_refreshed"] = True
+            private_input(state, history.name, ledger)
         assert scan(540, busy=True)["status"] == "requested"
         assert len(boundary.wakes) == 3
         notice = scan(540)
@@ -10921,7 +10929,7 @@ def test_handoff_backoff_cap_and_one_time_blocked_reminder(
         assert attempts == [0] and boundary.wakes == []
 
 
-@pytest.mark.parametrize("prior_owner", [False, True])
+@pytest.mark.parametrize("prior_owner", [False, True, "corrupt"])
 def test_handoff_immediately_blocks_unrecoverable_plan_owner_conflict(
     tmp_path, monkeypatch, delivery_host, prior_owner,
 ):
@@ -10932,7 +10940,7 @@ def test_handoff_immediately_blocks_unrecoverable_plan_owner_conflict(
     root, _, boundary = versioned_setup(home, host, monkeypatch)
     state = home / ".config/trend-animals/daily-state"
     old_session = "00000000-0000-0000-0000-000000000003"
-    if prior_owner:
+    if prior_owner is True:
         launch_path = state / f"{DAY}.launch.json"
         launch = json.loads(launch_path.read_bytes())
         private_input(state, launch_path.name, launch | {
@@ -10949,10 +10957,11 @@ def test_handoff_immediately_blocks_unrecoverable_plan_owner_conflict(
         "lines": [{"item": "unapproved-item"}] if prior_owner else [],
     }
     plan.update(id="old-plan", content_hash=paper_entry.fingerprint(plan))
+    body = "{" if prior_owner == "corrupt" else paper_entry.encode(plan)
     with transaction(database) as store:
         store.execute(
             "INSERT INTO plans VALUES (?, ?, ?, ?)",
-            (plan["id"], DAY, paper_entry.encode(plan), PREOPEN.isoformat()),
+            (plan["id"], DAY, body, PREOPEN.isoformat()),
         )
         store.execute("INSERT INTO current_plan VALUES (?, ?)", (DAY, plan["id"]))
 
@@ -10962,7 +10971,8 @@ def test_handoff_immediately_blocks_unrecoverable_plan_owner_conflict(
     path = state / f"{DAY}.paper-handoff.json"
     blocked = json.loads(path.read_bytes())
     assert blocked["status"] == "blocked"
-    assert blocked["blocked_reason"] == "plan_owner_conflict"
+    reason = "corrupt_paper_plan" if prior_owner == "corrupt" else "plan_owner_conflict"
+    assert blocked["blocked_reason"] == reason
     assert blocked["request_outcome"] == "not_sent"
     assert blocked["sent_attempts"] == blocked["unsent_attempts"] == 0
     [reminder] = boundary.wakes
@@ -10981,3 +10991,189 @@ def test_handoff_immediately_blocks_unrecoverable_plan_owner_conflict(
         paper_cli.verify_host_handoff(
             home, scope, info, blocked["token"], fresh=True, execution=True,
         )
+
+
+def test_blocked_send_journal_revokes_previous_requested_handoff(
+    tmp_path, monkeypatch, delivery_host,
+):
+    home = tmp_path.resolve()
+    root, _, _ = versioned_setup(home, delivery_host, monkeypatch)
+    assert delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp(),
+    )["uploaded"]
+    state = home / ".config/trend-animals/daily-state"
+    notice_path = state / f"{DAY}.paper-handoff.json"
+    notice = json.loads(notice_path.read_bytes())
+    assert notice["status"] == "requested" and notice["request_outcome"] == "sent"
+    journal_path = state / f"{DAY}.paper-handoff-sends.json"
+    journal = json.loads(journal_path.read_bytes())
+    journal[f"{notice['token']}:execution"].update(status="blocked")
+    private_input(state, journal_path.name, journal)
+    info = json.loads((
+        root / "reports/_evidence" / DAY / "v02/report-verification.json"
+    ).read_bytes())
+    scope = {"date": DAY, "launch": NATIVE_LAUNCH, "id": NATIVE_SESSION}
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: PREOPEN)
+    with pytest.raises(ValueError, match="matching host planning notice"):
+        paper_cli.verify_host_handoff(
+            home, scope, info, notice["token"], fresh=True, execution=True,
+        )
+    assert json.loads(notice_path.read_bytes()) == notice
+
+
+def test_historical_upload_verification_does_not_renew_execution_authority(
+    tmp_path, monkeypatch, delivery_host,
+):
+    home = tmp_path.resolve()
+    root, _, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    stamp = PREOPEN.timestamp()
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp)
+    assert first["uploaded"] and len(boundary.wakes) == 1
+    state = home / ".config/trend-animals/daily-state"
+    upload = state / f"{DAY}.upload.json"
+    handoff = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())
+    scope = {"date": DAY, "launch": NATIVE_LAUNCH, "id": NATIVE_SESSION}
+    info = json.loads((
+        root / "reports/_evidence" / DAY / "v02/report-verification.json"
+    ).read_bytes())
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: PREOPEN + timedelta(seconds=600))
+    with pytest.raises(ValueError, match="matching host planning notice"):
+        paper_cli.verify_host_handoff(
+            home, scope, info, handoff["token"], fresh=True, execution=True,
+        )
+    sync = sys.modules["daily_sync"]
+    for module in (delivery_host, sync, sys.modules["daily_paper"]):
+        monkeypatch.setattr(module, "PIN", "9" * 40)
+    monkeypatch.setattr(sync.time, "time", lambda: stamp + 600)
+    historical_sync = delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, stamp + 600,
+    )
+    assert historical_sync["uploaded"]
+    assert sync.sync_report(home, DAY, "v02", None, NATIVE_LAUNCH)["uploaded"]
+    historical = json.loads(upload.read_bytes())
+    assert historical["timestamp"] == stamp
+    assert historical["verified_at"] == stamp + 600
+    with pytest.raises(ValueError, match="matching host planning notice"):
+        paper_cli.verify_host_handoff(
+            home, scope, info, handoff["token"], fresh=True, execution=True,
+        )
+    assert len(boundary.wakes) == 1
+
+
+def test_paper_cli_waits_for_ownership_transfer(tmp_path, monkeypatch, capsys):
+    import fcntl
+
+    home = tmp_path.resolve()
+    data, _ = report("ABC")
+    root, live, _ = daily_files(home, data)
+    directory = root / "reports/_evidence/.paper-entry"
+    directory.mkdir(mode=0o700)
+    lock = directory / f"day-owner-{DAY}.lock"
+    state = home / ".config/trend-animals/daily-state"
+    receipt = state / f"{DAY}.launch.json"
+    old = json.loads(receipt.read_bytes())
+    waiting = Event()
+    actual_flock = fcntl.flock
+    sdk = PlanningOpenD()
+
+    def record_wait(fd, operation):
+        if os.fstat(fd).st_ino == lock.stat().st_ino and operation == fcntl.LOCK_SH:
+            waiting.set()
+        return actual_flock(fd, operation)
+
+    with ThreadPoolExecutor(max_workers=1) as pool, lock.open("x") as held:
+        lock.chmod(0o600)
+        actual_flock(held, fcntl.LOCK_EX)
+        monkeypatch.setattr(fcntl, "flock", record_wait)
+        future = pool.submit(run_daily_plan, home, sdk, PREOPEN, live, monkeypatch)
+        try:
+            assert waiting.wait(2), "paper CLI did not wait on the held ownership lock"
+            assert not future.done()
+            private_input(state, receipt.name, old | {
+                "launch": "9" * 32, "session": "00000000-0000-0000-0000-000000000003",
+            })
+        finally:
+            actual_flock(held, fcntl.LOCK_UN)
+        with pytest.raises(SystemExit, match="2"):
+            future.result(timeout=5)
+    assert "scheduled launch receipt does not match" in capsys.readouterr().err
+    assert not (directory / "state.sqlite3").exists()
+    assert sdk.writes == []
+
+
+def test_upgrade_rejects_unpublished_older_release_reservation(
+    tmp_path, monkeypatch, delivery_host,
+):
+    home = tmp_path.resolve()
+    root, _, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    stamp = PREOPEN.timestamp()
+    assert delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp)["uploaded"]
+    original = boundary.cloud / f"{DAY}.html"
+    original_bytes = original.read_bytes()
+    _, info = versioned_edition(root, revision="v03")
+    sync = sys.modules["daily_sync"]
+    identity = sync.folder_identity(boundary.cloud)
+    history = sync.delivery_history(home, DAY, NATIVE_LAUNCH, identity)
+    entry = sync.reserve_delivery(home, boundary.cloud, history, {
+        "revision": "v03", "release": RELEASE, "sha256": info["report_sha256"],
+        "source_sha256": info["report_sha256"],
+        **{
+            key: info[key]
+            for key in ("projection_sha256", "selection_sha256", "fees_sha256")
+        },
+    })
+    assert entry["status"] == "reserved"
+    pending = boundary.cloud / f"{DAY}-v2.html"
+    assert not pending.exists()
+    for module in (delivery_host, sync, sys.modules["daily_paper"]):
+        monkeypatch.setattr(module, "PIN", "9" * 40)
+
+    with pytest.raises(ValueError, match="interrupted older-release delivery"):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 1)
+    assert not pending.exists()
+    assert original.read_bytes() == original_bytes
+
+
+def test_stale_host_sync_cannot_write_current_launch_state(
+    tmp_path, monkeypatch, delivery_host,
+):
+    home = tmp_path.resolve()
+    versioned_setup(home, delivery_host, monkeypatch)
+    state = home / ".config/trend-animals/daily-state"
+    launch_path = state / f"{DAY}.launch.json"
+    new_launch = "6" * 32
+    old = json.loads(launch_path.read_bytes())
+    private_input(state, launch_path.name, old | {"launch": new_launch})
+    upload = private_input(state, f"{DAY}.upload.json", {"launch": new_launch})
+    status = private_input(state, f"{DAY}.host-status.json", {"launch": new_launch})
+    before = {path: path.read_bytes() for path in (upload, status)}
+    with pytest.raises(ValueError, match="stale host launch caller"):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
+    assert not (state / f"{DAY}.deliveries.json").exists()
+    assert {path: path.read_bytes() for path in before} == before
+    result = delivery_host.host_sync_once(home, DAY, new_launch, PREOPEN.timestamp())
+    assert result["uploaded"] and result["launch"] == new_launch
+
+
+@pytest.mark.parametrize("entry_launch", [None, "8" * 32])
+def test_replaced_delivery_ledger_rejects_unbound_entries(
+    tmp_path, monkeypatch, delivery_host, entry_launch,
+):
+    home = tmp_path.resolve()
+    _, _, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    stamp = PREOPEN.timestamp()
+    assert delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp)["uploaded"]
+    path = home / ".config/trend-animals/daily-state" / f"{DAY}.deliveries.json"
+    ledger = json.loads(path.read_bytes())
+    ledger["prior_launches"] = ["7" * 32]
+    if entry_launch is None:
+        del ledger["entries"][0]["launch"]
+    else:
+        ledger["entries"][0]["launch"] = entry_launch
+    private_input(path.parent, path.name, ledger)
+
+    original = boundary.cloud / f"{DAY}.html"
+    before = original.read_bytes(), original.stat().st_ino
+    with pytest.raises(ValueError, match="invalid host delivery launch"):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 1)
+    assert (original.read_bytes(), original.stat().st_ino) == before

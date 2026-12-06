@@ -205,7 +205,10 @@ def delivery_history(home, day, launch, identity):
     for entry in history["entries"]:
         if not isinstance(entry, dict):
             raise ValueError("invalid host delivery entry")
-        if "launch" in entry and not native_launch_id(entry["launch"]):
+        if (
+            "launch" in entry and not native_launch_id(entry["launch"])
+            or prior and entry.get("launch") not in (launch, *prior)
+        ):
             raise ValueError("invalid host delivery launch")
         name = entry.get("basename")
         delivery_number(day, name)
@@ -397,6 +400,17 @@ def current_delivery(history, revision):
             delivery_number(history["day"], entry["basename"]),
         ),
     )
+
+
+def delivery_release(folder, entry, *, active_release):
+    if entry is None or entry["release"] == active_release:
+        return active_release
+    if entry["status"] != "uploaded" or not target_matches(folder, entry):
+        raise SyncDenied(
+            "interrupted older-release delivery requires active-release revision "
+            "or reconciliation"
+        )
+    return entry["release"]
 
 
 def reserve_delivery(home, folder, history, binding):
@@ -723,7 +737,7 @@ def receipt_destination(home, day, launch, receipt):
     history = delivery_history(home, day, launch, identity)
     revision = latest_revision_name(root, day)
     entry = current_delivery(history, revision)
-    expected_release = entry["release"] if entry is not None else PIN
+    expected_release = delivery_release(folder, entry, active_release=PIN)
     _, digest, latest = latest_report(root, day, release=expected_release)
     if (
         receipt.get("day") != day
@@ -804,7 +818,7 @@ def sync_report(home, day, revision, proof, launch):
     try:
         selected = latest_revision_name(root, day)
         entry = current_delivery(history, selected)
-        expected_release = entry["release"] if entry is not None else PIN
+        expected_release = delivery_release(folder, entry, active_release=PIN)
         _, digest, latest = latest_report(root, day, release=expected_release)
     except (OSError, ValueError, KeyError, TypeError):
         return pending
@@ -812,13 +826,22 @@ def sync_report(home, day, revision, proof, launch):
         return pending
     if revision != latest:
         raise ValueError("requested revision is stale")
+    entry_launch = (entry or {}).get("launch", launch)
+    stamp = receipt.get("timestamp", 0)
+    verified_at = (
+        receipt.get("verified_at", stamp)
+        if expected_release != PIN or entry_launch != launch else stamp
+    )
     if (
         receipt.get("day") != day
-        or receipt.get("launch") != (entry or {}).get("launch", launch)
+        or receipt.get("launch") != entry_launch
         or receipt.get("revision") != latest
         or receipt.get("sha256") != digest
         or receipt.get("uploaded") is not True
-        or not 0 <= time.time() - receipt.get("timestamp", 0) <= 300
+        or type(stamp) not in (int, float)
+        or type(verified_at) not in (int, float)
+        or not stamp <= verified_at
+        or not 0 <= time.time() - verified_at <= 300
     ):
         return pending
     name = receipt.get("basename")

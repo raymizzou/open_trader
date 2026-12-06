@@ -21,6 +21,7 @@ from daily_sync import (
     VersionedCopy,
     current_delivery,
     delivery_history,
+    delivery_release,
     directory,
     folder_identity,
     latest_report,
@@ -102,7 +103,32 @@ def handoff_phase(home, root, owner, verification, at):
     return None
 
 
+def original_confirmation(path, entry, day, launch, stamp):
+    confirmed = entry.get("confirmed_at")
+    if type(confirmed) in (int, float) and 0 <= confirmed <= stamp:
+        return confirmed
+    try:
+        prior = json.loads(read_file(path))
+    except (OSError, ValueError):
+        return 0
+    if isinstance(prior, dict) and (
+        prior.get("day") == day
+        and prior.get("launch") == launch
+        and prior.get("uploaded") is True
+        and all(prior.get(key) == entry[key] for key in (
+            "basename", "release", "revision", "source_sha256", "sha256",
+        ))
+    ):
+        confirmed = prior.get("timestamp")
+        if type(confirmed) in (int, float) and 0 <= confirmed <= stamp:
+            return confirmed
+    return 0
+
+
 def host_sync_once(home, day, launch, now=None, *, manual_only=False):
+    from trend_v3.paper_authority import read_json
+    from trend_v3.paper_store import handoff_plan_conflict
+
     # Validate date before constructing any path.
     if datetime.fromisoformat(day).date().isoformat() != day:
         raise ValueError("invalid date")
@@ -111,6 +137,12 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / f"{day}.sync.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            record = read_json(state / f"{day}.launch.json")
+        except FileNotFoundError:
+            record = None
+        if record is not None and record.get("launch") != launch:
+            raise SyncDenied("stale host launch caller")
         retain_legacy_receipt(home, day, launch)
         try:
             if not (root / "reports" / f"{day}.html").is_file():
@@ -121,11 +153,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 raise SyncDenied("fresh host share identity/permission denied")
             keys = ("path", "device", "inode", "owner", "role")
             pinned = state / f"{day}.share.json"
-            launch_path = state / f"{day}.launch.json"
-            anchor = None
-            if launch_path.exists():
-                record = json.loads(read_file(launch_path))
-                anchor = record.get("cloud_identity")
+            anchor = (record or {}).get("cloud_identity")
             if pinned.exists():
                 anchor = json.loads(read_file(pinned))
             if anchor and any(identity.get(k) != anchor.get(k) for k in keys):
@@ -140,10 +168,23 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             )
             rev_name = latest_revision_name(root, day)
             existing = current_delivery(history, rev_name)
-            expected_release = existing["release"] if existing is not None else PIN
+            expected_release = delivery_release(folder, existing, active_release=PIN)
             entry_launch = existing.get("launch", launch) if existing else launch
             is_current = expected_release == PIN and entry_launch == launch
-            manifest = refresh_display(root, day, at) if is_current else None
+            manifest = None
+            if is_current:
+                try:
+                    manifest = refresh_display(root, day, at)
+                except (KeyError, TypeError, ValueError):
+                    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+                    scope = {
+                        "date": day, "owner": (record or {}).get("tab"),
+                        "id": (record or {}).get("session"),
+                    }
+                    if handoff_plan_conflict(database, scope) != "corrupt_paper_plan":
+                        raise
+                    # Only the independently verified reader can be published.
+                    # The handoff records the corrupt plan without waking execution.
             source, digest, revision = latest_report(
                 root, day, release=expected_release,
             )
@@ -220,13 +261,23 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             )
             if not authorize() or not target_matches(folder, entry):
                 raise SyncDenied("report/share/destination changed after upload check")
+            stamp = time.time() if now is None else now
+            upload_path = state / f"{day}.upload.json"
             if result["uploaded"]:
                 entry["status"] = "uploaded"
                 history["last_confirmed"] = entry["basename"]
-                entry["confirmed_at"] = time.time() if now is None else now
+                if is_current:
+                    entry["confirmed_at"] = stamp
             elif entry["status"] != "uploaded":
                 entry["status"] = "pending"
-            entry["timestamp"] = time.time() if now is None else now
+            if is_current:
+                entry["timestamp"] = stamp
+                receipt_stamp = stamp
+            else:
+                receipt_stamp = original_confirmation(
+                    upload_path, entry, day, entry_launch, stamp,
+                )
+                entry["verified_at"] = result["verified_at"] = stamp
             save_history(home, history)
             result.update(
                 release=expected_release,
@@ -238,18 +289,18 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 launch=entry_launch,
                 revision=revision,
                 identity=identity,
-                timestamp=time.time() if now is None else now,
+                timestamp=receipt_stamp,
                 source="host Foundation",
                 other_device_receipt="UNVERIFIED",
             )
-            atomic_json(state / f"{day}.upload.json", result)
+            atomic_json(upload_path, result)
             atomic_json(
                 state / f"{day}.host-status.json",
                 dict(
                     status="uploaded" if result["uploaded"] else "pending",
                     day=day,
                     launch=launch,
-                    timestamp=result["timestamp"],
+                    timestamp=stamp,
                 ),
             )
             if result["uploaded"]:

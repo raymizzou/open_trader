@@ -39,10 +39,14 @@ def host(tmp_path, monkeypatch):
         tabs=tabs, launches=launches, events=events, status="done",
         focus="outside-tab", send_timeout=False, on_send=lambda: None,
         native_wakes=[], send_args=[], tab_mutations=[], process_rows=[],
-        terminal_labels={},
+        terminal_labels={}, foreground_names={}, on_lsof=lambda _: None,
+        on_close=lambda: None,
+        on_write=lambda _: None,
+        terminal_errors={},
     )
 
     def write_private(path, value):
+        actions.on_write(path)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.write_text(json.dumps(value))
         path.chmod(0o600)
@@ -107,9 +111,10 @@ def host(tmp_path, monkeypatch):
                     assert request["confirmed"] is True and len(tabs) >= 2
                     tab = next(tab for tab in tabs if tab["id"] == request["id"])
                     tabs.remove(tab)
+                    actions.on_close()
                     return subprocess.CompletedProcess(argv, 0, stdout=b"{}")
                 assert args[1] == "tab.new"
-                terminal = f"t{len(tabs) + 1}"
+                terminal = f"t{len(launches) + 1}"
                 tab_id = f"tab-{terminal}"
                 tabs.append(dict(
                     id=tab_id, name=request["name"],
@@ -120,7 +125,7 @@ def host(tmp_path, monkeypatch):
                     *request["argv"],
                 ]
                 events.append((terminal, request["argv"][-1]))
-                session = f"00000000-0000-0000-0000-{len(tabs):012d}"
+                session = f"00000000-0000-0000-0000-{len(launches):012d}"
                 target = home / f".codex/sessions/rollout-{session}.jsonl"
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("\n".join(json.dumps(value) for value in (
@@ -149,6 +154,9 @@ def host(tmp_path, monkeypatch):
                 )
             elif args[0] == "get":
                 terminal = args[1]
+                if terminal in actions.terminal_errors:
+                    code, error = actions.terminal_errors[terminal]
+                    raise subprocess.CalledProcessError(code, argv, stderr=error)
                 tab = next(
                     tab for tab in tabs if tab["terminals"][0]["terminal"] == terminal
                 )
@@ -160,7 +168,8 @@ def host(tmp_path, monkeypatch):
                         "herdr.tab": tab["id"], "herdr.space": SPACE,
                     } | actions.terminal_labels,
                     foreground={
-                        "name": "codex", "cwd": str(root), "pid": int(terminal[1:]),
+                        "name": actions.foreground_names.get(terminal, "codex"),
+                        "cwd": str(root), "pid": int(terminal[1:]),
                         "argv": launches[terminal][4:],
                     },
                 )
@@ -174,9 +183,13 @@ def host(tmp_path, monkeypatch):
                     raise subprocess.TimeoutExpired(argv, 8)
                 reply = {"started": True}
         else:
-            index = int(args[2]) - 1
+            session_path = next(
+                tab["session_path"] for tab in tabs
+                if tab["terminals"][0]["terminal"] == f"t{args[2]}"
+            )
+            actions.on_lsof(int(args[2]))
             return subprocess.CompletedProcess(
-                argv, 0, stdout=f"n{tabs[index]['session_path']}\n".encode(),
+                argv, 0, stdout=f"n{session_path}\n".encode(),
             )
         return subprocess.CompletedProcess(
             argv, 0, stdout=json.dumps(reply, default=str).encode(),
@@ -1076,6 +1089,8 @@ def test_replace_tab_preserves_single_tab_space_and_hands_over_state(host, repla
     ("unknown_attempt", "paper_attempts_exist"),
     ("danger_auth", "danger_authorizations_exist"),
     ("unknown_handoff", "handoff outcome is unknown"),
+    ("journal_request", "handoff outcome is unknown"),
+    ("journal_alert", "handoff outcome is unknown"),
     ("protected_tab", "tab is protected"),
     ("danger_lock_held", "scheduled danger exit is currently running"),
 ])
@@ -1097,6 +1112,20 @@ def test_replace_tab_fails_closed_on_active_or_trading_state(
             host.write_private(host.state / f"{replacement.day}.paper-handoff.json", {
                 "launch": replacement.launch["launch"], "request_outcome": "unknown",
             })
+        elif blocker in ("journal_request", "journal_alert"):
+            outcome = (
+                "request_outcome" if blocker == "journal_request" else "alert_outcome"
+            )
+            record = {"launch": replacement.launch["launch"], outcome: "unknown"}
+            host.write_private(
+                host.state / f"{replacement.day}.paper-handoff-sends.json",
+                {"token:execution": record},
+            )
+            if blocker == "journal_alert":
+                host.write_private(
+                    host.state / f"{replacement.day}.paper-handoff.json",
+                    {"launch": replacement.launch["launch"], "status": "pending"},
+                )
         elif blocker == "danger_lock_held":
             lock = locks.enter_context(
                 database.with_name("scheduled-danger-example.lock").open("w"),
@@ -1145,3 +1174,171 @@ def test_replace_tab_fails_closed_on_active_or_trading_state(
             )
         assert not host.actions.tab_mutations
         assert {path: path.read_bytes() for path in before} == before
+
+
+def test_replace_tab_rejects_replacement_shell(host, replacement, monkeypatch):
+    host.actions.foreground_names["t2"] = "zsh"
+    ticks = iter(range(30))
+    monkeypatch.setattr(host.launcher, "time", SimpleNamespace(
+        monotonic=lambda: next(ticks), sleep=lambda _: None,
+    ))
+    before = {
+        path: path.read_bytes()
+        for path in (replacement.launch_path, replacement.history_path)
+    }
+    with pytest.raises(host.launcher.DispatchError, match="replacement Codex session"):
+        host.launcher.replace_tab(host.home, host.root, replacement.day, replacement.at)
+    assert host.actions.tab_mutations == ["tab.rename", "tab.new"]
+    assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize("when", ["before_close", "after_close"])
+def test_replace_tab_reports_lost_replacement(host, replacement, when):
+    def remove_replacement():
+        host.actions.tabs[:] = [
+            tab for tab in host.actions.tabs if tab["id"] == replacement.launch["tab"]
+        ]
+
+    if when == "before_close":
+        def old_transcript(pid):
+            receipt = json.loads(replacement.launch_path.read_bytes())
+            if pid == 1 and receipt["launch"] != replacement.launch["launch"]:
+                remove_replacement()
+
+        host.actions.on_lsof = old_transcript
+        reason = "replacement tab disappeared before closing original"
+    else:
+        host.actions.on_close = remove_replacement
+        reason = "replacement tab could not be verified after closing original"
+    with pytest.raises(host.launcher.DispatchError, match=reason):
+        host.launcher.replace_tab(host.home, host.root, replacement.day, replacement.at)
+    assert host.actions.tab_mutations.count("tab.close") == int(when == "after_close")
+    if when == "before_close":
+        assert [tab["id"] for tab in host.actions.tabs] == [replacement.launch["tab"]]
+
+
+def test_replace_tab_recovers_interrupted_delivery_handover(host, replacement):
+    intent = host.state / f"{replacement.day}.replace-intent.json"
+
+    def interrupt_history(path):
+        if path == replacement.history_path:
+            raise OSError("interrupted history write")
+
+    host.actions.on_write = interrupt_history
+    with pytest.raises(host.launcher.DispatchError):
+        host.launcher.replace_tab(host.home, host.root, replacement.day, replacement.at)
+    new = json.loads(replacement.launch_path.read_bytes())
+    assert new["launch"] != replacement.launch["launch"]
+    assert json.loads(replacement.history_path.read_bytes()) == replacement.history
+    assert host.actions.tab_mutations == ["tab.rename", "tab.new"]
+
+    host.actions.on_write = lambda _: None
+    result = host.launcher.replace_tab(
+        host.home, host.root, replacement.day, replacement.at,
+    )
+    assert result == f"replacement active; terminal={new['terminal']}"
+    assert host.actions.tab_mutations == ["tab.rename", "tab.new", "tab.close"]
+    assert json.loads(replacement.launch_path.read_bytes()) == new
+    history = json.loads(replacement.history_path.read_bytes())
+    assert history["launch"] == new["launch"]
+    assert history["prior_launches"] == [replacement.launch["launch"]]
+    assert history["entries"][0]["launch"] == replacement.launch["launch"]
+    assert not intent.exists()
+
+
+def test_replace_tab_blocks_concurrent_paper_mutation(host, replacement):
+    path = replacement.database.with_name(f"day-owner-{replacement.day}.lock")
+    with path.open("x") as locked:
+        path.chmod(0o600)
+        fcntl.flock(locked, fcntl.LOCK_SH)
+        with pytest.raises(host.launcher.DispatchError, match="day-owner"):
+            host.launcher.replace_tab(
+                host.home, host.root, replacement.day, replacement.at,
+            )
+    assert host.actions.tab_mutations == []
+
+
+@pytest.mark.parametrize(("table", "reason"), [
+    ("attempts", "dangling_paper_execution_record"),
+    ("current_plan", "corrupt_paper_plan"),
+])
+def test_replace_tab_rejects_orphan_paper_state(host, replacement, table, reason):
+    import sqlite3
+    from contextlib import closing
+
+    from trend_v3.paper_store import day_replacement_blocker
+
+    with closing(sqlite3.connect(replacement.database)) as store:
+        store.execute("PRAGMA foreign_keys=OFF")
+        if table == "attempts":
+            store.execute(
+                "INSERT INTO attempts (token, economic_key, plan, item, quantity, "
+                "number, state) VALUES "
+                "('attempt', 'key', 'missing', 'item', 1, 1, 'unknown')",
+            )
+        else:
+            store.execute("UPDATE current_plan SET id='missing'")
+        store.commit()
+    before = replacement.database.read_bytes()
+    with pytest.raises(host.launcher.DispatchError, match=reason):
+        host.launcher.replace_tab(host.home, host.root, replacement.day, replacement.at)
+    assert day_replacement_blocker(replacement.database, replacement.day) == reason
+    assert host.actions.tab_mutations == []
+    assert replacement.database.read_bytes() == before
+
+
+@pytest.mark.parametrize(("code", "error", "closed"), [
+    (1, b"transport unavailable", False),
+    (3, b'{"error":{"kind":"not_found","message":"no terminal \\"t10\\""}}', False),
+    (3, b'{"error":{"kind":"not_found","message":"no terminal \\"t1\\""}}', True),
+])
+def test_replace_tab_verifies_absent_original_terminal(
+    host, replacement, code, error, closed,
+):
+    host.actions.tabs.clear()
+    host.actions.terminal_errors[replacement.launch["terminal"]] = (code, error)
+    if not closed:
+        with pytest.raises(
+            host.launcher.DispatchError,
+            match="original terminal closure could not be verified",
+        ):
+            host.launcher.replace_tab(
+                host.home, host.root, replacement.day, replacement.at,
+            )
+        assert host.actions.tab_mutations == []
+    else:
+        result = host.launcher.replace_tab(
+            host.home, host.root, replacement.day, replacement.at,
+        )
+        assert result == "replacement active; terminal=t2"
+        assert host.actions.tab_mutations == ["tab.new"]
+
+
+def test_replace_tab_rejects_mixed_report_sop_pins(host, replacement):
+    sop = host.config / "daily-report-sop.md"
+    sop.write_text(f'skill-releases/{PIN}/\nreport_sha="{"a" * 40}"\n')
+    with pytest.raises(host.launcher.DispatchError, match="SOP release does not match"):
+        host.launcher.replace_tab(host.home, host.root, replacement.day, replacement.at)
+    assert host.actions.tab_mutations == []
+
+
+@pytest.mark.parametrize("denial", ["codex", "sop", "protect", "receipt"])
+def test_replace_tab_static_denial_preserves_directory_listings(
+    host, replacement, denial,
+):
+    dispatch = host.root / ".dispatch"
+    (dispatch / f"trend507-{replacement.day}.lock").unlink()
+    if denial == "codex":
+        (host.home / ".local/bin/codex").unlink()
+    elif denial == "sop":
+        (host.config / "daily-report-sop.md").write_text("missing release")
+    elif denial == "protect":
+        (host.state / f"{replacement.day}.protect").touch()
+    else:
+        replacement.launch_path.unlink()
+    paths = (dispatch, host.state, replacement.database.parent)
+    before = {path: set(path.iterdir()) for path in paths}
+    with pytest.raises(host.launcher.DispatchError):
+        host.launcher.replace_tab(host.home, host.root, replacement.day, replacement.at)
+    assert {path: set(path.iterdir()) for path in paths} == before
+    assert host.actions.tab_mutations == []
