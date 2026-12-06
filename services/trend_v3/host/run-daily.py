@@ -543,6 +543,17 @@ def is_terminal_not_found(error, terminal):
     )
 
 
+def terminal_matches_launch(info, launch):
+    labels = info.get("labels") or {}
+    return isinstance(labels, dict) and (
+        info.get("address"), info.get("argv"), info.get("created_ms"),
+        labels.get("herdr.tab"), labels.get("herdr.space"),
+    ) == (
+        launch["terminal"], launch.get("argv"), launch.get("created_ms"),
+        launch["tab"], launch["space"],
+    )
+
+
 def replacement_owner(home, root, launch, tab):
     from daily_handoff import original_owner
 
@@ -582,13 +593,7 @@ def replacement_owner(home, root, launch, tab):
     ):
         raise DispatchError("original tab is protected or has child terminals")
     if info.get("state") == "finished":
-        if (
-            info.get("address") != terminal
-            or info.get("argv") != launch.get("argv")
-            or info.get("created_ms") != launch.get("created_ms")
-            or labels.get("herdr.tab") != tab["id"]
-            or labels.get("herdr.space") != launch["space"]
-        ):
+        if not terminal_matches_launch(info, launch | {"tab": tab["id"]}):
             raise DispatchError("finished original terminal identity is unverified")
         return launch.get("session"), info
     if (
@@ -624,11 +629,17 @@ def replacement_tab(app, home, name, *, old_id):
 
 
 def write_exclusive(path, data):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
+    tmp = path.with_name(f".{path.name}-{uuid.uuid4().hex}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(tmp, path)
+        sync_directory(path.parent)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def wait_for_replacement_owner(home, root, new):
@@ -827,21 +838,63 @@ def outgoing_pids(info):
     }
 
 
+def restore_outgoing_keep(home, old):
+    from trend_v3.paper_authority import native_terminal
+
+    terminal = old["terminal"]
+    try:
+        info = native_terminal(home, terminal)
+    except subprocess.CalledProcessError as error:
+        if is_terminal_not_found(error, terminal):
+            return
+        raise
+    if isinstance(info, dict) and info.get("address") == terminal:
+        if info.get("state") == "finished":
+            return
+        if info.get("state") == "live" and terminal_matches_launch(info, old):
+            try:
+                subprocess.run(
+                    [home / ".local/bin/hc", "keep", terminal, "--json"], check=True,
+                    capture_output=True, stdin=subprocess.DEVNULL, timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                if not outgoing_finished(home, terminal):
+                    raise
+            return
+    raise DispatchError("original terminal identity is unverified")
+
+
 def quiesce_outgoing_terminal(home, old, info, dead_pids, *, before_kill=None):
     hc = home / ".local/bin/hc"
     terminal = old["terminal"]
+    keep_disabled = False
     if info.get("keep") is True:
         try:
             subprocess.run(
                 [hc, "keep", terminal, "--off", "--json"], check=True,
                 capture_output=True, stdin=subprocess.DEVNULL, timeout=5,
             )
+            keep_disabled = True
         except (OSError, subprocess.SubprocessError):
             raise DispatchError(
                 "outgoing terminal keep could not be disabled",
             ) from None
     if before_kill is not None:
-        fresh_info = before_kill()
+        try:
+            fresh_info = before_kill()
+        except Exception as error:
+            if keep_disabled:
+                try:
+                    restore_outgoing_keep(home, old)
+                except (
+                    DispatchError, OSError, ValueError, KeyError, TypeError,
+                    AttributeError, subprocess.SubprocessError,
+                ):
+                    raise DispatchError(
+                        f"{error}; original terminal keep setting "
+                        "could not be restored",
+                    ) from None
+            raise
         if fresh_info is None or fresh_info.get("state") != "live":
             return
     try:
@@ -944,6 +997,8 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
         return "skipped_expired"
     intent["hourly_sent"] = "unknown"
     reserve_slot(intent_path, intent)
+    if skip_if_expired():
+        return "skipped_expired"
     try:
         reply = herdr(
             home / ".local/bin/hc", "replacement hourly notice", "send", "--json",
@@ -1023,15 +1078,23 @@ def commit_replacement(home, root, day, app, intent_path, intent, at, *, clock=N
                 app, home, new, old_id, "replacement Codex session is unverified",
             )
     try:
-        saved = read_json(archive)
-    except FileNotFoundError:
-        if current == old:
-            write_exclusive(archive, receipt.read_bytes())
-        else:
-            reserve_slot(archive, old)
-    else:
-        if saved != old:
-            raise DispatchError("replacement launch archive changed")
+        try:
+            saved = read_json(archive)
+        except FileNotFoundError:
+            data = (
+                receipt.read_bytes() if current == old
+                else json.dumps(old, sort_keys=True).encode()
+            )
+            try:
+                write_exclusive(archive, data)
+            except FileExistsError:
+                saved = read_json(archive)
+            else:
+                saved = old
+    except ValueError:
+        raise DispatchError("replacement launch archive changed") from None
+    if saved != old:
+        raise DispatchError("replacement launch archive changed")
     if current == old:
         reserve_slot(receipt, new)
     if history is not None and history["launch"] == old["launch"]:
@@ -1203,8 +1266,7 @@ def resume_replacement(home, root, day, app, intent_path, at, *, clock=None):
         raise DispatchError(RESUME_ERROR) from None
     if intent["phase"] == "opening":
         if intent["opening_stage"] == "rolling_back":
-            rollback_opening(home, root, app, intent_path, intent)
-            return "aborted replacement rolled back; old tab retained"
+            return rollback_opening(home, root, app, intent_path, intent)
         open_replacement_tab(home, root, app, intent_path, intent)
     return commit_replacement(
         home, root, day, app, intent_path, intent, at, clock=clock,
@@ -1218,8 +1280,37 @@ def rename_old_tab(app, old_id, name):
     )
 
 
+def verify_restored_original(app, home, root, old):
+    from daily_handoff import original_owner
+
+    from trend_v3.paper_authority import native_tab_matches, native_terminal
+
+    inventory = read_inventory(app)
+    space = verified_space(inventory, home)
+    old_id = old["tab"]
+    verify_unique_day_tabs(inventory, space["id"], old["name"], allowed_ids={old_id})
+    restored = next((tab for tab in space["tabs"] if tab["id"] == old_id), None)
+    panes = (restored.get("terminals") or ()) if restored is not None else ()
+    if (
+        restored is None or restored["name"] != old["name"] or len(panes) != 1
+        or panes[0].get("terminal") != old["terminal"] or not panes[0].get("pane")
+    ):
+        raise ValueError
+    info = native_terminal(home, old["terminal"])
+    if info.get("state") == "finished":
+        verified = terminal_matches_launch(info, old)
+    else:
+        verified = (
+            native_tab_matches(info, old)
+            and original_owner(home, root, old)[0] == old["session"]
+        )
+    if not verified:
+        raise ValueError
+
+
 def rollback_opening(home, root, app, intent_path, intent):
-    name, old_id = intent["old"]["name"], intent["old_tab_id"]
+    old = intent["old"] | {"session": intent["old_session"]}
+    name, old_id = old["name"], intent["old_tab_id"]
     prefix = intent["old_prefix"]
     inventory = read_inventory(app)
     space = verified_space(inventory, home)
@@ -1227,9 +1318,6 @@ def rollback_opening(home, root, app, intent_path, intent):
     verify_unique_day_tabs(inventory, space["id"], name, allowed_ids=allowed)
     old_tab = next((tab for tab in space["tabs"] if tab["id"] == old_id), None)
     renamed = f"{name}-replacing-{prefix}"
-    if old_tab is not None and old_tab["name"] not in (name, renamed):
-        raise DispatchError("original tab rename is unverified")
-
     marker = root / ".dispatch" / f"{name}.attempted"
     archived_marker = marker.with_suffix(f".attempted.replaced-{prefix}")
     if intent["had_marker"]:
@@ -1239,10 +1327,35 @@ def rollback_opening(home, root, app, intent_path, intent):
     else:
         marker.unlink(missing_ok=True)
     sync_directory(marker.parent)
-    if old_tab is not None and old_tab["name"] == renamed:
-        rename_old_tab(app, old_id, name)
+    if old_id is not None:
+        if old_tab is None:
+            raise DispatchError(
+                "aborted replacement rollback incomplete; original tab disappeared — "
+                "no active daily tab; inspect launch and attempted state",
+            )
+        if old_tab["name"] not in (name, renamed):
+            raise DispatchError("original tab rename is unverified")
+        if old_tab["name"] == renamed:
+            rename_old_tab(app, old_id, name)
+
+    try:
+        if old_id is None:
+            if replacement_owner(home, root, old, None)[0] != old["session"]:
+                raise ValueError
+            status = "original tab was already absent"
+        else:
+            verify_restored_original(app, home, root, old)
+            status = "old tab retained"
+    except (
+        DispatchError, OSError, ValueError, KeyError, TypeError, AttributeError,
+        subprocess.SubprocessError,
+    ):
+        raise DispatchError(
+            "aborted replacement rollback could not verify restored original tab",
+        ) from None
     intent_path.unlink()
     sync_directory(intent_path.parent)
+    return f"aborted replacement rolled back; {status}"
 
 
 def open_replacement_tab(home, root, app, intent_path, intent):
