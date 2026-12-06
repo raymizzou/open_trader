@@ -1145,6 +1145,76 @@ def test_visual_same_page_partial_reread_preserves_complete_if_unchanged(
     assert saved["acquisition"]["rows"] == expected_rows
 
 
+def test_visual_same_page_correction_can_restore_original_strength(host):
+    host.tick("2026-12-01T16:00:00")
+    page = "2026-12-01T20:30:00+08:00"
+    for hour, strength, complete in [(21, 60, True), (22, 85, False), (23, 60, False)]:
+        host.tick(f"2026-12-01T{hour}:00:00")
+        host.skill("board", board(
+            f"2026-12-01T{hour}:01:00", page,
+            [group("A", strength=strength, version="a1")], complete=complete,
+        ) | {"header_count": 1})
+
+    exported = export_review_visual_evidence(host)
+    acquisition = exported["board_acquisition"]
+    expected_at = "2026-12-01T23:01:00+08:00"
+    [row] = exported["board"]["rows"]
+    assert row["strength"] == 60
+    assert row["observed_at"] == expected_at
+    assert exported["board"]["observed_at"] == acquisition["observed_at"] == expected_at
+    assert acquisition["coverage"] == "partial"
+    host.closeout("2026-12-02", acquisition)
+    receipt = visual_pool(host, visual_launch(host)).with_name("daily-completion.json")
+    saved = json.loads(receipt.read_bytes())
+    assert saved["collection"] == "partial"
+    assert saved["acquisition"]["observed_at"] == expected_at
+    assert saved["acquisition"]["rows"] == [
+        {"name": "A", "strength": 60, "row_date": "2026-12-01"},
+    ]
+
+
+def test_visual_same_page_removed_count_invalidates_complete_baseline(host):
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-01T21:00:00")
+    page = "2026-12-01T20:30:00+08:00"
+    host.skill("board", board(
+        "2026-12-01T21:01:00", page, [group("A"), group("B")],
+    ))
+    host.tick("2026-12-01T23:00:00")
+    reread = board(
+        "2026-12-01T23:01:00", page, [group("A")], complete=False,
+    ) | {
+        "header_count": 2, "removed_count": 1, "removed_evidence": "fixture/removed",
+    }
+    assert host.skill("board", reread)["status"] == "partial"
+
+    exported = export_review_visual_evidence(host)
+    acquisition = exported["board_acquisition"]
+    assert exported["board"]["complete"] is False
+    assert acquisition["coverage"] == "partial"
+    host.closeout("2026-12-02", acquisition)
+    receipt = visual_pool(host, visual_launch(host)).with_name("daily-completion.json")
+    assert json.loads(receipt.read_bytes())["collection"] == "partial"
+
+
+def test_visual_same_page_reread_retains_new_market_binding(host):
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-01T21:00:00")
+    page = "2026-12-01T20:30:00+08:00"
+    host.skill("board", board(
+        "2026-12-01T21:01:00", page, [group("A", market=None)],
+    ))
+    host.tick("2026-12-01T23:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T23:01:00", page, [group("A", market="BOARD")], complete=False,
+    ) | {"header_count": 1})["status"] == "partial"
+
+    projected = export_review_visual_evidence(host)["board"]
+    [row] = projected["rows"]
+    assert row["market"] == "BOARD"
+    assert projected["observed_at"] == row["observed_at"] == "2026-12-01T23:01:00+08:00"
+
+
 def visual_partial_overlay(host):
     host.tick("2026-12-01T16:00:00")
     host.tick("2026-12-01T21:00:00")

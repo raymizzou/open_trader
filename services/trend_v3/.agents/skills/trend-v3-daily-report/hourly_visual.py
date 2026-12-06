@@ -659,6 +659,9 @@ def eligible_observations(records, launched, end, cutoff, *, member_scans=False)
 def same_page_board_subset(record, baseline):
     if record.get("header_count") not in (None, baseline.get("header_count")):
         return False
+    removed = record.get("removed_count")
+    if removed is not None and removed != (baseline.get("removed_count") or 0):
+        return False
     prior = {row["name"]: row for row in baseline["rows"]}
     page = baseline["page_timestamp"]
     for row in record["rows"]:
@@ -666,6 +669,7 @@ def same_page_board_subset(record, baseline):
         if (
             old is None or class_version_key(row, page) != class_version_key(old, page)
             or row.get("row_date") not in (None, old.get("row_date"))
+            or (board_text(row.get("market")) and row["market"] != old.get("market"))
             or ("indicator" in row and row["indicator"] != old.get("indicator"))
         ):
             return False
@@ -703,7 +707,7 @@ def project_visual_board(boards):
         ):
             continue
         if (
-            baseline and not record["complete"]
+            baseline and latest is baseline and not record["complete"]
             and instant(record["page_timestamp"]) == instant(baseline["page_timestamp"])
             and same_page_board_subset(record, baseline)
         ):
