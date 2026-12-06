@@ -1993,21 +1993,25 @@ def export_board(timeline):
     rows, partial_rows = {}, {}
     first, first_applicable = {}, {}
     last_complete = None
-    for observed, entry, _, conflicts, _ in timeline:
-        if entry["complete"]:
-            last_complete = entry
+    for batch in timeline:
+        complete = batch.board["complete"]
+        if complete:
+            last_complete = batch.board
             rows.clear()
             partial_rows.clear()
-        destination = partial_rows if last_complete and not entry["complete"] else rows
-        for name in conflicts:
+        destination = partial_rows if last_complete and not complete else rows
+        for name in batch.conflicts:
             rows.pop(name, None)
             partial_rows.pop(name, None)
-        for row in entry["rows"]:
-            name = row["name"]
-            include_first(first, name, observed)
+        if batch.present_roster is not None:
+            for snapshot in (rows, partial_rows):
+                for name in snapshot.keys() - batch.present_roster:
+                    del snapshot[name]
+        for name, row in batch.rows.items():
+            include_first(first, name, batch.at)
             if row["applicable"]:
-                include_first(first_applicable, name, observed)
-            destination[name] = observed_board_row(entry, {}) | row
+                include_first(first_applicable, name, batch.at)
+            destination[name] = dict(row)
     for snapshot in (rows, partial_rows):
         for name, row in snapshot.items():
             row["first_observed_at"] = first[name].isoformat()
@@ -2047,6 +2051,7 @@ class BoardBatch(NamedTuple):
     at: datetime
     board: dict
     roster: set | None
+    present_roster: set | None
     conflicts: set
     rows: dict
 
@@ -2054,6 +2059,7 @@ class BoardBatch(NamedTuple):
 def board_rows_agree(first, second):
     return (
         first["applicable"] == second["applicable"]
+        and first.get("market") == second.get("market")
         and first.get("indicator") == second.get("indicator")
         and Decimal(strength_value(first["strength"]))
         == Decimal(strength_value(second["strength"]))
@@ -2103,16 +2109,19 @@ def reconcile_board_batches(board_entries):
         for first, second in combinations(closed_rosters, 2):
             conflicts.update(first ^ second)
         roster = closed_rosters[0] if closed_rosters and not conflicts else None
+        present_roster = (
+            set().union(*closed_rosters, rows_by_name) if closed_rosters else None
+        )
 
         for name in conflicts:
-            observations = rows_by_name.get(name, ())
-            unresolved[name] = (
-                {row["page_timestamp"] for row, _ in observations},
-                {row["row_date"] for row, _ in observations},
-                any(board_text(row.get("version")) for row, _ in observations),
+            versioned_scopes = unresolved.setdefault(name, set())
+            versioned_scopes.update(
+                (row["page_timestamp"], row["row_date"])
+                for row, _ in rows_by_name.get(name, ())
+                if board_text(row.get("version"))
             )
-        if roster is not None:
-            for name in unresolved.keys() - roster:
+        if present_roster is not None:
+            for name in unresolved.keys() - present_roster:
                 del unresolved[name]
 
         rows = {}
@@ -2121,10 +2130,9 @@ def reconcile_board_batches(board_entries):
                 continue
             row = reconciled_board_row(observations)
             if name in unresolved:
-                pages, dates, has_class_version = unresolved[name]
                 if (
-                    has_class_version and not board_text(row.get("version"))
-                    and row["page_timestamp"] in pages and row["row_date"] in dates
+                    not board_text(row.get("version"))
+                    and (row["page_timestamp"], row["row_date"]) in unresolved[name]
                 ):
                     continue
                 del unresolved[name]
@@ -2136,18 +2144,28 @@ def reconcile_board_batches(board_entries):
             and len({board["page_timestamp"] for board in complete_boards}) == 1
         )
         if complete:
-            representative = complete_boards[0]
+            original = complete_boards[0]
+            representative = original | {
+                "rows": [rows[row["name"]] for row in original["rows"]],
+            }
         elif len(boards) == 1 and not unresolved:
             representative = boards[0]
         else:
-            representative = boards[0] | {
+            original = boards[0]
+            representative = original | {
                 "complete": False, "roster_complete": roster is not None,
-                "rows": [rows[name] for name in sorted(rows)],
+                "rows": [
+                    rows[name] for row in original["rows"]
+                    if (name := row["name"]) in rows
+                    and rows[name]["page_timestamp"] == original["page_timestamp"]
+                ],
             }
             representative.pop("roster_names", None)
             if roster is not None:
                 representative["roster_names"] = sorted(roster)
-        timeline.append(BoardBatch(at, representative, roster, conflicts, rows))
+        timeline.append(
+            BoardBatch(at, representative, roster, present_roster, conflicts, rows),
+        )
     return timeline
 
 
@@ -2161,8 +2179,8 @@ def effective_parent_at(timeline, name, limit_at):
             state = ("ambiguous", batch.at)
         elif name in batch.rows:
             state = ("present", batch.rows[name], removed_at)
-        elif batch.roster is not None:
-            if name not in batch.roster:
+        elif batch.present_roster is not None:
+            if name not in batch.present_roster:
                 removed_at = batch.at
                 state = ("removed", removed_at)
             elif state[0] in ("removed", "row_pending"):
@@ -2170,15 +2188,33 @@ def effective_parent_at(timeline, name, limit_at):
     return state
 
 
-def closed_board_broke_scope(
-    closed_boards, name, scope, start, end, *, inclusive_end=True,
-):
-    for at, rows, names in closed_boards:
-        if at < start or at > end or (at == end and not inclusive_end):
+def next_resolved_parent(timeline, name, after_at):
+    for batch in timeline:
+        if batch.at <= after_at:
             continue
-        if name not in names:
+        if name in batch.conflicts:
+            return "ambiguous", batch.at
+        if name in batch.rows:
+            return "present", batch.rows[name], None
+        if batch.present_roster is not None and name not in batch.present_roster:
+            return "removed", batch.at
+    return "ambiguous", after_at
+
+
+def board_timeline_broke_scope(
+    timeline, name, scope, start, end, *, inclusive_end=True,
+):
+    for batch in timeline:
+        at = batch.at
+        if at < start:
+            continue
+        if at > end or (at == end and not inclusive_end):
+            break
+        if batch.present_roster is not None and name not in batch.present_roster:
             return True
-        row = rows.get(name)
+        if at > start and name in batch.conflicts:
+            return True
+        row = batch.rows.get(name)
         if row is not None and not same_board_class_scope(
             *scope, *board_row_scope(row),
         ):
@@ -2186,7 +2222,7 @@ def closed_board_broke_scope(
     return False
 
 
-def parent_scope_update(entry, parent, closed_boards, *, stale_scan=False):
+def parent_scope_update(entry, parent, timeline, *, stale_scan=False):
     kind = parent[0]
     if kind == "removed":
         return {
@@ -2223,8 +2259,8 @@ def parent_scope_update(entry, parent, closed_boards, *, stale_scan=False):
         and same_board_class_scope(*completed_scope, *target_scope)
         and (
             row_observed <= observed
-            or not closed_board_broke_scope(
-                closed_boards, entry["group"], completed_scope, observed, row_observed,
+            or not board_timeline_broke_scope(
+                timeline, entry["group"], completed_scope, observed, row_observed,
                 inclusive_end=False,
             )
         )
@@ -2357,12 +2393,24 @@ def reconcile_class_scans(scans, target_row=None):
     return entry, merged, conflicts, prior_rows, scope_resolved, roster_closed
 
 
-def partition_member_scans(scans, parent):
-    if parent[0] in ("removed", "row_pending"):
-        return [], scans
-    if parent[0] != "present":
+def partition_member_scans(scans, parent, resolved_parent=None):
+    if parent[0] == "none":
         return scans, []
-    scope = board_row_scope(parent[1])
+    if parent[0] == "ambiguous":
+        if (
+            resolved_parent is None or resolved_parent[0] != "present"
+            or not resolved_parent[1]["applicable"]
+        ):
+            return [], scans
+        row = resolved_parent[1]
+    elif (
+        parent[0] == "present" and parent[1]["applicable"]
+        and visual_candidate_strength(parent[1]["strength"])
+    ):
+        row = parent[1]
+    else:
+        return [], scans
+    scope = board_row_scope(row)
     live, stale = [], []
     for scan in scans:
         matches = same_board_class_scope(*member_scan_scope(scan), *scope)
@@ -2372,10 +2420,6 @@ def partition_member_scans(scans, parent):
 
 
 def export_classes(entries, timeline):
-    closed_boards = [
-        (batch.at, batch.rows, batch.roster)
-        for batch in timeline if batch.roster is not None
-    ]
     classes, first, members_by_group, first_members = {}, {}, {}, {}
     prior_by_group, conflicts_by_group = {}, {}
     last_complete, stale_fallback = {}, {}
@@ -2388,9 +2432,12 @@ def export_classes(entries, timeline):
         for name in {name for _, name in batches}
     }
     for (observed, name), scans in sorted(batches.items()):
-        live, stale = partition_member_scans(
-            scans, effective_parent_at(timeline, name, observed),
+        parent = effective_parent_at(timeline, name, observed)
+        resolved_parent = (
+            next_resolved_parent(timeline, name, observed)
+            if parent[0] == "ambiguous" else None
         )
+        live, stale = partition_member_scans(scans, parent, resolved_parent)
         include_first(first, name, observed)
         first_by_identity = first_members.setdefault(name, {})
         snapshot = members_by_group.setdefault(name, {})
@@ -2422,8 +2469,8 @@ def export_classes(entries, timeline):
                 or not same_board_class_scope(
                     *previous_scope, *member_scan_scope(entry),
                 )
-                or closed_board_broke_scope(
-                    closed_boards, name, previous_scope, previous_at, observed,
+                or board_timeline_broke_scope(
+                    timeline, name, previous_scope, previous_at, observed,
                 )
             ):
                 retain_prior_members(snapshot, prior)
@@ -2454,7 +2501,7 @@ def export_classes(entries, timeline):
         prior = prior_by_group.get(name, {})
         conflicts = conflicts_by_group.get(name, {})
         scope_update = parent_scope_update(
-            entry, cutoff_parents[name], closed_boards, stale_scan=stale_scan,
+            entry, cutoff_parents[name], timeline, stale_scan=stale_scan,
         )
         if scope_update:
             retain_prior_members(snapshot, prior)
@@ -2520,17 +2567,20 @@ def comparison_matches_parent(scan, parent, page_timestamp):
     return scan["page_timestamp"] == page_timestamp
 
 
-def export_board_acquisition(entry, class_entries):
+def export_board_acquisition(entry, class_entries, timeline):
     rows, complete = entry["rows"], entry["complete"]
     observed = visual_instant(entry["observed_at"])
     parent_rows = {row["name"]: row for row in rows}
-    comparisons = [
-        comparison_member_proof(scan)
-        for _, at, scan in class_entries
-        if at >= observed and comparison_matches_parent(
-            scan, parent_rows.get(scan["group"]), entry["page_timestamp"],
-        )
-    ]
+    comparisons = []
+    for _, at, scan in class_entries:
+        name = scan["group"]
+        if at < observed or not comparison_matches_parent(
+            scan, parent_rows.get(name), entry["page_timestamp"],
+        ):
+            continue
+        parent = effective_parent_at(timeline, name, at)
+        if parent[0] == "present" and partition_member_scans([scan], parent)[0]:
+            comparisons.append(comparison_member_proof(scan))
     return {
         **{key: entry[key] for key in (
             "app", "page", "group", "page_evidence", "head_evidence", "source",
@@ -2604,7 +2654,7 @@ def export_visual_evidence(args):
             )
             if not board_invalidated:
                 selected = last_complete
-        acquisition = export_board_acquisition(selected, member_scans)
+        acquisition = export_board_acquisition(selected, member_scans, timeline)
     classes, historical_classes = export_classes(member_scans, timeline)
     value = {
         "schema_version": 1, "report_date": args.day, "launch": args.launch,

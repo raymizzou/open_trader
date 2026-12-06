@@ -982,6 +982,8 @@ def test_closed_roster_removal_survives_unreadable_strength_and_partial_rescan(h
     assert removed.returncode == 0, removed.stderr
     exported = json.loads(removed.stdout)
     assert exported["board"]["complete"] is False
+    for field in ("rows", "partial_rows"):
+        assert all(row["name"] != "A" for row in exported["board"][field])
     assert "A" not in exported["classes"]
     history = exported["historical_classes"]["A"]
     assert history["status"] == "removed_from_board"
@@ -3166,6 +3168,32 @@ def archived_class_scan(
     return pool, json.loads(pool.read_bytes())
 
 
+@pytest.mark.parametrize(
+    "reverse", [False, True], ids=["explicit-first", "explicit-last"],
+)
+def test_complete_acquisition_keeps_reconciled_explicit_version(host, reverse):
+    pool, value = archived_class_scan(host)
+    explicit = value["board_observations"].pop()
+    row = explicit["rows"][0].copy()
+    del row["version"]
+    unversioned = explicit | {"rows": [row]}
+    tied_boards = [explicit, unversioned]
+    if reverse:
+        tied_boards.reverse()
+    value["board_observations"].extend(tied_boards)
+    pool.write_text(json.dumps(value))
+
+    result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert result.returncode == 0, result.stderr
+    acquisition = json.loads(result.stdout)["board_acquisition"]
+    assert acquisition["coverage"] == "complete"
+    row, = acquisition["rows"]
+    assert (row["name"], row.get("version")) == ("A", "v1")
+    scan, = acquisition["hourly_comparison_members"]
+    assert scan["version_key"] == ["class", "v1"]
+    assert [member["instrument_id"] for member in scan["members"]] == ["OLD"]
+
+
 def test_disputed_board_rows_do_not_enter_acquisition_or_baseline(host):
     row_b = group("B", strength=50)
     pool, value = archived_class_scan(host, extra_rows=[row_b])
@@ -3388,6 +3416,312 @@ def test_recovery_ignores_later_scan_from_a_different_class_scope(host):
         ("NEW_V2", []),
     ]
     assert [row["instrument_id"] for row in result["changes"]] == ["NEW_V2"]
+
+
+@pytest.mark.parametrize("projection", ["hourly", "export"])
+def test_verified_partial_board_scope_change_requires_rescan(host, projection):
+    pool, _ = archived_class_scan(host, "X")
+    page = "2026-12-01T20:30+08:00"
+    host.tick("2026-12-01T22:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T22:01:00", page, [group("A", version="v2")], complete=False,
+    ))["status"] == "partial"
+    host.tick("2026-12-01T23:00:00")
+    current = host.skill("board", board(
+        "2026-12-01T23:01:00", page, [group("A", version="v1")],
+    ))
+    if projection == "hourly":
+        assert current["candidates"] == ["A"]
+    else:
+        result = export_visual_pool(host, pool, "2026-12-01T23:30:00+08:00")
+        assert result.returncode == 0, result.stderr
+        entry = json.loads(result.stdout)["classes"]["A"]
+        assert entry["status"] == "pending_rescan"
+        assert entry["complete"] is False
+        assert entry["members"] == []
+        old, = entry["prior_version_members"]
+        assert old["instrument_id"] == "X"
+
+
+def test_unanimous_roster_removal_survives_unrelated_class_dispute(host):
+    pool, value = archived_class_scan(host)
+    last_board = value["board_observations"][-1]
+    partial = last_board | {
+        "observed_at": "2026-12-01T21:05:00+08:00",
+        "complete": False, "roster_complete": False,
+        "tail_seen": False, "tail_evidence": None,
+    }
+    del partial["roster_names"]
+    value["board_observations"].append(partial)
+    for version in ("v1", "v2"):
+        value["board_observations"].append(last_board | {
+            "observed_at": "2026-12-01T22:01:00+08:00",
+            "slot": "2026-12-01T22:00:00+08:00",
+            "header_count": 2, "roster_names": ["B", "C"],
+            "rows": [group("B", version=version) | {"applicable": True},
+                     group("C") | {"applicable": True}],
+        })
+    pool.write_text(json.dumps(value))
+    result = export_visual_pool(host, pool, "2026-12-01T22:30:00+08:00")
+    assert result.returncode == 0, result.stderr
+    exported = json.loads(result.stdout)
+    assert "A" not in exported["classes"]
+    removed = exported["historical_classes"]["A"]
+    assert removed["status"] == "removed_from_board"
+    assert removed["removed_by_board_at"] == "2026-12-01T22:01:00+08:00"
+    visible = {row["name"] for row in
+               exported["board"]["rows"] + exported["board"]["partial_rows"]}
+    assert "A" not in visible
+    assert "B" not in visible and "C" in visible
+
+
+@pytest.mark.parametrize(
+    ("indicator", "strength"), [("flashing_yellow", 90), ("green", 50)],
+)
+def test_scan_during_ineligible_parent_observation_stays_in_history(
+    host, indicator, strength,
+):
+    pool, value = archived_class_scan(host)
+    last_board = value["board_observations"][-1]
+    value["board_observations"].extend([
+        last_board | {
+            "observed_at": "2026-12-01T21:01:20+08:00",
+            "rows": [group("A", version="v1", strength=strength, indicator=indicator)
+                     | {"applicable": indicator == "green"}],
+        },
+        last_board | {
+            "observed_at": "2026-12-01T21:05:00+08:00",
+            "rows": [group("A", version="v1", strength=90) | {"applicable": True}],
+        },
+    ])
+    pool.write_text(json.dumps(value))
+    result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert result.returncode == 0, result.stderr
+    current = json.loads(result.stdout)["classes"]["A"]
+    assert current["status"] == "pending_rescan"
+    assert current["complete"] is False
+    assert current["members"] == []
+    old, = current["prior_version_members"]
+    assert old["instrument_id"] == "OLD"
+
+
+def test_comparison_receipt_excludes_scan_after_verified_partial_scope_change(host):
+    pool, value = archived_class_scan(host, observed="21:03:00")
+    last_board = value["board_observations"][-1]
+    partial = last_board | {
+        "observed_at": "2026-12-01T21:02:00+08:00",
+        "complete": False, "roster_complete": False,
+        "tail_seen": False, "tail_evidence": None,
+        "rows": [last_board["rows"][0] | {"version": "v2"}],
+    }
+    del partial["roster_names"]
+    value["board_observations"].append(partial)
+    pool.write_text(json.dumps(value))
+    result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert result.returncode == 0, result.stderr
+    acquisition = json.loads(result.stdout)["board_acquisition"]
+    assert acquisition["coverage"] == "complete"
+    assert acquisition["hourly_comparison_members"] == []
+
+    host.closeout("2026-12-02", acquisition)
+    (pool.parent.parent / ".hourly-visual.json").unlink()
+    host.tick("2026-12-01T22:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T22:01:00", "2026-12-01T21:30+08:00", [group("A", version="v2")],
+    ))["candidates"] == ["A"]
+    live = host.skill("members", membership("A", "2026-12-01T22:02:00", [member("X")]))
+    assert live["complete"] is True
+    assert live["changes"] == [{"instrument_id": "X", "kind": "current"}]
+
+
+def test_first_partial_board_invalidates_only_changed_daily_watermark(host):
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-01T21:00:00")
+    rows = [group("A", version="v1"), group("B", version="v1")]
+    baseline = board("2026-12-01T21:01:00", "2026-12-01T20:30+08:00", rows)
+    assert host.skill("board", baseline)["status"] == "baseline"
+    host.closeout("2026-12-02", baseline | {"page_evidence": "fixture/formal-b12b"})
+    (visual_pool_path(host).parent.parent / ".hourly-visual.json").unlink()
+
+    host.tick("2026-12-01T22:00:00")
+    partial = host.skill("board", board(
+        "2026-12-01T22:01:00", "2026-12-01T21:30+08:00",
+        [group("A", version="v2")], complete=False,
+    ))
+    assert partial["status"] == "partial"
+
+    host.tick("2026-12-01T23:00:00")
+    recovery = host.skill("board", board(
+        "2026-12-01T23:01:00", "2026-12-01T22:30+08:00", rows,
+    ))
+    assert recovery["candidates"] == ["A"]
+
+
+@pytest.mark.parametrize("scan_now", [False, True], ids=["deferred", "immediate"])
+def test_same_page_recovery_from_partial_receipt_allows_member_scan(host, scan_now):
+    host.tick("2026-12-01T16:00:00")
+    page = "2026-12-01T20:30+08:00"
+    row_b = group("B", strength=50)
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:01:00", page, [row_b], complete=False,
+    ) | {"page_evidence": "fixture/partial-receipt"})
+    row_a = group("A", version="v2")
+    host.tick("2026-12-01T22:00:00")
+    current = host.skill("board", board("2026-12-01T22:01:00", page, [row_a, row_b]))
+    assert current["status"] == "current"
+    assert current["candidates"] == ["A"]
+    state = visual_pool_path(host).parent.parent / ".hourly-visual.json"
+    assert "A" not in json.loads(state.read_bytes())["class_versions"]
+    if scan_now:
+        assert host.skill("members", membership(
+            "A", "2026-12-01T22:02:00", [member("X")],
+        ))["complete"] is True
+    else:
+        host.tick("2026-12-01T23:00:00")
+        assert host.skill("board", board(
+            "2026-12-01T23:01:00", "2026-12-01T22:30+08:00", [row_a, row_b],
+        ))["candidates"] == ["A"]
+
+
+@pytest.mark.parametrize("old_at", ["21:03:00", "21:20:00"], ids=["tied", "later"])
+def test_same_page_unversioned_scan_cannot_supply_explicit_candidate_members(
+    host, old_at,
+):
+    pool, _ = archived_class_scan(host, "UNVERSIONED", observed=old_at, version=None)
+    host.closeout("2026-12-02", board(
+        "2026-12-01T20:01:00", "2026-12-01T19:30+08:00", [group("B", strength=50)],
+    ) | {"page_evidence": "fixture/baseline"})
+    (pool.parent.parent / ".hourly-visual.json").unlink()
+    assert host.skill("board", board(
+        "2026-12-01T21:02:00", "2026-12-01T20:30+08:00", [group("A", version="v2")],
+    ))["candidates"] == ["A"]
+    live = host.skill("members", membership(
+        "A", "2026-12-01T21:03:00", [member("VERSIONED")],
+    ))
+    assert live["complete"] is True
+    assert [(row["instrument_id"], row["signals"]) for row in live["members"]] == [
+        ("VERSIONED", []),
+    ]
+
+
+def test_tied_cross_page_partial_boards_keep_acquisition_on_its_own_page(host):
+    host.tick("2026-12-01T21:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T21:01:00", "2026-12-01T20:30+08:00", [group("A")],
+        complete=False,
+    ))["status"] == "partial"
+    pool = visual_pool_path(host)
+    value = json.loads(pool.read_bytes())
+    earlier, = value["board_observations"]
+    later_page = "2026-12-01T21:00:00+08:00"
+    later = earlier | {
+        "page_timestamp": later_page, "page_timestamp_display": later_page,
+        "page_evidence": "fixture/newer-page",
+        "rows": [group("B") | {"applicable": True}],
+    }
+    snapshots = []
+    for ordering in ([earlier, later], [later, earlier]):
+        pool.write_text(json.dumps(value | {"board_observations": ordering}))
+        result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+        assert result.returncode == 0, result.stderr
+        exported = json.loads(result.stdout)
+        snapshots.append(exported)
+        pages = {
+            row["name"]: row["page_timestamp"] for row in exported["board"]["rows"]
+        }
+        assert pages == {
+            "A": "2026-12-01T20:30:00+08:00", "B": later_page,
+        }
+        acquisition = exported["board_acquisition"]
+        assert acquisition["coverage"] == "partial"
+        assert acquisition["page_time_iso"] == later_page
+        assert [row["name"] for row in acquisition["rows"]] == ["B"]
+    assert snapshots[0] == snapshots[1]
+
+
+def test_later_unversioned_dispute_keeps_prior_version_conflict_open(host):
+    pool, value = archived_class_scan(host)
+    first = value["board_observations"][-1]
+    versioned = first | {"rows": [first["rows"][0] | {"version": "v2"}]}
+    unversioned = first | {
+        "observed_at": "2026-12-01T21:03:00+08:00",
+        "rows": [group("A") | {"applicable": True}],
+    }
+    other_roster = unversioned | {
+        "roster_names": ["B"], "rows": [group("B") | {"applicable": True}],
+    }
+    value["board_observations"].extend([
+        versioned, unversioned, other_roster,
+        unversioned | {"observed_at": "2026-12-01T21:05:00+08:00"},
+        versioned | {"observed_at": "2026-12-01T21:06:00+08:00"},
+    ])
+    pool.write_text(json.dumps(value))
+    result = export_visual_pool(host, pool, "2026-12-01T21:05:30+08:00")
+    assert result.returncode == 0, result.stderr
+    current = json.loads(result.stdout)["classes"]["A"]
+    assert current["board_scope_conflict"] is True
+    assert current["complete"] is False
+    assert current["members"] == []
+    result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert result.returncode == 0, result.stderr
+    exported = json.loads(result.stdout)
+    current = exported["classes"]["A"]
+    assert "board_scope_conflict" not in current
+    assert current["version_key"] == ["class", "v2"]
+    assert current["status"] == "pending_rescan"
+    assert exported["board_acquisition"]["coverage"] == "complete"
+
+
+def test_resolved_ambiguous_epoch_keeps_earlier_matching_scan(host):
+    pool, value = archived_class_scan(host, observed="21:03:00")
+    first = value["board_observations"][-1]
+    versioned = first | {"rows": [first["rows"][0] | {"version": "v2"}]}
+    value["board_observations"].append(versioned)
+    old, = value["member_observations"]
+    value["member_observations"].append(old | {
+        "observed_at": "2026-12-01T21:02:00+08:00",
+        "class_version": "v2", "version_key": ["class", "v2"],
+        "members": [member("NEW")],
+    })
+    pool.write_text(json.dumps(value))
+    result = export_visual_pool(host, pool, "2026-12-01T21:04:00+08:00")
+    assert result.returncode == 0, result.stderr
+    current = json.loads(result.stdout)["classes"]["A"]
+    assert current["board_scope_conflict"] is True
+    assert current["members"] == []
+    assert {row["instrument_id"] for row in current["prior_version_members"]} == {
+        "NEW", "OLD",
+    }
+
+    value["board_observations"].append(versioned | {
+        "observed_at": "2026-12-01T21:05:00+08:00",
+    })
+    pool.write_text(json.dumps(value))
+    result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert result.returncode == 0, result.stderr
+    current = json.loads(result.stdout)["classes"]["A"]
+    assert current["complete"] is True
+    assert [row["instrument_id"] for row in current["members"]] == ["NEW"]
+    assert [row["instrument_id"] for row in current["prior_version_members"]] == ["OLD"]
+
+
+def test_tied_board_rows_with_different_verified_markets_conflict(host):
+    pool, value = archived_class_scan(host)
+    original = value["board_observations"].pop()
+    dual = equity_board_target(deepcopy(original), "2026-12-01", market="US")
+    equity_board_target(dual, "2026-12-01", market="CN")
+    for market in ("CN", "US"):
+        value["board_observations"].append(dual | {
+            "rows": [original["rows"][0] | {"market": market}],
+        })
+    pool.write_text(json.dumps(value))
+    result = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert result.returncode == 0, result.stderr
+    exported = json.loads(result.stdout)
+    assert exported["board"]["complete"] is False
+    assert exported["board_acquisition"]["coverage"] == "partial"
+    assert exported["board_acquisition"]["rows"] == []
+    assert exported["classes"]["A"]["board_scope_conflict"] is True
 
 
 def test_member_changes_use_comparable_daily_evidence(host):

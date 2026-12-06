@@ -155,6 +155,37 @@ def class_marker(version, row_date):
     return [version, row_date]
 
 
+def marker_matches_scope(marker, previous_page, scope):
+    return isinstance(marker, list) and len(marker) == 2 and same_board_class_scope(
+        ["class", marker[0]], previous_page, marker[1], *scope,
+    )
+
+
+def invalidate_partial_board_watermarks(state, raw_rows, names, current, page_day):
+    previous_page = state.get("page_timestamp") or current
+    completed = state.get("completed", {})
+    completed_dates = state.get("completed_dates", {})
+    for row in raw_rows:
+        if not visual_board_row(row, page_day) or names.count(row["name"]) != 1:
+            continue
+        name, version, row_date = row["name"], row.get("version"), row["row_date"]
+        key = ["class", version] if board_text(version) else ["page", current]
+        scope = key, current, row_date
+        completed_version = completed.get(name)
+        if completed_version is not None and not same_board_class_scope(
+            completed_version, previous_page, completed_dates.get(name), *scope,
+        ):
+            completed.pop(name)
+            completed_dates.pop(name, None)
+            state.get("class_versions", {}).pop(name, None)
+        for field in ("prior_classes", "class_versions"):
+            markers = state.get(field, {})
+            if name in markers and not marker_matches_scope(
+                markers[name], previous_page, scope,
+            ):
+                markers.pop(name)
+
+
 def board_observation(state, args, board, observed):
     empty = {"candidates": []}
     if not visual_scope(board):
@@ -189,9 +220,6 @@ def board_observation(state, args, board, observed):
         and row["row_date"] <= page_day
     ]
     empty["publishable_classes"] = publishable
-    rows = full_board_rows(board)
-    if not rows:
-        return empty | {"status": "partial"}
     old_versions = state.get("class_versions", {})
     if previous is None:
         baseline = max(
@@ -205,9 +233,10 @@ def board_observation(state, args, board, observed):
             previous = baseline_page.isoformat()
             baseline_day = baseline_page.date().isoformat()
             baseline_observed = instant(baseline.get("observed_at"))
+            baseline_rows = full_board_rows(baseline)
             old_versions = {
                 row["name"]: class_marker(row["version"], row_date)
-                for row in full_board_rows(baseline)
+                for row in baseline_rows
                 if board_text(row.get("source")) and board_text(row.get("version"))
                 and (row_date := valid_date(row.get("row_date")))
                 and row_date <= baseline_day
@@ -220,9 +249,14 @@ def board_observation(state, args, board, observed):
             # A verified partial receipt establishes the previous page clock.
             # Only a closed roster can supply class watermarks.
             state.update(
-                page_timestamp=previous, advanced=False, class_versions=old_versions,
+                page_timestamp=previous, advanced=not baseline_rows,
+                class_versions=old_versions,
                 prior_classes={}, completed={}, completed_dates={},
             )
+    rows = full_board_rows(board)
+    if not rows:
+        invalidate_partial_board_watermarks(state, raw_rows, names, current, page_day)
+        return empty | {"status": "partial"}
     if current != previous:
         state.update(
             page_timestamp=current, advanced=previous is not None,
@@ -264,6 +298,10 @@ def board_observation(state, args, board, observed):
                 state["class_versions"].pop(name, None)
             if previous_class is not None and not already_known_prior:
                 state["prior_classes"].pop(name, None)
+            if name in state["class_versions"] and not marker_matches_scope(
+                state["class_versions"][name], current, (key, current, row_date),
+            ):
+                state["class_versions"].pop(name)
         strength_eligible = visual_candidate_strength(row.get("strength"))
         is_candidate = (
             state["advanced"]
@@ -515,10 +553,7 @@ def members_observation(state, args, payload, observed):
     group_scans = [
         (visual_instant(scan["observed_at"]), scan)
         for scan in pool["member_observations"] if scan["group"] == name
-        and (
-            same_board_class_scope(*member_scan_scope(scan), *candidate_scope)
-            or same_board_class_scope(*candidate_scope, *member_scan_scope(scan))
-        )
+        and same_board_class_scope(*member_scan_scope(scan), *candidate_scope)
     ]
     latest_at = max(at for at, _ in group_scans)
     latest_scans = [scan for at, scan in group_scans if at == latest_at]
