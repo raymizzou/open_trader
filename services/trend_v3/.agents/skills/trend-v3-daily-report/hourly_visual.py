@@ -23,8 +23,8 @@ from collection import (
     comparison_snapshot,
     effective_parent_at,
     export_classes,
-    formal_board_observation,
-    formal_day_board_observations,
+    formal_board_observations,
+    formal_comparison_member_entries,
     full_board_rows,
     identical_visual_files,
     locked_file_dir,
@@ -32,6 +32,7 @@ from collection import (
     member_scan_scope,
     merge_board_observations,
     merge_comparison_snapshots,
+    merge_member_observations,
     next_resolved_parent,
     open_nofollow_dir,
     open_regular_file,
@@ -144,6 +145,17 @@ def board_page_snapshot(state):
     }
 
 
+def restore_board_page_snapshot(state):
+    snapshot = state.pop("page_snapshot", {})
+    state.pop("page_observed_at", None)
+    state.pop("page_timestamp", None)
+    state.pop("advanced", None)
+    for related in WATERMARK_FIELDS.values():
+        for field in related:
+            state.pop(field, None)
+    state.update(snapshot)
+
+
 def reconcile_board_clock(state, preview, observed, earlier_page):
     same_instant = instant(state.get("page_observed_at")) == observed
     if preview.verified_page is not None:
@@ -157,14 +169,7 @@ def reconcile_board_clock(state, preview, observed, earlier_page):
             state["page_observed_at"] = observed.isoformat()
         return
     if same_instant and "page_snapshot" in state:
-        snapshot = state.pop("page_snapshot")
-        state.pop("page_observed_at")
-        state.pop("page_timestamp", None)
-        state.pop("advanced", None)
-        for related in WATERMARK_FIELDS.values():
-            for field in related:
-                state.pop(field, None)
-        state.update(snapshot)
+        restore_board_page_snapshot(state)
     if earlier_page is None:
         state["advanced"] = True
     replay_board_watermarks(state, preview)
@@ -221,7 +226,10 @@ def archived_board_context(args, observed):
         start, end = visual_report_window(args.day)
         validated = validate_visual_pool(
             json.loads(raw), args.day, args.launch, start, end, launched_at,
-            extra_boards=[formal_board_observation(receipt) for receipt in receipts],
+            extra_boards=[
+                entry for receipt in receipts
+                for entry in formal_board_observations(receipt)
+            ],
         )
         boards = [
             entry for entry in validated["board_observations"] if entry[1] <= observed
@@ -231,10 +239,12 @@ def archived_board_context(args, observed):
         ]
     return merge_board_observations(
         boards, (
-            formal_board_observation(receipt, cutoff=observed)
-            for receipt in receipts if receipt.observed <= observed
+            entry for receipt in receipts
+            for entry in formal_board_observations(receipt, cutoff=observed)
         ),
-    ), members
+    ), merge_member_observations(
+        members, formal_comparison_member_entries(receipts, observed, launched_at),
+    )
 
 
 def invalidate_archived_watermarks(state, timeline, observed):
@@ -281,9 +291,11 @@ def replay_board_watermarks(state, batch):
     if batch.verified_page is not None and (
         current is None or batch.verified_page > current
     ):
+        state["page_snapshot"] = board_page_snapshot(state)
         advance_board_watermarks(
             state, batch.verified_page.isoformat(), advanced=current is not None,
         )
+        state["page_observed_at"] = batch.at.isoformat()
     if batch.roster is None:
         if batch.present_roster is not None:
             prune_board_watermarks(state, batch.present_roster - batch.conflicts)
@@ -298,7 +310,7 @@ def replay_board_watermarks(state, batch):
         version = row.get("version")
         row_date = valid_date(row.get("row_date"))
         scope = board_class_version(row, page), page, row_date
-        previous = state["prior_classes"].get(name)
+        previous = state.get("prior_classes", {}).get(name)
         if previous is not None:
             same_marker = (
                 row_date and row_date <= batch_page.date().isoformat()
@@ -312,7 +324,7 @@ def replay_board_watermarks(state, batch):
                 and row.get("applicable") is True
             ):
                 record_class_version(state, name, previous, batch.at.isoformat())
-        current = state["class_versions"].get(name)
+        current = state.get("class_versions", {}).get(name)
         if current is not None and not marker_matches_scope(current, page, scope):
             clear_watermark(state, name, "class_versions")
 
@@ -321,8 +333,8 @@ def recover_board_baseline(state, args, observed, timeline):
     earlier_day = (date.fromisoformat(args.day) - timedelta(days=1)).isoformat()
     earlier = formal_receipts_in_dir(args.state_dir_fd, earlier_day)
     earlier_timeline = reconcile_board_batches([
-        formal_board_observation(receipt)
-        for receipt in earlier if receipt.observed < observed
+        entry for receipt in earlier
+        for entry in formal_board_observations(receipt, cutoff=observed)
     ])
     timeline = [*earlier_timeline, *timeline]
     if not timeline:
@@ -347,6 +359,7 @@ def recover_board_baseline(state, args, observed, timeline):
     # Only an agreed page seeds the clock. Class watermarks also need a closed roster.
     state.update(
         page_timestamp=page.isoformat(), advanced=advanced, class_versions=versions,
+        page_observed_at=baseline_at.isoformat(), page_snapshot={},
         watermark_at=dict.fromkeys(versions, baseline_at.isoformat()),
         prior_classes={}, prior_watermark_at={},
         completed={}, completed_dates={}, completed_at={},
@@ -372,7 +385,8 @@ def board_observation(state, args, board, observed):
         page_timestamp_display=board.get("page_timestamp"),
         page_update=update_status(board.get("page_indicator"), today),
     )
-    tentative_page = instant(state.get("page_observed_at")) == observed
+    page_at = instant(state.get("page_observed_at"))
+    tentative_page = page_at == observed
     saved_page = state.get("page_snapshot", {}) if tentative_page else state
     previous_time = instant(saved_page.get("page_timestamp"))
     boards, archived_members = archived_board_context(args, observed)
@@ -386,6 +400,21 @@ def board_observation(state, args, board, observed):
         ),
         default=None,
     )
+    if page_at is not None and page_at < observed:
+        saved_batch = next(
+            (batch for batch in earlier_timeline if batch.at == page_at), None,
+        )
+        if saved_batch is not None and saved_batch.verified_page != previous_time:
+            restore_board_page_snapshot(state)
+            for batch in earlier_timeline:
+                if batch.at >= page_at:
+                    replay_board_watermarks(state, batch)
+            previous_time = instant(state.get("page_timestamp"))
+            if previous_time is not None and (
+                archived_page is None or previous_time > archived_page
+            ):
+                restore_board_page_snapshot(state)
+                previous_time = None
     if previous_time is None and not tentative_page:
         previous_time = recover_board_baseline(
             state, args, observed, earlier_timeline,
@@ -537,7 +566,7 @@ def board_observation(state, args, board, observed):
 FIELDS = ("temperature", "strength", "signals")
 
 
-def daily_boards(state_dir_fd, day, before, *, launch=None, launched_at=None):
+def daily_formal_receipts(state_dir_fd, day, before, *, launch=None, launched_at=None):
     for report_day in (day, (date.fromisoformat(day) - timedelta(days=1)).isoformat()):
         same_day = report_day == day
         for receipt in formal_receipts_in_dir(
@@ -545,7 +574,7 @@ def daily_boards(state_dir_fd, day, before, *, launch=None, launched_at=None):
             launched_at if same_day else None,
         ):
             if receipt.observed < before:
-                yield receipt.proof, receipt.completed
+                yield receipt
 
 
 def formal_receipts_in_dir(state_dir_fd, day, launch=None, launched_at=None):
@@ -592,10 +621,14 @@ def replay_comparison_receipt(by_time):
 def prior_members(args, name, candidate, observed):
     matching = []
     launched_at = instant(getattr(args, "launched_at", None))
-    for board, completed_at in daily_boards(
+    formal_boards = []
+    for receipt in daily_formal_receipts(
         args.state_dir_fd, args.day, observed,
         launch=args.launch, launched_at=launched_at,
     ):
+        board, _, _, completed_at, _, _ = receipt
+        day = board["report_date"]
+        formal_boards.extend(formal_board_observations(receipt, cutoff=observed))
         rows = [
             row
             for row in board["rows"]
@@ -613,10 +646,10 @@ def prior_members(args, name, candidate, observed):
         board_page = page_time(board).isoformat()
         board_scope = board_class_version(row, board_page), board_page, row_date
         board_observed = instant(board["observed_at"])
-        start, end = visual_report_window(board["report_date"])
-        if board["report_date"] == args.day and launched_at is not None:
+        start, end = visual_report_window(day)
+        if day == args.day and launched_at is not None:
             start = max(start, launched_at)
-        by_time, scopes = {}, []
+        observations = []
         for proof in lists:
             if not (
                 isinstance(proof, dict) and proof.get("group") == name
@@ -635,27 +668,41 @@ def prior_members(args, name, candidate, observed):
                 proof, board, row_date, at, earlier=at < board_observed,
             )
             if scope is not None and same_board_class_scope(*scope, *board_scope):
-                scopes.append(scope)
-                by_time.setdefault(at, []).append(comparison_snapshot(proof, row_date))
-        if by_time:
-            snapshot = (
-                replay_comparison_receipt(by_time) if comparison_scopes_agree(scopes)
-                else None
-            )
-            matching.append((max(by_time), scopes, snapshot))
+                snapshot = comparison_snapshot(proof, row_date)
+                observations.append((at, (scope,), snapshot))
+        scopes = tuple(scopes[0] for _, scopes, _ in observations)
+        if observations and not comparison_scopes_agree(scopes):
+            matching.append((max(item[0] for item in observations), scopes, None))
+        else:
+            matching.extend(observations)
     if not matching:
         return {}, {}, False
-    latest_at = max(at for at, _, _ in matching)
-    latest = [
-        (scopes, snapshot) for at, scopes, snapshot in matching if at == latest_at
-    ]
-    if any(snapshot is None for _, snapshot in latest) or not comparison_scopes_agree(
-        scope for scopes, _ in latest for scope in scopes
+    latest_at = max(item[0] for item in matching)
+    latest = [item for item in matching if item[0] == latest_at]
+    latest_scopes = [scope for _, scopes, _ in latest for scope in scopes]
+    if any(item[2] is None for item in latest) or not comparison_scopes_agree(
+        latest_scopes,
     ):
         return {}, {}, False
-    merged = merge_comparison_snapshots(
-        (*snapshot, snapshot[2]) for _, snapshot in latest
-    )
+    timeline = reconcile_board_batches(formal_boards)
+    selected = []
+    for at, scopes, snapshot in matching:
+        if not comparison_scopes_agree([*latest_scopes, *scopes]):
+            continue
+        if at < latest_at and any(
+            board_timeline_broke_scope(timeline, name, scope, at, latest_at)
+            for scope in scopes
+        ):
+            continue
+        selected.append((at, scopes, snapshot))
+    if not comparison_scopes_agree(
+        [*latest_scopes, *(scope for _, scopes, _ in selected for scope in scopes)],
+    ):
+        return {}, {}, False
+    by_time = {}
+    for at, _, snapshot in selected:
+        by_time.setdefault(at, []).append(snapshot)
+    merged = replay_comparison_receipt(by_time)
     return merged[:3] if merged is not None else ({}, {}, False)
 
 
@@ -864,11 +911,14 @@ def members_observation(state, args, payload, observed):
             board,
         ) for board in pool["board_observations"]
     ]
-    with open_nofollow_dir(args.day, parent_fd=args.state_dir_fd) as fd:
-        formal = formal_day_board_observations(
-            fd, args.day, args.launch, instant(args.launched_at),
-        )
-    timeline = reconcile_board_batches(merge_board_observations(boards, formal))
+    launched_at = instant(args.launched_at)
+    receipts = formal_receipts_in_dir(
+        args.state_dir_fd, args.day, args.launch, launched_at,
+    )
+    timeline = reconcile_board_batches(merge_board_observations(boards, (
+        entry for receipt in receipts
+        for entry in formal_board_observations(receipt, cutoff=observed)
+    )))
     withheld = {
         "status": "partial", "complete": False, "changes": [], "members": [],
         "stale_members": [],
@@ -877,8 +927,15 @@ def members_observation(state, args, payload, observed):
     cutoff_parent = effective_parent_at(timeline, name, cutoff)
     target_row = cutoff_parent[1] if cutoff_parent[0] == "present" else None
     parent_inapplicable = target_row is not None and not target_row["applicable"]
+    merged_members = merge_member_observations(
+        (
+            (page_time(scan), instant(scan["observed_at"]), scan)
+            for scan in pool["member_observations"]
+        ),
+        formal_comparison_member_entries(receipts, observed, launched_at),
+    )
     live_batches = live_hourly_batches(
-        pool["member_observations"], timeline, name, observed,
+        (scan for _, _, scan in merged_members), timeline, name, observed,
     )
     live_obs = live_batches[observed][1]
     obs_reconciliation = (
@@ -1036,6 +1093,7 @@ def apply_observation(state, args, payload, slot, observed):
         if active and (
             instant(active.get("observed_at")) != observed
             or active.get("completions") or active.get("page_completions")
+            or active.get("members_observed")
             or (instant(state.get("last_observed_at")) or observed) != observed
         ):
             return empty | {"status": "board_already_observed"}
@@ -1046,10 +1104,11 @@ def apply_observation(state, args, payload, slot, observed):
             state["last_observed_at"] = observed.isoformat()
     else:
         result = members_observation(state, args, payload, observed)
-        if result["status"] in {"complete", "partial"} and (
-            instant(state.get("last_observed_at")) or observed
-        ) <= observed:
-            state["last_observed_at"] = observed.isoformat()
+        if result["status"] in {"complete", "partial"}:
+            if isinstance(state.get("active"), dict):
+                state["active"]["members_observed"] = True
+            if (instant(state.get("last_observed_at")) or observed) <= observed:
+                state["last_observed_at"] = observed.isoformat()
     return result
 
 

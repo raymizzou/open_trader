@@ -1690,18 +1690,17 @@ def locked_file_dir(dir_fd, lock_name):
 
 
 def read_visual_bytes(stream, info, *, private=False, max_bytes=16_000_000):
-    if not private:
-        return stream.read()
-    if (
+    if private and (
         info.st_uid != os.geteuid() or info.st_nlink != 1
         or info.st_mode & 0o077
-        or (max_bytes is not None and info.st_size > max_bytes)
     ):
         raise PermissionError(
             "visual input ownership, type or permissions do not match"
         )
     if max_bytes is None:
         return stream.read()
+    if info.st_size > max_bytes:
+        raise ValueError("visual input exceeds the supported size")
     raw = stream.read(max_bytes + 1)
     if len(raw) > max_bytes:
         raise ValueError("visual input exceeds the supported size")
@@ -2081,31 +2080,68 @@ def load_formal_history(fd, day, launch):
 
 
 def read_private_formal_file(fd, filename):
-    raw = read_nofollow_bytes(fd, filename, missing_ok=True, private=True)
+    raw = read_nofollow_bytes(
+        fd, filename, missing_ok=True, private=True, max_bytes=None,
+    )
     if raw is None:
         return None, None
-    value = json.loads(raw)
+    value = json.loads(raw.decode("utf-8-sig"))
     if not isinstance(value, dict):
         raise ValueError("invalid formal board receipt")
-    return value, hashlib.sha256(raw).hexdigest()
+    return value, raw
 
 
-def verified_current_formal_api(proof, completion, acquisition, day, start):
-    calls = acquisition.get("board_api_calls")
-    if acquisition.get("method") != "visual_api" and not (
-        isinstance(calls, (int, float)) and calls > 0
-    ):
-        return True
+def check_formal_acquisition(proof, completion, day, start):
     if "completed_at" not in completion and proof.get("hourly_comparison_members"):
         proof = proof | {"hourly_comparison_members": []}
-    checked = fresh_board(
+    return fresh_board(
         proof, day, proof["launch"], start.isoformat(), completion.get("completed_at"),
         cutoff_supplied="completed_at" in completion,
     )
-    return type(calls) is int and all(
+
+
+def verified_current_formal_api(proof, completion, acquisition, day, start):
+    calls = acquisition.get("board_api_calls"), proof.get("board_api_calls")
+    if acquisition.get("method") != "visual_api" and not any(
+        isinstance(count, (int, float)) and count > 0 for count in calls
+    ):
+        return True
+    checked = check_formal_acquisition(proof, completion, day, start)
+    return all(type(count) is int for count in calls) and all(
         checked.get(key) == acquisition.get(key)
         for key in (*FORMAL_ACQUISITION_FIELDS, "rows")
     )
+
+
+def current_formal_receipt(fd, completion, day, launch, launched_at):
+    if completion is None:
+        return None, None
+    try:
+        proof, raw = read_private_formal_file(fd, FORMAL_PROOF)
+    except (OSError, ValueError):
+        return None, None
+    digest = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    current = validate_formal_receipt(
+        proof, completion, digest, day, launch, launched_at,
+    )
+    if current is not None and verified_current_formal_api(
+        proof, completion, current.acquisition, day,
+        launched_at or visual_report_window(day)[0],
+    ):
+        return current, raw
+    return None, None
+
+
+def checked_formal_history_proof(record):
+    proof_raw = record.get("proof_raw")
+    acquisition = record.get("acquisition")
+    if not isinstance(proof_raw, str) or not isinstance(acquisition, dict):
+        raise ValueError("formal board history digest mismatch")
+    raw = proof_raw.encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    if not digest == record.get("proof_sha256") == acquisition.get("proof_sha256"):
+        raise ValueError("formal board history digest mismatch")
+    return digest, json.loads(proof_raw.removeprefix("\ufeff"))
 
 
 def read_formal_board_receipts(day_dir_fd, day, launch=None, launched_at=None):
@@ -2116,38 +2152,21 @@ def read_formal_board_receipts(day_dir_fd, day, launch=None, launched_at=None):
     try:
         completion, _ = read_private_formal_file(day_dir_fd, FORMAL_COMPLETION)
     except (OSError, ValueError):
-        return []
-    current, current_sha = None, None
-    if completion is not None:
-        acquisition = completion.get("acquisition")
-        if isinstance(acquisition, dict):
-            current_sha = acquisition.get("proof_sha256")
-        try:
-            proof, digest = read_private_formal_file(day_dir_fd, FORMAL_PROOF)
-        except (OSError, ValueError):
-            proof, digest = None, None
-        current = validate_formal_receipt(
-            proof, completion, digest, day, launch, launched_at,
-        )
-        if current is not None and not verified_current_formal_api(
-            proof, completion, current.acquisition, day, start,
-        ):
-            current = None
+        completion = None
+    current, _ = current_formal_receipt(
+        day_dir_fd, completion, day, launch, launched_at,
+    )
     verified = {current.sha256: current} if current is not None else {}
     for record in history["receipts"] if history is not None else ():
-        digest = record.get("proof_sha256")
-        if digest == current_sha:
+        digest, proof = checked_formal_history_proof(record)
+        if digest in verified:
             continue
-        proof = record.get("proof")
         receipt = validate_formal_receipt(
             proof, record, digest, day, history["launch"], launched_at,
         )
         if receipt is None:
             continue
-        checked = fresh_board(
-            proof, day, record["launch"], start.isoformat(),
-            record.get("completed_at"), cutoff_supplied="completed_at" in record,
-        )
+        checked = check_formal_acquisition(proof, record, day, start)
         if all(
             checked.get(key) == receipt.acquisition.get(key)
             for key in FORMAL_ACQUISITION_FIELDS
@@ -2158,16 +2177,22 @@ def read_formal_board_receipts(day_dir_fd, day, launch=None, launched_at=None):
     )
 
 
-def formal_board_observation(receipt, *, cutoff=None):
+def formal_board_observations(receipt, *, cutoff=None):
+    if cutoff is not None and receipt.observed > cutoff:
+        return []
     board, observed, page, _, acquisition, _ = receipt
     day = board["report_date"]
     page_day = page.date().isoformat()
     conflicts = duplicate_board_classes(board["rows"])
-    publishable = {
+    calendar_applicable = {
         row["name"] for row in board["rows"]
-        if visual_board_row(row, page_day) and row["name"] not in conflicts
+        if formal_board_row(row, page_day) and row["name"] not in conflicts
         and page.date() == observed.date() and row.get("indicator") == "green"
         and applicable_class(board, row, day, observed)
+    }
+    publishable = {
+        row["name"] for row in board["rows"]
+        if visual_board_row(row, page_day) and row["name"] in calendar_applicable
     }
     page_update = "updated" if page.date() == observed.date() else "stale"
     entry = board_archive_entry(
@@ -2181,13 +2206,17 @@ def formal_board_observation(receipt, *, cutoff=None):
         slot=observed.replace(minute=0, second=0, microsecond=0).isoformat(),
         complete=entry["complete"] and acquisition["visual_status"] == "complete",
     )
+    for row in entry["rows"]:
+        if not board_text(row.get("source")) and row["name"] in calendar_applicable:
+            row["_applicable_without_source"] = True
     fallback, gaps = board.get("fallback"), board.get("gaps")
     fallback_at = (
         visual_instant(fallback.get("observed_at"))
         if isinstance(fallback, dict) else None
     )
     acquired_rows = acquisition.get("rows")
-    if (
+    calls = acquisition.get("board_api_calls")
+    if not (
         acquisition.get("method") == "visual_api" and fallback_at is not None
         and isinstance(gaps, list) and isinstance(acquired_rows, list)
         and all(
@@ -2195,31 +2224,44 @@ def formal_board_observation(receipt, *, cutoff=None):
             for row in acquired_rows
         )
     ):
-        if cutoff is not None and fallback_at > cutoff:
-            entry["formal_fallback_pending"] = True
-        else:
-            entry.update(
-                formal_method="visual_api", formal_status=acquisition["status"],
-                formal_board_api_calls=acquisition["board_api_calls"],
-                formal_gaps=gaps, formal_fallback=fallback,
-                formal_tail_seen=board.get("tail_seen"),
-                formal_coverage=acquisition["status"],
-            )
-            if acquisition["status"] == "complete":
-                entry.update(
-                    roster_complete=True,
-                    roster_names=[row["name"] for row in acquired_rows],
-                )
-    return page, observed, entry
+        if type(calls) is int and calls > 0:
+            entry["formal_board_api_calls"] = calls
+        return [(page, observed, entry)]
+    fallback_entry = entry | {
+        "observed_at": fallback_at.isoformat(),
+        "slot": fallback_at.replace(minute=0, second=0, microsecond=0).isoformat(),
+        "formal_observed_at": observed.isoformat(),
+        "formal_method": "visual_api", "formal_status": acquisition["status"],
+        "formal_board_api_calls": calls, "formal_gaps": gaps,
+        "formal_fallback": fallback, "formal_tail_seen": board.get("tail_seen"),
+        "formal_coverage": acquisition["status"],
+    }
+    if acquisition["status"] == "complete":
+        fallback_entry.update(
+            roster_complete=True, roster_names=[row["name"] for row in acquired_rows],
+        )
+    if fallback_at == observed:
+        return [(page, observed, fallback_entry)]
+    fallback_entry.update(rows=[], formal_visual_rows=entry["rows"])
+    fallback_entry.pop("conflicting_rows", None)
+    fallback_entry.pop("conflicting_classes", None)
+    visual = entry | {
+        "complete": False, "roster_complete": False, "formal_fallback_pending": True,
+    }
+    visual.pop("roster_names", None)
+    observations = [(page, observed, visual)]
+    if cutoff is None or fallback_at <= cutoff:
+        observations.append((page, fallback_at, fallback_entry))
+    return observations
 
 
 def formal_day_board_observations(
     day_dir_fd, day, launch, launched_at=None, *, cutoff=None,
 ):
     return [
-        formal_board_observation(receipt, cutoff=cutoff)
+        entry
         for receipt in read_formal_board_receipts(day_dir_fd, day, launch, launched_at)
-        if cutoff is None or receipt.observed <= cutoff
+        for entry in formal_board_observations(receipt, cutoff=cutoff)
     ]
 
 
@@ -2633,9 +2675,21 @@ class BoardBatch(NamedTuple):
     verified_page: datetime | None = None
 
 
+def sourced_applicability_agrees(sourced, formal):
+    return (
+        sourced["applicable"] and board_text(sourced.get("source"))
+        and not board_text(formal.get("source"))
+        and formal.get("_applicable_without_source") is True
+    )
+
+
 def board_rows_agree(first, second):
     return (
-        first["applicable"] == second["applicable"]
+        (
+            first["applicable"] == second["applicable"]
+            or sourced_applicability_agrees(first, second)
+            or sourced_applicability_agrees(second, first)
+        )
         and first.get("market") == second.get("market")
         and first.get("indicator") == second.get("indicator")
         and Decimal(strength_value(first["strength"]))
@@ -2648,11 +2702,15 @@ def board_rows_agree(first, second):
 
 
 def reconciled_board_row(observations):
-    return max(observations, key=lambda item: (
-        board_text(item[0].get("version")), item[1],
+    row, _ = max(observations, key=lambda item: (
+        board_text(item[0].get("version")), board_text(item[0].get("source")),
+        item[0]["applicable"], item[1],
         canonical_page_timestamp(item[0]["page_timestamp"]),
         json.dumps(item[0], sort_keys=True),
-    ))[0]
+    ))
+    return {
+        key: value for key, value in row.items() if key != "_applicable_without_source"
+    }
 
 
 def representative_rows(original, rows_by_name, valid_names):
@@ -2664,6 +2722,24 @@ def representative_rows(original, rows_by_name, valid_names):
         ])
         for row in original["rows"] if (name := row["name"]) in valid_names
     ]
+
+
+def fallback_board_conflicts(boards, rows_by_name):
+    facts, conflicts = {}, set()
+    for board in boards:
+        fallback = board.get("formal_fallback")
+        if fallback is None:
+            continue
+        for row in fallback["rows"]:
+            name, field = row["name"].strip(), row["field"]
+            value = row["row_date"], Decimal(strength_value(row[field]))
+            fact = fallback["version"], value
+            if facts.setdefault((name, field), fact) != fact or any(
+                (visual["row_date"], Decimal(strength_value(visual[field]))) != value
+                for visual, _ in rows_by_name.get(name, ())
+            ):
+                conflicts.add(name)
+    return conflicts
 
 
 def reconcile_board_batches(board_entries):
@@ -2707,6 +2783,7 @@ def reconcile_board_batches(board_entries):
         }
         for board in boards:
             conflicts.update(board.get("conflicting_classes", ()))
+        conflicts.update(fallback_board_conflicts(boards, rows_by_name))
         for first, second in combinations(closed_rosters, 2):
             conflicts.update(first ^ second)
         roster = closed_rosters[0] if closed_rosters and not conflicts else None
@@ -2754,7 +2831,10 @@ def reconcile_board_batches(board_entries):
                 "rows": representative_rows(original, rows_by_name, rows),
             }
         elif len(boards) == 1 and not unresolved:
-            representative = boards[0]
+            original = boards[0]
+            representative = original | {
+                "rows": representative_rows(original, rows_by_name, rows),
+            }
         else:
             original = boards[0]
             representative = original | {
@@ -2771,8 +2851,16 @@ def reconcile_board_batches(board_entries):
         if conflicts or len(closed_pages) > 1:
             representative = {
                 key: value for key, value in representative.items()
-                if not key.startswith("formal_")
+                if not key.startswith("formal_") or key in (
+                    "formal_board_api_calls", "formal_observed_at",
+                    "formal_visual_rows",
+                )
             }
+            if "formal_visual_rows" in representative:
+                representative["formal_visual_rows"] = [
+                    row for row in representative["formal_visual_rows"]
+                    if row["name"] not in conflicts
+                ]
         timeline.append(BoardBatch(
             at, representative, roster, present_roster, conflicts, rows, observed_rows,
             verified_page,
@@ -2959,7 +3047,8 @@ def class_scan_members(scan):
 
 def class_scan_metadata(scan, complete):
     entry = {
-        key: value for key, value in scan.items() if key not in VISUAL_MEMBER_LISTS
+        key: value for key, value in scan.items()
+        if key not in (*VISUAL_MEMBER_LISTS, "formal_comparison")
     }
     entry["complete"] = complete
     if not complete:
@@ -2989,7 +3078,7 @@ def reconcile_compatible_scans(scans):
             old_kind, old_member, _ = merged.setdefault(identity, observation)
             if old_kind != kind or not same_member_fact(old_member, member):
                 conflicts.add(identity)
-        if scan["complete"]:
+        if scan["complete"] or scan.get("roster_closed") is True:
             complete_sets.append(identities)
     merged_set = {(identity, kind) for identity, (kind, _, _) in merged.items()}
     for identities in complete_sets:
@@ -2997,7 +3086,7 @@ def reconcile_compatible_scans(scans):
     for identity in conflicts:
         merged.pop(identity, None)
     roster_closed = bool(complete_sets)
-    complete = roster_closed and not conflicts
+    complete = any(scan["complete"] for scan in scans) and not conflicts
     return class_scan_metadata(scans[0], complete), merged, conflicts, roster_closed
 
 
@@ -3402,6 +3491,8 @@ def comparison_member_proof(scan):
 
 def formal_comparison_scans(receipts, cutoff, launched_at):
     for receipt in receipts:
+        if receipt.observed > cutoff:
+            continue
         board = receipt.proof
         start, end = visual_report_window(board["report_date"])
         if launched_at is not None:
@@ -3478,8 +3569,69 @@ def comparison_evidence_key(proof):
             "tail_evidence", "complete", "roster_closed", "conflicting_members",
             *RECONCILIATION_FIELDS,
         )},
-        "scope": scope, "observed_at": at.isoformat(), "members": members,
+        "scope": scope, "observed_at": at.isoformat(),
+        "members": sorted(members, key=lambda row: json.dumps(row, sort_keys=True)),
     }, sort_keys=True)
+
+
+def formal_comparison_member_entries(receipts, cutoff, launched_at):
+    for page, at, proof in formal_comparison_scans(receipts, cutoff, launched_at):
+        row_date = proof["row_date"]
+        facts, stale, complete, conflicts = verified_members_with_conflicts(
+            proof, row_date,
+        )
+        recorded = proof.get("conflicting_members")
+        if isinstance(recorded, list):
+            conflicts.update(
+                tuple(row[field] for field in MEMBER_IDENTITY) for row in recorded
+                if isinstance(row, dict)
+                and all(board_text(row.get(field)) for field in MEMBER_IDENTITY)
+            )
+        snapshot = comparison_snapshot(proof, row_date)
+        scan = {
+            key: proof[key] for key in (
+                "group", "report_date", "launch", "row_date", "page_timestamp",
+                "page_timestamp_display", "version_key", "class_version", "source",
+                "member_count", "tail_seen", "tail_evidence", "slot",
+                *RECONCILIATION_FIELDS,
+            ) if key in proof
+        } | {
+            "observed_at": at.isoformat(), "formal_comparison": True,
+            "complete": complete and not conflicts and snapshot is not None,
+            "roster_closed": snapshot is not None and snapshot[3],
+            "members": [
+                dict(zip(MEMBER_IDENTITY, identity), **fact)
+                for identity, fact in facts.items() if identity not in conflicts
+            ],
+            "stale_members": [
+                dict(zip(MEMBER_IDENTITY, identity), status="stale_date",
+                     applicable=False, **fact)
+                for identity, fact in stale.items() if identity not in conflicts
+            ],
+        }
+        if conflicts:
+            scan["conflicting_members"] = [
+                dict(zip(MEMBER_IDENTITY, identity)) for identity in sorted(conflicts)
+            ]
+        yield page, at, scan
+
+
+def merge_member_observations(hourly_members, formal_members):
+    def signature(scan):
+        return comparison_evidence_key(scan | {
+            "page_time_iso": scan["page_timestamp"],
+            "members": scan["members"] + scan["stale_members"],
+            "roster_closed": scan["complete"] or scan.get("roster_closed") is True,
+        })
+
+    merged = list(hourly_members)
+    seen = {signature(scan) for _, _, scan in merged}
+    for entry in formal_members:
+        key = signature(entry[2])
+        if key not in seen:
+            seen.add(key)
+            merged.append(entry)
+    return merged
 
 
 def formal_comparison_live(scan, parent):
@@ -3542,11 +3694,14 @@ def anchored_epoch_comparisons(
 def export_board_acquisition(
     entry, class_entries, timeline, receipts=(), cutoff=None, launched_at=None,
 ):
-    rows, complete = entry["rows"], entry["complete"]
-    board_observed = visual_instant(entry["observed_at"])
+    rows = entry.get("formal_visual_rows", entry["rows"])
+    complete = entry["complete"]
+    board_at = visual_instant(entry["observed_at"])
+    proof_observed = entry.get("formal_observed_at") or entry["observed_at"]
+    board_observed = visual_instant(proof_observed)
     parent_rows = {row["name"]: row for row in rows}
     selected_parents = {
-        name: effective_parent_at(timeline, name, board_observed)
+        name: effective_parent_at(timeline, name, board_at)
         for name in parent_rows
     }
     group_candidates, scan_batches = {}, {}
@@ -3577,9 +3732,9 @@ def export_board_acquisition(
             scope, row, inherited=inherited,
         ):
             continue
-        start, end = sorted((at, board_observed))
+        start, end = sorted((at, board_at))
         if board_timeline_broke_scope(
-            timeline, name, scope, start, end, inclusive_end=at >= board_observed,
+            timeline, name, scope, start, end, inclusive_end=at >= board_at,
         ):
             continue
         group_candidates.setdefault(name, []).append((index, at, scan))
@@ -3587,7 +3742,7 @@ def export_board_acquisition(
     for name, candidates in group_candidates.items():
         if not board_text(selected_parents[name][1].get("version")):
             candidates = anchored_epoch_comparisons(
-                candidates, timeline, name, board_observed,
+                candidates, timeline, name, board_at,
                 entry["page_timestamp"], parent_rows[name]["row_date"],
             )
         for index, at, scan in candidates:
@@ -3641,7 +3796,8 @@ def export_board_acquisition(
             "board_version", "observed_at",
         ) if key in entry},
         **reconciliation_fields(entry),
-        "mode": "fresh", "attempted": True, "board_api_calls": 0,
+        "mode": "fresh", "attempted": True, "observed_at": proof_observed,
+        "board_api_calls": entry.get("formal_board_api_calls", 0),
         "page_timestamp": (
             entry.get("page_timestamp_display") or entry["page_timestamp"]
         ),
@@ -3660,7 +3816,6 @@ def export_board_acquisition(
     }
     if entry.get("formal_method") == "visual_api":
         acquisition.update(
-            board_api_calls=entry["formal_board_api_calls"],
             gaps=entry["formal_gaps"], fallback=entry["formal_fallback"],
             tail_seen=entry["formal_tail_seen"], coverage=entry["formal_coverage"],
         )
@@ -3703,7 +3858,10 @@ def export_visual_evidence(args):
             receipts = read_formal_board_receipts(
                 input_fd, args.day, args.launch, launched_at,
             )
-            formal_boards = [formal_board_observation(receipt) for receipt in receipts]
+            formal_boards = [
+                entry for receipt in receipts
+                for entry in formal_board_observations(receipt)
+            ]
             validated = validate_visual_pool(
                 pool, args.day, args.launch, start, end, launched_at,
                 extra_boards=formal_boards,
@@ -3711,7 +3869,10 @@ def export_visual_evidence(args):
         eligible = [receipt for receipt in receipts if receipt.observed <= cutoff]
         validated["board_observations"] = merge_board_observations(
             validated["board_observations"],
-            (formal_board_observation(receipt, cutoff=cutoff) for receipt in eligible),
+            (
+                entry for receipt in eligible
+                for entry in formal_board_observations(receipt, cutoff=cutoff)
+            ),
         )
         value = visual_export_value(args, cutoff, validated, eligible, launched_at)
         if output_fd is not None:
@@ -3770,7 +3931,10 @@ def visual_export_value(args, cutoff, validated, receipts=(), launched_at=None):
         acquisition = export_board_acquisition(
             selected, member_scans, timeline, receipts, cutoff, launched_at,
         )
-    classes, historical_classes = export_classes(member_scans, timeline)
+    merged_members = merge_member_observations(
+        member_scans, formal_comparison_member_entries(receipts, cutoff, launched_at),
+    )
+    classes, historical_classes = export_classes(merged_members, timeline)
     return {
         "schema_version": 1, "report_date": args.day, "launch": args.launch,
         "cutoff": args.cutoff, "board_api_calls": 0, "board": board,
@@ -4026,12 +4190,12 @@ def read_board_result(path, day, launch, launched_at, cutoff, *, cutoff_supplied
             open_regular_file(fd, path.name) as (stream, info),
         ):
             try:
-                raw = read_visual_bytes(stream, info, private=True)
+                raw = read_visual_bytes(stream, info, private=True, max_bytes=None)
                 private = True
             except PermissionError:
-                raw = read_visual_bytes(stream, info)
+                raw = read_visual_bytes(stream, info, max_bytes=None)
                 private = False
-        proof = json.loads(raw)
+        proof = json.loads(raw.decode("utf-8"))
     except FileNotFoundError:
         return missing, None
     except (OSError, ValueError):
@@ -4042,31 +4206,67 @@ def read_board_result(path, day, launch, launched_at, cutoff, *, cutoff_supplied
         proof, day, launch, launched_at, cutoff, cutoff_supplied=cutoff_supplied,
     )
     result["proof_sha256"] = hashlib.sha256(raw).hexdigest()
-    return result, proof if private else None
+    return result, raw if private else None
 
 
-def archive_formal_receipt(fd, args, proof, receipt):
-    if proof is None:
-        return
+def formal_history_record(raw, receipt):
     acquisition = receipt["acquisition"]
-    digest = acquisition.get("proof_sha256")
-    if validate_formal_receipt(
-        proof, receipt, digest, args.day, args.launch, visual_instant(args.launched_at),
-    ) is None:
-        return
-    record = {
+    return {
         key: receipt[key] for key in (
             "report_date", "launch", "collection", "acquisition", "completed_at",
         ) if key in receipt
-    } | {"proof": proof, "proof_sha256": digest}
+    } | {"proof_raw": raw.decode("utf-8"), "proof_sha256": acquisition["proof_sha256"]}
+
+
+def archive_formal_receipt(fd, args, raw, receipt, legacy):
+    current = None
+    if raw is not None:
+        digest = hashlib.sha256(raw).hexdigest()
+        if validate_formal_receipt(
+            json.loads(raw), receipt, digest, args.day, args.launch,
+            visual_instant(args.launched_at),
+        ) is not None:
+            current = formal_history_record(raw, receipt)
+    if legacy is None and current is None:
+        return None
     with locked_file_dir(fd, FORMAL_HISTORY + ".lock"):
-        history = load_formal_history(fd, args.day, args.launch) or {
+        prior = load_formal_history(fd, args.day, args.launch)
+        history = prior or {
             "schema_version": 1, "report_date": args.day, "launch": args.launch,
             "receipts": [],
         }
-        records = {item.get("proof_sha256"): item for item in history["receipts"]}
-        records[digest] = record
-        save_in_dir(fd, FORMAL_HISTORY, history | {"receipts": list(records.values())})
+        records = {
+            checked_formal_history_proof(item)[0]: item for item in history["receipts"]
+        }
+        if legacy is not None:
+            records.setdefault(legacy["proof_sha256"], legacy)
+        if current is not None:
+            records[current["proof_sha256"]] = current
+        written = history | {"receipts": list(records.values())}
+        if written == prior:
+            return None
+        save_in_dir(fd, FORMAL_HISTORY, written)
+        return prior, written
+
+
+def restore_formal_history(fd, args, update):
+    if update is None:
+        return
+    prior, written = update
+    with locked_file_dir(fd, FORMAL_HISTORY + ".lock"):
+        if load_formal_history(fd, args.day, args.launch) != written:
+            return
+        if prior is None:
+            os.unlink(FORMAL_HISTORY, dir_fd=fd)
+        else:
+            save_in_dir(fd, FORMAL_HISTORY, prior)
+
+
+def closeout_existing_receipt(fd, args):
+    existing, _ = read_private_formal_file(fd, args.state.name)
+    if existing is not None and existing.get("launch") != args.launch:
+        raise ValueError("completion belongs to another launch")
+    return existing
 
 
 def closeout(args):
@@ -4128,12 +4328,24 @@ def closeout(args):
         acquisition=acquisition,
     )
     with open_nofollow_dir(args.state.parent) as fd:
-        with locked_file_dir(fd, args.state.name + ".lock"):
-            existing, _ = read_private_formal_file(fd, args.state.name)
-            if existing is not None and existing.get("launch") != args.launch:
-                raise ValueError("completion belongs to another launch")
-            save_in_dir(fd, args.state.name, receipt)
-        archive_formal_receipt(fd, args, private_proof, receipt)
+        lock_name = args.state.name + ".lock"
+        with locked_file_dir(fd, lock_name):
+            existing = closeout_existing_receipt(fd, args)
+            _, legacy_raw = current_formal_receipt(
+                fd, existing, args.day, args.launch, visual_instant(launched_at),
+            )
+        legacy = formal_history_record(legacy_raw, existing) if legacy_raw else None
+        update = archive_formal_receipt(fd, args, private_proof, receipt, legacy)
+        try:
+            with locked_file_dir(fd, lock_name):
+                closeout_existing_receipt(fd, args)
+                save_in_dir(fd, args.state.name, receipt)
+        except (OSError, ValueError):
+            try:
+                restore_formal_history(fd, args, update)
+            except (OSError, ValueError):
+                pass
+            raise
     result = {"collection": receipt["collection"]}
     if "reason" in acquisition:
         result["reason"] = acquisition["reason"]
