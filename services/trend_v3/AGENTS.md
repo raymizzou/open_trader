@@ -250,17 +250,21 @@ and the existing-stack release checklist.
    pending uploads, holdings refreshes, and active or pending original-tab handoffs.
    Include any companion still running from the previous report day. Let work
    bound to the active pin settle. Defer the switch if you cannot confirm that
-   this work has finished. Back up the installed files you will change. Set
-   `PIN` and `SERVICE_ROOT` in `daily_release.py`, all `skill-releases/<SHA>/`
-   paths in the scheduled SOP, and the SOP's `report_sha` passed to
-   `publish-report --release` to the same release. Only if scripts in
+   this work has finished. Back up the installed files you will change. Point
+   `PIN` and `SERVICE_ROOT` in `daily_release.py` to the approved release. In the
+   same switch, follow the scheduled SOP's full replacement rule. Update every
+   release SHA reference in the SOP as one set, including all `skill-releases/<SHA>/`
+   paths, `report_sha` passed to `publish-report --release`, the evidence-source
+   commit, and the `git -C` verification commit. Only if scripts in
    `services/trend_v3/host/` changed, generate the candidate host files with
    [host/prepare.py](host/prepare.py) and copy the updated files to the installed paths.
    Unload and reload `com.ray.trend507-daily` only when its schedule plist changed.
    See the host-file, lifecycle, and schedule candidate details in [host/README.md](host/README.md).
-4. Verify read-only that `daily_release.py` (`PIN` and `SERVICE_ROOT`), the SOP's
-   `skill-releases/<SHA>/` template and Skill paths, and the actual
-   `publish-report --release` value from `report_sha` all identify `<SHA>`.
+4. Verify read-only that `daily_release.py` (`PIN` and `SERVICE_ROOT`) and every
+   scheduled SOP release SHA reference from Step 3 identify `<SHA>`. Check all
+   snapshot paths, the actual `publish-report --release` value, the evidence-source
+   commit, and the `git -C` verification commit. Confirm that the SHA of the
+   release being replaced is absent from the SOP.
    Use the actual scheduled and SOP Python interpreters with their configured
    import paths. Verify the required dependencies and confirm that the imported
    `trend_v3` module resolves to the approved snapshot. If you reloaded launchd,
@@ -271,19 +275,22 @@ With explicit rollback authorization, repeat the read-only check for in-flight
 work bound to the active pin. Defer rollback until that work has settled. If
 dependencies or Python requirements changed, reuse or restore the compatible
 prior interpreter and runtime environment. Restore `daily_release.py` (`PIN`
-and `SERVICE_ROOT`), all scheduled SOP snapshot paths, and `report_sha` (the
-`publish-report --release` value) together for the retained snapshot at
-`~/.config/trend-animals/skill-releases/<PREV_SHA>`. Restore any changed host
-files or schedule plist from the backups. Reload the job only if the schedule
-plist changed. Repeat Step 4 read-only against `<PREV_SHA>` with the restored
-scheduled and SOP interpreters.
+and `SERVICE_ROOT`) and every scheduled SOP release SHA reference together to
+the retained snapshot at `~/.config/trend-animals/skill-releases/<PREV_SHA>`.
+Apply the same full replacement rule from Step 3. Restore any changed host files
+or schedule plist from the backups. Reload the job only if the schedule plist
+changed. Repeat Step 4 read-only against `<PREV_SHA>` with the restored scheduled
+and SOP interpreters.
 
 By default keep three snapshots in total, the active snapshot and the two most
 recent prior snapshots. Also keep any snapshot referenced by the active `PIN`,
 a running or pending same-day report tab, an open paper position, or a pending
-paper close verification. Exit verification can need `纪律.md` from the opening
-snapshot after the report tab closes. Prune an older snapshot only when you can
-verify that none of these references exist. Keep it if any reference is unknown.
+paper close verification. Also keep the opening snapshot of any closed paper
+trade whose opening SHA is still used to recalculate cumulative Kelly statistics
+in later reports. Exit verification and cumulative Kelly calculations can need
+`纪律.md` from the opening snapshot after the original report tab closes. Prune
+an older snapshot only when you can verify that none of these references exist.
+Keep it if any reference is unknown.
 
 Legacy OpenTrader services (`gateway`, `legacy`, `account`, and `prediction`)
 follow [Deployment Preflight](../../docs/operations/deployment-preflight.md) and
