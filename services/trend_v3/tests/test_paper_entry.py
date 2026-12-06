@@ -10818,13 +10818,16 @@ def test_intraday_upgrade_verifies_v1_and_formal_rerun_publishes_v2(
     assert {path.name for path in boundary.cloud.iterdir()} == {v1.name, v2.name}
 
 
-@pytest.mark.parametrize("outcome", ["sent", "not_sent", "unknown", "holdings_refresh"])
+@pytest.mark.parametrize(
+    "outcome", ["sent", "not_sent", "unknown", "holdings_refresh", "unknown_reminder"],
+)
 def test_handoff_backoff_cap_and_one_time_blocked_reminder(
     tmp_path, monkeypatch, capsys, delivery_host, outcome,
 ):
     home = tmp_path.resolve()
     holdings_refresh = outcome == "holdings_refresh"
-    if holdings_refresh:
+    unknown_reminder = outcome == "unknown_reminder"
+    if holdings_refresh or unknown_reminder:
         outcome = "sent"
     host = delivery_host
     root, live, boundary = versioned_setup(home, host, monkeypatch)
@@ -10843,6 +10846,9 @@ def test_handoff_backoff_cap_and_one_time_blocked_reminder(
                 raise FileNotFoundError(argv[0])
             if outcome == "unknown":
                 raise subprocess.TimeoutExpired(argv, 8)
+        if unknown_reminder and "send" in argv and argv[-1].startswith("多次请求后"):
+            system_process(argv, **kwargs)
+            raise subprocess.TimeoutExpired(argv, 8)
         return system_process(argv, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", send_process)
@@ -10872,7 +10878,8 @@ def test_handoff_backoff_cap_and_one_time_blocked_reminder(
         notice = scan(540)
         assert notice["status"] == "blocked"
         assert notice["blocked_reason"] == "undisplayed_after_max_attempts"
-        assert notice["sent_attempts"] == 3 and notice["alert_outcome"] == "sent"
+        assert notice["sent_attempts"] == 3
+        assert notice["alert_outcome"] == ("unknown" if unknown_reminder else "sent")
         assert len(boundary.wakes) == 4
         reminder = boundary.wakes[-1]
         assert re.search(r"[\u4e00-\u9fff]", reminder)
@@ -10914,6 +10921,24 @@ def test_handoff_backoff_cap_and_one_time_blocked_reminder(
         assert recovered["status"] == "displayed"
         assert recovered["request_outcome"] == "sent"
         assert "blocked_reason" not in recovered
+        if unknown_reminder:
+            for record in (displayed, recovered):
+                assert record["alert_outcome"] == "unknown"
+                assert record["alert_requested_at"] == stamp + 540
+
+            lifecycle = sys.modules["daily_lifecycle"]
+            monkeypatch.setattr(lifecycle, "cleanup_old_tabs", None, raising=False)
+            monkeypatch.setattr(lifecycle, "record_launch", None, raising=False)
+            spec = importlib.util.spec_from_file_location(
+                "replacement_handoff_guard",
+                Path(host.__file__).with_name("run-daily.py"),
+            )
+            launcher = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(launcher)
+            with pytest.raises(
+                launcher.DispatchError, match="handoff outcome is unknown",
+            ):
+                launcher.require_known_handoff(state, DAY, NATIVE_LAUNCH)
         checked = PREOPEN + timedelta(seconds=1502)
         monkeypatch.setattr(paper_cli, "utc_now", lambda: checked)
         assert paper_cli.verify_host_handoff(
@@ -11243,6 +11268,8 @@ def test_replaced_delivery_ledger_rejects_unbound_entries(
     "absent_journal", "missing_outcome", "bogus_outcome", "bogus_status",
     "digest", "reversed_completion", "negative_attempts", "nonnumeric_attempts",
     "zero_sent_attempts", "invalid_clock", "blocked_reason",
+    "future_request", "future_completion", "different_request", "different_digest",
+    "different_completion", "legitimate_split",
 ])
 def test_host_handoff_requires_complete_present_send_journal(
     tmp_path, monkeypatch, delivery_host, corruption,
@@ -11252,7 +11279,8 @@ def test_host_handoff_requires_complete_present_send_journal(
     stamp = PREOPEN.timestamp()
     assert delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp)["uploaded"]
     state = home / ".config/trend-animals/daily-state"
-    notice = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())
+    notice_path = state / f"{DAY}.paper-handoff.json"
+    notice = json.loads(notice_path.read_bytes())
     journal_path = state / f"{DAY}.paper-handoff-sends.json"
     journal = json.loads(journal_path.read_bytes())
     entry = journal[f"{notice['token']}:execution"]
@@ -11261,6 +11289,13 @@ def test_host_handoff_requires_complete_present_send_journal(
     else:
         if corruption == "missing_outcome":
             del entry["request_outcome"]
+        elif corruption == "future_request":
+            entry.update(requested_at=stamp + 4, completed_at=stamp + 5)
+        elif corruption == "legitimate_split":
+            notice["request_outcome"] = "unknown"
+            notice.pop("completed_at")
+            entry["completed_at"] = stamp + 1
+            private_input(state, notice_path.name, notice)
         else:
             field, value = {
                 "bogus_outcome": ("request_outcome", "bogus"),
@@ -11271,6 +11306,10 @@ def test_host_handoff_requires_complete_present_send_journal(
                 "nonnumeric_attempts": ("sent_attempts", "1"),
                 "zero_sent_attempts": ("sent_attempts", 0),
                 "invalid_clock": ("requested_at", 10**50),
+                "future_completion": ("completed_at", stamp + 3),
+                "different_request": ("requested_at", stamp - 1),
+                "different_digest": ("message_sha256", "c" * 64),
+                "different_completion": ("completed_at", stamp + 1),
                 "blocked_reason": ("blocked_reason", "corrupt_paper_plan"),
             }[corruption]
             entry[field] = value
@@ -11279,8 +11318,8 @@ def test_host_handoff_requires_complete_present_send_journal(
         root / "reports/_evidence" / DAY / "v02/report-verification.json"
     ).read_bytes())
     scope = {"date": DAY, "launch": NATIVE_LAUNCH, "id": NATIVE_SESSION}
-    monkeypatch.setattr(paper_cli, "utc_now", lambda: PREOPEN)
-    if corruption == "absent_journal":
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: PREOPEN + timedelta(seconds=2))
+    if corruption in ("absent_journal", "legitimate_split"):
         assert paper_cli.verify_host_handoff(
             home, scope, info, notice["token"], fresh=True, execution=True,
         )["token"] == notice["token"]
@@ -11291,22 +11330,32 @@ def test_host_handoff_requires_complete_present_send_journal(
             )
 
 
+@pytest.mark.parametrize("phase", ["execution", "planning"])
 def test_displayed_handoff_is_blocked_if_saved_plan_becomes_corrupt(
-    tmp_path, monkeypatch, capsys, delivery_host,
+    tmp_path, monkeypatch, capsys, delivery_host, phase,
 ):
     from trend_v3.paper_store import transaction
 
     home = tmp_path.resolve()
-    root, live, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    if phase == "planning":
+        root, live, start, revision, _ = previous_close_bridge(home)
+        boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+        sdk = BridgeOpenD()
+    else:
+        root, live, boundary = versioned_setup(home, delivery_host, monkeypatch)
+        start, revision = PREOPEN, "v02"
+        sdk = PlanningOpenD()
     state = home / ".config/trend-animals/daily-state"
     path = state / f"{DAY}.paper-handoff.json"
     sends = state / f"{DAY}.paper-handoff-sends.json"
-    stamp = PREOPEN.timestamp()
+    stamp = start.timestamp()
     assert delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp)["uploaded"]
-    sdk = PlanningOpenD()
-    later = PREOPEN + timedelta(seconds=1)
+    requested = json.loads(path.read_bytes())
+    assert requested["phase"] == phase
+    later = start + timedelta(seconds=1)
+    command = ("--report-date", DAY, "plan", "--handoff", requested["token"])
     with monkeypatch.context() as tab:
-        assert run_daily_plan(home, sdk, later, live, tab) == 0
+        assert run_daily_plan(home, sdk, later, live, tab, command=command) == 0
     plan = json.loads(capsys.readouterr().out)
     tab_record(home, "assistant", plan["display"], later, phase="final_answer")
     assert delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 2)["uploaded"]
@@ -11316,30 +11365,45 @@ def test_displayed_handoff_is_blocked_if_saved_plan_becomes_corrupt(
     published = json.loads(upload_path.read_bytes())
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
     with transaction(database) as store:
+        (body,) = store.execute(
+            "SELECT body FROM plans WHERE id = ?", (plan["id"],),
+        ).fetchone()
         store.execute("UPDATE plans SET body='{' WHERE id = ?", (plan["id"],))
 
     for offset in (3, 4):
         with pytest.raises(ValueError):
             delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + offset)
         receipt = json.loads(path.read_bytes())
-        journal = json.loads(sends.read_bytes())[f"{displayed['token']}:execution"]
+        journal = json.loads(sends.read_bytes())[f"{displayed['token']}:{phase}"]
         for record in (receipt, journal):
             assert record["status"] == "blocked"
             assert record["blocked_reason"] == "corrupt_paper_plan"
             assert record["request_outcome"] == "not_sent"
         assert len(boundary.wakes) == 2
-        assert re.search(r"[\u4e00-\u9fff]", boundary.wakes[-1])
+        assert re.search(r"[一-鿿]", boundary.wakes[-1])
         assert "scheduled-danger" not in boundary.wakes[-1]
     info = json.loads((
-        root / "reports/_evidence" / DAY / "v02/report-verification.json"
+        root / "reports/_evidence" / DAY / revision / "report-verification.json"
     ).read_bytes())
     scope = {"date": DAY, "launch": NATIVE_LAUNCH, "id": NATIVE_SESSION}
     private_input(state, upload_path.name, published)
-    monkeypatch.setattr(paper_cli, "utc_now", lambda: PREOPEN + timedelta(seconds=4))
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: start + timedelta(seconds=4))
     with pytest.raises(ValueError, match="matching host planning notice"):
         paper_cli.verify_host_handoff(
-            home, scope, info, receipt["token"], fresh=True, execution=True,
+            home, scope, info, receipt["token"], fresh=True,
+            execution=phase == "execution",
         )
+
+    with transaction(database) as store:
+        store.execute("UPDATE plans SET body = ? WHERE id = ?", (body, plan["id"]))
+    tab_record(
+        home, "assistant", plan["display"], start + timedelta(seconds=5),
+        phase="final_answer",
+    )
+    assert delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 6)["uploaded"]
+    assert json.loads(path.read_bytes()) == receipt
+    assert json.loads(sends.read_bytes())[f"{displayed['token']}:{phase}"] == journal
+    assert len(boundary.wakes) == 2
 
 
 def test_manual_delivery_stays_pending_against_historical_report(
@@ -11368,3 +11432,75 @@ def test_manual_delivery_stays_pending_against_historical_report(
     assert result["uploaded"] and result["manual_delivery"] == "pending"
     ordinary = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 12)
     assert ordinary["uploaded"] and "manual_delivery" not in ordinary
+
+
+def test_historical_sync_cannot_repair_authority_of_foreign_receipt_path(
+    tmp_path, monkeypatch, delivery_host,
+):
+    home = tmp_path.resolve()
+    root, _, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    stamp = PREOPEN.timestamp()
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp)
+    state = home / ".config/trend-animals/daily-state"
+    notice = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())
+    info = json.loads((
+        root / "reports/_evidence" / DAY / "v02/report-verification.json"
+    ).read_bytes())
+    scope = {"date": DAY, "launch": NATIVE_LAUNCH, "id": NATIVE_SESSION}
+    private_input(
+        state, f"{DAY}.upload.json", first | {"path": str(home / "other.html")},
+    )
+    with pytest.raises(ValueError, match="matching host report upload receipt"):
+        paper_authority.upload_receipt(home, scope, info)
+    sync = sys.modules["daily_sync"]
+    for module in (delivery_host, sync, sys.modules["daily_paper"]):
+        monkeypatch.setattr(module, "PIN", "9" * 40)
+    result = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 5)
+    assert result["uploaded"] and result["path"] == str(boundary.cloud / f"{DAY}.html")
+    assert result["timestamp"] == 0
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: PREOPEN + timedelta(seconds=5))
+    with pytest.raises(ValueError, match="matching host planning notice"):
+        paper_cli.verify_host_handoff(
+            home, scope, info, notice["token"], fresh=True, execution=True,
+        )
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("plan", "other-plan"),
+    ("displayed_at", "2026-11-27T11:00:00+08:00"),
+    ("display_sha256", "d" * 64),
+])
+def test_host_handoff_requires_matching_journal_display(
+    tmp_path, monkeypatch, capsys, delivery_host, field, value,
+):
+    home = tmp_path.resolve()
+    root, live, _ = versioned_setup(home, delivery_host, monkeypatch)
+    stamp = PREOPEN.timestamp()
+    assert delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp)["uploaded"]
+    sdk = PlanningOpenD()
+    later = PREOPEN + timedelta(seconds=1)
+    with monkeypatch.context() as tab:
+        assert run_daily_plan(home, sdk, later, live, tab) == 0
+    plan = json.loads(capsys.readouterr().out)
+    tab_record(home, "assistant", plan["display"], later, phase="final_answer")
+    assert delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 2)["uploaded"]
+    state = home / ".config/trend-animals/daily-state"
+    notice = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())
+    journal_path = state / f"{DAY}.paper-handoff-sends.json"
+    journal = json.loads(journal_path.read_bytes())
+    entry = journal[f"{notice['token']}:execution"]
+    assert entry["status"] == notice["status"] == "displayed"
+    info = json.loads((
+        root / "reports/_evidence" / DAY / "v02/report-verification.json"
+    ).read_bytes())
+    scope = {"date": DAY, "launch": NATIVE_LAUNCH, "id": NATIVE_SESSION}
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: PREOPEN + timedelta(seconds=2))
+    assert paper_cli.verify_host_handoff(
+        home, scope, info, notice["token"], fresh=True, execution=True,
+    )["token"] == notice["token"]
+    entry[field] = value
+    private_input(state, journal_path.name, journal)
+    with pytest.raises(ValueError, match="matching host planning notice"):
+        paper_cli.verify_host_handoff(
+            home, scope, info, notice["token"], fresh=True, execution=True,
+        )

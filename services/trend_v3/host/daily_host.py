@@ -5,6 +5,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -56,7 +57,7 @@ def report_day_edition(verification, day):
         return False
 
 
-def handoff_phase(home, root, owner, verification, at):
+def handoff_phase(home, root, owner, verification, at, *, frozen=None):
     """Classify verified facts separately from the current notification window."""
     from trend_v3.paper_authority import latest_report as paper_report
     from trend_v3.paper_evidence import instant
@@ -80,7 +81,7 @@ def handoff_phase(home, root, owner, verification, at):
         or not start <= at < midnight.replace(hour=16)
     ):
         return None
-    report, selected, info = paper_report(root, day, PIN)
+    report, selected, info = paper_report(root, day, PIN) if frozen is None else frozen
     evidence = root / "reports/_evidence"
     rows = retained_bridge(report, selected, info, evidence, for_paper=True)
     has_opening = rows is not None and any(
@@ -104,7 +105,7 @@ def handoff_phase(home, root, owner, verification, at):
     return None
 
 
-def original_confirmation(path, entry, day, launch, stamp):
+def original_confirmation(path, folder, entry, day, launch, stamp):
     try:
         prior = json.loads(read_file(path))
     except (OSError, ValueError):
@@ -115,10 +116,14 @@ def original_confirmation(path, entry, day, launch, stamp):
         or prior.get("launch") != launch
         or prior.get("uploaded") is not True
         or prior.get("source") != "host Foundation"
+        or prior.get("path") != str(folder / entry["basename"])
         or any(prior.get(key) != entry[key] for key in (
             "basename", "release", "revision", "source_sha256", "sha256",
         ))
     ):
+        return 0
+    basename = re.escape(day) + r"(?:-v(?:[2-9]|[1-9][0-9]+))?\.html"
+    if not re.fullmatch(basename, prior["basename"]):
         return 0
     published = prior.get("timestamp")
     if not (type(published) in (int, float) and 0 <= published <= stamp
@@ -142,7 +147,8 @@ def record_corrupt_plan_block(home, root, day, launch, folder, entry, authorize,
     owner = scheduled_launch(home, root, day)
     if owner["launch"] != launch:
         return
-    _, _, verification = frozen_report(root, day, PIN, source_only=True)
+    frozen = frozen_report(root, day, PIN, source_only=True)
+    _, _, verification = frozen
     if (
         entry["revision"] != verification["revision"]
         or entry["source_sha256"] != verification["report_sha256"]
@@ -153,7 +159,7 @@ def record_corrupt_plan_block(home, root, day, launch, folder, entry, authorize,
         return
     stamp = time.time() if now is None else now
     at = datetime.fromtimestamp(stamp, TAIPEI)
-    phase = handoff_phase(home, root, owner, verification, at)
+    phase = handoff_phase(home, root, owner, verification, at, frozen=frozen)
     if phase is None:
         return
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
@@ -354,7 +360,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 receipt_stamp = stamp
             else:
                 receipt_stamp = original_confirmation(
-                    upload_path, entry, day, entry_launch, stamp,
+                    upload_path, folder, entry, day, entry_launch, stamp,
                 )
                 entry["verified_at"] = result["verified_at"] = stamp
             save_history(home, history)

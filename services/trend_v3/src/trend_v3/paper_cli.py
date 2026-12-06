@@ -318,7 +318,7 @@ def valid_send_timestamp(value):
     return True
 
 
-def valid_handoff_journal_entry(entry, binding, session, phase, notice_status):
+def valid_handoff_journal_entry(entry, binding, session, phase, notice, now_ts):
     if not isinstance(entry, dict):
         return False
     status = entry.get("status", "requested")
@@ -326,17 +326,34 @@ def valid_handoff_journal_entry(entry, binding, session, phase, notice_status):
     requested = entry.get("requested_at")
     completed = entry.get("completed_at", requested)
     digest = entry.get("message_sha256")
+    if notice["status"] == "requested":
+        notice_outcome = notice.get("request_outcome")
+        if (
+            status != "requested"
+            or requested != notice.get("requested_at")
+            or digest != notice.get("message_sha256")
+            or (
+                "completed_at" in notice
+                and entry.get("completed_at") != notice["completed_at"]
+            )
+            or (notice_outcome not in (None, "unknown") and outcome != notice_outcome)
+        ):
+            return False
+    if notice["status"] == status == "displayed" and any(
+        entry.get(field) != notice.get(field)
+        for field in ("plan", "displayed_at", "display_sha256")
+    ):
+        return False
     return (
         all(entry.get(field) == value for field, value in binding.items())
         and (entry.get("session"), entry.get("phase")) == (session, phase)
         and status in ("requested", "displayed")
-        and (notice_status != "requested" or status == "requested")
         and outcome in ("sent", "unknown")
         and "blocked_reason" not in entry
         and isinstance(digest, str)
         and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
         and valid_send_timestamp(requested) and valid_send_timestamp(completed)
-        and completed >= requested
+        and 0 <= requested <= completed <= now_ts
         and all(
             field not in entry or (type(entry[field]) is int and entry[field] >= 0)
             for field in ("sent_attempts", "unsent_attempts")
@@ -353,6 +370,7 @@ def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
     notice = read_json(path)
     upload = upload_receipt(home, scope, info)
     checked_at = utc_now()
+    now_ts = checked_at.timestamp()
     if (
         token != binding["token"]
         or any(notice.get(key) != value for key, value in binding.items())
@@ -361,8 +379,8 @@ def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
         or notice.get("request_outcome") == "not_sent"
         or (execution and notice.get("phase", "execution") != "execution")
         or upload.get("source") != "host Foundation"
-        or not 0 <= checked_at.timestamp() - upload.get("timestamp", 0)
-        or (fresh and checked_at.timestamp() - upload["timestamp"] > 300)
+        or not 0 <= now_ts - upload.get("timestamp", 0)
+        or (fresh and now_ts - upload["timestamp"] > 300)
     ):
         raise ValueError("matching host planning notice is unavailable")
     journal_path = path.with_name(f"{scope['date']}.paper-handoff-sends.json")
@@ -377,7 +395,7 @@ def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
     if not isinstance(journal, dict):
         raise ValueError("matching host planning notice is unavailable")
     if key in journal and not valid_handoff_journal_entry(
-        journal[key], binding, scope["id"], phase, notice["status"],
+        journal[key], binding, scope["id"], phase, notice, now_ts,
     ):
         raise ValueError("matching host planning notice is unavailable")
     return binding

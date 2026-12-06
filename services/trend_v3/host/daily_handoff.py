@@ -44,6 +44,9 @@ MAX_SENT_ATTEMPTS = 3
 BLOCK_SETTLE_SECONDS = 120
 UNSENT_BACKOFF_SECONDS = (120, 300, 600)
 MAX_UNSENT_ATTEMPTS = 4
+RECOVERABLE_BLOCKS = (
+    "undisplayed_after_max_attempts", "send_unavailable_after_max_attempts",
+)
 BLOCKED_REMINDERS = {
     "undisplayed_after_max_attempts": (
         "多次请求后仍未核实模拟盘计划卡。请在本页人工检查当前日报和计划卡。"
@@ -371,11 +374,16 @@ def save_displayed_handoff(path, journal_path, journal, key, notice, authorize):
         entry = saved.get(key)
         if not isinstance(entry, dict) or entry != journal[key] or not authorize():
             return
+        discarded = {"blocked_reason", "blocked_at"}
+        if entry.get("alert_outcome") == "unknown":
+            notice = notice | {
+                "alert_outcome": "unknown",
+                "alert_requested_at": entry.get("alert_requested_at"),
+            }
+        else:
+            discarded.update(("alert_requested_at", "alert_outcome"))
         recovered = {
-            field: value for field, value in entry.items()
-            if field not in (
-                "blocked_reason", "blocked_at", "alert_requested_at", "alert_outcome",
-            )
+            field: value for field, value in entry.items() if field not in discarded
         } | notice
         save_handoff_record(path, journal_path, saved, key, recovered, notice=notice)
 
@@ -491,8 +499,12 @@ def check_handoff(
             ):
                 previous = previous | {"needs_notice": True}
                 atomic_json(path, previous)
+        permanent_block = (
+            previous.get("status") == "blocked"
+            and previous.get("blocked_reason") not in RECOVERABLE_BLOCKS
+        )
         plan, created = (
-            (None, None) if plan_conflict is not None or displayed
+            (None, None) if plan_conflict is not None or displayed or permanent_block
             else handoff_plan(database, scope, verification)
         )
         if plan is not None and created is not None:
