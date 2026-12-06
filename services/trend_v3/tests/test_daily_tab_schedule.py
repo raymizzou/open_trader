@@ -685,6 +685,36 @@ def test_stale_member_completes_scan_without_current_change_or_retry(host):
     ))["candidates"] == ["A"]
 
 
+def test_member_changes_preserve_prior_stale_membership(host):
+    host.tick("2026-12-01T08:00:00")
+    host.closeout("2026-12-01", board(
+        "2026-12-01T15:14:00", "2026-12-01T09:30+08:00",
+        [group("黄金", data_date="2026-11-30")],
+    ) | {
+        "page_evidence": "fixture/screen",
+        "hourly_comparison_members": [membership(
+            "黄金", "2026-12-01T15:15:00", [
+                member("GLD", data_date="2026-11-28"),
+                member("GDX", data_date="2026-11-28", removed=True),
+            ],
+        )],
+    })
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-02T08:00:00")
+    assert host.skill("board", board(
+        "2026-12-02T08:01:00", "2026-12-02T07:30+08:00", [group("黄金")],
+    ))["candidates"] == ["黄金"]
+    scan = host.skill("members", membership(
+        "黄金", "2026-12-02T08:02:00", [member("GLD"), member("GDX"), member("IAU")],
+    ))
+    assert scan["complete"] is True
+    assert scan["changes"] == [
+        {"instrument_id": "GLD", "kind": "current"},
+        {"instrument_id": "GDX", "kind": "added"},
+        {"instrument_id": "IAU", "kind": "added"},
+    ]
+
+
 def test_member_changes_use_comparable_daily_evidence(host):
     host.tick("2026-12-01T08:00:00")
     host.closeout("2026-12-01", board(
@@ -889,6 +919,193 @@ def test_visual_evidence_overlays_partial_rows_and_tracks_roster_versions(host):
     historical_b = projected["historical_classes"]["B"]
     assert historical_b["status"] == "historical"
     assert historical_b["observed_at"] == "2026-12-01T22:02:00+08:00"
+
+
+def export_review_visual_evidence(host):
+    result = host.run_offline(
+        visual_export_command(host, "2026-12-02T08:30+08:00"),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def test_visual_export_merges_same_version_partial_member_scans(host):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("A", version="a0")],
+    ))
+    page = "2026-12-01T20:30+08:00"
+    host.tick("2026-12-01T21:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T21:01:00", page, [group("A", version="a1")],
+    ))["candidates"] == ["A"]
+    assert host.skill("members", membership(
+        "A", "2026-12-01T21:02:00", [member("ONE"), member("FLIP")], complete=False,
+    ))["status"] == "partial"
+    host.tick("2026-12-01T22:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T22:01:00", page, [group("A", version="a1")],
+    ))["candidates"] == ["A"]
+    assert host.skill("members", membership(
+        "A", "2026-12-01T22:02:00", [
+            member("TWO"),
+            member("FLIP", data_date="2026-11-30", source="fixture/FLIP-2"),
+        ], complete=False,
+    ))["status"] == "partial"
+
+    scan = export_review_visual_evidence(host)["classes"]["A"]
+    assert scan["status"] == "partial"
+    assert scan["complete"] is False
+    assert scan["pending_rescan"] is True
+    assert scan["first_observed_at"] == "2026-12-01T21:02:00+08:00"
+    assert scan["observed_at"] == "2026-12-01T22:02:00+08:00"
+    assert [(row["instrument_id"], row.get("source"), row.get("observed_at"))
+            for row in scan["members"]] == [
+        ("ONE", "fixture/ONE", "2026-12-01T21:02:00+08:00"),
+        ("TWO", "fixture/TWO", "2026-12-01T22:02:00+08:00"),
+    ]
+    assert [(row["instrument_id"], row["source"], row["observed_at"])
+            for row in scan["stale_members"]] == [
+        ("FLIP", "fixture/FLIP-2", "2026-12-01T22:02:00+08:00"),
+    ]
+
+
+def test_visual_acquisition_cannot_close_unreadable_reconciled_board(host):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00",
+        [group("A", strength=80), group("B", strength=None)],
+    ) | {"tail_reconciled": True, "reconciliation_evidence": "fixture/closed"})
+    acquisition = export_review_visual_evidence(host)["board_acquisition"]
+    assert acquisition["coverage"] == "partial"
+    host.closeout("2026-12-02", acquisition)
+    receipt = visual_pool(host, visual_launch(host)).with_name("daily-completion.json")
+    saved = json.loads(receipt.read_bytes())
+    assert saved["collection"] == "partial"
+    assert acquisition["tail_seen"] is False and acquisition["tail_evidence"] is None
+    assert "tail_reconciled" not in acquisition
+    assert "reconciliation_evidence" not in acquisition
+    assert saved["acquisition"]["rows"] == [
+        {"name": "A", "strength": 80, "row_date": "2026-12-01"},
+    ]
+
+
+def test_visual_partial_unreadable_new_parent_version_requires_rescan(host):
+    evening_visual_scans(host)
+    host.tick("2026-12-01T23:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T23:01:00", "2026-12-01T22:30+08:00",
+        [group("A", strength=None, version="a2")], complete=False,
+    ))["status"] == "partial"
+    exported = export_review_visual_evidence(host)
+    scan = exported["classes"]["A"]
+    assert scan["status"] == "pending_rescan"
+    assert scan["complete"] is False
+    assert scan["pending_rescan"] is True
+    assert scan["parent_version"] == ["class", "a2"]
+    assert scan["scanned_version"] == ["class", "a1"]
+    row = next(row for row in exported["board"]["rows"] if row["name"] == "A")
+    assert row["strength"] is None
+
+
+def test_visual_partial_newer_page_survives_rereading_older_complete_page(host):
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-01T21:00:00")
+    older = board(
+        "2026-12-01T21:01:00", "2026-12-01T20:30:00+08:00",
+        [group("A", strength=82, version="a1")],
+    )
+    assert host.skill("board", older)["status"] == "baseline"
+    host.tick("2026-12-01T22:00:00")
+    newer_page = "2026-12-01T21:30:00+08:00"
+    assert host.skill("board", board(
+        "2026-12-01T22:01:00", newer_page,
+        [group("A", strength=94, version="a2")], complete=False,
+    ))["status"] == "partial"
+    host.tick("2026-12-01T23:00:00")
+    assert host.skill("board", older | {
+        "observed_at": "2026-12-01T23:01:00+08:00",
+    })["status"] == "baseline"
+    projected = export_review_visual_evidence(host)["board"]
+    assert projected["page_timestamp"] == newer_page
+    assert projected["observed_at"] == "2026-12-01T22:01:00+08:00"
+    assert projected["first_observed_at"] == "2026-12-01T22:01:00+08:00"
+    [row] = projected["rows"]
+    assert row["version_key"] == ["class", "a2"]
+    assert row["strength"] == 94
+    assert row["first_observed_at"] == "2026-12-01T22:01:00+08:00"
+
+
+def visual_partial_overlay(host):
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-01T21:00:00")
+    host.skill("board", board(
+        "2026-12-01T21:01:00", "2026-12-01T20:30+08:00",
+        [group("A", strength=60), group("B", strength=50)],
+    ))
+    host.tick("2026-12-01T23:00:00")
+    host.skill("board", board(
+        "2026-12-01T23:01:00", "2026-12-01T22:30+08:00",
+        [group("A", strength=89)], complete=False,
+    ) | {"header_count": 5})
+    return export_review_visual_evidence(host)
+
+
+def test_visual_newer_partial_board_reports_partial_coverage(host):
+    projected = visual_partial_overlay(host)["board"]
+    assert projected["header_count"] == 5
+    assert projected["complete"] is False
+    assert projected["status"] == "partial"
+
+
+def test_visual_partial_acquisition_retains_board_overlay_for_closeout(host):
+    acquisition = visual_partial_overlay(host)["board_acquisition"]
+    expected_rows = [
+        {"name": "A", "strength": 89, "row_date": "2026-12-01"},
+        {"name": "B", "strength": 50, "row_date": "2026-12-01"},
+    ]
+    assert acquisition["rows"] == expected_rows
+    assert acquisition["coverage"] == "partial"
+    assert acquisition["observed_at"] == "2026-12-01T23:01:00+08:00"
+    assert acquisition["page_timestamp"] == "2026-12-01T22:30:00+08:00"
+    assert acquisition["tail_seen"] is False and acquisition["tail_evidence"] is None
+    assert not {
+        "tail_reconciled", "reconciliation_evidence", "removed_count",
+        "removed_evidence",
+    } & acquisition.keys()
+    host.closeout("2026-12-02", acquisition)
+    receipt = visual_pool(host, visual_launch(host)).with_name("daily-completion.json")
+    saved = json.loads(receipt.read_bytes())
+    assert saved["collection"] == "partial"
+    assert saved["acquisition"]["rows"] == expected_rows
+
+
+@pytest.mark.parametrize("surface", ["archive", "export"])
+def test_visual_evidence_rejects_future_dated_board_rows(host, surface):
+    host.tick("2026-12-01T16:00:00")
+    state = host.root / "reports/_evidence/.hourly-visual.json"
+    pool = visual_pool(host, visual_launch(host))
+    proof = board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("A")],
+    )
+    if surface == "archive":
+        proof["rows"][0]["row_date"] = "2026-12-03"
+        host.skill("board", proof, expected_error="invalid visual board row date")
+        assert not pool.exists()
+        assert not state.exists()
+    else:
+        host.skill("board", proof)
+        evidence = json.loads(pool.read_bytes())
+        evidence["board_observations"][0]["rows"][0]["row_date"] = "2026-12-03"
+        host.write_private(pool, evidence)
+        result = host.run_offline(
+            visual_export_command(host, "2026-12-02T08:30+08:00"),
+            capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 2
+        assert "invalid visual board row date" in result.stderr
+        assert result.stdout == ""
 
 
 def test_visual_evidence_cutoff_excludes_later_board_and_member_facts(host):
@@ -1473,6 +1690,33 @@ def test_replace_tab_preserves_single_tab_space_and_hands_over_state(host, repla
     later = earlier | {"observed_at": "2026-12-01T16:21:00+08:00"}
     assert host.skill("board", later)["status"] == "baseline"
     assert host.skill("board", later)["status"] == "board_already_observed"
+
+
+def test_visual_pool_rejects_observations_before_replacement_launch(host, replacement):
+    host.launcher.replace_tab(host.home, host.root, replacement.day, replacement.at)
+    receipt = json.loads(replacement.launch_path.read_bytes())
+    receipt["created_ms"] = int(replacement.at.timestamp() * 1000)
+    host.write_private(replacement.launch_path, receipt)
+    pool = visual_pool(host, receipt["launch"])
+    state = pool.parents[1] / ".hourly-visual.json"
+    proof = board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("A")],
+    )
+    host.skill("board", proof, expected_error="invalid visual evidence timestamp")
+    assert not pool.exists()
+    assert not state.exists()
+
+    actual = proof | {"observed_at": "2026-12-01T16:21:00+08:00"}
+    assert host.skill("board", actual)["status"] == "baseline"
+    result = host.run_offline(
+        visual_export_command(
+            host, "2026-12-01T16:30+08:00", launched_at=replacement.at.isoformat(),
+        ),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    exported = json.loads(result.stdout)
+    assert exported["board"]["first_observed_at"] == "2026-12-01T16:21:00+08:00"
 
 
 def test_replace_tab_isolates_launch_scoped_visual_evidence_pools(host, replacement):

@@ -235,6 +235,39 @@ def test_fallback_fills_only_proven_gaps(tmp_path):
         assert saved["acquisition"]["rows"] == [visual_row("Class A", 0)]
 
 
+@pytest.mark.parametrize(("visual", "expected"), [
+    (False, "partial"), (True, "complete"),
+])
+def test_tail_reconciliation_requires_visual_rows_with_api_fallback(
+    tmp_path, visual, expected,
+):
+    gap = {"name": "Class B", "row_date": BOARD_DAY, "field": "strength"}
+    visible = [visual_row("Class A", 0)] if visual else []
+    proof = visual_proof() | {
+        "header_count": 3,
+        "tail_reconciled": True,
+        "reconciliation_evidence": "fixture/closed",
+        "rows": [*visible, visual_row("Class B", None)] if visual else [],
+        "gaps": [gap],
+        "fallback": {
+            "state": "verified", "source": "fixture/official-response",
+            "authorization": "fixture/confirmed-free", "group": "金融资产",
+            "version": EDITION, "observed_at": "2025-01-02T08:29:00+08:00",
+            "rows": [gap | {"strength": "82.70"}],
+        },
+        "board_api_calls": 1,
+        "coverage": "partial",
+    }
+    result, receipt = closeout(tmp_path, proof)
+
+    assert result.returncode == 0, result.stderr
+    saved = json.loads(receipt.read_bytes())
+    assert saved["collection"] == expected
+    assert saved["acquisition"]["method"] == "visual_api"
+    assert saved["acquisition"]["visual_rows"] == visible
+    assert saved["acquisition"]["rows"] == [*visible, visual_row("Class B", "82.70")]
+
+
 def test_invalid_complete_claim_cannot_close_fresh_run(tmp_path):
     proof = visual_proof()
     for invalid in (

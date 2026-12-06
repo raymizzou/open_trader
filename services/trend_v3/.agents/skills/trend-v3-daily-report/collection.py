@@ -1557,7 +1557,10 @@ def board_text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def count_reconciled(proof, expected_count, visible_count, *, allow_zero_visible=False):
+def count_reconciled(
+    proof, expected_count, visible_count, *,
+    allow_zero_visible=False, visual_count=None,
+):
     minimum = 0 if allow_zero_visible else 1
     if (
         not isinstance(proof, dict)
@@ -1574,13 +1577,15 @@ def count_reconciled(proof, expected_count, visible_count, *, allow_zero_visible
     if removed is not None and (type(removed) is not int or removed < 0):
         return False
     reconciliation = board_text(proof.get("reconciliation_evidence"))
+    actual_visual = visible_count if visual_count is None else visual_count
     return (
         visible_count == expected_count and removed in (None, 0)
     ) or (
         bool(removed) and visible_count + removed == expected_count
         and (board_text(proof.get("removed_evidence")) or reconciliation)
     ) or (
-        visible_count > 0 and proof.get("tail_reconciled") is True and reconciliation
+        actual_visual > 0 and visible_count > 0
+        and proof.get("tail_reconciled") is True and reconciliation
     )
 
 
@@ -1752,7 +1757,7 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
     ) or (
         bool(fallback) and closed_scope
         and row_dates.keys() <= combined.keys()
-        and count_reconciled(proof, count, len(combined))
+        and count_reconciled(proof, count, len(combined), visual_count=len(rows))
     )
     result = {
         "status": "complete" if complete else "partial",
