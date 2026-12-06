@@ -7,6 +7,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from copy import deepcopy
 from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
@@ -642,13 +643,53 @@ def visual_pool_path(host):
     return host.root / "reports/_evidence/2026-12-02/visual-evidence-pool.json"
 
 
-def equity_board_target(payload, target):
+def equity_board_target(payload, target, *, market="US"):
     scope = payload["applicability"]
-    scope["targets"]["US"] = target
-    scope["target_evidence"]["US"] = scope["target_evidence"]["BOARD"] | {
+    scope["targets"][market] = target
+    scope["target_evidence"][market] = scope["target_evidence"]["BOARD"] | {
         "kind": "equity", "sessions": [target], "covered_through": "2026-12-01",
     }
     return payload
+
+
+@pytest.mark.parametrize(
+    "receipt_kind", ["exported-calendar", "formal-calendar", "legacy"],
+)
+def test_recovered_daily_baseline_requires_verified_applicability(host, receipt_kind):
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-01T21:00:00")
+    rows = [
+        group("A", version="v1", strength=83, market="CN", data_date="2026-11-30"),
+        group("B", version="v1", strength=85),
+    ]
+    baseline = equity_board_target(board(
+        "2026-12-01T21:01:00", "2026-12-01T20:30+08:00", rows,
+    ), "2026-12-01", market="CN")
+    first = host.skill("board", baseline)
+    assert first["status"] == "baseline"
+    assert first["publishable_classes"] == ["B"]
+    pool = visual_pool_path(host)
+    exported = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert exported.returncode == 0, exported.stderr
+    acquisition = json.loads(exported.stdout)["board_acquisition"]
+    if receipt_kind == "exported-calendar":
+        assert acquisition["applicability"] == baseline["applicability"]
+    elif receipt_kind == "formal-calendar":
+        acquisition["applicability"] = baseline["applicability"]
+    else:
+        acquisition.pop("applicability", None)
+    host.closeout("2026-12-02", acquisition)
+    (pool.parent.parent / ".hourly-visual.json").unlink()
+
+    host.tick("2026-12-01T22:00:00")
+    current = host.skill("board", equity_board_target(board(
+        "2026-12-01T22:01:00", "2026-12-01T21:30+08:00", rows,
+    ), "2026-11-30", market="CN"))
+    assert current["publishable_classes"] == ["A", "B"]
+    assert current["candidates"] == (["A", "B"] if receipt_kind == "legacy" else ["A"])
+    assert host.skill("members", membership(
+        "A", "2026-12-01T22:02:00", [member("NEW", data_date="2026-11-30")],
+    ))["complete"] is True
 
 
 @pytest.mark.parametrize(("strength", "indicator"), [
@@ -2617,7 +2658,7 @@ def test_member_changes_resolve_same_time_daily_comparisons(host, tie):
     second_scan = host.skill("members", membership(
         "A", "2026-12-01T21:02:00", second, complete=second_complete,
     ))
-    assert second_scan["complete"] is second_complete
+    assert second_scan["complete"] is (tie in ("compatible", "different-sources"))
     result = export_visual_pool(
         host, visual_pool_path(host), "2026-12-01T21:30:00+08:00",
     )
@@ -2655,8 +2696,8 @@ def test_member_changes_resolve_same_time_daily_comparisons(host, tie):
     assert current["changes"] == expected
 
 
-@pytest.mark.parametrize("scenario", ["conflict", "compatible", "extra", "scope"])
-def test_export_reconciles_tied_member_scans_in_either_order(host, scenario):
+@pytest.mark.parametrize("disputed", ["X", "W"], ids=["fact-conflict", "extra-member"])
+def test_hourly_tied_conflict_keeps_class_pending_until_clean_rescan(host, disputed):
     host.tick("2026-12-01T16:00:00")
     host.skill("board", board(
         "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("基线")],
@@ -2667,6 +2708,66 @@ def test_export_reconciles_tied_member_scans_in_either_order(host, scenario):
     assert host.skill("board", board(
         "2026-12-01T21:01:00", page, [row_a],
     ))["candidates"] == ["A"]
+    tied_at = "2026-12-01T21:02:00"
+    assert host.skill("members", membership(
+        "A", tied_at, [member(disputed, strength=80)], complete=False,
+    ))["complete"] is False
+    result = host.skill("members", membership(
+        "A", tied_at, [member("X", strength=90), member("Y", strength=90)],
+    ))
+    assert result["status"] == "partial"
+    assert result["complete"] is False
+    expected = ["Y"] if disputed == "X" else ["X", "Y"]
+    assert [row["instrument_id"] for row in result["members"]] == expected
+    assert [row["instrument_id"] for row in result["changes"]] == expected
+    assert result["conflicting_members"] == [{
+        "market": "US", "instrument_type": "ETF", "instrument_id": disputed,
+        "observed_at": tied_at + "+08:00", "status": "conflicting",
+    }]
+    pool = visual_pool_path(host)
+    saved = json.loads(pool.read_bytes())["member_observations"]
+    assert [scan["complete"] for scan in saved] == [False, True]
+    state = json.loads((pool.parent.parent / ".hourly-visual.json").read_bytes())
+    assert "A" not in state["completed"]
+
+    host.tick("2026-12-01T22:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T22:01:00", page, [row_a],
+    ))["candidates"] == ["A"]
+    assert host.skill("members", membership(
+        "A", "2026-12-01T22:02:00",
+        [member("X", strength=92), member("Y", strength=90)],
+    ))["complete"] is True
+    exported = export_visual_pool(host, pool, "2026-12-01T22:30:00+08:00")
+    assert exported.returncode == 0, exported.stderr
+    scan = json.loads(exported.stdout)["classes"]["A"]
+    assert scan["complete"] is True
+    assert scan["conflicting_members"] == []
+    assert [(row["instrument_id"], row["strength"]) for row in scan["members"]] == [
+        ("X", "92"), ("Y", "90"),
+    ]
+    host.tick("2026-12-01T23:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T23:01:00", page, [row_a],
+    ))["candidates"] == []
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["conflict", "compatible", "extra", "scope", "scope-date", "scope-unknown"],
+)
+def test_export_reconciles_tied_member_scans_in_either_order(host, scenario):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("基线")],
+    ))
+    page = "2026-12-01T20:30+08:00"
+    first_date = "2026-11-30" if scenario == "scope-date" else "2026-12-01"
+    row_a = group("A", version="v1", market="US", data_date=first_date)
+    host.tick("2026-12-01T21:00:00")
+    assert host.skill("board", equity_board_target(board(
+        "2026-12-01T21:01:00", page, [row_a],
+    ), first_date))["candidates"] == ["A"]
     tied_at = "2026-12-01T21:02:00"
     first_x = member("X", strength=80, source="fixture/partial-screenshot")
     second_x = member("X", strength="80.00", source="fixture/other-screenshot")
@@ -2679,26 +2780,54 @@ def test_export_reconciles_tied_member_scans_in_either_order(host, scenario):
         second = [second_x | {"strength": 90, "signals": ["温转热"]}, row_y]
     elif scenario == "extra":
         first, second = [member("W")], [second_x]
+    elif scenario.startswith("scope"):
+        if scenario == "scope-unknown":
+            assert host.skill("members", membership(
+                "A", "2026-12-01T21:01:30", [member("EARLIER_OLD")], complete=False,
+            ))["complete"] is False
+        first = [member("OLD", data_date=first_date, signals=["温转热"])]
+        second = [member("NEW", data_date=first_date)]
     else:
         first, second = [first_x], [second_x, row_y]
     assert host.skill("members", membership(
         "A", tied_at, first, complete=False,
     ))["complete"] is False
-    second_complete = scenario != "conflict"
+    second_complete = scenario not in ("conflict", "scope-unknown")
     assert host.skill("members", membership(
         "A", tied_at, second, complete=second_complete,
-    ))["complete"] is second_complete
+    ))["complete"] is (scenario == "compatible")
 
     pool = visual_pool_path(host)
     value = json.loads(pool.read_bytes())
     scans = value["member_observations"]
-    if scenario == "scope":
+    if scenario.startswith("scope"):
         # The exporter accepts separately sourced scans with verified parents.
         parent = value["board_observations"][-1]
-        value["board_observations"].append(parent | {
-            "rows": [parent["rows"][0] | {"version": "v2"}],
-        })
-        scans[-1].update(class_version="v2", version_key=["class", "v2"])
+        new_row = parent["rows"][0] | {"version": "v2", "row_date": "2026-12-01"}
+        new_parent = equity_board_target(
+            deepcopy(parent) | {
+                "rows": [new_row], "observed_at": "2026-12-01T21:01:20+08:00",
+            },
+            "2026-12-01",
+        )
+        value["board_observations"].append(new_parent)
+        scans[-1].update(
+            class_version="v2", version_key=["class", "v2"], row_date="2026-12-01",
+        )
+        scans[-1]["members"][0]["data_date"] = "2026-12-01"
+        if scenario == "scope-unknown":
+            # Retained v1 proof wins the metadata tie without settling the scope.
+            complete_old = membership("A", tied_at, first)
+            scans[-2].update(
+                complete=True,
+                member_count=complete_old["member_count"],
+                tail_seen=complete_old["tail_seen"],
+                tail_evidence=complete_old["tail_evidence"],
+            )
+            unversioned = {key: val for key, val in new_row.items() if key != "version"}
+            value["board_observations"].append(new_parent | {
+                "rows": [unversioned], "observed_at": "2026-12-01T21:01:40+08:00",
+            })
 
     snapshots = []
     for ordered in (scans, list(reversed(scans))):
@@ -2719,9 +2848,9 @@ def test_export_reconciles_tied_member_scans_in_either_order(host, scenario):
         }]
         assert scan["stale_members"] == scan["prior_version_members"] == []
         host.tick("2026-12-01T22:00:00")
-        assert host.skill("board", board(
+        assert host.skill("board", equity_board_target(board(
             "2026-12-01T22:01:00", page, [row_a],
-        ))["candidates"] == ["A"]
+        ), first_date))["candidates"] == ["A"]
         assert host.skill("members", membership(
             "A", "2026-12-01T22:02:00",
             [member("X", strength=93, signals=["缩量"])], complete=False,
@@ -2736,10 +2865,48 @@ def test_export_reconciles_tied_member_scans_in_either_order(host, scenario):
         x = next(row for row in scan["members"] if row["instrument_id"] == "X")
         assert x["observed_at"] == "2026-12-01T22:02:00+08:00"
         assert x["first_observed_at"] == "2026-12-01T21:01:30+08:00"
+    elif scenario == "extra":
+        assert [row["instrument_id"] for row in scan["members"]] == ["X"]
+        assert scan["conflicting_members"] == [{
+            "market": "US", "instrument_type": "ETF", "instrument_id": "W",
+            "observed_at": tied_at + "+08:00", "status": "conflicting",
+        }]
+    elif scenario.startswith("scope"):
+        assert scan["complete"] is False
+        assert scan["conflicting_members"] == []
+        prior = {row["instrument_id"]: row for row in scan["prior_version_members"]}
+        if scenario == "scope-unknown":
+            assert scan["version_key"] == ["class", "v1"]
+            assert scan["members"] == []
+            assert set(prior) == {"EARLIER_OLD", "OLD", "NEW"}
+            earlier = prior["EARLIER_OLD"]
+            assert earlier["version_key"] == ["class", "v1"]
+            assert earlier["class_version"] == "v1"
+            assert earlier["row_date"] == first_date
+            assert earlier["observed_at"] == earlier["first_observed_at"] == (
+                "2026-12-01T21:01:30+08:00"
+            )
+            assert prior["NEW"]["version_key"] == ["class", "v2"]
+            assert prior["NEW"]["class_version"] == "v2"
+            assert prior["NEW"]["row_date"] == "2026-12-01"
+            assert prior["NEW"]["observed_at"] == prior["NEW"]["first_observed_at"] == (
+                tied_at + "+08:00"
+            )
+        else:
+            assert [row["instrument_id"] for row in scan["members"]] == ["NEW"]
+            assert scan["row_date"] == "2026-12-01"
+            assert scan["version_key"] == ["class", "v2"]
+            assert set(prior) == {"OLD"}
+        assert prior["OLD"]["row_date"] == first_date
+        assert prior["OLD"]["class_version"] == "v1"
+        assert prior["OLD"]["version_key"] == ["class", "v1"]
+        assert prior["OLD"]["signals"] == ["温转热"]
+        assert prior["OLD"]["observed_at"] == prior["OLD"]["first_observed_at"] == (
+            tied_at + "+08:00"
+        )
     else:
         assert scan["conflicting_members"] == []
-        expected = {"W", "X"} if scenario == "extra" else {"X", "Y"}
-        assert {row["instrument_id"] for row in scan["members"]} == expected
+        assert {row["instrument_id"] for row in scan["members"]} == {"X", "Y"}
         if scenario == "compatible":
             assert [row["instrument_id"] for row in scan["members"]] == ["X", "Y"]
             assert scan["members"][0]["source"] == "fixture/other-screenshot"

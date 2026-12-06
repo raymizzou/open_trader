@@ -17,6 +17,8 @@ from collection import (
     board_count_needs_reconciliation,
     board_text,
     count_reconciled,
+    member_conflict_rows,
+    reconcile_class_scans,
     reconciliation_fields,
     same_board_class_scope,
     same_member_fact,
@@ -27,6 +29,7 @@ from collection import (
     validate_hourly_state_path,
     visual_board_row,
     visual_candidate_strength,
+    visual_instant,
     visual_member_record,
     visual_page_time,
     visual_report_day,
@@ -200,6 +203,7 @@ def board_observation(state, args, board, observed):
             baseline_page = page_time(baseline)
             previous = baseline_page.isoformat()
             baseline_day = baseline_page.date().isoformat()
+            baseline_observed = instant(baseline.get("observed_at"))
             old_versions = {
                 row["name"]: class_marker(row["version"], row_date)
                 for row in full_board_rows(baseline)
@@ -208,6 +212,9 @@ def board_observation(state, args, board, observed):
                 and row_date <= baseline_day
                 and visual_candidate_strength(row.get("strength"))
                 and row.get("indicator", "green") == "green"
+                and baseline_observed is not None
+                and baseline_day == baseline_observed.date().isoformat()
+                and applicable_class(baseline, row, args.day, baseline_observed)
             }
             # The daily proof can supply a watermark but cannot itself claim
             # any member read for the current version.
@@ -473,8 +480,9 @@ def members_observation(state, args, payload, observed):
         )
     ):
         return {"status": "version_unverified", "complete": False}
+    observed_day = observed.date().isoformat()
     facts, stale_facts, complete = verified_members(
-        payload, candidate["row_date"], observed.date().isoformat(),
+        payload, candidate["row_date"], observed_day,
     )
     previous, previous_stale, previous_complete = prior_members(
         args, name, candidate, observed,
@@ -489,7 +497,7 @@ def members_observation(state, args, payload, observed):
         )
         for identity, fact in sorted(stale_facts.items())
     ]
-    archive_visual_observation(args, "member_observations", observed, {
+    pool = archive_visual_observation(args, "member_observations", observed, {
         **{key: payload.get(key) for key in (
             "source", "member_count", "tail_seen", "tail_evidence", "class_version",
         )},
@@ -503,6 +511,25 @@ def members_observation(state, args, payload, observed):
         "members": members,
         "stale_members": stale_members,
     })
+    same_time_scans = [
+        scan for scan in pool["member_observations"]
+        if scan["group"] == name and visual_instant(scan["observed_at"]) == observed
+    ]
+    reconciled, merged, conflicts, *_ = reconcile_class_scans(same_time_scans)
+    complete = reconciled["complete"]
+    if len(same_time_scans) > 1:
+        facts, stale_facts = {}, {}
+        members, stale_members = [], []
+        for identity, (kind, member, _) in merged.items():
+            row = {key: value for key, value in member.items() if key != "observed_at"}
+            fact = visual_member_record(row, observed_day)
+            if kind == "members":
+                facts[identity] = fact
+                members.append(row)
+            else:
+                stale_facts[identity] = fact
+                stale_members.append(row)
+        stale_members.sort(key=lambda row: tuple(row[key] for key in MEMBER_IDENTITY))
     if complete:
         state["completed"][name] = candidate["version"]
         state.setdefault("completed_dates", {})[name] = candidate["row_date"]
@@ -512,7 +539,7 @@ def members_observation(state, args, payload, observed):
                 version, candidate["row_date"],
             )
         del active["candidates"][name]
-    return {
+    result = {
         "status": "complete" if complete else "partial", "complete": complete,
         "changes": member_changes(
             facts, complete, previous, previous_complete,
@@ -523,6 +550,11 @@ def members_observation(state, args, payload, observed):
             {k: v for k, v in row.items() if k != "source"} for row in stale_members
         ],
     }
+    if conflicts:
+        result["conflicting_members"] = member_conflict_rows({
+            identity: observed.isoformat() for identity in conflicts
+        })
+    return result
 
 
 def apply_observation(state, args, payload, slot, observed):
