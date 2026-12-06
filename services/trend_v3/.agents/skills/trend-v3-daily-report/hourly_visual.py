@@ -3,7 +3,9 @@
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -11,16 +13,24 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from collection import (
+    board_rows,
     board_text,
+    check_evidence_path,
+    count_reconciled,
     save,
     state_lock,
     strength_value,
     valid_date,
     validate_targets,
+    visual_pool_lock,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
-from trend_v3.paper_authority import read_json, scheduled_launch  # noqa: E402
+from trend_v3.paper_authority import (  # noqa: E402
+    read_json,
+    scheduled_launch,
+    strict_json,
+)
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 LOGIN_NOTICE = (
@@ -79,18 +89,23 @@ def full_board_rows(board):
     rows = board.get("rows")
     if (
         isinstance(rows, list) and rows
-        and type(board.get("header_count")) is int
-        and board["header_count"] == len(rows)
-        and board.get("tail_seen") is True and board_text(board.get("tail_evidence"))
         and all(
             isinstance(row, dict) and board_text(row.get("name"))
             and row["name"] == row["name"].strip()
             for row in rows
         )
         and len({row["name"] for row in rows}) == len(rows)
+        and count_reconciled(board, board.get("header_count"), len(rows))
     ):
         return rows
     return []
+
+
+def class_version_key(row, page):
+    version = row.get("version")
+    if board_text(version) and board_text(row.get("source")):
+        return ["class", version]
+    return ["page", page]
 
 
 def applicable_class(board, row, report_day, observed):
@@ -185,15 +200,13 @@ def board_observation(state, args, board, observed):
         row_date = valid_date(row.get("row_date"))
         update = update_status(row.get("indicator"), today)
         classes.append({"name": name, "update": update, "data_date": row_date})
-        version = row.get("version")
-        if not (board_text(version) and board_text(row.get("source"))):
-            version = None
+        # An opaque class version and the page clock belong to distinct domains.
+        key = class_version_key(row, current)
+        version = key[1] if key[0] == "class" else None
         applicable = applicable_class(board, row, args.day, observed)
         if version is not None and row.get("indicator") == "green" and applicable:
             state["class_versions"][name] = version
         previous_class = state["prior_classes"].get(name)
-        # An opaque class version and the page clock belong to distinct domains.
-        key = ["class", version] if version is not None else ["page", current]
         completed = state["completed"].get(name)
         strength = strength_value(row.get("strength"))
         if (
@@ -222,47 +235,70 @@ IDENTITY = ("market", "instrument_type", "instrument_id")
 FIELDS = ("temperature", "strength", "signals")
 
 
-def verified_members(proof, row_date):
+def verified_members(proof, row_date, observed_date=None):
     members = proof.get("members")
+    observed = instant(proof.get("observed_at"))
+    max_date = (
+        valid_date(observed_date) if observed_date is not None
+        else observed.date().isoformat() if observed else valid_date(row_date)
+    )
     if (
         not isinstance(members, list) or proof.get("page") != "class_components"
         or not board_text(proof.get("source"))
+        or valid_date(row_date) is None or max_date is None
     ):
-        return {}, False
-    facts = {}
+        return {}, {}, False
+    facts, stale_facts = {}, {}
+    seen = set()
     conflicting = set()
     for row in members:
         if not (
             isinstance(row, dict)
-            and all(board_text(row.get(field)) for field in (*IDENTITY, "source"))
-            and row.get("data_date") == row_date
-            and type(row.get("removed")) is bool
+            and all(board_text(row.get(field)) for field in IDENTITY)
         ):
             continue
         identity = tuple(row[field] for field in IDENTITY)
-        if identity in facts:
+        if identity in seen:
             conflicting.add(identity)
-        if row["removed"]:
-            facts[identity] = {"removed": True}
-            continue
-        strength = strength_value(row.get("strength"))
-        signals = row.get("signals")
+        seen.add(identity)
+        data_date = valid_date(row.get("data_date"))
         if (
-            board_text(row.get("temperature")) and strength is not None
-            and isinstance(signals, list)
-            and all(board_text(signal) for signal in signals)
+            not board_text(row.get("source")) or data_date is None
+            or data_date > max_date or type(row.get("removed")) is not bool
         ):
-            facts[identity] = {
+            continue
+        if row["removed"]:
+            fact = {"removed": True}
+        else:
+            strength = strength_value(row.get("strength"))
+            signals = row.get("signals")
+            if not (
+                board_text(row.get("temperature")) and strength is not None
+                and isinstance(signals, list)
+                and all(board_text(signal) for signal in signals)
+            ):
+                continue
+            fact = {
                 "temperature": row["temperature"], "strength": strength,
                 "signals": sorted(set(signals)), "removed": False,
             }
-    facts = {key: fact for key, fact in facts.items() if key not in conflicting}
+        if data_date == row_date:
+            facts[identity] = fact
+        else:
+            stale_facts[identity] = dict(
+                fact, data_date=data_date, status="stale_date", applicable=False,
+            )
+    for identity in conflicting:
+        facts.pop(identity, None)
+        stale_facts.pop(identity, None)
+    scanned_count = len(facts) + len(stale_facts)
     complete = (
-        type(proof.get("member_count")) is int
-        and proof["member_count"] == len(facts) == len(members)
-        and proof.get("tail_seen") is True and board_text(proof.get("tail_evidence"))
+        not conflicting and scanned_count == len(members)
+        and count_reconciled(
+            proof, proof.get("member_count"), scanned_count, allow_zero_visible=True,
+        )
     )
-    return facts, complete
+    return facts, stale_facts, complete
 
 
 def daily_boards(state_path, day, before):
@@ -320,16 +356,22 @@ def prior_members(args, name, candidate, observed):
                 continue
             at = instant(proof.get("observed_at"))
             if at and instant(board["observed_at"]) <= at < observed:
-                matching.append((at, verified_members(proof, dates[0])))
+                matching.append((
+                    at, verified_members(proof, dates[0], at.date().isoformat()),
+                ))
     if not matching:
-        return {}, False
+        return {}, {}, False
     return max(matching, key=lambda item: item[0])[1]
 
 
-def member_changes(current, complete, previous, previous_complete):
+def member_changes(
+    current, complete, previous, previous_complete, stale=None, previous_stale=None,
+):
     changes = []
+    previous_stale = previous_stale or {}
     for identity, actual in current.items():
         old = previous.get(identity)
+        old_stale = previous_stale.get(identity)
         row = {"instrument_id": identity[-1], "kind": "current"}
         if actual["removed"]:
             row["kind"] = "removed"
@@ -340,14 +382,18 @@ def member_changes(current, complete, previous, previous_complete):
             )]
             if fields:
                 row.update(kind="changed", fields=fields)
-        elif old or complete and previous_complete:
+        elif (
+            old or (old_stale and old_stale["removed"])
+            or (old_stale is None and complete and previous_complete)
+        ):
             row["kind"] = "added"
         changes.append(row)
     if complete and previous_complete:
+        stale = stale or {}
         changes.extend(
             {"instrument_id": identity[-1], "kind": "removed"}
             for identity, fact in previous.items()
-            if identity not in current and not fact["removed"]
+            if identity not in current and identity not in stale and not fact["removed"]
         )
     return changes
 
@@ -373,17 +419,27 @@ def members_observation(state, args, payload, observed):
         )
     ):
         return {"status": "version_unverified", "complete": False}
-    facts, complete = verified_members(payload, candidate["row_date"])
-    previous, previous_complete = prior_members(args, name, candidate, observed)
+    facts, stale_facts, complete = verified_members(
+        payload, candidate["row_date"], observed.date().isoformat(),
+    )
+    previous, previous_stale, previous_complete = prior_members(
+        args, name, candidate, observed,
+    )
     if complete:
         state["completed"][name] = candidate["version"]
         del active["candidates"][name]
     return {
         "status": "complete" if complete else "partial", "complete": complete,
-        "changes": member_changes(facts, complete, previous, previous_complete),
+        "changes": member_changes(
+            facts, complete, previous, previous_complete, stale_facts, previous_stale,
+        ),
         "members": [
             dict(zip(IDENTITY, identity), data_date=candidate["row_date"], **fact)
             for identity, fact in facts.items()
+        ],
+        "stale_members": [
+            dict(zip(IDENTITY, identity), **fact)
+            for identity, fact in stale_facts.items()
         ],
     }
 
@@ -424,6 +480,410 @@ def apply_observation(state, args, payload, slot, observed):
     return members_observation(state, args, payload, observed)
 
 
+COUNT_PROOF = (
+    "tail_seen", "tail_evidence", "head_evidence", "page_evidence", "source",
+    "removed_count", "removed_evidence", "tail_reconciled", "reconciliation_evidence",
+)
+BOARD_PROOF = ("app", "page", "group", "header_count", *COUNT_PROOF)
+BOARD_ROW = ("name", "strength", "row_date", "version", "source", "market", "indicator")
+
+
+def select_fields(value, fields):
+    return {key: value[key] for key in fields if key in value}
+
+
+def board_roster(rows):
+    """Keep unambiguous visible class names, even when a field was unreadable."""
+    if not isinstance(rows, list):
+        return {}
+    roster, duplicates = {}, set()
+    for row in rows:
+        if isinstance(row, dict) and board_text(row.get("name")):
+            name = row["name"].strip()
+            if name in roster:
+                duplicates.add(name)
+            roster[name] = select_fields(row, BOARD_ROW) | {"name": name}
+    for name in duplicates:
+        del roster[name]
+    return roster
+
+
+def read_visual_pool(path, day, launch):
+    check_evidence_path(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("visual evidence pool is not a regular file")
+            pool = strict_json(stream.read())
+    except OSError as error:
+        raise ValueError(f"visual evidence pool could not be read: {error}") from error
+    if not (
+        isinstance(pool, dict) and type(pool.get("schema_version")) is int
+        and pool["schema_version"] == 1 and pool.get("report_date") == day
+        and pool.get("launch") == launch
+        and isinstance(pool.get("board_observations"), list)
+        and isinstance(pool.get("member_observations"), list)
+    ):
+        raise ValueError("visual evidence pool identity or schema is invalid")
+    return pool
+
+
+def report_window_end(day):
+    return datetime.fromisoformat(day + "T16:00:00").replace(tzinfo=TAIPEI)
+
+
+def archive_visual(args, payload, result, observed, candidate, launched_at):
+    status = result["status"]
+    if args.action == "board" and status in {"baseline", "current", "partial"}:
+        kind = "board_observations"
+        record = select_fields(payload, BOARD_PROOF) | {
+            "rows": list(board_roster(payload.get("rows")).values()),
+            "complete": status != "partial",
+        }
+    elif (
+        args.action == "members" and status in {"complete", "partial"}
+        and payload.get("page") == "class_components"
+        and board_text(payload.get("source"))
+    ):
+        kind = "member_observations"
+        # Keep the original per-row provenance for each verified fact.
+        members = payload.get("members")
+        sources = {
+            tuple(row[field] for field in IDENTITY): row["source"]
+            for row in members if isinstance(row, dict)
+            and all(board_text(row.get(field)) for field in (*IDENTITY, "source"))
+        } if isinstance(members, list) else {}
+        record = select_fields(payload, ("group", "page", "member_count", *COUNT_PROOF))
+        record.update(
+            version=candidate["version"], row_date=candidate["row_date"],
+            complete=result["complete"], members=[
+                select_fields(row, (*IDENTITY, *FIELDS, "data_date", "removed"))
+                | {"source": sources[tuple(row[field] for field in IDENTITY)]}
+                for row in result["members"] + result["stale_members"]
+            ],
+        )
+    else:
+        return
+    record.update(
+        page_timestamp=page_time(payload).isoformat(), observed_at=observed.isoformat(),
+    )
+    path = args.state.parent / args.day / f"visual-evidence-pool-{args.launch}.json"
+    check_evidence_path(path)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    with visual_pool_lock(path):
+        pool = read_visual_pool(path, args.day, args.launch) if path.exists() else {
+            "schema_version": 1, "report_date": args.day, "launch": args.launch,
+            "board_observations": [], "member_observations": [],
+        }
+        pool[kind].append(record)
+        end = report_window_end(args.day)
+        start = max(end - timedelta(days=1), launched_at)
+        eligible_observations(pool["board_observations"], start, end, cutoff=None)
+        eligible_observations(
+            pool["member_observations"], start, end, cutoff=None, member_scans=True,
+        )
+        save(path, pool)
+
+
+def eligible_observations(records, launched, end, cutoff, *, member_scans=False):
+    eligible = []
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("invalid visual evidence observation")
+        at = instant(record.get("observed_at"))
+        page = instant(record.get("page_timestamp"))
+        if not (
+            at is not None and launched <= at < end and page is not None and page <= at
+            and type(record.get("complete")) is bool
+        ):
+            raise ValueError("invalid visual evidence timestamp or completeness")
+        if member_scans:
+            row_date = valid_date(record.get("row_date"))
+            version = record.get("version")
+            members = record.get("members")
+            if not (
+                board_text(record.get("group"))
+                and record.get("page") == "class_components"
+                and board_text(record.get("source")) and row_date
+                and row_date <= at.date().isoformat() and isinstance(members, list)
+                and isinstance(version, list) and len(version) == 2 and (
+                    version[0] == "class" and board_text(version[1])
+                    or version == ["page", record["page_timestamp"]]
+                )
+            ):
+                raise ValueError("invalid visual member scan scope")
+            facts, stale, complete = verified_members(
+                record, row_date, at.date().isoformat(),
+            )
+            if (
+                len(facts) + len(stale) != len(members)
+                or record["complete"] and not complete
+            ):
+                raise ValueError("invalid visual member rows or completeness proof")
+            if cutoff is not None and at <= cutoff:
+                sources = {
+                    tuple(row[field] for field in IDENTITY): row["source"]
+                    for row in members
+                }
+                record = record.copy()
+                for field, rows in (("members", facts), ("stale_members", stale)):
+                    record[field] = [
+                        dict(
+                            zip(IDENTITY, identity), data_date=row_date,
+                            source=sources[identity], observed_at=record["observed_at"],
+                        ) | fact
+                        for identity, fact in rows.items()
+                    ]
+        else:
+            rows = record.get("rows")
+            roster = board_roster(rows)
+            if not (
+                visual_scope(record) and isinstance(rows, list)
+                and list(roster.values()) == rows
+                and (not record["complete"] or full_board_rows(record))
+            ):
+                raise ValueError("invalid visual board scope, rows or completeness")
+            observed_date = at.date().isoformat()
+            if any(
+                row_date is not None
+                and (valid_date(row_date) is None or row_date > observed_date)
+                for row_date in (row.get("row_date") for row in rows)
+            ):
+                raise ValueError("invalid visual board row date")
+        if cutoff is not None and at <= cutoff:
+            eligible.append(record)
+    return sorted(eligible, key=lambda record: instant(record["observed_at"]))
+
+
+def same_page_board_subset(record, baseline):
+    if record.get("header_count") not in (None, baseline.get("header_count")):
+        return False
+    removed = record.get("removed_count")
+    if removed is not None and removed != (baseline.get("removed_count") or 0):
+        return False
+    prior = {row["name"]: row for row in baseline["rows"]}
+    page = baseline["page_timestamp"]
+    for row in record["rows"]:
+        old = prior.get(row["name"])
+        if (
+            old is None or class_version_key(row, page) != class_version_key(old, page)
+            or row.get("row_date") not in (None, old.get("row_date"))
+            or (board_text(row.get("market")) and row["market"] != old.get("market"))
+            or ("indicator" in row and row["indicator"] != old.get("indicator"))
+        ):
+            return False
+        strength = strength_value(row.get("strength"))
+        previous = strength_value(old.get("strength"))
+        if strength is not None and (
+            previous is None or Decimal(strength) != Decimal(previous)
+        ):
+            return False
+    return True
+
+
+def project_visual_board(boards):
+    if not boards:
+        return None, None
+
+    def page_order(record):
+        return instant(record["page_timestamp"]), instant(record["observed_at"])
+
+    first_pages, first_rows = {}, {}
+    for record in boards:
+        page, at = record["page_timestamp"], record["observed_at"]
+        first_pages.setdefault(page, at)
+        for row in record["rows"]:
+            key = (row["name"], *class_version_key(row, page), row.get("row_date"))
+            first_rows.setdefault(key, at)
+
+    ordered = sorted(boards, key=page_order)
+    baseline = next((board for board in reversed(ordered) if board["complete"]), None)
+    latest, rows = baseline or ordered[0], {}
+    for record in ordered:
+        if (
+            baseline and record is not baseline
+            and page_order(record) <= page_order(baseline)
+        ):
+            continue
+        if (
+            baseline and latest is baseline and not record["complete"]
+            and instant(record["page_timestamp"]) == instant(baseline["page_timestamp"])
+            and same_page_board_subset(record, baseline)
+        ):
+            continue
+        latest = record
+        page, at = record["page_timestamp"], record["observed_at"]
+        for row in record["rows"]:
+            name, row_date = row["name"], row.get("row_date")
+            version = class_version_key(row, page)
+            existing = rows.get(name)
+            usable = (
+                row_date is not None and strength_value(row.get("strength")) is not None
+            )
+            changed = existing is not None and (
+                version != existing["version_key"]
+                or (row_date is not None and row_date != existing.get("row_date"))
+            )
+            returned = (
+                existing is None and row_date is not None
+                and board_text(row.get("source"))
+            )
+            if record is baseline or usable or changed or returned:
+                rows[name] = row | {
+                    "version_key": version, "page_timestamp": page, "observed_at": at,
+                    "first_observed_at": first_rows[name, *version, row_date],
+                }
+    complete = latest is baseline
+    return select_fields(latest, (
+        "app", "page", "group", "header_count", "source", "head_evidence",
+        "page_evidence", "page_timestamp",
+    )) | {
+        "complete": complete, "status": "complete" if complete else "partial",
+        "rows": list(rows.values()),
+        "first_observed_at": first_pages[latest["page_timestamp"]],
+        "observed_at": max(
+            (latest["observed_at"], *(row["observed_at"] for row in rows.values())),
+            key=instant,
+        ),
+    }, baseline
+
+
+def project_visual_classes(scans, board):
+    parents = {row["name"]: row for row in board["rows"]} if board else {}
+    by_class = {}
+    for scan in scans:
+        by_class.setdefault(scan["group"], []).append(scan)
+    classes, historical = {}, {}
+    for name, readings in by_class.items():
+        parent = parents.get(name)
+        matching = [
+            scan for scan in readings
+            if parent and scan["version"] == parent["version_key"]
+            and scan["row_date"] == parent.get("row_date")
+        ]
+        latest = readings[-1]
+        candidates = matching or [
+            scan for scan in readings if scan["version"] == latest["version"]
+            and scan["row_date"] == latest["row_date"]
+        ]
+        scan = next(
+            (entry for entry in reversed(candidates) if entry["complete"]),
+            candidates[-1],
+        )
+        result = select_fields(scan, (
+            "complete", "version", "row_date", "page_timestamp", "observed_at",
+            "source", "members", "stale_members",
+        )) | {"first_observed_at": candidates[0]["observed_at"]}
+        if not scan["complete"]:
+            merged = {}
+            for entry in candidates:
+                for field in ("members", "stale_members"):
+                    for row in entry[field]:
+                        identity = tuple(row[key] for key in IDENTITY)
+                        merged[identity] = field, row
+            for field in ("members", "stale_members"):
+                result[field] = [
+                    row for bucket, row in merged.values() if bucket == field
+                ]
+        if parent is None:
+            historical[name] = result | {"status": "historical"}
+        elif not matching:
+            classes[name] = result | {
+                "status": "pending_rescan", "complete": False, "pending_rescan": True,
+                "parent_version": parent["version_key"],
+                "scanned_version": scan["version"],
+            }
+        else:
+            classes[name] = result | {
+                "status": "complete" if scan["complete"] else "partial",
+                "pending_rescan": not scan["complete"],
+            }
+    return classes, historical
+
+
+def projected_board_acquisition(board, baseline, day, launch, cutoff):
+    acquisition = {
+        "mode": "fresh", "report_date": day, "launch": launch,
+        "attempted": True, "board_api_calls": 0,
+    }
+    if board is None:
+        return acquisition | {
+            "observed_at": cutoff, "coverage": "unavailable",
+            "blocking_step": "no verified board observed by cutoff",
+        }
+    rows = board_rows(board["rows"])
+    complete = (
+        board["complete"] and len(rows) == len(baseline["rows"])
+        and count_reconciled(baseline, baseline.get("header_count"), len(rows))
+    )
+    proof = baseline if complete else board
+    fields = BOARD_PROOF if complete else ("app", "page", "group", "header_count")
+    acquisition.update(select_fields(
+        proof, (*fields, "page_timestamp", "observed_at"),
+    ))
+    acquisition.update(
+        coverage="complete" if complete else "partial", rows=list(rows.values()),
+        page_evidence=next(
+            proof[key] for key in ("page_evidence", "head_evidence", "source")
+            if board_text(proof.get(key))
+        ),
+    )
+    if not complete:
+        included_times = (
+            row["observed_at"] for row in board["rows"] if row["name"] in rows
+        )
+        acquisition.update(
+            tail_seen=False, tail_evidence=None,
+            observed_at=max((board["observed_at"], *included_times), key=instant),
+        )
+    return acquisition
+
+
+def export_visual_evidence(args):
+    day, launch = args.day, args.launch
+    if (
+        not valid_date(day) or not re.fullmatch(r"[0-9a-f]{32}", launch or "")
+        or args.pool_input is None or args.input is not None
+    ):
+        raise ValueError("visual export requires a report day, launch ID and --input")
+    end = report_window_end(day)
+    launched, cutoff = instant(args.launched_at), instant(args.cutoff)
+    if not (
+        launched and cutoff and end - timedelta(days=1) <= launched <= cutoff < end
+    ):
+        raise ValueError("launch and cutoff must be zoned and within the report window")
+    check_evidence_path(args.pool_input)
+    if not args.pool_input.is_file():
+        raise ValueError("visual evidence pool does not exist")
+    if args.output:
+        check_evidence_path(args.output)
+        if args.pool_input.resolve() == args.output.resolve() or (
+            args.output.exists() and args.pool_input.samefile(args.output)
+        ):
+            raise ValueError("visual evidence input and output must differ")
+    with visual_pool_lock(args.pool_input):
+        pool = read_visual_pool(args.pool_input, day, launch)
+    boards = eligible_observations(pool["board_observations"], launched, end, cutoff)
+    scans = eligible_observations(
+        pool["member_observations"], launched, end, cutoff, member_scans=True,
+    )
+    board, baseline = project_visual_board(boards)
+    classes, historical = project_visual_classes(scans, board)
+    result = {
+        "schema_version": 1, "report_date": day, "launch": launch,
+        "launched_at": launched.isoformat(), "cutoff": cutoff.isoformat(),
+        "board_api_calls": 0, "board": board,
+        "board_acquisition": projected_board_acquisition(
+            board, baseline, day, launch, cutoff.isoformat(),
+        ),
+        "classes": classes, "historical_classes": historical,
+    }
+    if args.output:
+        save(args.output, result)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)
@@ -446,9 +906,10 @@ def main():
             raise ValueError("invalid original report day, slot or launch")
         home = Path.home()
         root = home / ".local/share/trend-animals"
+        receipt = scheduled_launch(home, root, args.day)
         if (
             args.state != root / "reports/_evidence/.hourly-visual.json"
-            or scheduled_launch(home, root, args.day)["launch"] != args.launch
+            or receipt["launch"] != args.launch
         ):
             raise ValueError("host launch receipt does not match this hourly command")
         if args.action == "status":
@@ -465,10 +926,15 @@ def main():
             raise ValueError("visual evidence is outside its slot")
         if args.state.resolve() == args.input.resolve():
             raise ValueError("visual input and state paths must differ")
+        launched_at = datetime.fromtimestamp(receipt["created_ms"] / 1000, tz=TAIPEI)
         args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with state_lock(args.state):
             state = read_json(args.state) if args.state.exists() else {}
+            candidate = state.get("active", {}).get("candidates", {}).get(
+                payload.get("group")
+            ) if args.action == "members" else None
             result = apply_observation(state, args, payload, slot, observed)
+            archive_visual(args, payload, result, observed, candidate, launched_at)
             save(args.state, state)
     except (OSError, ValueError, TypeError, AttributeError) as error:
         print(f"Hourly visual evidence rejected: {error}", file=sys.stderr)
