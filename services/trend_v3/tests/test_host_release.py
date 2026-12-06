@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import plistlib
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -315,6 +316,9 @@ def test_switch_dry_run_ci_gate_and_atomic_pin_switch_without_launchd(mini):
     old_sop = mini.sop.read_bytes()
     old_pin = mini.pin.read_bytes()
     old_plist = mini.plist.read_bytes()
+    put(mini.state / "historical.json", "{}")
+    state_before = assert_tree(mini.state)
+    data_before = assert_tree(mini.data)
     ci_fixture(mini, target)
     initial = assert_tree(mini.config)
     dry_run = mini.run("switch", target)
@@ -338,6 +342,8 @@ def test_switch_dry_run_ci_gate_and_atomic_pin_switch_without_launchd(mini):
     ci_fixture(mini, target)
     receipt = mini.run("switch", target, "--apply")
     assert receipt["applied"] is True
+    assert assert_tree(mini.state) == state_before
+    assert assert_tree(mini.data) == data_before
     assert receipt["launchd_reload"] is False
     backup = Path(receipt["backup_dir"])
     manifest = json.loads((backup / "backup-manifest.json").read_bytes())
@@ -432,10 +438,10 @@ def test_tomorrow_upload_blocks_switch_and_delivery_reference_protects_prune(
     )
     assert (mini.pin.read_bytes(), mini.sop.read_bytes()) == before
 
-    result = mini.run("prune", "--keep", "1", "--apply", now=now)
+    result = mini.run("prune", "--keep", "1", now=now)
     snapshot = next(row for row in result["snapshots"] if row["sha"] == target)
     assert "daily_state_reference" in snapshot["protect_reasons"]
-    assert result["pruned"] == []
+    assert result["eligible_shas"] == []
     assert (mini.releases / target).is_dir()
 
 
@@ -483,17 +489,7 @@ def test_yesterday_unfinished_uploads_require_proven_settled_prior_release(mini)
     receipt = mini.run("switch", target, "--apply")
     assert receipt["applied"] is True
     assert receipt["verification"]["active_release"]["PIN"] == target
-    final_state = assert_tree(mini.state)
-    allowed_locks = {"hourly.lock"} | {
-        f"{day}.{lock}.lock"
-        for day in ("2026-12-05", TODAY, "2026-12-07")
-        for lock in ("host", "sync")
-    }
-    assert final_state.keys() == state_before.keys() | allowed_locks
-    assert {name: final_state[name] for name in state_before} == state_before
-    for name in allowed_locks - state_before.keys():
-        _, mode, raw = final_state[name]
-        assert mode & 0o777 == 0o600 and raw == b""
+    assert assert_tree(mini.state) == state_before
 
 
 HOST_SOURCES = (
@@ -545,7 +541,7 @@ def installed():
         "path": str(plist), "info": plistlib.loads(plist.read_bytes()), "new": False,
     }
 
-state = json.loads(state_file.read_text()) if state_file.exists() else installed()
+state = json.loads(state_file.read_text())
 if command == "bootout":
     assert state is not None
     marker = state_file.with_suffix(".bootout-failed")
@@ -590,6 +586,17 @@ else:
     print("}")
 """
     state = mini.home / "launchctl.state"
+    if not state.exists():
+        put(
+            state,
+            json.dumps(
+                {
+                    "path": str(mini.plist),
+                    "info": plistlib.loads(mini.plist.read_bytes()),
+                    "new": False,
+                }
+            ),
+        )
     inputs = [
         str(state),
         str(calls),
@@ -605,8 +612,8 @@ else:
 
 def test_switch_with_sync_host_uses_prepare_and_guards_launchd_reload(mini):
     target = host_target(mini)
-    calls = fake_launchctl(mini)
     mini.schedule([str(mini.config / "run-daily.py")])
+    calls = fake_launchctl(mini)
     before = mini.plist.read_bytes()
     prior_host = (mini.config / "daily_host.py").read_bytes()
 
@@ -711,6 +718,24 @@ def test_rollback_restores_backup_blocks_in_flight_and_removes_absent_files(
     assert mini.run("verify", mini.old, "--replaced-sha", target)["sha"] == mini.old
 
 
+def test_prune_reports_commands_without_removing_worktrees(mini):
+    sha = candidate(mini)
+    mini.snapshot(sha)
+    before = assert_tree(mini.home)
+    registry = git(mini.repo, "worktree", "list", "--porcelain")
+    failure = mini.run("prune", "--keep", "1", "--apply", expected=2)
+    assert "unrecognized arguments: --apply" in failure["error"]
+    preview = mini.run("prune", "--keep", "1")
+    assert preview["keep"] == 1
+    assert preview["dry_run"] is True
+    assert preview["eligible_shas"] == [sha]
+    assert [shlex.split(cmd) for cmd in preview["suggested_commands"]] == [
+        ["git", "-C", str(mini.repo), "worktree", "remove", str(mini.releases / sha)]
+    ]
+    assert git(mini.repo, "worktree", "list", "--porcelain") == registry
+    assert assert_tree(mini.home) == before
+
+
 def test_prune_protects_recent_active_open_and_closed_kelly_snapshots_fail_closed(mini):
     snapshots = [mini.old]
     for index in range(2, 7):
@@ -748,7 +773,7 @@ def test_prune_protects_recent_active_open_and_closed_kelly_snapshots_fail_close
     dry_run = mini.run("prune", "--keep", "3")
     result = {row["sha"]: row for row in dry_run["snapshots"]}
     assert set(result) == names
-    assert dry_run["pruned"] == []
+    assert dry_run["eligible_shas"] == [clean]
     assert {sha for sha, row in result.items() if row["eligible_for_prune"]} == {clean}
     for sha in (active, recent_first, recent_second):
         assert "recent_keep" in result[sha]["protect_reasons"]
@@ -757,24 +782,17 @@ def test_prune_protects_recent_active_open_and_closed_kelly_snapshots_fail_close
     assert {path.name for path in mini.releases.iterdir()} == names
 
     verification.unlink()
-    failure = mini.run("prune", "--keep", "3", "--apply", expected=2)
+    failure = mini.run("prune", "--keep", "3", expected=2)
     assert "report-verification.json" in failure["error"]
     assert {path.name for path in mini.releases.iterdir()} == names
     put(verification, proof)
 
     original = db.read_bytes()
     put(db, "not SQLite")
-    failure = mini.run("prune", "--keep", "3", "--apply", expected=2)
+    failure = mini.run("prune", "--keep", "3", expected=2)
     assert "state.sqlite3" in failure["error"]
     assert {path.name for path in mini.releases.iterdir()} == names
     put(db, original)
-
-    receipt = mini.run("prune", "--keep", "3", "--apply")
-    assert receipt["pruned"] == [clean]
-    assert {path.name for path in mini.releases.iterdir()} == names - {clean}
-    assert str(mini.releases / clean) not in git(
-        mini.repo, "worktree", "list", "--porcelain"
-    )
 
 
 def candidate(mini, message="candidate release"):
@@ -932,116 +950,6 @@ def release_entry(mini, monkeypatch, capsys, *args, expected=0):
     output = capsys.readouterr()
     assert rc == expected, output
     return json.loads(output.out)
-
-
-def assert_external_lock_holder(paths):
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
-import fcntl
-import sys
-from pathlib import Path
-for path in sys.argv[1:]:
-    with Path(path).open("rb") as stream:
-        try:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            continue
-        raise SystemExit(f"lock is free: {path}")
-""",
-            *map(str, paths),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    assert result.returncode == 0, result.stderr
-
-
-@pytest.mark.parametrize("action", ["switch", "rollback"])
-def test_apply_holds_host_locks_at_installed_file_boundary(
-    mini, monkeypatch, capsys, action
-):
-    target = candidate(mini)
-    if action == "rollback":
-        backup = mini.run("switch", target, "--apply")["backup_dir"]
-        args = ("rollback", backup)
-    else:
-        args = ("switch", target)
-    locks = [
-        mini.state / "hourly.lock",
-        mini.state / f"{TODAY}.sync.lock",
-        mini.state / f"{TODAY}.host.lock",
-        mini.data / ".dispatch" / f"trend507-{TODAY}.lock",
-    ]
-    for lock in locks:
-        if not lock.exists():
-            put(lock, "")
-    replace = os.replace
-    observed = []
-
-    def probe(source, destination, *args, **kwargs):
-        if Path(destination) == mini.pin:
-            assert_external_lock_holder(locks)
-            observed.append(destination)
-        return replace(source, destination, *args, **kwargs)
-
-    monkeypatch.setattr(os, "replace", probe)
-    assert release_entry(mini, monkeypatch, capsys, *args, "--apply")["applied"]
-    assert len(observed) == 1
-    for lock in locks:
-        with lock.open("rb") as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-@pytest.mark.parametrize("insert_reference", [False, True])
-def test_prune_holds_host_locks_and_rechecks_ledger(
-    mini, monkeypatch, capsys, insert_reference
-):
-    sha = candidate(mini)
-    mini.snapshot(sha)
-    snapshot = mini.releases / sha
-    paper = mini.data / "reports/_evidence/.paper-entry"
-    paper.mkdir(mode=0o700, parents=True)
-    locks = [
-        mini.state / "hourly.lock",
-        mini.state / f"{TODAY}.sync.lock",
-        paper / "display.lock",
-    ]
-    for lock in locks:
-        put(lock, "")
-    manual = mini.data / "manual-paper/trades.sqlite3"
-    manual.parent.mkdir(mode=0o700)
-    run = subprocess.run
-    status_reads = 0
-
-    def boundary(argv, *args, **kwargs):
-        nonlocal status_reads
-        if argv[:4] == ["git", "-C", str(snapshot), "status"]:
-            status_reads += 1
-            if insert_reference and status_reads == 2:
-                assert_external_lock_holder(locks)
-                manual_event(mini, sha)
-        if argv[:5] == ["git", "-C", str(mini.repo), "worktree", "remove"]:
-            assert_external_lock_holder(locks)
-            assert not insert_reference, "referenced worktree reached removal"
-        return run(argv, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", boundary)
-    result = release_entry(
-        mini,
-        monkeypatch,
-        capsys,
-        "prune",
-        "--keep",
-        "1",
-        "--apply",
-        expected=2 if insert_reference else 0,
-    )
-    assert snapshot.exists() is insert_reference
-    assert result["pruned"] == ([] if insert_reference else [sha])
 
 
 def test_producer_pending_manual_delivery_blocks_until_durable_ack(mini, monkeypatch):
@@ -1223,7 +1131,10 @@ def test_active_window_paper_attempts_require_verified_close(
         db, day, state, [{"item": "order", "closes_at": close}] if close else []
     )
     put(mini.state / f"{day}.companion.json", '{"status": "stopped"}')
-    put(mini.state / f"{day}.paper-handoff.json", '{"status": "displayed"}')
+    put(
+        mini.state / f"{day}.paper-handoff.json",
+        json.dumps({"day": day, "status": "displayed"}),
+    )
     before = assert_tree(mini.data)
     ret = mini.run("switch", target, expected=2 if reason else 0)
     if reason:
@@ -1353,7 +1264,7 @@ def test_prune_rejects_unverified_ledger_schema_or_missing_initialized_journal(
                 connection.execute("CREATE TABLE unrelated(id)")
         connection.close()
         db.chmod(0o600)
-    result = mini.run("prune", "--keep", "1", "--apply", expected=2)
+    result = mini.run("prune", "--keep", "1", expected=2)
     assert db.name in result["error"]
     assert (mini.releases / sha).is_dir()
 
@@ -1373,8 +1284,8 @@ def test_prune_reads_references_from_all_canonical_paper_tables(mini, legacy):
                 "INSERT INTO danger_authorizations VALUES ('token', ?, NULL)", (body,)
             )
     db.close()
-    result = mini.run("prune", "--keep", "1", "--apply")
-    assert result["pruned"] == []
+    result = mini.run("prune", "--keep", "1")
+    assert result["eligible_shas"] == []
     assert (mini.releases / sha).is_dir()
     row = next(row for row in result["snapshots"] if row["sha"] == sha)
     assert "paper_and_kelly_opening_reference" in row["protect_reasons"]
@@ -1398,12 +1309,10 @@ def test_prune_resolves_indirect_active_window_receipts(mini, suffix, proof):
             info = json.loads(verification.read_bytes())
             info["revision"] = "v01"
             put(verification, json.dumps(info))
-    result = mini.run(
-        "prune", "--keep", "1", "--apply", expected=0 if proof == "valid" else 2
-    )
+    result = mini.run("prune", "--keep", "1", expected=0 if proof == "valid" else 2)
     assert (mini.releases / old).exists()
     if proof == "valid":
-        assert result["pruned"] == [extra]
+        assert result["eligible_shas"] == [extra]
         row = next(row for row in result["snapshots"] if row["sha"] == old)
         assert "daily_state_reference" in row["protect_reasons"]
     else:
@@ -1455,40 +1364,112 @@ def handoff_record(mini, day, launch=None, **overrides):
 def test_active_launch_waits_for_its_own_completion_record(mini):
     launch = active_edition(mini)
     completion = mini.data / "reports/_evidence" / TODAY / "daily-completion.json"
-    put(completion, json.dumps({"launch": "d" * 32, "pending": True}))
+    put(
+        completion,
+        json.dumps(
+            {
+                "launch": "d" * 32,
+                "pending": True,
+                "collection": "workflow_failed",
+            }
+        ),
+    )
     assert not mini.run("status")["in_flight"]["blocked"]
-    for pending in (True, None, 0):
-        put(completion, json.dumps({"launch": launch["launch"], "pending": pending}))
+    done = {"launch": launch["launch"], "pending": False}
+    for invalid in (
+        {"pending": True},
+        {"pending": None},
+        {"pending": 0},
+        {"collection": "workflow_failed"},
+        {"recheck": "pending"},
+        {"next_check_execution": "pending"},
+        {"sync": "pending"},
+    ):
+        put(completion, json.dumps(done | invalid))
         flight = mini.run("status")["in_flight"]
         assert flight["blocked"] and any(
             "daily-completion" in r for r in flight["reasons"]
         )
-    put(completion, json.dumps({"launch": launch["launch"], "pending": False}))
+    put(
+        completion,
+        json.dumps(
+            done
+            | {
+                "collection": "complete",
+                "recheck": "not_scheduled",
+                "next_check_execution": None,
+                "sync": "uploaded",
+            }
+        ),
+    )
     assert not mini.run("status")["in_flight"]["blocked"]
 
 
 @pytest.mark.parametrize(
-    "day,good_phase,bad_phase",
+    "day,phase,outcome,expect_block",
     [
-        (TODAY, "execution", "planning"),
-        ("2026-12-07", "planning", "execution"),
+        (TODAY, "planning", "not_sent", False),
+        (TODAY, "planning", "unknown", True),
+        (TODAY, "execution", "not_sent", True),
+        ("2026-12-07", "planning", "not_sent", True),
     ],
 )
-def test_handoff_binds_verified_edition_phase_and_send_outcome(
-    mini, day, good_phase, bad_phase
+def test_release_only_supersedes_historical_planning_not_sent(
+    mini, day, phase, outcome, expect_block
 ):
     launch = active_edition(mini, day)
-    evidence = mini.data / "reports/_evidence" / day / "v02/report-verification.json"
-    digests = {"selection_sha256": "c" * 64, "projection_sha256": "d" * 64}
-    put(evidence, json.dumps(json.loads(evidence.read_bytes()) | digests))
+    token = "e" * 64
+    handoff_phase = "planning" if day != TODAY else "execution"
+    handoff_record(mini, day, launch, token=token, phase=handoff_phase)
+    binding = {
+        "day": day,
+        "launch": launch["launch"],
+        "revision": "v02",
+        "release": mini.old,
+        "token": token,
+        "completed_at": 1,
+    }
+    journal = {
+        f"{token}:execution": binding
+        | {"phase": "execution", "request_outcome": "sent"},
+        f"{token}:{phase}": binding | {"phase": phase, "request_outcome": outcome},
+    }
+    path = mini.state / f"{day}.paper-handoff-sends.json"
+    put(path, json.dumps(journal))
+    flight = mini.run("status", now=f"{TODAY}T17:00:00+08:00")["in_flight"]
+    assert flight["blocked"] is expect_block
+    if expect_block:
+        assert any("unfinished send" in reason for reason in flight["reasons"])
+    else:
+        journal[f"{token}:execution"].pop("completed_at")
+        put(path, json.dumps(journal))
+        assert mini.run("status")["in_flight"]["blocked"]
+
+
+def test_release_allows_displayed_handoff_from_prior_edition(mini):
+    launch = active_edition(mini)
+    handoff_record(mini, TODAY, launch, revision="v01", phase="planning")
+    assert not mini.run("status")["in_flight"]["blocked"]
+    handoff_record(mini, TODAY, launch, status="pending", revision="v01")
+    assert mini.run("status")["in_flight"]["blocked"]
+    handoff_record(mini, TODAY, launch, phase="planning")
+    assert mini.run("status")["in_flight"]["blocked"]
+
+
+@pytest.mark.parametrize("day", [TODAY, "2026-12-07"])
+def test_handoff_requires_matching_launch_and_settled_work(mini, day):
+    launch = active_edition(mini, day)
     now = f"{TODAY}T17:00:00+08:00"
-    current = {"phase": good_phase, **digests}
+    current = {"phase": "execution" if day == TODAY else "planning"}
     for override in (
-        {"revision": "v01"},
-        {"phase": bad_phase},
-        {"selection_sha256": "a" * 64},
+        {"day": "2026-12-05"},
+        {"launch": "f" * 32},
+        {"needs_notice": True},
+        {"request_outcome": "unknown"},
+        {"status": "pending"},
     ):
-        handoff_record(mini, day, launch, **(current | override))
+        path = handoff_record(mini, day, launch, **current)
+        put(path, json.dumps(json.loads(path.read_bytes()) | override))
         assert mini.run("status", now=now)["in_flight"]["blocked"]
     handoff_record(mini, day, launch, **current)
     assert not mini.run("status", now=now)["in_flight"]["blocked"]
@@ -1540,92 +1521,6 @@ def test_finished_original_tab_retains_launch_identity(mini):
         )
 
 
-def test_prune_holds_both_ledger_read_locks_at_removal(mini, monkeypatch, capsys):
-    target = candidate(mini)
-    mini.snapshot(target)
-    paper = paper_fixture(mini)
-    manual_event(mini, mini.old)
-    manual = mini.data / "manual-paper/trades.sqlite3"
-    run = subprocess.run
-
-    def probe(argv, *args, **kwargs):
-        if argv[:5] == ["git", "-C", str(mini.repo), "worktree", "remove"]:
-            writer = run(
-                [
-                    sys.executable,
-                    "-c",
-                    """
-import sqlite3
-import sys
-
-for path, sql in zip(sys.argv[1:], (
-    "INSERT INTO plans VALUES ('plan', '2026-12-06', '{}', 'stamp')",
-    "INSERT INTO deliveries VALUES "
-    "('event', '2026-12-06', 'v01', 'digest', 'basename')",
-)):
-    with sqlite3.connect(path, timeout=0) as db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute(sql)
-        try:
-            db.commit()
-        except sqlite3.OperationalError as exc:
-            assert "database is locked" in str(exc), exc
-            db.rollback()
-        else:
-            raise AssertionError(f"writer committed before removal: {path}")
-""",
-                    str(paper),
-                    str(manual),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            assert writer.returncode == 0, writer.stderr
-        return run(argv, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", probe)
-    assert release_entry(
-        mini,
-        monkeypatch,
-        capsys,
-        "prune",
-        "--keep",
-        "1",
-        "--apply",
-    )["pruned"] == [target]
-    for path in (paper, manual):
-        with sqlite3.connect(path, timeout=0) as db:
-            db.execute("BEGIN EXCLUSIVE")
-        db.close()
-
-
-def test_switch_creates_and_holds_dynamic_report_locks(mini, monkeypatch, capsys):
-    target = candidate(mini)
-    token = "c" * 64
-    uploaded_edition(mini, TODAY, mini.old, "a" * 32)
-    handoff_record(mini, TODAY, token=token)
-    evidence = mini.data / "reports/_evidence"
-    completion = evidence / TODAY / "daily-completion.json.lock"
-    danger = evidence / ".paper-entry" / f"scheduled-danger-{token}.lock"
-    assert not completion.exists() and not danger.exists()
-    assert mini.run("switch", target)["dry_run"]
-    assert not completion.exists() and not danger.exists()
-    replace = os.replace
-
-    def probe(source, destination, *args, **kwargs):
-        if Path(destination) == mini.pin:
-            assert_external_lock_holder([completion, danger])
-        return replace(source, destination, *args, **kwargs)
-
-    monkeypatch.setattr(os, "replace", probe)
-    assert release_entry(mini, monkeypatch, capsys, "switch", target, "--apply")[
-        "applied"
-    ]
-    for lock in (completion, danger):
-        assert lock.stat().st_mode & 0o777 == 0o600
-
-
 @pytest.mark.parametrize("name", ["display.lock", "scheduled-danger-unknown.lock"])
 def test_status_checks_held_paper_host_lock_without_writing(mini, name):
     lock = mini.data / "reports/_evidence/.paper-entry" / name
@@ -1635,6 +1530,40 @@ def test_status_checks_held_paper_host_lock_without_writing(mini, name):
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         flight = mini.run("status")["in_flight"]
         assert flight["blocked"] and any(name in r for r in flight["reasons"])
+    assert assert_tree(mini.home) == before
+
+
+@pytest.mark.parametrize(
+    "activity", ["publisher-lock", "untrusted-claims", "pending-publication"]
+)
+def test_release_blocks_active_publication_without_writing(mini, activity):
+    target = candidate(mini)
+    claims = mini.data / ".claims"
+    lock = claims / f".official-publisher-{TODAY}.lock"
+    if activity == "pending-publication":
+        marker = mini.data / "reports/_evidence" / TODAY / "publication-pending.json"
+        put(marker, "{}")
+        reason = marker.name
+    else:
+        put(lock, "")
+        reason = lock.name if activity == "publisher-lock" else ".claims"
+        if activity == "untrusted-claims":
+            claims.chmod(0o777)
+    before = assert_tree(mini.home)
+
+    def assert_blocked():
+        flight = mini.run("status")["in_flight"]
+        assert flight["blocked"] and any(reason in r for r in flight["reasons"])
+        error = mini.run("switch", target, "--apply", expected=2)
+        assert any(reason in r for r in error["in_flight"]["reasons"])
+
+    if activity == "publisher-lock":
+        with lock.open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert_blocked()
+        assert not mini.run("status")["in_flight"]["blocked"]
+    else:
+        assert_blocked()
     assert assert_tree(mini.home) == before
 
 
@@ -1713,7 +1642,7 @@ def test_switch_requires_reload_for_changed_launchd_plist_before_writes(mini):
         assert (assert_tree(mini.config), mini.plist.read_bytes()) == before
 
 
-@pytest.mark.parametrize("loaded", ["unloaded", "foreign"])
+@pytest.mark.parametrize("loaded", ["unloaded", "foreign", "third-schedule"])
 def test_switch_preflights_loaded_launchd_identity_before_writes(mini, loaded):
     target = host_target(mini)
     mini.schedule([str(mini.config / "run-daily.py")])
@@ -1722,11 +1651,13 @@ def test_switch_preflights_loaded_launchd_identity_before_writes(mini, loaded):
         None
         if loaded == "unloaded"
         else {
-            "path": "/foreign.plist",
+            "path": "/foreign.plist" if loaded == "foreign" else str(mini.plist),
             "info": plistlib.loads(mini.plist.read_bytes()),
             "new": False,
         }
     )
+    if loaded == "third-schedule":
+        state["info"]["StartCalendarInterval"] = [{"Minute": 5}]
     put(mini.home / "launchctl.state", json.dumps(state))
     before = assert_tree(mini.config), mini.plist.read_bytes()
     error = mini.run(
@@ -1770,6 +1701,35 @@ def test_rollback_schedule_change_requires_reload_before_writes(mini):
             == "rolling back a launchd schedule change requires --reload-launchd"
         )
         assert (assert_tree(mini.config), mini.plist.read_bytes()) == before
+
+
+@pytest.mark.parametrize("disk_has_candidate", [True, False])
+def test_rollback_rejects_third_schedule_before_writes(mini, disk_has_candidate):
+    backup, _ = installed_schedule_change(mini)
+    calls = fake_launchctl(mini, fail_bootout=not disk_has_candidate)
+    if not disk_has_candidate:
+        failure = mini.run(
+            "rollback", backup, "--reload-launchd", "--apply", expected=2
+        )
+        assert "bootout" in failure["error"]
+    state_path = mini.home / "launchctl.state"
+    state = json.loads(state_path.read_bytes())
+    state["info"]["StartCalendarInterval"] = [{"Minute": 5}]
+    put(state_path, json.dumps(state))
+    before = assert_tree(mini.config), mini.plist.read_bytes(), state_path.read_bytes()
+    previous_calls = calls.read_text()
+
+    failure = mini.run("rollback", backup, "--reload-launchd", "--apply", expected=2)
+    assert "backup does not match" in failure["error"]
+    assert (
+        assert_tree(mini.config),
+        mini.plist.read_bytes(),
+        state_path.read_bytes(),
+    ) == before
+    assert [
+        line.split()[0]
+        for line in calls.read_text().removeprefix(previous_calls).splitlines()
+    ] == ["print"]
 
 
 @pytest.mark.parametrize("still_loaded", ["candidate", "prior", "unrelated"])
@@ -1831,7 +1791,7 @@ def test_prune_preserves_snapshots_when_retained_ledger_identity_is_broken(
         assert not (mini.data / "manual-paper").exists()
         put(mini.state / f"manual-display/latest-{TODAY}.json", "{}")
         reason = "trades.sqlite3"
-    failure = mini.run("prune", "--keep", "1", "--apply", expected=2)
+    failure = mini.run("prune", "--keep", "1", expected=2)
     assert reason in failure["error"]
     assert (mini.releases / candidate_sha).exists()
 
@@ -1854,7 +1814,7 @@ def test_prune_rejects_malformed_typed_receipt_revision(mini, suffix, revision):
         mini.state / f"{TODAY}.{suffix}",
         json.dumps({"day": TODAY, "revision": revision}),
     )
-    failure = mini.run("prune", "--keep", "1", "--apply", expected=2)
+    failure = mini.run("prune", "--keep", "1", expected=2)
     assert "report" in failure["error"] and "revision" in failure["error"]
     assert (mini.releases / old).exists()
 
@@ -1869,9 +1829,27 @@ def test_prune_rejects_receipt_day_different_from_filename(mini, suffix):
     if suffix == "paper-handoff-sends.json":
         record = {"token:execution": record}
     put(mini.state / f"{TODAY}.{suffix}", json.dumps(record))
-    failure = mini.run("prune", "--keep", "1", "--apply", expected=2)
+    failure = mini.run("prune", "--keep", "1", expected=2)
     assert "receipt day" in failure["error"]
     assert (mini.releases / old).exists()
+
+
+@pytest.mark.parametrize("suffix", ["legacy-upload.json", "upload.json"])
+def test_prune_requires_identity_for_terminal_upload(mini, suffix):
+    sha = candidate(mini)
+    mini.snapshot(sha)
+    path = mini.state / f"{TODAY}.{suffix}"
+    put(path, json.dumps({"day": TODAY, "uploaded": False}))
+    assert mini.run("prune", "--keep", "1")["eligible_shas"] == [sha]
+    for revision in ({}, {"revision": None}):
+        terminal = {"day": TODAY, "uploaded": True, **revision}
+        put(path, json.dumps(terminal))
+        failure = mini.run("prune", "--keep", "1", expected=2)
+        assert suffix in failure["error"]
+        assert "no release SHA or revision" in failure["error"]
+        assert (mini.releases / sha).is_dir()
+    put(path, json.dumps(terminal | {"release": sha}))
+    assert mini.run("prune", "--keep", "1")["eligible_shas"] == []
 
 
 @pytest.mark.parametrize(
@@ -1880,6 +1858,9 @@ def test_prune_rejects_receipt_day_different_from_filename(mini, suffix):
         '--release "$capture_sha"',
         "--unrelated",
         "--release '$report_sha'",
+        f'--release "$report_sha" --release={OTHER_SHA}',
+        "--release='$report_sha'",
+        '--release "$report_sha" && "publish-report" "$root" "$capture_revision"',
     ],
 )
 def test_publish_report_release_binding_rejects_unverified_invocation(mini, argument):
@@ -1897,10 +1878,16 @@ def test_publish_report_release_binding_rejects_unverified_invocation(mini, argu
 
 def test_publish_report_release_binding_accepts_pinned_arguments(mini):
     original = mini.sop.read_text()
-    for argument in ('"$report_sha"', '"${report_sha}"', mini.old, f'"{mini.old}"'):
+    for argument in (
+        '--release "$report_sha"',
+        '--release "${report_sha}"',
+        f"--release {mini.old}",
+        f'--release "{mini.old}"',
+        '--release="$report_sha"',
+    ):
         put(
             mini.sop,
-            original.replace('--release "$report_sha"', f"--release {argument}"),
+            original.replace('--release "$report_sha"', argument),
         )
         sop = mini.run("verify", mini.old)["sop"]
         assert sop["matches_pin"] and sop["bindings"]["publish_release"] == [mini.old]
@@ -1910,6 +1897,15 @@ def test_verify_rejects_plain_string_service_root(mini):
     source = str(mini.releases / mini.old / "services/trend_v3")
     put(mini.pin, mini.pin.read_text().replace(f"Path({source!r})", repr(source)))
     assert "SERVICE_ROOT" in mini.run("verify", mini.old, expected=2)["error"]
+
+
+@pytest.mark.parametrize("late_import", [False, True])
+def test_verify_requires_path_import_before_service_root(mini, late_import):
+    import_line = "from pathlib import Path\n"
+    bindings = mini.pin.read_text().removeprefix(import_line)
+    put(mini.pin, bindings + (import_line if late_import else ""))
+    error = mini.run("verify", mini.old, expected=2)
+    assert "Path must be imported before SERVICE_ROOT" in error["error"]
 
 
 @pytest.mark.parametrize("form", ["two-arg-missing", "one-arg-non-executable"])
@@ -1996,21 +1992,16 @@ def test_prune_inherits_report_day_for_paper_foreign_key_references(mini, table)
     assert (
         "paper_and_kelly_opening_reference" in snapshots[referenced]["protect_reasons"]
     )
+    assert preview["eligible_shas"] == [unreferenced]
     assert snapshots[unreferenced]["eligible_for_prune"]
     assert mini.run("status")["snapshot_scan_error"] is None
 
     with sqlite3.connect(db_path) as db:
         db.execute(update, (json.dumps({"report_version": "v2"}),))
     db.close()
-    rejected = mini.run("prune", "--keep", "1", "--apply", expected=2)
+    rejected = mini.run("prune", "--keep", "1", expected=2)
     assert "invalid stored report date or revision" in rejected["error"]
     assert all((mini.releases / sha).is_dir() for sha in (referenced, unreferenced))
-
-    with sqlite3.connect(db_path) as db:
-        db.execute(update, (valid_body,))
-    db.close()
-    assert mini.run("prune", "--keep", "1", "--apply")["pruned"] == [unreferenced]
-    assert (mini.releases / referenced).is_dir()
 
 
 @pytest.mark.parametrize("unrelated_parent", [None, "null-plan", "null-attempt"])
@@ -2034,6 +2025,6 @@ def test_prune_rejects_paper_revision_without_day_or_foreign_key(
             (json.dumps({"report_version": "v05"}),),
         )
     db.close()
-    rejected = mini.run("prune", "--keep", "1", "--apply", expected=2)
+    rejected = mini.run("prune", "--keep", "1", expected=2)
     assert "invalid stored report date or revision" in rejected["error"]
     assert (mini.releases / sha).is_dir()

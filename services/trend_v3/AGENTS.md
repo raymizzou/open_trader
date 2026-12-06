@@ -241,10 +241,10 @@ python3 services/trend_v3/host/release.py switch <SHA>
 python3 services/trend_v3/host/release.py switch <SHA> --apply
 python3 services/trend_v3/host/release.py verify <SHA> --replaced-sha <OLD_SHA>
 python3 services/trend_v3/host/release.py rollback <BACKUP_DIR> [--apply]
-python3 services/trend_v3/host/release.py prune [--keep 3] [--apply]
+python3 services/trend_v3/host/release.py prune [--keep N]
 ```
 
-Read the JSON receipt. Switch, rollback and prune are read-only by default.
+Read the JSON receipt. Switch and rollback preview changes by default.
 Obtain Ray's explicit approval for the exact action and target before using
 `--apply`. A switch requires the exact commit on GitHub `main` and a successful
 `CI / required` check from its latest eligible main run. Use an up-to-date
@@ -255,8 +255,10 @@ check. If the runtime changed, verify an explicitly authorized runtime
 update and a compatible rollback environment before switching. Use
 `--no-create-snapshot` to require an existing target worktree.
 
-Defer switch or rollback until original-tab work, uploads, and manual delivery
-acknowledgments bound to the release have settled. Keep the private backup
+Run switch or rollback in an idle window after original-tab work, uploads, and
+manual delivery acknowledgments have settled. The CLI checks activity read-only
+and serializes its own mutations on this Mini. Host jobs and SQLite writers
+continue to use their own coordination. Keep the private backup
 directory from the switch receipt. Rollback requires a manifest that identifies
 the current installed transition, including host files the switch left untouched.
 Use `--sync-host` when installing changed host scripts. Add
@@ -270,14 +272,18 @@ is unloaded or still matches the candidate schedule, retry that backup with
 Release actions must not send real notices, place orders, or backfill missed
 hourly slots.
 
-Prune keeps the active snapshot and the two most recent prior snapshots by
-default. It also retains snapshots referenced by the SOP, active-window
+Prune is strictly read-only. Its inventory protects the active snapshot and
+the two most recent prior snapshots by default. It also protects snapshots
+referenced by the SOP, active-window
 report state, and paper ledgers. The window covers today and yesterday.
 It includes tomorrow from 16:00 Taipei time or when next-day state or report
 evidence already exists. Protected paper references include open positions, pending
 close verification, and opening snapshots still needed to recalculate
 cumulative Kelly statistics for closed trades. Keep snapshots when reference
-checks are incomplete or Git status is unverified.
+checks are incomplete or Git status is unverified. Review `eligible_shas` and
+`suggested_commands`. Each suggestion is an exact `git -C <repo> worktree
+remove <path>` command for operator execution after separately authorizing the
+removal and checking the current inventory in an idle window.
 
 The Trend V3 release is exempt from Legacy Deployment Preflight, Host
 Readiness, Production Smoke, and `scripts/deploy_release.py`. Legacy OpenTrader

@@ -6,7 +6,7 @@
 
 ## 2026-12-06 — Trend V3 Mini 发布命令
 
-- 新增 `services/trend_v3/host/release.py` 的 `status`、`verify`、`switch`、`rollback` 和 `prune` 命令，并更新 `services/trend_v3/AGENTS.md` 发布流程。切换、回滚和清理默认只预览，执行时核对版本、在途状态或快照引用，并为版本切换保留可验证的备份。
+- 新增 `services/trend_v3/host/release.py` 的 `status`、`verify`、`switch`、`rollback` 和 `prune` 命令，并更新 Mini 发布流程。切换与回滚默认预览，经授权后在空闲窗口执行。CLI 串行处理自身的变更，只读核对在途状态，并保留可验证的切换备份。`prune` 只读核对快照引用，列出可清理的快照及供操作者执行的 Git 命令。
 
 ## 2026-12-06 — 统一 Mini Neon Main 默认启动为方式 1
 
