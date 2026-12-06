@@ -18,6 +18,7 @@ from collection import (
     board_text,
     count_reconciled,
     member_conflict_rows,
+    member_scan_scope,
     reconcile_class_scans,
     reconciliation_fields,
     same_board_class_scope,
@@ -195,7 +196,7 @@ def board_observation(state, args, board, observed):
     if previous is None:
         baseline = max(
             (value for value in daily_boards(args.state, args.day, observed)
-             if full_board_rows(value) and page_time(value) <= updated),
+             if page_time(value) <= updated),
             key=page_time,
             default=None,
         )
@@ -216,8 +217,8 @@ def board_observation(state, args, board, observed):
                 and baseline_day == baseline_observed.date().isoformat()
                 and applicable_class(baseline, row, args.day, baseline_observed)
             }
-            # The daily proof can supply a watermark but cannot itself claim
-            # any member read for the current version.
+            # A verified partial receipt establishes the previous page clock.
+            # Only a closed roster can supply class watermarks.
             state.update(
                 page_timestamp=previous, advanced=False, class_versions=old_versions,
                 prior_classes={}, completed={}, completed_dates={},
@@ -508,9 +509,16 @@ def members_observation(state, args, payload, observed):
         "members": members,
         "stale_members": stale_members,
     })
+    candidate_scope = (
+        candidate["version"], active["page_timestamp"], candidate["row_date"],
+    )
     group_scans = [
         (visual_instant(scan["observed_at"]), scan)
         for scan in pool["member_observations"] if scan["group"] == name
+        and (
+            same_board_class_scope(*member_scan_scope(scan), *candidate_scope)
+            or same_board_class_scope(*candidate_scope, *member_scan_scope(scan))
+        )
     ]
     latest_at = max(at for at, _ in group_scans)
     latest_scans = [scan for at, scan in group_scans if at == latest_at]
