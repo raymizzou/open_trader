@@ -1,7 +1,6 @@
 """Apply a single scheduled tab's visual evidence without accessing WeChat or APIs."""
 
 import argparse
-import hashlib
 import json
 import re
 import sys
@@ -14,24 +13,28 @@ from zoneinfo import ZoneInfo
 
 from collection import (
     MEMBER_IDENTITY,
-    BoardBatch,
     applicable_class,
     archive_visual_observation,
+    board_archive_entry,
     board_class_version,
-    board_count_needs_reconciliation,
     board_text,
     board_timeline_broke_scope,
     count_reconciled,
     effective_parent_at,
     export_classes,
+    formal_day_board_observation,
+    full_board_rows,
     identical_visual_files,
     locked_file_dir,
     member_conflict_rows,
     member_scan_scope,
+    merge_board_observations,
     next_resolved_parent,
     open_nofollow_dir,
     open_regular_file,
+    page_time,
     partition_member_scans,
+    read_formal_board_receipt,
     read_nofollow_bytes,
     read_visual_bytes,
     reconcile_board_batches,
@@ -51,7 +54,6 @@ from collection import (
     visual_instant,
     visual_member_record,
     visual_observation_entry,
-    visual_page_time,
     visual_report_day,
     visual_report_window,
 )
@@ -93,95 +95,6 @@ def update_status(indicator, today):
     if indicator == "flashing_yellow":
         return "updating"
     return "unknown"
-
-
-def page_time(board):
-    return visual_page_time(board.get("page_timestamp"), board.get("page_time_iso"))
-
-
-def full_board_rows(board):
-    rows = board.get("rows")
-    if (
-        isinstance(rows, list) and rows
-        and count_reconciled(board, board.get("header_count"), len(rows))
-        and all(
-            isinstance(row, dict) and board_text(row.get("name"))
-            and row["name"] == row["name"].strip()
-            for row in rows
-        )
-        and len({row["name"] for row in rows}) == len(rows)
-    ):
-        page = page_time(board)
-        if page is None:
-            return []
-        page_day = page.date().isoformat()
-        for row in rows:
-            if row.get("row_date") is not None:
-                row_day = valid_date(row["row_date"])
-                if not row_day or row_day > page_day:
-                    return []
-        if board_count_needs_reconciliation(board, len(rows)) and not all(
-            visual_board_row(row, page_day) for row in rows
-        ):
-            return []
-        return rows
-    return []
-
-
-def board_archive_entry(board, page_timestamp, page_update, raw_publishable, full_rows):
-    page_day = instant(page_timestamp).date().isoformat()
-    raw_rows = board.get("rows")
-    raw_rows = raw_rows if isinstance(raw_rows, list) else []
-    conflicts = duplicate_board_classes(raw_rows)
-    rows, conflicting_rows = [], []
-    for row in raw_rows:
-        if not visual_board_row(row, page_day):
-            continue
-        name = row["name"]
-        destination = conflicting_rows if name in conflicts else rows
-        destination.append({
-            key: row[key] for key in (
-                "name", "strength", "row_date", "source", "market",
-                "indicator", "version",
-            ) if key in row
-        } | {"applicable": name in raw_publishable})
-    version = board.get("board_version")
-    page_evidence = next(
-        board[key] for key in ("page_evidence", "head_evidence", "source")
-        if board_text(board.get(key))
-    )
-    complete = bool(rows) and bool(full_rows) and len(rows) == len(raw_rows)
-    return {
-        **{key: board[key] for key in (
-            "app", "page", "group", "head_evidence", "source", "applicability",
-        ) if key in board},
-        "header_count": board.get("header_count"),
-        "tail_seen": board.get("tail_seen"),
-        "tail_evidence": board.get("tail_evidence"),
-        **reconciliation_fields(board),
-        "page_timestamp": page_timestamp,
-        "page_timestamp_display": board.get("page_timestamp"),
-        "board_version": page_timestamp if version is None else version,
-        "page_update": page_update,
-        "page_evidence": page_evidence,
-        "complete": complete,
-        "roster_complete": bool(full_rows),
-        **({"roster_names": [row["name"] for row in full_rows]} if full_rows else {}),
-        **({"conflicting_classes": sorted(conflicts)} if conflicts else {}),
-        **({"conflicting_rows": conflicting_rows} if conflicting_rows else {}),
-        "rows": rows,
-    }
-
-
-def duplicate_board_classes(rows):
-    seen, conflicts = set(), set()
-    for row in rows:
-        name = row.get("name") if isinstance(row, dict) else None
-        if board_text(name) and name == name.strip():
-            if name in seen:
-                conflicts.add(name)
-            seen.add(name)
-    return conflicts
 
 
 def class_marker(version, row_date):
@@ -251,24 +164,33 @@ def invalidate_partial_board_watermarks(state, raw_rows, conflicts, current, pag
 
 
 def archived_board_context(args, observed):
+    launched_at = instant(args.launched_at)
     try:
         with open_nofollow_dir(args.day, parent_fd=args.state_dir_fd) as fd:
             raw = read_nofollow_bytes(
                 fd, "visual-evidence-pool.json", missing_ok=True,
                 private=True, max_bytes=None,
             )
+            formal = formal_day_board_observation(
+                fd, args.day, args.launch, launched_at,
+            )
     except FileNotFoundError:
-        raw = None
-    if raw is None:
         return [], []
-    start, end = visual_report_window(args.day)
-    validated = validate_visual_pool(
-        json.loads(raw), args.day, args.launch, start, end, instant(args.launched_at),
-    )
-    return (
-        [entry for entry in validated["board_observations"] if entry[1] <= observed],
-        [entry for entry in validated["member_observations"] if entry[1] <= observed],
-    )
+    boards, members = [], []
+    if raw is not None:
+        start, end = visual_report_window(args.day)
+        validated = validate_visual_pool(
+            json.loads(raw), args.day, args.launch, start, end, launched_at,
+        )
+        boards = [
+            entry for entry in validated["board_observations"] if entry[1] <= observed
+        ]
+        members = [
+            entry for entry in validated["member_observations"] if entry[1] <= observed
+        ]
+    if formal is not None and formal[1] <= observed:
+        boards = merge_board_observations(boards, formal)
+    return boards, members
 
 
 def invalidate_archived_watermarks(state, timeline, observed):
@@ -311,6 +233,10 @@ def raw_publishable_classes(board, args, observed, page_day, today):
 
 def replay_board_watermarks(state, batch):
     batch_page = page_time(batch.board)
+    if batch.verified_page is not None and batch.verified_page > instant(
+        state["page_timestamp"],
+    ):
+        advance_board_watermarks(state, batch.verified_page.isoformat(), advanced=True)
     if batch.roster is None:
         if batch.present_roster is not None:
             prune_board_watermarks(state, batch.present_roster - batch.conflicts)
@@ -319,8 +245,6 @@ def replay_board_watermarks(state, batch):
             batch_page.isoformat(), batch_page.date().isoformat(),
         )
         return
-    if batch_page > instant(state["page_timestamp"]):
-        advance_board_watermarks(state, batch_page.isoformat(), advanced=True)
     prune_board_watermarks(state, batch.roster - batch.conflicts)
     page = state["page_timestamp"]
     for name, row in batch.rows.items():
@@ -346,43 +270,22 @@ def replay_board_watermarks(state, batch):
             clear_watermark(state, name, "class_versions")
 
 
-def formal_replay_batch(board, at, day):
-    page = page_time(board)
-    page_day = page.date().isoformat()
-    full_rows = full_board_rows(board)
-    roster = {row["name"] for row in full_rows} if full_rows else None
-    conflicts = duplicate_board_classes(board["rows"])
-    rows = {
-        row["name"]: row | {"applicable": (
-            page.date() == at.date() and row.get("indicator", "green") == "green"
-            and applicable_class(board, row, day, at)
-        )}
-        for row in board["rows"]
-        if visual_board_row(row, page_day) and row["name"] not in conflicts
-    }
-    return BoardBatch(at, board, roster, roster, conflicts, rows, {})
-
-
 def recover_board_baseline(state, args, observed, timeline):
-    formal = max(
+    # Today's formal receipt already participates in the reconciled timeline.
+    earlier_receipts = sorted(
         (board for board, _ in daily_boards(
             args.state_dir_fd, args.day, observed,
             launch=args.launch, launched_at=instant(args.launched_at),
-        )),
-        key=lambda board: (page_time(board), instant(board["observed_at"])),
-        default=None,
+        ) if board["report_date"] != args.day),
+        key=lambda board: (instant(board["observed_at"]), page_time(board)),
     )
-    hourly_batches = list(timeline)
-    formal_at = instant(formal["observed_at"]) if formal is not None else None
-    use_formal = formal_at is not None and (
-        not hourly_batches or formal_at <= hourly_batches[0].at
-    )
-    if use_formal:
-        baseline, baseline_at = formal, formal_at
+    if earlier_receipts:
+        baseline = earlier_receipts[0]
+        baseline_at = instant(baseline["observed_at"])
         rows = full_board_rows(baseline)
         advanced = not rows
-    elif hourly_batches:
-        hourly = hourly_batches[0]
+    elif timeline:
+        hourly = timeline[0]
         baseline, baseline_at = hourly.board, hourly.at
         advanced = hourly.roster is None
         rows = () if advanced else hourly.rows.values()
@@ -402,7 +305,7 @@ def recover_board_baseline(state, args, observed, timeline):
                 page.date() == baseline_at.date()
                 and applicable_class(baseline, row, args.day, baseline_at)
             )
-            if use_formal else row.get("applicable") is True
+            if earlier_receipts else row.get("applicable") is True
         )
     }
     # A partial baseline establishes the page clock. Only a closed roster
@@ -413,12 +316,7 @@ def recover_board_baseline(state, args, observed, timeline):
         prior_classes={}, prior_watermark_at={},
         completed={}, completed_dates={}, completed_at={},
     )
-    if formal_at is not None and not use_formal and all(
-        batch.at != formal_at for batch in hourly_batches
-    ):
-        hourly_batches.append(formal_replay_batch(formal, formal_at, args.day))
-        hourly_batches.sort(key=lambda batch: batch.at)
-    for batch in hourly_batches:
+    for batch in timeline:
         if batch.at > baseline_at:
             replay_board_watermarks(state, batch)
     return instant(state["page_timestamp"])
@@ -446,8 +344,8 @@ def board_observation(state, args, board, observed):
     ])
     archived_page = max(
         (
-            page_time(batch.board) for batch in earlier_timeline
-            if batch.roster is not None
+            batch.verified_page for batch in earlier_timeline
+            if batch.verified_page is not None
         ),
         default=None,
     )
@@ -494,7 +392,7 @@ def board_observation(state, args, board, observed):
         advance_board_watermarks(state, current, advanced=previous_time is not None)
     prune_board_watermarks(state, {row["name"] for row in rows})
     completed_dates = state.get("completed_dates", {})
-    candidates, classes = {}, []
+    candidates, classes, restored_completions = {}, [], {}
     for row in rows:
         name = row["name"]
         row_date = valid_date(row.get("row_date"))
@@ -540,6 +438,13 @@ def board_observation(state, args, board, observed):
                 clear_watermark(state, name, "class_versions")
             if archived_scope is not None:
                 archived_key, _, archived_date = archived_scope
+                if instant(archived["observed_at"]) == observed:
+                    restored_completions[name] = {
+                        "observed_at": archived["observed_at"],
+                        "candidate": {"version": key, "row_date": row_date},
+                        "previous_class_version": state["class_versions"].get(name),
+                        "previous_watermark_at": state["watermark_at"].get(name),
+                    }
                 state["completed"][name] = archived_key
                 completed_dates[name] = archived_date
                 state["completed_at"][name] = archived["observed_at"]
@@ -574,6 +479,7 @@ def board_observation(state, args, board, observed):
     state["active"] = dict(
         slot=args.slot, launch=args.launch, day=args.day,
         observed_at=observed.isoformat(), candidates=candidates, page_timestamp=current,
+        **({"completions": restored_completions} if restored_completions else {}),
     )
     archive_visual_observation(args, "board_observations", observed, preview_entry)
     return empty | {
@@ -638,43 +544,17 @@ def verified_members_with_conflicts(proof, row_date, observed_date=None):
 
 def daily_boards(state_dir_fd, day, before, *, launch=None, launched_at=None):
     for report_day in (day, (date.fromisoformat(day) - timedelta(days=1)).isoformat()):
+        same_day = report_day == day
         try:
             with open_nofollow_dir(report_day, parent_fd=state_dir_fd) as fd:
-                raw = read_nofollow_bytes(fd, "board-acquisition.json")
-                value = json.loads(raw)
-                receipt = read_nofollow_bytes(fd, "daily-completion.json")
-                completion = json.loads(receipt)
+                receipt = read_formal_board_receipt(
+                    fd, report_day, launch if same_day else None,
+                    launched_at if same_day else None,
+                )
         except (OSError, ValueError):
             continue
-        if not isinstance(value, dict) or not isinstance(completion, dict):
-            continue
-        acquisition = completion.get("acquisition")
-        if not (
-            isinstance(acquisition, dict)
-            and acquisition.get("visual_status") in {"partial", "complete"}
-            and acquisition.get("proof_sha256") == hashlib.sha256(raw).hexdigest()
-            and completion.get("report_date") == report_day
-            and board_text(value.get("launch"))
-            and completion.get("launch") == value["launch"]
-        ):
-            continue
-        observed = instant(value.get("observed_at"))
-        timestamp = page_time(value)
-        if (
-            visual_scope(value) and value.get("mode") == "fresh"
-            and value.get("report_date") == report_day
-            and value.get("attempted") is True
-            and observed is not None and timestamp is not None
-            and timestamp <= observed < before
-            and isinstance(value.get("rows"), list)
-            and (
-                report_day != day or (
-                    (launch is None or value["launch"] == launch)
-                    and (launched_at is None or observed >= launched_at)
-                )
-            )
-        ):
-            yield value, instant(completion.get("completed_at"))
+        if receipt is not None and receipt.observed < before:
+            yield receipt.proof, receipt.completed
 
 
 def comparison_proof_scope(proof, board, row_date, at, *, earlier=False):
@@ -1057,13 +937,18 @@ def members_observation(state, args, payload, observed):
     pool, current_entry = archive_visual_observation(
         args, "member_observations", observed, evidence,
     )
-    timeline = reconcile_board_batches([
+    boards = [
         (
             visual_instant(board["page_timestamp"]),
             visual_instant(board["observed_at"]),
             board,
         ) for board in pool["board_observations"]
-    ])
+    ]
+    with open_nofollow_dir(args.day, parent_fd=args.state_dir_fd) as fd:
+        formal = formal_day_board_observation(
+            fd, args.day, args.launch, instant(args.launched_at),
+        )
+    timeline = reconcile_board_batches(merge_board_observations(boards, formal))
     withheld = {
         "status": "partial", "complete": False, "changes": [], "members": [],
         "stale_members": [],

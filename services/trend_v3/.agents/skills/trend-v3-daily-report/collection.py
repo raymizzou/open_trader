@@ -1875,6 +1875,95 @@ def visual_board_row(row, page_day):
     )
 
 
+def page_time(board):
+    return visual_page_time(board.get("page_timestamp"), board.get("page_time_iso"))
+
+
+def full_board_rows(board):
+    rows = board.get("rows")
+    if (
+        isinstance(rows, list) and rows
+        and count_reconciled(board, board.get("header_count"), len(rows))
+        and all(
+            isinstance(row, dict) and board_text(row.get("name"))
+            and row["name"] == row["name"].strip()
+            for row in rows
+        )
+        and len({row["name"] for row in rows}) == len(rows)
+    ):
+        page = page_time(board)
+        if page is None:
+            return []
+        page_day = page.date().isoformat()
+        for row in rows:
+            if row.get("row_date") is not None:
+                row_day = valid_date(row["row_date"])
+                if not row_day or row_day > page_day:
+                    return []
+        if board_count_needs_reconciliation(board, len(rows)) and not all(
+            visual_board_row(row, page_day) for row in rows
+        ):
+            return []
+        return rows
+    return []
+
+
+def board_archive_entry(board, page_timestamp, page_update, raw_publishable, full_rows):
+    page_day = visual_instant(page_timestamp).date().isoformat()
+    raw_rows = board.get("rows")
+    raw_rows = raw_rows if isinstance(raw_rows, list) else []
+    conflicts = duplicate_board_classes(raw_rows)
+    rows, conflicting_rows = [], []
+    for row in raw_rows:
+        if not visual_board_row(row, page_day):
+            continue
+        name = row["name"]
+        destination = conflicting_rows if name in conflicts else rows
+        destination.append({
+            key: row[key] for key in (
+                "name", "strength", "row_date", "source", "market",
+                "indicator", "version",
+            ) if key in row
+        } | {"applicable": name in raw_publishable})
+    version = board.get("board_version")
+    page_evidence = next(
+        board[key] for key in ("page_evidence", "head_evidence", "source")
+        if board_text(board.get(key))
+    )
+    complete = bool(rows) and bool(full_rows) and len(rows) == len(raw_rows)
+    return {
+        **{key: board[key] for key in (
+            "app", "page", "group", "head_evidence", "source", "applicability",
+        ) if key in board},
+        "header_count": board.get("header_count"),
+        "tail_seen": board.get("tail_seen"),
+        "tail_evidence": board.get("tail_evidence"),
+        **reconciliation_fields(board),
+        "page_timestamp": page_timestamp,
+        "page_timestamp_display": board.get("page_timestamp"),
+        "board_version": page_timestamp if version is None else version,
+        "page_update": page_update,
+        "page_evidence": page_evidence,
+        "complete": complete,
+        "roster_complete": bool(full_rows),
+        **({"roster_names": [row["name"] for row in full_rows]} if full_rows else {}),
+        **({"conflicting_classes": sorted(conflicts)} if conflicts else {}),
+        **({"conflicting_rows": conflicting_rows} if conflicting_rows else {}),
+        "rows": rows,
+    }
+
+
+def duplicate_board_classes(rows):
+    seen, conflicts = set(), set()
+    for row in rows:
+        name = row.get("name") if isinstance(row, dict) else None
+        if board_text(name) and name == name.strip():
+            if name in seen:
+                conflicts.add(name)
+            seen.add(name)
+    return conflicts
+
+
 def applicable_class(board, row, report_day, observed):
     """Use the verified calendar for the original report day and parent market."""
     market = row.get("market")
@@ -1894,6 +1983,116 @@ def applicable_class(board, row, report_day, observed):
         return target is not None and valid_date(row.get("row_date")) == target
     except (AttributeError, TypeError, ValueError):
         return False
+
+
+class FormalBoardReceipt(NamedTuple):
+    proof: dict
+    observed: datetime
+    page: datetime
+    completed: datetime | None
+    visual_status: str
+
+
+def read_formal_board_receipt(day_dir_fd, day, launch=None, launched_at=None):
+    try:
+        raw = read_nofollow_bytes(day_dir_fd, "board-acquisition.json", missing_ok=True)
+        saved = read_nofollow_bytes(
+            day_dir_fd, "daily-completion.json", missing_ok=True,
+        )
+        if raw is None or saved is None:
+            return None
+        proof, completion = json.loads(raw), json.loads(saved)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(proof, dict) or not isinstance(completion, dict):
+        return None
+    acquisition = completion.get("acquisition")
+    successful = ("partial", "complete")
+    if not (
+        completion.get("collection") in successful and isinstance(acquisition, dict)
+        and acquisition.get("status") in successful
+        and acquisition.get("visual_status") in successful
+        and acquisition.get("proof_sha256") == hashlib.sha256(raw).hexdigest()
+        and completion.get("report_date") == proof.get("report_date") == day
+        and board_text(proof.get("launch"))
+        and completion.get("launch") == proof["launch"]
+        and (launch is None or proof["launch"] == launch)
+        and (proof.get("app"), proof.get("page"), proof.get("group"))
+        == ("趋势动物Pro", "大类资产", "金融资产")
+        and any(board_text(proof.get(key)) for key in (
+            "page_evidence", "head_evidence", "source",
+        ))
+        and proof.get("mode") == "fresh" and proof.get("attempted") is True
+        and isinstance(proof.get("rows"), list)
+    ):
+        return None
+    observed, page = visual_instant(proof.get("observed_at")), page_time(proof)
+    completed = visual_instant(completion.get("completed_at"))
+    start, end = visual_report_window(day)
+    if not (
+        observed is not None and page is not None and page <= observed
+        and start <= observed < end and (launched_at is None or observed >= launched_at)
+        and ("completed_at" not in completion or completed is not None)
+        and (completed is None or observed <= completed)
+    ):
+        return None
+    return FormalBoardReceipt(
+        proof, observed, page, completed, acquisition["visual_status"],
+    )
+
+
+def formal_day_board_observation(day_dir_fd, day, launch, launched_at=None):
+    receipt = read_formal_board_receipt(day_dir_fd, day, launch, launched_at)
+    if receipt is None:
+        return None
+    proof, observed, page, _, visual_status = receipt
+    board = proof | {"rows": [
+        {"indicator": "green"} | row if isinstance(row, dict) else row
+        for row in proof["rows"]
+    ]}
+    page_day = page.date().isoformat()
+    conflicts = duplicate_board_classes(board["rows"])
+    publishable = {
+        row["name"] for row in board["rows"]
+        if visual_board_row(row, page_day) and row["name"] not in conflicts
+        and page.date() == observed.date() and row.get("indicator") == "green"
+        and applicable_class(board, row, day, observed)
+    }
+    page_update = "updated" if page.date() == observed.date() else "stale"
+    entry = board_archive_entry(
+        board, page.isoformat(), page_update, publishable, full_board_rows(board),
+    )
+    entry.update(
+        report_date=day, launch=launch, observed_at=observed.isoformat(),
+        complete=entry["complete"] and visual_status == "complete",
+    )
+    return page, observed, entry
+
+
+def board_observation_content(board):
+    return (
+        board["complete"], closed_board_roster(board),
+        sorted(board["rows"], key=lambda row: row["name"]),
+        sorted(board.get("conflicting_classes", ())),
+        sorted(
+            board.get("conflicting_rows", ()),
+            key=lambda row: json.dumps(row, sort_keys=True),
+        ),
+    )
+
+
+def merge_board_observations(boards, formal_obs):
+    if formal_obs is None:
+        return boards
+    page, observed, board = formal_obs
+    content = board_observation_content(board)
+    if any(
+        (other_page, at) == (page, observed)
+        and board_observation_content(other) == content
+        for other_page, at, other in boards
+    ):
+        return boards
+    return [*boards, formal_obs]
 
 
 def visual_candidate_strength(value):
@@ -2271,6 +2470,7 @@ class BoardBatch(NamedTuple):
     conflicts: set
     rows: dict
     observed_rows: dict
+    verified_page: datetime | None = None
 
 
 def board_rows_agree(first, second):
@@ -2322,6 +2522,11 @@ def reconcile_board_batches(board_entries):
             roster for board in boards
             if (roster := closed_board_roster(board)) is not None
         ]
+        closed_pages = {
+            visual_instant(board["page_timestamp"])
+            for board in boards if closed_board_roster(board) is not None
+        }
+        verified_page = next(iter(closed_pages)) if len(closed_pages) == 1 else None
         rows_by_name = {}
         for board in boards:
             for row in board["rows"]:
@@ -2405,6 +2610,7 @@ def reconcile_board_batches(board_entries):
         }
         timeline.append(BoardBatch(
             at, representative, roster, present_roster, conflicts, rows, observed_rows,
+            verified_page,
         ))
     return timeline
 
@@ -3058,6 +3264,12 @@ def export_visual_evidence(args):
             validated = validate_visual_pool(
                 pool, args.day, args.launch, start, end, launched_at,
             )
+        formal_obs = formal_day_board_observation(
+            input_fd, args.day, args.launch, launched_at,
+        )
+        validated["board_observations"] = merge_board_observations(
+            validated["board_observations"], formal_obs,
+        )
         value = visual_export_value(args, cutoff, validated)
         if output_fd is not None:
             if any(
@@ -3194,32 +3406,35 @@ def unavailable_board(proof, observed, reason, cutoff):
     return result
 
 
-def fresh_board(proof, day, launch, launched_at, cutoff):
+def fresh_board(proof, day, launch, launched_at, cutoff, *, cutoff_supplied=False):
     if (
         proof.get("mode") != "fresh"
         or proof.get("report_date") != day
         or proof.get("launch") != launch
     ):
         return {"status": "workflow_failed", "reason": "proof_identity_mismatch"}
+    comparisons = proof.get("hourly_comparison_members")
+    cutoff_at = confirmation_time(cutoff)
+    if comparisons is not None and not isinstance(comparisons, list):
+        return {"status": "workflow_failed", "reason": "invalid_comparison_members"}
+    if comparisons and cutoff_at is None:
+        return {"status": "workflow_failed", "reason": "invalid_comparison_cutoff"}
     observed_at = confirmation_time(proof.get("observed_at"))
     observed = visual_instant(observed_at)
     _, report_end = visual_report_window(day)
     if (
         observed is None or observed >= report_end
         or not observed_by(launched_at, observed_at)
-        or (cutoff is not None and not observed_by(observed_at, cutoff))
+        or ((cutoff_supplied or cutoff is not None) and cutoff_at is None)
+        or (cutoff_at is not None and not observed_by(observed_at, cutoff_at))
     ):
         return {"status": "workflow_failed", "reason": "observation_outside_launch"}
-    comparisons = proof.get("hourly_comparison_members")
-    if comparisons is not None:
-        if not isinstance(comparisons, list):
-            return {"status": "workflow_failed", "reason": "invalid_comparison_members"}
-        if cutoff is not None and any(
-            not observed_by(confirmation_time(item["observed_at"]), cutoff)
-            for item in comparisons
-            if isinstance(item, dict) and item.get("observed_at") is not None
-        ):
-            return {"status": "workflow_failed", "reason": "comparison_after_cutoff"}
+    if comparisons and any(
+        not observed_by(confirmation_time(item["observed_at"]), cutoff_at)
+        for item in comparisons
+        if isinstance(item, dict) and item.get("observed_at") is not None
+    ):
+        return {"status": "workflow_failed", "reason": "comparison_after_cutoff"}
     if proof.get("attempted") is not True:
         restriction = proof.get("restriction")
         if (
@@ -3336,7 +3551,7 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
     return result
 
 
-def read_board_result(path, day, launch, launched_at, cutoff):
+def read_board_result(path, day, launch, launched_at, cutoff, *, cutoff_supplied=False):
     if path is None:
         return {"status": "workflow_failed", "reason": "missing_acquisition_proof"}
     try:
@@ -3348,7 +3563,9 @@ def read_board_result(path, day, launch, launched_at, cutoff):
         return {"status": "workflow_failed", "reason": "invalid_acquisition_proof"}
     if not isinstance(proof, dict):
         return {"status": "workflow_failed", "reason": "invalid_acquisition_proof"}
-    result = fresh_board(proof, day, launch, launched_at, cutoff)
+    result = fresh_board(
+        proof, day, launch, launched_at, cutoff, cutoff_supplied=cutoff_supplied,
+    )
     result["proof_sha256"] = hashlib.sha256(raw).hexdigest()
     return result
 
@@ -3377,6 +3594,7 @@ def closeout(args):
     if mode == "fresh":
         acquisition = read_board_result(
             args.proof, args.day, args.launch, launched_at, context.get("completed_at"),
+            cutoff_supplied="completed_at" in context,
         )
         status = acquisition["status"]
     elif (
