@@ -2568,23 +2568,26 @@ def raw_scan_conflicts(scans, raw_last, parent=None):
     key, page, row_date = member_scan_scope(raw_last)
     keys = [key]
     page_date = canonical_page_timestamp(page), row_date
+    parent_version = (
+        parent[1]["version"] if (
+            parent is not None and parent[0] == "present"
+            and board_text(parent[1].get("version"))
+            and board_row_page_date(parent[1]) == page_date
+        ) else None
+    )
+    explicit = {
+        scope[0][1] for scan in scans
+        if (scope := member_scan_scope(scan))[0][0] == "class"
+        and board_row_page_date(scan) == page_date
+    }
     if key[0] == "class":
-        keys.append(["page", page_date[0]])
-    elif (
-        parent is not None and parent[0] == "present"
-        and board_text(parent[1].get("version"))
-        and board_row_page_date(parent[1]) == page_date
-    ):
-        keys.append(["class", parent[1]["version"]])
-    else:
-        explicit = {
-            scope[0][1] for scan in scans
-            if (scope := member_scan_scope(scan))[0][0] == "class"
-            and board_row_page_date(scan) == page_date
-        }
-        if len(explicit) == 1:
-            version, = explicit
-            keys.append(["class", version])
+        if parent_version == key[1] or (parent_version is None and len(explicit) <= 1):
+            keys.append(["page", page_date[0]])
+    elif parent_version is not None:
+        keys.append(["class", parent_version])
+    elif len(explicit) == 1:
+        version, = explicit
+        keys.append(["class", version])
     comparable = [
         scan for scan in scans
         if scan["row_date"] == row_date and member_scan_scope(scan)[0] in keys
@@ -2824,18 +2827,37 @@ def comparison_matches_parent(scan, parent, page_timestamp):
 
 def export_board_acquisition(entry, class_entries, timeline):
     rows, complete = entry["rows"], entry["complete"]
-    observed = visual_instant(entry["observed_at"])
+    board_observed = visual_instant(entry["observed_at"])
     parent_rows = {row["name"]: row for row in rows}
+    selected_parents = {
+        name: effective_parent_at(timeline, name, board_observed)
+        for name in parent_rows
+    }
     comparisons = []
     for _, at, scan in class_entries:
         name = scan["group"]
-        if at < observed or not comparison_matches_parent(
-            scan, parent_rows.get(name), entry["page_timestamp"],
+        selected = selected_parents.get(name)
+        if selected is None or selected[0] != "present":
+            continue
+        if not comparison_matches_parent(
+            scan, parent_rows[name], entry["page_timestamp"],
         ):
             continue
-        parent = effective_parent_at(timeline, name, at)
-        if parent[0] == "present" and partition_member_scans([scan], parent)[0]:
-            comparisons.append(comparison_member_proof(scan))
+        if not live_member_scan(scan, timeline):
+            continue
+        _, row, _, excluded, inherited = selected
+        scope = member_scan_scope(scan)
+        kind, version = scope[0]
+        if (kind == "class" and version in excluded) or not scan_matches_parent_scope(
+            scope, row, inherited=inherited,
+        ):
+            continue
+        start, end = sorted((at, board_observed))
+        if board_timeline_broke_scope(
+            timeline, name, scope, start, end, inclusive_end=at >= board_observed,
+        ):
+            continue
+        comparisons.append(comparison_member_proof(scan))
     return {
         **{key: entry[key] for key in (
             "app", "page", "group", "page_evidence", "head_evidence", "source",

@@ -8,6 +8,7 @@ import sys
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from itertools import combinations
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -429,6 +430,20 @@ def daily_boards(state_dir_fd, day, before):
             yield value
 
 
+def comparison_proof_scope(proof, board, row_date):
+    page = (page_time(proof) or page_time(board)).isoformat()
+    key = proof.get("version_key", ["page", page])
+    if not (
+        isinstance(key, list) and len(key) == 2 and key[0] in ("class", "page")
+        and board_text(key[1])
+    ):
+        return None
+    return member_scan_scope(proof | {
+        "version_key": key, "page_timestamp": page,
+        "row_date": proof.get("row_date") or row_date,
+    })
+
+
 def prior_members(args, name, candidate, observed):
     matching = []
     for board in daily_boards(args.state_dir_fd, args.day, observed):
@@ -442,20 +457,31 @@ def prior_members(args, name, candidate, observed):
         lists = board.get("hourly_comparison_members", [])
         if not isinstance(lists, list):
             continue
+        start, end = visual_report_window(board["report_date"])
         for proof in lists:
             if not isinstance(proof, dict) or proof.get("group") != name:
                 continue
             at = instant(proof.get("observed_at"))
-            if at and instant(board["observed_at"]) <= at < observed:
-                matching.append((at, verified_members(proof, dates[0])))
+            if at is not None and start <= at < min(end, observed):
+                verified = verified_members(proof, dates[0])
+                matching.append((at, proof, board, dates[0], verified))
     if not matching:
         return {}, {}, False
-    latest_at = max(at for at, _ in matching)
+    latest_at = max(at for at, *_ in matching)
+    latest = [item for item in matching if item[0] == latest_at]
+    scopes = [
+        comparison_proof_scope(proof, board, row_date)
+        for _, proof, board, row_date, _ in latest
+    ]
+    if None in scopes or not all(
+        same_board_class_scope(*first, *second)
+        or same_board_class_scope(*second, *first)
+        for first, second in combinations(scopes, 2)
+    ):
+        return {}, {}, False
     merged, merged_stale = {}, {}
     complete_proofs = []
-    for at, (facts, stale_facts, complete) in matching:
-        if at != latest_at:
-            continue
+    for *_, (facts, stale_facts, complete) in latest:
         if complete:
             complete_proofs.append((facts, stale_facts, complete))
         for source, target in ((facts, merged), (stale_facts, merged_stale)):
@@ -506,19 +532,45 @@ def member_changes(
     return changes
 
 
+def reopen_page_completion(state, name, candidate):
+    active = state["active"]
+    active["page_completions"].pop(name)
+    active["candidates"][name] = candidate
+    for field in ("completed", "completed_dates", "class_versions"):
+        state.get(field, {}).pop(name, None)
+
+
 def members_observation(state, args, payload, observed):
     active = state.get("active", {})
     name = payload.get("group")
     if (
         instant(active.get("slot")) != instant(args.slot)
         or (active.get("launch"), active.get("day")) != (args.launch, args.day)
-        or name not in active["candidates"]
         or observed < instant(active["observed_at"])
         or not visual_member_scope(payload)
     ):
         return {"status": "unverified", "complete": False}
-    candidate = active["candidates"][name]
     proof_version = payload.get("class_version")
+    candidate = active["candidates"].get(name)
+    page_completion = active.get("page_completions", {}).get(name)
+    rechecking = candidate is None
+    if rechecking:
+        # An exact-time tie can invalidate a completed scan on an unversioned board.
+        if (
+            page_completion is None
+            or observed != instant(page_completion["observed_at"])
+        ):
+            return {"status": "unverified", "complete": False}
+        completed_key = state.get("completed", {}).get(name)
+        if completed_key is None:
+            return {"status": "unverified", "complete": False}
+        if (
+            board_text(proof_version) and completed_key[0] == "class"
+            and proof_version != completed_key[1]
+        ):
+            return {"status": "unverified", "complete": False}
+        candidate = page_completion["candidate"]
+    page_candidate = candidate["version"][0] == "page"
     page_stamp = page_time(payload)
     if (
         page_stamp is None or page_stamp.isoformat() != active["page_timestamp"]
@@ -573,16 +625,23 @@ def members_observation(state, args, payload, observed):
     if not live_member_scan(current_entry, timeline):
         return withheld
     effective_scope = member_scan_scope(current_entry)
-    group_scans = [
-        (visual_instant(scan["observed_at"]), scan)
-        for scan in pool["member_observations"] if scan["group"] == name
-        and same_board_class_scope(*member_scan_scope(scan), *effective_scope)
-        and live_member_scan(scan, timeline)
-    ]
+    group_scans = []
+    for scan in pool["member_observations"]:
+        if scan["group"] != name:
+            continue
+        scan_scope = member_scan_scope(scan)
+        matches = same_board_class_scope(*scan_scope, *effective_scope) or (
+            page_candidate and scan_scope[0][0] == "page"
+            and same_board_class_scope(*effective_scope, *scan_scope)
+        )
+        if matches and live_member_scan(scan, timeline):
+            group_scans.append((visual_instant(scan["observed_at"]), scan))
     latest_at = max(at for at, _ in group_scans)
     if timeline and board_timeline_broke_scope(
         timeline, name, effective_scope, latest_at, timeline[-1].at,
     ):
+        if rechecking:
+            reopen_page_completion(state, name, candidate)
         return withheld
     latest_scans = [scan for at, scan in group_scans if at == latest_at]
     reconciled, merged, conflicts, *_ = reconcile_class_scans(latest_scans)
@@ -602,6 +661,8 @@ def members_observation(state, args, payload, observed):
         stale_members.sort(key=lambda row: tuple(row[key] for key in MEMBER_IDENTITY))
     if complete:
         effective_version = effective_scope[0]
+        if rechecking and effective_version[0] == "page":
+            effective_version = completed_key
         state["completed"][name] = effective_version
         state.setdefault("completed_dates", {})[name] = candidate["row_date"]
         kind, version = effective_version
@@ -609,7 +670,13 @@ def members_observation(state, args, payload, observed):
             state.setdefault("class_versions", {})[name] = class_marker(
                 version, candidate["row_date"],
             )
-        del active["candidates"][name]
+        active["candidates"].pop(name, None)
+        if page_candidate:
+            active.setdefault("page_completions", {})[name] = {
+                "observed_at": observed.isoformat(), "candidate": candidate,
+            }
+    elif rechecking:
+        reopen_page_completion(state, name, candidate)
     previous, previous_stale, previous_complete = prior_members(
         args, name, candidate, latest_at,
     )
