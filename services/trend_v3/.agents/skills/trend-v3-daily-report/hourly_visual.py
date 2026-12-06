@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sys
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -209,8 +210,8 @@ def board_observation(state, args, board, observed):
         page_timestamp_display=board.get("page_timestamp"),
         page_update=update_status(board.get("page_indicator"), today),
     )
-    previous = state.get("page_timestamp")
-    if previous and current < previous:
+    previous_time = instant(state.get("page_timestamp"))
+    if previous_time is not None and updated < previous_time:
         return empty | {"status": "older_version"}
     # Publication of independently verified parent facts does not need a second
     # page version, complete members, or a fully read board. Formal projection
@@ -229,7 +230,7 @@ def board_observation(state, args, board, observed):
     ]
     empty["publishable_classes"] = publishable
     old_versions = state.get("class_versions", {})
-    first_baseline = previous is None
+    first_baseline = previous_time is None
     if first_baseline:
         baseline = max(
             (value for value in daily_boards(args.state_dir_fd, args.day, observed)
@@ -240,7 +241,7 @@ def board_observation(state, args, board, observed):
         if baseline is not None:
             first_baseline = False
             baseline_page = page_time(baseline)
-            previous = baseline_page.isoformat()
+            previous_time = baseline_page
             baseline_day = baseline_page.date().isoformat()
             baseline_observed = instant(baseline.get("observed_at"))
             baseline_rows = full_board_rows(baseline)
@@ -259,7 +260,7 @@ def board_observation(state, args, board, observed):
             # A verified partial receipt establishes the previous page clock.
             # Only a closed roster can supply class watermarks.
             state.update(
-                page_timestamp=previous, advanced=not baseline_rows,
+                page_timestamp=previous_time.isoformat(), advanced=not baseline_rows,
                 class_versions=old_versions,
                 prior_classes={}, completed={}, completed_dates={},
             )
@@ -267,9 +268,9 @@ def board_observation(state, args, board, observed):
     if not rows:
         invalidate_partial_board_watermarks(state, raw_rows, names, current, page_day)
         return empty | {"status": "partial"}
-    if current != previous:
+    if updated != previous_time:
         state.update(
-            page_timestamp=current, advanced=previous is not None,
+            page_timestamp=current, advanced=previous_time is not None,
             prior_classes=old_versions, class_versions={},
             completed={}, completed_dates={},
         )
@@ -509,8 +510,8 @@ def members_observation(state, args, payload, observed):
     active = state.get("active", {})
     name = payload.get("group")
     if (
-        (active.get("slot"), active.get("launch"), active.get("day"))
-        != (args.slot, args.launch, args.day)
+        instant(active.get("slot")) != instant(args.slot)
+        or (active.get("launch"), active.get("day")) != (args.launch, args.day)
         or name not in active["candidates"]
         or observed < instant(active["observed_at"])
         or not visual_member_scope(payload)
@@ -692,16 +693,33 @@ def hourly_status(path):
     return {"status": "login_security" if state.get("login_blocked") else "ready"}
 
 
+def check_hourly_input_path(input_fd, input_name, info, state_fd, state_name):
+    if any(
+        identical_visual_files(input_fd, input_name, info, state_fd, name)
+        for name in (state_name, state_name + ".lock")
+    ):
+        raise ValueError("visual input and state paths must differ")
+
+
 def apply_hourly_input(args, slot, created, launch_error):
     if args.input is None:
         raise ValueError("visual evidence path is required")
     if not args.input.is_absolute() or ".." in args.input.parts:
         raise ValueError("visual input path is not canonical")
-    # Read and validate input before creating state directories.
     with (
         open_nofollow_dir(args.input.parent) as input_fd,
         open_regular_file(input_fd, args.input.name) as (stream, info),
+        ExitStack() as dirs,
     ):
+        try:
+            state_fd = dirs.enter_context(open_nofollow_dir(args.state.parent))
+        except FileNotFoundError:
+            state_fd = None
+        if state_fd is not None:
+            check_hourly_input_path(
+                input_fd, args.input.name, info, state_fd, args.state.name,
+            )
+        # Validate input before creating missing state directories.
         payload = visual_object(read_visual_bytes(stream, info, private=True))
         observed = instant(payload.get("observed_at"))
         if not (observed and slot <= observed < slot + timedelta(hours=1)):
@@ -709,17 +727,19 @@ def apply_hourly_input(args, slot, created, launch_error):
         if observed < created:
             raise ValueError(launch_error)
         args.launched_at = created.isoformat()
-        with open_nofollow_dir(args.state.parent, create_missing=True) as state_fd:
-            if identical_visual_files(
+        if state_fd is None:
+            state_fd = dirs.enter_context(
+                open_nofollow_dir(args.state.parent, create_missing=True),
+            )
+            check_hourly_input_path(
                 input_fd, args.input.name, info, state_fd, args.state.name,
-            ):
-                raise ValueError("visual input and state paths must differ")
-            args.state_dir_fd = state_fd
-            with locked_file_dir(state_fd, args.state.name + ".lock"):
-                state = hourly_state(state_fd, args.state.name)
-                result = apply_observation(state, args, payload, slot, observed)
-                save_in_dir(state_fd, args.state.name, state)
-                return result
+            )
+        args.state_dir_fd = state_fd
+        with locked_file_dir(state_fd, args.state.name + ".lock"):
+            state = hourly_state(state_fd, args.state.name)
+            result = apply_observation(state, args, payload, slot, observed)
+            save_in_dir(state_fd, args.state.name, state)
+            return result
 
 
 def main():

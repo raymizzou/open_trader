@@ -1683,10 +1683,10 @@ def open_regular_file(dir_fd, filename, flags=os.O_RDONLY, *, missing_ok=False):
 
 @contextmanager
 def locked_file_dir(dir_fd, lock_name):
-    with open_regular_file(dir_fd, lock_name, os.O_CREAT | os.O_RDWR) as (stream, _):
+    with open_regular_file(dir_fd, lock_name, os.O_CREAT | os.O_RDWR) as (stream, info):
         # Preserve the non-blocking lock order of state_lock().
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
+        yield info
 
 
 def read_visual_bytes(stream, info, *, private=False):
@@ -2035,7 +2035,8 @@ def validate_member_parents(boards, scans):
             if not parent_row_eligible(row):
                 continue
             key = (
-                board["slot"], canonical_page_timestamp(board["page_timestamp"]),
+                canonical_page_timestamp(board["slot"]),
+                canonical_page_timestamp(board["page_timestamp"]),
                 row["name"], row["row_date"],
                 *board_class_version(row, board["page_timestamp"]),
             )
@@ -2052,7 +2053,8 @@ def validate_member_parents(boards, scans):
         ):
             raise ValueError("member observation lacks verified parent board")
         key = (
-            scan["slot"], canonical_page_timestamp(scan["page_timestamp"]),
+            canonical_page_timestamp(scan["slot"]),
+            canonical_page_timestamp(scan["page_timestamp"]),
             scan["group"], scan["row_date"], *canonical_version_key(version_key),
         )
         if key not in parents or parents[key] > observed:
@@ -2338,11 +2340,21 @@ def effective_parent_at(timeline, name, limit_at):
     state = ("none",)
     removed_at = None
     superseded = {}
+    seen_versions = {}
     for batch in timeline:
         if batch.at > limit_at:
             break
-        if name in batch.conflicts:
-            state = ("ambiguous", batch.at, batch.observed_rows.get(name, ()))
+        observations = batch.observed_rows.get(name, ())
+        if name in batch.conflicts or (
+            state[0] == "ambiguous" and name not in batch.rows and observations
+        ):
+            for row in observations:
+                version = row.get("version")
+                if board_text(version):
+                    key = board_row_page_date(row)
+                    seen_versions.setdefault(key, set()).add(version)
+            at = batch.at if name in batch.conflicts else state[1]
+            state = ("ambiguous", at, observations)
         elif name in batch.rows:
             row = batch.rows[name]
             key = board_row_page_date(row)
@@ -2355,16 +2367,15 @@ def effective_parent_at(timeline, name, limit_at):
             )
             inherited = not board_text(version) and board_text(previous_version)
             if board_text(version):
-                if board_text(previous_version) and previous_version != version:
-                    superseded.setdefault(key, set()).add(previous_version)
-                if key in superseded:
-                    superseded[key].discard(version)
+                seen = seen_versions.setdefault(key, set())
+                excluded = superseded.setdefault(key, set())
+                excluded.update(seen - {version})
+                excluded.discard(version)
+                seen.add(version)
             elif inherited:
                 row = row | {"version": previous_version}
             excluded = () if board_text(row.get("version")) else superseded.get(key, ())
             state = ("present", row, removed_at, frozenset(excluded), inherited)
-        elif state[0] == "ambiguous" and name in batch.observed_rows:
-            state = ("ambiguous", state[1], batch.observed_rows[name])
         elif batch.present_roster is not None:
             if name not in batch.present_roster:
                 removed_at = batch.at
@@ -2475,7 +2486,12 @@ def parent_scope_update(entry, parent, timeline, *, stale_scan=False):
 
 
 def member_scan_scope(scan):
-    return scan["version_key"], scan["page_timestamp"], scan["row_date"]
+    version = scan.get("class_version")
+    key = (
+        ["class", version] if board_text(version)
+        else canonical_version_key(scan["version_key"])
+    )
+    return key, scan["page_timestamp"], scan["row_date"]
 
 
 def scopes_compatible(scans):
@@ -2541,10 +2557,23 @@ def ordered_class_scans(scans):
     # Prefer complete evidence, then choose stable metadata and row provenance.
     return sorted(
         scans, reverse=True, key=lambda scan: (
-            scan["complete"], scan["page_timestamp"],
-            scan["version_key"][0] == "class", json.dumps(scan, sort_keys=True),
+            scan["complete"], canonical_page_timestamp(scan["page_timestamp"]),
+            member_scan_scope(scan)[0][0] == "class", scan.get("source") or "",
+            json.dumps(scan, sort_keys=True),
         ),
     ) if len(scans) > 1 else scans
+
+
+def raw_scan_conflicts(scans, raw_last):
+    key, page, row_date = member_scan_scope(raw_last)
+    keys = [key]
+    if key[0] == "class":
+        keys.append(["page", canonical_page_timestamp(page)])
+    comparable = [
+        scan for scan in scans
+        if scan["row_date"] == row_date and member_scan_scope(scan)[0] in keys
+    ]
+    return reconcile_compatible_scans(comparable)[2]
 
 
 def prior_scan_members(scans):
@@ -2637,6 +2666,7 @@ def export_classes(entries, timeline):
     }
     for (observed, name), scans in sorted(batches.items()):
         raw_last = ordered_class_scans(scans)[0]
+        latest_scan[name] = raw_last, raw_scan_conflicts(scans, raw_last)
         parent = effective_parent_at(timeline, name, observed)
         resolved_parent = (
             next_resolved_parent(timeline, name, observed)
@@ -2650,8 +2680,6 @@ def export_classes(entries, timeline):
         if stale:
             stale = ordered_class_scans(stale)
         if not live:
-            raw_conflicts = reconcile_class_scans(scans)[2]
-            latest_scan[name] = raw_last, raw_conflicts
             retain_stale_members(stale, snapshot, prior, first_by_identity, observed)
             continue
         cutoff_parent = cutoff_parents[name]
@@ -2699,7 +2727,6 @@ def export_classes(entries, timeline):
             conflicts[identity] = observed.isoformat()
         retain_stale_members(stale, snapshot, prior, first_by_identity, observed)
         classes[name] = entry
-        latest_scan[name] = raw_last, batch_conflicts
     active, historical = {}, {}
     for name in sorted(latest_scan):
         raw_last, raw_conflicts = latest_scan[name]
@@ -2772,11 +2799,10 @@ def comparison_matches_parent(scan, parent, page_timestamp):
     if parent is None or parent["row_date"] != scan["row_date"]:
         return False
     version = board_class_version(parent, page_timestamp)
-    if canonical_version_key(scan["version_key"]) != version:
+    scan_version, scan_page, _ = member_scan_scope(scan)
+    if scan_version != version:
         return False
-    if version[0] == "class":
-        return scan.get("class_version") == version[1]
-    return canonical_page_timestamp(scan["page_timestamp"]) == version[1]
+    return version[0] == "class" or canonical_page_timestamp(scan_page) == version[1]
 
 
 def export_board_acquisition(entry, class_entries, timeline):
@@ -2831,15 +2857,20 @@ def export_visual_evidence(args):
     launched_at = visual_instant(args.launched_at)
     if not (launched_at and start <= launched_at <= cutoff < end):
         raise ValueError("launch or cutoff is outside the report window")
+    input_path = Path(os.path.abspath(args.input))
+    lock_name = input_path.name + ".lock"
+    output_path = (
+        Path(os.path.abspath(args.output)) if args.output is not None else None
+    )
     with ExitStack() as dirs:
-        input_fd = dirs.enter_context(open_nofollow_dir(args.input.parent))
+        input_fd = dirs.enter_context(open_nofollow_dir(input_path.parent))
         output_fd = (
-            dirs.enter_context(open_nofollow_dir(args.output.parent))
-            if args.output is not None else None
+            dirs.enter_context(open_nofollow_dir(output_path.parent))
+            if output_path is not None else None
         )
         with (
-            locked_file_dir(input_fd, args.input.name + ".lock"),
-            open_regular_file(input_fd, args.input.name) as (stream, info),
+            locked_file_dir(input_fd, lock_name) as lock_info,
+            open_regular_file(input_fd, input_path.name) as (stream, info),
         ):
             pool = json.loads(stream.read())
             validated = validate_visual_pool(
@@ -2847,11 +2878,14 @@ def export_visual_evidence(args):
             )
         value = visual_export_value(args, cutoff, validated)
         if output_fd is not None:
-            if identical_visual_files(
-                input_fd, args.input.name, info, output_fd, args.output.name,
+            if any(
+                identical_visual_files(
+                    input_fd, name, file_info, output_fd, output_path.name,
+                )
+                for name, file_info in ((input_path.name, info), (lock_name, lock_info))
             ):
                 raise ValueError("visual evidence input and output paths must differ")
-            save_in_dir(output_fd, args.output.name, value)
+            save_in_dir(output_fd, output_path.name, value)
         return value
 
 
