@@ -16,17 +16,20 @@ from collection import (
     MEMBER_IDENTITY,
     applicable_class,
     archive_visual_observation,
+    board_class_version,
     board_count_needs_reconciliation,
     board_text,
     board_timeline_broke_scope,
     count_reconciled,
+    effective_parent_at,
     identical_visual_files,
-    live_member_scan,
     locked_file_dir,
     member_conflict_rows,
     member_scan_scope,
+    next_resolved_parent,
     open_nofollow_dir,
     open_regular_file,
+    partition_member_scans,
     read_nofollow_bytes,
     read_visual_bytes,
     reconcile_board_batches,
@@ -36,6 +39,7 @@ from collection import (
     same_board_class_scope,
     same_member_fact,
     save_in_dir,
+    scan_matches_parent_scope,
     strength_value,
     valid_date,
     visual_board_row,
@@ -430,54 +434,96 @@ def daily_boards(state_dir_fd, day, before):
             yield value
 
 
-def comparison_proof_scope(proof, board, row_date):
-    page = (page_time(proof) or page_time(board)).isoformat()
+def comparison_proof_scope(proof, board, row_date, at, *, earlier=False):
+    proof_row_date = proof.get("row_date")
+    own_date = valid_date(proof_row_date)
+    if proof_row_date is not None and own_date is None:
+        return None
+    if "page_timestamp" in proof:
+        page_dt = page_time(proof)
+    else:
+        page_dt = instant(proof.get("page_time_iso"))
+    if (
+        ("page_time_iso" in proof and instant(proof["page_time_iso"]) is None)
+        or ("page_timestamp" in proof and page_dt is None)
+        or (page_dt is not None and page_dt > at)
+        or (
+            earlier and (
+                proof.get("scope_continuous") is not True or not page_dt or not own_date
+            )
+        )
+    ):
+        return None
+    page = (page_dt or page_time(board)).isoformat()
     key = proof.get("version_key", ["page", page])
     if not (
         isinstance(key, list) and len(key) == 2 and key[0] in ("class", "page")
         and board_text(key[1])
+        and (key[0] != "page" or instant(key[1]) == instant(page))
     ):
+        return None
+    class_version = proof.get("class_version")
+    if key[0] == "class" and board_text(class_version) and class_version != key[1]:
         return None
     return member_scan_scope(proof | {
         "version_key": key, "page_timestamp": page,
-        "row_date": proof.get("row_date") or row_date,
+        "row_date": own_date or row_date,
     })
+
+
+def comparison_scopes_agree(scopes):
+    return all(
+        same_board_class_scope(*first, *second)
+        or same_board_class_scope(*second, *first)
+        for first, second in combinations(scopes, 2)
+    )
 
 
 def prior_members(args, name, candidate, observed):
     matching = []
     for board in daily_boards(args.state_dir_fd, args.day, observed):
-        dates = [
-            valid_date(row.get("row_date"))
+        rows = [
+            row
             for row in board["rows"]
             if isinstance(row, dict) and row.get("name") == name
         ]
-        if len(dates) != 1 or dates[0] is None or dates[0] > candidate["row_date"]:
+        if len(rows) != 1:
+            continue
+        row, = rows
+        row_date = valid_date(row.get("row_date"))
+        if row_date is None or row_date > candidate["row_date"]:
             continue
         lists = board.get("hourly_comparison_members", [])
         if not isinstance(lists, list):
             continue
+        board_page = page_time(board).isoformat()
+        board_scope = board_class_version(row, board_page), board_page, row_date
+        board_observed = instant(board["observed_at"])
         start, end = visual_report_window(board["report_date"])
+        board_matching = []
         for proof in lists:
             if not isinstance(proof, dict) or proof.get("group") != name:
                 continue
             at = instant(proof.get("observed_at"))
-            if at is not None and start <= at < min(end, observed):
-                verified = verified_members(proof, dates[0])
-                matching.append((at, proof, board, dates[0], verified))
+            if at is None or not start <= at < min(end, observed):
+                continue
+            scope = comparison_proof_scope(
+                proof, board, row_date, at, earlier=at < board_observed,
+            )
+            if scope is not None and same_board_class_scope(*scope, *board_scope):
+                board_matching.append((at, scope, verified_members(proof, row_date)))
+        if board_matching:
+            matching.append(board_matching)
     if not matching:
         return {}, {}, False
-    latest_at = max(at for at, *_ in matching)
-    latest = [item for item in matching if item[0] == latest_at]
-    scopes = [
-        comparison_proof_scope(proof, board, row_date)
-        for _, proof, board, row_date, _ in latest
-    ]
-    if None in scopes or not all(
-        same_board_class_scope(*first, *second)
-        or same_board_class_scope(*second, *first)
-        for first, second in combinations(scopes, 2)
-    ):
+    latest_at = max(at for batch in matching for at, *_ in batch)
+    latest = []
+    for batch in matching:
+        tied = [item for item in batch if item[0] == latest_at]
+        if tied and not comparison_scopes_agree(scope for _, scope, _ in batch):
+            return {}, {}, False
+        latest.extend(tied)
+    if not comparison_scopes_agree(scope for _, scope, _ in latest):
         return {}, {}, False
     merged, merged_stale = {}, {}
     complete_proofs = []
@@ -532,12 +578,69 @@ def member_changes(
     return changes
 
 
-def reopen_page_completion(state, name, candidate):
+def restore_class_version(state, name, previous):
+    versions = state.setdefault("class_versions", {})
+    if previous is None:
+        versions.pop(name, None)
+    else:
+        versions[name] = previous
+
+
+def reopen_completion(state, name, candidate, previous_class_version=None):
     active = state["active"]
-    active["page_completions"].pop(name)
+    for field in ("completions", "page_completions"):
+        active.get(field, {}).pop(name, None)
     active["candidates"][name] = candidate
-    for field in ("completed", "completed_dates", "class_versions"):
+    for field in ("completed", "completed_dates"):
         state.get(field, {}).pop(name, None)
+    restore_class_version(state, name, previous_class_version)
+
+
+def live_hourly_batches(scans, timeline, name, observed):
+    batches = {}
+    for scan in scans:
+        if (
+            scan["group"] == name
+            and (at := visual_instant(scan["observed_at"])) >= observed
+        ):
+            batches.setdefault(at, []).append(scan)
+    live = {}
+    for at, entries in batches.items():
+        parent = effective_parent_at(timeline, name, at)
+        resolved = (
+            next_resolved_parent(timeline, name, at)
+            if parent[0] == "ambiguous" else None
+        )
+        scans_at, _ = partition_member_scans(entries, parent, resolved)
+        live[at] = parent, scans_at
+    return live
+
+
+def later_hourly_batch(batches, timeline, name, observed, scopes, *, page_candidate):
+    for at in sorted(batches, reverse=True):
+        if at <= observed:
+            break
+        parent, scans = batches[at]
+        if not scans:
+            continue
+        scan_scopes = [member_scan_scope(scan) for scan in scans]
+        for scope in scopes:
+            if board_timeline_broke_scope(timeline, name, scope, observed, at):
+                continue
+            if parent[0] == "present" and not scan_matches_parent_scope(
+                scope, parent[1], inherited=parent[4],
+            ):
+                continue
+            if any(
+                same_board_class_scope(*scan_scope, *scope)
+                or (
+                    page_candidate and scan_scope[0][0] == "page"
+                    and same_board_class_scope(*scope, *scan_scope)
+                )
+                for scan_scope in scan_scopes
+            ):
+                return at, scans
+    return observed, batches[observed][1]
 
 
 def members_observation(state, args, payload, observed):
@@ -552,24 +655,19 @@ def members_observation(state, args, payload, observed):
         return {"status": "unverified", "complete": False}
     proof_version = payload.get("class_version")
     candidate = active["candidates"].get(name)
-    page_completion = active.get("page_completions", {}).get(name)
     rechecking = candidate is None
+    previous_class_version = state.get("class_versions", {}).get(name)
     if rechecking:
-        # An exact-time tie can invalidate a completed scan on an unversioned board.
+        completion = active.get("completions", {}).get(name)
+        if completion is None:
+            completion = active.get("page_completions", {}).get(name)
         if (
-            page_completion is None
-            or observed != instant(page_completion["observed_at"])
+            completion is None or observed != instant(completion["observed_at"])
+            or state.get("completed", {}).get(name) is None
         ):
             return {"status": "unverified", "complete": False}
-        completed_key = state.get("completed", {}).get(name)
-        if completed_key is None:
-            return {"status": "unverified", "complete": False}
-        if (
-            board_text(proof_version) and completed_key[0] == "class"
-            and proof_version != completed_key[1]
-        ):
-            return {"status": "unverified", "complete": False}
-        candidate = page_completion["candidate"]
+        candidate = completion["candidate"]
+        previous_class_version = completion.get("previous_class_version")
     page_candidate = candidate["version"][0] == "page"
     page_stamp = page_time(payload)
     if (
@@ -622,29 +720,51 @@ def members_observation(state, args, payload, observed):
         "status": "partial", "complete": False, "changes": [], "members": [],
         "stale_members": [],
     }
-    if not live_member_scan(current_entry, timeline):
+    cutoff = timeline[-1].at if timeline else observed
+    cutoff_parent = effective_parent_at(timeline, name, cutoff)
+    target_row = cutoff_parent[1] if cutoff_parent[0] == "present" else None
+    live_batches = live_hourly_batches(
+        pool["member_observations"], timeline, name, observed,
+    )
+    live_obs = live_batches[observed][1]
+    obs_reconciliation = (
+        reconcile_class_scans(live_obs, target_row) if live_obs else None
+    )
+    if current_entry not in live_obs:
+        if rechecking and (
+            obs_reconciliation is None or not obs_reconciliation[0]["complete"]
+            or board_timeline_broke_scope(
+                timeline, name, member_scan_scope(obs_reconciliation[0]),
+                observed, cutoff,
+            )
+            or later_hourly_batch(
+                live_batches, timeline, name, observed,
+                [member_scan_scope(obs_reconciliation[0])],
+                page_candidate=page_candidate,
+            )[0] != observed
+        ):
+            reopen_completion(state, name, candidate, previous_class_version)
         return withheld
-    effective_scope = member_scan_scope(current_entry)
-    group_scans = []
-    for scan in pool["member_observations"]:
-        if scan["group"] != name:
-            continue
-        scan_scope = member_scan_scope(scan)
-        matches = same_board_class_scope(*scan_scope, *effective_scope) or (
-            page_candidate and scan_scope[0][0] == "page"
-            and same_board_class_scope(*effective_scope, *scan_scope)
-        )
-        if matches and live_member_scan(scan, timeline):
-            group_scans.append((visual_instant(scan["observed_at"]), scan))
-    latest_at = max(at for at, _ in group_scans)
-    if timeline and board_timeline_broke_scope(
-        timeline, name, effective_scope, latest_at, timeline[-1].at,
+    obs_rec, _, _, _, obs_resolved, _ = obs_reconciliation
+    obs_scopes = (
+        [member_scan_scope(obs_rec)] if obs_resolved
+        else [member_scan_scope(scan) for scan in live_obs]
+    )
+    latest_at, latest_scans = later_hourly_batch(
+        live_batches, timeline, name, observed, obs_scopes,
+        page_candidate=page_candidate,
+    )
+    reconciled, merged, conflicts, _, scope_resolved, _ = (
+        obs_reconciliation if latest_at == observed
+        else reconcile_class_scans(latest_scans, target_row)
+    )
+    reconciled_scope = member_scan_scope(reconciled)
+    if scope_resolved and board_timeline_broke_scope(
+        timeline, name, reconciled_scope, latest_at, cutoff,
     ):
         if rechecking:
-            reopen_page_completion(state, name, candidate)
+            reopen_completion(state, name, candidate, previous_class_version)
         return withheld
-    latest_scans = [scan for at, scan in group_scans if at == latest_at]
-    reconciled, merged, conflicts, *_ = reconcile_class_scans(latest_scans)
     complete = observed == latest_at and reconciled["complete"]
     if observed < latest_at or len(latest_scans) > 1:
         facts, stale_facts = {}, {}
@@ -660,23 +780,23 @@ def members_observation(state, args, payload, observed):
                 stale_members.append(row)
         stale_members.sort(key=lambda row: tuple(row[key] for key in MEMBER_IDENTITY))
     if complete:
-        effective_version = effective_scope[0]
-        if rechecking and effective_version[0] == "page":
-            effective_version = completed_key
+        effective_version = reconciled_scope[0]
         state["completed"][name] = effective_version
         state.setdefault("completed_dates", {})[name] = candidate["row_date"]
         kind, version = effective_version
         if kind == "class":
-            state.setdefault("class_versions", {})[name] = class_marker(
-                version, candidate["row_date"],
-            )
+            marker = class_marker(version, candidate["row_date"])
+        else:
+            marker = previous_class_version
+        restore_class_version(state, name, marker)
         active["candidates"].pop(name, None)
-        if page_candidate:
-            active.setdefault("page_completions", {})[name] = {
-                "observed_at": observed.isoformat(), "candidate": candidate,
-            }
+        active.get("page_completions", {}).pop(name, None)
+        active.setdefault("completions", {})[name] = {
+            "observed_at": observed.isoformat(), "candidate": candidate,
+            "previous_class_version": previous_class_version,
+        }
     elif rechecking:
-        reopen_page_completion(state, name, candidate)
+        reopen_completion(state, name, candidate, previous_class_version)
     previous, previous_stale, previous_complete = prior_members(
         args, name, candidate, latest_at,
     )

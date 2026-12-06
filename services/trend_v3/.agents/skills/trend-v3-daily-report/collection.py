@@ -1745,6 +1745,25 @@ def save_in_dir(dir_fd, filename, value):
                 pass
 
 
+def ordered_explicit_page_tie(entries, entry):
+    if entry["version_key"][0] != "page" or not board_text(entry.get("class_version")):
+        return entries
+    observed = visual_instant(entry["observed_at"])
+    page = canonical_page_timestamp(entry["page_timestamp"])
+    positions = [
+        index for index, scan in enumerate(entries)
+        if scan["version_key"][0] == "page" and board_text(scan.get("class_version"))
+        and scan["group"] == entry["group"] and scan["row_date"] == entry["row_date"]
+        and visual_instant(scan["observed_at"]) == observed
+        and canonical_page_timestamp(scan["page_timestamp"]) == page
+    ]
+    tied = [entries[index] for index in positions]
+    if len({scan["class_version"] for scan in tied}) > 1:
+        for index, scan in zip(positions, ordered_class_scans(tied)):
+            entries[index] = scan
+    return entries
+
+
 def archive_visual_observation(args, kind, observed, evidence):
     filename = "visual-evidence-pool.json"
     entry = evidence | {
@@ -1771,7 +1790,11 @@ def archive_visual_observation(args, kind, observed, evidence):
         updated = dict(pool)
         updated.setdefault("launched_at", args.launched_at)
         if entry not in pool[kind]:
-            updated[kind] = [*pool[kind], entry]
+            observations = [*pool[kind], entry]
+            updated[kind] = (
+                ordered_explicit_page_tie(observations, entry)
+                if kind == "member_observations" else observations
+            )
         if updated != pool:
             validate_visual_pool(
                 updated, args.day, args.launch, start, end, launched_at,
@@ -2568,20 +2591,24 @@ def raw_scan_conflicts(scans, raw_last, parent=None):
     key, page, row_date = member_scan_scope(raw_last)
     keys = [key]
     page_date = canonical_page_timestamp(page), row_date
-    parent_version = (
-        parent[1]["version"] if (
-            parent is not None and parent[0] == "present"
-            and board_text(parent[1].get("version"))
-            and board_row_page_date(parent[1]) == page_date
-        ) else None
+    same_page_parent = (
+        parent is not None and parent[0] == "present"
+        and board_row_page_date(parent[1]) == page_date
     )
+    parent_version = parent[1].get("version") if same_page_parent else None
+    if not board_text(parent_version):
+        parent_version = None
+    excluded = parent[3] if same_page_parent else frozenset()
     explicit = {
         scope[0][1] for scan in scans
         if (scope := member_scan_scope(scan))[0][0] == "class"
+        and scope[0][1] not in excluded
         and board_row_page_date(scan) == page_date
     }
     if key[0] == "class":
-        if parent_version == key[1] or (parent_version is None and len(explicit) <= 1):
+        if key[1] not in excluded and (
+            parent_version == key[1] or (parent_version is None and len(explicit) <= 1)
+        ):
             keys.append(["page", page_date[0]])
     elif parent_version is not None:
         keys.append(["class", parent_version])
@@ -2825,6 +2852,38 @@ def comparison_matches_parent(scan, parent, page_timestamp):
     )
 
 
+def anchored_epoch_comparisons(
+    candidates, timeline, name, board_observed, page, row_date,
+):
+    next_explicit = next((
+        batch.at for batch in timeline
+        if batch.at > board_observed and name in batch.rows
+        and board_text(batch.rows[name].get("version"))
+    ), None)
+    epoch = [
+        item for item in candidates if next_explicit is None or item[1] < next_explicit
+    ]
+    versions = {
+        key[1] for _, _, scan in epoch
+        if (key := member_scan_scope(scan)[0])[0] == "class"
+    }
+    if len(versions) != 1:
+        return epoch if epoch and next_explicit is not None else candidates
+    version, = versions
+    anchored_scope = ["class", version], page, row_date
+    return [
+        (index, at, scan) for index, at, scan in candidates
+        if (
+            (scope := member_scan_scope(scan))[0][0] == "page"
+            or same_board_class_scope(*scope, *anchored_scope)
+        )
+        and not board_timeline_broke_scope(
+            timeline, name, anchored_scope, min(at, board_observed),
+            max(at, board_observed), inclusive_end=at >= board_observed,
+        )
+    ]
+
+
 def export_board_acquisition(entry, class_entries, timeline):
     rows, complete = entry["rows"], entry["complete"]
     board_observed = visual_instant(entry["observed_at"])
@@ -2833,8 +2892,8 @@ def export_board_acquisition(entry, class_entries, timeline):
         name: effective_parent_at(timeline, name, board_observed)
         for name in parent_rows
     }
-    comparisons = []
-    for _, at, scan in class_entries:
+    group_candidates = {}
+    for index, (_, at, scan) in enumerate(class_entries):
         name = scan["group"]
         selected = selected_parents.get(name)
         if selected is None or selected[0] != "present":
@@ -2857,7 +2916,19 @@ def export_board_acquisition(entry, class_entries, timeline):
             timeline, name, scope, start, end, inclusive_end=at >= board_observed,
         ):
             continue
-        comparisons.append(comparison_member_proof(scan))
+        group_candidates.setdefault(name, []).append((index, at, scan))
+    comparisons = []
+    for name, candidates in group_candidates.items():
+        if not board_text(selected_parents[name][1].get("version")):
+            candidates = anchored_epoch_comparisons(
+                candidates, timeline, name, board_observed,
+                entry["page_timestamp"], parent_rows[name]["row_date"],
+            )
+        for index, at, scan in candidates:
+            proof = comparison_member_proof(scan)
+            if at < board_observed:
+                proof["scope_continuous"] = True
+            comparisons.append((index, proof))
     return {
         **{key: entry[key] for key in (
             "app", "page", "group", "page_evidence", "head_evidence", "source",
@@ -2881,7 +2952,7 @@ def export_board_acquisition(entry, class_entries, timeline):
             }
             for row in rows
         ],
-        "hourly_comparison_members": comparisons,
+        "hourly_comparison_members": [proof for _, proof in sorted(comparisons)],
     }
 
 
