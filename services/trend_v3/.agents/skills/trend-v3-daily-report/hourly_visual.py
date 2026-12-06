@@ -278,7 +278,7 @@ def board_observation(state, args, board, observed):
         elif (
             marker is not None and row.get("indicator") == "green" and applicable
             and (
-                (not state["advanced"] and strength_eligible)
+                (not state["advanced"] and strength_eligible and update == "updated")
                 or already_known_prior
                 or already_completed
             )
@@ -484,9 +484,6 @@ def members_observation(state, args, payload, observed):
     facts, stale_facts, complete = verified_members(
         payload, candidate["row_date"], observed_day,
     )
-    previous, previous_stale, previous_complete = prior_members(
-        args, name, candidate, observed,
-    )
     members = [
         dict(zip(MEMBER_IDENTITY, identity), **fact) for identity, fact in facts.items()
     ]
@@ -511,18 +508,20 @@ def members_observation(state, args, payload, observed):
         "members": members,
         "stale_members": stale_members,
     })
-    same_time_scans = [
-        scan for scan in pool["member_observations"]
-        if scan["group"] == name and visual_instant(scan["observed_at"]) == observed
+    group_scans = [
+        (visual_instant(scan["observed_at"]), scan)
+        for scan in pool["member_observations"] if scan["group"] == name
     ]
-    reconciled, merged, conflicts, *_ = reconcile_class_scans(same_time_scans)
-    complete = reconciled["complete"]
-    if len(same_time_scans) > 1:
+    latest_at = max(at for at, _ in group_scans)
+    latest_scans = [scan for at, scan in group_scans if at == latest_at]
+    reconciled, merged, conflicts, *_ = reconcile_class_scans(latest_scans)
+    complete = observed == latest_at and reconciled["complete"]
+    if observed < latest_at or len(latest_scans) > 1:
         facts, stale_facts = {}, {}
         members, stale_members = [], []
         for identity, (kind, member, _) in merged.items():
             row = {key: value for key, value in member.items() if key != "observed_at"}
-            fact = visual_member_record(row, observed_day)
+            fact = visual_member_record(row, latest_at.date().isoformat())
             if kind == "members":
                 facts[identity] = fact
                 members.append(row)
@@ -539,6 +538,9 @@ def members_observation(state, args, payload, observed):
                 version, candidate["row_date"],
             )
         del active["candidates"][name]
+    previous, previous_stale, previous_complete = prior_members(
+        args, name, candidate, latest_at,
+    )
     result = {
         "status": "complete" if complete else "partial", "complete": complete,
         "changes": member_changes(
@@ -552,7 +554,7 @@ def members_observation(state, args, payload, observed):
     }
     if conflicts:
         result["conflicting_members"] = member_conflict_rows({
-            identity: observed.isoformat() for identity in conflicts
+            identity: latest_at.isoformat() for identity in conflicts
         })
     return result
 
