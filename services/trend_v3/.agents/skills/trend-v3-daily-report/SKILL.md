@@ -85,13 +85,15 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
    在 `board` 前，从该市场既有已获授权、可回读的独立日历原件，或明确适用于金融资产母榜的独立数据日证明，按报告日 T 核对覆盖与归属。沿用同版 `collection.py targets` 的正常入口（输入 `date: T` 和真实 `calendars`），并按正式投影既有 `collection.targets/target_evidence` 契约，把其结果及已核实的本报告日证明绑定到母榜 JSON 的 `applicability: {targets, target_evidence}`。每份证明保留实际 `source`、`state: verified`、`report_date`、`basis_date` 及原 `kind`；股市保留真实 `sessions` 和 `covered_through`。不能凭空填写 verified 或把旧报告日证明直接改日；旧原件须对 T 的覆盖重新核实并另绑定，不改原件。若有证明观察时刻，保留带时区 `observed_at`，不可晚于本轮观察。
 
    每行 `market` 来自该父类本身的已核实市场归属，名称与证明的市场键一致；不得用子项市场或新行情代替父类证明。只有有独立母榜日证明时才使用 `BOARD`，不把它当作缺失市场的默认值。程序复用正式日期校验：行日期必须精确等于该市场实证目标；股市从已覆盖的交易日历取最近适用收盘日，不能把所有市场固定写成 T−1。缺证明、错报告日、覆盖不足、未知归属或日期过期只屏蔽相关类的出版与下钻，其他可信类照常。旧版纯观察 JSON 仍可读回原始状态和类列表，但无此证明不返回任何可执行 `candidates/publishable_classes`。夜间不为补证明新增 API 或费用。
-3. 只下钻程序返回的 `candidates`。门槛为同一母榜行分数 ≥80 或 <20，零分有效。先核实页面时刻前移或同版仍待核，再核实本类可用的独立版次及当日绿点。页头绿点不代表该类更新。黄点留待本版后续小时。首次没有可比时刻时只建立基准。同版已核实的完整类不重读；残缺或日期不符保持待核。
-4. 逐一对每个候选提交 `members <输入文件>`。核实是同版的该类成分页，记 `page: "class_components"`、`group`、当前画面的 `source`、实际 `observed_at`、同本轮的 `page_timestamp` 与可核实时的 `page_time_iso`，有独立类版次时填实际 `class_version`。记实际 `member_count`、`tail_seen`、`tail_evidence`，逐行填 `instrument_id`、`market`、`instrument_type`、实际 `data_date`、`temperature`、`strength`、完整 `signals` 和可核实的 `removed` 布尔值、该行 `source`。只有确认无信号才写空数组。只有实际适用相应类数据日、行身份和字段都核实且范围读全才完成。不能核到适用日、版次或完整范围时保留已证部分。只在前后范围都完整或有独立逐行明确标记时判新增／移出。没有可比旧值时只确认当前值。
+3. 只下钻程序返回的 `candidates`。门槛为同一母榜行分数 ≥80 或 <20，零分有效。先核实页面时刻前移或同版仍待核，再核实本类可用的独立版次及当日绿点。页头绿点不代表该类更新。黄点留待本版后续小时。首次没有可比时刻时只建立基准。同版已核实的完整类不重读。读屏残缺、日期未知或数据日晚于观察日时保持待核。
+4. 逐一对每个候选提交 `members <输入文件>`。核实是同版的该类成分页，记 `page: "class_components"`、`group`、当前画面的 `source`、实际 `observed_at`、同本轮的 `page_timestamp` 与可核实时的 `page_time_iso`，有独立类版次时填实际 `class_version`。记实际 `member_count`、`tail_seen`、`tail_evidence`，逐行填 `instrument_id`、`market`、`instrument_type`、实际 `data_date`、`temperature`、`strength`、完整 `signals` 和可核实的 `removed` 布尔值、该行 `source`。只有确认无信号才写空数组。已核实的成分数据日若不晚于观察日、但与父类适用日不同，列为 `stale_members`（`stale_date`、`applicable: false`）。该行计入读屏覆盖，从当期 `members` 和 `changes` 排除；仍可见的陈旧行不推断为移出。只在前后范围都完整或有独立逐行明确标记时判新增／移出。没有可比旧值时只确认当前值。
+
+   母榜和成分页都要核实组首来源及组尾（`tail_seen: true` 和 `tail_evidence`），逐行查重。可见行数与页头相符时照实填。若页头仍计入已移出而未显示的行，用 `removed_count` 及 `removed_evidence`（或 `reconciliation_evidence`）证明差额。若另有读到组尾并对清全部可见行的证据，用 `tail_reconciled: true` 及 `reconciliation_evidence`，至少读到一行。缺证保持部分覆盖。
 5. `publishable_classes` 仅表示本轮有独立来源、已核实归属、匹配实证市场目标日和数值的母榜行，独立于用于避免重复下钻的 `candidates` 和页面版次前移。它不替代正式发布中的身份、适用市场日历、字段日期和证据校验；页头或个股更新不能证明父类更新。首次已有适用事实就发布，只有时刻标签而无可刊事实时留待下一轮。进入成稿时，方向区也显示同版冻结母榜已核实的陈旧或日期待核类，见「固定渲染入口」。
 
    依「读取、修订与同步」通过同版私有 SOP 的 `generate.py publish-report` 正常入口发布完整 HTML。每一版独立暂存完整输入，重新绑定仍有效的旧原件和本轮新增、更正或撤回原件。报告日不变，版截至为本轮实际时刻，逐项保留真实观察时刻，页面更新时间另记。前版须在报告日锁内核实；重复观察、仅观察时刻／截至变化或重启沿用当前版，不预占新文件。撤回、适用性或事实实质变化才出下一版。旧版和旧文件保留，晚到旧轮不得覆盖新版。中断先对账冻结版、发布意图及主机回执，仅恢复该版未完成交付。
 
-   小时控制状态原子覆盖，仅保留最新可比页面时刻、类版次和当前版次完成状态。不建小时汇总档案。只有进入正式版的最小原件按版冻结保留；其余本轮暂存结束后删除。可用的既有日报证据来自当前或前一报告日同范围的母榜、同启动收尾回执及其匹配摘要。正式日报通过自己的视觉成分页流程取得可比成员时，可把同结构的类级证明写入私有 `board-acquisition.json` 的 `hourly_comparison_members`，保留独立源和时间；并在 `closeout` 前写好该证明。小时工具结果不是正式原件；正式版仍绑定实际母榜与成员原件，不把晚到观察写进较早截至。
+   小时控制状态原子覆盖，仅保留最新可比页面时刻、类版次和当前版次完成状态。已核实的母榜和成分观察锁定写入当日私有目录内本启动独有的 `visual-evidence-pool-<launch>.json`。同日换 tab 后，新启动写自己的池，旧池按原启动 ID 保留。错日、错启动、损坏的池或符号链接使归档失败，并保留原控制状态。进入正式版的原件按版冻结。可用的既有日报比较证据来自当前或前一报告日同范围的母榜、同启动收尾回执及其匹配摘要。正式日报通过自己的视觉成分页流程取得可比成员时，可把同结构的类级证明写入私有 `board-acquisition.json` 的 `hourly_comparison_members`，保留独立源和时间，并在 `closeout` 前写好该证明。正式版仍绑定实际母榜与成员原件。
 6. 实际出现账号警告、登录或安全验证时，立刻停止，用 `board` 或 `members` 提交当轮 `observed_at`、`blocker: "login_security"` 和私有 `source`。只在命令返回新的 `notice` 时以普通中文转述，不保存登录材料。其他权限、费率或读取缺口按实际停止相应操作并保留待核。次日报标签也先读暂停状态。Ray 在官方微信手动处理并在原 tab 明确告知后，才可按授权现场核实可见页面，用 `recover <输入文件>` 提交当前时点、实际母榜证明和 `manual_confirmation: true`。使用当前原报告日、可信启动 ID 与本轮实际时段，恢复只解除暂停，后续从有效新小时开始。单凭确认文字、旧截图或工具已连接不能恢复。
 7. 无可刊事实或事实无变化时静默沿用前版；新正式版完成主机可信同步后交付其实际路径。原 tab 首次回复按「原 tab 与报告交付」标注报告日。本轮不问新费用、不扩采集范围。报告出版与模拟盘分别验证。T−1 16:00 至午夜，原 tab、可信上传、市场日历、父类与标的适用日及同版原件齐备时，主机可发 `planning-only` 通知，只生成和展示 T 日待确认计划。前晚通知与回复不授权 `scheduled-danger`、批准或执行。从 T 日 00:00 起，主机按实际冻结截至和现有权限门槛发送独立执行交接。有效晚版可以沿用，已展示的晚间计划仍需这次执行交接。夜间同版重扫和重启不重复通知，已知交接未完成沿既有同步节流恢复，未知发送不盲重发。开仓仍须 T 日原 tab 新确认及有效市场窗口。历史已验证文件完全缺 `cutoff` 字段时保留 T 日交接兼容；字段存在却为空、无时区或无效时失败关闭。
 
@@ -115,6 +117,19 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 ```
 
 只有启动或运行记录留有事先核实的原稿摘要与版次时，才用 `mode: "verified_reuse"`，传入对应的 `--reuse-sha256` 和 `--reuse-revision`。上下文的 `reused_sha256` 和 `revision` 须与两项参数各自一致。原稿摘要与当前展示文件摘要分开保存。普通小时观察确认冻结版无需修订时保留原版，跳过 `verified_reuse` 收尾。本轮新采集的证据仍按 `fresh` 收尾。离线演练不写正式回执。收尾命令原子写 `daily-completion.json`，会话不可直接覆盖 `collection`。返回 `workflow_failed` 或报错时在本 tab 向 Ray 说明实际原因；部分或未取得按实际覆盖报告。按时交付可用 HTML。采集结果独立于 HTML、同步和模拟盘结果，不能推断交易机会，也不触发再取数。后续状态变化可用同一采集证据刷新回执。
+
+### 离线复用小时视觉证据
+
+若需复用截至 08:30 或其他有效时刻的同启动小时证据，可在登录暂停时继续离线导出。令 `cutoff` 为实际带时区的截至，须在台北时间前一日 16:00 至报告日 16:00（不含）内，且不早于启动。输入池的启动 ID 须与 `--launch` 一致。母榜 API 调用数为零。
+
+```sh
+"$pinned_python" "$skill_dir/collection.py" export-visual-evidence \
+  --day "$report_day" --launch "$launch_id" --launched-at "$launched_at" \
+  --cutoff "$cutoff" --input "$evidence_dir/visual-evidence-pool-${launch_id}.json" \
+  --output "$evidence_dir/visual-evidence-export.json"
+```
+
+导出保留截至内的原始观察时刻。用 `board_acquisition` 作为 `closeout` 的私有母榜证明，跟随其完整、部分或未取得状态。父类版次前移时，旧成分扫描标记为 `pending_rescan`；母榜不再包含的类保留在 `historical_classes`。正式成稿仍走本版正常发布及原件核验流程。
 
 ### 原 tab 与报告交付
 

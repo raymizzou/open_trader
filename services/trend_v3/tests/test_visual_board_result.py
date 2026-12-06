@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 DAY = "2025-01-02"
 BOARD_DAY = "2025-01-01"
 EDITION = "morning"
@@ -114,6 +116,46 @@ def test_unattempted_fresh_board_records_workflow_failure(tmp_path):
     saved = json.loads(receipt.read_bytes())
     assert saved["collection"] == "unavailable"
     assert saved["acquisition"]["reason"] == "applicable_restriction"
+
+
+@pytest.mark.parametrize("reconciliation", [
+    {"removed_count": 1, "removed_evidence": "fixture/removed"},
+    {"tail_reconciled": True, "reconciliation_evidence": "fixture/reconciled"},
+])
+def test_closeout_complete_with_reconciled_visible_count(tmp_path, reconciliation):
+    proof = visual_proof() | {"header_count": 3} | reconciliation
+    result, receipt = closeout(tmp_path, proof)
+
+    assert result.returncode == 0, result.stderr
+    saved = json.loads(receipt.read_bytes())
+    assert saved["collection"] == "complete"
+    assert saved["acquisition"]["board_api_calls"] == 0
+    assert saved["acquisition"]["rows"] == proof["rows"]
+
+
+@pytest.mark.parametrize("exception", [
+    {"removed_count": 1},
+    {"removed_count": True, "removed_evidence": "fixture/removed"},
+    {"removed_count": -1, "removed_evidence": "fixture/removed"},
+    {"removed_count": 2, "removed_evidence": "fixture/removed"},
+    {"tail_reconciled": True, "reconciliation_evidence": ""},
+    {"tail_seen": False},
+    {"tail_evidence": None},
+    {"rows": [visual_row("Class A", 0), visual_row("Class A", 80)]},
+    {"rows": [], "tail_reconciled": True, "reconciliation_evidence": "fixture/tail"},
+])
+def test_closeout_reconciliation_requires_closed_visible_proof(tmp_path, exception):
+    proof = visual_proof() | {
+        "header_count": 3, "removed_count": 1, "removed_evidence": "fixture/removed",
+    }
+    if "removed_evidence" not in exception and (
+        "removed_count" in exception or "tail_reconciled" in exception
+    ):
+        proof.pop("removed_evidence")
+    result, receipt = closeout(tmp_path, proof | exception)
+
+    assert result.returncode == 1
+    assert json.loads(receipt.read_bytes())["collection"] == "workflow_failed"
 
 
 def test_partial_board_preserves_rows_and_reports_incomplete(tmp_path):
