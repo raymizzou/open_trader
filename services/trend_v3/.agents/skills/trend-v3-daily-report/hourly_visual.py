@@ -17,8 +17,10 @@ from collection import (
     board_count_needs_reconciliation,
     board_text,
     count_reconciled,
+    live_member_scan,
     member_conflict_rows,
     member_scan_scope,
+    reconcile_board_batches,
     reconcile_class_scans,
     reconciliation_fields,
     same_board_class_scope,
@@ -221,7 +223,8 @@ def board_observation(state, args, board, observed):
     ]
     empty["publishable_classes"] = publishable
     old_versions = state.get("class_versions", {})
-    if previous is None:
+    first_baseline = previous is None
+    if first_baseline:
         baseline = max(
             (value for value in daily_boards(args.state, args.day, observed)
              if page_time(value) <= updated),
@@ -229,6 +232,7 @@ def board_observation(state, args, board, observed):
             default=None,
         )
         if baseline is not None:
+            first_baseline = False
             baseline_page = page_time(baseline)
             previous = baseline_page.isoformat()
             baseline_day = baseline_page.date().isoformat()
@@ -317,7 +321,7 @@ def board_observation(state, args, board, observed):
         elif (
             marker is not None and row.get("indicator") == "green" and applicable
             and (
-                (not state["advanced"] and strength_eligible and update == "updated")
+                (first_baseline and strength_eligible and update == "updated")
                 or already_known_prior
                 or already_completed
             )
@@ -533,7 +537,7 @@ def members_observation(state, args, payload, observed):
         )
         for identity, fact in sorted(stale_facts.items())
     ]
-    pool = archive_visual_observation(args, "member_observations", observed, {
+    evidence = {
         **{key: payload.get(key) for key in (
             "source", "member_count", "tail_seen", "tail_evidence", "class_version",
         )},
@@ -546,7 +550,22 @@ def members_observation(state, args, payload, observed):
         "complete": complete,
         "members": members,
         "stale_members": stale_members,
-    })
+    }
+    pool, current_entry = archive_visual_observation(
+        args, "member_observations", observed, evidence,
+    )
+    timeline = reconcile_board_batches([
+        (
+            visual_instant(board["page_timestamp"]),
+            visual_instant(board["observed_at"]),
+            board,
+        ) for board in pool["board_observations"]
+    ])
+    if not live_member_scan(current_entry, timeline):
+        return {
+            "status": "partial", "complete": False, "changes": [], "members": [],
+            "stale_members": [],
+        }
     candidate_scope = (
         candidate["version"], active["page_timestamp"], candidate["row_date"],
     )
@@ -554,6 +573,7 @@ def members_observation(state, args, payload, observed):
         (visual_instant(scan["observed_at"]), scan)
         for scan in pool["member_observations"] if scan["group"] == name
         and same_board_class_scope(*member_scan_scope(scan), *candidate_scope)
+        and live_member_scan(scan, timeline)
     ]
     latest_at = max(at for at, _ in group_scans)
     latest_scans = [scan for at, scan in group_scans if at == latest_at]

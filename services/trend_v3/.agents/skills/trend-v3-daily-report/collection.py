@@ -1654,7 +1654,7 @@ def archive_visual_observation(args, kind, observed, evidence):
                 require_bound_launch=True,
             )
             save(path, updated)
-        return updated
+        return updated, entry
 
 
 def visual_instant(value):
@@ -1885,11 +1885,15 @@ def same_board_class_scope(
     return current_version_key[0] == "page" and completed_page == current_page
 
 
+def parent_row_eligible(row):
+    return row["applicable"] and visual_candidate_strength(row["strength"])
+
+
 def validate_member_parents(boards, scans):
     parents = {}
     for _, observed, board in boards:
         for row in board["rows"]:
-            if not (row["applicable"] and visual_candidate_strength(row["strength"])):
+            if not parent_row_eligible(row):
                 continue
             key = (
                 board["slot"], board["page_timestamp"], row["name"], row["row_date"],
@@ -2077,6 +2081,17 @@ def reconciled_board_row(observations):
     ))[0]
 
 
+def representative_rows(original, rows_by_name, valid_names):
+    page = original["page_timestamp"]
+    return [
+        reconciled_board_row([
+            observation for observation in rows_by_name[name]
+            if observation[0]["page_timestamp"] == page
+        ])
+        for row in original["rows"] if (name := row["name"]) in valid_names
+    ]
+
+
 def reconcile_board_batches(board_entries):
     by_time = {}
     for _, at, board in board_entries:
@@ -2146,7 +2161,7 @@ def reconcile_board_batches(board_entries):
         if complete:
             original = complete_boards[0]
             representative = original | {
-                "rows": [rows[row["name"]] for row in original["rows"]],
+                "rows": representative_rows(original, rows_by_name, rows),
             }
         elif len(boards) == 1 and not unresolved:
             representative = boards[0]
@@ -2154,11 +2169,7 @@ def reconcile_board_batches(board_entries):
             original = boards[0]
             representative = original | {
                 "complete": False, "roster_complete": roster is not None,
-                "rows": [
-                    rows[name] for row in original["rows"]
-                    if (name := row["name"]) in rows
-                    and rows[name]["page_timestamp"] == original["page_timestamp"]
-                ],
+                "rows": representative_rows(original, rows_by_name, rows),
             }
             representative.pop("roster_names", None)
             if roster is not None:
@@ -2396,21 +2407,11 @@ def reconcile_class_scans(scans, target_row=None):
 def partition_member_scans(scans, parent, resolved_parent=None):
     if parent[0] == "none":
         return scans, []
-    if parent[0] == "ambiguous":
-        if (
-            resolved_parent is None or resolved_parent[0] != "present"
-            or not resolved_parent[1]["applicable"]
-        ):
-            return [], scans
-        row = resolved_parent[1]
-    elif (
-        parent[0] == "present" and parent[1]["applicable"]
-        and visual_candidate_strength(parent[1]["strength"])
-    ):
-        row = parent[1]
-    else:
+    if parent[0] == "ambiguous" and resolved_parent is not None:
+        parent = resolved_parent
+    if parent[0] != "present" or not parent_row_eligible(parent[1]):
         return [], scans
-    scope = board_row_scope(row)
+    scope = board_row_scope(parent[1])
     live, stale = [], []
     for scan in scans:
         matches = same_board_class_scope(*member_scan_scope(scan), *scope)
@@ -2419,10 +2420,20 @@ def partition_member_scans(scans, parent, resolved_parent=None):
     return live, stale
 
 
+def live_member_scan(scan, timeline):
+    at = visual_instant(scan["observed_at"])
+    name = scan["group"]
+    parent = effective_parent_at(timeline, name, at)
+    resolved = (
+        next_resolved_parent(timeline, name, at) if parent[0] == "ambiguous" else None
+    )
+    return bool(partition_member_scans([scan], parent, resolved)[0])
+
+
 def export_classes(entries, timeline):
     classes, first, members_by_group, first_members = {}, {}, {}, {}
     prior_by_group, conflicts_by_group = {}, {}
-    last_complete, stale_fallback = {}, {}
+    last_complete, latest_scan = {}, {}
     cutoff_at = timeline[-1].at if timeline else None
     batches = {}
     for _, observed, entry in entries:
@@ -2444,8 +2455,8 @@ def export_classes(entries, timeline):
         prior = prior_by_group.setdefault(name, {})
         if stale:
             stale = ordered_class_scans(stale)
-            stale_fallback[name] = class_scan_metadata(stale[0], stale[0]["complete"])
         if not live:
+            latest_scan[name] = reconcile_class_scans(stale)[0]
             retain_stale_members(stale, snapshot, prior, first_by_identity, observed)
             continue
         cutoff_parent = cutoff_parents[name]
@@ -2493,10 +2504,11 @@ def export_classes(entries, timeline):
             conflicts[identity] = observed.isoformat()
         retain_stale_members(stale, snapshot, prior, first_by_identity, observed)
         classes[name] = entry
+        latest_scan[name] = entry
     active, historical = {}, {}
-    for name in sorted(classes.keys() | stale_fallback.keys()):
+    for name in sorted(latest_scan):
         stale_scan = name not in classes
-        entry = stale_fallback[name] if stale_scan else classes[name]
+        entry = latest_scan[name] if stale_scan else classes[name]
         snapshot = members_by_group.get(name, {})
         prior = prior_by_group.get(name, {})
         conflicts = conflicts_by_group.get(name, {})
@@ -2506,19 +2518,20 @@ def export_classes(entries, timeline):
         if scope_update:
             retain_prior_members(snapshot, prior)
             conflicts.clear()
+            raw_last = latest_scan[name]
             entry = {
-                **{key: entry[key] for key in (
+                **{key: raw_last[key] for key in (
                     "report_date", "launch", "group", "observed_at",
                 )},
                 **scope_update,
                 "last_scan": {
-                    key: entry[key] for key in (
+                    key: raw_last[key] for key in (
                         "slot", "observed_at", "page_timestamp",
                         "page_timestamp_display",
                         "row_date", "class_version", "version_key", "source",
                         "member_count", "tail_seen", "tail_evidence", "complete",
                         *RECONCILIATION_FIELDS,
-                    ) if key in entry
+                    ) if key in raw_last
                 },
             }
         entry["first_observed_at"] = first[name].isoformat()
