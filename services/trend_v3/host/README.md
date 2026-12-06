@@ -120,12 +120,19 @@ verified Herdr space, pinned SOP, idle original session, and dispatch and sync
 locks. It stops for protective markers, active processes, an unknown handoff,
 a running scheduled exit, an actionable plan or saved trading activity.
 
-The host opens and verifies the replacement before closing the old tab. It
-archives the old launch and dispatch marker, preserves delivery history under
-its original launch, and permits the new tab to submit its own board observation
-in the same hour. Only a verified empty prior-owner plan can be superseded.
-If the result is uncertain or the old tab cannot close, inspect the two tabs
-and the private launch receipts before taking further action.
+The host records its replacement intent before opening the new tab. The new
+session waits for the hourly observation command until ownership and delivery
+history have committed. If an older release lacks the ownership lock, the host
+verifies that its terminal and paper commands have stopped and audits the paper
+state again before transferring ownership. Only a verified empty prior-owner
+plan can be superseded.
+
+Immediately before closing, the host rechecks the old tab's single pane and
+owner and verifies that the replacement is still live. It calls Herdr's
+unconfirmed `tab.close` so Herdr can guard the last tab of a space. Herdr
+provides separate read and close operations, with no atomic compare-and-close
+RPC. If a close is uncertain, inspect the two tabs and the private launch
+receipts before acting.
 
 Prepare the schedule with
 `prepare.py RELEASE NEW_OUTPUT --with-lifecycle --with-schedule` after choosing

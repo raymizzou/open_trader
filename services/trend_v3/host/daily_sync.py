@@ -402,13 +402,19 @@ def current_delivery(history, revision):
     )
 
 
-def delivery_release(folder, entry, *, active_release):
-    if entry is None or entry["release"] == active_release:
+def delivery_release(folder, entry, *, active_release, active_launch=None):
+    if entry is None:
+        return active_release
+    same_release = entry["release"] == active_release
+    same_launch = (
+        active_launch is None or entry.get("launch", active_launch) == active_launch
+    )
+    if same_release and same_launch:
         return active_release
     if entry["status"] != "uploaded" or not target_matches(folder, entry):
         raise SyncDenied(
-            "interrupted older-release delivery requires active-release revision "
-            "or reconciliation"
+            "interrupted older-release or superseded-launch delivery requires "
+            "active-release revision or reconciliation"
         )
     return entry["release"]
 
@@ -478,6 +484,7 @@ class VersionedCopy:
         history,
         expected,
         invalidate_receipt,
+        allow_publish=True,
     ):
         self.source, self.dest = source, folder / entry["basename"]
         self.authorize, self.uploaded = authorize, uploaded
@@ -485,6 +492,7 @@ class VersionedCopy:
         self.invalidate_receipt = invalidate_receipt
         self.entry, self.remember = entry, remember
         self.stage, self.history = staging_path, history
+        self.allow_publish = allow_publish
 
     def clear_stage(self, fd):
         """Remove only the recorded private inode; never scan the shared folder."""
@@ -676,6 +684,19 @@ class VersionedCopy:
         body = read_file(self.source)
         if hashlib.sha256(body).hexdigest() != self.expected:
             raise ValueError("report changed after verification")
+        if self.allow_publish:
+            self.copy_current_delivery(body)
+        elif self.expected != self.entry["sha256"]:
+            raise SyncDenied("retained report delivery bytes changed")
+        if (
+            not target_matches(self.dest.parent, self.entry)
+            or read_file(self.source) != body
+            or not self.authorize()
+        ):
+            raise SyncDenied("host destination identity/bytes changed")
+        return self.expected
+
+    def copy_current_delivery(self, body):
         with directory(self.dest.parent) as fd, directory(self.stage.parent) as private:
             owner = os.fstat(private)
             if (
@@ -700,13 +721,6 @@ class VersionedCopy:
                     if self.entry["status"] != "reserved":
                         raise SyncDenied("published host file is missing") from None
                     self.publish(fd, private, body, refresh=False)
-        if (
-            not target_matches(self.dest.parent, self.entry)
-            or read_file(self.source) != body
-            or not self.authorize()
-        ):
-            raise SyncDenied("host destination identity/bytes changed")
-        return self.expected
 
     def upload(self, digest):
         return (
@@ -737,7 +751,9 @@ def receipt_destination(home, day, launch, receipt):
     history = delivery_history(home, day, launch, identity)
     revision = latest_revision_name(root, day)
     entry = current_delivery(history, revision)
-    expected_release = delivery_release(folder, entry, active_release=PIN)
+    expected_release = delivery_release(
+        folder, entry, active_release=PIN, active_launch=launch,
+    )
     _, digest, latest = latest_report(root, day, release=expected_release)
     if (
         receipt.get("day") != day
@@ -818,7 +834,9 @@ def sync_report(home, day, revision, proof, launch):
     try:
         selected = latest_revision_name(root, day)
         entry = current_delivery(history, selected)
-        expected_release = delivery_release(folder, entry, active_release=PIN)
+        expected_release = delivery_release(
+            folder, entry, active_release=PIN, active_launch=launch,
+        )
         _, digest, latest = latest_report(root, day, release=expected_release)
     except (OSError, ValueError, KeyError, TypeError):
         return pending

@@ -2,7 +2,9 @@
 
 import argparse
 import fcntl
+import math
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -304,6 +306,45 @@ PUBLIC_ERRORS = {
 }
 
 
+def valid_send_timestamp(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        if not math.isfinite(value):
+            return False
+        datetime.fromtimestamp(value, UTC)
+    except (OSError, OverflowError, ValueError):
+        return False
+    return True
+
+
+def valid_handoff_journal_entry(entry, binding, session, phase, notice_status):
+    if not isinstance(entry, dict):
+        return False
+    status = entry.get("status", "requested")
+    outcome = entry.get("request_outcome")
+    requested = entry.get("requested_at")
+    completed = entry.get("completed_at", requested)
+    digest = entry.get("message_sha256")
+    return (
+        all(entry.get(field) == value for field, value in binding.items())
+        and (entry.get("session"), entry.get("phase")) == (session, phase)
+        and status in ("requested", "displayed")
+        and (notice_status != "requested" or status == "requested")
+        and outcome in ("sent", "unknown")
+        and "blocked_reason" not in entry
+        and isinstance(digest, str)
+        and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+        and valid_send_timestamp(requested) and valid_send_timestamp(completed)
+        and completed >= requested
+        and all(
+            field not in entry or (type(entry[field]) is int and entry[field] >= 0)
+            for field in ("sent_attempts", "unsent_attempts")
+        )
+        and (outcome != "sent" or entry.get("sent_attempts", 1) >= 1)
+    )
+
+
 def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
     binding = handoff_identity(scope["date"], scope["launch"], info)
     path = home / ".config/trend-animals/daily-state" / (
@@ -335,18 +376,10 @@ def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
         raise ValueError("matching host planning notice is unavailable") from None
     if not isinstance(journal, dict):
         raise ValueError("matching host planning notice is unavailable")
-    if key in journal:
-        entry = journal[key]
-        if (
-            not isinstance(entry, dict)
-            or entry.get("status") == "blocked"
-            or entry.get("request_outcome") == "not_sent"
-            or any(entry.get(field) != value for field, value in binding.items())
-            or (entry.get("session"), entry.get("phase")) != (scope["id"], phase)
-            or notice["status"] == "requested"
-            and entry.get("status", "requested") != "requested"
-        ):
-            raise ValueError("matching host planning notice is unavailable")
+    if key in journal and not valid_handoff_journal_entry(
+        journal[key], binding, scope["id"], phase, notice["status"],
+    ):
+        raise ValueError("matching host planning notice is unavailable")
     return binding
 
 

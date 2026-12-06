@@ -325,13 +325,13 @@ def retry_policy(record, counts, now):
     return reason is None, reason
 
 
-def save_handoff_record(path, journal_path, journal, key, record):
+def save_handoff_record(path, journal_path, journal, key, record, *, notice=None):
     journal[key] = record
     # The journal commits first so a missing notice cannot replay a send.
     with directory(path.parent) as fd:
         atomic_json(journal_path, journal)
         os.fsync(fd)
-        atomic_json(path, record)
+        atomic_json(path, record if notice is None else notice)
         os.fsync(fd)
 
 
@@ -359,6 +359,25 @@ def alert_blocked(home, terminal, previous, now, save):
     outcome = send_native_notice(home, terminal, reminder)
     if outcome != "unknown":
         save(intent | {"alert_outcome": outcome})
+
+
+def save_displayed_handoff(path, journal_path, journal, key, notice, authorize):
+    if key not in journal:
+        atomic_json(path, notice)
+        return
+    with (path.parent / "hourly.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        saved = read_send_journal(journal_path)
+        entry = saved.get(key)
+        if not isinstance(entry, dict) or entry != journal[key] or not authorize():
+            return
+        recovered = {
+            field: value for field, value in entry.items()
+            if field not in (
+                "blocked_reason", "blocked_at", "alert_requested_at", "alert_outcome",
+            )
+        } | notice
+        save_handoff_record(path, journal_path, saved, key, recovered, notice=notice)
 
 
 def check_handoff(
@@ -396,8 +415,6 @@ def check_handoff(
                 "status": "pending", "phase": phase, "needs_notice": True,
             }
             atomic_json(path, previous)
-        elif previous.get("status") == "displayed":
-            return
 
         token = binding["token"]
         send_key = f"{token}:{phase}"
@@ -405,6 +422,16 @@ def check_handoff(
         checked_at = datetime.fromtimestamp(read_time(), UTC)
         session, info = original_owner(home, root, launch)
         if previous.get("session") not in (None, session):
+            return
+        scope = {"date": day, "id": session, "owner": launch["tab"]}
+        scope["prior_owners"] = tuple(
+            (item["tab"], item.get("session"))
+            for item in launch.get("prior_launches", ())
+        )
+        database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+        plan_conflict = handoff_plan_conflict(database, scope)
+        displayed = previous.get("status") == "displayed"
+        if displayed and plan_conflict is None:
             return
         saved_record = journal.get(send_key, {})
         recorded = verified_send(saved_record, binding, session, phase)
@@ -464,15 +491,8 @@ def check_handoff(
             ):
                 previous = previous | {"needs_notice": True}
                 atomic_json(path, previous)
-        scope = {"date": day, "id": session, "owner": launch["tab"]}
-        scope["prior_owners"] = tuple(
-            (item["tab"], item.get("session"))
-            for item in launch.get("prior_launches", ())
-        )
-        database = root / "reports/_evidence/.paper-entry/state.sqlite3"
-        plan_conflict = handoff_plan_conflict(database, scope)
         plan, created = (
-            (None, None) if plan_conflict == "corrupt_paper_plan"
+            (None, None) if plan_conflict is not None or displayed
             else handoff_plan(database, scope, verification)
         )
         if plan is not None and created is not None:
@@ -496,32 +516,27 @@ def check_handoff(
                 if display_from is not None else None
             )
             if at is not None and authorize():
-                no_request = (
-                    {"request_outcome": "not_sent"}
-                    if previous.get("status") == "blocked"
-                    and previous.get("request_outcome") == "not_sent"
-                    else {}
-                )
-                atomic_json(
-                    path,
-                    binding
-                    | no_request
-                    | {
-                        "status": "displayed",
-                        "phase": phase,
-                        "session": session,
-                        "plan": plan["id"],
-                        "displayed_at": at.isoformat(),
-                        "display_sha256": sha256(
-                            plan_display(plan).encode()
-                        ).hexdigest(),
-                    },
+                notice = binding | {
+                    "status": "displayed", "phase": phase, "session": session,
+                    "plan": plan["id"], "displayed_at": at.isoformat(),
+                    "display_sha256": sha256(plan_display(plan).encode()).hexdigest(),
+                }
+                outcome = previous.get("request_outcome")
+                if outcome == "not_sent" or previous.get("status") == "blocked":
+                    if outcome is not None:
+                        notice["request_outcome"] = outcome
+                save_displayed_handoff(
+                    path, journal_path, journal, send_key, notice, authorize,
                 )
                 return
         blocked = previous.get("status") == "blocked"
         outcome = previous.get("request_outcome")
         verified_previous = verified_send(previous, binding, session, phase)
-        if outcome == "unknown" or (outcome is not None and not verified_previous):
+        if (
+            outcome == "unknown"
+            or displayed and recorded.get("request_outcome") == "unknown"
+            or not displayed and outcome is not None and not verified_previous
+        ):
             return
         conflict = not blocked and plan_conflict is not None
         idle = info["status"]["state"] in ("idle", "done")
