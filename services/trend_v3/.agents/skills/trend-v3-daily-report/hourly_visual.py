@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from collection import (
     MEMBER_IDENTITY,
+    BoardBatch,
     applicable_class,
     archive_visual_observation,
     board_class_version,
@@ -43,6 +44,7 @@ from collection import (
     scan_matches_parent_scope,
     strength_value,
     valid_date,
+    valid_visual_slot,
     validate_visual_pool,
     visual_board_row,
     visual_candidate_strength,
@@ -265,7 +267,7 @@ def archived_board_context(args, observed):
     )
     return (
         [entry for entry in validated["board_observations"] if entry[1] <= observed],
-        [entry for entry in validated["member_observations"] if entry[1] < observed],
+        [entry for entry in validated["member_observations"] if entry[1] <= observed],
     )
 
 
@@ -310,6 +312,8 @@ def raw_publishable_classes(board, args, observed, page_day, today):
 def replay_board_watermarks(state, batch):
     batch_page = page_time(batch.board)
     if batch.roster is None:
+        if batch.present_roster is not None:
+            prune_board_watermarks(state, batch.present_roster - batch.conflicts)
         invalidate_partial_board_watermarks(
             state, batch.rows.values(), batch.conflicts,
             batch_page.isoformat(), batch_page.date().isoformat(),
@@ -325,36 +329,53 @@ def replay_board_watermarks(state, batch):
         scope = board_class_version(row, page), page, row_date
         previous = state["prior_classes"].get(name)
         if previous is not None:
-            if (
+            same_marker = (
                 row_date and row_date <= batch_page.date().isoformat()
                 and board_text(row.get("source")) and board_text(version)
                 and previous == class_marker(version, row_date)
-                and row.get("indicator", "green") == "green"
+            )
+            if not same_marker:
+                clear_watermark(state, name, "prior_classes")
+            elif (
+                row.get("indicator", "green") == "green"
                 and row.get("applicable") is True
             ):
                 record_class_version(state, name, previous, batch.at.isoformat())
-            else:
-                clear_watermark(state, name, "prior_classes")
         current = state["class_versions"].get(name)
         if current is not None and not marker_matches_scope(current, page, scope):
             clear_watermark(state, name, "class_versions")
 
 
-def recover_board_baseline(state, args, updated, observed, timeline):
+def formal_replay_batch(board, at, day):
+    page = page_time(board)
+    page_day = page.date().isoformat()
+    full_rows = full_board_rows(board)
+    roster = {row["name"] for row in full_rows} if full_rows else None
+    conflicts = duplicate_board_classes(board["rows"])
+    rows = {
+        row["name"]: row | {"applicable": (
+            page.date() == at.date() and row.get("indicator", "green") == "green"
+            and applicable_class(board, row, day, at)
+        )}
+        for row in board["rows"]
+        if visual_board_row(row, page_day) and row["name"] not in conflicts
+    }
+    return BoardBatch(at, board, roster, roster, conflicts, rows, {})
+
+
+def recover_board_baseline(state, args, observed, timeline):
     formal = max(
-        (board for board in daily_boards(
+        (board for board, _ in daily_boards(
             args.state_dir_fd, args.day, observed,
             launch=args.launch, launched_at=instant(args.launched_at),
-        ) if page_time(board) <= updated),
+        )),
         key=lambda board: (page_time(board), instant(board["observed_at"])),
         default=None,
     )
-    hourly_batches = [batch for batch in timeline if page_time(batch.board) <= updated]
+    hourly_batches = list(timeline)
     formal_at = instant(formal["observed_at"]) if formal is not None else None
     use_formal = formal_at is not None and (
-        not hourly_batches
-        or formal_at >= hourly_batches[-1].at
-        or formal_at <= hourly_batches[0].at
+        not hourly_batches or formal_at <= hourly_batches[0].at
     )
     if use_formal:
         baseline, baseline_at = formal, formal_at
@@ -392,6 +413,11 @@ def recover_board_baseline(state, args, updated, observed, timeline):
         prior_classes={}, prior_watermark_at={},
         completed={}, completed_dates={}, completed_at={},
     )
+    if formal_at is not None and not use_formal and all(
+        batch.at != formal_at for batch in hourly_batches
+    ):
+        hourly_batches.append(formal_replay_batch(formal, formal_at, args.day))
+        hourly_batches.sort(key=lambda batch: batch.at)
     for batch in hourly_batches:
         if batch.at > baseline_at:
             replay_board_watermarks(state, batch)
@@ -414,16 +440,26 @@ def board_observation(state, args, board, observed):
         page_update=update_status(board.get("page_indicator"), today),
     )
     previous_time = instant(state.get("page_timestamp"))
-    if previous_time is not None and updated < previous_time:
-        return empty | {"status": "older_version"}
     boards, archived_members = archived_board_context(args, observed)
     earlier_timeline = reconcile_board_batches([
         item for item in boards if item[1] < observed
     ])
+    archived_page = max(
+        (
+            page_time(batch.board) for batch in earlier_timeline
+            if batch.roster is not None
+        ),
+        default=None,
+    )
     if previous_time is None:
         previous_time = recover_board_baseline(
-            state, args, updated, observed, earlier_timeline,
+            state, args, observed, earlier_timeline,
         )
+    if (
+        (previous_time is not None and updated < previous_time)
+        or (archived_page is not None and updated < archived_page)
+    ):
+        return empty | {"status": "older_version"}
     first_baseline = previous_time is None
     invalidate_archived_watermarks(state, earlier_timeline, observed)
 
@@ -464,8 +500,11 @@ def board_observation(state, args, board, observed):
         row_date = valid_date(row.get("row_date"))
         update = update_status(row.get("indicator"), today)
         classes.append({"name": name, "update": update, "data_date": row_date})
-        version = row.get("version")
-        if not (board_text(version) and board_text(row.get("source"))):
+        verified_row = preview_batch.rows.get(name)
+        preview_verified = verified_row is not None
+        scope_row = verified_row if preview_verified else row
+        version = scope_row.get("version")
+        if not (board_text(version) and board_text(scope_row.get("source"))):
             version = None
         applicable = applicable_class(board, row, args.day, observed)
         marker = (
@@ -481,7 +520,6 @@ def board_observation(state, args, board, observed):
             completed, current, completed_dates.get(name), key, current, row_date,
         )
         archived_scope = None
-        preview_verified = name in preview_batch.rows
         if visual_board_row(row, page_day):
             archived = active_classes.get(name)
             if archived is not None:
@@ -636,13 +674,17 @@ def daily_boards(state_dir_fd, day, before, *, launch=None, launched_at=None):
                 )
             )
         ):
-            yield value
+            yield value, instant(completion.get("completed_at"))
 
 
 def comparison_proof_scope(proof, board, row_date, at, *, earlier=False):
     if any(
         (earlier or field in proof) and proof.get(field) != board[field]
         for field in ("launch", "report_date")
+    ):
+        return None
+    if (earlier or "slot" in proof) and not valid_visual_slot(
+        proof.get("slot"), board["report_date"], at,
     ):
         return None
     proof_row_date = proof.get("row_date")
@@ -750,7 +792,7 @@ def replay_comparison_receipt(by_time):
 def prior_members(args, name, candidate, observed):
     matching = []
     launched_at = instant(getattr(args, "launched_at", None))
-    for board in daily_boards(
+    for board, completed_at in daily_boards(
         args.state_dir_fd, args.day, observed,
         launch=args.launch, launched_at=launched_at,
     ):
@@ -784,7 +826,10 @@ def prior_members(args, name, candidate, observed):
             ):
                 continue
             at = instant(proof.get("observed_at"))
-            if at is None or not start <= at < min(end, observed):
+            if (
+                at is None or not start <= at < min(end, observed)
+                or (completed_at is not None and at > completed_at)
+            ):
                 continue
             scope = comparison_proof_scope(
                 proof, board, row_date, at, earlier=at < board_observed,

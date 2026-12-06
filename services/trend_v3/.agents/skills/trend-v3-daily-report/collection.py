@@ -2122,6 +2122,17 @@ def validate_member_parents(boards, scans):
             raise ValueError("member observation lacks verified parent board")
 
 
+def valid_visual_slot(slot_value, day, observed):
+    slot = visual_instant(slot_value)
+    start, end = visual_report_window(day)
+    return (
+        slot is not None and start <= slot < end
+        and not (slot.minute or slot.second or slot.microsecond)
+        and visual_report_day(slot) == day
+        and slot <= observed < slot + timedelta(hours=1)
+    )
+
+
 def validate_visual_pool(
     pool, day, launch, start, end, launched_at=None, *, require_bound_launch=False,
 ):
@@ -2160,13 +2171,7 @@ def validate_visual_pool(
                 displayed, entry["page_timestamp"],
             ) != page:
                 raise ValueError("inconsistent page_timestamp_display")
-            slot = visual_instant(entry.get("slot"))
-            if not (
-                slot and start <= slot < end
-                and not (slot.minute or slot.second or slot.microsecond)
-                and visual_report_day(slot) == day
-                and slot <= observed < slot + timedelta(hours=1)
-            ):
+            if not valid_visual_slot(entry.get("slot"), day, observed):
                 raise ValueError("visual observation is outside its slot")
             if launched_at and observed < launched_at:
                 raise ValueError("visual observation predates launch")
@@ -3048,7 +3053,8 @@ def export_visual_evidence(args):
             locked_file_dir(input_fd, lock_name) as lock_info,
             open_regular_file(input_fd, input_path.name) as (stream, info),
         ):
-            pool = json.loads(stream.read())
+            raw = read_visual_bytes(stream, info, private=True, max_bytes=None)
+            pool = json.loads(raw)
             validated = validate_visual_pool(
                 pool, args.day, args.launch, start, end, launched_at,
             )
@@ -3204,6 +3210,16 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
         or (cutoff is not None and not observed_by(observed_at, cutoff))
     ):
         return {"status": "workflow_failed", "reason": "observation_outside_launch"}
+    comparisons = proof.get("hourly_comparison_members")
+    if comparisons is not None:
+        if not isinstance(comparisons, list):
+            return {"status": "workflow_failed", "reason": "invalid_comparison_members"}
+        if cutoff is not None and any(
+            not observed_by(confirmation_time(item["observed_at"]), cutoff)
+            for item in comparisons
+            if isinstance(item, dict) and item.get("observed_at") is not None
+        ):
+            return {"status": "workflow_failed", "reason": "comparison_after_cutoff"}
     if proof.get("attempted") is not True:
         restriction = proof.get("restriction")
         if (
