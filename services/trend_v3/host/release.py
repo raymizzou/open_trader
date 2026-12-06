@@ -1,0 +1,1027 @@
+#!/usr/bin/env python3
+"""Operate a Trend V3 Mini release during an idle window."""
+
+import argparse
+import ast
+import fcntl
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shlex
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+from collections import Counter, defaultdict
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+TAIPEI = ZoneInfo("Asia/Taipei")
+SHA = r"[0-9a-f]{40}"
+SHA_WORD = rf"\b{SHA}\b"
+RELEASE_REF = rf"skill-releases/({SHA})\b"
+PRIVATE_REF = rf"private-entry-releases/({SHA})\b"
+PRIVATE_SOP = rf"(?:{PRIVATE_REF}|分组阅读器版本为\s*\x60?{SHA}\b)"
+CONFIG = Path(".config/trend-animals")
+SERVICE = Path("services/trend_v3")
+AGENTS = Path("Library/LaunchAgents")
+DAILY = "com.ray.trend507-daily"
+DAILY_PLIST = f"{DAILY}.plist"
+COMPETING_TRIGGERS = (
+    "RunAtLoad", "KeepAlive", "WatchPaths", "QueueDirectories", "StartOnMount",
+    "Sockets", "MachServices", "LaunchEvents",
+)
+SOP = "daily-report-sop.md"
+PIN_FILE = "daily_release.py"
+HOST_SOURCES = ("run-daily.py", "daily_sync.py", "daily_host.py", "daily_paper.py",
+                "daily_handoff.py")
+HOST_FILES = (
+    *HOST_SOURCES, "daily_lifecycle.py", "daily_support.py", PIN_FILE, SOP,
+)
+
+
+class ReleaseError(ValueError):
+    """The selected action cannot be verified or completed."""
+
+
+def command(*argv, check=True, **kwargs):
+    result = subprocess.run(argv, capture_output=True, text=True, **kwargs)
+    if check and result.returncode:
+        raise ReleaseError(f"{argv[0]} {argv[1]}: {result.stderr.strip()}")
+    return result
+
+
+def git(path, *argv):
+    return command(
+        "git", "-C", path, *argv, env=os.environ | {"GIT_OPTIONAL_LOCKS": "0"},
+    ).stdout.strip()
+
+
+def require_sha(sha):
+    if not isinstance(sha, str) or not re.fullmatch(SHA, sha):
+        raise ReleaseError("expected a 40-character lowercase release SHA")
+    return sha
+
+
+def installed_pin(config):
+    values = {}
+    wanted = {"PIN", "SERVICE_ROOT", "SPACE_ID"}
+    for node in ast.parse((config / PIN_FILE).read_text()).body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if not isinstance(target, ast.Name) or target.id not in wanted:
+                continue
+            name, value = target.id, node.value
+            if name in values:
+                raise ReleaseError(f"duplicate {name} in {PIN_FILE}")
+            if (name == "SERVICE_ROOT" and isinstance(value, ast.Call)
+                    and isinstance(value.func, ast.Name) and value.func.id == "Path"
+                    and len(value.args) == 1 and not value.keywords):
+                value = value.args[0]
+            values[name] = ast.literal_eval(value)
+    pin, root, space = (values[key] for key in ("PIN", "SERVICE_ROOT", "SPACE_ID"))
+    if not re.fullmatch(r"sp[0-9a-f]+", space):
+        raise ReleaseError("invalid SPACE_ID")
+    return require_sha(pin), Path(root), space
+
+
+def inspect_snapshot(path):
+    if not path.is_dir() or Path(git(path, "rev-parse", "--show-toplevel")) != path:
+        return {"head": None, "clean": False, "detached": False}
+    return {"head": git(path, "rev-parse", "HEAD"),
+            "clean": not git(path, "status", "--porcelain"),
+            "detached": git(path, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"}
+
+
+def verify_sop(text, sha, prior=None):
+    allowed = {sha} | set(re.findall(PRIVATE_REF, text))
+    if set(re.findall(RELEASE_REF, text)) != {sha}:
+        raise ReleaseError("SOP skill-releases bindings do not match the release")
+    if set(re.findall(SHA_WORD, text)) - allowed:
+        raise ReleaseError("SOP contains an unexpected SHA")
+    if prior and prior != sha and prior in re.sub(PRIVATE_SOP, "", text):
+        raise ReleaseError("SOP still contains the prior SHA")
+
+
+    shell = re.sub(r"\\\n", " ", text)
+    for kind, pattern in (
+        ("open_trader@", rf"open_trader@({SHA})\b"),
+        ("specified commit", rf"指定的完整提交为\s*`?({SHA})\b"),
+        ("git -C", r"\bgit\s+-C\b[^\n;]+"),
+    ):
+        if any(ref != sha for match in re.findall(pattern, shell)
+               for ref in re.findall(SHA_WORD, match)):
+            raise ReleaseError(f"SOP {kind} binding does not match the release")
+
+    value = r"""(?:"([^"\n]*)"|'([^'\n]*)'|([^\s"'`;]*))"""
+    assignments = re.findall(r"\breport_sha\s*=[^\S\n]*" + value, shell)
+    if any((double or single or bare) != sha for double, single, bare in assignments):
+        raise ReleaseError("SOP report_sha does not match the release")
+    allowed = {sha, "$report_sha", "${report_sha}"} if assignments else {sha}
+    for line in re.findall(r"\bpublish-report\b[^\n`;]*", shell):
+        option = r"\s--release(?=\s|=|$)"
+        args = re.findall(option + r"(?:\s+|=)" + value, line)
+        if len(args) != len(re.findall(option, line)) or any(
+            single != sha if single else (double or bare) not in allowed
+            for double, single, bare in args
+        ):
+            raise ReleaseError("SOP publish-report --release mismatch")
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def file_info(path):
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        return {"present": False}
+    data = path.read_bytes()
+    return {"present": True, "mode": f"{stat.S_IMODE(mode):04o}",
+            "size": len(data), "sha256": sha256(data)}
+
+
+def read_object(path):
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ReleaseError(f"{path.name}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ReleaseError(f"{path.name} must contain a JSON object")
+    return value
+
+
+def report_cutoff_day():
+    at = datetime.now(TAIPEI)
+    active_day = at.date() + timedelta(days=1) if at.hour >= 16 else at.date()
+    return (active_day - timedelta(days=1)).isoformat()
+
+
+def within_report_window(name, cutoff):
+    prefix = re.match(r"(\d{4}-\d{2}-\d{2})\.", name)
+    return prefix is None or prefix[1] >= cutoff
+
+
+def delivery_pending(entry):
+    status = entry["status"]
+    if status not in ("reserved", "pending", "uploaded"):
+        raise ReleaseError("delivery status is unknown")
+    return status in ("reserved", "pending")
+
+
+def host_lock_blocker(path):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    except FileNotFoundError:
+        return None
+    except BlockingIOError:
+        return "lock"
+    except OSError:
+        return "unknown"
+    return None
+
+
+def inflight(config):
+    specs = {
+        "deliveries": delivery_pending,
+        "host-status": lambda entry: entry["status"] == "pending",
+        "upload": lambda entry: entry.get("manual_delivery") == "pending",
+        "paper-handoff": lambda entry: (
+            entry["status"] == "pending" or entry.get("alert_outcome") == "pending"
+        ),
+        "companion": lambda entry: entry["status"] != "stopped",
+        "replace-intent": lambda entry: True,
+    }
+    state = config / "daily-state"
+    if not state.exists():
+        return []
+    blockers = []
+    cutoff = report_cutoff_day()
+    for path in sorted(state.iterdir()):
+        if path.name == "hourly.lock" or (
+            path.name.endswith((".sync.lock", ".host.lock"))
+            and within_report_window(path.name, cutoff)
+        ):
+            blocker = host_lock_blocker(path)
+            if blocker:
+                blockers.append({"file": path.name, "kind": blocker})
+            continue
+        kind = next((name for name in specs if path.name.endswith(f".{name}.json")),
+                    None)
+        if not kind:
+            continue
+        if kind not in {"companion", "replace-intent"} and not within_report_window(
+            path.name, cutoff
+        ):
+            continue
+        try:
+            value = read_object(path)
+            if kind in {"host-status", "paper-handoff", "companion"} and not isinstance(
+                value.get("status"), str
+            ):
+                raise ReleaseError(f"{kind} status must be a string")
+            entries = value["entries"] if kind == "deliveries" else [value]
+            if not isinstance(entries, list):
+                raise ReleaseError("delivery entries must be a list")
+            if any([specs[kind](entry) for entry in entries]):
+                blockers.append({"file": path.name, "kind": kind})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            blockers.append({"file": path.name, "kind": "unknown"})
+    return blockers
+
+
+def job_target():
+    return f"gui/{os.getuid()}/{DAILY}"
+
+
+def host_paths(home):
+    config = home / CONFIG
+    paths = {name: config / name for name in HOST_FILES}
+    for label in (DAILY, "com.ray.trend507-sync"):
+        name = f"{label}.plist"
+        paths[name] = home / AGENTS / name
+    return paths
+
+
+def status(home):
+    config = home / CONFIG
+    pin, root, space = installed_pin(config)
+    try:
+        verify_sop((config / SOP).read_text(), pin)
+        sop = {"sop_ok": True}
+    except (OSError, ValueError) as exc:
+        sop = {"sop_ok": False, "sop_error": str(exc)}
+    paths = host_paths(home)
+    launchd = {"available": bool(shutil.which("launchctl"))}
+    if launchd["available"]:
+        result = command("launchctl", "print", job_target(), check=False)
+        launchd.update(loaded=result.returncode == 0)
+    return {"pin": pin, "service_root": str(root), "space_id": space, **sop,
+            "snapshot": inspect_snapshot(config / "skill-releases" / pin),
+            "host_files": {name: file_info(path) for name, path in paths.items()},
+            "launchd": launchd, "blockers": inflight(config)}
+
+
+
+def require_snapshot(path, sha):
+    info = inspect_snapshot(path)
+    if info != {"head": sha, "clean": True, "detached": True}:
+        raise ReleaseError(f"expected a clean detached snapshot for {sha}: {info}")
+    return info
+
+
+def daily_plist(home):
+    return home / AGENTS / DAILY_PLIST
+
+
+def scheduled_python(config, plist, launcher_bytes=None):
+    argv = plist.get("ProgramArguments", [])
+    if not isinstance(argv, list) or any(not isinstance(v, str) for v in argv):
+        raise ReleaseError("invalid daily job ProgramArguments")
+    if len(argv) >= 2:
+        return (argv[0],)
+    if not argv or Path(argv[0]) != config / "run-daily.py":
+        raise ReleaseError("scheduled launcher is unavailable")
+    data = Path(argv[0]).read_bytes() if launcher_bytes is None else launcher_bytes
+    first = data.split(b"\n", 1)[0].decode()
+    if not first.startswith("#!"):
+        raise ReleaseError("scheduled launcher has no interpreter shebang")
+    interpreter = tuple(shlex.split(first[2:]))
+    if not interpreter:
+        raise ReleaseError("scheduled launcher has an empty interpreter shebang")
+    return interpreter
+
+
+def minimum_runtime(metadata):
+    project = tomllib.loads(metadata)["project"]
+    requirement = project["requires-python"]
+    minimum = re.fullmatch(r">=\s*(\d+)\.(\d+)(?:\.(\d+))?", requirement)
+    if not minimum or project.get("dependencies"):
+        raise ReleaseError("unsupported Python requirement or runtime dependencies")
+    return tuple(int(part or 0) for part in minimum.groups())
+
+
+def check_runtime(service, metadata, interpreters):
+    minimum = minimum_runtime(metadata)
+    source = service / "src" if service else None
+    script = "import json, sys; print(json.dumps(list(sys.version_info[:3])))"
+    if source:
+        script += (
+            "; import trend_v3; from pathlib import Path; "
+            "print(Path(trend_v3.__file__).resolve())"
+        )
+    env = os.environ | {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": str(source) if source else "",
+    }
+    reports = []
+    for interpreter in dict.fromkeys(interpreters):
+        version, _, module = command(
+            *interpreter, "-B", "-c", script, env=env, cwd=service,
+        ).stdout.strip().partition("\n")
+        version = json.loads(version)
+        wrong_source = source and not Path(module).is_relative_to(source)
+        if tuple(version) < minimum or wrong_source:
+            raise ReleaseError(f"runtime mismatch for {shlex.join(interpreter)}")
+        reports.append({"interpreter": list(interpreter), "version": version,
+                        "module": module or None})
+    if not reports:
+        raise ReleaseError("no scheduled or SOP Python interpreter was found")
+    return reports
+
+
+def runtime_inputs(home, sop, files=None):
+    interpreters = []
+    plist = daily_plist(home)
+    files = files or {}
+    plist_data = files.get(plist.name)
+    if plist_data is None and plist.exists():
+        plist_data = plist.read_bytes()
+    if plist_data is not None:
+        interpreters.append(scheduled_python(
+            home / CONFIG, plistlib.loads(plist_data), files.get("run-daily.py"),
+        ))
+    pattern = r'''(?m)^\s*trend_python\s*=\s*("[^"\n]+"|'[^'\n]+'|[^\s;]+)'''
+    for value in re.findall(pattern, sop):
+        interpreters.append(tuple(shlex.split(value)))
+    return interpreters
+
+
+def verify(home, sha=None, prior=None, check_launchd=False):
+    config = home / CONFIG
+    pin, root, space = installed_pin(config)
+    sha = pin if sha is None else require_sha(sha)
+    if prior is not None:
+        require_sha(prior)
+    snapshot = config / "skill-releases" / sha
+    service = snapshot / SERVICE
+    info = require_snapshot(snapshot, sha)
+    if pin != sha or root != service:
+        raise ReleaseError("installed PIN or SERVICE_ROOT does not match the release")
+    sop = (config / SOP).read_text()
+    verify_sop(sop, sha, prior)
+    report = {"pin": pin, "service_root": str(root), "space_id": space,
+              "snapshot": info, "sop_ok": True, "interpreters": check_runtime(
+                service, (service / "pyproject.toml").read_text(),
+                runtime_inputs(home, sop),
+            )}
+    if check_launchd:
+        report["launchd"] = verify_launchd(home, strict=True)
+    return report
+
+
+
+
+def atomic_write(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def new_directory(parent, name):
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    number = 0
+    while True:
+        path = parent / (f"{name}-{number}" if number else name)
+        try:
+            path.mkdir(mode=0o700)
+            return path
+        except FileExistsError:
+            number += 1
+
+
+def backup_release(home, files, prior, sha):
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    backup = new_directory(home / CONFIG / "release-backups", f"pre-{sha[:12]}-{stamp}")
+    changed, unchanged = {}, {}
+    for name, path in host_paths(home).items():
+        info = file_info(path)
+        if name not in files:
+            unchanged[name] = info
+            continue
+        changed[name] = info
+        if info["present"]:
+            permissions = 0o700 if name == "run-daily.py" else 0o600
+            atomic_write(backup / name, path.read_bytes(), permissions)
+            if file_info(backup / name)["sha256"] != info["sha256"]:
+                raise ReleaseError(f"backup SHA-256 mismatch for {name}")
+    manifest = {"prior_pin": prior, "target_pin": sha, "prior_changed_files": changed,
+                "unchanged_baseline": unchanged, "launchd_reloaded": False}
+    atomic_write(backup / "backup-manifest.json", json.dumps(manifest).encode())
+    return backup, manifest
+
+
+
+def calendar_entries(plist):
+    calendar = plist.get("StartCalendarInterval", [])
+    return [calendar] if isinstance(calendar, dict) else calendar
+
+
+def calendar_counts(entries):
+    return Counter(tuple(sorted(entry.items())) for entry in entries)
+
+
+def require_hourly_schedule(plist):
+    if any(plist.get(trigger) for trigger in COMPETING_TRIGGERS):
+        raise ReleaseError("daily launchd plist has a competing trigger")
+    if calendar_entries(plist) != [{"Minute": 0}] or "StartInterval" in plist:
+        raise ReleaseError("daily launchd plist must use only the minute-00 calendar")
+
+
+def verify_launchd(home, *, strict):
+    path = daily_plist(home)
+    command("plutil", "-lint", path)
+    plist = plistlib.loads(path.read_bytes())
+    expected_argv = plist.get("ProgramArguments", [])
+    launcher = str(home / CONFIG / "run-daily.py")
+    expected_calendar = calendar_entries(plist)
+    expected_interval = plist.get("StartInterval")
+    if (plist.get("Label") != DAILY or not expected_argv
+            or expected_argv[-1] != launcher
+            or plist.get("EnvironmentVariables", {}).get("TZ") != "Asia/Taipei"):
+        raise ReleaseError("daily launchd plist identity, launcher argv or TZ mismatch")
+    if strict:
+        require_hourly_schedule(plist)
+
+    output = command("launchctl", "print", job_target()).stdout
+    if strict:
+        properties = re.findall(r"(?m)^\s*properties\s*=\s*(.+)$", output)
+        streams = re.findall(r"(?m)^\s*stream\s*=\s*(\S+)\s*$", output)
+        competing_property = r"\b(?:keepalive|runatload)\b"
+        if (
+            any(re.search(competing_property, line, re.I) for line in properties)
+            or re.search(r"(?m)^\s*keepalive\s*=\s*1\s*$", output)
+            or any(stream != "com.apple.launchd.calendarinterval" for stream in streams)
+            or re.search(r"(?m)^\s*(?:sockets|endpoints)\s*=\s*\{", output)
+        ):
+            raise ReleaseError("loaded daily launchd job has a competing trigger")
+    argv = re.search(r"(?m)^\s*arguments = \{\n([^}]+)\}", output)
+    env = re.search(r"(?m)^\s*environment = \{\n([^}]+)\}", output)
+    calendar = [
+        {key: int(value) for key, value in re.findall(r'"(\w+)"\s*=>\s*(\d+)', entry)}
+        for entry in re.findall(
+            r"stream = com\.apple\.launchd\.calendarinterval\s+"
+            r"(?:[^\n]+\n\s*)*?descriptor = \{([^}]+)\}", output,
+        )
+    ]
+    intervals = re.findall(r"(?m)^\s*run interval = (\d+)(?: seconds)?\s*$", output)
+    argv_lines = argv[1].strip().splitlines() if argv else []
+    loaded_argv = [line.strip() for line in argv_lines]
+    tz = env and re.search(r"(?m)^\s*TZ\s*=>\s*Asia/Taipei\s*$", env[1])
+    required_intervals = [] if expected_interval is None else [str(expected_interval)]
+    if (not output.startswith(f"{job_target()} = {{") or loaded_argv != expected_argv
+            or not tz or calendar_counts(calendar) != calendar_counts(expected_calendar)
+            or intervals != required_intervals):
+        raise ReleaseError("loaded daily launchd job differs from its plist")
+    return {"loaded": True, "job": job_target()}
+
+
+def bootout():
+    result = command("launchctl", "bootout", job_target(), check=False)
+    if result.returncode:
+        loaded = command("launchctl", "print", job_target(), check=False)
+        if loaded.returncode != 113 and "Could not find service" not in loaded.stderr:
+            raise ReleaseError(f"launchctl bootout: {result.stderr.strip()}")
+
+
+def bootstrap(home):
+    command("launchctl", "bootstrap", f"gui/{os.getuid()}", daily_plist(home))
+
+
+def prepare_files(home, snapshot, stage, args):
+    flags = [f"--{name}" for name in ("with-lifecycle", "with-schedule")
+             if getattr(args, name.replace("-", "_"))]
+    command(
+        sys.executable, "-B", snapshot / SERVICE / "host/prepare.py", snapshot, stage,
+        *flags, env=os.environ | {"HOME": str(home), "GIT_OPTIONAL_LOCKS": "0"},
+    )
+    if args.with_schedule:
+        command("plutil", "-lint", stage / daily_plist(home).name)
+    return {path.name: path.read_bytes() for path in stage.iterdir()}
+
+
+@contextmanager
+def mutation_lock(config):
+    path = config / ".release.lock"
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ReleaseError("release mutation lock is held") from exc
+        yield
+
+
+def mutate(home, apply, action, *args):
+    config = home / CONFIG
+    blockers = inflight(config)
+    if blockers:
+        return {"error": "in-flight work must settle", "blockers": blockers}
+    if not apply:
+        return action(home, *args)
+    with mutation_lock(config):
+        blockers = inflight(config)
+        if blockers:
+            return {"error": "in-flight work must settle", "blockers": blockers}
+        return action(home, *args)
+
+
+def switch(home, repo, args):
+    config = home / CONFIG
+    sha = require_sha(args.sha)
+    if args.reload_launchd and not args.with_schedule:
+        require_hourly_schedule(plistlib.loads(daily_plist(home).read_bytes()))
+    snapshot = config / "skill-releases" / sha
+    service = snapshot / SERVICE
+    prior, _, space = installed_pin(config)
+    current_sop = (config / SOP).read_text()
+    sop = re.sub(
+        rf"{PRIVATE_SOP}|{SHA_WORD}", lambda m: sha if m[0] == prior else m[0],
+        current_sop,
+    )
+    if re.findall(PRIVATE_REF, sop) != re.findall(PRIVATE_REF, current_sop):
+        raise ReleaseError("SOP private reader bindings changed")
+    verify_sop(sop, sha, prior)
+    files = {
+        PIN_FILE: (
+            "from pathlib import Path\n"
+            f"PIN = {sha!r}\nSERVICE_ROOT = Path({str(service)!r})\n"
+            f"SPACE_ID = {space!r}\n"
+        ).encode(),
+        SOP: sop.encode(),
+    }
+    checkout = None
+    if not snapshot.exists():
+        if args.skip_checkout:
+            raise ReleaseError("--skip-checkout requires an existing target snapshot")
+        if git(repo, "rev-parse", "--verify", f"{sha}^{{commit}}") != sha:
+            raise ReleaseError("target SHA does not name a commit")
+        checkout = ["git", "-C", str(repo), "worktree", "add", "--detach",
+                    str(snapshot), sha]
+    if checkout and args.apply:
+        command(*checkout)
+    prepare = args.sync_host or args.with_lifecycle or args.with_schedule
+    planned_files = set(files)
+    if prepare:
+        planned_files.update(HOST_SOURCES)
+    if args.with_lifecycle:
+        planned_files.add("daily_lifecycle.py")
+    if args.with_schedule:
+        planned_files.add(daily_plist(home).name)
+    if snapshot.exists():
+        require_snapshot(snapshot, sha)
+        if prepare and args.apply:
+            parent = config / "release-staging"
+            parent.mkdir(mode=0o700, exist_ok=True)
+            stage = parent / f"{sha}-{datetime.now():%Y%m%d%H%M%S%f}"
+            files.update(prepare_files(home, snapshot, stage, args))
+        elif prepare:
+            with tempfile.TemporaryDirectory(dir="/tmp") as trial:
+                files.update(prepare_files(home, snapshot, Path(trial) / "files", args))
+        runtime = check_runtime(
+            service, (service / "pyproject.toml").read_text(),
+            runtime_inputs(home, sop, files),
+        )
+    else:
+        metadata = git(repo, "show", f"{sha}:{SERVICE}/pyproject.toml")
+        runtime = {"import_probe": "checkout pending", "interpreters": check_runtime(
+            None, metadata, runtime_inputs(home, sop),
+        )}
+    plan = {"dry_run": not args.apply, "target_pin": sha, "prior_pin": prior,
+            "checkout": checkout, "runtime": runtime, "files": sorted(planned_files),
+            "reload_launchd": args.reload_launchd}
+    if not args.apply:
+        return plan
+    backup, manifest = backup_release(home, files, prior, sha)
+    paths = host_paths(home)
+    try:
+        if args.reload_launchd:
+            # Rollback must reload even if this switch stops during launchd work.
+            manifest["launchd_reloaded"] = True
+            atomic_write(backup / "backup-manifest.json", json.dumps(manifest).encode())
+            bootout()
+        for name in (*sorted(files.keys() - {PIN_FILE}), PIN_FILE):
+            mode = 0o700 if name == "run-daily.py" else 0o600
+            atomic_write(paths[name], files[name], mode)
+        if args.reload_launchd:
+            bootstrap(home)
+        plan["verification"] = verify(home, sha, prior, args.reload_launchd)
+    except (OSError, ValueError) as exc:
+        plan["error"] = str(exc)
+    return plan | {"backup_dir": str(backup)}
+
+
+
+def latest_backup(home):
+    root = home / CONFIG / "release-backups"
+    candidates = [path for path in root.iterdir()
+                  if path.is_dir() and (path / "backup-manifest.json").is_file()]
+    if not candidates:
+        raise ReleaseError("no release backup manifest was found")
+    return max(candidates, key=lambda path: (path.stat().st_mtime_ns, path.name))
+
+
+def rollback(home, args):
+    paths = host_paths(home)
+    backup = args.backup.resolve() if args.backup else latest_backup(home)
+    manifest = read_object(backup / "backup-manifest.json")
+    prior = require_sha(manifest["prior_pin"])
+    target = require_sha(manifest["target_pin"])
+    try:
+        active, _, _ = installed_pin(home / CONFIG)
+    except FileNotFoundError as exc:
+        raise ReleaseError(f"{PIN_FILE} is missing during rollback") from exc
+    if active not in {prior, target}:
+        raise ReleaseError("installed PIN does not match either release in the backup")
+    for name, baseline in manifest.get("unchanged_baseline", {}).items():
+        if name in paths and file_info(paths[name]) != baseline:
+            raise ReleaseError(f"installed {name} differs from the backup baseline")
+    changed = manifest["prior_changed_files"]
+    allowed = {*HOST_SOURCES, "daily_lifecycle.py", SOP, PIN_FILE, DAILY_PLIST}
+    if not {PIN_FILE, SOP} <= changed.keys() <= allowed:
+        raise ReleaseError("backup manifest contains invalid restore paths")
+    restore, remove = {}, []
+    for name, info in changed.items():
+        if info["present"] is False:
+            remove.append(name)
+        elif info["present"] is True:
+            data = (backup / name).read_bytes()
+            if sha256(data) != info["sha256"]:
+                raise ReleaseError(f"backup SHA-256 mismatch for {name}")
+            mode = int(info["mode"], 8)
+            if not 0 <= mode <= 0o777:
+                raise ReleaseError(f"invalid backup mode for {name}")
+            restore[name] = (data, mode)
+        else:
+            raise ReleaseError(f"invalid backup entry for {name}")
+    reload_job = (args.reload_launchd or DAILY_PLIST in changed
+                  or bool(manifest.get("launchd_reloaded")))
+    snapshot = home / CONFIG / "skill-releases" / prior
+    require_snapshot(snapshot, prior)
+    service = snapshot / SERVICE
+    if not {PIN_FILE, SOP} <= restore.keys():
+        raise ReleaseError("backup is missing the original pin or SOP")
+    files = {name: data for name, (data, _) in restore.items()}
+    sop = files[SOP].decode()
+    verify_sop(sop, prior)
+    check_runtime(service, (service / "pyproject.toml").read_text(),
+                  runtime_inputs(home, sop, files))
+    plan = {"dry_run": not args.apply, "backup_dir": str(backup), "prior_pin": prior,
+            "restore": sorted(restore), "remove": sorted(remove),
+            "reload_launchd": reload_job}
+    if not args.apply:
+        return plan
+    try:
+        if reload_job:
+            bootout()
+        for name in remove:
+            paths[name].unlink(missing_ok=True)
+        for name in (*sorted(restore.keys() - {PIN_FILE}), PIN_FILE):
+            atomic_write(paths[name], *restore[name])
+        if reload_job:
+            bootstrap(home)
+        for name, info in changed.items():
+            if file_info(paths[name]) != info:
+                raise ReleaseError(f"restored file does not match its manifest: {name}")
+        verification = verify(home, prior)
+        if reload_job:
+            verification["launchd"] = verify_launchd(home, strict=False)
+        return plan | {"verification": verification}
+    except (OSError, ValueError) as exc:
+        return plan | {"error": str(exc)}
+
+
+
+def launch_shas(path, record):
+    argv = record.get("argv")
+    refs = re.findall(RELEASE_REF, " ".join(argv)) if isinstance(argv, list) else []
+    if not refs:
+        raise ReleaseError(f"{path.name} has no verified launch release")
+    return refs
+
+
+def companion_launch_shas(path, launch, state_files):
+    day = path.name.removesuffix(".companion.json")
+    shas = set()
+    for receipt in state_files:
+        if (receipt.name != f"{day}.launch.json"
+                and not receipt.name.startswith(f"{day}.launch.replaced-")):
+            continue
+        try:
+            record = read_object(receipt)
+            if launch and record.get("launch") == launch:
+                shas.update(launch_shas(receipt, record))
+        except (ValueError, TypeError):
+            # An unrelated receipt need not resolve the companion's launch.
+            continue
+    if not shas:
+        raise ReleaseError(f"{path.name}: active companion release is unknown")
+    return shas
+
+
+def state_references(state):
+    if not state.exists():
+        return
+    state_files = sorted(p for p in state.iterdir() if p.suffix == ".json")
+    cutoff = report_cutoff_day()
+    windowed = (".launch.json", ".deliveries.json", ".paper-handoff.json")
+    for path in state_files:
+        name = path.name
+        if ".launch.replaced-" in name:
+            continue  # Archived receipts matter only for a named active companion.
+        if name.endswith(windowed) and not within_report_window(name, cutoff):
+            continue
+        record = read_object(path)
+        if name.endswith(".launch.json"):
+            yield from ((sha, "daily launch") for sha in launch_shas(path, record))
+        elif name.endswith(".deliveries.json"):
+            for entry in record["entries"]:
+                yield entry["release"], "daily delivery"
+        elif name.endswith(".paper-handoff.json"):
+            yield record["release"], "paper handoff"
+        elif name.endswith(".companion.json") and record["status"] != "stopped":
+            shas = companion_launch_shas(path, record.get("launch"), state_files)
+            yield from ((sha, "active companion") for sha in sorted(shas))
+
+
+def frozen_references(evidence, day, revision, reason, *, optional=False):
+    if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)
+            and re.fullmatch(r"v\d{2,}", revision)):
+        raise ReleaseError("invalid frozen report day or revision")
+    root = evidence / day / revision
+    sources, disciplines = set(), set()
+    found = False
+    for name in ("selection-evidence.json", "report-verification.json"):
+        path = root / name
+        if path.exists():
+            found = True
+            record = read_object(path)
+            source = record.get("source", {}).get("commit")
+            if source is not None:
+                sources.add(require_sha(source))
+            discipline = record.get("held_exit_kelly", {}).get("discipline", {})
+            if "release" in discipline:
+                disciplines.add(require_sha(discipline["release"]))
+    if len(sources) != 1 and (found or not optional):
+        raise ReleaseError(f"opening source.commit is unknown for {day}/{revision}")
+    yield from ((sha, reason) for sha in sources)
+    yield from ((sha, "frozen held-exit discipline") for sha in disciplines)
+
+
+def close_origin_refs(line):
+    if line.get("action") != "exit-long" and "origin" not in line:
+        return
+    try:
+        origin = line["origin"]
+        if not isinstance(origin, dict):
+            raise ValueError("origin must be an object")
+        day, revision = round_scope(origin["report"])
+        discipline = require_sha(origin["discipline"]["release"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ReleaseError(f"pending paper close origin is invalid: {exc}") from exc
+    yield day, revision, "pending paper close opening report"
+    yield discipline, None, "pending paper close discipline"
+
+
+def paper_report_refs(db, tables):
+    positions = {}
+    if "position_history" in tables:
+        positions.update(db.execute(
+            "SELECT identity, body FROM position_history ORDER BY as_of"
+        ))
+    if "positions" in tables:
+        positions.update(db.execute("SELECT identity, body FROM positions"))
+    unresolved = {}
+    for identity, body in positions.items():
+        row = json.loads(body)
+        if row["quantity"] is None:
+            raise ReleaseError("paper position quantity is unknown")
+        if Decimal(str(row["quantity"])) == 0:
+            continue
+        if "report_day" in row or "date" in row:
+            yield (row.get("report_day") or row["date"],
+                   row.get("revision") or row["report_version"], "open paper position")
+        else:
+            unresolved[identity] = row
+    if "current_plan" in tables:
+        for body, day in db.execute(
+            "SELECT plans.body, current_plan.report_day FROM current_plan "
+            "LEFT JOIN plans ON plans.id=current_plan.id "
+            "AND plans.report_day=current_plan.report_day"
+        ):
+            plan = json.loads(body)
+            yield day, plan["report_version"], "current paper plan"
+            for line in plan["lines"]:
+                yield from close_origin_refs(line)
+    resolved = set()
+    if "attempts" in tables:
+        for token, item, state, filled, body, day in db.execute(
+            "SELECT attempts.token, item, state, filled, body, report_day "
+            "FROM attempts LEFT JOIN plans ON plans.id=attempts.plan"
+        ):
+            check_close = state not in {"rejected", "cancelled"}
+            if not check_close and not (filled and unresolved):
+                continue
+            plan = json.loads(body)
+            matches = [line for line in plan["lines"] if line["item"] == item]
+            if len(matches) != 1:
+                raise ReleaseError("paper attempt plan line is missing or ambiguous")
+            (line,) = matches
+            if check_close:
+                yield from close_origin_refs(line)
+                if state != "filled":
+                    yield day, plan["report_version"], "pending paper attempt"
+            if filled and unresolved:
+                identity = sha256(json.dumps([
+                    line[field] for field in (
+                        "account_identity", "code", "market", "product", "currency",
+                        "multiplier",
+                    )
+                ], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+                flat = unresolved.get(identity, {}).get("flat_attempts", {})
+                if identity in unresolved and filled > flat.get(token, 0):
+                    resolved.add(identity)
+                    yield day, plan["report_version"], "open paper position"
+    if "danger_authorizations" in tables and db.execute(
+        "SELECT 1 FROM danger_authorizations AS d LEFT JOIN attempts AS a "
+        "ON d.token=a.token WHERE a.token IS NULL LIMIT 1"
+    ).fetchone():
+        raise ReleaseError("paper danger authorization has no associated attempt")
+    if unresolved.keys() - resolved:
+        raise ReleaseError("opening report for a paper position is unknown")
+
+
+def database_refs(path, kind, evidence, *, config=None):
+    if not path.exists():
+        if kind == "manual" and (
+            os.path.lexists(path.with_name(".initialized"))
+            or (config is not None
+                and any(config.glob("daily-state/manual-display/latest-*.json")))
+        ):
+            raise ReleaseError("previously initialized manual paper ledger is missing")
+        return
+    uri = f"{path.as_uri()}?mode=ro"
+    with path.open("rb") as header:
+        is_wal = header.read(20)[18:20] == b"\x02\x02"
+    if is_wal and not path.with_name(f"{path.name}-shm").exists():
+        if path.with_name(f"{path.name}-wal").exists():
+            raise ReleaseError("WAL ledger has no shared state for a read-only query")
+        uri += "&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+        tables = {name for (name,) in db.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table'"
+        )}
+        if kind == "paper":
+            reports = list(paper_report_refs(db, tables))
+            refs = []
+        elif kind == "kelly":
+            reports = [
+                (*round_scope(ref), "Kelly round opening report")
+                for (ref,) in db.execute("SELECT report_ref FROM rounds")
+            ]
+            refs = []
+            if "held_exit_rounds" in tables:
+                query = "SELECT discipline_release FROM held_exit_rounds"
+                refs = list(db.execute(query))
+        else:
+            reports = [(day, rev, "manual paper delivery") for day, rev in db.execute(
+                "SELECT report_day, revision FROM deliveries"
+            )]
+            refs = []
+    yield from ((sha, "Kelly held-exit discipline") for (sha,) in refs)
+    for day, revision, reason in reports:
+        if revision is None and kind == "paper":
+            yield day, reason
+        else:
+            yield from frozen_references(evidence, day, revision, reason,
+                                         optional=kind == "manual")
+
+
+def round_scope(ref):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}/v\d{2,}/[0-9a-f]{64}", ref):
+        raise ReleaseError("Kelly round report_ref is invalid")
+    return ref.split("/")[:2]
+
+
+def prune(home, repo, keep):
+    if keep < 1:
+        raise ReleaseError("--keep must be at least 1")
+    config = home / CONFIG
+    releases = config / "skill-releases"
+    snapshots = sorted(
+        (path for path in releases.iterdir()
+         if path.is_dir() and not path.is_symlink() and re.fullmatch(SHA, path.name)),
+        key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True,
+    )
+    protected = defaultdict(set)
+    pin, _, _ = installed_pin(config)
+    protected[pin].add("active pin")
+    for sha in re.findall(RELEASE_REF, (config / SOP).read_text()):
+        protected[sha].add("scheduled SOP")
+    prior_snapshots = [path for path in snapshots if path.name != pin]
+    for path in prior_snapshots[:keep - 1]:
+        protected[path.name].add("recent snapshot")
+    data = home / ".local/share/trend-animals"
+    evidence = data / "reports/_evidence"
+    unknown = []
+    for label, references in (
+        ("daily-state", state_references(config / "daily-state")),
+        ("state.sqlite3",
+         database_refs(evidence / ".paper-entry/state.sqlite3", "paper", evidence)),
+        ("paper-kelly.sqlite",
+         database_refs(data / "kelly-paper/paper-kelly.sqlite", "kelly", evidence)),
+        ("trades.sqlite3",
+         database_refs(data / "manual-paper/trades.sqlite3", "manual", evidence,
+                       config=config)),
+    ):
+        try:
+            for sha, reason in references:
+                protected[require_sha(sha)].add(reason)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError,
+                sqlite3.Error, InvalidOperation) as exc:
+            unknown.append(f"{label}: {exc}")
+    eligible = [] if unknown else [p for p in snapshots if p.name not in protected]
+    result = {"error": "unknown release references prevent pruning"} if unknown else {}
+    return result | {
+        "kept_shas": [path.name for path in snapshots if path.name in protected],
+        "protected_reasons": {sha: sorted(why) for sha, why in protected.items()},
+        "unknown_references": unknown,
+        "eligible_shas": [path.name for path in eligible],
+        "suggested_commands": [
+            shlex.join(["git", "-C", str(repo), "worktree", "remove", str(path)])
+            for path in eligible
+        ],
+    }
+
+
+class ReleaseParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ReleaseError(message)
+
+
+def main(argv=None):
+    parser = ReleaseParser(description=__doc__)
+    parser.add_argument("--home", type=Path, default=Path.home())
+    repo_default = Path("/Users/ray/projects/open_trader")
+    parser.add_argument("--repo", type=Path, default=repo_default)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status")
+    verify_args = commands.add_parser("verify")
+    verify_args.add_argument("--sha")
+    verify_args.add_argument("--prior-sha")
+    switch_args = commands.add_parser("switch")
+    switch_args.add_argument("sha")
+    switch_args.add_argument("--apply", action="store_true")
+    verify_args.add_argument("--check-launchd", action="store_true")
+    for flag in ("sync-host", "with-lifecycle", "with-schedule", "reload-launchd",
+                 "skip-checkout"):
+        switch_args.add_argument(f"--{flag}", action="store_true")
+    rollback_args = commands.add_parser("rollback")
+    rollback_args.add_argument("backup", type=Path, nargs="?")
+    rollback_args.add_argument("--apply", action="store_true")
+    rollback_args.add_argument("--reload-launchd", action="store_true")
+    prune_args = commands.add_parser("prune")
+    prune_args.add_argument("--keep", type=int, default=3)
+    try:
+        args = parser.parse_args(argv)
+        home = args.home.resolve()
+        if args.command == "status":
+            report = status(home)
+        elif args.command == "verify":
+            report = verify(home, args.sha, args.prior_sha, args.check_launchd)
+        elif args.command == "switch":
+            report = mutate(home, args.apply, switch, args.repo.resolve(), args)
+        elif args.command == "rollback":
+            report = mutate(home, args.apply, rollback, args)
+        else:
+            report = prune(home, args.repo.resolve(), args.keep)
+        result = int("error" in report)
+    except (OSError, ValueError, SyntaxError, KeyError, TypeError,
+            AttributeError) as exc:
+        report, result = {"error": str(exc)}, 1
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return result
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

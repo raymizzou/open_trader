@@ -110,6 +110,34 @@ covers the host verifier, version publication, same-path refresh, foreign-file r
 source/display binding and previous-day continuation. Actual installation,
 iCloud upload and broker acceptance require their own authorized verification.
 
+## Mini release CLI
+
+From a verified checkout, use Python 3.12 and run these commands during the
+Mini idle window. First confirm exact main CI and deployment authorization in
+the [Mini release rules](../AGENTS.md#deployment-on-mini).
+
+```sh
+python3.12 services/trend_v3/host/release.py status
+python3.12 services/trend_v3/host/release.py switch <SHA>
+python3.12 services/trend_v3/host/release.py switch <SHA> --apply
+python3.12 services/trend_v3/host/release.py verify --sha <SHA> --prior-sha <PRIOR_SHA>
+```
+
+Use `--sync-host` when updating the installed launch and sync helpers. Add
+`--with-lifecycle` for the audited lifecycle patch. For a changed schedule, add
+`--with-schedule --reload-launchd` to both switch commands and
+`--check-launchd` to verification. Use `--skip-checkout` to require an existing
+snapshot. Global `--home` and `--repo` overrides go before the subcommand.
+
+Keep the reported `backup_dir`. Preview a rollback with `rollback <BACKUP_DIR>`
+and add `--apply` once authorized. Omit the directory to select the latest
+backup manifest. The rollback validates saved file digests, restores the prior
+files and modes, and checks any reloaded schedule against the restored plist.
+
+`prune --keep 3` reports protected snapshots and suggests Git commands for
+eligible snapshots. Unreadable state or an unresolved opening report leaves
+the command list empty.
+
 ## Hourly original-tab schedule
 
 On the host, run the installed `~/.config/trend-animals/run-daily.py --replace-tab`
