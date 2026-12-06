@@ -45,7 +45,6 @@ from collection import (
     open_nofollow_dir,
     open_regular_file,
     page_time,
-    parent_row_eligible,
     partition_member_scans,
     read_formal_board_receipts,
     read_nofollow_bytes,
@@ -60,8 +59,8 @@ from collection import (
     strength_value,
     valid_date,
     validate_visual_pool,
-    verified_member_parent_index,
     verified_members_with_conflicts,
+    verified_timeline_parent_index,
     visual_board_row,
     visual_candidate_strength,
     visual_instant,
@@ -265,7 +264,7 @@ def archived_board_context(args, observed):
     )
     return boards, merge_member_observations(
         members, formal_comparison_member_entries(
-            receipts, observed, launched_at, parent_boards=boards,
+            receipts, observed, launched_at, timeline=reconcile_board_batches(boards),
             hourly_members=members,
         ),
     )
@@ -649,10 +648,7 @@ def verified_comparison_parent(name, at, proof, scope, parents, timeline):
     if "slot" in proof:
         scan["slot"] = proof["slot"]
     parent = effective_parent_at(timeline, name, at)
-    if not (
-        parent[0] == "present" and parent_row_eligible(parent[1])
-        and formal_comparison_live(scan, parent)
-    ):
+    if not formal_comparison_live(scan, parent):
         return False
     if has_verified_member_parent(parents, scan, at):
         return True
@@ -666,34 +662,9 @@ def verified_comparison_parent(name, at, proof, scope, parents, timeline):
     )
 
 
-def prior_members(args, name, candidate, observed):
-    matching = []
-    launched_at = instant(getattr(args, "launched_at", None))
-    receipts = list(daily_formal_receipts(
-        args.state_dir_fd, args.day, launch=args.launch, launched_at=launched_at,
-    ))
-    if not receipts:
-        return {}, {}, False
-    formal_boards = [
-        entry for receipt in receipts if receipt.observed < observed
-        for entry in formal_board_observations(receipt, cutoff=observed)
-    ]
-    receipts_by_day = {}
-    for receipt in receipts:
-        receipts_by_day.setdefault(receipt.proof["report_date"], []).append(receipt)
-    hourly_boards, hourly_scans = [], []
-    previous_day = (date.fromisoformat(args.day) - timedelta(days=1)).isoformat()
-    for day in (previous_day, args.day):
-        same_day = day == args.day
-        boards, scans = verified_archived_pool(
-            args.state_dir_fd, day, args.launch if same_day else None,
-            launched_at if same_day else None, receipts_by_day.get(day, ()),
-        )
-        hourly_boards.extend(item for item in boards if item[1] < observed)
-        hourly_scans.extend(item for item in scans if item[1] < observed)
-    all_boards = merge_board_observations(hourly_boards, formal_boards)
-    timeline = reconcile_board_batches(all_boards)
-    parents = verified_member_parent_index(all_boards)
+def eligible_comparison_receipts(
+    receipts, current_day, name, candidate_date, observed, launched_at,
+):
     for receipt in receipts:
         if receipt.observed >= observed:
             continue
@@ -708,16 +679,16 @@ def prior_members(args, name, candidate, observed):
             continue
         row, = rows
         row_date = valid_date(row.get("row_date"))
-        if row_date is None or row_date > candidate["row_date"]:
+        if row_date is None or row_date > candidate_date:
             continue
         lists = board.get("hourly_comparison_members", [])
         if not isinstance(lists, list):
             continue
         board_page = page_time(board).isoformat()
         board_scope = board_class_version(row, board_page), board_page, row_date
-        board_observed = instant(board["observed_at"])
+        board_observed = receipt.observed
         start, end = visual_report_window(day)
-        if day == args.day and launched_at is not None:
+        if day == current_day and launched_at is not None:
             start = max(start, launched_at)
         observations = []
         for proof in lists:
@@ -737,14 +708,53 @@ def prior_members(args, name, candidate, observed):
             scope = comparison_proof_scope(
                 proof, board, row_date, at, earlier=at < board_observed,
             )
-            if (
-                scope is not None and same_board_class_scope(*scope, *board_scope)
-                and verified_comparison_parent(
-                    name, at, proof, scope, parents, timeline,
-                )
-            ):
-                snapshot = comparison_snapshot(proof, row_date)
-                observations.append((at, (scope,), snapshot, board_observed))
+            if scope is not None and same_board_class_scope(*scope, *board_scope):
+                observations.append((at, proof, scope))
+        if observations:
+            yield receipt, observations
+
+
+def prior_members(args, name, candidate, observed):
+    matching = []
+    launched_at = instant(getattr(args, "launched_at", None))
+    receipts = list(daily_formal_receipts(
+        args.state_dir_fd, args.day, launch=args.launch, launched_at=launched_at,
+    ))
+    comparisons = list(eligible_comparison_receipts(
+        receipts, args.day, name, candidate["row_date"], observed, launched_at,
+    ))
+    if not comparisons:
+        return {}, {}, False
+    formal_boards = [
+        entry for receipt in receipts if receipt.observed < observed
+        for entry in formal_board_observations(receipt, cutoff=observed)
+    ]
+    receipts_by_day = {}
+    for receipt in receipts:
+        receipts_by_day.setdefault(receipt.proof["report_date"], []).append(receipt)
+    hourly_boards, hourly_scans = [], []
+    previous_day = (date.fromisoformat(args.day) - timedelta(days=1)).isoformat()
+    for day in (previous_day, args.day):
+        same_day = day == args.day
+        try:
+            boards, scans = verified_archived_pool(
+                args.state_dir_fd, day, args.launch if same_day else None,
+                launched_at if same_day else None, receipts_by_day.get(day, ()),
+            )
+        except OSError:
+            return {}, {}, False
+        hourly_boards.extend(item for item in boards if item[1] < observed)
+        hourly_scans.extend(item for item in scans if item[1] < observed)
+    all_boards = merge_board_observations(hourly_boards, formal_boards)
+    timeline = reconcile_board_batches(all_boards)
+    parents = verified_timeline_parent_index(timeline)
+    for receipt, proofs in comparisons:
+        observations = []
+        for at, proof, scope in proofs:
+            if verified_comparison_parent(name, at, proof, scope, parents, timeline):
+                snapshot = comparison_snapshot(proof, scope[2])
+                observations.append((at, (scope,), snapshot, receipt.observed))
+        board_observed = receipt.observed
         scopes = tuple(scopes[0] for _, scopes, _, _ in observations)
         if observations and not comparison_scopes_agree(scopes):
             matching.append((
@@ -807,10 +817,13 @@ def prior_members(args, name, candidate, observed):
                 and board_row_page_date(row) == scan_page_date
                 and board_text(row.get("version"))
             ), None)
-            if resolution is not None and not same_board_class_scope(
-                *scan_scope, *board_row_scope(resolution),
-            ):
-                continue
+            if resolution is not None:
+                resolved_scope = board_row_scope(resolution)
+                if not same_board_class_scope(*scan_scope, *resolved_scope) and all(
+                    same_board_class_scope(*kept, *resolved_scope)
+                    for kept in scopes_by_time[at]
+                ):
+                    continue
         if not comparison_scopes_agree([
             *latest_scopes, *scopes_by_time[at], scan_scope,
         ]):
@@ -1055,7 +1068,7 @@ def members_observation(state, args, payload, observed):
     ]
     merged_members = merge_member_observations(
         hourly_members, formal_comparison_member_entries(
-            receipts, observed, launched_at, parent_boards=boards,
+            receipts, observed, launched_at, timeline=timeline,
             hourly_members=hourly_members,
         ),
     )

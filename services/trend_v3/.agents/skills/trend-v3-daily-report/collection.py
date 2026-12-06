@@ -2106,15 +2106,15 @@ def check_formal_acquisition(proof, completion, day, start):
 
 
 def verified_current_formal_api(proof, completion, acquisition, day, start):
-    calls = acquisition.get("board_api_calls"), proof.get("board_api_calls")
-    if acquisition.get("method") != "visual_api" and not any(
-        isinstance(count, (int, float)) and count > 0 for count in calls
-    ):
-        return True
+    calls = proof.get("board_api_calls")
     checked = check_formal_acquisition(proof, completion, day, start)
-    return all(type(count) is int for count in calls) and all(
-        checked.get(key) == acquisition.get(key)
-        for key in (*FORMAL_ACQUISITION_FIELDS, "rows")
+    return (
+        type(acquisition.get("board_api_calls")) is int
+        and (calls is None or type(calls) is int)
+        and all(
+            checked.get(key) == acquisition.get(key)
+            for key in (*FORMAL_ACQUISITION_FIELDS, "rows")
+        )
     )
 
 
@@ -2690,23 +2690,33 @@ def visual_slot_at(observed):
     return observed.replace(minute=0, second=0, microsecond=0).isoformat()
 
 
-def verified_member_parent_index(boards):
+def index_verified_member_parent(parents, row, slot, page, observed):
+    if parent_row_eligible(row):
+        key = (
+            canonical_page_timestamp(slot), canonical_page_timestamp(page),
+            row["name"], row["row_date"], *board_class_version(row, page),
+        )
+        include_first(parents, key, observed)
+
+
+def verified_timeline_parent_index(timeline):
     parents = {}
-
-    def add(row, slot, page, observed):
-        if parent_row_eligible(row):
-            key = (
-                canonical_page_timestamp(slot), canonical_page_timestamp(page),
-                row["name"], row["row_date"], *board_class_version(row, page),
+    for batch in timeline:
+        slot = visual_slot_at(batch.at)
+        for row in batch.rows.values():
+            index_verified_member_parent(
+                parents, row, slot, row["page_timestamp"], batch.at,
             )
-            include_first(parents, key, observed)
+    return parents
 
+
+def verified_member_parent_index(boards):
+    parents = verified_timeline_parent_index(reconcile_board_batches(boards))
     for _, observed, board in boards:
         for row in board["rows"]:
-            add(row, board["slot"], board["page_timestamp"], observed)
-    for batch in reconcile_board_batches(boards):
-        for row in batch.rows.values():
-            add(row, visual_slot_at(batch.at), row["page_timestamp"], batch.at)
+            index_verified_member_parent(
+                parents, row, board["slot"], board["page_timestamp"], observed,
+            )
     return parents
 
 
@@ -2974,13 +2984,16 @@ def fallback_board_conflicts(boards, rows_by_name):
     return {name for name, _ in conflicts}, conflicts
 
 
-def retained_fallback_fields(boards, conflicts, field_conflicts, page):
+def retained_fallback_fields(boards, conflicts, field_conflicts, page, board_version):
     retained = {}
     for board in boards:
-        if canonical_page_timestamp(board["page_timestamp"]) != page:
-            continue
         fallback, gaps = board.get("formal_fallback"), board.get("formal_gaps")
-        if fallback is None or gaps is None:
+        if (
+            canonical_page_timestamp(board["page_timestamp"]) != page
+            or board.get("board_version") != board_version
+            or fallback is None or fallback.get("version") != board_version
+            or gaps is None
+        ):
             continue
         by_gap = {key: gap for gap in gaps if (key := board_gap_key(gap)) is not None}
         for row in fallback["rows"]:
@@ -2991,13 +3004,20 @@ def retained_fallback_fields(boards, conflicts, field_conflicts, page):
     if not retained:
         return {}
     evidence = [item for _, item in sorted(retained.items())]
-    _, _, base, owner = evidence[0]
-    multisource = len({fallback["source"] for _, _, fallback, _ in evidence}) > 1
+    _, _, base, _ = evidence[0]
+    multisource = len({
+        (row.get("source", fallback["source"]),
+         row.get("authorization", fallback["authorization"]))
+        for row, _, fallback, _ in evidence
+    }) > 1
     return {
         "formal_method": "visual_api",
-        "formal_board_api_calls": owner["formal_board_api_calls"],
+        "formal_board_api_calls": max(
+            board["formal_board_api_calls"] for _, _, _, board in evidence
+        ),
         "formal_fallback": base | {"rows": [
-            row | {"source": fallback["source"]} if multisource else row
+            {"source": fallback["source"], "authorization": fallback["authorization"]}
+            | row if multisource else row
             for row, _, fallback, _ in evidence
         ]},
         "formal_gaps": [gap for _, gap, _, _ in evidence],
@@ -3076,10 +3096,14 @@ def drop_superseded_boards(boards, at, max_verified_page, max_seen_page):
     if not direct or not delayed:
         return direct + delayed
     _, closed_pages, _, conflicts, _, _ = board_batch_evidence(direct)
-    direct_page = board_batch_clock_page(direct, closed_pages, conflicts)
+    direct_floor = (
+        min(closed_pages) if closed_pages
+        else board_batch_clock_page(direct, closed_pages, conflicts)
+    )
     return direct + [
         board for board in delayed
-        if direct_page is None or visual_instant(board["page_timestamp"]) >= direct_page
+        if direct_floor is None
+        or visual_instant(board["page_timestamp"]) >= direct_floor
     ]
 
 
@@ -3188,13 +3212,19 @@ def reconcile_board_batches(board_entries):
                     row for row in representative["formal_visual_rows"]
                     if row["name"] not in conflicts
                 ]
-            if len(closed_pages) <= 1:
-                representative.update(retained_fallback_fields(
-                    boards, non_fallback_conflicts, field_conflicts,
-                    canonical_page_timestamp(original["page_timestamp"]),
-                ))
         elif any(board.get("formal_fallback_pending") for board in boards):
             representative["formal_fallback_pending"] = True
+        if (
+            len(closed_pages) <= 1 and not complete and (conflicts or len(boards) > 1)
+            and any(board.get("formal_fallback") for board in boards)
+        ):
+            for key in ("formal_fallback", "formal_gaps", "formal_method"):
+                representative.pop(key, None)
+            representative.update(retained_fallback_fields(
+                boards, non_fallback_conflicts, field_conflicts,
+                canonical_page_timestamp(original["page_timestamp"]),
+                original.get("board_version"),
+            ))
         timeline.append(BoardBatch(
             at, representative, roster, present_roster, conflicts, rows, observed_rows,
             verified_page,
@@ -3226,6 +3256,11 @@ def effective_parent_at(timeline, name, limit_at):
             key = board_row_page_date(row)
             version = row.get("version")
             previous = state[1] if state[0] == "present" else None
+            if (
+                batch.board.get("summary_only") is True and previous is not None
+                and board_rows_agree(previous, row | {"_summary_only": True})
+            ):
+                continue
             previous_version = (
                 previous.get("version")
                 if previous is not None and board_row_page_date(previous) == key
@@ -3908,6 +3943,10 @@ def formal_comparison_scans(receipts, cutoff, launched_at):
                 "page_timestamp": proof_page, "page_time_iso": proof_page,
                 "complete": snapshot is not None and snapshot[2],
             }
+            raw_key = proof.get("version_key")
+            page_key = ["page", canonical_page_timestamp(proof_page)]
+            if raw_key is not None and canonical_version_key(raw_key) == page_key:
+                result["version_key"] = page_key
             if version[0] == "class":
                 result["class_version"] = version[1]
             if "page_timestamp" in proof:
@@ -3942,15 +3981,18 @@ def comparison_evidence_key(proof):
 
 
 def formal_comparison_member_entries(
-    receipts, cutoff, launched_at, *, parent_boards, hourly_members,
+    receipts, cutoff, launched_at, *, timeline, hourly_members,
 ):
     if not receipts:
         return
-    parents = verified_member_parent_index(parent_boards)
+    parents = verified_timeline_parent_index(timeline)
     hourly_keys = {(scan["group"], at) for _, at, scan in hourly_members}
     for page, at, proof in formal_comparison_scans(receipts, cutoff, launched_at):
+        name = proof["group"]
+        if not formal_comparison_live(proof, effective_parent_at(timeline, name, at)):
+            continue
         parent_verified = has_verified_member_parent(parents, proof, at)
-        if not parent_verified and (proof["group"], at) not in hourly_keys:
+        if not parent_verified and (name, at) not in hourly_keys:
             continue
         row_date = proof["row_date"]
         facts, stale, complete, conflicts = verified_members_with_conflicts(
@@ -4015,12 +4057,15 @@ def merge_member_observations(hourly_members, formal_members):
 
 
 def formal_comparison_live(scan, parent):
-    if parent[0] == "none":
-        return True
     if parent[0] != "present":
         return False
-    scope = member_scan_scope(scan)
     _, row, _, excluded, inherited = parent
+    if not parent_row_eligible(row) or (
+        canonical_page_timestamp(scan["page_timestamp"])
+        != canonical_page_timestamp(row["page_timestamp"])
+    ):
+        return False
+    scope = member_scan_scope(scan)
     kind, version = scope[0]
     return (
         not (kind == "class" and version in excluded)
@@ -4071,6 +4116,29 @@ def anchored_epoch_comparisons(
     ]
 
 
+def comparison_disputes_hourly_proof(hourly, formal):
+    if not scopes_compatible([hourly, formal]):
+        return False
+    facts, stale, _, _ = verified_members_with_conflicts(hourly, hourly["row_date"])
+    other_facts, other_stale, _, conflicts = verified_members_with_conflicts(
+        formal, formal["row_date"],
+    )
+    conflicts.update(
+        tuple(row[key] for key in MEMBER_IDENTITY)
+        for row in (formal.get("conflicting_members") or ())
+        if isinstance(row, dict)
+        and all(board_text(row.get(key)) for key in MEMBER_IDENTITY)
+    )
+    return bool(conflicts & (facts.keys() | stale.keys())) or any(
+        identity in other_kind
+        or (identity in compared and not same_member_fact(fact, compared[identity]))
+        for current, compared, other_kind in (
+            (facts, other_facts, other_stale), (stale, other_stale, other_facts),
+        )
+        for identity, fact in current.items()
+    )
+
+
 def export_board_acquisition(
     entry, class_entries, timeline, receipts=(), cutoff=None, launched_at=None,
 ):
@@ -4084,8 +4152,9 @@ def export_board_acquisition(
         name: effective_parent_at(timeline, name, board_at)
         for name in parent_rows
     }
-    group_candidates, scan_batches = {}, {}
+    group_candidates, scan_batches, probes = {}, {}, {}
     formal_start = len(class_entries)
+    parents = verified_timeline_parent_index(timeline)
     formal_scans = formal_comparison_scans(receipts, cutoff, launched_at)
     for index, (_, at, scan) in enumerate([*class_entries, *formal_scans]):
         name = scan["group"]
@@ -4101,6 +4170,10 @@ def export_board_acquisition(
             continue
         if formal:
             live = formal_comparison_live(scan, effective_parent_at(timeline, name, at))
+            if not has_verified_member_parent(parents, scan, at):
+                if live and (name, at) in scan_batches:
+                    probes.setdefault((name, at), []).append(scan)
+                continue
         else:
             live = live_member_scan(scan, timeline)
         if not live:
@@ -4142,7 +4215,12 @@ def export_board_acquisition(
                     batch_coverage[batch_key] = bool(live) and reconcile_class_scans(
                         live, selected_parents[name][1],
                     )[0]["complete"]
-                if not batch_coverage[batch_key]:
+                if not batch_coverage[batch_key] or any(
+                    comparison_disputes_hourly_proof(
+                        proof | {"page_timestamp": proof["page_time_iso"]}, probe,
+                    )
+                    for probe in probes.get(batch_key, ())
+                ):
                     proof.update(complete=False, roster_closed=True)
             if at < board_observed:
                 proof["scope_continuous"] = True
@@ -4316,7 +4394,7 @@ def visual_export_value(args, cutoff, validated, receipts=(), launched_at=None):
         )
     merged_members = merge_member_observations(
         member_scans, formal_comparison_member_entries(
-            receipts, cutoff, launched_at, parent_boards=boards,
+            receipts, cutoff, launched_at, timeline=timeline,
             hourly_members=member_scans,
         ),
     )
@@ -4682,10 +4760,10 @@ def stage_formal_receipt(
                 record = {"committed": True} | record
             records.append(record)
         records = promote_staged_formal_receipt(records, existing, args)
-        committed_keys = {
-            formal_history_key(record) for record in records
-            if record.get("committed", True) is True
-        }
+        records = [
+            record for record in records if record.get("committed", True) is True
+        ]
+        committed_keys = {formal_history_key(record) for record in records}
         if legacy is not None:
             key = formal_history_key(legacy)
             if legacy.get("kind") == "legacy_completion_summary":
