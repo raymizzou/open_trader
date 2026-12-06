@@ -1009,6 +1009,32 @@ def test_visual_partial_unreadable_new_parent_version_requires_rescan(host):
     assert row["strength"] is None
 
 
+def test_visual_partial_board_restores_returned_class_with_unreadable_strength(host):
+    evening_visual_scans(host)
+    host.tick("2026-12-01T23:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T23:01:00", "2026-12-01T22:30+08:00", [group("A", version="a1")],
+    ))["status"] == "current"
+    host.tick("2026-12-02T00:00:00")
+    assert host.skill("board", board(
+        "2026-12-02T00:01:00", "2026-12-01T23:30+08:00",
+        [group("B", strength=None, version="b2")], complete=False,
+    ))["status"] == "partial"
+
+    exported = export_review_visual_evidence(host)
+    rows = {row["name"]: row for row in exported["board"]["rows"]}
+    assert rows["B"]["strength"] is None
+    assert rows["B"]["source"] == "fixture/B"
+    assert rows["B"]["row_date"] == "2026-12-01"
+    scan = exported["classes"]["B"]
+    assert scan["status"] == "pending_rescan"
+    assert scan["complete"] is False
+    assert scan["pending_rescan"] is True
+    assert scan["parent_version"] == ["class", "b2"]
+    assert scan["scanned_version"] == ["class", "b1"]
+    assert "B" not in exported["historical_classes"]
+
+
 def test_visual_partial_newer_page_survives_rereading_older_complete_page(host):
     host.tick("2026-12-01T16:00:00")
     host.tick("2026-12-01T21:00:00")
@@ -1035,6 +1061,88 @@ def test_visual_partial_newer_page_survives_rereading_older_complete_page(host):
     assert row["version_key"] == ["class", "a2"]
     assert row["strength"] == 94
     assert row["first_observed_at"] == "2026-12-01T22:01:00+08:00"
+
+
+def test_visual_merged_acquisition_uses_time_of_latest_included_fact(host):
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-01T21:00:00")
+    older_page = "2026-12-01T20:30:00+08:00"
+    host.skill("board", board(
+        "2026-12-01T21:01:00", older_page,
+        [group("A", strength=82), group("B", strength=None)],
+    ))
+    host.tick("2026-12-01T22:00:00")
+    newer_page = "2026-12-01T21:30:00+08:00"
+    host.skill("board", board(
+        "2026-12-01T22:01:00", newer_page, [group("A", strength=94)], complete=False,
+    ))
+    host.tick("2026-12-01T23:00:00")
+    host.skill("board", board(
+        "2026-12-01T23:01:00", older_page,
+        [group("A", strength=82), group("B", strength=50)],
+    ))
+    exported = export_review_visual_evidence(host)
+    acquisition = exported["board_acquisition"]
+
+    path = SERVICE / ".agents/skills/trend-v3-daily-report/collection.py"
+    spec = importlib.util.spec_from_file_location("visual_cutoff_collection", path)
+    collection = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(collection)
+    args = (acquisition, "2026-12-02", visual_launch(host), "2026-12-01T16:00+08:00")
+    assert collection.fresh_board(*args, cutoff="2026-12-01T22:30:00+08:00") == {
+        "status": "workflow_failed", "reason": "observation_outside_launch",
+    }
+    accepted = collection.fresh_board(*args, cutoff="2026-12-02T08:30:00+08:00")
+    assert accepted["status"] == "partial"
+    assert accepted["rows"] == [
+        {"name": "A", "strength": 94, "row_date": "2026-12-01"},
+        {"name": "B", "strength": 50, "row_date": "2026-12-01"},
+    ]
+    projected = exported["board"]
+    assert projected["page_timestamp"] == acquisition["page_timestamp"] == newer_page
+    assert projected["first_observed_at"] == "2026-12-01T22:01:00+08:00"
+    assert projected["observed_at"] == acquisition["observed_at"] == (
+        "2026-12-01T23:01:00+08:00"
+    )
+
+
+@pytest.mark.parametrize(("strength", "count", "complete"), [
+    (60, 2, True),
+    ("60.00", 2, True),
+    (75, 2, False),
+    (60, 3, False),
+])
+def test_visual_same_page_partial_reread_preserves_complete_if_unchanged(
+    host, strength, count, complete,
+):
+    host.tick("2026-12-01T16:00:00")
+    host.tick("2026-12-01T21:00:00")
+    page = "2026-12-01T20:30:00+08:00"
+    host.skill("board", board(
+        "2026-12-01T21:01:00", page, [group("A", strength=60), group("B", strength=50)],
+    ))
+    host.tick("2026-12-01T23:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T23:01:00", page, [group("A", strength=strength)], complete=False,
+    ) | {"header_count": count})["status"] == "partial"
+
+    exported = export_review_visual_evidence(host)
+    acquisition = exported["board_acquisition"]
+    expected = "complete" if complete else "partial"
+    observed_at = f"2026-12-01T{21 if complete else 23}:01:00+08:00"
+    assert exported["board"]["complete"] is complete
+    assert exported["board"]["status"] == acquisition["coverage"] == expected
+    assert exported["board"]["observed_at"] == acquisition["observed_at"] == observed_at
+    expected_strength = 60 if complete else strength
+    expected_rows = [
+        {"name": "A", "strength": expected_strength, "row_date": "2026-12-01"},
+        {"name": "B", "strength": 50, "row_date": "2026-12-01"},
+    ]
+    host.closeout("2026-12-02", acquisition)
+    receipt = visual_pool(host, visual_launch(host)).with_name("daily-completion.json")
+    saved = json.loads(receipt.read_bytes())
+    assert saved["collection"] == expected
+    assert saved["acquisition"]["rows"] == expected_rows
 
 
 def visual_partial_overlay(host):

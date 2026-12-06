@@ -656,6 +656,28 @@ def eligible_observations(records, launched, end, cutoff, *, member_scans=False)
     return sorted(eligible, key=lambda record: instant(record["observed_at"]))
 
 
+def same_page_board_subset(record, baseline):
+    if record.get("header_count") not in (None, baseline.get("header_count")):
+        return False
+    prior = {row["name"]: row for row in baseline["rows"]}
+    page = baseline["page_timestamp"]
+    for row in record["rows"]:
+        old = prior.get(row["name"])
+        if (
+            old is None or class_version_key(row, page) != class_version_key(old, page)
+            or row.get("row_date") not in (None, old.get("row_date"))
+            or ("indicator" in row and row["indicator"] != old.get("indicator"))
+        ):
+            return False
+        strength = strength_value(row.get("strength"))
+        previous = strength_value(old.get("strength"))
+        if strength is not None and (
+            previous is None or Decimal(strength) != Decimal(previous)
+        ):
+            return False
+    return True
+
+
 def project_visual_board(boards):
     if not boards:
         return None, None
@@ -680,6 +702,12 @@ def project_visual_board(boards):
             and page_order(record) <= page_order(baseline)
         ):
             continue
+        if (
+            baseline and not record["complete"]
+            and instant(record["page_timestamp"]) == instant(baseline["page_timestamp"])
+            and same_page_board_subset(record, baseline)
+        ):
+            continue
         latest = record
         page, at = record["page_timestamp"], record["observed_at"]
         for row in record["rows"]:
@@ -693,7 +721,11 @@ def project_visual_board(boards):
                 version != existing["version_key"]
                 or (row_date is not None and row_date != existing.get("row_date"))
             )
-            if record is baseline or usable or changed:
+            returned = (
+                existing is None and row_date is not None
+                and board_text(row.get("source"))
+            )
+            if record is baseline or usable or changed or returned:
                 rows[name] = row | {
                     "version_key": version, "page_timestamp": page, "observed_at": at,
                     "first_observed_at": first_rows[name, *version, row_date],
@@ -701,11 +733,15 @@ def project_visual_board(boards):
     complete = latest is baseline
     return select_fields(latest, (
         "app", "page", "group", "header_count", "source", "head_evidence",
-        "page_evidence", "page_timestamp", "observed_at",
+        "page_evidence", "page_timestamp",
     )) | {
         "complete": complete, "status": "complete" if complete else "partial",
         "rows": list(rows.values()),
         "first_observed_at": first_pages[latest["page_timestamp"]],
+        "observed_at": max(
+            (latest["observed_at"], *(row["observed_at"] for row in rows.values())),
+            key=instant,
+        ),
     }, baseline
 
 
@@ -790,7 +826,13 @@ def projected_board_acquisition(board, baseline, day, launch, cutoff):
         ),
     )
     if not complete:
-        acquisition.update(tail_seen=False, tail_evidence=None)
+        included_times = (
+            row["observed_at"] for row in board["rows"] if row["name"] in rows
+        )
+        acquisition.update(
+            tail_seen=False, tail_evidence=None,
+            observed_at=max((board["observed_at"], *included_times), key=instant),
+        )
     return acquisition
 
 
