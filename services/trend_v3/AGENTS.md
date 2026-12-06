@@ -230,14 +230,40 @@ Follow the [repository PR workflow](../../AGENTS.md#review-and-merge).
 
 ## Deployment on Mini
 
-For a deployable Trend V3 B1 service, use this sequence:
+Skills and Python scripts run Trend V3 without a persistent backend HTTP service.
+Trend V3 uses a rolling snapshot on Mini. It is exempt from existing-stack
+Deployment Preflight, Host Readiness, Production Smoke, `scripts/deploy_release.py`,
+and the existing-stack release checklist.
 
-1. Obtain Ray's explicit approval to deploy the exact GitHub main SHA to Mini.
-2. On Mini, fetch GitHub main, check out the approved SHA, and verify that
-   the checkout matches it.
-3. Install Trend V3 from that checkout and run its unit tests.
-4. After the unit tests pass, reload the Trend V3 launchd job.
+1. Confirm that the commit is merged to GitHub `main` and that `CI / required`
+   is `SUCCESS` for that exact main SHA. This check includes Trend V3 Ruff and
+   pytest. Obtain Ray's explicit approval to switch to that SHA.
+2. Check out or reuse a clean detached snapshot at
+   `~/.config/trend-animals/skill-releases/<SHA>`. Verify that `git rev-parse HEAD`
+   returns `<SHA>` and `git status --porcelain` is empty. Update the service
+   `.venv` only when dependencies in `services/trend_v3/pyproject.toml` changed.
+3. Before switching, back up the installed files you will change. Set `PIN` and
+   `SERVICE_ROOT` in `daily_release.py` and the `skill-releases/<SHA>/` pin in the
+   scheduled SOP to the same snapshot. Only if scripts in `services/trend_v3/host/`
+   changed, generate the candidate host files with [host/prepare.py](host/prepare.py)
+   and copy the updated files to the installed paths.
+   Unload and reload `com.ray.trend507-daily` only when its schedule plist changed.
+   See the host-file, lifecycle, and schedule candidate details in [host/README.md](host/README.md).
+4. Use a read-only check to verify that `daily_release.py` (`PIN` and
+   `SERVICE_ROOT`), the SOP pin, and the imported `trend_v3` module path all
+   identify `<SHA>`. If you reloaded launchd, also read back the loaded plist.
+   Do not send real notices, place orders, or backfill missed hourly slots.
 
-The current slice contains the package and unit tests and has no launchd job.
-Existing OpenTrader releases use the
-[full-evidence deployment path](../../docs/operations/deployment-preflight.md).
+With explicit rollback authorization, switch the pointer back to the retained
+immutable snapshot at `~/.config/trend-animals/skill-releases/<PREV_SHA>`.
+Restore the matching SOP pin and any host files or schedule plist that changed,
+using the backups. Reload the job only if the plist was restored. Repeat the
+same read-only consistency check against `<PREV_SHA>`.
+
+By default keep three snapshots in total, the active snapshot and the two most
+recent prior snapshots. Prune only older unused snapshots. Keep any snapshot
+that the active `PIN` or a running or pending same-day report tab references.
+
+Legacy OpenTrader services (`gateway`, `legacy`, `account`, and `prediction`)
+follow [Deployment Preflight](../../docs/operations/deployment-preflight.md) and
+the [existing-stack release checklist](../../ops/release-deployment.md).
