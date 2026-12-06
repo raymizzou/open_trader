@@ -104,6 +104,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 在原日报 tab 读可信主机启动回执 `~/.config/trend-animals/daily-state/<day>.launch.json`，核对 `day`、`launch` 与原启动消息一致。以下命令中的 `report_day` 和 `launch_id` 取自这两个字段。`launched_at` 取自同一回执的 `created_ms`，由 Unix 毫秒转换成带 Asia/Taipei 时区偏移的 ISO 时间。使用原 tab 的真实启动时刻，含前一日 16:00 开窗后的启动或补建时刻。`completed_at` 是本轮实际截至／完成时刻。命令拒绝错报告日、错启动、启动前及截至后的观察。新取数在当日私有目录保留 `board-acquisition.json`：
 
 - 记录 `mode: "fresh"`、`report_date`、`launch`、实际 `attempted`、带时区的 `observed_at` 及母榜数据 API 实际调用数 `board_api_calls`。观测须属于本次启动。读到母榜时另存 `app: "趋势动物Pro"`、`page: "大类资产"`、`group: "金融资产"`、组首现场证据引用 `head_evidence`、原样 `page_timestamp`、`header_count`、`tail_seen`、`tail_evidence`、`coverage` 及 `rows: [{name, strength, row_date}]`。保留原样精度、零值和每行实际数据日。无独立 `board_version` 时用页面所示更新时间识别本次读屏版次，无需虚填母榜统一数据日。
+- 母榜更新时间须不晚于实际观察时刻。用于计数对账时须能核定页面日期，行日期须不晚于该日期。只有简写月日时按观察时刻核对年份，跨年保留原样时刻及可核实的标准时刻。
 - 阻断写具体 `blocking_step`。实际登录／安全阻断另记 `blocking_kind: "login_security"`，按主机指令保留暂停状态。明确适用于本次定时操作的限制须在 `restriction` 记录 `applies_to: "scheduled_daily_financial_board"` 及实际 `source`、`evidence`。历史批次暂停本身不能作为本次限制依据。
 - 补缺前留存 `gaps: [{name, row_date, field: "strength"}]`。获准后取得的官方响应写入 `fallback`，记录 `state: "verified"`、实际原响应 `source` 与既有授权依据 `authorization`、同金融资产组 `group`、同版 `version`、响应的带时区 `observed_at` 及 `rows: [{name, row_date, field: "strength", strength}]`。每个字段须绑定原先记录的缺项，不覆盖已核实视觉值。价目和更新状态不能用作补缺响应。完整母榜须有组首、组尾、逐行证据和可核实的计数。标题计数含已移出行时提交 `removed_count` 与 `removed_evidence`；其他固定计数差异须由 `tail_reconciled: true` 和 `reconciliation_evidence` 证明。视觉读全时母榜数据 API 调用为零。
 - 若实际阻断或适用限制导致整个母榜无法读屏，有独立适用版本、原授权和完整官方响应时可按供应商母榜确认数据覆盖。留存独立核实的 `board_version`，并在 `fallback` 另记录 `complete: true`、官方行数 `row_count`、读到末页的 `tail_evidence` 和全部逐行分数及实际数据日。视觉结论仍为未取得。账号警告不扩大原 API 权限。
@@ -121,7 +122,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 若导出含 `board_acquisition`，用该对象形成私有母榜回执。它保留一次母榜扫描的原行、来源和时间，随附的 `hourly_comparison_members` 须匹配所选母榜的类数据日及类版次，缺类版次时须匹配页面时刻。最近一轮母榜为部分覆盖时，即使零行也保留这一结论。已有完整扫描时，其已核实行仍留在 `board.rows`，随后读到的部分行留在 `board.partial_rows`。
 
-截至时的母榜已更新类日期或版次，而新版成分尚未观察时，该类标 `pending_rescan`，旧成分连同原日期、版次和观察时刻保留在 `prior_version_members`。完整母榜确认移出的类保留于 `historical_classes`，状态为 `removed_from_board`。部分成分扫描只确认本版已核实行。正式投影还须核实进入本版的原件、行日期与市场日历。较早截至的已交付版本保留原样。
+截至时的母榜已更新类日期或版次，而新版成分尚未观察时，该类标 `pending_rescan`。完整母榜确认移出后再次出现的类也须重扫，即使类版次相同。母榜行因市场日历等证据变更而失去适用性时标 `parent_not_applicable`。仍在完整母榜之外的类保留于 `historical_classes`，状态为 `removed_from_board`。这些状态的旧成分连同原日期、版次和观察时刻保留在 `prior_version_members`，最近一次真实成分扫描的页时刻、成员数及组尾证据保留在 `last_scan`。部分成分扫描只确认本版已核实行。正式投影还须核实进入本版的原件、行日期与市场日历。较早截至的已交付版本保留原样。
 
 普通整点启动本轮有新采集、实际阻断或已授权补缺证据时，准备私有 `closeout-context.json`，填 `mode: "fresh"`、`completed_at`、原会话 UUID（`session`）和已核实的文件、复查及上传信息。执行：
 

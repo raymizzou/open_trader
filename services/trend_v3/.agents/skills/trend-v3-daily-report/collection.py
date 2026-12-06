@@ -1676,6 +1676,26 @@ def visual_page_time(displayed, normalized=None):
     return None
 
 
+def fresh_board_page_time(displayed, normalized, observed):
+    page = visual_page_time(displayed, normalized)
+    if normalized is not None or page is not None:
+        return (page, True) if page is not None and page <= observed else (None, False)
+    short = re.fullmatch(
+        r"(?:(?:更新日期|更新时间)[:：]\s*)?(\d\d)[/-](\d\d)\s+(\d\d):(\d\d)",
+        displayed.strip(),
+    ) if isinstance(displayed, str) else None
+    if short is None:
+        return None, True
+    month, day, hour, minute = map(int, short.groups())
+    try:
+        page = datetime(observed.year, month, day, hour, minute, tzinfo=TAIPEI)
+        if page > observed and observed.month == 1 and month == 12:
+            page = page.replace(year=observed.year - 1)
+    except ValueError:
+        return None, False
+    return (page, True) if page <= observed else (None, False)
+
+
 def visual_board_row(row, page_day):
     if not isinstance(row, dict):
         return False
@@ -1920,6 +1940,9 @@ def export_board(entries):
             destination[name] = row | {
                 "observed_at": entry["observed_at"],
                 "page_timestamp": entry["page_timestamp"],
+                "page_timestamp_display": (
+                    entry.get("page_timestamp_display") or entry["page_timestamp"]
+                ),
             }
     for snapshot in (rows, partial_rows):
         for name, row in snapshot.items():
@@ -1943,7 +1966,7 @@ def retain_prior_members(snapshot, prior):
     snapshot.clear()
 
 
-def parent_scope_update(entry, row, closed_board_at):
+def parent_scope_update(entry, row, closed_board_at, closed_boards):
     observed = visual_instant(entry["observed_at"])
     if row is None:
         if closed_board_at and visual_instant(closed_board_at) >= observed:
@@ -1952,22 +1975,36 @@ def parent_scope_update(entry, row, closed_board_at):
                 "removed_by_board_at": closed_board_at,
             }
         return {}
+    row_observed = visual_instant(row["observed_at"])
+    if row_observed < observed:
+        return {}
+    latest_removal = next(
+        ((at, timestamp) for at, timestamp, names in closed_boards
+         if at >= observed and entry["group"] not in names),
+        None,
+    )
+    reentered = latest_removal is not None and row_observed > latest_removal[0]
     version_key = board_class_version(row, row["page_timestamp"])
-    if (
-        visual_instant(row["observed_at"]) >= observed
-        and (row["row_date"], version_key) != (entry["row_date"], entry["version_key"])
+    if row["applicable"] and not reentered and (
+        (row["row_date"], version_key) == (entry["row_date"], entry["version_key"])
     ):
-        return {
-            "status": "pending_rescan", "complete": False,
-            "row_date": row["row_date"], "version_key": version_key,
-            "page_timestamp": row["page_timestamp"],
-            "class_version": row.get("version"),
-            "board_observed_at": row["observed_at"],
-        }
-    return {}
+        return {}
+    update = {
+        "status": "pending_rescan", "complete": False,
+        "row_date": row["row_date"], "version_key": version_key,
+        "page_timestamp": row["page_timestamp"],
+        "page_timestamp_display": row["page_timestamp_display"],
+        "class_version": row.get("version"),
+        "board_observed_at": row["observed_at"],
+    }
+    if not row["applicable"]:
+        update.update(status="parent_not_applicable", applicable=False)
+    if reentered:
+        update["removed_by_board_at"] = latest_removal[1]
+    return update
 
 
-def export_classes(entries, board, last_complete_board):
+def export_classes(entries, board, last_complete_board, board_entries):
     classes, first, members_by_group, first_members = {}, {}, {}, {}
     prior_by_group = {}
     last_complete = {}
@@ -2007,16 +2044,35 @@ def export_classes(entries, board, last_complete_board):
     closed_board_at = (
         last_complete_board["observed_at"] if last_complete_board else None
     )
+    closed_boards = sorted(
+        ((observed, entry["observed_at"], {row["name"] for row in entry["rows"]})
+         for _, observed, entry in board_entries if entry["complete"]),
+        key=lambda board: board[0], reverse=True,
+    )
     active, historical = {}, {}
     for name, entry in classes.items():
         snapshot = members_by_group[name]
         prior = prior_by_group[name]
         scope_update = parent_scope_update(
-            entry, latest_rows.get(name), closed_board_at,
+            entry, latest_rows.get(name), closed_board_at, closed_boards,
         )
         if scope_update:
             retain_prior_members(snapshot, prior)
-            entry.update(scope_update)
+            entry = {
+                **{key: entry[key] for key in (
+                    "report_date", "launch", "group", "observed_at",
+                )},
+                **scope_update,
+                "last_scan": {
+                    key: entry[key] for key in (
+                        "slot", "observed_at", "page_timestamp",
+                        "page_timestamp_display",
+                        "row_date", "class_version", "version_key", "source",
+                        "member_count", "tail_seen", "tail_evidence", "complete",
+                        *RECONCILIATION_FIELDS,
+                    ) if key in entry
+                },
+            }
         entry["first_observed_at"] = first[name].isoformat()
         if name in last_complete:
             entry["last_complete_observed_at"] = last_complete[name]
@@ -2133,7 +2189,9 @@ def export_visual_evidence(args):
         acquisition = export_board_acquisition(
             last_complete or boards[-1][2], member_scans,
         )
-    classes, historical_classes = export_classes(member_scans, board, last_complete)
+    classes, historical_classes = export_classes(
+        member_scans, board, last_complete, boards,
+    )
     value = {
         "schema_version": 1, "report_date": args.day, "launch": args.launch,
         "cutoff": args.cutoff, "board_api_calls": 0, "board": board,
@@ -2244,11 +2302,12 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
     ):
         return {"status": "workflow_failed", "reason": "proof_identity_mismatch"}
     observed_at = confirmation_time(proof.get("observed_at"))
-    if not observed_by(launched_at, observed_at) or (
-        cutoff is not None and not observed_by(observed_at, cutoff)
-    ) or (
-        datetime.fromisoformat(observed_at).astimezone(TAIPEI)
-        >= datetime.fromisoformat(day + "T16:00:00").replace(tzinfo=TAIPEI)
+    observed = visual_instant(observed_at)
+    _, report_end = visual_report_window(day)
+    if (
+        observed is None or observed >= report_end
+        or not observed_by(launched_at, observed_at)
+        or (cutoff is not None and not observed_by(observed_at, cutoff))
     ):
         return {"status": "workflow_failed", "reason": "observation_outside_launch"}
     if proof.get("attempted") is not True:
@@ -2265,8 +2324,11 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
         return {"status": "workflow_failed", "reason": "visual_attempt_required"}
 
     displayed = proof.get("page_timestamp")
-    normalized = proof.get("page_time_iso")
-    page = visual_page_time(displayed, normalized)
+    page, page_valid = fresh_board_page_time(
+        displayed, proof.get("page_time_iso"), observed,
+    )
+    if not page_valid:
+        return {"status": "workflow_failed", "reason": "visual_page_unverified"}
     version = proof.get("board_version", displayed)
     count, calls = proof.get("header_count"), proof.get("board_api_calls")
     if type(calls) is not int or calls < 0:
@@ -2277,7 +2339,6 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
         and proof.get("group") == "金融资产"
         and board_text(proof.get("page_evidence", proof.get("head_evidence")))
         and board_text(displayed)
-        and (normalized is None or page is not None)
         and board_text(version)
     )
     if not scope:
@@ -2291,11 +2352,10 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
     values = proof.get("rows")
     values = values if isinstance(values, list) else []
     rows = board_rows(values)
+    needs_reconciliation = board_count_needs_reconciliation(proof, len(rows))
     max_row_day = None
-    if board_count_needs_reconciliation(proof, len(rows)):
-        observed_day = visual_instant(observed_at).date().isoformat()
-        page_day = page.date().isoformat() if page else observed_day
-        max_row_day = min(day, observed_day, page_day)
+    if needs_reconciliation and page is not None:
+        max_row_day = min(day, observed.date().isoformat(), page.date().isoformat())
         rows = {
             name: row for name, row in rows.items() if row["row_date"] <= max_row_day
         }
@@ -2307,6 +2367,7 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
     closed_scope = (
         type(count) is int
         and count > 0
+        and (not needs_reconciliation or page is not None)
         and len(row_dates) == len(values)
         and proof.get("tail_seen") is True
         and board_text(proof.get("tail_evidence"))

@@ -137,6 +137,10 @@ def archive_board(args, board, observed, result):
     })
 
 
+def class_marker(version, row_date):
+    return [version, row_date]
+
+
 def board_observation(state, args, board, observed):
     empty = {"candidates": []}
     if not visual_scope(board):
@@ -184,20 +188,26 @@ def board_observation(state, args, board, observed):
         if baseline is not None:
             previous = page_time(baseline).isoformat()
             old_versions = {
-                row["name"]: row["version"] for row in full_board_rows(baseline)
+                row["name"]: class_marker(
+                    row["version"], valid_date(row.get("row_date")),
+                )
+                for row in full_board_rows(baseline)
                 if board_text(row.get("source")) and board_text(row.get("version"))
+                and valid_date(row.get("row_date"))
             }
             # The daily proof can supply a watermark but cannot itself claim
             # any member read for the current version.
             state.update(
                 page_timestamp=previous, advanced=False, class_versions=old_versions,
-                prior_classes={}, completed={},
+                prior_classes={}, completed={}, completed_dates={},
             )
     if current != previous:
         state.update(
             page_timestamp=current, advanced=previous is not None,
-            prior_classes=old_versions, class_versions={}, completed={},
+            prior_classes=old_versions, class_versions={},
+            completed={}, completed_dates={},
         )
+    completed_dates = state.get("completed_dates", {})
     candidates, classes = {}, []
     for row in rows:
         name = row["name"]
@@ -208,23 +218,35 @@ def board_observation(state, args, board, observed):
         if not (board_text(version) and board_text(row.get("source"))):
             version = None
         applicable = applicable_class(board, row, args.day, observed)
-        if version is not None and row.get("indicator") == "green" and applicable:
-            state["class_versions"][name] = version
+        marker = (
+            class_marker(version, row_date)
+            if version is not None and row_date else None
+        )
         previous_class = state["prior_classes"].get(name)
+        already_known_prior = marker is not None and (
+            previous_class == marker
+            or (isinstance(previous_class, str) and previous_class == version)
+        )
         # An opaque class version and the page clock belong to distinct domains.
         key = ["class", version] if version is not None else ["page", current]
         completed = state["completed"].get(name)
-        if (
+        already_completed = (
+            completed == key and completed_dates.get(name, row_date) == row_date
+        )
+        is_candidate = (
             state["advanced"]
             and applicable
             and visual_candidate_strength(row.get("strength"))
             and update == "updated"
             and board_text(row.get("source"))
-            and (version is None or version != previous_class)
-            and completed != key and (version is not None or completed is None)
+            and not already_known_prior and not already_completed
+            and (version is not None or completed is None)
             and row_date and row_date <= updated.date().isoformat()
-        ):
+        )
+        if is_candidate:
             candidates[name] = {"version": key, "row_date": row_date}
+        elif marker is not None and row.get("indicator") == "green" and applicable:
+            state["class_versions"][name] = marker
     state["active"] = dict(
         slot=args.slot, launch=args.launch, day=args.day,
         observed_at=observed.isoformat(), candidates=candidates, page_timestamp=current,
@@ -435,6 +457,12 @@ def members_observation(state, args, payload, observed):
     })
     if complete:
         state["completed"][name] = candidate["version"]
+        state.setdefault("completed_dates", {})[name] = candidate["row_date"]
+        kind, version = candidate["version"]
+        if kind == "class":
+            state.setdefault("class_versions", {})[name] = class_marker(
+                version, candidate["row_date"],
+            )
         del active["candidates"][name]
     return {
         "status": "complete" if complete else "partial", "complete": complete,

@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 DAY = "2025-01-02"
 BOARD_DAY = "2025-01-01"
 EDITION = "morning"
@@ -154,6 +156,64 @@ def test_closeout_rejects_contradictory_normalized_page_timestamp(tmp_path):
     })
     assert result.returncode == 1
     assert json.loads(receipt.read_bytes())["collection"] == "workflow_failed"
+
+
+@pytest.mark.parametrize("displayed, normalized", [
+    ("2025-01-01T23:00:00+08:00", "2025-01-01T23:00:00+08:00"),
+    ("2025-01-01T23:00:00+08:00", None),
+    ("01/01 23:00", None),
+])
+def test_closeout_rejects_page_newer_than_observation(tmp_path, displayed, normalized):
+    proof = visual_proof() | {
+        "observed_at": "2025-01-01T21:01:00+08:00",
+        "page_timestamp": displayed, "page_time_iso": normalized,
+        "header_count": 3, "removed_count": 1,
+        "removed_evidence": "screens/removed.png",
+    }
+    result, receipt = closeout(
+        tmp_path, proof, launched_at="2025-01-01T16:00:00+08:00",
+        context={"completed_at": "2025-01-01T21:30:00+08:00"},
+    )
+    assert result.returncode == 1
+    saved = json.loads(receipt.read_bytes())
+    assert saved["collection"] == "workflow_failed"
+    assert saved["acquisition"]["reason"] == "visual_page_unverified"
+
+
+@pytest.mark.parametrize(
+    "displayed", ["01/01 20:00", "更新日期：01/01 20:00", "上午更新"],
+)
+def test_reconciled_closeout_requires_a_usable_page_day(tmp_path, displayed):
+    proof = visual_proof() | {
+        "observed_at": "2025-01-02T09:00:00+08:00",
+        "page_timestamp": displayed,
+        "rows": [
+            visual_row("Class A", 0), visual_row("Class B", 82) | {"row_date": DAY},
+        ],
+        "header_count": 3, "removed_count": 1,
+        "removed_evidence": "screens/removed.png",
+    }
+    result, receipt = closeout(tmp_path, proof)
+    assert result.returncode == 1
+    assert json.loads(receipt.read_bytes())["collection"] == "workflow_failed"
+    result, receipt = closeout(tmp_path, proof | {"coverage": "partial"})
+    assert result.returncode == 0, result.stderr
+    saved = json.loads(receipt.read_bytes())
+    assert saved["collection"] == "partial"
+    if displayed != "上午更新":
+        assert saved["acquisition"]["rows"] == [visual_row("Class A", 0)]
+
+
+def test_reconciled_closeout_resolves_december_page_time_in_january(tmp_path):
+    proof = visual_proof() | {
+        "page_timestamp": "更新时间：12/31 23:59",
+        "rows": [row | {"row_date": "2024-12-31"} for row in visual_proof()["rows"]],
+        "header_count": 3, "removed_count": 1,
+        "removed_evidence": "screens/removed.png",
+    }
+    result, receipt = closeout(tmp_path, proof)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(receipt.read_bytes())["collection"] == "complete"
 
 
 def test_unattempted_fresh_board_records_workflow_failure(tmp_path):
@@ -404,7 +464,10 @@ def test_unavailable_visual_only_completes_with_independent_api_board(tmp_path):
 def test_evening_closeout_checks_original_launch_and_actual_cutoff(tmp_path):
     launched = "2025-01-01T16:00:00+08:00"
     cutoff = "2025-01-01T19:03:00+08:00"
-    proof = visual_proof() | {"observed_at": "2025-01-01T19:01:00+08:00"}
+    proof = visual_proof() | {
+        "observed_at": "2025-01-01T19:01:00+08:00",
+        "page_timestamp": "01-01 19:00",
+    }
     context = {"completed_at": cutoff}
     for name, fields, start, expected in (
         ("valid", {}, launched, "complete"),

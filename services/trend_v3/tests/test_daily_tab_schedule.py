@@ -642,6 +642,239 @@ def visual_pool_path(host):
     return host.root / "reports/_evidence/2026-12-02/visual-evidence-pool.json"
 
 
+def equity_board_target(payload, target):
+    scope = payload["applicability"]
+    scope["targets"]["US"] = target
+    scope["target_evidence"]["US"] = scope["target_evidence"]["BOARD"] | {
+        "kind": "equity", "sessions": [target], "covered_through": "2026-12-01",
+    }
+    return payload
+
+
+@pytest.mark.parametrize(
+    "scenario", ["date-change", "same-page-date-change", "partial"],
+)
+def test_hourly_rechecks_class_until_current_version_and_date_are_scanned(
+    host, scenario,
+):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("基线")],
+    ))
+    initial_complete = scenario != "partial"
+    first_date = "2026-11-30" if initial_complete else "2026-12-01"
+    first_page = "2026-12-01T20:30:00+08:00"
+    host.tick("2026-12-01T21:00:00")
+    assert host.skill("board", equity_board_target(board(
+        "2026-12-01T21:01:00", first_page,
+        [group("A", version="v1", market="US", data_date=first_date)],
+    ), first_date))["candidates"] == ["A"]
+    first = host.skill("members", membership(
+        "A", "2026-12-01T21:02:00", [member("OLD", data_date=first_date)],
+        complete=initial_complete,
+    ))
+    assert first["complete"] is initial_complete
+
+    host.tick("2026-12-01T22:00:00")
+    next_page = first_page if scenario == "same-page-date-change" else (
+        "2026-12-01T21:30:00+08:00"
+    )
+    result = host.skill("board", equity_board_target(board(
+        "2026-12-01T22:01:00", next_page, [group("A", version="v1", market="US")],
+    ), "2026-12-01"))
+    assert result["candidates"] == ["A"]
+    latest = host.skill("members", membership(
+        "A", "2026-12-01T22:02:00", [member("NEW")],
+    ))
+    assert latest["complete"] is True
+    pool = visual_pool_path(host)
+    state = json.loads((pool.parent.parent / ".hourly-visual.json").read_bytes())
+    assert state["completed"]["A"] == ["class", "v1"]
+    assert state["completed_dates"]["A"] == "2026-12-01"
+    assert state["class_versions"]["A"] == ["v1", "2026-12-01"]
+    exported = export_visual_pool(host, pool, "2026-12-01T22:30:00+08:00")
+    assert exported.returncode == 0, exported.stderr
+    scan = json.loads(exported.stdout)["classes"]["A"]
+    assert scan["complete"] is True
+    assert scan["row_date"] == "2026-12-01"
+    assert [(row["instrument_id"], row["data_date"]) for row in scan["members"]] == [
+        ("NEW", "2026-12-01"),
+    ]
+
+
+def test_class_scan_loses_applicability_when_parent_calendar_changes(host):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("基线")],
+    ))
+    row = group("A", version="v1", market="US", data_date="2026-11-30")
+    host.tick("2026-12-01T21:00:00")
+    assert host.skill("board", equity_board_target(board(
+        "2026-12-01T21:01:00", "2026-12-01T20:30+08:00", [row],
+    ), "2026-11-30"))["candidates"] == ["A"]
+    assert host.skill("members", membership(
+        "A", "2026-12-01T21:02:00",
+        [member("X", data_date="2026-11-30", signals=["温转热"])],
+    ))["complete"] is True
+    host.tick("2026-12-01T22:00:00")
+    assert host.skill("board", equity_board_target(board(
+        "2026-12-01T22:01:00", "2026-12-01T21:30+08:00", [row],
+    ), "2026-12-01"))["candidates"] == []
+
+    pool = visual_pool_path(host)
+    earlier = export_visual_pool(host, pool, "2026-12-01T21:30:00+08:00")
+    assert earlier.returncode == 0, earlier.stderr
+    earlier_scan = json.loads(earlier.stdout)["classes"]["A"]
+    assert earlier_scan["complete"] is True
+    assert earlier_scan["members"][0]["signals"] == ["温转热"]
+
+    later = export_visual_pool(host, pool, "2026-12-01T22:30:00+08:00")
+    assert later.returncode == 0, later.stderr
+    exported = json.loads(later.stdout)
+    assert exported["board"]["rows"][0]["applicable"] is False
+    scan = exported["classes"]["A"]
+    assert scan["complete"] is False
+    assert scan["status"] == "parent_not_applicable"
+    assert scan["applicable"] is False
+    assert scan["members"] == scan["stale_members"] == []
+    old, = scan["prior_version_members"]
+    assert old["instrument_id"] == "X"
+    assert old["signals"] == ["温转热"]
+    assert old["observed_at"] == "2026-12-01T21:02:00+08:00"
+
+
+def test_board_reentry_requires_fresh_members_even_with_same_class_version(host):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("基线")],
+    ))
+    row_a = group("A", version="v1")
+    host.tick("2026-12-01T21:00:00")
+    assert host.skill("board", board(
+        "2026-12-01T21:01:00", "2026-12-01T20:30+08:00", [row_a],
+    ))["candidates"] == ["A"]
+    assert host.skill("members", membership(
+        "A", "2026-12-01T21:02:00", [member("OLD")],
+    ))["complete"] is True
+    row_b = group("B", version="other")
+    host.tick("2026-12-01T22:00:00")
+    host.skill("board", board(
+        "2026-12-01T22:01:00", "2026-12-01T21:30+08:00", [row_b],
+    ))
+    pool = visual_pool_path(host)
+    removed = export_visual_pool(host, pool, "2026-12-01T22:30:00+08:00")
+    assert removed.returncode == 0, removed.stderr
+    history = json.loads(removed.stdout)["historical_classes"]["A"]
+    assert history["status"] == "removed_from_board"
+
+    host.tick("2026-12-01T23:00:00")
+    reopened = host.skill("board", board(
+        "2026-12-01T23:01:00", "2026-12-01T22:30+08:00", [row_a, row_b],
+    ))
+    assert "A" in reopened["candidates"]
+    pending = export_visual_pool(host, pool, "2026-12-01T23:30:00+08:00")
+    assert pending.returncode == 0, pending.stderr
+    scan = json.loads(pending.stdout)["classes"]["A"]
+    assert scan["complete"] is False
+    assert scan["status"] == "pending_rescan"
+    assert scan["removed_by_board_at"] == "2026-12-01T22:01:00+08:00"
+    assert scan["board_observed_at"] == "2026-12-01T23:01:00+08:00"
+    assert scan["members"] == scan["stale_members"] == []
+    old, = scan["prior_version_members"]
+    assert old["instrument_id"] == "OLD"
+    assert old["observed_at"] == "2026-12-01T21:02:00+08:00"
+
+    assert host.skill("members", membership(
+        "A", "2026-12-01T23:35:00", [member("NEW")],
+    ))["complete"] is True
+    rescanned = export_visual_pool(host, pool, "2026-12-01T23:40:00+08:00")
+    assert rescanned.returncode == 0, rescanned.stderr
+    scan = json.loads(rescanned.stdout)["classes"]["A"]
+    assert scan["complete"] is True
+    assert [row["instrument_id"] for row in scan["members"]] == ["NEW"]
+
+
+@pytest.mark.parametrize("status", [
+    "pending_rescan", "parent_not_applicable", "removed_from_board",
+])
+def test_class_scope_change_keeps_real_scan_metadata_separate(host, status):
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("基线")],
+    ))
+    old_day = "2026-11-30"
+    old_iso = "2026-12-01T20:30:00+08:00"
+    old_display = "更新日期：12/01 20:30"
+    host.tick("2026-12-01T21:00:00")
+    first = board(
+        "2026-12-01T21:01:00", old_display,
+        [group("A", market="US", data_date=old_day, version="v1")],
+    ) | {"page_time_iso": old_iso}
+    initial = host.skill("board", equity_board_target(first, old_day))
+    assert initial["candidates"] == ["A"]
+    assert host.skill("members", membership(
+        "A", "2026-12-01T21:02:00", [member("X", data_date=old_day)],
+        page_time_iso=old_iso, member_count=2, removed_count=1,
+        removed_evidence="fixture/removed-member",
+    ))["complete"] is True
+    host.tick("2026-12-01T22:00:00")
+    new_iso = "2026-12-01T21:30:00+08:00"
+    new_display = "更新时间：12/01 21:30"
+    rows = [group("A", market="US", data_date=old_day, version="v2")]
+    target = old_day if status == "pending_rescan" else "2026-12-01"
+    if status == "removed_from_board":
+        rows = [group("B")]
+    latest = board("2026-12-01T22:01:00", new_display, rows) | {
+        "page_time_iso": new_iso,
+    }
+    host.skill("board", equity_board_target(latest, target))
+
+    result = export_visual_pool(
+        host, visual_pool_path(host), "2026-12-01T22:30:00+08:00",
+    )
+    assert result.returncode == 0, result.stderr
+    exported = json.loads(result.stdout)
+    section = "historical_classes" if status == "removed_from_board" else "classes"
+    scope = exported[section]["A"]
+    assert scope["status"] == status
+    assert scope["complete"] is False
+    assert scope["members"] == scope["stale_members"] == []
+    scan_fields = {"tail_seen", "tail_evidence", "member_count", "source", "slot"}
+    assert scan_fields.isdisjoint(scope)
+    actual = scope["last_scan"]
+    assert actual == {
+        "slot": actual["slot"], "observed_at": "2026-12-01T21:02:00+08:00",
+        "page_timestamp": old_iso, "page_timestamp_display": old_display,
+        "row_date": old_day, "version_key": ["class", "v1"], "class_version": "v1",
+        "source": "fixture/members", "member_count": 2, "tail_seen": True,
+        "tail_evidence": "fixture/member-tail", "complete": True, "removed_count": 1,
+        "removed_evidence": "fixture/removed-member",
+    }
+    assert datetime.fromisoformat(actual["slot"]) == datetime.fromisoformat(
+        "2026-12-01T21:00:00+08:00",
+    )
+    assert scope["observed_at"] == actual["observed_at"]
+    assert scope["last_complete_observed_at"] == actual["observed_at"]
+
+    script = SERVICE / ".agents/skills/trend-v3-daily-report/collection.py"
+    spec = importlib.util.spec_from_file_location("visual_collection", script)
+    collection = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(collection)
+    assert collection.visual_page_time(
+        actual["page_timestamp_display"], actual["page_timestamp"],
+    ) == datetime.fromisoformat(old_iso)
+    if status == "removed_from_board":
+        assert "page_timestamp" not in scope
+        assert "page_timestamp_display" not in scope
+    else:
+        assert scope["page_timestamp"] == new_iso
+        assert scope["page_timestamp_display"] == new_display
+        assert collection.visual_page_time(
+            scope["page_timestamp_display"], scope["page_timestamp"],
+        ) == datetime.fromisoformat(new_iso)
+        assert exported["board"]["rows"][0]["page_timestamp_display"] == new_display
+
+
 @pytest.mark.parametrize("change", ["class", "page", "date", "partial", "removed"])
 def test_class_exports_follow_cutoff_effective_parent_board(host, change):
     host.tick("2026-12-01T16:00:00")
