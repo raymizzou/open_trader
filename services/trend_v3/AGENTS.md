@@ -258,16 +258,17 @@ update and a compatible rollback environment before switching. Use
 Run switch or rollback in an idle window after original-tab work, uploads, and
 manual delivery acknowledgments have settled. The CLI checks activity read-only
 and serializes its own mutations on this Mini. Host jobs and SQLite writers
-continue to use their own coordination. Keep the private backup
-directory from the switch receipt. Rollback requires a manifest that identifies
-the current installed transition, including host files the switch left untouched.
+continue to use their own coordination. Keep the private backup directory from
+the switch receipt. Rollback uses the latest recorded switch backup and verifies
+its manifest against the installed transition, including untouched host files.
 Use `--sync-host` when installing changed host scripts. Add
 `--with-lifecycle` only for the audited lifecycle update. A change to the
 launchd plist requires `--reload-launchd` for switch and rollback. For an
 approved switch that changes the schedule, use
-`--sync-host --with-schedule --reload-launchd`. Switch verifies the loaded
-job before replacing files. If rollback restored the prior files but the job
-is unloaded or still matches the candidate schedule, retry that backup with
+`--sync-host --with-schedule --reload-launchd`. Both commands verify the loaded
+job before replacing files. Switch leaves the job running when the prepared
+plist matches the installed bytes and mode. If rollback restored the prior
+files but the job is unloaded or still matches the candidate schedule, retry that backup with
 `--reload-launchd`. See the [host instructions](host/README.md).
 Release actions must not send real notices, place orders, or backfill missed
 hourly slots.

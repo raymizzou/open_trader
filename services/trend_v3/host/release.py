@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import uuid
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -24,7 +25,8 @@ from zoneinfo import ZoneInfo
 
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA_REFERENCE = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{40}(?![0-9a-fA-F])")
-REPORT_REFERENCE = re.compile(r"(?<![\d-])(\d{4}-\d{2}-\d{2})/(v[0-9]{2,})(?![\w-])")
+REPORT_REFERENCE = re.compile(r"(?<![\d-])(\d{4}-\d{2}-\d{2})/(v[0-9]+)(?![\w-])")
+REPORT_DAY_FIELDS = ("report_day", "report_date", "date", "day")
 STATE_REFERENCES = (
     "launch.json",
     "deliveries.json",
@@ -38,6 +40,7 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 SERVICE = Path("services/trend_v3")
 GITHUB_REPO = "repos/raymizzou/open_trader"
 BACKUP_MANIFEST = "backup-manifest.json"
+TRANSITION_ERROR = "backup does not match the current installed release transition"
 SOP_FILE = "daily-report-sop.md"
 RELEASE_FILE = "daily_release.py"
 LAUNCHER = "run-daily.py"
@@ -52,10 +55,13 @@ RELEASE_ERRORS = (
 )
 BINDINGS = {
     "snapshot_paths": re.compile(r"skill-releases/([0-9a-f]{40})/"),
-    "report_sha": re.compile(r"""(?m)^\s*report_sha=["']([0-9a-f]{40})["']"""),
     "evidence_source": re.compile(r"raymizzou/open_trader@([0-9a-f]{40})\b"),
 }
-SOP_PYTHON = re.compile(r"""(?m)^\s*trend_python=(?:"([^"\n]+)"|'([^'\n]+)')""")
+SOP_STATEMENT_START = re.compile(r"(?m)(?:^|[;&|])[ \t]*(?:export[ \t]+)?")
+SOP_ASSIGNMENT = re.compile(
+    r"""[ \t]*([A-Za-z_][A-Za-z_0-9]*)="""
+    r"""((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|<>#])*)(?=$|[\s;&|<>#])"""
+)
 STATE_FILE_CHECKS = {
     "upload.json": lambda value: value.get("uploaded") is True
     and value.get("manual_delivery") != "pending",
@@ -109,6 +115,10 @@ PREPARE = prepare_module()
 
 def valid_sha(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+
+def valid_revision(value):
+    return isinstance(value, str) and REVISION.fullmatch(value) is not None
 
 
 def require_sha(value):
@@ -430,7 +440,15 @@ def require_loaded_launchd(plist, expected):
     loaded = loaded_launchd(plist)
     if loaded is None:
         raise ReleaseError("launchd job is not loaded in expected GUI domain")
-    launchd_readback(loaded, expected)
+    arguments, calendar = launchd_readback(loaded, expected)
+    return {
+        "service": launchd_service()[1],
+        "plist": str(plist),
+        "arguments": arguments,
+        "calendar": calendar,
+        "recovered_from_unloaded": False,
+        "reloaded": False,
+    }
 
 
 def reload_launchd(plist, expected, *, before, allow_unloaded=False):
@@ -453,6 +471,7 @@ def reload_launchd(plist, expected, *, before, allow_unloaded=False):
         "arguments": arguments,
         "calendar": calendar,
         "recovered_from_unloaded": loaded is None,
+        "reloaded": True,
     }
 
 
@@ -629,7 +648,7 @@ def publisher_binding(content, report_shas):
             return []
         command = []
         for word in [*words, ";"]:
-            if word and any(char not in ";&|<>" for char in word):
+            if word not in (";", "&&", "||", "|", "&"):
                 command.append(word)
                 continue
             for index, arg in enumerate(command):
@@ -647,6 +666,16 @@ def sop_details(path, content, pin):
     bindings = {
         key: sorted(set(pattern.findall(content))) for key, pattern in BINDINGS.items()
     }
+    assignments = {"report_sha": set(), "trend_python": set()}
+    shell = re.sub(r"\\\r?\n", " ", content)
+    for start in SOP_STATEMENT_START.finditer(shell):
+        position = start.end()
+        while match := SOP_ASSIGNMENT.match(shell, position):
+            name, raw = match.groups()
+            if name in assignments:
+                assignments[name].add(unquote(raw))
+            position = match.end()
+    bindings["report_sha"] = sorted(assignments["report_sha"])
     snapshot_path = BINDINGS["snapshot_paths"]
     bindings["git_verify"] = sorted(
         {
@@ -657,7 +686,7 @@ def sop_details(path, content, pin):
         }
     )
     bindings["publish_release"] = publisher_binding(content, bindings["report_sha"])
-    interpreters = {first or second for first, second in SOP_PYTHON.findall(content)}
+    interpreters = assignments["trend_python"]
     return {
         "path": str(path),
         "present": exists(path),
@@ -867,14 +896,15 @@ def scan_references(value, commits, reports, report_day=None):
         for item in value:
             scan_references(item, commits, reports, report_day)
     elif isinstance(value, dict):
-        day = next(
-            (
-                value[key]
-                for key in ("report_day", "report_date", "date", "day")
-                if key in value
-            ),
-            report_day,
-        )
+        origin = value.get("origin")
+        if isinstance(origin, dict) and "report" in origin:
+            report = origin["report"]
+            if not isinstance(report, str) or not REPORT_REFERENCE.search(report):
+                raise ReleaseError("invalid stored report origin reference")
+        days = [value[field] for field in REPORT_DAY_FIELDS if field in value]
+        day = days[0] if days else report_day
+        if any(other != day for other in days[1:]):
+            raise ReleaseError("conflicting report day fields in stored record")
         for field in ("report_version", "revision", "report_revision"):
             revision = value.get(field)
             if revision is None:
@@ -1139,11 +1169,14 @@ def interpreters(project_text, launchd_python, sop_python, source):
 
 
 class Release:
-    def __init__(self, options):
+    def __init__(self, options, *, ci_verifier=None):
         self.options = options
+        self.ci_verifier = ci_verifier or verify_main_ci
         self.home = options.home.resolve(strict=True)
         self.repo = options.repo.resolve(strict=False)
         self.config = self.home / ".config/trend-animals"
+        self.backups = self.config / "release-backups"
+        self.latest_transition = self.backups / "latest-transition.json"
         self.releases = self.config / "skill-releases"
         self.sop = self.config / SOP_FILE
         self.pin = self.config / RELEASE_FILE
@@ -1153,6 +1186,7 @@ class Release:
         self.data = self.home / ".local/share/trend-animals"
         self.evidence = self.data / "reports/_evidence"
         self.dispatch = self.data / ".dispatch"
+        self.claims = self.data / ".claims"
         self.paper_state = self.evidence / ".paper-entry"
         self.paper_database = self.paper_state / "state.sqlite3"
 
@@ -1265,11 +1299,15 @@ class Release:
         today = self.options.now.date()
         yesterday = (today - timedelta(days=1)).isoformat()
         tomorrow = (today + timedelta(days=1)).isoformat()
+        dispatch = self.dispatch / f"trend507-{tomorrow}"
         days = [today.isoformat(), yesterday]
         if (
             self.options.now.hour >= 16
             or any(path.name.startswith(f"{tomorrow}.") for path in state_entries)
             or exists(self.evidence / tomorrow)
+            or exists(dispatch.with_suffix(".attempted"))
+            or exists(dispatch.with_suffix(".lock"))
+            or exists(self.claims / f".official-publisher-{tomorrow}.lock")
         ):
             days.append(tomorrow)
         return days
@@ -1450,11 +1488,31 @@ class Release:
             or not STATE_FILE_CHECKS["paper-handoff.json"](handoff)
         ):
             raise ReleaseError(f"{day}.paper-handoff.json is unfinished or unverified")
+        revision = handoff.get("revision")
+        current = latest is not None and revision == latest["revision"]
+        proof = None
+        if revision is not None:
+            proof = (
+                latest
+                if current
+                else verified_edition(self.evidence / day, day, revision)
+            )
+            if (
+                handoff.get("release") != proof["source"]["commit"]
+                or handoff.get("source_sha256") != proof["report_sha256"]
+                or any(
+                    handoff.get(key) != proof[key]
+                    for key in ("projection_sha256", "selection_sha256")
+                    if key in proof
+                )
+            ):
+                raise ReleaseError(
+                    f"{day}.paper-handoff.json disagrees with its verified edition"
+                )
         if (
             day == today
-            and latest is not None
-            and latest["source"]["commit"] in pins
-            and handoff.get("revision") == latest["revision"]
+            and current
+            and proof["source"]["commit"] in pins
             and handoff.get("phase") == "planning"
         ):
             raise ReleaseError(
@@ -1474,42 +1532,33 @@ class Release:
             ):
                 continue
             outcome = entry.get("request_outcome")
-            if entry.get("completed_at") is not None:
-                if outcome == "sent":
-                    continue
-                if (
-                    outcome == "not_sent"
-                    and day <= today
-                    and entry.get("phase") == "planning"
-                    and handoff.get("phase") == "execution"
-                    and all(
-                        entry.get(key) and entry[key] == handoff.get(key)
-                        for key in identity
-                    )
-                ):
-                    proof = verified_edition(
-                        self.evidence / day, day, handoff["revision"]
-                    )
-                    if (
-                        proof["source"]["commit"] == handoff.get("release")
-                        and handoff["release"] in pins
-                        and proof["report_sha256"] == handoff.get("source_sha256")
-                        and all(
-                            handoff.get(key) == proof.get(key)
-                            for key in ("projection_sha256", "selection_sha256")
-                        )
-                    ):
-                        continue
+            if outcome == "sent" and entry.get("completed_at") is not None:
+                continue
+            if (
+                outcome == "not_sent"
+                and day <= today
+                and entry.get("phase") == "planning"
+                and handoff.get("phase") == "execution"
+                and proof is not None
+                and proof["source"]["commit"] in pins
+                and all(
+                    entry.get(key) and entry[key] == handoff.get(key)
+                    for key in identity
+                )
+            ):
+                # The producer omits completed_at on not_sent. Any unfinished
+                # execution entry is still checked by this loop.
+                continue
             raise ReleaseError(f"{day}.paper-handoff-sends.json has an unfinished send")
 
-    def check_manual_delivery(self, evidence, day, upload):
-        revision = upload.get("revision")
-        if (
-            upload.get("uploaded") is not True
-            or not isinstance(revision, str)
-            or not REVISION.fullmatch(revision)
-        ):
+    def check_manual_delivery(self, evidence, day, upload, *, prior_release=False):
+        if upload.get("uploaded") is not True:
             return
+        revision = upload.get("revision")
+        if not valid_revision(revision):
+            if prior_release:
+                return
+            raise ReleaseError(f"{day}.upload.json has missing or invalid revision")
         proof = verified_edition(evidence, day, revision)
         path = evidence / revision / "paper-display.json"
         if not exists(path):
@@ -1559,7 +1608,6 @@ class Release:
     def report_day_blockers(self, day, entries, pins, *, allow_prior_receipts):
         evidence = self.evidence / day
         dispatch = self.dispatch / f"trend507-{day}"
-        claims = self.data / ".claims"
         reasons = [
             f"{path} exists"
             for path in (
@@ -1580,10 +1628,10 @@ class Release:
         launch = state.get("launch.json")
         try:
             list_directory(self.dispatch)
-            list_directory(claims)
+            list_directory(self.claims)
             for lock in (
                 dispatch.with_suffix(".lock"),
-                claims / f".official-publisher-{day}.lock",
+                self.claims / f".official-publisher-{day}.lock",
                 evidence / "daily-completion.json.lock",
             ):
                 if exists(lock) and held_lock(lock):
@@ -1603,13 +1651,23 @@ class Release:
         }
         try:
             upload = state.get("upload.json", {})
-            self.check_manual_delivery(evidence, day, upload)
             revisions = report_revisions(evidence)
             latest = latest_edition(evidence, day, revisions)
-            active_edition = latest is not None and latest["source"]["commit"] in pins
-            matched_upload = active_edition and upload_matches_edition(
+            edition_pin = latest["source"]["commit"] if latest is not None else None
+            refs = {
+                ref
+                for arg in (launch["argv"] if launch is not None else ())
+                for ref in SHA_REFERENCE.findall(arg)
+            }
+            active_edition = edition_pin in pins
+            prior_launch = (
+                edition_pin is not None and refs == {edition_pin} and not active_edition
+            )
+            matched_upload = (
+                active_edition or prior_launch
+            ) and upload_matches_edition(
                 day,
-                latest["source"]["commit"],
+                edition_pin,
                 latest["revision"],
                 latest,
                 upload,
@@ -1621,19 +1679,18 @@ class Release:
                     "is unverified"
                 )
 
-            self.check_handoff(day, latest, state, pins)
+            launch_pins = pins | {edition_pin} if prior_launch else pins
+            self.check_handoff(day, latest, state, launch_pins)
             # Yesterday's clearly settled prior release may still have incomplete
             # upload receipts. A prior launch must also identify a different pin.
             prior = (
                 allow_prior_receipts
                 and not reasons
-                and (launch is not None or unfinished)
+                and (launch is not None or unfinished or upload.get("uploaded") is True)
                 and prior_release_receipts(evidence, pins, state, revisions, latest)
             )
+            self.check_manual_delivery(evidence, day, upload, prior_release=prior)
             if launch is not None:
-                refs = {
-                    ref for arg in launch["argv"] for ref in SHA_REFERENCE.findall(arg)
-                }
                 if not (prior and refs and pins.isdisjoint(refs)):
                     ident = launch["launch"]
                     host = state.get("host-status.json", {})
@@ -1682,7 +1739,7 @@ class Release:
         if replaced_sha is not None:
             require_sha(replaced_sha)
         snapshot = self.releases / sha
-        require_snapshot(snapshot)
+        require_detached_snapshot(snapshot)
         service = snapshot / SERVICE
         active = self.active()
         content = self.sop_content()
@@ -1729,10 +1786,30 @@ class Release:
             for path, version in versions.items()
         }
 
+    def write_transition(self, binding, state):
+        raw = json.dumps(binding | {"state": state}).encode()
+        atomic_file(self.latest_transition, raw, 0o600)
+
+    def require_transition(self, directory, binding):
+        transition_id = binding.get("transition_id")
+        if (
+            directory.parent != self.backups
+            or not isinstance(transition_id, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", transition_id)
+        ):
+            raise ReleaseError(TRANSITION_ERROR)
+        with owner_file(self.latest_transition, private=True) as stream:
+            latest = json_object(stream.read(4096))
+        if latest not in (
+            binding | {"state": "pending"},
+            binding | {"state": "applied"},
+        ):
+            raise ReleaseError(TRANSITION_ERROR)
+
     def backup(
         self, previous, sha, original, versions, updates, installed, target_launchd
     ):
-        root = self.config / "release-backups"
+        root = self.backups
         if exists(root):
             list_directory(root)
         else:
@@ -1752,9 +1829,13 @@ class Release:
                 entry = directory / path.relative_to(self.home)
                 entry.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 atomic_file(entry, version[0], 0o600)
-        manifest = {
+        binding = {
+            "transition_id": uuid.uuid4().hex,
             "previous_pin": previous,
             "target_sha": sha,
+        }
+        manifest = {
+            **binding,
             "created_at": self.options.now.isoformat(),
             "interpreters": versions,
             "files": self.manifest_bindings(original),
@@ -1775,7 +1856,9 @@ class Release:
             fsync_directory(path)
         for path in (directory, root, root.parent):
             fsync_directory(path)
-        return directory
+        transition = binding | {"backup": directory.name}
+        self.write_transition(transition, "pending")
+        return directory, transition
 
     def candidate_paths(self):
         args = self.options
@@ -1857,10 +1940,16 @@ class Release:
             != 0
         ):
             raise ReleaseError("CI target is not a commit reachable from origin/main")
-        ci = verify_main_ci(sha)
+        ci = self.ci_verifier(sha)
+        if not ci:
+            raise ReleaseError("CI gate did not establish exact-SHA main success")
 
         active = self.active()
         old = active["PIN"]
+        prior_snapshot = self.releases / old
+        if active["SERVICE_ROOT"] != str(prior_snapshot / SERVICE):
+            raise ReleaseError("active SERVICE_ROOT does not identify the PIN snapshot")
+        require_detached_snapshot(prior_snapshot)
         snapshot = self.releases / sha
         source = snapshot / SERVICE
         present = exists(snapshot)
@@ -1896,12 +1985,15 @@ class Release:
         paths = self.candidate_paths()
         if args.sync_host:
             self.validate_candidate_inputs(snapshot, sha, paths, active["SPACE_ID"])
+        schedule_changed = False
         if args.with_schedule:
             planned_plist = (PREPARE.schedule_candidate(self.home), 0o600)
-            if not args.reload_launchd and planned_plist != file_version(self.plist):
+            schedule_changed = planned_plist != file_version(self.plist)
+            if schedule_changed and not args.reload_launchd:
                 raise ReleaseError(
                     "changing the launchd plist requires --reload-launchd"
                 )
+        reload_required = args.reload_launchd and schedule_changed
         plan = {
             "sha": sha,
             "previous_pin": old,
@@ -1910,23 +2002,22 @@ class Release:
             "dry_run": not args.apply,
             "sop_replacements_count": count,
             "host_sync": args.sync_host,
-            "launchd_reload": args.reload_launchd,
+            "launchd_reload": reload_required,
             "actions": [
                 *(["create_detached_snapshot"] if not present else []),
                 "back_up_installed_files",
                 *(["prepare_host_candidates"] if args.sync_host else []),
                 "update_pin_and_sop",
                 *(["install_host_candidates"] if args.sync_host else []),
-                *(["reload_launchd"] if args.reload_launchd else []),
+                *(["reload_launchd"] if reload_required else []),
                 "verify_release",
             ],
             "files": [str(path) for path in (self.pin, self.sop, *paths.values())],
             "interpreters": versions,
         }
+        require_loaded_launchd(self.plist, launchd)
         if not args.apply:
             return plan
-        if args.reload_launchd:
-            require_loaded_launchd(self.plist, launchd)
         if not present:
             if exists(self.releases):
                 list_directory(self.releases)
@@ -1977,15 +2068,16 @@ class Release:
         installed = {path: file_version(path) for path in self.managed_paths()}
         if any(installed[path] != version for path, version in original.items()):
             raise ReleaseError("installed files changed during switch planning")
-        if (
-            self.plist in updates
-            and not args.reload_launchd
-            and updates[self.plist] != original[self.plist]
+        if args.with_schedule and (
+            updates[self.plist] != planned_plist
+            or schedule_changed != (updates[self.plist] != original[self.plist])
         ):
-            raise ReleaseError("changing the launchd plist requires --reload-launchd")
-        if args.reload_launchd:
-            require_loaded_launchd(self.plist, launchd)
-        backup = self.backup(
+            raise ReleaseError("launchd plist changed during switch planning")
+        skip_reload = args.reload_launchd and not reload_required
+        live_readback = require_loaded_launchd(
+            self.plist, candidate_launchd if skip_reload else launchd
+        )
+        backup, transition = self.backup(
             old,
             sha,
             original,
@@ -1999,9 +2091,11 @@ class Release:
             updates,
             original,
             backup,
+            transition,
             replaced=old,
-            schedule=candidate_launchd if args.reload_launchd else None,
+            schedule=candidate_launchd if reload_required else None,
             loaded_schedules=(launchd,),
+            readback=live_readback if skip_reload else None,
         )
 
     def install_release(
@@ -2010,11 +2104,13 @@ class Release:
         updates,
         original,
         backup,
+        transition,
         *,
         replaced,
         schedule,
         loaded_schedules,
         allow_unloaded=False,
+        readback=None,
     ):
         try:
             update_files(updates, original)
@@ -2026,10 +2122,12 @@ class Release:
                     allow_unloaded=allow_unloaded,
                 )
                 if schedule is not None
-                else None
+                else readback
             )
             sha = plan["sha"]
             verified = self.verify(sha, replaced if sha != replaced else None)
+            state = "rolled_back" if self.options.command == "rollback" else "applied"
+            self.write_transition(transition, state)
         except RELEASE_ERRORS as e:
             details = dict(getattr(e, "details", {}))
             details["backup_dir"] = str(backup)
@@ -2050,6 +2148,13 @@ class Release:
         previous, target_sha = manifest["previous_pin"], manifest["target_sha"]
         require_sha(previous)
         require_sha(target_sha)
+        transition = {
+            "backup": directory.name,
+            "transition_id": manifest.get("transition_id"),
+            "previous_pin": previous,
+            "target_sha": target_sha,
+        }
+        self.require_transition(directory, transition)
         allowed = {
             str(path.relative_to(self.home)): path for path in self.managed_paths()
         }
@@ -2090,12 +2195,12 @@ class Release:
             if self.plist in updates
             else None
         )
-        return previous, target_sha, updates, targets, installed, target_launchd
+        return transition, updates, targets, installed, target_launchd
 
     def transition_state(
         self,
-        previous,
-        target,
+        directory,
+        transition,
         updates,
         targets,
         installed,
@@ -2103,7 +2208,9 @@ class Release:
         prior_launchd,
         target_launchd,
     ):
-        message = "backup does not match the current installed release transition"
+        self.require_transition(directory, transition)
+        previous, target = transition["previous_pin"], transition["target_sha"]
+        message = TRANSITION_ERROR
         if self.active()["PIN"] not in (previous, target):
             raise ReleaseError(message)
         actual = {path: file_version(path) for path in self.managed_paths()}
@@ -2128,16 +2235,19 @@ class Release:
                     or (not applied and candidate_job and not prior_job)
                 ):
                     raise ReleaseError(message)
-        elif not applied:
-            raise ReleaseError(message)
+        else:
+            if not applied:
+                raise ReleaseError(message)
+            require_loaded_launchd(self.plist, prior_launchd)
         return {path: actual[path] for path in updates}
 
     def rollback(self):
         args = self.options
         directory = args.backup_dir.absolute()
-        previous, target, updates, targets, installed, target_launchd = (
-            self.read_backup(directory)
+        transition, updates, targets, installed, target_launchd = self.read_backup(
+            directory
         )
+        previous, target = transition["previous_pin"], transition["target_sha"]
         active = self.active()
         pin = active["PIN"]
         reload = args.reload_launchd and self.plist in updates
@@ -2153,7 +2263,7 @@ class Release:
                 )
 
         snapshot = self.releases / previous
-        require_snapshot(snapshot)
+        require_detached_snapshot(snapshot)
         service = snapshot / SERVICE
         prior_release = parse_release(updates[self.pin][0])
         if (prior_release["PIN"], prior_release["SERVICE_ROOT"]) != (
@@ -2207,8 +2317,8 @@ class Release:
         }
         self.require_settled(pin, extra_pins=(previous, target))
         original = self.transition_state(
-            previous,
-            target,
+            directory,
+            transition,
             updates,
             targets,
             installed,
@@ -2223,6 +2333,7 @@ class Release:
             updates,
             original,
             directory,
+            transition,
             replaced=target,
             schedule=launchd if reload else None,
             loaded_schedules=(target_launchd, launchd),
@@ -2277,24 +2388,24 @@ class Release:
                                 if isinstance(value, dict)
                             )
                         if any(
-                            "day" in record and record["day"] != day
+                            record[field] != day
                             for record in records
+                            for field in REPORT_DAY_FIELDS
+                            if field in record
                         ):
                             raise ReleaseError(
                                 f"receipt day does not match filename day {day}"
                             )
-                        commits = set()
-                        scan_references(state, commits, daily_reports, day)
+                        scan_references(state, daily_commits, daily_reports, day)
                         if (
                             suffix in ("upload.json", "legacy-upload.json")
                             and state.get("uploaded") is True
-                            and state.get("revision") is None
-                            and not commits
+                            and not valid_sha(state.get("release"))
+                            and not valid_revision(state.get("revision"))
                         ):
                             raise ReleaseError(
                                 "terminal upload has no release SHA or revision"
                             )
-                        daily_commits.update(commits)
                     except (OSError, ValueError, TypeError) as e:
                         raise ReleaseError(f"{path}: {e}") from e
         protect(
@@ -2391,21 +2502,28 @@ def options(argv):
     args = parser.parse_args(argv)
     args.home = getattr(args, "home", None) or Path.home()
     args.repo = getattr(args, "repo", Path("/Users/ray/projects/open_trader"))
-    now = getattr(args, "now", None)
-    args.now = datetime.fromisoformat(now) if now is not None else datetime.now(TAIPEI)
-    if args.now.tzinfo is None:
-        args.now = args.now.replace(tzinfo=TAIPEI)
-    args.now = args.now.astimezone(TAIPEI)
+    args.now = getattr(args, "now", None)
+    args.now_explicit = args.now is not None
     return args
 
 
-def main(argv=None):
+def main(argv=None, *, ci_verifier=None, now=None):
     try:
         args = options(argv)
-        release = Release(args)
+        apply = getattr(args, "apply", False)
+        if apply and args.now_explicit:
+            raise ReleaseError("--now cannot be used with --apply")
+        if args.now_explicit:
+            now = datetime.fromisoformat(args.now)
+        elif now is None:
+            now = datetime.now(TAIPEI)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=TAIPEI)
+        args.now = now.astimezone(TAIPEI)
+        release = Release(args, ci_verifier=ci_verifier)
         command = "verify_command" if args.command == "verify" else args.command
         action = getattr(release, command)
-        if getattr(args, "apply", False):
+        if apply:
             with release.mutation_lock():
                 result = action()
         else:
