@@ -608,20 +608,22 @@ or disputed. Reply with and track the disposition of top-level/review-body findi
 A review result is not GitHub APPROVE or merge authority.
 
 Treat design-intent drift and expectation changes as the required confirmation
-breakpoint. Specifically, pause and confirm with Ray in concise normal chat
-before implementing whenever:
+breakpoint:
 
-- A review finding conflicts with the approved scope, operating flow, or explicit
-  non-goals (indicating the reviewer did not apply the approved design intent or
-  asks to defend out-of-scope scenarios or add unplanned persistence, migrations,
-  or subsystems). If the request is clearly outside the approved design intent,
-  Main records a nonblocking out-of-scope rationale and clarifies the approved
-  design intent to the reviewer rather than patching blindly; if the finding
-  exposes a real gap that warrants expanding the design, obtain Ray's approval
-  first.
-- A proposed repair would change any design expectation, contract, or existing
-  test expectation or fixture semantics. Never silently adjust design or test
-  expectations to satisfy a review comment.
+- When a review finding conflicts with the approved scope, operating flow, or
+  explicit non-goals (demanding defense of excluded hypotheticals or unplanned
+  persistence, migrations, or subsystems), Main declines clearly out-of-scope
+  demands directly with a recorded nonblocking rationale and clarifies the
+  approved design intent to the reviewer rather than patching blindly. Pause and
+  confirm with Ray before implementing if the finding exposes a genuine gap that
+  warrants expanding the approved design.
+- Confirmed regressions introduced by the current diff to existing contracts or
+  protections are never declined as out-of-scope merely because the affected
+  subsystem is a non-goal; fix them or obtain Ray's explicit disposition.
+- Whenever a proposed repair would change any design expectation, contract, or
+  existing test expectation or fixture semantics, pause and confirm with Ray in
+  concise normal chat first; never silently adjust design or test expectations
+  to satisfy a review comment.
 
 Continue independent in-scope work where possible. A comment is evidence to
 assess, not authority to alter the approved contract. Report disputed or
@@ -641,14 +643,15 @@ hold for the current PR candidate:
 
 - The local `gpt-6.2-astra` reviewer (`xhigh`, default tier) has completed the
   independent review of the current published head and base.
-- Every confirmed P0/P1 finding within the approved scope and design intent has a
-  published fix with focused verification and refreshed independent review, or
-  an explicit disposition from Ray.
+- Every confirmed P0/P1 finding within the approved scope and design intent —
+  plus any confirmed regression introduced by the current diff to existing
+  contracts or protections — has a published fix with focused verification and
+  refreshed independent review, or an explicit disposition from Ray.
 - The exact PR candidate for the current head has `CI / required` at `SUCCESS`.
 
 Review does not require proving that every imagined or out-of-scope failure mode
 is impossible; it ends once the approved simple, working design passes focused
-verification, confirmed in-scope blockers are resolved, and `CI / required` is
+verification, confirmed blockers are resolved, and `CI / required` is
 `SUCCESS`. Record fresh complete feedback, declined out-of-scope items with
 their rationale, and all dispositions concisely in the merge handoff. Unfinished
 verification, review and repair work remains Main-owned. Continue pending

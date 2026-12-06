@@ -311,24 +311,27 @@ thread. Main may reply and resolve verified addressed threads only after the fix
 is published and verified; reading, assignment, outdated status or dispute is not
 resolution. Reply and track dispositions for top-level/review-body findings.
 Small real bugs that fit the approved scope and design flow are fixed
-automatically without artificial round limits. The required breakpoint for user
-confirmation is when a review finding conflicts with the approved scope,
-operating flow, or explicit non-goals (showing the reviewer expanded beyond the
-approved design intent) or when a repair would alter any design expectation or
-test expectation: decline clearly out-of-scope demands with a recorded rationale
-and clarify the approved design intent instead of adding unplanned subsystems,
-and pause for Ray's confirmation before expanding the design or changing any
-design or test expectation. Keep ownership until the defined handoff
-or recorded stopping condition. Completed review and repaired blockers remain
-Main's responsibility. Report unfinished review, feedback and verification.
+automatically without artificial round limits. When a review finding demands
+unplanned subsystems or defense of excluded hypotheticals outside the approved
+design intent, Main declines the clearly out-of-scope demand directly with a
+recorded rationale and clarifies the approved design intent instead of patching
+blindly. Confirmed regressions introduced by the current diff to existing
+contracts or protections still block (even if the affected subsystem is an
+untouched non-goal) and must be fixed or explicitly dispositioned by Ray. Pause
+and confirm with Ray before expanding the approved design or changing any design
+expectation, contract, or existing test expectation. Keep ownership until the
+defined handoff or recorded stopping condition. Completed review and repaired
+blockers remain Main's responsibility. Report unfinished review, feedback and
+verification.
 Main requests Ray's merge approval only after local Astra review of the current
 head is complete, every confirmed P0/P1 finding within the approved scope and
-design intent has a published fix with focused verification and refreshed review
-or an explicit Ray disposition, and `CI / required` for the current PR candidate
-is `SUCCESS`. Review ends when the approved simple, working design is verified
-and confirmed in-scope blockers are fixed; do not expand code solely to defend
-every hypothetical scenario. Record declined out-of-scope or nonblocking items
-concisely in the merge handoff. After explicit
+design intent (plus any confirmed regression this diff introduces to existing
+contracts or protections) has a published fix with focused verification and
+refreshed review or an explicit Ray disposition, and `CI / required` for the
+current PR candidate is `SUCCESS`. Review ends when the approved simple, working
+design is verified and confirmed blockers are fixed; do not expand code solely
+to defend every hypothetical scenario. Record declined out-of-scope or
+nonblocking items concisely in the merge handoff. After explicit
 authorization for that PR's merge, verify repository, base `main`, open state,
 expected head SHA and absence of conflicts. Then merge through GitHub with the
 expected head. Unknown mergeability needs a bounded metadata refresh. An actual
