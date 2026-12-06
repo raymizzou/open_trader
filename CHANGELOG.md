@@ -4,6 +4,10 @@
 
 # Changelog
 
+## 2026-12-06 — 统一 Mini Neon Main 默认启动为方式 1
+
+- 同步仓库内三角色工作流文档（`AGENTS.md`、`docs/operations/agent-verification.md`、`services/trend_v3/AGENTS.md`）：Mini 启动 Neon Main（AGY）改为默认使用 `agy --dangerously-skip-permissions`（不传 `--agent mini-main`，避免 AGY CLI 丢失 shell/写工具），并在任务启动时显式读取 `/Users/ray/.gemini/config/agents/mini-main/agent.md`、`/Users/ray/.codex/AGENTS.md` 与当前 checkout 的 `AGENTS.md`。本变更仅限文档，不涉及业务代码、CI 或主机部署。
+
 ## 2026-12-06 — Trend V3 与 Legacy OpenTrader 分开发布
 
 - Trend V3 在 Mini 通过 Skill 切换滚动快照。切换或回滚前须确认旧版本绑定的日报工作已结清。默认保留当前版和最近两个旧版。日报 tab、未平模拟仓位和待核平仓引用的旧版，以及累计凯利统计仍需读取的已平仓模拟交易开仓快照，均须保留。无法确认无引用时保留快照。只在调度 plist 变更时重载 launchd。该流程豁免 Legacy 的 Deployment Preflight、Host Readiness 和 Production Smoke。

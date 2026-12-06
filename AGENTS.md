@@ -98,8 +98,10 @@ pulling this file alone does not synchronize global configuration or dependencie
 ## Plans and handoffs
 
 The 2026-12-05 three-role workflow applies to `raymizzou/open_trader`. On Mini,
-launch Neon Main (AGY) with `--agent mini-main`. At task start, Main reads this
-checkout's `AGENTS.md` and `/Users/ray/.codex/AGENTS.md`. Main owns investigation,
+launch Neon Main (AGY) with `agy --dangerously-skip-permissions` (without
+`--agent mini-main`, which drops shell/write tools in AGY CLI). At task start,
+Main reads `/Users/ray/.gemini/config/agents/mini-main/agent.md`,
+`/Users/ray/.codex/AGENTS.md`, and this checkout's `AGENTS.md`. Main owns investigation,
 planning, dispatch, verification, acceptance, and all Git and GitHub writes.
 After plan approval, Main launches a fresh worker in a visible Herdr pane in the
 same task tab. The worker uses `gpt-6.2-sol` with `high` reasoning and
