@@ -1,5 +1,24 @@
 # Trusted daily-host update candidates
 
+## Release CLI
+
+Use `python3 services/trend_v3/host/release.py` from the repository root.
+`status` and `verify` inspect the installed release. `switch` and `rollback`
+preview changes by default and require explicit authorization for `--apply`.
+Run them in an idle window. The CLI serializes its own mutations on this Mini
+and checks existing host locks, progress records and SQLite ledgers read-only.
+Host jobs and SQLite writers use their own coordination. A switch backs up
+the installed pin and SOP and records any host
+files included in the change. Keep the returned backup path for rollback.
+When requested with `--sync-host`, the CLI calls `prepare.py` in private staging
+before replacing installed files. Schedule activation requires
+`--with-schedule --reload-launchd`. See the
+[Mini deployment procedure](../AGENTS.md#deployment-on-mini).
+
+`prune [--keep N]` is strictly read-only. It lists eligible snapshots and
+exact `git -C <repo> worktree remove <path>` suggestions for separately
+authorized operator execution in an idle window.
+
 These sources adapt the existing installed daily launcher, sync verifier and
 sync companion. They are candidates only. No installed file, launchd job,
 credential, share permission, or runtime was changed by this task.
