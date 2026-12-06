@@ -17,8 +17,12 @@ from collection import (
     archive_visual_observation,
     board_archive_entry,
     board_class_version,
+    board_row_page_date,
+    board_row_scope,
     board_text,
     board_timeline_broke_scope,
+    canonical_page_timestamp,
+    comparison_member_proof,
     comparison_proof_scope,
     comparison_snapshot,
     effective_parent_at,
@@ -27,6 +31,7 @@ from collection import (
     formal_comparison_member_entries,
     full_board_rows,
     identical_visual_files,
+    live_member_scan,
     locked_file_dir,
     member_conflict_rows,
     member_scan_scope,
@@ -208,42 +213,56 @@ def invalidate_partial_board_watermarks(state, raw_rows, conflicts, current, pag
                 clear_watermark(state, name, field)
 
 
-def archived_board_context(args, observed):
-    launched_at = instant(args.launched_at)
+def verified_archived_pool(state_dir_fd, day, launch, launched_at, receipts):
     try:
-        with open_nofollow_dir(args.day, parent_fd=args.state_dir_fd) as fd:
+        with open_nofollow_dir(day, parent_fd=state_dir_fd) as fd:
             raw = read_nofollow_bytes(
                 fd, "visual-evidence-pool.json", missing_ok=True,
                 private=True, max_bytes=None,
             )
-            receipts = read_formal_board_receipts(
-                fd, args.day, args.launch, launched_at,
-            )
     except FileNotFoundError:
         return [], []
-    boards, members = [], []
-    if raw is not None:
-        start, end = visual_report_window(args.day)
-        validated = validate_visual_pool(
-            json.loads(raw), args.day, args.launch, start, end, launched_at,
-            extra_boards=[
-                entry for receipt in receipts
-                for entry in formal_board_observations(receipt)
-            ],
-        )
-        boards = [
-            entry for entry in validated["board_observations"] if entry[1] <= observed
-        ]
-        members = [
-            entry for entry in validated["member_observations"] if entry[1] <= observed
-        ]
-    return merge_board_observations(
+    if raw is None:
+        return [], []
+    pool = json.loads(raw)
+    if launch is None:
+        launch = pool.get("launch") if isinstance(pool, dict) else None
+        if not isinstance(launch, str) or not re.fullmatch(r"[a-f0-9]{32}", launch):
+            return [], []
+        if receipts and receipts[0].proof["launch"] != launch:
+            return [], []
+    start, end = visual_report_window(day)
+    validated = validate_visual_pool(
+        pool, day, launch, start, end, launched_at,
+        extra_boards=[
+            entry for receipt in receipts
+            for entry in formal_board_observations(receipt)
+        ],
+    )
+    return validated["board_observations"], validated["member_observations"]
+
+
+def archived_board_context(args, observed):
+    launched_at = instant(args.launched_at)
+    receipts = formal_receipts_in_dir(
+        args.state_dir_fd, args.day, args.launch, launched_at,
+    )
+    archived, archived_members = verified_archived_pool(
+        args.state_dir_fd, args.day, args.launch, launched_at, receipts,
+    )
+    boards = [entry for entry in archived if entry[1] <= observed]
+    members = [entry for entry in archived_members if entry[1] <= observed]
+    boards = merge_board_observations(
         boards, (
             entry for receipt in receipts
             for entry in formal_board_observations(receipt, cutoff=observed)
         ),
-    ), merge_member_observations(
-        members, formal_comparison_member_entries(receipts, observed, launched_at),
+    )
+    return boards, merge_member_observations(
+        members, formal_comparison_member_entries(
+            receipts, observed, launched_at, parent_boards=boards,
+            hourly_members=members,
+        ),
     )
 
 
@@ -566,15 +585,13 @@ def board_observation(state, args, board, observed):
 FIELDS = ("temperature", "strength", "signals")
 
 
-def daily_formal_receipts(state_dir_fd, day, before, *, launch=None, launched_at=None):
+def daily_formal_receipts(state_dir_fd, day, *, launch=None, launched_at=None):
     for report_day in (day, (date.fromisoformat(day) - timedelta(days=1)).isoformat()):
         same_day = report_day == day
-        for receipt in formal_receipts_in_dir(
+        yield from formal_receipts_in_dir(
             state_dir_fd, report_day, launch if same_day else None,
             launched_at if same_day else None,
-        ):
-            if receipt.observed < before:
-                yield receipt
+        )
 
 
 def formal_receipts_in_dir(state_dir_fd, day, launch=None, launched_at=None):
@@ -622,12 +639,16 @@ def prior_members(args, name, candidate, observed):
     matching = []
     launched_at = instant(getattr(args, "launched_at", None))
     formal_boards = []
+    receipts_by_day = {}
     for receipt in daily_formal_receipts(
-        args.state_dir_fd, args.day, observed,
+        args.state_dir_fd, args.day,
         launch=args.launch, launched_at=launched_at,
     ):
-        board, _, _, completed_at, _, _ = receipt
+        board, completed_at = receipt.proof, receipt.completed
         day = board["report_date"]
+        receipts_by_day.setdefault(day, []).append(receipt)
+        if receipt.observed >= observed:
+            continue
         formal_boards.extend(formal_board_observations(receipt, cutoff=observed))
         rows = [
             row
@@ -669,24 +690,43 @@ def prior_members(args, name, candidate, observed):
             )
             if scope is not None and same_board_class_scope(*scope, *board_scope):
                 snapshot = comparison_snapshot(proof, row_date)
-                observations.append((at, (scope,), snapshot))
-        scopes = tuple(scopes[0] for _, scopes, _ in observations)
+                observations.append((at, (scope,), snapshot, board_observed))
+        scopes = tuple(scopes[0] for _, scopes, _, _ in observations)
         if observations and not comparison_scopes_agree(scopes):
-            matching.append((max(item[0] for item in observations), scopes, None))
+            matching.append((
+                max(item[0] for item in observations), scopes, None, board_observed,
+            ))
         else:
             matching.extend(observations)
     if not matching:
         return {}, {}, False
     latest_at = max(item[0] for item in matching)
     latest = [item for item in matching if item[0] == latest_at]
-    latest_scopes = [scope for _, scopes, _ in latest for scope in scopes]
+    latest_scopes = [scope for _, scopes, _, _ in latest for scope in scopes]
     if any(item[2] is None for item in latest) or not comparison_scopes_agree(
         latest_scopes,
     ):
         return {}, {}, False
-    timeline = reconcile_board_batches(formal_boards)
+    hourly_boards, hourly_scans = [], []
+    previous_day = (date.fromisoformat(args.day) - timedelta(days=1)).isoformat()
+    for day in (previous_day, args.day):
+        same_day = day == args.day
+        boards, scans = verified_archived_pool(
+            args.state_dir_fd, day, args.launch if same_day else None,
+            launched_at if same_day else None, receipts_by_day.get(day, ()),
+        )
+        hourly_boards.extend(item for item in boards if item[1] < observed)
+        hourly_scans.extend(item for item in scans if item[1] < observed)
+    timeline = reconcile_board_batches(
+        merge_board_observations(hourly_boards, formal_boards),
+    )
+    if any(
+        batch.present_roster is not None and name not in batch.present_roster
+        for batch in timeline if latest_at < batch.at < observed
+    ):
+        return {}, {}, False
     selected = []
-    for at, scopes, snapshot in matching:
+    for at, scopes, snapshot, board_obs in matching:
         if not comparison_scopes_agree([*latest_scopes, *scopes]):
             continue
         if at < latest_at and any(
@@ -694,14 +734,47 @@ def prior_members(args, name, candidate, observed):
             for scope in scopes
         ):
             continue
-        selected.append((at, scopes, snapshot))
+        selected.append((at, scopes, snapshot, board_obs))
     if not comparison_scopes_agree(
-        [*latest_scopes, *(scope for _, scopes, _ in selected for scope in scopes)],
+        [*latest_scopes, *(scope for _, scopes, _, _ in selected for scope in scopes)],
     ):
         return {}, {}, False
-    by_time = {}
-    for at, _, snapshot in selected:
+    by_time, scopes_by_time, receipt_at_by_time = {}, {}, {}
+    for at, scopes, snapshot, board_obs in selected:
         by_time.setdefault(at, []).append(snapshot)
+        scopes_by_time.setdefault(at, []).extend(scopes)
+        receipt_at_by_time[at] = max(receipt_at_by_time.get(at, at), board_obs)
+    for _, at, scan in hourly_scans:
+        if (
+            at not in by_time or scan["group"] != name
+            or not live_member_scan(scan, timeline)
+        ):
+            continue
+        scan_scope = member_scan_scope(scan)
+        scan_page_date = (
+            canonical_page_timestamp(scan["page_timestamp"]), scan["row_date"],
+        )
+        if board_timeline_broke_scope(
+            timeline, name, scan_scope, at, receipt_at_by_time[at],
+        ) or any(
+            (row := batch.rows.get(name)) is not None
+            and board_row_page_date(row) == scan_page_date
+            and not same_board_class_scope(*scan_scope, *board_row_scope(row))
+            for batch in timeline if batch.at > at
+        ):
+            continue
+        if not comparison_scopes_agree([
+            *latest_scopes, *scopes_by_time[at], scan_scope,
+        ]):
+            by_time[at].append(None)
+            continue
+        proof = comparison_member_proof(scan)
+        snapshot = comparison_snapshot(proof, scan["row_date"])
+        if snapshot is not None:
+            # Hourly evidence can dispute a formal roster without certifying it.
+            facts, stale, _, roster_closed = snapshot
+            snapshot = facts, stale, False, roster_closed
+        by_time[at].append(snapshot)
     merged = replay_comparison_receipt(by_time)
     return merged[:3] if merged is not None else ({}, {}, False)
 
@@ -915,10 +988,11 @@ def members_observation(state, args, payload, observed):
     receipts = formal_receipts_in_dir(
         args.state_dir_fd, args.day, args.launch, launched_at,
     )
-    timeline = reconcile_board_batches(merge_board_observations(boards, (
+    boards = merge_board_observations(boards, (
         entry for receipt in receipts
         for entry in formal_board_observations(receipt, cutoff=observed)
-    )))
+    ))
+    timeline = reconcile_board_batches(boards)
     withheld = {
         "status": "partial", "complete": False, "changes": [], "members": [],
         "stale_members": [],
@@ -927,12 +1001,15 @@ def members_observation(state, args, payload, observed):
     cutoff_parent = effective_parent_at(timeline, name, cutoff)
     target_row = cutoff_parent[1] if cutoff_parent[0] == "present" else None
     parent_inapplicable = target_row is not None and not target_row["applicable"]
+    hourly_members = [
+        (page_time(scan), instant(scan["observed_at"]), scan)
+        for scan in pool["member_observations"]
+    ]
     merged_members = merge_member_observations(
-        (
-            (page_time(scan), instant(scan["observed_at"]), scan)
-            for scan in pool["member_observations"]
+        hourly_members, formal_comparison_member_entries(
+            receipts, observed, launched_at, parent_boards=boards,
+            hourly_members=hourly_members,
         ),
-        formal_comparison_member_entries(receipts, observed, launched_at),
     )
     live_batches = live_hourly_batches(
         (scan for _, _, scan in merged_members), timeline, name, observed,
