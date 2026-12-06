@@ -4,6 +4,10 @@
 
 # Changelog
 
+## 2026-12-06 — 统一 Mini Neon Main 默认启动为方式 1
+
+- 同步仓库内三角色工作流文档（`AGENTS.md`、`docs/operations/agent-verification.md`、`services/trend_v3/AGENTS.md`）：Mini 启动 Neon Main（AGY）改为默认使用 `agy --dangerously-skip-permissions`（不传 `--agent mini-main`，避免 AGY CLI 丢失 shell/写工具），并在任务启动时显式读取 `/Users/ray/.gemini/config/agents/mini-main/agent.md`、`/Users/ray/.codex/AGENTS.md` 与当前 checkout 的 `AGENTS.md`。本变更仅限文档，不涉及业务代码、CI 或主机部署。
+
 ## 2026-12-05 — Trend V3 日报统一整点与模拟盘午夜交接（#599）
 
 - 台北时间前一日 16:00 启动原日报 tab，漏开时由报告日窗口内下一个合资格整点补建。停用晨报专用触发、兜底及启动重试，首版和修订使用实际证据截至。历史各版保留原截至，仍可读取。

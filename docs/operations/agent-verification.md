@@ -22,8 +22,10 @@ Delegate implementation only when the user or applicable instructions authorize
 it. Give the worker the approved scope, worktree, and verification contract.
 The 2026-12-05 OpenTrader default assigns investigation, planning, dispatch,
 verification, acceptance, and all Git and GitHub writes to Neon Main. On Mini,
-start AGY with `--agent mini-main` and verify the selected role. Main reads
-`/Users/ray/.codex/AGENTS.md` and the target checkout's `AGENTS.md` at task start.
+start AGY with `agy --dangerously-skip-permissions` (without `--agent mini-main`,
+which drops shell/write tools in AGY CLI) and verify the startup reads. Main reads
+`/Users/ray/.gemini/config/agents/mini-main/agent.md`,
+`/Users/ray/.codex/AGENTS.md`, and the target checkout's `AGENTS.md` at task start.
 
 After plan approval, use native `hc` to start a fresh worker in a visible pane
 in Main's verified task tab. Use the installed delegation-channel SOP to resolve

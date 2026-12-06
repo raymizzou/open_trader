@@ -174,8 +174,10 @@ describes the private journal shared with the official daily report.
 ## Implementation
 
 Follow the OpenTrader three-role workflow. On Mini, start Neon Main (AGY) with
-`--agent mini-main`. At task start, Main reads the target checkout's
-`AGENTS.md` and `/Users/ray/.codex/AGENTS.md`. After plan approval, Main
+`agy --dangerously-skip-permissions` (without `--agent mini-main`, which drops
+shell/write tools in AGY CLI). At task start, Main reads
+`/Users/ray/.gemini/config/agents/mini-main/agent.md`,
+`/Users/ray/.codex/AGENTS.md`, and the target checkout's `AGENTS.md`. After plan approval, Main
 launches a fresh worker in a visible Herdr pane in the same owning task tab.
 Use `gpt-6.2-sol`, `high` reasoning and `service_tier="fast"` (readback
 `priority`). Main verifies the launch and the worker's explicit brief ACK
