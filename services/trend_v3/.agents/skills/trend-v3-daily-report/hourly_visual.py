@@ -572,18 +572,16 @@ def members_observation(state, args, payload, observed):
     }
     if not live_member_scan(current_entry, timeline):
         return withheld
-    candidate_scope = (
-        candidate["version"], active["page_timestamp"], candidate["row_date"],
-    )
+    effective_scope = member_scan_scope(current_entry)
     group_scans = [
         (visual_instant(scan["observed_at"]), scan)
         for scan in pool["member_observations"] if scan["group"] == name
-        and same_board_class_scope(*member_scan_scope(scan), *candidate_scope)
+        and same_board_class_scope(*member_scan_scope(scan), *effective_scope)
         and live_member_scan(scan, timeline)
     ]
     latest_at = max(at for at, _ in group_scans)
     if timeline and board_timeline_broke_scope(
-        timeline, name, candidate_scope, latest_at, timeline[-1].at,
+        timeline, name, effective_scope, latest_at, timeline[-1].at,
     ):
         return withheld
     latest_scans = [scan for at, scan in group_scans if at == latest_at]
@@ -603,9 +601,10 @@ def members_observation(state, args, payload, observed):
                 stale_members.append(row)
         stale_members.sort(key=lambda row: tuple(row[key] for key in MEMBER_IDENTITY))
     if complete:
-        state["completed"][name] = candidate["version"]
+        effective_version = effective_scope[0]
+        state["completed"][name] = effective_version
         state.setdefault("completed_dates", {})[name] = candidate["row_date"]
-        kind, version = candidate["version"]
+        kind, version = effective_version
         if kind == "class":
             state.setdefault("class_versions", {})[name] = class_marker(
                 version, candidate["row_date"],

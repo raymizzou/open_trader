@@ -2564,11 +2564,27 @@ def ordered_class_scans(scans):
     ) if len(scans) > 1 else scans
 
 
-def raw_scan_conflicts(scans, raw_last):
+def raw_scan_conflicts(scans, raw_last, parent=None):
     key, page, row_date = member_scan_scope(raw_last)
     keys = [key]
+    page_date = canonical_page_timestamp(page), row_date
     if key[0] == "class":
-        keys.append(["page", canonical_page_timestamp(page)])
+        keys.append(["page", page_date[0]])
+    elif (
+        parent is not None and parent[0] == "present"
+        and board_text(parent[1].get("version"))
+        and board_row_page_date(parent[1]) == page_date
+    ):
+        keys.append(["class", parent[1]["version"]])
+    else:
+        explicit = {
+            scope[0][1] for scan in scans
+            if (scope := member_scan_scope(scan))[0][0] == "class"
+            and board_row_page_date(scan) == page_date
+        }
+        if len(explicit) == 1:
+            version, = explicit
+            keys.append(["class", version])
     comparable = [
         scan for scan in scans
         if scan["row_date"] == row_date and member_scan_scope(scan)[0] in keys
@@ -2666,8 +2682,8 @@ def export_classes(entries, timeline):
     }
     for (observed, name), scans in sorted(batches.items()):
         raw_last = ordered_class_scans(scans)[0]
-        latest_scan[name] = raw_last, raw_scan_conflicts(scans, raw_last)
         parent = effective_parent_at(timeline, name, observed)
+        latest_scan[name] = raw_last, raw_scan_conflicts(scans, raw_last, parent)
         resolved_parent = (
             next_resolved_parent(timeline, name, observed)
             if parent[0] == "ambiguous" else None
@@ -2796,13 +2812,14 @@ def comparison_member_proof(scan):
 
 
 def comparison_matches_parent(scan, parent, page_timestamp):
-    if parent is None or parent["row_date"] != scan["row_date"]:
+    if parent is None:
         return False
-    version = board_class_version(parent, page_timestamp)
-    scan_version, scan_page, _ = member_scan_scope(scan)
-    if scan_version != version:
-        return False
-    return version[0] == "class" or canonical_page_timestamp(scan_page) == version[1]
+    return same_board_class_scope(
+        *member_scan_scope(scan),
+        board_class_version(parent, page_timestamp),
+        page_timestamp,
+        parent["row_date"],
+    )
 
 
 def export_board_acquisition(entry, class_entries, timeline):
