@@ -1689,28 +1689,32 @@ def locked_file_dir(dir_fd, lock_name):
         yield info
 
 
-def read_visual_bytes(stream, info, *, private=False):
+def read_visual_bytes(stream, info, *, private=False, max_bytes=16_000_000):
     if not private:
         return stream.read()
-    limit = 16_000_000
     if (
         info.st_uid != os.geteuid() or info.st_nlink != 1
-        or info.st_mode & 0o077 or info.st_size > limit
+        or info.st_mode & 0o077
+        or (max_bytes is not None and info.st_size > max_bytes)
     ):
         raise PermissionError(
             "visual input ownership, type or permissions do not match"
         )
-    raw = stream.read(limit + 1)
-    if len(raw) > limit:
+    if max_bytes is None:
+        return stream.read()
+    raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
         raise ValueError("visual input exceeds the supported size")
     return raw
 
 
-def read_nofollow_bytes(dir_fd, filename, *, missing_ok=False, private=False):
+def read_nofollow_bytes(
+    dir_fd, filename, *, missing_ok=False, private=False, max_bytes=16_000_000,
+):
     with open_regular_file(dir_fd, filename, missing_ok=missing_ok) as (stream, info):
         if stream is None:
             return None
-        return read_visual_bytes(stream, info, private=private)
+        return read_visual_bytes(stream, info, private=private, max_bytes=max_bytes)
 
 
 def identical_visual_files(input_dir, input_name, info, output_dir, output_name):
@@ -1764,12 +1768,16 @@ def ordered_explicit_page_tie(entries, entry):
     return entries
 
 
-def archive_visual_observation(args, kind, observed, evidence):
-    filename = "visual-evidence-pool.json"
-    entry = evidence | {
+def visual_observation_entry(args, observed, evidence):
+    return evidence | {
         "report_date": args.day, "launch": args.launch, "slot": args.slot,
         "observed_at": observed.isoformat(),
     }
+
+
+def archive_visual_observation(args, kind, observed, evidence):
+    filename = "visual-evidence-pool.json"
+    entry = visual_observation_entry(args, observed, evidence)
     start, end = visual_report_window(args.day)
     launched_at = visual_instant(args.launched_at)
     with (
@@ -1778,7 +1786,9 @@ def archive_visual_observation(args, kind, observed, evidence):
         ) as fd,
         locked_file_dir(fd, filename + ".lock"),
     ):
-        raw = read_nofollow_bytes(fd, filename, missing_ok=True)
+        raw = read_nofollow_bytes(
+            fd, filename, missing_ok=True, private=True, max_bytes=None,
+        )
         if raw is not None:
             pool = json.loads(raw)
             validate_visual_pool(pool, args.day, args.launch, start, end, launched_at)
@@ -2980,7 +2990,8 @@ def export_board_acquisition(entry, class_entries, timeline):
                     batch_coverage[batch_key] = bool(live) and reconcile_class_scans(
                         live, selected_parents[name][1],
                     )[0]["complete"]
-                proof["complete"] = batch_coverage[batch_key]
+                if not batch_coverage[batch_key]:
+                    proof.update(complete=False, roster_closed=True)
             if at < board_observed:
                 proof["scope_continuous"] = True
             comparisons.append((index, proof))
