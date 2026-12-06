@@ -250,12 +250,16 @@ Obtain Ray's explicit approval for the exact action and target before using
 `CI / required` check from its latest eligible main run. Use an up-to-date
 `origin/main` in the source repository. The CLI verifies the clean snapshot,
 the installed release and all scheduled SOP bindings, and both actual
-interpreters. If the runtime changed, verify an explicitly authorized runtime
+interpreters. Runtime dependencies must use bare distribution names for this
+check. If the runtime changed, verify an explicitly authorized runtime
 update and a compatible rollback environment before switching. Use
 `--no-create-snapshot` to require an existing target worktree.
 
-Defer switch or rollback until in-flight work bound to the active pin settles.
-Keep the private backup directory from the switch receipt. Use `--sync-host`
+Defer switch or rollback until original-tab work, uploads, and manual delivery
+acknowledgments bound to the release have settled. Keep the private backup
+directory from the switch receipt. Rollback requires a manifest that identifies
+the current installed transition, including host files the switch left untouched.
+Use `--sync-host`
 when installing changed host scripts and add `--with-lifecycle` only for the
 audited lifecycle update. For an approved schedule change, use
 `--sync-host --with-schedule --reload-launchd`. Rollback can use

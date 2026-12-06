@@ -5,6 +5,7 @@ import ast
 import fcntl
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import plistlib
@@ -16,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from xml.parsers.expat import ExpatError
@@ -31,8 +32,9 @@ STATE_REFERENCES = (
     "upload.json",
     "companion.json",
     "paper-handoff.json",
+    "legacy-upload.json",
+    "paper-handoff-sends.json",
 )
-PAPER_TABLES = ("plans", "positions", "position_history", "attempts")
 TAIPEI = ZoneInfo("Asia/Taipei")
 SERVICE = Path("services/trend_v3")
 GITHUB_REPO = "repos/raymizzou/open_trader"
@@ -57,44 +59,6 @@ STATE_FILE_CHECKS = {
     and value.get("request_outcome") not in ("unknown", "not_sent"),
 }
 REVISION = re.compile(r"v[0-9]{2,}")
-PENDING_PROBE = """
-import json
-import sqlite3
-import sys
-from contextlib import closing, nullcontext
-from pathlib import Path
-
-root = Path(sys.argv[1])
-database = root / "reports/_evidence/.paper-entry/state.sqlite3"
-uri = database.as_uri() + "?mode=ro"
-with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA query_only=ON")
-    db.execute("BEGIN")
-    active = db.execute(
-        "SELECT plans.id FROM attempts LEFT JOIN plans ON plans.id = attempts.plan "
-        "WHERE attempts.state IN ('active', 'unknown') "
-        "AND (plans.report_day = ? OR plans.id IS NULL)", (sys.argv[2],),
-    ).fetchall()
-    if any(row[0] is None for row in active):
-        raise ValueError("active or unknown attempt has no retained plan")
-    deadline = None
-    if active:
-        import trend_v3.paper_store as paper_store
-
-        def read_only_transaction(path):
-            if path != database:
-                raise ValueError("unexpected database for previous day's pending work")
-            return nullcontext(db)
-
-        # Reuse the active snapshot's time calculation without opening a writer
-        # or running its normal paper-store migrations.
-        paper_store.transaction = read_only_transaction
-        from trend_v3.paper_report import pending_until
-
-        deadline = pending_until(root, sys.argv[2], sys.argv[3])
-print(json.dumps(deadline.isoformat() if deadline is not None else None))
-"""
 PROBE = """
 import json
 import sys
@@ -321,20 +285,94 @@ def atomic_file(path, raw, mode):
         Path(temporary).unlink(missing_ok=True)
 
 
-def reload_launchd(plist):
+def launchd_service():
     domain = f"gui/{os.geteuid()}"
-    service = f"{domain}/{JOB}"
+    return domain, f"{domain}/{JOB}"
 
-    def require_loaded_path():
-        loaded = process(["launchctl", "print", service]).stdout
-        if not re.search(rf"(?m)^\s*path = {re.escape(str(plist))}\s*$", loaded):
-            raise ReleaseError("launchd readback does not identify the installed plist")
 
-    require_loaded_path()
-    process(["launchctl", "bootout", service])
+def loaded_launchd(plist):
+    _, service = launchd_service()
+    reply = process(["launchctl", "print", service], check=False)
+    if reply.returncode:
+        if "Could not find service" in reply.stderr + reply.stdout:
+            return None
+        raise ReleaseError(f"launchctl print could not verify {service}")
+    loaded = reply.stdout
+    if not (
+        re.search(rf"(?m)^\s*{re.escape(service)} = \{{", loaded)
+        and re.search(rf"(?m)^\s*path = {re.escape(str(plist))}[ \t]*$", loaded)
+    ):
+        raise ReleaseError(
+            "launchd readback does not identify the installed plist and service"
+        )
+    return loaded
+
+
+def launchd_readback(loaded, expected):
+    block = re.search(r"(?m)^\s*arguments = \{([^{}]*)\}", loaded)
+    arguments = (
+        [line.strip() for line in block[1].splitlines() if line.strip()]
+        if block
+        else []
+    )
+    descriptors = re.findall(
+        r"stream = com\.apple\.launchd\.calendarinterval[ \t]*\n"
+        r"[^{}]*descriptor = \{([^{}]*)\}",
+        loaded,
+    )
+    calendar = [
+        {
+            key: int(value)
+            for key, value in re.findall(r'"([A-Za-z]+)"\s*=>\s*(\d+)', data)
+        }
+        for data in descriptors
+    ]
+    interval = re.findall(r"(?m)^\s*run interval = (\d+) seconds[ \t]*$", loaded)
+    if expected is not None:
+        if arguments != expected["ProgramArguments"]:
+            raise ReleaseError(
+                "launchd readback arguments do not match the installed plist"
+            )
+        scheduled = expected.get("StartCalendarInterval") or []
+        if isinstance(scheduled, dict):
+            scheduled = [scheduled]
+        if sorted(sorted(entry.items()) for entry in calendar) != sorted(
+            sorted(entry.items()) for entry in scheduled
+        ):
+            raise ReleaseError(
+                "launchd readback calendar does not match the installed plist"
+            )
+        expected_interval = expected.get("StartInterval")
+        if interval != (
+            [] if expected_interval is None else [str(expected_interval)]
+        ) or (
+            expected_interval is None and re.search(r"(?m)^\s*run interval\b", loaded)
+        ):
+            raise ReleaseError(
+                "launchd readback run interval does not match the installed plist"
+            )
+    return arguments, calendar
+
+
+def reload_launchd(plist, expected=None, *, allow_unloaded=False):
+    domain, service = launchd_service()
+    before = loaded_launchd(plist)
+    if before is None and not allow_unloaded:
+        raise ReleaseError("launchd job is not loaded in expected GUI domain")
+    if before is not None:
+        process(["launchctl", "bootout", service])
     process(["launchctl", "bootstrap", domain, str(plist)])
-    require_loaded_path()
-    return {"service": service, "plist": str(plist)}
+    after = loaded_launchd(plist)
+    if after is None:
+        raise ReleaseError("launchd readback found an unloaded service after bootstrap")
+    arguments, calendar = launchd_readback(after, expected)
+    return {
+        "service": service,
+        "plist": str(plist),
+        "arguments": arguments,
+        "calendar": calendar,
+        "recovered_from_unloaded": before is None,
+    }
 
 
 def release_bytes(sha, service, space):
@@ -349,6 +387,38 @@ def file_version(path):
         return None
     raw = trusted_bytes(path)
     return raw, stat.S_IMODE(path.lstat().st_mode)
+
+
+def version_binding(version):
+    if version is None:
+        return {"absent": True}
+    raw, mode = version
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "mode": mode}
+
+
+def absent_binding(binding):
+    return (
+        isinstance(binding, dict)
+        and binding.keys() == {"absent"}
+        and binding["absent"] is True
+    )
+
+
+def validate_binding(binding, name):
+    if absent_binding(binding):
+        return
+    if not isinstance(binding, dict) or binding.keys() != {"sha256", "mode"}:
+        raise ReleaseError(f"backup record is malformed: {name}")
+    mode = binding["mode"]
+    digest = binding["sha256"]
+    if (
+        type(mode) is not int
+        or not 0 <= mode <= 0o777
+        or mode & 0o022
+        or not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise ReleaseError(f"backup mode or digest is invalid: {name}")
 
 
 def install_version(path, version):
@@ -478,6 +548,7 @@ def launchd_details(path, raw, launcher, launcher_raw=None):
         "ProgramArguments": argv,
         "interpreter": interpreter,
         "StartCalendarInterval": plist.get("StartCalendarInterval"),
+        "StartInterval": plist.get("StartInterval"),
     }
 
 
@@ -506,6 +577,105 @@ def read_json(path):
     return json_object(trusted_bytes(path))
 
 
+# The installed release CLI cannot import a snapshot to define the schema it trusts.
+# These normalized declarations mirror paper_store.py and kelly_paper_source.py.
+PAPER_DDL = {
+    "CREATE TABLE position_history (identity TEXT, as_of TEXT, body TEXT NOT "
+    "NULL, PRIMARY KEY(identity, as_of))",
+    "CREATE TABLE positions (identity TEXT PRIMARY KEY, body TEXT NOT NULL)",
+    "CREATE TABLE plans ( id TEXT PRIMARY KEY, report_day TEXT NOT NULL, body "
+    "TEXT NOT NULL, created TEXT NOT NULL )",
+    "CREATE TABLE current_plan ( report_day TEXT PRIMARY KEY, id TEXT NOT NULL "
+    "REFERENCES plans(id) )",
+    "CREATE TABLE replies ( event_id TEXT PRIMARY KEY, plan TEXT NOT NULL "
+    "REFERENCES plans(id), body TEXT NOT NULL )",
+    "CREATE TABLE approvals ( plan TEXT NOT NULL REFERENCES plans(id), item TEXT "
+    "NOT NULL, quantity INTEGER NOT NULL, at TEXT NOT NULL, PRIMARY KEY (plan, "
+    "item) )",
+    "CREATE TABLE decisions ( plan TEXT NOT NULL REFERENCES plans(id), item TEXT "
+    "NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY (plan, "
+    "item) )",
+    "CREATE TABLE attempts ( token TEXT PRIMARY KEY, economic_key TEXT NOT NULL, "
+    "plan TEXT NOT NULL REFERENCES plans(id), item TEXT NOT NULL, quantity "
+    "INTEGER NOT NULL, number INTEGER NOT NULL, state TEXT NOT NULL, order_id "
+    "TEXT, filled INTEGER, filled_notional TEXT, reason TEXT, reconciled TEXT, "
+    "UNIQUE (economic_key, number) )",
+    "CREATE TABLE retries ( token TEXT PRIMARY KEY REFERENCES attempts(token), "
+    "event_id TEXT NOT NULL REFERENCES replies(event_id), quantity INTEGER NOT "
+    "NULL, at TEXT NOT NULL )",
+    "CREATE TABLE attempt_dispatches ( token TEXT PRIMARY KEY REFERENCES "
+    "attempts(token) ON DELETE CASCADE, mode TEXT NOT NULL CHECK(mode IN "
+    "('opening', 'late', 'retry')), event_id TEXT NOT NULL REFERENCES "
+    "replies(event_id), submitted_at TEXT, reference_price TEXT NOT NULL )",
+    "CREATE TABLE exit_receipts ( token TEXT NOT NULL REFERENCES attempts(token), "
+    "at TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (token, at, body) )",
+    "CREATE TABLE danger_authorizations ( token TEXT PRIMARY KEY REFERENCES "
+    "attempts(token) ON DELETE CASCADE, body TEXT NOT NULL, submitted_at TEXT )",
+}
+PAPER_CURRENT = frozenset(
+    ddl for ddl in PAPER_DDL if ddl.split()[2] != "danger_authorizations"
+)
+PAPER_DISPATCH = frozenset(
+    ddl for ddl in PAPER_CURRENT if ddl.split()[2] != "exit_receipts"
+)
+PAPER_HOLDINGS = frozenset(
+    ddl for ddl in PAPER_DISPATCH if ddl.split()[2] != "attempt_dispatches"
+)
+PAPER_LEGACY = frozenset(
+    ddl
+    for ddl in PAPER_HOLDINGS
+    if ddl.split()[2] not in ("positions", "position_history")
+)
+PAPER_DANGER = PAPER_DDL - PAPER_CURRENT
+PAPER_SCHEMAS = (
+    PAPER_LEGACY,
+    PAPER_HOLDINGS,
+    PAPER_DISPATCH,
+    PAPER_CURRENT,
+    PAPER_DISPATCH | PAPER_DANGER,
+    PAPER_CURRENT | PAPER_DANGER,
+)
+
+MANUAL_SCHEMA = frozenset(
+    {
+        "CREATE TABLE events ( seq INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, "
+        "source_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, "
+        "recorded_at TEXT NOT NULL, "
+        "body TEXT NOT NULL )",
+        "CREATE TABLE source_replays ( source_id TEXT PRIMARY KEY, "
+        "event_id TEXT NOT NULL, "
+        "fingerprint TEXT NOT NULL )",
+        "CREATE TABLE deliveries ( event_id TEXT PRIMARY KEY, "
+        "report_day TEXT NOT NULL, "
+        "revision TEXT NOT NULL, digest TEXT NOT NULL, basename TEXT NOT NULL )",
+    }
+)
+
+
+@contextmanager
+def read_ledger(path, supported_schemas):
+    list_directory(path.parent)
+    if path.parent.lstat().st_mode & 0o077:
+        raise ReleaseError(f"{path.parent} is not private")
+    validate_readonly_database(path)
+    with closing(
+        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+    ) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        if [row[0] for row in db.execute("PRAGMA quick_check")] != ["ok"]:
+            raise ReleaseError(f"{path}: SQLite integrity check failed")
+        schema = {
+            " ".join(row[0].split())
+            for row in db.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")
+        }
+        if schema not in supported_schemas:
+            raise ReleaseError(f"{path}: canonical SQLite schema is unavailable")
+        yield db
+
+
 def validate_readonly_database(path):
     if path.resolve(strict=True) != path:
         raise ReleaseError(f"{path} is not canonical")
@@ -515,9 +685,10 @@ def validate_readonly_database(path):
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.geteuid()
-            or info.st_mode & 0o022
+            or info.st_mode & 0o077
+            or info.st_nlink != 1
         ):
-            raise ReleaseError(f"{path} is not an owner-controlled database")
+            raise ReleaseError(f"{path} is not a private owner-controlled database")
         header = stream.read(100)
     if header[:16] != b"SQLite format 3\x00":
         raise ReleaseError(f"{path} has an invalid SQLite header")
@@ -549,7 +720,7 @@ def scan_references(value, commits, reports, report_day=None):
         day = next(
             (
                 value[key]
-                for key in ("report_day", "report_date", "date")
+                for key in ("report_day", "report_date", "date", "day")
                 if key in value
             ),
             report_day,
@@ -565,29 +736,18 @@ def scan_references(value, commits, reports, report_day=None):
             scan_references(item, commits, reports, day)
 
 
-def sqlite_references(path, tables=None):
+def sqlite_references(path, schemas):
     commits, reports = set(), set()
     try:
-        validate_readonly_database(path)
-        with closing(
-            sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
-        ) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA query_only=ON")
-            db.execute("PRAGMA trusted_schema=OFF")
-            db.execute("BEGIN")
-            if [row[0] for row in db.execute("PRAGMA quick_check")] != ["ok"]:
-                raise ReleaseError("SQLite integrity check failed")
-            present = {
+        with read_ledger(path, schemas) as db:
+            tables = [
                 row[0]
                 for row in db.execute(
                     "SELECT name FROM sqlite_schema "
-                    "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                    "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
                 )
-            }
-            for table in sorted(
-                present if tables is None else present.intersection(tables)
-            ):
+            ]
+            for table in tables:
                 identifier = '"' + table.replace('"', '""') + '"'
                 for record in db.execute(f"SELECT * FROM {identifier}"):
                     values = dict(record)
@@ -625,45 +785,84 @@ def held_lock(path):
     return False
 
 
-def verified_report_commits(evidence, after=-1):
-    for child in list_directory(evidence):
-        if not REVISION.fullmatch(child.name) or int(child.name[1:]) <= after:
-            continue
-        verification = child / "report-verification.json"
-        if not exists(verification):
-            continue
-        info = read_json(verification)
-        if info.get("status") != "reader_verified":
-            continue
-        source = info.get("source")
-        commit = source.get("commit") if isinstance(source, dict) else None
-        if not valid_sha(commit):
-            raise ReleaseError(f"{verification} lacks a verified source commit")
-        yield child.name, commit
+def verified_edition(evidence, day, revision):
+    trusted_report_reference(day, revision)
+    path = evidence / revision / "report-verification.json"
+    try:
+        info = read_json(path)
+    except (OSError, ValueError) as e:
+        raise ReleaseError(f"{path} could not be verified: {e}") from e
+    source = info.get("source")
+    checks = info.get("checks")
+    digest = info.get("report_sha256")
+    if (
+        (info.get("report_date"), info.get("revision"), info.get("status"))
+        != (day, revision, "reader_verified")
+        or not isinstance(source, dict)
+        or not valid_sha(source.get("commit"))
+        or not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or not isinstance(checks, dict)
+        or any(
+            checks.get(flag) is not True
+            for flag in ("template", "privacy", "allowlist", "evidence_consistency")
+        )
+    ):
+        raise ReleaseError(f"{path} does not verify the edition")
+    return info
 
 
-def newer_evidence(evidence, pin, uploaded):
-    uploaded_revision = (
-        uploaded.get("revision") if uploaded.get("uploaded") is True else None
+def report_revisions(evidence):
+    names = [
+        path.name
+        for path in list_directory(evidence)
+        if REVISION.fullmatch(path.name) and path.is_dir()
+    ]
+    if len({int(name[1:]) for name in names}) != len(names):
+        raise ReleaseError(f"{evidence} contains ambiguous report revisions")
+    return sorted(names, key=lambda name: int(name[1:]))
+
+
+def latest_edition(evidence, day, revisions):
+    if not revisions:
+        return None
+    newest = revisions[-1]
+    pointer = evidence / "latest-revision.json"
+    if exists(pointer):
+        selected = read_json(pointer)
+        if (selected.get("report_date"), selected.get("revision")) != (day, newest):
+            raise ReleaseError(f"{pointer} does not match newest revision {newest}")
+    return verified_edition(evidence, day, newest)
+
+
+def upload_matches_edition(day, pin, revision, verification, upload, launch=None):
+    digest = verification.get("report_sha256")
+    return (
+        isinstance(digest, str)
+        and re.fullmatch(r"[0-9a-f]{64}", digest)
+        and upload.get("uploaded") is True
+        and upload.get("day") == day
+        and upload.get("revision") == revision
+        and upload.get("source_sha256", upload.get("sha256")) == digest
+        and (
+            upload["release"] == pin
+            if "release" in upload
+            else not {"basename", "path"} & upload.keys()
+            and upload.get("sha256") == digest
+        )
+        and (launch is None or upload.get("launch") == launch["launch"])
     )
-    sequence = (
-        int(uploaded_revision[1:])
-        if isinstance(uploaded_revision, str) and REVISION.fullmatch(uploaded_revision)
-        else -1
-    )
-    return next(
-        (
-            revision
-            for revision, commit in verified_report_commits(evidence, sequence)
-            if commit == pin
-        ),
-        None,
-    )
 
 
-def prior_release_receipts(evidence, pin, state):
-    commits = {commit for _, commit in verified_report_commits(evidence)}
-    if not commits or pin in commits:
+def prior_release_receipts(evidence, pins, state):
+    day = evidence.name
+    revisions = report_revisions(evidence)
+    if latest_edition(evidence, day, revisions) is None:
+        return False
+    if any(
+        verified_edition(evidence, day, rev)["source"]["commit"] in pins
+        for rev in revisions
+    ):
         return False
     references = set()
     for key in (
@@ -671,9 +870,12 @@ def prior_release_receipts(evidence, pin, state):
         "paper-handoff.json",
         "upload.json",
         "host-status.json",
+        "launch.json",
+        "legacy-upload.json",
+        "paper-handoff-sends.json",
     ):
         scan_references(state.get(key), references, set())
-    return pin not in references
+    return not pins.intersection(references)
 
 
 def inspect_snapshot(path):
@@ -729,12 +931,14 @@ def interpreters(project_text, launchd_python, sop_python, source):
     names = []
     for item in dependencies:
         name = (
-            re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", item)
+            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", item.strip())
             if isinstance(item, str)
             else None
         )
         if not name:
-            raise ReleaseError("invalid runtime dependency declaration")
+            raise ReleaseError(
+                f"unsupported runtime dependency specifier or marker: {item}"
+            )
         names.append(name.group())
     if not launchd_python or not sop_python:
         raise ReleaseError("both actual launchd and SOP interpreters are required")
@@ -787,6 +991,7 @@ class Release:
         self.state = self.config / "daily-state"
         self.data = self.home / ".local/share/trend-animals"
         self.evidence = self.data / "reports/_evidence"
+        self.dispatch = self.data / ".dispatch"
 
     @contextmanager
     def mutation_lock(self):
@@ -807,6 +1012,63 @@ class Release:
             yield
         finally:
             os.close(fd)
+
+    @contextmanager
+    def hold_host_locks(self):
+        for directory in (self.state, self.dispatch):
+            if directory.resolve() != directory:
+                raise ReleaseError(f"{directory} is not canonical")
+            if not exists(directory):
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            list_directory(directory)
+        entries = list_directory(self.state)
+        now = self.options.now.date()
+        days = set(self.report_days(entries)) | {
+            (now + timedelta(days=offset)).isoformat() for offset in (-1, 0, 1)
+        }
+        locks = {self.state / "hourly.lock"}
+        locks.update(
+            path for path in entries if path.name.endswith((".host.lock", ".sync.lock"))
+        )
+        for day in days:
+            locks.update(
+                self.state / f"{day}.{suffix}.lock" for suffix in ("host", "sync")
+            )
+            locks.add(self.dispatch / f"trend507-{day}.lock")
+            completion = self.evidence / day / "daily-completion.json.lock"
+            if exists(completion):
+                locks.add(completion)
+        paper = self.evidence / ".paper-entry"
+        if exists(paper):
+            locks.add(paper / "display.lock")
+            locks.update(
+                path
+                for path in list_directory(paper)
+                if path.match("scheduled-danger-*.lock")
+            )
+        with ExitStack() as stack:
+            for path in sorted(locks):
+                if path.resolve() != path:
+                    raise ReleaseError(f"{path} is not a canonical lock path")
+                fd = os.open(
+                    path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600
+                )
+                stack.callback(os.close, fd)
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o022
+                ):
+                    raise ReleaseError(f"{path} is not an owner-controlled lock")
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as e:
+                    raise ReleaseError(
+                        "active release has in-flight or unverified work",
+                        in_flight={"blocked": True, "reasons": [f"{path} is held"]},
+                    ) from e
+            yield locks
 
     def active(self):
         return parse_release(PREPARE.trusted_config_bytes(self.pin))
@@ -881,7 +1143,7 @@ class Release:
             "active_release": active,
             "sop": sop,
             "launchd": launchd,
-            "in_flight": self.in_flight(active["PIN"], sop["trend_python"]),
+            "in_flight": self.in_flight(active["PIN"]),
             "snapshots": self.snapshot_status(snapshots, pins, registered),
             "snapshot_scan_error": scan_error,
         }
@@ -899,49 +1161,55 @@ class Release:
             days.append(tomorrow)
         return days
 
-    def pending_deadline(self, pin, yesterday, python):
-        database = self.evidence / ".paper-entry/state.sqlite3"
-        if not exists(database):
-            return None
-        snapshot = self.releases / pin
-        require_snapshot(snapshot)
-        source = validate_source(snapshot / SERVICE / "src")
-        validate_readonly_database(database)
-        if not python or not Path(python).is_absolute():
-            raise ReleaseError("active SOP interpreter is unavailable")
-        probe = process(
-            [
-                python,
-                "-B",
-                "-s",
-                "-P",
-                "-c",
-                PENDING_PROBE,
-                str(self.data),
-                yesterday,
-                pin,
-            ],
-            env={
-                **os.environ,
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "PYTHONPATH": str(source),
-            },
-            check=False,
-        )
-        if probe.returncode:
-            detail = probe.stderr.strip().splitlines()[-1:] or [
-                "probe exited unsuccessfully"
-            ]
-            raise ReleaseError(detail[0])
-        result = json.loads(probe.stdout)
-        if result is None:
-            return None
-        deadline = datetime.fromisoformat(result)
-        if deadline.tzinfo is None:
-            raise ReleaseError("paper close time is missing a timezone")
-        return deadline
+    def paper_attempt_blockers(self, days, yesterday):
+        path = self.evidence / ".paper-entry/state.sqlite3"
+        if not exists(path):
+            return []
+        reasons = []
+        with read_ledger(path, PAPER_SCHEMAS) as db:
+            rows = db.execute(
+                "SELECT attempts.token, attempts.item, plans.id AS plan_id, "
+                "plans.report_day, plans.body FROM attempts LEFT JOIN plans "
+                "ON plans.id=attempts.plan "
+                "WHERE attempts.state IN ('active', 'unknown')"
+            )
+            for row in rows:
+                token, day, plan_id = row["token"], row["report_day"], row["plan_id"]
+                if plan_id is None:
+                    reasons.append(f"orphaned active/unknown paper attempt {token}")
+                    continue
+                if day not in days:
+                    continue
+                try:
+                    plan = json_object(row["body"])
+                    if (plan.get("id"), plan.get("date")) != (plan_id, day):
+                        raise ValueError("retained plan identity differs")
+                    if not isinstance(plan.get("lines"), list):
+                        raise ValueError("retained plan lines are unavailable")
+                    matches = [
+                        line
+                        for line in plan["lines"]
+                        if isinstance(line, dict) and line.get("item") == row["item"]
+                    ]
+                    if len(matches) != 1:
+                        raise ValueError("attempt does not identify one plan line")
+                    close = datetime.fromisoformat(matches[0]["closes_at"])
+                    if close.utcoffset() is None:
+                        raise ValueError("market close has no timezone")
+                except (ValueError, KeyError, TypeError) as e:
+                    reasons.append(
+                        f"unresolved active/unknown paper attempt {token} on {day}: {e}"
+                    )
+                    continue
+                if day != yesterday:
+                    reasons.append(f"{day} has active/unknown paper attempt {token}")
+                elif close > self.options.now:
+                    reasons.append(
+                        f"{day} paper attempt {token} pending until {close.isoformat()}"
+                    )
+        return reasons
 
-    def in_flight(self, pin, python):
+    def in_flight(self, pin, held=(), *, extra_pins=()):
         reasons = []
         try:
             entries = list_directory(self.state)
@@ -949,6 +1217,8 @@ class Release:
             entries = []
             reasons.append(f"daily-state cannot be read: {e}")
         for path in entries:
+            if path in held:
+                continue
             if path.name != "hourly.lock" and not path.name.endswith(
                 (".host.lock", ".sync.lock")
             ):
@@ -961,24 +1231,158 @@ class Release:
         days = self.report_days(entries)
         yesterday = days[1]
         try:
-            deadline = self.pending_deadline(pin, yesterday, python)
-            if deadline and deadline > self.options.now:
-                reasons.append(f"{yesterday} pending_until {deadline.isoformat()}")
-        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as e:
-            reasons.append(f"{yesterday} pending_until is unverifiable: {e}")
+            reasons.extend(self.paper_attempt_blockers(days, yesterday))
+        except (OSError, ValueError, sqlite3.Error) as e:
+            reasons.append(f"paper attempt state is unverifiable: {e}")
         prior_settled = not reasons
         for day in days:
             reasons.extend(
                 self.report_day_blockers(
                     day,
                     entries,
-                    pin,
+                    {pin, *extra_pins},
                     allow_prior_receipts=day == yesterday and prior_settled,
+                    held=held,
                 )
             )
         return {"blocked": bool(reasons), "reasons": reasons}
 
-    def report_day_blockers(self, day, entries, pin, *, allow_prior_receipts):
+    def launch_owner(self, day, launch):
+        if (
+            launch.get("day") != day
+            or launch.get("name") != f"trend507-{day}"
+            or launch.get("home") != str(self.home)
+            or launch.get("root") != str(self.data)
+            or not re.fullmatch(r"[0-9a-f]{32}", launch.get("launch") or "")
+            or not re.fullmatch(r"t[0-9a-z]+", launch.get("terminal") or "")
+            or type(launch.get("created_ms")) is not int
+            or not isinstance(launch.get("argv"), list)
+            or not launch["argv"]
+            or not all(isinstance(arg, str) and arg for arg in launch["argv"])
+            or not all(
+                isinstance(launch.get(key), str) and launch[key]
+                for key in ("tab", "space")
+            )
+        ):
+            raise ReleaseError(f"{day} scheduled launch receipt is invalid")
+        terminal = launch["terminal"]
+        result = process(
+            [str(self.home / ".local/bin/hc"), "get", terminal, "--json"],
+            check=False,
+        )
+        if result.returncode:
+            if result.returncode == 3:
+                error = json_object(result.stderr).get("error")
+                if isinstance(error, dict) and error.get("kind") == "not_found":
+                    return
+            raise ReleaseError(f"{day} original tab {terminal} could not be inspected")
+        info = json_object(result.stdout)
+        if info.get("state") == "finished":
+            return
+        labels = info.get("labels") or {}
+        status = info.get("status") or {}
+        foreground = info.get("foreground") or {}
+        if (
+            info.get("state") != "live"
+            or info.get("created_ms") != launch["created_ms"]
+            or info.get("cwd") != launch["root"]
+            or info.get("argv") != launch["argv"]
+            or labels.get("herdr.tab") != launch["tab"]
+            or labels.get("herdr.space") != launch["space"]
+            or status.get("app") != "codex"
+            or foreground.get("name") != "codex"
+            or foreground.get("cwd") != launch["root"]
+            or type(foreground.get("pid")) is not int
+            or foreground["pid"] <= 0
+        ):
+            raise ReleaseError(f"{day} original tab {terminal} identity is unverified")
+        if status.get("state") not in ("idle", "done"):
+            raise ReleaseError(f"{day} original tab {terminal} is active")
+
+    def launch_completion(self, day, pins, state, launch, allow_prior_receipts):
+        evidence = self.evidence / day
+        refs = {ref for arg in launch["argv"] for ref in SHA_REFERENCE.findall(arg)}
+        if allow_prior_receipts and refs and not pins.intersection(refs):
+            if prior_release_receipts(evidence, pins, state):
+                return
+        upload = state.get("upload.json", {})
+        host = state.get("host-status.json", {})
+        ident = launch["launch"]
+        latest = latest_edition(evidence, day, report_revisions(evidence))
+        if (
+            latest is None
+            or latest["source"]["commit"] not in pins
+            or not STATE_FILE_CHECKS["upload.json"](upload)
+            or not STATE_FILE_CHECKS["host-status.json"](host)
+            or upload.get("launch") != ident
+            or host.get("launch") != ident
+        ):
+            raise ReleaseError(f"{day} launch has no verified completion for {ident}")
+        if not upload_matches_edition(
+            day, latest["source"]["commit"], latest["revision"], latest, upload, launch
+        ):
+            raise ReleaseError(f"{day} launch has no verified upload for {ident}")
+        for name in ("companion.json", "paper-handoff.json"):
+            if name not in state:
+                continue
+            record = state[name]
+            if (record.get("day"), record.get("launch")) != (
+                day,
+                ident,
+            ) or not STATE_FILE_CHECKS[name](record):
+                raise ReleaseError(
+                    f"{day}.{name} does not prove completion of launch {ident}"
+                )
+
+    def check_manual_delivery(self, evidence, day, upload):
+        revision = upload.get("revision")
+        if (
+            upload.get("uploaded") is not True
+            or not isinstance(revision, str)
+            or not REVISION.fullmatch(revision)
+        ):
+            return
+        path = evidence / revision / "paper-display.json"
+        if not exists(path):
+            return
+        manifest = read_json(path)
+        proof = verified_edition(evidence, day, revision)
+        if (
+            manifest.get("report_date") != day
+            or manifest.get("revision") != revision
+            or manifest.get("source", {}).get("commit") != proof["source"]["commit"]
+            or manifest.get("source_sha256") != proof["report_sha256"]
+            or manifest.get("display_sha256") != upload.get("sha256")
+        ):
+            raise ReleaseError(
+                f"{day}/{revision} manual display does not match the upload"
+            )
+        events = manifest.get("manual_events", [])
+        if not isinstance(events, list) or not all(
+            isinstance(x, str) and x for x in events
+        ):
+            raise ReleaseError(
+                f"{day}/{revision} manual delivery event list is invalid"
+            )
+        if not events:
+            return
+        error = f"{day}/{revision} has unacknowledged manual delivery events"
+        try:
+            with read_ledger(
+                self.data / "manual-paper/trades.sqlite3", (MANUAL_SCHEMA,)
+            ) as db:
+                if any(
+                    db.execute(
+                        "SELECT 1 FROM deliveries WHERE event_id=?", (event,)
+                    ).fetchone()
+                    is None
+                    for event in events
+                ):
+                    raise ReleaseError(error)
+        except (OSError, sqlite3.Error, ValueError) as e:
+            raise ReleaseError(error if str(e) == error else f"{error}: {e}") from e
+
+    def report_day_blockers(self, day, entries, pins, *, allow_prior_receipts, held):
         reasons = []
         if exists(self.state / f"{day}.stage"):
             reasons.append(f"{day}.stage exists")
@@ -990,6 +1394,32 @@ class Release:
                     state[path.name.removeprefix(prefix)] = read_json(path)
                 except (OSError, ValueError) as e:
                     reasons.append(f"{path.name} cannot be verified: {e}")
+        try:
+            list_directory(self.dispatch)
+            dispatch = self.dispatch / f"trend507-{day}"
+            for lock in (
+                dispatch.with_suffix(".lock"),
+                self.evidence / day / "daily-completion.json.lock",
+            ):
+                if lock not in held and exists(lock) and held_lock(lock):
+                    reasons.append(f"{lock} is held")
+            launch = state.get("launch.json")
+            if launch is None and exists(dispatch.with_suffix(".attempted")):
+                reasons.append(f"{day} dispatch was attempted without a launch receipt")
+            if launch is not None:
+                self.launch_owner(day, launch)
+                self.launch_completion(
+                    day, pins, state, launch, allow_prior_receipts and not reasons
+                )
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            subprocess.SubprocessError,
+        ) as e:
+            reasons.append(f"{day} launch state cannot be verified: {e}")
         unfinished = {
             name
             for name, finished in STATE_FILE_CHECKS.items()
@@ -998,28 +1428,42 @@ class Release:
         receipt_files = {"upload.json", "host-status.json"}
         try:
             evidence = self.evidence / day
-            revision = newer_evidence(evidence, pin, state.get("upload.json", {}))
-            if revision:
+            upload = state.get("upload.json", {})
+            self.check_manual_delivery(evidence, day, upload)
+            latest = latest_edition(evidence, day, report_revisions(evidence))
+            if (
+                latest is not None
+                and latest["source"]["commit"] in pins
+                and not upload_matches_edition(
+                    day,
+                    latest["source"]["commit"],
+                    latest["revision"],
+                    latest,
+                    upload,
+                    state.get("launch.json"),
+                )
+            ):
                 reasons.append(
-                    f"{day}/{revision} is verified but is newer than the upload"
+                    f"{day}/{latest['revision']} is verified but the upload binding "
+                    "is unverified"
                 )
             if (
                 allow_prior_receipts
                 and not reasons
                 and unfinished
                 and unfinished <= receipt_files
-                and prior_release_receipts(evidence, pin, state)
+                and prior_release_receipts(evidence, pins, state)
             ):
                 unfinished.clear()
-        except (OSError, ValueError, TypeError) as e:
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             reasons.append(f"{day} report verification is unavailable: {e}")
         reasons.extend(
             f"{day}.{name} indicates unfinished work" for name in sorted(unfinished)
         )
         return reasons
 
-    def require_settled(self, pin, python):
-        result = self.in_flight(pin, python)
+    def require_settled(self, pin, held=(), *, extra_pins=()):
+        result = self.in_flight(pin, held, extra_pins=extra_pins)
         if result["blocked"]:
             raise ReleaseError(
                 "active release has in-flight or unverified work", in_flight=result
@@ -1066,7 +1510,30 @@ class Release:
             ),
         }
 
-    def backup(self, previous, sha, original, versions):
+    def apply_launchd(self, expected, *, allow_unloaded):
+        arguments = {"expected": expected, "allow_unloaded": allow_unloaded}
+        try:
+            inspect.signature(self.reload_launchd).bind(self.plist, **arguments)
+        except (TypeError, ValueError):
+            # Keep existing single-argument injected launchers usable.
+            return self.reload_launchd(self.plist)
+        return self.reload_launchd(self.plist, **arguments)
+
+    def managed_paths(self):
+        return (
+            self.pin,
+            self.sop,
+            self.plist,
+            *(self.config / name for name in (*PREPARE.SOURCES, "daily_lifecycle.py")),
+        )
+
+    def manifest_bindings(self, versions):
+        return {
+            str(path.relative_to(self.home)): version_binding(version)
+            for path, version in versions.items()
+        }
+
+    def backup(self, previous, sha, original, versions, updates, installed):
         root = self.config / "release-backups"
         if exists(root):
             list_directory(root)
@@ -1082,26 +1549,19 @@ class Release:
             except FileExistsError:
                 suffix += 1
                 directory = root / f"{name}-{suffix}"
-        files = {}
         for path, version in original.items():
-            relative = path.relative_to(self.home)
-            if version is None:
-                files[str(relative)] = {"absent": True}
-            else:
-                raw, mode = version
-                entry = directory / relative
+            if version is not None:
+                entry = directory / path.relative_to(self.home)
                 entry.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                atomic_file(entry, raw, 0o600)
-                files[str(relative)] = {
-                    "sha256": hashlib.sha256(raw).hexdigest(),
-                    "mode": mode,
-                }
+                atomic_file(entry, version[0], 0o600)
         manifest = {
             "previous_pin": previous,
             "target_sha": sha,
             "created_at": self.options.now.isoformat(),
             "interpreters": versions,
-            "files": files,
+            "files": self.manifest_bindings(original),
+            "target_files": self.manifest_bindings(updates),
+            "installed_state": self.manifest_bindings(installed | updates),
         }
         atomic_file(
             directory / BACKUP_MANIFEST, json.dumps(manifest, indent=2).encode(), 0o600
@@ -1222,7 +1682,7 @@ class Release:
             sop["trend_python"],
             source / "src" if present else None,
         )
-        self.require_settled(old, sop["trend_python"])
+        self.require_settled(old)
         count = content.count(old)
         if not count or not sop["matches_pin"]:
             raise ReleaseError(
@@ -1283,7 +1743,7 @@ class Release:
             raise ReleaseError("active release files disappeared during planning")
         if active != self.active() or content.encode() != original[self.sop][0]:
             raise ReleaseError("active release changed during planning")
-        backup = self.backup(old, sha, original, versions)
+        backup = None
         launchd_readback = None
         try:
             if args.sync_host:
@@ -1303,11 +1763,20 @@ class Release:
                         sop["trend_python"],
                         source / "src",
                     )
-            self.require_settled(old, sop["trend_python"])
-            update_files(updates, original)
-            if args.reload_launchd:
-                launchd_readback = self.reload_launchd(self.plist)
-            verified = self.verify(sha, old if sha != old else None)
+            with self.hold_host_locks() as held:
+                self.require_settled(old, held)
+                installed = {path: file_version(path) for path in self.managed_paths()}
+                if any(
+                    installed[path] != version for path, version in original.items()
+                ):
+                    raise ReleaseError("installed files changed during switch planning")
+                backup = self.backup(old, sha, original, versions, updates, installed)
+                update_files(updates, original)
+                if args.reload_launchd:
+                    launchd_readback = self.apply_launchd(
+                        candidate_launchd, allow_unloaded=False
+                    )
+                verified = self.verify(sha, old if sha != old else None)
         except (
             OSError,
             ValueError,
@@ -1316,9 +1785,10 @@ class Release:
             SyntaxError,
             subprocess.SubprocessError,
         ) as e:
-            raise ReleaseError(
-                str(e), **getattr(e, "details", {}), backup_dir=str(backup)
-            ) from e
+            details = dict(getattr(e, "details", {}))
+            if backup is not None:
+                details["backup_dir"] = str(backup)
+            raise ReleaseError(str(e), **details) from e
         return {
             **plan,
             "applied": True,
@@ -1332,53 +1802,77 @@ class Release:
         if directory.lstat().st_mode & 0o077:
             raise ReleaseError("backup directory must be private to the current owner")
         manifest = read_json(directory / BACKUP_MANIFEST)
-        previous = manifest["previous_pin"]
+        previous, target_sha = manifest["previous_pin"], manifest["target_sha"]
         require_sha(previous)
-        require_sha(manifest["target_sha"])
+        require_sha(target_sha)
         allowed = {
-            str(path.relative_to(self.home)): path
-            for path in (
-                self.pin,
-                self.sop,
-                self.plist,
-                *(
-                    self.config / name
-                    for name in (*PREPARE.SOURCES, "daily_lifecycle.py")
-                ),
-            )
+            str(path.relative_to(self.home)): path for path in self.managed_paths()
         }
-        files = manifest["files"]
-        if not isinstance(files, dict) or files.keys() - allowed.keys():
-            raise ReleaseError("backup manifest contains unrecognized installed paths")
+        files, targets, installed = (
+            manifest.get("files"),
+            manifest.get("target_files"),
+            manifest.get("installed_state"),
+        )
+        if (
+            not all(isinstance(group, dict) for group in (files, targets, installed))
+            or files.keys() - allowed.keys()
+            or targets.keys() != files.keys()
+            or installed.keys() != allowed.keys()
+        ):
+            raise ReleaseError(
+                "backup manifest does not identify a complete installed transition"
+            )
+        for group in (files, targets, installed):
+            for name, binding in group.items():
+                validate_binding(binding, name)
+        if any(installed[name] != binding for name, binding in targets.items()):
+            raise ReleaseError("backup manifest has conflicting target file bindings")
         updates = {}
         for name, record in files.items():
-            target = allowed[name]
-            if record == {"absent": True}:
-                updates[target] = None
+            if absent_binding(record):
+                updates[allowed[name]] = None
                 continue
-            if not isinstance(record, dict) or record.keys() != {"sha256", "mode"}:
-                raise ReleaseError(f"backup record is malformed: {name}")
-            mode = record["mode"]
-            if type(mode) is not int or mode < 0 or mode > 0o777 or mode & 0o022:
-                raise ReleaseError(f"backup mode is unsafe: {name}")
             raw = trusted_bytes(directory / name)
             if hashlib.sha256(raw).hexdigest() != record["sha256"]:
                 raise ReleaseError(f"backup digest does not match: {name}")
-            updates[target] = (raw, mode)
+            updates[allowed[name]] = (raw, record["mode"])
         if any(updates.get(path) is None for path in (self.pin, self.sop)):
             raise ReleaseError("backup requires both prior release bindings and SOP")
         if self.plist in updates and updates[self.plist] is None:
             raise ReleaseError("backup does not contain a prior launchd plist")
-        return previous, updates
+        return previous, target_sha, updates, targets, installed
+
+    def transition_state(self, previous, target, updates, targets, installed, reload):
+        message = "backup does not match the current installed release transition"
+        if self.active()["PIN"] not in (previous, target):
+            raise ReleaseError(message)
+        actual = {path: file_version(path) for path in self.managed_paths()}
+        bindings = self.manifest_bindings(actual)
+        prior = self.manifest_bindings(updates)
+        for name, current in bindings.items():
+            accepted = (
+                (prior[name], targets[name]) if name in prior else (installed[name],)
+            )
+            if current not in accepted:
+                raise ReleaseError(message)
+        applied = any(
+            bindings[name] == value != prior[name] for name, value in targets.items()
+        )
+        if not applied and not (
+            reload and self.plist in updates and loaded_launchd(self.plist) is None
+        ):
+            raise ReleaseError(message)
+        return {path: actual[path] for path in updates}
 
     def rollback(self):
         args = self.options
         directory = args.backup_dir.absolute()
-        previous, updates = self.read_backup(directory)
+        previous, target, updates, targets, installed = self.read_backup(directory)
         active = self.active()
         pin = active["PIN"]
-        current = sop_details(self.sop, self.sop_content(), pin)
-        self.require_settled(pin, current["trend_python"])
+        reload = args.reload_launchd and self.plist in updates
+        self.transition_state(previous, target, updates, targets, installed, reload)
+        self.require_settled(pin, extra_pins=(previous, target))
 
         snapshot = self.releases / previous
         require_snapshot(snapshot)
@@ -1393,7 +1887,7 @@ class Release:
             )
         prior_content = updates[self.sop][0].decode()
         sop = sop_details(self.sop, prior_content, previous)
-        if not sop["matches_pin"] or (previous != pin and pin in prior_content):
+        if not sop["matches_pin"] or (previous != target and target in prior_content):
             raise ReleaseError(
                 "backup SOP does not consistently identify only the prior release"
             )
@@ -1421,7 +1915,6 @@ class Release:
             sop["trend_python"],
             service / "src",
         )
-        reload = args.reload_launchd and self.plist in updates
         plan = {
             "sha": previous,
             "previous_pin": pin,
@@ -1439,14 +1932,19 @@ class Release:
         }
         if not args.apply:
             return plan
-        original = {path: file_version(path) for path in updates}
-        if active != self.active():
-            raise ReleaseError("active release changed during rollback planning")
-        self.require_settled(pin, current["trend_python"])
         try:
-            update_files(updates, original)
-            readback = self.reload_launchd(self.plist) if reload else None
-            verified = self.verify(previous, pin if previous != pin else None)
+            with self.hold_host_locks() as held:
+                original = self.transition_state(
+                    previous, target, updates, targets, installed, reload
+                )
+                self.require_settled(
+                    self.active()["PIN"], held, extra_pins=(previous, target)
+                )
+                update_files(updates, original)
+                readback = (
+                    self.apply_launchd(launchd, allow_unloaded=True) if reload else None
+                )
+                verified = self.verify(previous, target if previous != target else None)
         except (
             OSError,
             ValueError,
@@ -1467,6 +1965,20 @@ class Release:
             "verification": verified,
         }
 
+    def manual_ledger(self):
+        directory = self.data / "manual-paper"
+        if not exists(directory):
+            return None
+        list_directory(directory)
+        if directory.lstat().st_mode & 0o077:
+            raise ReleaseError(f"{directory} is not private")
+        database = directory / "trades.sqlite3"
+        if exists(database):
+            return database
+        if exists(directory / ".initialized"):
+            raise ReleaseError(f"{database} is missing after initialization")
+        return None
+
     def protected_snapshots(self, active, content, snapshots, keep):
         protected = {active: ["active_pin"]}
 
@@ -1481,52 +1993,63 @@ class Release:
         )
         protect({active, *(path.name for path in recent[: keep - 1])}, "recent_keep")
 
+        daily_commits, daily_reports = set(), set()
         state_entries = list_directory(self.state)
         for day in self.report_days(state_entries):
             for suffix in STATE_REFERENCES:
                 path = self.state / f"{day}.{suffix}"
                 if exists(path):
                     try:
-                        commits = set()
-                        scan_references(read_json(path), commits, set())
+                        scan_references(
+                            read_json(path), daily_commits, daily_reports, day
+                        )
                     except (OSError, ValueError, TypeError) as e:
                         raise ReleaseError(f"{path}: {e}") from e
-                    for commit in sorted(commits):
-                        reasons = protected.setdefault(commit, [])
-                        if "daily_state_reference" not in reasons:
-                            reasons.append("daily_state_reference")
+        protect(
+            daily_commits | self.resolve_report_commits(daily_reports),
+            "daily_state_reference",
+        )
 
-        for path, tables, reason in (
+        for path, schemas, reason in (
             (
                 self.evidence / ".paper-entry/state.sqlite3",
-                PAPER_TABLES,
+                PAPER_SCHEMAS,
                 "paper_and_kelly_opening_reference",
             ),
             (
-                self.data / "manual-paper/trades.sqlite3",
-                None,
+                self.manual_ledger(),
+                (MANUAL_SCHEMA,),
                 "manual_paper_reference",
             ),
         ):
-            if not exists(path):
+            if path is None or not exists(path):
                 continue
-            commits, reports = sqlite_references(path, tables)
-            for day, revision in sorted(reports):
-                verification = (
-                    self.evidence / day / revision / "report-verification.json"
-                )
-                source = read_json(verification).get("source")
-                commit = source.get("commit") if isinstance(source, dict) else None
-                if not valid_sha(commit):
-                    raise ReleaseError(f"{verification} lacks a verified source commit")
-                commits.add(commit)
-            protect(commits, reason)
+            commits, reports = sqlite_references(path, schemas)
+            protect(commits | self.resolve_report_commits(reports), reason)
         return protected
+
+    def resolve_report_commits(self, reports):
+        return {
+            verified_edition(self.evidence / day, day, revision)["source"]["commit"]
+            for day, revision in sorted(reports)
+        }
 
     def prune(self):
         args = self.options
         if args.keep < 1:
             raise ReleaseError("--keep must be at least 1")
+        if args.apply:
+            with self.hold_host_locks():
+                entries = list_directory(self.state)
+                for day in self.report_days(entries):
+                    launch = self.state / f"{day}.launch.json"
+                    if exists(launch):
+                        self.launch_owner(day, read_json(launch))
+                return self.prune_snapshots()
+        return self.prune_snapshots()
+
+    def prune_snapshots(self):
+        args = self.options
         active = self.active()["PIN"]
         content = self.sop_content()
         snapshots = self.snapshots()
@@ -1542,6 +2065,14 @@ class Release:
                 try:
                     path = self.releases / sha
                     require_snapshot(path)
+                    current = self.protected_snapshots(
+                        self.active()["PIN"],
+                        self.sop_content(),
+                        self.snapshots(),
+                        args.keep,
+                    )
+                    if sha in current:
+                        raise ReleaseError(f"snapshot {sha} became protected")
                     git(self.repo, "worktree", "remove", str(path))
                 except (OSError, ValueError, subprocess.SubprocessError) as e:
                     raise ReleaseError(
