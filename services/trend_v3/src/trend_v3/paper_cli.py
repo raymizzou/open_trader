@@ -316,6 +316,7 @@ def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
         or any(notice.get(key) != value for key, value in binding.items())
         or notice.get("session") != scope["id"]
         or notice.get("status") not in {"requested", "displayed"}
+        or notice.get("request_outcome") == "not_sent"
         or (execution and notice.get("phase", "execution") != "execution")
         or upload.get("source") != "host Foundation"
         or not 0 <= checked_at.timestamp() - upload.get("timestamp", 0)
@@ -464,7 +465,7 @@ def run_daily_once(args):
         upload_receipt(home, scope, artifacts[2])
         cutoff = instant(artifacts[2].get("cutoff"))
         report_midnight = datetime.fromisoformat(report_day).replace(tzinfo=TAIPEI)
-        if cutoff is not None and cutoff < report_midnight.replace(hour=8, minute=30):
+        if cutoff is not None and cutoff < report_midnight:
             owner = scheduled_launch(home, root, report_day)
             created = datetime.fromtimestamp(owner["created_ms"] / 1000, UTC)
             if not report_midnight - timedelta(hours=8) <= created <= cutoff <= now:

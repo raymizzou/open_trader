@@ -25,23 +25,24 @@ def test_hourly_slot_recovery_and_stop(tmp_path):
     report = complete_report()
     state = tmp_path / "control.json"
     api.initialize(state, report)
-    assert api.claim_round(state, report, "2026-11-23T08:29:00+08:00") is None
-    first = api.claim_round(state, report, "2026-11-23T08:30:00+08:00")
+    assert api.claim_round(state, report, "2026-11-22T15:59:00+08:00") is None
+    first = api.claim_round(state, report, "2026-11-22T16:00:00+08:00")
     assert first["slot"] == 0
+    assert first["next_check"] == "2026-11-22T17:00:00+08:00"
     # Data proof alone cannot finish monitoring before verified publication.
-    assert api.claim_round(state, report, "2026-11-23T09:29:00+08:00") is None
-    assert api.claim_round(state, report, "2026-11-23T09:30:00+08:00")["slot"] == 1
-    assert control().claim_round(state, report, "2026-11-23T09:31:00+08:00") is None
+    assert api.claim_round(state, report, "2026-11-22T16:59:00+08:00") is None
+    assert api.claim_round(state, report, "2026-11-22T17:00:00+08:00")["slot"] == 1
+    assert control().claim_round(state, report, "2026-11-22T17:01:00+08:00") is None
     # Sleeping through hours skips every old slot; restart keeps original day.
     assert (
-        control().claim_round(state, report, "2026-11-24T00:35:00+08:00")["slot"] == 16
+        control().claim_round(state, report, "2026-11-23T08:05:00+08:00")["slot"] == 16
     )
-    assert api.claim_round(state, report, "2026-11-24T00:36:00+08:00") is None
+    assert api.claim_round(state, report, "2026-11-23T08:06:00+08:00") is None
     local = tmp_path / "report.html"
     cloud = tmp_path / "delivery.html"
     with pytest.raises((OSError, ValueError)):
         api.confirm_publication(state, report, local, cloud)
-    assert api.claim_round(state, report, "2026-11-24T01:30:00+08:00")["slot"] == 17
+    assert api.claim_round(state, report, "2026-11-23T09:00:00+08:00")["slot"] == 17
     rendered = api.render_html(report)
     local.write_text(rendered)
     cloud.write_text("incorrect copy")
@@ -49,16 +50,36 @@ def test_hourly_slot_recovery_and_stop(tmp_path):
         api.confirm_publication(state, report, local, cloud)
     cloud.write_text(rendered)
     api.confirm_publication(state, report, local, cloud)
-    assert control().claim_round(state, report, "2026-11-24T02:30:00+08:00") is None
+    assert control().claim_round(state, report, "2026-11-23T10:00:00+08:00") is None
     # Corrections invalidate completion; unknown evidence cannot silently finish.
     report["collection"]["evidence"]["/board_date"]["state"] = "withdrawn"
-    round_ = api.claim_round(state, report, "2026-11-24T02:30:00+08:00")
+    round_ = api.claim_round(state, report, "2026-11-23T10:00:00+08:00")
     assert round_["markets"] == ["BOARD"] and round_["changed"] == ["/board_date"]
     frozen = json.loads(state.read_text())
     report["collection"]["targets"]["CRYPTO"] = "2026-11-23"
     with pytest.raises(ValueError, match="frozen"):
-        api.claim_round(state, report, "2026-11-24T03:30:00+08:00")
+        api.claim_round(state, report, "2026-11-23T11:00:00+08:00")
     assert json.loads(state.read_text()) == frozen
+
+
+def test_hourly_slot_recovery_preserves_a_legacy_same_hour_claim(tmp_path):
+    from test_daily_report_layout import complete_report
+
+    api = control()
+    report = complete_report()
+    path = tmp_path / "control.json"
+    state = api.initialize(path, report)
+    observed = "2026-11-23T08:31:00+08:00"
+    state["last_slot"] = 0
+    state["rounds"] = [{
+        "slot": 0, "observed_at": observed,
+        "next_check": "2026-11-23T09:30:00+08:00",
+    }]
+    path.write_text(json.dumps(state))
+    assert api.claim_round(path, report, "2026-11-23T08:45:00+08:00") is None
+    next_round = api.claim_round(path, report, "2026-11-23T09:00:00+08:00")
+    assert next_round["slot"] == 17
+    assert next_round["next_check"] == "2026-11-23T10:00:00+08:00"
 
 
 def test_target_dates_follow_market_calendar():
@@ -120,11 +141,11 @@ def test_late_calendar_resolves_unknown_target(tmp_path):
     state = tmp_path / "control.json"
     api.initialize(state, initial)
     assert "数据收集中" in api.render_html(initial)
-    assert api.claim_round(state, initial, "2026-11-23T08:30:00+08:00")["slot"] == 0
+    assert api.claim_round(state, initial, "2026-11-22T16:00:00+08:00")["slot"] == 0
     before = state.read_bytes()
     resolved = complete_report()
     with pytest.raises(ValueError):
-        api.claim_round(state, resolved, "2026-11-23T09:30:00+08:00")
+        api.claim_round(state, resolved, "2026-11-22T17:00:00+08:00")
     assert state.read_bytes() == before
     proofs = {
         "CRYPTO": {
@@ -158,10 +179,10 @@ def test_late_calendar_resolves_unknown_target(tmp_path):
             invalid["collection"]["targets"]["US"] = "2026-11-24"
         assert "数据收集中" in api.render_html(invalid)
         with pytest.raises(ValueError):
-            api.claim_round(state, invalid, "2026-11-23T09:30:00+08:00")
+            api.claim_round(state, invalid, "2026-11-22T17:00:00+08:00")
         assert state.read_bytes() == before
 
-    round_ = api.claim_round(state, resolved, "2026-11-23T09:30:00+08:00")
+    round_ = api.claim_round(state, resolved, "2026-11-22T17:00:00+08:00")
     assert round_["slot"] == 1 and round_["markets"] == []
     assert "/long/0/searchable/0/trend" in round_["changed"]
     assert "/long/1/searchable/0/trend" in round_["changed"]
@@ -180,7 +201,7 @@ def test_late_calendar_resolves_unknown_target(tmp_path):
     local.write_text(html, encoding="utf-8")
     delivered.write_text(html, encoding="utf-8")
     api.confirm_publication(state, resolved, local, delivered)
-    assert api.claim_round(state, resolved, "2026-11-23T10:30:00+08:00") is None
+    assert api.claim_round(state, resolved, "2026-11-22T18:00:00+08:00") is None
 
     for change in ("replace", "drop"):
         invalid = deepcopy(resolved)
@@ -206,12 +227,12 @@ def test_late_calendar_resolves_unknown_target(tmp_path):
 
     same_slot = tmp_path / "same-slot.json"
     api.initialize(same_slot, initial)
-    assert api.claim_round(same_slot, initial, "2026-11-23T08:30:00+08:00")["slot"] == 0
-    assert api.claim_round(same_slot, resolved, "2026-11-23T08:45:00+08:00") is None
+    assert api.claim_round(same_slot, initial, "2026-11-22T16:00:00+08:00")["slot"] == 0
+    assert api.claim_round(same_slot, resolved, "2026-11-22T16:15:00+08:00") is None
     saved = json.loads(same_slot.read_text())
     assert saved["targets"] == resolved["collection"]["targets"]
     assert saved["target_evidence"] == proofs
-    round_ = control().claim_round(same_slot, resolved, "2026-11-23T09:30:00+08:00")
+    round_ = control().claim_round(same_slot, resolved, "2026-11-22T17:00:00+08:00")
     assert round_["slot"] == 1
     assert round_["affected_groups"] == ["/long/0", "/long/1"]
 
@@ -389,9 +410,9 @@ def test_threshold_report_checks_expected_groups(tmp_path):
             "null-state.json" if partial is None else "partial-state.json"
         )
         api.initialize(path, initial)
-        assert api.claim_round(path, initial, "2026-11-25T08:30:00+08:00")["slot"] == 0
+        assert api.claim_round(path, initial, "2026-11-24T16:00:00+08:00")["slot"] == 0
         # First parent verification in the same slot saves without replay.
-        assert api.claim_round(path, data, "2026-11-25T08:40:00+08:00") is None
+        assert api.claim_round(path, data, "2026-11-24T16:10:00+08:00") is None
         assert (
             json.loads(path.read_text())["parent_board"]
             == data["collection"]["parent_board"]
@@ -468,8 +489,8 @@ def test_signal_coverage_rejects_stale_empty_members_and_divergent_market_target
         assert not api.assess(invalid)["complete"], change
         state = tmp_path / (change + ".json")
         api.initialize(state, invalid)
-        assert api.claim_round(state, invalid, "2026-11-25T08:30:00+08:00")["slot"] == 0
-        assert api.claim_round(state, invalid, "2026-11-25T09:30:00+08:00")["slot"] == 1
+        assert api.claim_round(state, invalid, "2026-11-24T16:00:00+08:00")["slot"] == 0
+        assert api.claim_round(state, invalid, "2026-11-24T17:00:00+08:00")["slot"] == 1
         planned = api.report_signal_plan(invalid)
         assert planned["groups"][0]["hits"][0]["code"] == "ONE"
     holiday = threshold_report()

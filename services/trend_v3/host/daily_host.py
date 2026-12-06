@@ -35,8 +35,8 @@ from daily_sync import (
 TAIPEI = ZoneInfo("Asia/Taipei")
 
 
-def morning_report(verification, day):
-    """A fresh upload cannot promote an explicitly frozen early edition.
+def report_day_edition(verification, day):
+    """Identify editions frozen on the report day.
 
     Old verified reports without a cutoff field keep their existing route.
     A present but invalid cutoff is not a legacy record and fails closed.
@@ -47,32 +47,31 @@ def morning_report(verification, day):
         cutoff = datetime.fromisoformat(verification["cutoff"])
         if cutoff.utcoffset() is None:
             return False
-        local = cutoff.astimezone(TAIPEI)
-        return (
-            local.date().isoformat() == day and (local.hour, local.minute) >= (8, 30)
-        )
+        return cutoff.astimezone(TAIPEI).date().isoformat() == day
     except (TypeError, ValueError):
         return False
+
 
 def handoff_phase(home, root, owner, verification, at):
     """Classify verified facts separately from the current notification window."""
     from trend_v3.paper_authority import latest_report as paper_report
     from trend_v3.paper_evidence import instant
+    from trend_v3.paper_exit import retained_exits
     from trend_v3.paper_facts import previous_close_gap, retained_bridge
 
     day = owner["day"]
     midnight = datetime.fromisoformat(day).replace(tzinfo=TAIPEI)
-    morning = midnight.replace(hour=8, minute=30)
+    next_day = midnight + timedelta(days=1)
+    start = midnight - timedelta(hours=8)
     cutoff = instant(verification.get("cutoff"))
-    if morning_report(verification, day):
-        if morning <= at < midnight + timedelta(days=1) and (
+    if report_day_edition(verification, day):
+        if midnight <= at < next_day and (
             "cutoff" not in verification or cutoff <= at
         ):
             return "execution"
         return None
-    start = midnight - timedelta(hours=8)
     if (
-        cutoff is None or not start <= cutoff < morning or cutoff > at
+        cutoff is None or not start <= cutoff < midnight or cutoff > at
         or not start.timestamp() * 1000 <= owner["created_ms"] <= at.timestamp() * 1000
         or not start <= at < midnight.replace(hour=16)
     ):
@@ -80,11 +79,24 @@ def handoff_phase(home, root, owner, verification, at):
     report, selected, info = paper_report(root, day, PIN)
     evidence = root / "reports/_evidence"
     rows = retained_bridge(report, selected, info, evidence, for_paper=True)
-    if rows is not None and any(
+    has_opening = rows is not None and any(
         row["state"] == "qualified"
-        and previous_close_gap(report, row, evidence) is None for row in rows
-    ):
-        return "planning" if at < morning else "execution"
+        and previous_close_gap(report, row, evidence, defer_broker_close=True) is None
+        for row in rows
+    )
+    if at < midnight:
+        return "planning" if has_opening else None
+    if has_opening:
+        return "execution"
+    if "held_exits" in selected:
+        try:
+            exits = retained_exits(
+                report, selected, info, evidence / day / info["revision"],
+            )
+        except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
+            return None
+        if any(row.get("state") == "due" for row in exits):
+            return "execution"
     return None
 
 
@@ -239,8 +251,11 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 try:
                     from trend_v3.paper_authority import scheduled_launch
 
-                    at = datetime.fromtimestamp(result["timestamp"], TAIPEI)
                     owner = scheduled_launch(home, root, day)
+                    at = (
+                        datetime.now(TAIPEI) if now is None
+                        else datetime.fromtimestamp(now, TAIPEI)
+                    )
                     phase = handoff_phase(home, root, owner, verification, at)
                     if owner["launch"] == launch and phase is not None:
                         check_handoff(
@@ -248,6 +263,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                             lambda: authorize() and target_matches(folder, entry),
                             wake=entry.get("holdings_refreshed") is not True,
                             phase=phase,
+                            clock=time.time if now is None else (lambda: now),
                         )
                 except (
                     KeyError, OSError, TypeError, ValueError,
@@ -387,7 +403,7 @@ def boot_sync(home, now):
                 if candidate != now.date():
                     raise
                 launch = "host-recovery-" + day
-            result = host_sync_once(home, day, launch, now.timestamp())
+            result = host_sync_once(home, day, launch)
             if candidate == now.date():
                 current_code = 0 if result["uploaded"] else 2
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):

@@ -430,7 +430,6 @@ def main():
     parser.add_argument("--slot", required=True)
     parser.add_argument("--day", required=True)
     parser.add_argument("--launch", required=True)
-    parser.add_argument("--formal", action="store_true")
     parser.add_argument("action", choices=("status", "board", "members", "recover"))
     parser.add_argument("input", type=Path, nargs="?")
     args = parser.parse_args()
@@ -438,11 +437,9 @@ def main():
     try:
         if slot is None:
             raise ValueError("visual observation needs a timezone-aware slot")
-        wall = (slot.hour, slot.minute)
-        valid_slot = (8, 30) <= wall < (16, 0) if args.formal else slot.minute == 0
         report_day = slot.date() + timedelta(days=int(slot.hour >= 16))
         if (
-            not valid_slot or slot.second or slot.microsecond
+            slot.minute or slot.second or slot.microsecond
             or report_day.isoformat() != args.day
             or not re.fullmatch(r"[0-9a-f]{32}", args.launch)
         ):
@@ -464,8 +461,7 @@ def main():
             raise ValueError("visual evidence path is required")
         payload = read_json(args.input)
         observed = instant(payload.get("observed_at"))
-        duration = 25 if not args.formal and slot.hour == 8 else 60
-        if not (observed and slot <= observed < slot + timedelta(minutes=duration)):
+        if not (observed and slot <= observed < slot + timedelta(hours=1)):
             raise ValueError("visual evidence is outside its slot")
         if args.state.resolve() == args.input.resolve():
             raise ValueError("visual input and state paths must differ")

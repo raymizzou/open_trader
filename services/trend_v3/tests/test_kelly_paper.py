@@ -440,7 +440,8 @@ class BridgeReplay(Replay):
             "state": "verified", "complete": True, "source": "synthetic board",
             "data_date": DAY, "version": DAY, "row_count": 2,
             "observed_at": now.isoformat(), "groups": [
-                {"name": "Verified board group", "strength": 87},
+                {"name": "Verified board group", "strength": 87,
+                 "row_date": DATA_DAY, "indicator": "green"},
                 {"name": "Empty class", "strength": 60},
             ],
         }
