@@ -57,11 +57,16 @@ BINDINGS = {
     "snapshot_paths": re.compile(r"skill-releases/([0-9a-f]{40})/"),
     "evidence_source": re.compile(r"raymizzou/open_trader@([0-9a-f]{40})\b"),
 }
-SOP_STATEMENT_START = re.compile(r"(?m)(?:^|[;&|])[ \t]*(?:export[ \t]+)?")
-SOP_ASSIGNMENT = re.compile(
-    r"""[ \t]*([A-Za-z_][A-Za-z_0-9]*)="""
-    r"""((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|<>#])*)(?=$|[\s;&|<>#])"""
+SOP_TOKEN = re.compile(
+    r"""(?P<comment>\#[^\r\n]*)|"""
+    r"""(?P<continuation>\\\r?\n)|"""
+    r"""(?P<redirect>(?:[0-9]+)?(?:&>>|&>|<<-|<<<|<<|>>|<&|>&|<>|>\||[<>]))|"""
+    r"""(?P<control>\r?\n|&&|\|\||\|&|[();|&])|"""
+    r"""(?P<word>(?:\\(?:\r?\n|.)|"(?:\\(?:\r?\n|.)|[^"\\\r\n])*"|'[^'\r\n]*'|"""
+    r"""[^\s'"\\;&|<>()])+)|"""
+    r"""(?P<invalid>\S)"""
 )
+SOP_CONTINUATION = re.compile(r"\\\r?\n")
 STATE_FILE_CHECKS = {
     "upload.json": lambda value: value.get("uploaded") is True
     and value.get("manual_delivery") != "pending",
@@ -440,6 +445,10 @@ def require_loaded_launchd(plist, expected):
     loaded = loaded_launchd(plist)
     if loaded is None:
         raise ReleaseError("launchd job is not loaded in expected GUI domain")
+    return unchanged_launchd_readback(plist, loaded, expected)
+
+
+def unchanged_launchd_readback(plist, loaded, expected):
     arguments, calendar = launchd_readback(loaded, expected)
     return {
         "service": launchd_service()[1],
@@ -538,8 +547,9 @@ def update_files(updates, prior):
                 raise ReleaseError(
                     f"installed file changed during release operation: {path}"
                 )
-            touched.append(path)
-            install_version(path, version)
+            if version != prior[path]:
+                touched.append(path)
+                install_version(path, version)
     except (OSError, ValueError) as error:
         problems = []
         for path in reversed(touched):
@@ -605,29 +615,41 @@ def unquote(word):
     return word
 
 
+def shell_word(raw):
+    try:
+        words = shlex.split(raw, comments=False)
+    except ValueError:
+        return ""
+    return words[0] if len(words) == 1 else ""
+
+
 def publisher_releases(args, report_shas):
     releases = set()
     words = iter(args)
     for raw in words:
-        word = unquote(raw)
+        word = shell_word(raw)
         if word == "--":
             break
         if word == "--release":
             value = next(words, "")
         elif word.startswith("--release="):
             # Preserve the quote on the value, including when it wraps the flag.
+            whole = unquote(raw)
+            if not whole.startswith("--release="):
+                return set()
             value = raw.partition("=")[2]
-            if raw != word:
+            if raw != whole:
                 value = raw[0] + value
         else:
             continue
         sha = unquote(value)
         if valid_sha(sha):
             releases.add(sha)
-        elif (
-            report_shas
-            and not value.startswith("'")
-            and sha in ("$report_sha", "${report_sha}")
+        elif report_shas and value in (
+            "$report_sha",
+            "${report_sha}",
+            '"$report_sha"',
+            '"${report_sha}"',
         ):
             releases.update(report_shas)
         else:
@@ -635,30 +657,48 @@ def publisher_releases(args, report_shas):
     return releases
 
 
-def publisher_binding(content, report_shas):
-    shas = set()
-    for line in re.sub(r"\\\r?\n", " ", content).splitlines():
-        if "publish-report" not in line:
+def sop_commands(content):
+    command = []
+    redirect_operand = False
+    for token in SOP_TOKEN.finditer(content):
+        kind = token.lastgroup
+        if kind in ("comment", "continuation"):
             continue
-        lexer = shlex.shlex(line, posix=False, punctuation_chars=";&|<>")
-        lexer.whitespace_split = True
-        try:
-            words = list(lexer)
-        except ValueError:
-            return []
-        command = []
-        for word in [*words, ";"]:
-            if word not in (";", "&&", "||", "|", "&"):
-                command.append(word)
+        if kind == "control":
+            if command:
+                yield command
+            command = []
+            redirect_operand = False
+        elif kind == "redirect":
+            redirect_operand = True
+        elif redirect_operand:
+            redirect_operand = False
+        else:
+            command.append((SOP_CONTINUATION.sub("", token[0]), token.start(), kind))
+    if command:
+        yield command
+
+
+def publisher_binding(commands, report_assignments):
+    shas = set()
+    for command in commands:
+        for index, (word, _, _) in enumerate(command):
+            if Path(shell_word(word)).name != "publish-report":
                 continue
-            for index, arg in enumerate(command):
-                if Path(unquote(arg)).name == "publish-report":
-                    releases = publisher_releases(command[index + 1 :], report_shas)
-                    if len(releases) != 1:
-                        return []
-                    shas.update(releases)
-                    break
-            command.clear()
+            prior_shas = {
+                sha
+                for offset, sha in report_assignments
+                if offset < command[0][1] and valid_sha(sha)
+            }
+            if any(kind == "invalid" for _, _, kind in command):
+                return []
+            releases = publisher_releases(
+                (value for value, _, _ in command[index + 1 :]), prior_shas
+            )
+            if len(releases) != 1:
+                return []
+            shas.update(releases)
+            break
     return sorted(shas)
 
 
@@ -666,16 +706,15 @@ def sop_details(path, content, pin):
     bindings = {
         key: sorted(set(pattern.findall(content))) for key, pattern in BINDINGS.items()
     }
-    assignments = {"report_sha": set(), "trend_python": set()}
-    shell = re.sub(r"\\\r?\n", " ", content)
-    for start in SOP_STATEMENT_START.finditer(shell):
-        position = start.end()
-        while match := SOP_ASSIGNMENT.match(shell, position):
-            name, raw = match.groups()
-            if name in assignments:
-                assignments[name].add(unquote(raw))
-            position = match.end()
-    bindings["report_sha"] = sorted(assignments["report_sha"])
+    assignments = {"report_sha": [], "trend_python": []}
+    commands = list(sop_commands(content))
+    for command in commands:
+        malformed = any(kind == "invalid" for _, _, kind in command)
+        for word, position, _ in command:
+            name, equals, value = shell_word(word).partition("=")
+            if equals and name in assignments:
+                assignments[name].append((position, "" if malformed else value))
+    bindings["report_sha"] = sorted({value for _, value in assignments["report_sha"]})
     snapshot_path = BINDINGS["snapshot_paths"]
     bindings["git_verify"] = sorted(
         {
@@ -685,8 +724,8 @@ def sop_details(path, content, pin):
             for sha in SHA_REFERENCE.findall(snapshot_path.sub("", line))
         }
     )
-    bindings["publish_release"] = publisher_binding(content, bindings["report_sha"])
-    interpreters = assignments["trend_python"]
+    bindings["publish_release"] = publisher_binding(commands, assignments["report_sha"])
+    interpreters = {value for _, value in assignments["trend_python"]}
     return {
         "path": str(path),
         "present": exists(path),
@@ -905,6 +944,10 @@ def scan_references(value, commits, reports, report_day=None):
         day = days[0] if days else report_day
         if any(other != day for other in days[1:]):
             raise ReleaseError("conflicting report day fields in stored record")
+        if report_day is not None and day != report_day:
+            raise ReleaseError(
+                f"nested report day conflicts with enclosing day {report_day}"
+            )
         for field in ("report_version", "revision", "report_revision"):
             revision = value.get(field)
             if revision is None:
@@ -1489,6 +1532,8 @@ class Release:
         ):
             raise ReleaseError(f"{day}.paper-handoff.json is unfinished or unverified")
         revision = handoff.get("revision")
+        if handoff and not valid_revision(revision):
+            raise ReleaseError(f"{day}.paper-handoff.json lacks a valid revision")
         current = latest is not None and revision == latest["revision"]
         proof = None
         if revision is not None:
@@ -1509,12 +1554,7 @@ class Release:
                 raise ReleaseError(
                     f"{day}.paper-handoff.json disagrees with its verified edition"
                 )
-        if (
-            day == today
-            and current
-            and proof["source"]["commit"] in pins
-            and handoff.get("phase") == "planning"
-        ):
+        if day == today and current and handoff.get("phase") == "planning":
             raise ReleaseError(
                 f"{day}.paper-handoff.json has an unfinished execution phase"
             )
@@ -1786,25 +1826,50 @@ class Release:
             for path, version in versions.items()
         }
 
-    def write_transition(self, binding, state):
-        raw = json.dumps(binding | {"state": state}).encode()
+    def write_transitions(self, slots):
+        raw = json.dumps(slots).encode()
         atomic_file(self.latest_transition, raw, 0o600)
 
-    def require_transition(self, directory, binding):
-        transition_id = binding.get("transition_id")
-        if (
-            directory.parent != self.backups
-            or not isinstance(transition_id, str)
-            or not re.fullmatch(r"[0-9a-f]{32}", transition_id)
-        ):
-            raise ReleaseError(TRANSITION_ERROR)
+    def read_transitions(self):
+        slots = {"applied": None, "pending": None}
+        if not exists(self.latest_transition):
+            return slots
         with owner_file(self.latest_transition, private=True) as stream:
-            latest = json_object(stream.read(4096))
-        if latest not in (
-            binding | {"state": "pending"},
-            binding | {"state": "applied"},
-        ):
+            raw = stream.read(4097)
+        if len(raw) > 4096:
             raise ReleaseError(TRANSITION_ERROR)
+        latest = json_object(raw)
+        if latest.keys() == slots.keys():
+            slots = latest
+        else:
+            # Existing backups used one flat record and a state field.
+            state = latest.pop("state", None)
+            if isinstance(state, str) and state in slots:
+                slots[state] = latest
+            elif state != "rolled_back":
+                raise ReleaseError(TRANSITION_ERROR)
+        for record in slots.values():
+            if record is not None and (
+                not isinstance(record, dict)
+                or record.keys()
+                != {"backup", "transition_id", "previous_pin", "target_sha"}
+                or not isinstance(record["backup"], str)
+                or not record["backup"].startswith("pre-")
+                or "/" in record["backup"]
+                or not isinstance(record["transition_id"], str)
+                or not re.fullmatch(r"[0-9a-f]{32}", record["transition_id"])
+                or not valid_sha(record["previous_pin"])
+                or not valid_sha(record["target_sha"])
+            ):
+                raise ReleaseError(TRANSITION_ERROR)
+        return slots
+
+    def require_transition(self, directory, binding):
+        slots = self.read_transitions()
+        active = slots["pending"] or slots["applied"]
+        if directory.parent != self.backups or active != binding:
+            raise ReleaseError(TRANSITION_ERROR)
+        return slots
 
     def backup(
         self, previous, sha, original, versions, updates, installed, target_launchd
@@ -1857,7 +1922,6 @@ class Release:
         for path in (directory, root, root.parent):
             fsync_directory(path)
         transition = binding | {"backup": directory.name}
-        self.write_transition(transition, "pending")
         return directory, transition
 
     def candidate_paths(self):
@@ -1919,6 +1983,11 @@ class Release:
 
     def switch(self):
         args = self.options
+        slots = self.read_transitions() if args.apply else None
+        if slots is not None and slots["pending"] is not None:
+            raise ReleaseError(
+                "roll back the pending release transition before switching"
+            )
         sha = args.sha
         if args.reload_launchd and not args.with_schedule:
             raise ReleaseError("--reload-launchd requires --with-schedule")
@@ -2077,6 +2146,15 @@ class Release:
         live_readback = require_loaded_launchd(
             self.plist, candidate_launchd if skip_reload else launchd
         )
+        if updates == original:
+            return {
+                **plan,
+                "applied": True,
+                "changed": False,
+                "backup_dir": None,
+                "launchd_readback": live_readback if skip_reload else None,
+                "verification": self.verify(sha),
+            }
         backup, transition = self.backup(
             old,
             sha,
@@ -2087,15 +2165,16 @@ class Release:
             candidate_launchd,
         )
         return self.install_release(
-            plan,
+            plan | {"changed": True},
             updates,
             original,
             backup,
-            transition,
+            {"applied": transition, "pending": None},
             replaced=old,
             schedule=candidate_launchd if reload_required else None,
             loaded_schedules=(launchd,),
             readback=live_readback if skip_reload else None,
+            starting_slots=slots,
         )
 
     def install_release(
@@ -2104,16 +2183,23 @@ class Release:
         updates,
         original,
         backup,
-        transition,
+        completed_slots,
         *,
         replaced,
         schedule,
         loaded_schedules,
         allow_unloaded=False,
         readback=None,
+        starting_slots=None,
     ):
+        files_installed = False
         try:
+            if starting_slots is not None:
+                self.write_transitions(
+                    starting_slots | {"pending": completed_slots["applied"]}
+                )
             update_files(updates, original)
+            files_installed = True
             readback = (
                 reload_launchd(
                     self.plist,
@@ -2126,11 +2212,23 @@ class Release:
             )
             sha = plan["sha"]
             verified = self.verify(sha, replaced if sha != replaced else None)
-            state = "rolled_back" if self.options.command == "rollback" else "applied"
-            self.write_transition(transition, state)
+            self.write_transitions(completed_slots)
         except RELEASE_ERRORS as e:
             details = dict(getattr(e, "details", {}))
             details["backup_dir"] = str(backup)
+            if (
+                starting_slots is not None
+                and not files_installed
+                and not details.get("recovery_failures")
+            ):
+                try:
+                    if all(
+                        file_version(path) == version
+                        for path, version in original.items()
+                    ):
+                        self.write_transitions(starting_slots)
+                except RELEASE_ERRORS as cleanup:
+                    details["transition_cleanup_error"] = str(cleanup)
             raise ReleaseError(str(e), **details) from e
         return {
             **plan,
@@ -2141,6 +2239,8 @@ class Release:
         }
 
     def read_backup(self, directory):
+        if directory.parent != self.backups:
+            raise ReleaseError(TRANSITION_ERROR)
         list_directory(directory)
         if directory.lstat().st_mode & 0o077:
             raise ReleaseError("backup directory must be private to the current owner")
@@ -2208,7 +2308,7 @@ class Release:
         prior_launchd,
         target_launchd,
     ):
-        self.require_transition(directory, transition)
+        slots = self.require_transition(directory, transition)
         previous, target = transition["previous_pin"], transition["target_sha"]
         message = TRANSITION_ERROR
         if self.active()["PIN"] not in (previous, target):
@@ -2222,24 +2322,21 @@ class Release:
             )
             if current not in accepted:
                 raise ReleaseError(message)
-        applied = any(
-            bindings[name] == value != prior[name] for name, value in targets.items()
-        )
+        original = {path: actual[path] for path in updates}
+        readback = None
         if reload:
             loaded = loaded_launchd(self.plist)
             if loaded is not None:
-                candidate_job = matches_launchd(loaded, target_launchd)
-                prior_job = matches_launchd(loaded, prior_launchd)
-                if not (
-                    (applied and (candidate_job or prior_job))
-                    or (not applied and candidate_job and not prior_job)
-                ):
+                if matches_launchd(loaded, prior_launchd):
+                    if original == updates:
+                        readback = unchanged_launchd_readback(
+                            self.plist, loaded, prior_launchd
+                        )
+                elif not matches_launchd(loaded, target_launchd):
                     raise ReleaseError(message)
         else:
-            if not applied:
-                raise ReleaseError(message)
             require_loaded_launchd(self.plist, prior_launchd)
-        return {path: actual[path] for path in updates}
+        return original, slots, readback
 
     def rollback(self):
         args = self.options
@@ -2250,17 +2347,19 @@ class Release:
         previous, target = transition["previous_pin"], transition["target_sha"]
         active = self.active()
         pin = active["PIN"]
-        reload = args.reload_launchd and self.plist in updates
-        if self.plist in updates and not reload:
+        plist_changed = False
+        if self.plist in updates:
             name = str(self.plist.relative_to(self.home))
             prior_plist = version_binding(updates[self.plist])
-            if (
+            plist_changed = (
                 prior_plist != targets[name]
                 or file_version(self.plist) != updates[self.plist]
-            ):
-                raise ReleaseError(
-                    "rolling back a launchd schedule change requires --reload-launchd"
-                )
+            )
+        if plist_changed and not args.reload_launchd:
+            raise ReleaseError(
+                "rolling back a launchd schedule change requires --reload-launchd"
+            )
+        reload = args.reload_launchd and plist_changed
 
         snapshot = self.releases / previous
         require_detached_snapshot(snapshot)
@@ -2316,7 +2415,7 @@ class Release:
             "interpreters": versions,
         }
         self.require_settled(pin, extra_pins=(previous, target))
-        original = self.transition_state(
+        original, slots, readback = self.transition_state(
             directory,
             transition,
             updates,
@@ -2328,16 +2427,21 @@ class Release:
         )
         if not args.apply:
             return plan
+        completed = {
+            "applied": slots["applied"] if slots["pending"] else None,
+            "pending": None,
+        }
         return self.install_release(
             plan,
             updates,
             original,
             directory,
-            transition,
+            completed,
             replaced=target,
-            schedule=launchd if reload else None,
+            schedule=launchd if reload and readback is None else None,
             loaded_schedules=(target_launchd, launchd),
             allow_unloaded=True,
+            readback=readback,
         )
 
     def manual_ledger(self):
