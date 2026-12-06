@@ -11,6 +11,15 @@
 - 主机同步（`daily_host.py`、`daily_sync.py`、`daily_paper.py`）对已登记于 `deliveries.json` 的旧版交付继续按其原记录 `release` 与 `launch` 核验并保持原文件字节不动、不向新 tab 发送旧版唤醒；新版正式重跑仍强制匹配当前 `PIN` 并写入下一版本号路径（`-v2.html`），后续持仓刷新仅更新最新版。
 - `daily_handoff.py` 持久化已送达与未送达重试计数，执行阶段已送达未展示按 120 秒、300 秒退避且上限 3 次，`not_sent` 按 120、300、600 秒退避且上限 4 次，识别到不可接管的计划归属冲突时直接阻断；阻断后在原 tab 空闲时发送一次性普通中文提醒（不含执行指令、不授予下单权限），`unknown` 发送结果继续永不重放。此为源码和主机候选，尚未安装或切换定时发布。
 
+## 2026-12-06 — 统一 Mini Neon Main 默认启动为方式 1
+
+- 同步仓库内三角色工作流文档（`AGENTS.md`、`docs/operations/agent-verification.md`、`services/trend_v3/AGENTS.md`）：Mini 启动 Neon Main（AGY）改为默认使用 `agy --dangerously-skip-permissions`（不传 `--agent mini-main`，避免 AGY CLI 丢失 shell/写工具），并在任务启动时显式读取 `/Users/ray/.gemini/config/agents/mini-main/agent.md`、`/Users/ray/.codex/AGENTS.md` 与当前 checkout 的 `AGENTS.md`。本变更仅限文档，不涉及业务代码、CI 或主机部署。
+
+## 2026-12-06 — Trend V3 与 Legacy OpenTrader 分开发布
+
+- Trend V3 在 Mini 通过 Skill 切换滚动快照。切换或回滚前须确认旧版本绑定的日报工作已结清。默认保留当前版和最近两个旧版。日报 tab、未平模拟仓位和待核平仓引用的旧版，以及累计凯利统计仍需读取的已平仓模拟交易开仓快照，均须保留。无法确认无引用时保留快照。只在调度 plist 变更时重载 launchd。该流程豁免 Legacy 的 Deployment Preflight、Host Readiness 和 Production Smoke。
+- `ops/release-deployment.md` 限于 `gateway`、`legacy`、`account` 和 `prediction` 四项服务。正向部署统一使用 `scripts/deploy_release.py`。
+
 ## 2026-12-05 — Trend V3 日报统一整点与模拟盘午夜交接（#599）
 
 - 台北时间前一日 16:00 启动原日报 tab，漏开时由报告日窗口内下一个合资格整点补建。停用晨报专用触发、兜底及启动重试，首版和修订使用实际证据截至。历史各版保留原截至，仍可读取。

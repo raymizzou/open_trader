@@ -22,8 +22,10 @@ Delegate implementation only when the user or applicable instructions authorize
 it. Give the worker the approved scope, worktree, and verification contract.
 The 2026-12-05 OpenTrader default assigns investigation, planning, dispatch,
 verification, acceptance, and all Git and GitHub writes to Neon Main. On Mini,
-start AGY with `--agent mini-main` and verify the selected role. Main reads
-`/Users/ray/.codex/AGENTS.md` and the target checkout's `AGENTS.md` at task start.
+start AGY with `agy --dangerously-skip-permissions` (without `--agent mini-main`,
+which drops shell/write tools in AGY CLI) and verify the startup reads. Main reads
+`/Users/ray/.gemini/config/agents/mini-main/agent.md`,
+`/Users/ray/.codex/AGENTS.md`, and the target checkout's `AGENTS.md` at task start.
 
 After plan approval, use native `hc` to start a fresh worker in a visible pane
 in Main's verified task tab. Use the installed delegation-channel SOP to resolve
@@ -845,9 +847,9 @@ Task-branch push and PR creation/updates have the standing authorization above;
 GitHub merge, release/tag creation and deployment retain separate authorization
 boundaries. Preserve the exact selected SHA, immutable
 root, `code_root`, service owner and rollback evidence throughout the handoff.
-The [Trend V3 Mini deployment workflow](../../services/trend_v3/AGENTS.md#deployment-on-mini)
-requires explicit authorization, installation from the approved main SHA,
-passing service unit tests and a launchd reload.
+The [Trend V3 Mini deployment workflow](../../services/trend_v3/AGENTS.md#deployment-on-mini) requires explicit authorization and exact-main-SHA `CI / required` success.
+Check that in-flight work has settled before switching `PIN`, `SERVICE_ROOT`, and all scheduled SOP release SHA references to a clean snapshot. Verify dependencies and imports read-only with the actual scheduled and SOP interpreters.
+Sync host files only when `host/` scripts change and reload launchd only when the schedule plist changes. Trend V3 is exempt from existing-stack Deployment Preflight, Host Readiness, and Production Smoke.
 Existing authorized rollback uses the recorded compatible release and retained
 environment; it is not blocked by expired forward CI artifacts. Low-level helpers
 retain their rollback semantics and are not a substitute for the supported

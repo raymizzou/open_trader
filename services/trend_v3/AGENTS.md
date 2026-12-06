@@ -174,8 +174,10 @@ describes the private journal shared with the official daily report.
 ## Implementation
 
 Follow the OpenTrader three-role workflow. On Mini, start Neon Main (AGY) with
-`--agent mini-main`. At task start, Main reads the target checkout's
-`AGENTS.md` and `/Users/ray/.codex/AGENTS.md`. After plan approval, Main
+`agy --dangerously-skip-permissions` (without `--agent mini-main`, which drops
+shell/write tools in AGY CLI). At task start, Main reads
+`/Users/ray/.gemini/config/agents/mini-main/agent.md`,
+`/Users/ray/.codex/AGENTS.md`, and the target checkout's `AGENTS.md`. After plan approval, Main
 launches a fresh worker in a visible Herdr pane in the same owning task tab.
 Use `gpt-6.2-sol`, `high` reasoning and `service_tier="fast"` (readback
 `priority`). Main verifies the launch and the worker's explicit brief ACK
@@ -230,14 +232,68 @@ Follow the [repository PR workflow](../../AGENTS.md#review-and-merge).
 
 ## Deployment on Mini
 
-For a deployable Trend V3 B1 service, use this sequence:
+Skills and Python scripts run Trend V3 without a persistent backend HTTP service.
+Trend V3 uses a rolling snapshot on Mini. It is exempt from existing-stack
+Deployment Preflight, Host Readiness, Production Smoke, `scripts/deploy_release.py`,
+and the existing-stack release checklist.
 
-1. Obtain Ray's explicit approval to deploy the exact GitHub main SHA to Mini.
-2. On Mini, fetch GitHub main, check out the approved SHA, and verify that
-   the checkout matches it.
-3. Install Trend V3 from that checkout and run its unit tests.
-4. After the unit tests pass, reload the Trend V3 launchd job.
+1. Confirm that the commit is merged to GitHub `main` and that `CI / required`
+   is `SUCCESS` for that exact main SHA. This check includes Trend V3 Ruff and
+   pytest. Obtain Ray's explicit approval to switch to that SHA.
+2. Check out or reuse a clean detached snapshot at
+   `~/.config/trend-animals/skill-releases/<SHA>`. Verify that `git rev-parse HEAD`
+   returns `<SHA>` and `git status --porcelain` is empty. Identify the Python
+   interpreters in the scheduled launchd job's `ProgramArguments` and the SOP. If runtime
+   dependencies or the Python requirement in `services/trend_v3/pyproject.toml`
+   changed, verify an explicitly authorized runtime update and a compatible
+   rollback environment for each affected interpreter before switching. Defer
+   the switch if either is unverified.
+3. Before changing the active pin or its runtime, perform a read-only check for
+   pending uploads, holdings refreshes, and active or pending original-tab handoffs.
+   Include any companion still running from the previous report day. Let work
+   bound to the active pin settle. Defer the switch if you cannot confirm that
+   this work has finished. Back up the installed files you will change. Point
+   `PIN` and `SERVICE_ROOT` in `daily_release.py` to the approved release. In the
+   same switch, follow the scheduled SOP's full replacement rule. Update every
+   release SHA reference in the SOP as one set, including all `skill-releases/<SHA>/`
+   paths, `report_sha` passed to `publish-report --release`, the evidence-source
+   commit, and the `git -C` verification commit. Only if scripts in
+   `services/trend_v3/host/` changed, generate the candidate host files with
+   [host/prepare.py](host/prepare.py) and copy the updated files to the installed paths.
+   Unload and reload `com.ray.trend507-daily` only when its schedule plist changed.
+   See the host-file, lifecycle, and schedule candidate details in [host/README.md](host/README.md).
+4. Verify read-only that `daily_release.py` (`PIN` and `SERVICE_ROOT`) and every
+   scheduled SOP release SHA reference from Step 3 identify `<SHA>`. Check all
+   snapshot paths, the actual `publish-report --release` value, the evidence-source
+   commit, and the `git -C` verification commit. Confirm that the SHA of the
+   release being replaced is absent from the SOP.
+   Use the actual scheduled and SOP Python interpreters with their configured
+   import paths. Verify the required dependencies and confirm that the imported
+   `trend_v3` module resolves to the approved snapshot. If you reloaded launchd,
+   also read back the loaded plist.
+   Do not send real notices, place orders, or backfill missed hourly slots.
 
-The current slice contains the package and unit tests and has no launchd job.
-Existing OpenTrader releases use the
-[full-evidence deployment path](../../docs/operations/deployment-preflight.md).
+With explicit rollback authorization, repeat the read-only check for in-flight
+work bound to the active pin. Defer rollback until that work has settled. If
+dependencies or Python requirements changed, reuse or restore the compatible
+prior interpreter and runtime environment. Restore `daily_release.py` (`PIN`
+and `SERVICE_ROOT`) and every scheduled SOP release SHA reference together to
+the retained snapshot at `~/.config/trend-animals/skill-releases/<PREV_SHA>`.
+Apply the same full replacement rule from Step 3. Restore any changed host files
+or schedule plist from the backups. Reload the job only if the schedule plist
+changed. Repeat Step 4 read-only against `<PREV_SHA>` with the restored scheduled
+and SOP interpreters.
+
+By default keep three snapshots in total, the active snapshot and the two most
+recent prior snapshots. Also keep any snapshot referenced by the active `PIN`,
+a running or pending same-day report tab, an open paper position, or a pending
+paper close verification. Also keep the opening snapshot of any closed paper
+trade whose opening SHA is still used to recalculate cumulative Kelly statistics
+in later reports. Exit verification and cumulative Kelly calculations can need
+`纪律.md` from the opening snapshot after the original report tab closes. Prune
+an older snapshot only when you can verify that none of these references exist.
+Keep it if any reference is unknown.
+
+Legacy OpenTrader services (`gateway`, `legacy`, `account`, and `prediction`)
+follow [Deployment Preflight](../../docs/operations/deployment-preflight.md) and
+the [existing-stack release checklist](../../ops/release-deployment.md).
