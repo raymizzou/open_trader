@@ -22,14 +22,17 @@ from collection import (
     board_text,
     board_timeline_broke_scope,
     canonical_page_timestamp,
+    canonical_version_key,
     comparison_member_proof,
     comparison_proof_scope,
     comparison_snapshot,
     effective_parent_at,
     export_classes,
     formal_board_observations,
+    formal_comparison_live,
     formal_comparison_member_entries,
     full_board_rows,
+    has_verified_member_parent,
     identical_visual_files,
     live_member_scan,
     locked_file_dir,
@@ -42,6 +45,7 @@ from collection import (
     open_nofollow_dir,
     open_regular_file,
     page_time,
+    parent_row_eligible,
     partition_member_scans,
     read_formal_board_receipts,
     read_nofollow_bytes,
@@ -56,6 +60,7 @@ from collection import (
     strength_value,
     valid_date,
     validate_visual_pool,
+    verified_member_parent_index,
     verified_members_with_conflicts,
     visual_board_row,
     visual_candidate_strength,
@@ -635,21 +640,65 @@ def replay_comparison_receipt(by_time):
     return None if batch is None else (running, running_stale, complete)
 
 
+def verified_comparison_parent(name, at, proof, scope, parents, timeline):
+    version_key, page, row_date = scope
+    scan = {"group": name, "row_date": row_date, "page_timestamp": page,
+            "version_key": version_key}
+    if version_key[0] == "class":
+        scan["class_version"] = version_key[1]
+    if "slot" in proof:
+        scan["slot"] = proof["slot"]
+    parent = effective_parent_at(timeline, name, at)
+    if not (
+        parent[0] == "present" and parent_row_eligible(parent[1])
+        and formal_comparison_live(scan, parent)
+    ):
+        return False
+    if has_verified_member_parent(parents, scan, at):
+        return True
+    raw_key = proof.get("version_key")
+    page_key = ["page", canonical_page_timestamp(page)]
+    return (
+        raw_key is not None and canonical_version_key(raw_key) == page_key
+        and has_verified_member_parent(
+            parents, scan | {"version_key": page_key, "class_version": None}, at,
+        )
+    )
+
+
 def prior_members(args, name, candidate, observed):
     matching = []
     launched_at = instant(getattr(args, "launched_at", None))
-    formal_boards = []
+    receipts = list(daily_formal_receipts(
+        args.state_dir_fd, args.day, launch=args.launch, launched_at=launched_at,
+    ))
+    if not receipts:
+        return {}, {}, False
+    formal_boards = [
+        entry for receipt in receipts if receipt.observed < observed
+        for entry in formal_board_observations(receipt, cutoff=observed)
+    ]
     receipts_by_day = {}
-    for receipt in daily_formal_receipts(
-        args.state_dir_fd, args.day,
-        launch=args.launch, launched_at=launched_at,
-    ):
-        board, completed_at = receipt.proof, receipt.completed
-        day = board["report_date"]
-        receipts_by_day.setdefault(day, []).append(receipt)
+    for receipt in receipts:
+        receipts_by_day.setdefault(receipt.proof["report_date"], []).append(receipt)
+    hourly_boards, hourly_scans = [], []
+    previous_day = (date.fromisoformat(args.day) - timedelta(days=1)).isoformat()
+    for day in (previous_day, args.day):
+        same_day = day == args.day
+        boards, scans = verified_archived_pool(
+            args.state_dir_fd, day, args.launch if same_day else None,
+            launched_at if same_day else None, receipts_by_day.get(day, ()),
+        )
+        hourly_boards.extend(item for item in boards if item[1] < observed)
+        hourly_scans.extend(item for item in scans if item[1] < observed)
+    all_boards = merge_board_observations(hourly_boards, formal_boards)
+    timeline = reconcile_board_batches(all_boards)
+    parents = verified_member_parent_index(all_boards)
+    for receipt in receipts:
         if receipt.observed >= observed:
             continue
-        formal_boards.extend(formal_board_observations(receipt, cutoff=observed))
+        board, completed_at = receipt.proof, receipt.completed
+        day = board["report_date"]
         rows = [
             row
             for row in board["rows"]
@@ -688,7 +737,12 @@ def prior_members(args, name, candidate, observed):
             scope = comparison_proof_scope(
                 proof, board, row_date, at, earlier=at < board_observed,
             )
-            if scope is not None and same_board_class_scope(*scope, *board_scope):
+            if (
+                scope is not None and same_board_class_scope(*scope, *board_scope)
+                and verified_comparison_parent(
+                    name, at, proof, scope, parents, timeline,
+                )
+            ):
                 snapshot = comparison_snapshot(proof, row_date)
                 observations.append((at, (scope,), snapshot, board_observed))
         scopes = tuple(scopes[0] for _, scopes, _, _ in observations)
@@ -707,19 +761,6 @@ def prior_members(args, name, candidate, observed):
         latest_scopes,
     ):
         return {}, {}, False
-    hourly_boards, hourly_scans = [], []
-    previous_day = (date.fromisoformat(args.day) - timedelta(days=1)).isoformat()
-    for day in (previous_day, args.day):
-        same_day = day == args.day
-        boards, scans = verified_archived_pool(
-            args.state_dir_fd, day, args.launch if same_day else None,
-            launched_at if same_day else None, receipts_by_day.get(day, ()),
-        )
-        hourly_boards.extend(item for item in boards if item[1] < observed)
-        hourly_scans.extend(item for item in scans if item[1] < observed)
-    timeline = reconcile_board_batches(
-        merge_board_observations(hourly_boards, formal_boards),
-    )
     if any(
         batch.present_roster is not None and name not in batch.present_roster
         for batch in timeline if latest_at < batch.at < observed
@@ -754,15 +795,22 @@ def prior_members(args, name, candidate, observed):
         scan_page_date = (
             canonical_page_timestamp(scan["page_timestamp"]), scan["row_date"],
         )
-        if board_timeline_broke_scope(
-            timeline, name, scan_scope, at, receipt_at_by_time[at],
-        ) or any(
-            (row := batch.rows.get(name)) is not None
-            and board_row_page_date(row) == scan_page_date
-            and not same_board_class_scope(*scan_scope, *board_row_scope(row))
-            for batch in timeline if batch.at > at
+        parent = effective_parent_at(timeline, name, at)
+        if (
+            parent[0] == "present" and not board_text(parent[1].get("version"))
+            and scan_scope[0][0] == "class"
+            and not comparison_scopes_agree([*scopes_by_time[at], scan_scope])
         ):
-            continue
+            resolution = next((
+                row for batch in timeline if at < batch.at <= receipt_at_by_time[at]
+                and (row := batch.rows.get(name)) is not None
+                and board_row_page_date(row) == scan_page_date
+                and board_text(row.get("version"))
+            ), None)
+            if resolution is not None and not same_board_class_scope(
+                *scan_scope, *board_row_scope(resolution),
+            ):
+                continue
         if not comparison_scopes_agree([
             *latest_scopes, *scopes_by_time[at], scan_scope,
         ]):

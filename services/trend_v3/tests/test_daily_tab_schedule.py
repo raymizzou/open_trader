@@ -7714,10 +7714,11 @@ def test_private_formal_proof_and_receipt_use_unbounded_input(host, monkeypatch)
 @pytest.mark.parametrize("removed", [False, True], ids=["continuous", "removed"])
 def test_prior_members_respects_cross_day_formal_removal(host, removed):
     host.tick("2026-12-01T08:00:00")
-    previous = group("A", version="v1", data_date="2026-11-30")
-    host.closeout("2026-12-01", board(
+    previous = group("A", version="v1", data_date="2026-11-30", market="CN")
+    yesterday = equity_board_target(board(
         "2026-12-01T14:40:00", "2026-12-01T09:30+08:00", [previous],
-    ) | {
+    ), "2026-11-30", market="CN")
+    host.closeout("2026-12-01", yesterday | {
         "page_evidence": "fixture/formal",
         "hourly_comparison_members": [membership(
             "A", "2026-12-01T14:41:00",
@@ -7732,7 +7733,10 @@ def test_prior_members_respects_cross_day_formal_removal(host, removed):
             "2026-12-01T20:01:00", page, [group("B", strength=50)],
         ) | {"page_evidence": "fixture/formal"}
         host.closeout("2026-12-02", removal, completed_at="2026-12-01T20:02:00+08:00")
-    host.closeout("2026-12-02", board("2026-12-01T20:10:00", page, [previous]) | {
+    today = equity_board_target(
+        board("2026-12-01T20:10:00", page, [previous]), "2026-11-30", market="CN",
+    )
+    host.closeout("2026-12-02", today | {
         "page_evidence": "fixture/formal",
         "hourly_comparison_members": [membership(
             "A", "2026-12-01T20:11:00", [member("Y", data_date="2026-11-30")],
@@ -7755,14 +7759,22 @@ def test_prior_members_respects_cross_day_formal_removal(host, removed):
 
 
 def test_prior_members_rejects_disagreeing_scopes_behind_page_only_latest(host):
-    page = start_hourly_candidate(host, "v1")
+    page = start_hourly_candidate(host)
+    launch = json.loads(visual_pool_path(host).read_bytes())["launch"]
+    day = "2026-12-02"
     for minute, name, version in [(2, "X", "v1"), (3, "Y", "v2"), (4, "Z", None)]:
         scope = (
-            {"version_key": ["class", version], "class_version": version}
+            {
+                "version_key": ["page", page], "class_version": version,
+                "page_timestamp": page, "report_date": day, "launch": launch,
+                "slot": "2026-12-01T21:00:00+08:00",
+                "row_date": "2026-12-01", "scope_continuous": True,
+            }
             if version else {}
         )
-        host.closeout("2026-12-02", board(
-            f"2026-12-01T21:{minute:02}:00", page, [group("A")],
+        owner_minute = minute + 6 if version else minute
+        host.closeout(day, board(
+            f"2026-12-01T21:{owner_minute:02}:00", page, [group("A", version=version)],
         ) | {
             "page_evidence": "fixture/formal",
             "hourly_comparison_members": [membership(
@@ -8147,47 +8159,53 @@ def test_b25_overlapping_closeout_removes_only_failed_attempt(host, monkeypatch)
     pool = visual_pool_path(host)
     first = json.loads(args.proof.read_bytes())
     second_at = "2026-12-01T21:19:00+08:00"
-    prior_lock, prior_save = collection.locked_file_dir, collection.save_in_dir
-    completion_locks = 0
+    args.proof.write_text(json.dumps(first | {
+        "observed_at": second_at, "rows": [group("C", strength=50)],
+    }))
+    assert collection.closeout(args)["collection"] == "complete"
+    prior_save = collection.save_in_dir
+    history_path = pool.with_name("formal-board-history.json")
+
+    def interrupt_before_completion(fd, filename, value):
+        if filename == args.state.name:
+            raise RuntimeError("interrupted before saving completion")
+        return prior_save(fd, filename, value)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(collection, "save_in_dir", interrupt_before_completion)
+        args.proof.write_text(json.dumps(first | {
+            "observed_at": "2026-12-01T21:20:00+08:00",
+            "rows": [group("D", strength=50)],
+        }))
+        with pytest.raises(RuntimeError, match="interrupted before saving completion"):
+            collection.closeout(args)
+    before = json.loads(history_path.read_bytes())
+    committed, other_attempt = before["receipts"]
+    assert committed["committed"] is True and other_attempt["committed"] is False
     pending_receipts = None
 
-    @contextmanager
-    def interleave(fd, filename):
-        nonlocal completion_locks, pending_receipts
-        if filename == args.state.name + ".lock":
-            completion_locks += 1
-            if completion_locks == 2:
-                pending_receipts = collection.read_formal_board_receipts(
-                    fd, args.day, args.launch,
-                )
-                args.proof.write_text(json.dumps(first | {
-                    "observed_at": second_at, "rows": [group("C", strength=50)],
-                }))
-                assert collection.closeout(args)["collection"] == "complete"
-        with prior_lock(fd, filename) as info:
-            yield info
-
     def fail_first(fd, filename, value):
-        if (
-            filename == args.state.name
-            and value["acquisition"]["observed_at"] != second_at
-        ):
+        nonlocal pending_receipts
+        if filename == args.state.name:
+            pending_receipts = collection.read_formal_board_receipts(
+                fd, args.day, args.launch,
+            )
             raise OSError("first attempt could not write completion")
         return prior_save(fd, filename, value)
 
-    monkeypatch.setattr(collection, "locked_file_dir", interleave)
+    args.proof.write_text(json.dumps(first))
     monkeypatch.setattr(collection, "save_in_dir", fail_first)
     with pytest.raises(OSError, match="first attempt could not write completion"):
         collection.closeout(args)
     early = exported_visual_at(host, pool, "21:18:00")
     assert [row["name"] for row in early["board"]["rows"]] == ["A"]
-    assert pending_receipts == []
+    visible, = pending_receipts
+    assert visible.observed.isoformat() == second_at
     assert [row["name"] for row in exported_visual_at(
         host, pool, "21:25:00",
     )["board"]["rows"]] == ["C"]
-    history = json.loads(pool.with_name("formal-board-history.json").read_bytes())
-    record, = history["receipts"]
-    assert record["committed"] is True and "attempt_id" not in record
+    remaining = json.loads(history_path.read_bytes())["receipts"]
+    assert remaining == [committed, other_attempt]
 
 
 @pytest.mark.parametrize("duplicate_pending", [False, True], ids=["one", "duplicate"])
@@ -8244,16 +8262,24 @@ def test_b25b_same_time_summary_closure_retains_original_visual_row(host, omit_c
     ) | {"page_evidence": "fixture/formal"}, completed_at="2026-12-01T21:31:00+08:00")
     result = exported_visual_at(host, pool, "21:20:00")
     assert [row["name"] for row in result["board_acquisition"]["rows"]] == ["B"]
-    assert result["historical_classes"]["A"]["removed_by_board_at"] == (
-        "2026-12-01T21:15:00+08:00"
-    )
+    if omit_cutoff:
+        assert result["board_acquisition"]["coverage"] == "partial"
+        assert "A" in result["classes"] and "A" not in result["historical_classes"]
+    else:
+        assert result["historical_classes"]["A"]["removed_by_board_at"] == (
+            "2026-12-01T21:15:00+08:00"
+        )
     collection = load_collection_for_closeout_test()
     with collection.open_nofollow_dir(pool.parent) as fd:
         receipts = collection.read_formal_board_receipts(fd, "2026-12-02")
     summary, = [item for item in receipts if item.summary_only]
     (_, _, observation), = collection.formal_board_observations(summary)
-    assert observation["roster_complete"] is True
-    assert set(observation["roster_names"]) == {"B", "C"}
+    if omit_cutoff:
+        assert not observation.get("roster_complete")
+        assert [row["name"] for row in observation["rows"]] == ["B"]
+    else:
+        assert observation["roster_complete"] is True
+        assert set(observation["roster_names"]) == {"B", "C"}
 
 
 @pytest.mark.parametrize("anchored", [False, True], ids=["live-hourly", "stale-hourly"])
@@ -8318,3 +8344,464 @@ def test_b25b_tied_formal_scan_without_parent_cannot_certify_completion(host, st
     assert host.skill("board", board(
         "2026-12-01T23:01:00", page, [group("A")],
     ))["candidates"] == ["A"]
+
+
+@pytest.mark.parametrize("clock", ["21:24:59", "21:25:00", "21:25:01"])
+def test_b26_direct_newer_board_wins_at_delayed_fallback_boundary(host, clock):
+    pool, page = archived_scan_before_formal_fallback(host)
+    proof = formal_api_board(
+        page, group("B", strength=50), fallback_name="C", fallback_at="21:25:00",
+    )
+    host.closeout("2026-12-02", proof, completed_at="2026-12-01T21:26:00+08:00")
+    host.tick("2026-12-01T21:00:00")
+    newer = "2026-12-01T21:19:00+08:00"
+    rows = [group("A", version="v2"), group("B", strength=50)]
+    latest = host.skill("board", board(f"2026-12-01T{clock}", newer, rows))
+    assert (latest["status"], latest["candidates"]) == ("current", ["A"])
+    value = exported_visual_at(host, pool, "21:30:00")
+    assert value["board"]["complete"] is True
+    assert [row["name"] for row in value["board"]["rows"]] == ["A", "B"]
+    assert value["board_acquisition"]["page_time_iso"] == newer
+
+
+def test_b26_later_direct_older_formal_page_cannot_remove_newer_roster(host):
+    pool, page = archived_scan_before_formal_fallback(host)
+    host.tick("2026-12-01T21:00:00")
+    newer = "2026-12-01T21:19:00+08:00"
+    rows = [group("A", version="v2"), group("B", strength=50)]
+    host.skill("board", board("2026-12-01T21:20:00", newer, rows))
+    assert host.skill("members", membership(
+        "A", "2026-12-01T21:21:00", [member("NEW")],
+    ))["complete"] is True
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:25:00", page, [group("B", strength=50)],
+    ) | {"page_evidence": "fixture/formal"}, completed_at="2026-12-01T21:26:00+08:00")
+    result = exported_visual_at(host, pool, "21:30:00")
+    assert result["board"]["complete"] is True
+    assert result["board_acquisition"]["page_time_iso"] == newer
+    assert result["classes"]["A"]["complete"] is True
+    assert "A" not in result["historical_classes"]
+
+
+@pytest.mark.parametrize("closed_claim", [False, True], ids=["new-member", "closed"])
+def test_b26_unparented_formal_scan_only_challenges_observed_facts(host, closed_claim):
+    page = start_hourly_candidate(host)
+    at = "2026-12-01T22:10:00"
+    rows = [member("X")] if closed_claim else [member("X"), member("F")]
+    formal = membership(
+        "A", at, rows, complete=closed_claim, class_version="v1",
+    ) | {"complete": False, "roster_closed": closed_claim}
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:02:00", page, [group("A")],
+    ) | {
+        "page_evidence": "fixture/formal", "hourly_comparison_members": [formal],
+    }, completed_at="2026-12-01T22:11:00+08:00")
+    host.tick("2026-12-01T22:00:00")
+    host.skill("board", board("2026-12-01T22:01:00", page, [group("A")]))
+    if closed_claim:
+        host.skill("members", membership(
+            "A", "2026-12-01T22:05:00", [member("X"), member("Y")],
+            class_version="v1", complete=False,
+        ))
+    scan = host.skill("members", membership(
+        "A", at, [member("X")], class_version="v1", complete=False,
+    ))
+    assert scan["complete"] is False and scan["status"] == "partial"
+    assert [row["instrument_id"] for row in scan["members"]] == ["X"]
+    result = exported_visual_at(host, visual_pool_path(host), "22:15:00")
+    projected = result["classes"]["A"]
+    assert projected["complete"] is False and projected["status"] == "partial"
+    assert [row["instrument_id"] for row in projected["members"]] == (
+        ["X", "Y"] if closed_claim else ["X"]
+    )
+    assert projected["prior_version_members"] == projected["conflicting_members"] == []
+
+
+@pytest.mark.parametrize("removal", [None, "21:14:00", "21:15:00", "21:16:00"])
+def test_b26_prior_comparison_requires_live_same_hour_parent(host, removal):
+    page = start_hourly_candidate(host, "v1")
+    comparison_at = "22:10:00" if removal is None else "21:15:00"
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:02:00", page, [group("A", version="v1")],
+    ) | {
+        "page_evidence": "fixture/formal",
+        "hourly_comparison_members": [membership(
+            "A", f"2026-12-01T{comparison_at}", [member("OLD")], class_version="v1",
+        )],
+    }, completed_at="2026-12-01T22:11:00+08:00")
+    if removal is None:
+        info = exported_visual_at(host, visual_pool_path(host), "22:15:00")
+        assert not info["classes"].get("A", {}).get("complete")
+    else:
+        removed = board(
+            f"2026-12-01T{removal}", page, [group("B", strength=50)],
+        ) | {"page_evidence": "fixture/formal"}
+        host.closeout("2026-12-02", removed, completed_at="2026-12-01T21:17:00+08:00")
+    host.tick("2026-12-01T23:00:00")
+    host.skill("board", board(
+        "2026-12-01T23:01:00", "2026-12-01T22:30+08:00", [group("A", version="v2")],
+    ))
+    scan = host.skill("members", membership(
+        "A", "2026-12-01T23:02:00", [member("NEW")],
+    ))
+    assert scan["complete"] is True
+    assert scan["changes"] == [{"instrument_id": "NEW", "kind": "current"}]
+
+
+@pytest.mark.parametrize("change_page", [False, True], ids=["same-page", "new-page"])
+def test_b26_later_version_never_refutes_confirmed_tied_facts(host, change_page):
+    page = start_hourly_candidate(host, "v1")
+    at = "2026-12-01T21:03:00"
+    assert host.skill("members", membership(
+        "A", at, [member("X", strength=80)],
+    ))["complete"] is True
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:02:00", page, [group("A", version="v1")],
+    ) | {
+        "page_evidence": "fixture/formal",
+        "hourly_comparison_members": [membership(
+            "A", at, [member("X", strength=90)], class_version="v1",
+        )],
+    }, completed_at="2026-12-01T21:05:00+08:00")
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:13:00", "2026-12-01T21:10+08:00" if change_page else page,
+        [group("A", version="v2")],
+    ) | {"page_evidence": "fixture/formal"}, completed_at="2026-12-01T21:15:00+08:00")
+    host.tick("2026-12-01T22:00:00")
+    host.skill("board", board(
+        "2026-12-01T22:01:00", "2026-12-01T21:30+08:00", [group("A", version="v2")],
+    ))
+    scan = host.skill("members", membership(
+        "A", "2026-12-01T22:02:00", [member("X", strength=80), member("Y")],
+    ))
+    assert scan["complete"] is True
+    assert scan["changes"] == [
+        {"instrument_id": "X", "kind": "current"},
+        {"instrument_id": "Y", "kind": "current"},
+    ]
+
+
+def test_b26_migrated_summary_does_not_backdate_untimed_fallback(host):
+    pool, page = archived_scan_before_formal_fallback(host)
+    proof = formal_api_board(
+        page, group("B", strength=80), fallback_name="C", fallback_at="21:25:00",
+    )
+    host.closeout("2026-12-02", proof, omit_completed_at=True)
+    assert "A" in exported_visual_at(host, pool, "21:18:00")["classes"]
+    pool.with_name("formal-board-history.json").unlink()
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:31:00", page, [group("D", strength=50)],
+    ) | {"page_evidence": "fixture/formal"}, completed_at="2026-12-01T21:32:00+08:00")
+    result = exported_visual_at(host, pool, "21:18:00")
+    assert "A" in result["classes"] and "A" not in result["historical_classes"]
+
+
+def test_b26_migrated_summary_cannot_create_a_complete_visual_proof(host):
+    pool, page = archived_scan_before_formal_fallback(host)
+    original = board("2026-12-01T21:15:00", page, [group("B", strength=80)]) | {
+        "page_evidence": "fixture/formal", "header_count": 2,
+        "removed_count": 1, "removed_evidence": "fixture/verified-removal",
+    }
+    host.closeout("2026-12-02", original, completed_at="2026-12-01T21:17:00+08:00")
+    pool.with_name("formal-board-history.json").unlink()
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:31:00", page, [group("D", strength=50)],
+    ) | {"page_evidence": "fixture/formal"}, completed_at="2026-12-01T21:32:00+08:00")
+    result = exported_visual_at(host, pool, "21:20:00")
+    proof = result["board_acquisition"]
+    assert proof["coverage"] == "partial" and proof["tail_seen"] is False
+    assert proof["summary_only"] is True
+    assert not ({"header_count", "tail_evidence", "page_evidence"} & proof.keys())
+    host.closeout("2026-12-02", proof, completed_at="2026-12-01T21:25:00+08:00",
+                  reason="visual_page_unverified")
+
+
+@pytest.mark.parametrize("strength", [80, 90], ids=["agrees", "disputes"])
+def test_b26_summary_compares_only_proven_fields_at_same_instant(host, strength):
+    page = start_hourly_candidate(host, "v1")
+    pool = visual_pool_path(host)
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:01:00", page, [group("A", strength=strength, version="v1")],
+    ) | {"page_evidence": "fixture/formal"}, completed_at="2026-12-01T21:04:00+08:00")
+    pool.with_name("formal-board-history.json").unlink()
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:31:00", page, [group("D", strength=50)],
+    ) | {"page_evidence": "fixture/formal"}, completed_at="2026-12-01T21:32:00+08:00")
+    result = exported_visual_at(host, pool, "21:20:00")["board"]
+    assert result["complete"] is (strength == 80)
+    if strength == 80:
+        row, = result["rows"]
+        assert (row["name"], row["version"], row["source"]) == ("A", "v1", "fixture/A")
+        assert row["applicable"] is True and "_summary_only" not in row
+    else:
+        assert all(row["name"] != "A" for row in result["rows"])
+
+
+@pytest.mark.parametrize("tamper", ["rows", "board_api_calls"])
+def test_b26_reader_recovers_phase_two_proof_after_file_replacement(
+    host, monkeypatch, tamper,
+):
+    collection = load_collection_for_closeout_test()
+    args = closeout_fixture_args(host, start_hourly_candidate(host, "v1"))
+
+    def interrupt(*args, **kwargs):
+        raise OSError("interrupted after saving completion")
+
+    monkeypatch.setattr(collection, "finish_formal_receipt", interrupt)
+    with pytest.raises(OSError, match="interrupted after saving completion"):
+        collection.closeout(args)
+    proof = json.loads(args.proof.read_text())
+    args.proof.write_text(json.dumps(proof | {"rows": [group("C", strength=50)]}))
+    pool = visual_pool_path(host)
+    assert [row["name"] for row in exported_visual_at(
+        host, pool, "21:20:00",
+    )["board"]["rows"]] == ["B"]
+    completion = json.loads(args.state.read_bytes())
+    completion["acquisition"][tamper] = [] if tamper == "rows" else False
+    args.state.write_text(json.dumps(completion))
+    assert [row["name"] for row in exported_visual_at(
+        host, pool, "21:20:00",
+    )["board"]["rows"]] == ["A"]
+    args.state.unlink()
+    assert [row["name"] for row in exported_visual_at(
+        host, pool, "21:20:00",
+    )["board"]["rows"]] == ["A"]
+
+
+def test_b26_closeout_serializes_both_threads_across_all_phases(host, monkeypatch):
+    collection = load_collection_for_closeout_test()
+    args = closeout_fixture_args(host, start_hourly_candidate(host, "v1"))
+    first_raw = args.proof.read_text()
+    second_raw = json.dumps(json.loads(first_raw) | {
+        "observed_at": "2026-12-01T21:19:00+08:00", "rows": [group("C", strength=50)],
+    })
+    proof_b = args.proof.with_name("second-board-proof.json")
+    proof_b.write_text(second_raw)
+    proof_b.chmod(0o600)
+    args_b = SimpleNamespace(**(vars(args) | {"proof": proof_b}))
+    holding, contended = Event(), Event()
+    original_finish = collection.finish_formal_receipt
+    original_lock = collection.locked_file_dir
+    original_save = collection.save_in_dir
+    phases = []
+
+    @contextmanager
+    def observe_contention(fd, filename, *, blocking=False):
+        second = filename == args.state.name + ".lock" and holding.is_set()
+        if second:
+            # Probe the real lock while A is held before saving the completion.
+            with pytest.raises(BlockingIOError) as busy, original_lock(fd, filename):
+                pytest.fail("the first closeout lost its completion lock")
+            phases.append("B contended")
+            contended.set()
+            if not blocking:
+                raise busy.value
+            with original_lock(fd, filename, blocking=True) as info:
+                phases.append("B acquired")
+                yield info
+        else:
+            options = {"blocking": True} if blocking else {}
+            with original_lock(fd, filename, **options) as info:
+                yield info
+
+    def save(fd, filename, value):
+        if filename == args.state.name and not holding.is_set():
+            holding.set()
+            assert contended.wait(timeout=5)
+            original_save(fd, filename, value)
+            phases.append("A saved")
+        else:
+            original_save(fd, filename, value)
+
+    def finish(fd, args, attempt_id, *, committed):
+        if args.proof == original_proof:
+            phases.append("A faulted")
+            raise OSError("first commit interrupted")
+        return original_finish(fd, args, attempt_id, committed=committed)
+
+    def first():
+        with pytest.raises(OSError, match="first commit interrupted"):
+            collection.closeout(args)
+
+    def second():
+        assert holding.wait(timeout=5)
+        return collection.closeout(args_b)
+
+    original_proof = args.proof
+    monkeypatch.setattr(collection, "locked_file_dir", observe_contention)
+    monkeypatch.setattr(collection, "save_in_dir", save)
+    monkeypatch.setattr(collection, "finish_formal_receipt", finish)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        a, b = workers.submit(first), workers.submit(second)
+        a.result(timeout=6)
+        assert b.result(timeout=6)["collection"] == "complete"
+    assert phases == ["B contended", "A saved", "A faulted", "B acquired"]
+    history_path = args.state.with_name("formal-board-history.json")
+    records = json.loads(history_path.read_bytes())["receipts"]
+    assert {item["proof_raw"] for item in records} == {first_raw, second_raw}
+    assert all(item["committed"] is True for item in records)
+    pool = visual_pool_path(host)
+    for clock, name in (("21:18:00", "B"), ("21:20:00", "C")):
+        result = exported_visual_at(host, pool, clock)
+        assert [row["name"] for row in result["board"]["rows"]] == [name]
+
+
+def test_b26_full_proof_replaces_matching_legacy_summary(host):
+    pool, page = archived_scan_before_formal_fallback(host)
+    first = board("2026-12-01T21:15:00", page, [group("B", strength=50)]) | {
+        "page_evidence": "fixture/original-header",
+    }
+    host.closeout("2026-12-02", first, completed_at="2026-12-01T21:16:00+08:00")
+    original = pool.with_name("board-acquisition.json").read_text()
+    history_path = pool.with_name("formal-board-history.json")
+    history_path.unlink()
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:31:00", page, [group("D", strength=50)],
+    ) | {"page_evidence": "fixture/formal"}, completed_at="2026-12-01T21:32:00+08:00")
+    host.closeout("2026-12-02", first, completed_at="2026-12-01T21:16:00+08:00")
+    assert pool.with_name("board-acquisition.json").read_text() == original
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:41:00", page, [group("E", strength=50)],
+    ) | {"page_evidence": "fixture/formal"}, completed_at="2026-12-01T21:42:00+08:00")
+    history = json.loads(history_path.read_bytes())
+    recovered, = [record for record in history["receipts"]
+                  if record["completed_at"] == "2026-12-01T21:16:00+08:00"]
+    assert recovered.get("proof_raw") == original
+    assert recovered["committed"] is True
+    result = exported_visual_at(host, pool, "21:20:00")
+    assert result["board"]["complete"] is True
+    assert result["board_acquisition"]["page_evidence"] == "fixture/original-header"
+
+
+@pytest.mark.parametrize(
+    "extra", ["80", "95", "both"], ids=["first", "second", "mixed"],
+)
+def test_b26_combines_undisputed_fallback_sources(host, extra):
+    page = start_hourly_candidate(host, "v1")
+    expected = {}
+    for strength in ("80", "95"):
+        proof = formal_api_board(page, group("A", version="v1"), fallback_at="21:25:00")
+        proof["tail_seen"] = False
+        fallback = proof["fallback"]
+        fallback["rows"][0]["strength"] = int(strength)
+        fallback["source"] = f"fixture/api-{strength}"
+        if extra == strength or extra == "both":
+            name = "D" if extra == "both" and strength == "95" else "C"
+            gap = proof["gaps"][0] | {"name": name}
+            proof["header_count"] = 3
+            proof["gaps"].append(gap)
+            fallback["rows"].append(gap | {"strength": 0 if name == "C" else 85})
+            expected[name] = (fallback["source"], fallback["rows"][-1], gap)
+        host.closeout("2026-12-02", proof, completed_at="2026-12-01T21:26:00+08:00")
+    result = exported_visual_at(host, visual_pool_path(host), "21:30:00")
+    proof = result["board_acquisition"]
+    assert proof["coverage"] == "partial" and proof["board_api_calls"] == 1
+    assert proof["gaps"] == [record[2] for record in expected.values()]
+    fallback = proof["fallback"]
+    if extra == "both":
+        assert fallback["rows"] == [row | {"source": source}
+                                    for source, row, _ in expected.values()]
+    else:
+        (source, row, _), = expected.values()
+        assert fallback["source"] == source and fallback["rows"] == [row]
+
+
+@pytest.mark.parametrize(
+    ("closed_first", "closed_second"),
+    [(True, True), (True, False), (False, False)],
+    ids=["both-closed", "first-closed", "both-partial"],
+)
+def test_b26b_closed_api_roster_withholds_absent_fallback_class(
+    host, closed_first, closed_second,
+):
+    page = start_hourly_candidate(host, "v1")
+    first = formal_api_board(page, group("A", version="v1"), fallback_at="21:25:00")
+    first["tail_seen"] = closed_first
+    first["fallback"]["rows"][0]["strength"] = 80
+    host.closeout("2026-12-02", first, completed_at="2026-12-01T21:26:00+08:00")
+
+    second = formal_api_board(page, group("A", version="v1"), fallback_at="21:25:00")
+    second.update(header_count=3, tail_seen=closed_second)
+    second["fallback"]["rows"][0]["strength"] = 95
+    zero_gap = {"name": "C", "row_date": "2026-12-01", "field": "strength"}
+    second["gaps"].append(zero_gap)
+    second["fallback"]["rows"].append(zero_gap | {"strength": 0})
+    host.closeout("2026-12-02", second, completed_at="2026-12-01T21:26:00+08:00")
+    result = exported_visual_at(host, visual_pool_path(host), "21:30:00")
+    proof = result["board_acquisition"]
+    assert proof["coverage"] == "partial" and proof["board_api_calls"] == 1
+    if closed_first:
+        assert "fallback" not in proof
+    else:
+        assert proof["gaps"] == [zero_gap]
+        assert proof["fallback"]["rows"] == [zero_gap | {"strength": 0}]
+
+
+def test_b26b_summary_migration_keys_include_completion_time(host):
+    pool, page = archived_scan_before_formal_fallback(host)
+    first = formal_api_board(page, group("B", strength=80), fallback_name="C")
+    original_time = "2026-12-01T21:19:00+08:00"
+    legacy_time = "2026-12-01T21:20:00+08:00"
+    host.closeout("2026-12-02", first, completed_at=original_time)
+    completion_path = pool.with_name("daily-completion.json")
+    # Model an older writer saving the same proof at a different completion time.
+    legacy = json.loads(completion_path.read_bytes()) | {"completed_at": legacy_time}
+    completion_path.write_text(json.dumps(legacy))
+    host.closeout("2026-12-02", board(
+        "2026-12-01T21:31:00", page, [group("D", strength=50)],
+    ) | {"page_evidence": "fixture/formal"}, completed_at="2026-12-01T21:32:00+08:00")
+    history_path = pool.with_name("formal-board-history.json")
+    records = json.loads(history_path.read_bytes())["receipts"]
+    same_proof = [item for item in records
+                  if item["proof_sha256"] == legacy["acquisition"]["proof_sha256"]]
+    assert [item["completed_at"] for item in same_proof] == [original_time, legacy_time]
+    full, summary = same_proof
+    assert full["committed"] is True and "proof_raw" in full
+    assert summary["kind"] == "legacy_completion_summary"
+    assert json.loads(summary["completion_raw"]) == legacy
+
+
+@pytest.mark.parametrize("formal_strength", [80, 90], ids=["agrees", "conflicts"])
+def test_b26b_same_version_tie_survives_unversioned_epoch_resolution(
+    host, formal_strength,
+):
+    day = "2026-12-02"
+    page = start_hourly_candidate(host)
+    pool = visual_pool_path(host)
+    launch = json.loads(pool.read_bytes())["launch"]
+    at = "2026-12-01T21:03:00"
+    assert host.skill("members", membership(
+        "A", at, [member("X", strength=80)], class_version="v1",
+    ))["complete"] is True
+    resolved = board("2026-12-01T21:08:00", page, [group("A", version="v2")])
+    host.closeout(day, resolved | {
+        "page_evidence": "fixture/explicit-resolution",
+    }, completed_at="2026-12-01T21:09:00+08:00")
+    host.closeout(day, board("2026-12-01T21:13:00", page, [group("A")]) | {
+        "page_evidence": "fixture/unversioned-receipt",
+        "hourly_comparison_members": [membership(
+            "A", at, [member("X", strength=formal_strength)], class_version="v1",
+        ) | {
+            "version_key": ["page", page], "page_timestamp": page, "report_date": day,
+            "launch": launch, "slot": "2026-12-01T21:00:00+08:00",
+            "row_date": "2026-12-01", "scope_continuous": True,
+        }],
+    }, completed_at="2026-12-01T21:15:00+08:00")
+
+    host.tick("2026-12-01T22:00:00")
+    host.skill("board", board(
+        "2026-12-01T22:01:00", "2026-12-01T21:30+08:00", [group("A", version="v3")],
+    ))
+    scan = host.skill("members", membership(
+        "A", "2026-12-01T22:02:00", [member("X", strength=92), member("Y")],
+    ))
+    assert scan["complete"] is True
+    assert scan["changes"] == (
+        [
+            {"instrument_id": "X", "kind": "changed", "fields": ["strength"]},
+            {"instrument_id": "Y", "kind": "added"},
+        ] if formal_strength == 80 else [
+            {"instrument_id": "X", "kind": "current"},
+            {"instrument_id": "Y", "kind": "current"},
+        ]
+    )
