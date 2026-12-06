@@ -1570,6 +1570,13 @@ def count_reconciled(proof, expected_count, visible_count, *, allow_zero_visible
     )
 
 
+def board_count_needs_reconciliation(proof, visible_count):
+    return (
+        proof.get("header_count") != visible_count
+        or bool(proof.get("removed_count")) or proof.get("tail_reconciled") is True
+    )
+
+
 VISUAL_OBSERVATIONS = ("board_observations", "member_observations")
 MEMBER_IDENTITY = ("market", "instrument_type", "instrument_id")
 VISUAL_MEMBER_LISTS = ("members", "stale_members")
@@ -1596,8 +1603,15 @@ def reject_visual_symlinks(*paths):
         raise ValueError("visual evidence paths must not be symlinks")
 
 
+def path_with_ancestors(path):
+    absolute = Path(os.path.abspath(path))
+    return (absolute, *absolute.parents)
+
+
 def validate_hourly_state_path(path):
-    reject_visual_symlinks(path, path.with_name(path.name + ".lock"), *path.parents)
+    absolute, *ancestors = path_with_ancestors(path)
+    lock = absolute.with_name(absolute.name + ".lock")
+    reject_visual_symlinks(absolute, *ancestors, lock)
 
 
 def archive_visual_observation(args, kind, observed, evidence):
@@ -1629,13 +1643,13 @@ def archive_visual_observation(args, kind, observed, evidence):
                 "board_observations": [], "member_observations": [],
             }
         updated = dict(pool)
-        if args.launched_at is not None:
-            updated.setdefault("launched_at", args.launched_at)
+        updated.setdefault("launched_at", args.launched_at)
         if entry not in pool[kind]:
             updated[kind] = [*pool[kind], entry]
         if updated != pool:
             validate_visual_pool(
                 updated, args.day, args.launch, start, end, launched_at,
+                require_bound_launch=True,
             )
             save(path, updated)
 
@@ -1643,6 +1657,23 @@ def archive_visual_observation(args, kind, observed, evidence):
 def visual_instant(value):
     stamp = confirmation_time(value)
     return datetime.fromisoformat(stamp).astimezone(TAIPEI) if stamp else None
+
+
+def visual_page_time(displayed, normalized=None):
+    clock = visual_instant(displayed)
+    if normalized is None:
+        return clock
+    full = visual_instant(normalized)
+    if clock is not None:
+        return clock if clock == full else None
+    if full is not None and isinstance(displayed, str):
+        short = re.fullmatch(
+            r"(?:(?:更新日期|更新时间)[:：]\s*)?(\d\d/\d\d \d\d:\d\d)",
+            displayed.strip(),
+        )
+        if short and short[1] == full.strftime("%m/%d %H:%M"):
+            return full
+    return None
 
 
 def visual_board_row(row, page_day):
@@ -1718,17 +1749,18 @@ def validate_visual_board(entry, day, page_day, observed):
         and board_text(entry.get("page_evidence"))
         and board_text(entry.get("board_version"))
         and board_text(display_time)
-        and isinstance(rows, list) and rows
+        and isinstance(rows, list) and (not entry["complete"] or bool(rows))
         and all(visual_board_row(row, page_day) and type(row.get("applicable")) is bool
                 for row in rows)
         and len({row["name"] for row in rows}) == len(rows)
     ):
         raise ValueError("invalid visual board observation")
     for row in rows:
-        if row["applicable"] and not (
+        expected_applicable = (
             row.get("indicator") == "green" and page_day == observed.date().isoformat()
             and applicable_class(entry, row, day, observed)
-        ):
+        )
+        if row["applicable"] is not expected_applicable:
             raise ValueError("unverified applicable board row")
     if entry["complete"] and not count_reconciled(
         entry, entry.get("header_count"), len(rows),
@@ -1771,20 +1803,20 @@ def validate_visual_members(entry, page_day, observed_day):
         raise ValueError("invalid complete visual member count")
 
 
+def board_class_version(row, page_timestamp):
+    version = row.get("version")
+    return ["class", version] if board_text(version) else ["page", page_timestamp]
+
+
 def validate_member_parents(boards, scans):
     parents = {}
     for _, observed, board in boards:
         for row in board["rows"]:
             if not (row["applicable"] and visual_candidate_strength(row["strength"])):
                 continue
-            version = row.get("version")
-            if board_text(version):
-                version_key = ("class", version)
-            else:
-                version_key = ("page", board["page_timestamp"])
             key = (
                 board["slot"], board["page_timestamp"], row["name"], row["row_date"],
-                *version_key,
+                *board_class_version(row, board["page_timestamp"]),
             )
             include_first(parents, key, observed)
 
@@ -1806,7 +1838,9 @@ def validate_member_parents(boards, scans):
             raise ValueError("member observation lacks verified parent board")
 
 
-def validate_visual_pool(pool, day, launch, start, end, launched_at=None):
+def validate_visual_pool(
+    pool, day, launch, start, end, launched_at=None, *, require_bound_launch=False,
+):
     if not (
         isinstance(pool, dict)
         and type(pool.get("schema_version")) is int and pool["schema_version"] == 1
@@ -1814,8 +1848,8 @@ def validate_visual_pool(pool, day, launch, start, end, launched_at=None):
         and all(isinstance(pool.get(key), list) for key in VISUAL_OBSERVATIONS)
     ):
         raise ValueError("visual evidence pool identity or schema mismatch")
-    if "launched_at" in pool:
-        bound_launch = visual_instant(pool["launched_at"])
+    if require_bound_launch or "launched_at" in pool:
+        bound_launch = visual_instant(pool.get("launched_at"))
         if not (
             bound_launch and start <= bound_launch < end
             and (launched_at is None or launched_at == bound_launch)
@@ -1837,6 +1871,11 @@ def validate_visual_pool(pool, day, launch, start, end, launched_at=None):
             page = visual_instant(entry.get("page_timestamp"))
             if not (observed and page and start <= observed < end and page <= observed):
                 raise ValueError("visual observation is outside the report window")
+            displayed = entry.get("page_timestamp_display")
+            if displayed is not None and visual_page_time(
+                displayed, entry["page_timestamp"],
+            ) != page:
+                raise ValueError("inconsistent page_timestamp_display")
             slot = visual_instant(entry.get("slot"))
             if not (
                 slot and start <= slot < end
@@ -1898,7 +1937,37 @@ def export_board(entries):
     return board, last_complete
 
 
-def export_classes(entries):
+def retain_prior_members(snapshot, prior):
+    for identity, (kind, member, version) in snapshot.items():
+        prior[identity] = member | version | {"prior_kind": kind}
+    snapshot.clear()
+
+
+def parent_scope_update(entry, row, closed_board_at):
+    observed = visual_instant(entry["observed_at"])
+    if row is None:
+        if closed_board_at and visual_instant(closed_board_at) >= observed:
+            return {
+                "status": "removed_from_board", "complete": False,
+                "removed_by_board_at": closed_board_at,
+            }
+        return {}
+    version_key = board_class_version(row, row["page_timestamp"])
+    if (
+        visual_instant(row["observed_at"]) >= observed
+        and (row["row_date"], version_key) != (entry["row_date"], entry["version_key"])
+    ):
+        return {
+            "status": "pending_rescan", "complete": False,
+            "row_date": row["row_date"], "version_key": version_key,
+            "page_timestamp": row["page_timestamp"],
+            "class_version": row.get("version"),
+            "board_observed_at": row["observed_at"],
+        }
+    return {}
+
+
+def export_classes(entries, board, last_complete_board):
     classes, first, members_by_group, first_members = {}, {}, {}, {}
     prior_by_group = {}
     last_complete = {}
@@ -1915,9 +1984,7 @@ def export_classes(entries):
             prior.clear()
             last_complete[name] = entry["observed_at"]
         elif previous and scope != (previous["row_date"], previous["version_key"]):
-            for identity, (kind, member, version) in snapshot.items():
-                prior[identity] = member | version | {"prior_kind": kind}
-            snapshot.clear()
+            retain_prior_members(snapshot, prior)
 
         first_by_identity = first_members.setdefault(name, {})
         version = {key: entry[key] for key in ("row_date", "version_key")}
@@ -1936,19 +2003,36 @@ def export_classes(entries):
         classes[name] = {
             key: value for key, value in entry.items() if key not in VISUAL_MEMBER_LISTS
         }
+    latest_rows = {row["name"]: row for row in board["rows"] + board["partial_rows"]}
+    closed_board_at = (
+        last_complete_board["observed_at"] if last_complete_board else None
+    )
+    active, historical = {}, {}
     for name, entry in classes.items():
+        snapshot = members_by_group[name]
+        prior = prior_by_group[name]
+        scope_update = parent_scope_update(
+            entry, latest_rows.get(name), closed_board_at,
+        )
+        if scope_update:
+            retain_prior_members(snapshot, prior)
+            entry.update(scope_update)
         entry["first_observed_at"] = first[name].isoformat()
         if name in last_complete:
             entry["last_complete_observed_at"] = last_complete[name]
         entry["members"], entry["stale_members"] = [], []
-        for identity, (kind, member, _) in members_by_group[name].items():
+        for identity, (kind, member, _) in snapshot.items():
             member["first_observed_at"] = first_members[name][identity].isoformat()
             entry[kind].append(member)
         entry["prior_version_members"] = [
             member | {"first_observed_at": first_members[name][identity].isoformat()}
-            for identity, member in prior_by_group[name].items()
+            for identity, member in prior.items()
         ]
-    return classes
+        destination = (
+            historical if scope_update.get("status") == "removed_from_board" else active
+        )
+        destination[name] = entry
+    return active, historical
 
 
 def comparison_member_proof(scan):
@@ -1965,14 +2049,27 @@ def comparison_member_proof(scan):
     return proof
 
 
+def comparison_matches_parent(scan, parent, page_timestamp):
+    if parent is None or parent["row_date"] != scan["row_date"]:
+        return False
+    version = board_class_version(parent, page_timestamp)
+    if scan["version_key"] != version:
+        return False
+    if version[0] == "class":
+        return scan.get("class_version") == version[1]
+    return scan["page_timestamp"] == page_timestamp
+
+
 def export_board_acquisition(entry, class_entries):
     rows, complete = entry["rows"], entry["complete"]
     observed = visual_instant(entry["observed_at"])
-    row_dates = {row["name"]: row["row_date"] for row in rows}
+    parent_rows = {row["name"]: row for row in rows}
     comparisons = [
         comparison_member_proof(scan)
         for _, at, scan in class_entries
-        if at >= observed and row_dates.get(scan["group"]) == scan["row_date"]
+        if at >= observed and comparison_matches_parent(
+            scan, parent_rows.get(scan["group"]), entry["page_timestamp"],
+        )
     ]
     return {
         **{key: entry[key] for key in (
@@ -2011,15 +2108,17 @@ def export_visual_evidence(args):
     launched_at = visual_instant(args.launched_at)
     if not (launched_at and start <= launched_at <= cutoff < end):
         raise ValueError("launch or cutoff is outside the report window")
-    reject_visual_symlinks(
-        args.input, args.input.parent, args.input.with_name(args.input.name + ".lock"),
-    )
+    input_path, *ancestors = path_with_ancestors(args.input)
+    input_lock = input_path.with_name(input_path.name + ".lock")
+    reject_visual_symlinks(input_path, *ancestors, input_lock)
+    output_path = None
     if args.output is not None:
-        reject_visual_symlinks(args.output)
-        if args.output.resolve() == args.input.resolve():
+        output_path, *ancestors = path_with_ancestors(args.output)
+        reject_visual_symlinks(output_path, *ancestors)
+        if output_path.resolve() == input_path.resolve():
             raise ValueError("visual evidence input and output paths must differ")
-    with state_lock(args.input):
-        pool = json.loads(args.input.read_bytes())
+    with state_lock(input_path):
+        pool = json.loads(input_path.read_bytes())
         validated = validate_visual_pool(
             pool, args.day, args.launch, start, end, launched_at,
         )
@@ -2034,13 +2133,15 @@ def export_visual_evidence(args):
         acquisition = export_board_acquisition(
             last_complete or boards[-1][2], member_scans,
         )
+    classes, historical_classes = export_classes(member_scans, board, last_complete)
     value = {
         "schema_version": 1, "report_date": args.day, "launch": args.launch,
         "cutoff": args.cutoff, "board_api_calls": 0, "board": board,
-        "board_acquisition": acquisition, "classes": export_classes(member_scans),
+        "board_acquisition": acquisition, "classes": classes,
+        "historical_classes": historical_classes,
     }
-    if args.output is not None:
-        save(args.output, value)
+    if output_path is not None:
+        save(output_path, value)
     return value
 
 
@@ -2163,7 +2264,10 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
             )
         return {"status": "workflow_failed", "reason": "visual_attempt_required"}
 
-    version = proof.get("board_version", proof.get("page_timestamp"))
+    displayed = proof.get("page_timestamp")
+    normalized = proof.get("page_time_iso")
+    page = visual_page_time(displayed, normalized)
+    version = proof.get("board_version", displayed)
     count, calls = proof.get("header_count"), proof.get("board_api_calls")
     if type(calls) is not int or calls < 0:
         return {"status": "workflow_failed", "reason": "invalid_api_call_count"}
@@ -2172,7 +2276,8 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
         and proof.get("page") == "大类资产"
         and proof.get("group") == "金融资产"
         and board_text(proof.get("page_evidence", proof.get("head_evidence")))
-        and board_text(proof.get("page_timestamp"))
+        and board_text(displayed)
+        and (normalized is None or page is not None)
         and board_text(version)
     )
     if not scope:
@@ -2186,6 +2291,14 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
     values = proof.get("rows")
     values = values if isinstance(values, list) else []
     rows = board_rows(values)
+    max_row_day = None
+    if board_count_needs_reconciliation(proof, len(rows)):
+        observed_day = visual_instant(observed_at).date().isoformat()
+        page_day = page.date().isoformat() if page else observed_day
+        max_row_day = min(day, observed_day, page_day)
+        rows = {
+            name: row for name, row in rows.items() if row["row_date"] <= max_row_day
+        }
     row_dates = {
         row["name"].strip(): valid_date(row.get("row_date"))
         for row in values
@@ -2206,6 +2319,10 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
     if not visual_complete:
         evidence = board_api_evidence(proof, observed_at, version, cutoff)
         fallback = board_fallback(evidence, proof.get("gaps"), rows, row_dates)
+        if max_row_day and any(
+            row["row_date"] > max_row_day for row in fallback.values()
+        ):
+            fallback = {}
     combined = rows | fallback
     complete = (
         visual_complete and calls == 0

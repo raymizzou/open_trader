@@ -124,6 +124,38 @@ def test_closeout_tail_reconciliation_requires_its_own_evidence(tmp_path):
     assert json.loads(receipt.read_bytes())["collection"] == "workflow_failed"
 
 
+def test_reconciled_closeout_rejects_rows_newer_than_page_or_observation(tmp_path):
+    for row_date, display, page_iso in (
+        ("2099-01-01", "01-02 08:00", None),
+        (DAY, "01/01 23:50", "2025-01-01T23:50:00+08:00"),
+    ):
+        proof = visual_proof() | {
+            "page_timestamp": display, "page_time_iso": page_iso,
+            "rows": [visual_row("Class A", 0), visual_row("Future", 82) | {
+                "row_date": row_date,
+            }],
+            "header_count": 3, "removed_count": 1,
+            "removed_evidence": "screens/removed.png",
+        }
+        result, receipt = closeout(tmp_path, proof)
+        assert result.returncode == 1
+        assert json.loads(receipt.read_bytes())["collection"] == "workflow_failed"
+        result, receipt = closeout(tmp_path, proof | {"coverage": "partial"})
+        assert result.returncode == 0, result.stderr
+        saved = json.loads(receipt.read_bytes())
+        assert saved["collection"] == "partial"
+        assert saved["acquisition"]["rows"] == [visual_row("Class A", 0)]
+
+
+def test_closeout_rejects_contradictory_normalized_page_timestamp(tmp_path):
+    result, receipt = closeout(tmp_path, visual_proof() | {
+        "page_timestamp": "2025-01-02T08:00:00+08:00",
+        "page_time_iso": "2025-01-02T07:00:00+08:00",
+    })
+    assert result.returncode == 1
+    assert json.loads(receipt.read_bytes())["collection"] == "workflow_failed"
+
+
 def test_unattempted_fresh_board_records_workflow_failure(tmp_path):
     proof = visual_proof() | {
         "attempted": False,

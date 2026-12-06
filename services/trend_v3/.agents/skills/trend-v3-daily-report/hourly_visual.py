@@ -14,6 +14,7 @@ from collection import (
     MEMBER_IDENTITY,
     applicable_class,
     archive_visual_observation,
+    board_count_needs_reconciliation,
     board_text,
     count_reconciled,
     reconciliation_fields,
@@ -25,6 +26,7 @@ from collection import (
     visual_board_row,
     visual_candidate_strength,
     visual_member_record,
+    visual_page_time,
     visual_report_day,
     visual_report_window,
 )
@@ -69,20 +71,7 @@ def update_status(indicator, today):
 
 
 def page_time(board):
-    displayed = board.get("page_timestamp")
-    clock = instant(displayed)
-    normalized = board.get("page_time_iso")
-    if normalized is None:
-        return clock
-    full = instant(normalized)
-    if clock is not None:
-        return clock if clock == full else None
-    if full is not None and isinstance(displayed, str):
-        short = re.fullmatch(r"(?:(?:更新日期|更新时间)[:：]\s*)?(\d\d/\d\d \d\d:\d\d)",
-                             displayed.strip())
-        if short and short[1] == full.strftime("%m/%d %H:%M"):
-            return full
-    return None
+    return visual_page_time(board.get("page_timestamp"), board.get("page_time_iso"))
 
 
 def full_board_rows(board):
@@ -97,16 +86,12 @@ def full_board_rows(board):
         )
         and len({row["name"] for row in rows}) == len(rows)
     ):
-        reconciled = (
-            board.get("removed_count") or board.get("tail_reconciled") is True
-            or board.get("header_count") != len(rows)
-        )
-        if reconciled and not all(
-            strength_value(row.get("strength")) is not None
-            and valid_date(row.get("row_date")) and board_text(row.get("source"))
-            for row in rows
-        ):
-            return []
+        if board_count_needs_reconciliation(board, len(rows)):
+            page = page_time(board)
+            if page is None or not all(
+                visual_board_row(row, page.date().isoformat()) for row in rows
+            ):
+                return []
         return rows
     return []
 
@@ -114,8 +99,7 @@ def full_board_rows(board):
 def archive_board(args, board, observed, result):
     page_day = instant(result["page_timestamp"]).date().isoformat()
     raw_rows = board.get("rows")
-    if not isinstance(raw_rows, list):
-        return
+    raw_rows = raw_rows if isinstance(raw_rows, list) else []
     names = [row.get("name") for row in raw_rows if isinstance(row, dict)]
     rows = []
     for row in raw_rows:
@@ -127,28 +111,30 @@ def archive_board(args, board, observed, result):
                 "indicator", "version",
             ) if key in row
         } | {"applicable": row["name"] in result["publishable_classes"]})
-    if rows:
-        version = board.get("board_version")
-        page_evidence = next(
-            board[key] for key in ("page_evidence", "head_evidence", "source")
-            if board_text(board.get(key))
-        )
-        archive_visual_observation(args, "board_observations", observed, {
-            **{key: board[key] for key in (
-                "app", "page", "group", "head_evidence", "source", "applicability",
-            ) if key in board},
-            "header_count": board.get("header_count"),
-            "tail_seen": board.get("tail_seen"),
-            "tail_evidence": board.get("tail_evidence"),
-            **reconciliation_fields(board),
-            "page_timestamp": result["page_timestamp"],
-            "page_timestamp_display": board.get("page_timestamp"),
-            "board_version": result["page_timestamp"] if version is None else version,
-            "page_update": result["page_update"],
-            "page_evidence": page_evidence,
-            "complete": result["status"] != "partial" and len(rows) == len(raw_rows),
-            "rows": rows,
-        })
+    version = board.get("board_version")
+    page_evidence = next(
+        board[key] for key in ("page_evidence", "head_evidence", "source")
+        if board_text(board.get(key))
+    )
+    complete = (
+        bool(rows) and result["status"] != "partial" and len(rows) == len(raw_rows)
+    )
+    archive_visual_observation(args, "board_observations", observed, {
+        **{key: board[key] for key in (
+            "app", "page", "group", "head_evidence", "source", "applicability",
+        ) if key in board},
+        "header_count": board.get("header_count"),
+        "tail_seen": board.get("tail_seen"),
+        "tail_evidence": board.get("tail_evidence"),
+        **reconciliation_fields(board),
+        "page_timestamp": result["page_timestamp"],
+        "page_timestamp_display": board.get("page_timestamp"),
+        "board_version": result["page_timestamp"] if version is None else version,
+        "page_update": result["page_update"],
+        "page_evidence": page_evidence,
+        "complete": complete,
+        "rows": rows,
+    })
 
 
 def board_observation(state, args, board, observed):
@@ -252,6 +238,10 @@ def board_observation(state, args, board, observed):
 FIELDS = ("temperature", "strength", "signals")
 
 
+def visual_member_scope(proof):
+    return proof.get("page") == "class_components" and board_text(proof.get("source"))
+
+
 def verified_members(proof, row_date, observed_date=None):
     if observed_date is None:
         observed = instant(proof.get("observed_at"))
@@ -260,8 +250,7 @@ def verified_members(proof, row_date, observed_date=None):
     recorded_complete = proof.get("complete")
     if (
         not valid_date(observed_date)
-        or not isinstance(members, list) or proof.get("page") != "class_components"
-        or not board_text(proof.get("source"))
+        or not isinstance(members, list) or not visual_member_scope(proof)
         or (recorded_complete is not None and type(recorded_complete) is not bool)
     ):
         return {}, {}, False
@@ -400,6 +389,7 @@ def members_observation(state, args, payload, observed):
         != (args.slot, args.launch, args.day)
         or name not in active["candidates"]
         or observed < instant(active["observed_at"])
+        or not visual_member_scope(payload)
     ):
         return {"status": "unverified", "complete": False}
     candidate = active["candidates"][name]
@@ -429,21 +419,20 @@ def members_observation(state, args, payload, observed):
         )
         for identity, fact in sorted(stale_facts.items())
     ]
-    if members or stale_members or complete:
-        archive_visual_observation(args, "member_observations", observed, {
-            **{key: payload.get(key) for key in (
-                "source", "member_count", "tail_seen", "tail_evidence", "class_version",
-            )},
-            **reconciliation_fields(payload),
-            "group": name,
-            "row_date": candidate["row_date"],
-            "page_timestamp": active["page_timestamp"],
-            "page_timestamp_display": payload.get("page_timestamp"),
-            "version_key": candidate["version"],
-            "complete": complete,
-            "members": members,
-            "stale_members": stale_members,
-        })
+    archive_visual_observation(args, "member_observations", observed, {
+        **{key: payload.get(key) for key in (
+            "source", "member_count", "tail_seen", "tail_evidence", "class_version",
+        )},
+        **reconciliation_fields(payload),
+        "group": name,
+        "row_date": candidate["row_date"],
+        "page_timestamp": active["page_timestamp"],
+        "page_timestamp_display": payload.get("page_timestamp"),
+        "version_key": candidate["version"],
+        "complete": complete,
+        "members": members,
+        "stale_members": stale_members,
+    })
     if complete:
         state["completed"][name] = candidate["version"]
         del active["candidates"][name]
@@ -526,6 +515,11 @@ def main():
             or receipt["launch"] != args.launch
         ):
             raise ValueError("host launch receipt does not match this hourly command")
+        start, end = visual_report_window(args.day)
+        created = datetime.fromtimestamp(receipt["created_ms"] / 1000, TAIPEI)
+        launch_error = "visual observation predates or falls outside host launch"
+        if not start <= created < end:
+            raise ValueError(launch_error)
         validate_hourly_state_path(args.state)
         if args.action == "status":
             state = read_json(args.state) if args.state.exists() else {}
@@ -539,13 +533,9 @@ def main():
         observed = instant(payload.get("observed_at"))
         if not (observed and slot <= observed < slot + timedelta(hours=1)):
             raise ValueError("visual evidence is outside its slot")
-        start, end = visual_report_window(args.day)
-        created = datetime.fromtimestamp(receipt["created_ms"] / 1000, TAIPEI)
-        args.launched_at = None
-        if start <= created < end:
-            if observed < created:
-                raise ValueError("visual observation predates host launch")
-            args.launched_at = created.isoformat()
+        if observed < created:
+            raise ValueError(launch_error)
+        args.launched_at = created.isoformat()
         if args.state.resolve() == args.input.resolve():
             raise ValueError("visual input and state paths must differ")
         args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
