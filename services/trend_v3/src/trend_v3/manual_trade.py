@@ -1,4 +1,4 @@
-"""Private, append-only journal of operator-reported simulated futures fills."""
+"""Private, append-only journal of operator-reported simulated trades."""
 
 import argparse
 import json
@@ -7,33 +7,47 @@ import re
 import sqlite3
 import stat
 import sys
+import unicodedata
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 from pathlib import Path
 
 from .paper_authority import (
     HEX_DIGEST,
     SESSION_ID,
-    message_text,
+    operator_message_text,
     private_bytes,
     session_records,
     strict_json,
 )
 from .paper_evidence import TAIPEI, day, decimal, instant
+from .paper_public import CURRENCY, MARKET, PRODUCTS, SYMBOL, instrument_code
 
 JOURNAL = "manual-paper/trades.sqlite3"
 JOURNAL_MARKER = ".initialized"
+MAX_INPUT_CHARS = 65_536
 CONTRACT = re.compile(r"[A-Z][A-Z0-9.-]{0,28}[0-9]{2,6}", re.ASCII)
+FUTURE_UNITS = {"手": "手", "张": "手", "contract": "手"}
 MARKETS = dict(
     CN="CNY", US="USD", HK="HKD", JP="JPY", SG="SGD", AU="AUD", CA="CAD", MY="MYR"
 )
 FILL_ACTIONS = {"open", "add", "close", "close_all"}
 PRICES = {"price", "fees"}
 ROUND_FACTS = {"signal", "group", "discipline"}
-RESULT_FIELDS = {"outcome", "net_pnl", "return_base", "return_rate", "multiplier"}
-IDENTITY = ("market", "contract", "direction", "unit")
+RESULT_FACTS = {"outcome", "net_pnl", "return_rate"}
+RESULT_FIELDS = RESULT_FACTS | {"return_base", "multiplier"}
+PNL_NAMES = ("net_pnl", "pnl", "realized_pnl")
+SETTLEMENT_FIELDS = RESULT_FIELDS | {"fees", "pnl_basis"}
+ROUND_AMOUNTS = {"buy_total", "sell_total", "buy_average", "sell_average"}
+INSTRUMENT_FIELDS = {
+    "market", "contract", "symbol", "direction", "unit", "product", "currency",
+}
+TRADE_FIELDS = INSTRUMENT_FIELDS | PRICES | ROUND_FACTS | {
+    "environment", "action", "trade_day", "trade_at", "quantity",
+    "distinct_fill", "overlap_pending",
+}
 
 
 def home_root(home):
@@ -85,9 +99,10 @@ def _source(home, source, now, *, legacy_mapping=None):
             or instant(record.get("timestamp")) != at
         ):
             continue
-        item = record.get("payload", {})
-        text = message_text(item, "user")
-        meta = item.get("internal_chat_message_metadata_passthrough")
+        item = record.get("payload")
+        if not isinstance(item, dict):
+            continue
+        text = operator_message_text(item)
         if (
             not text
             or text.lstrip().startswith(
@@ -95,15 +110,6 @@ def _source(home, source, now, *, legacy_mapping=None):
                     "# AGENTS.md instructions",
                     "<environment_context>",
                     "<hc ",
-                )
-            )
-            or (
-                meta is not None
-                and (
-                    not isinstance(meta, dict)
-                    or meta.get("content_item_kinds") != ["user.text"]
-                    or meta.get("content_item_metadata")
-                    != [{"provenance": {"type": "user"}}]
                 )
             )
             or sha256(text.encode()).hexdigest() != digest
@@ -133,7 +139,6 @@ def _database(root, *, write=False, create=False):
         db.row_factory = sqlite3.Row
         with db:
             if write:
-                db.execute("BEGIN IMMEDIATE")
                 db.execute("""
                     CREATE TABLE IF NOT EXISTS events (
                         seq INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE,
@@ -148,12 +153,18 @@ def _database(root, *, write=False, create=False):
                     )
                 """)
                 db.execute("""
+                    CREATE TABLE IF NOT EXISTS batches (
+                        operator_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL
+                    )
+                """)
+                db.execute("""
                     CREATE TABLE IF NOT EXISTS deliveries (
                         event_id TEXT PRIMARY KEY, report_day TEXT NOT NULL,
                         revision TEXT NOT NULL, digest TEXT NOT NULL,
                         basename TEXT NOT NULL
                     )
                 """)
+                db.execute("BEGIN IMMEDIATE")
             yield db
         if create:
             try:
@@ -222,10 +233,30 @@ def _checked_connect(path, write, create):
     return sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True)
 
 
+def _quantity_value(value):
+    return int(value) if value == value.to_integral_value() else (
+        format(value, "f").rstrip("0")
+    )
+
+
 def _quantity(value):
-    if type(value) is not int or not 0 < value <= 10**9:
-        raise ValueError("an unambiguous positive whole futures quantity is required")
-    return value
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        amount = None
+    if (
+        amount is None or not amount.is_finite() or not 0 < amount <= 10**9
+        or amount.as_tuple().exponent < -MAX_INPUT_CHARS
+    ):
+        raise ValueError("a positive finite quantity up to 10**9 is required")
+    return _quantity_value(amount)
+
+
+def _balance_after(balance, delta):
+    exponent = min(balance.as_tuple().exponent, delta.as_tuple().exponent)
+    digits = max(balance.adjusted(), delta.adjusted()) - exponent + 2
+    with localcontext(prec=max(64, digits)):
+        return balance + delta
 
 
 def _numbers(body, fields, *, signed=()):
@@ -238,40 +269,63 @@ def _numbers(body, fields, *, signed=()):
         body[key] = format(value, "f")
 
 
-def _fill(body, now):
-    if set(body) - (
-        set(IDENTITY)
-        | ROUND_FACTS
-        | PRICES
-        | (RESULT_FIELDS if body["action"] == "close_all" else set())
-        | {
-            "environment",
-            "action",
-            "trade_day",
-            "trade_at",
-            "quantity",
-            "round_id",
-            "distinct_fill",
-            "overlap_pending",
-        }
-    ):
-        raise ValueError("unrecognized fill field")
-    if body.get("environment") != "SIMULATE":
-        raise ValueError("manual fills require SIMULATE")
-    body["unit"] = {"手": "手", "张": "手", "contract": "手"}.get(body.get("unit"))
-    ref = body.get("round_id")
-    if ref is not None and (not isinstance(ref, str) or not HEX_DIGEST.fullmatch(ref)):
-        raise ValueError("invalid manual round identity")
+def _instrument(body, *, settled=False, legacy=False):
+    contract = body.get("contract")
+    symbol = body.pop("symbol", contract)
+    pattern = CONTRACT if legacy else SYMBOL
     if (
-        body.get("market") not in MARKETS
-        or body.get("unit") is None
-        or not isinstance(body.get("contract"), str)
-        or not CONTRACT.fullmatch(body["contract"])
-        or body.get("direction") not in {"long", "short"}
+        not isinstance(symbol, str) or not pattern.fullmatch(symbol)
+        or contract not in (None, symbol)
     ):
-        raise ValueError(
-            "an unambiguous market, dated contract, direction and unit are required"
-        )
+        raise ValueError("invalid symbol or mismatched contract")
+    body["contract"] = symbol
+    market = body.get("market")
+    if not (settled and market is None) and (
+        not isinstance(market, str) or not MARKET.fullmatch(market)
+        or (legacy and market not in MARKETS)
+    ):
+        raise ValueError("invalid market")
+    product = body.get("product", "other" if settled else "future")
+    if (
+        not isinstance(product, str) or product not in PRODUCTS
+        or (legacy and product != "future")
+        or ("product" not in body and not settled and not CONTRACT.fullmatch(symbol))
+    ):
+        raise ValueError("invalid product or missing product for undated symbol")
+    currency = body.get("currency", MARKETS.get(market))
+    if currency is None:
+        if not settled or "net_pnl" in body:
+            raise ValueError("currency is required for this market and amount")
+    elif not isinstance(currency, str) or not CURRENCY.fullmatch(currency):
+        raise ValueError("invalid currency")
+    direction = body.get("direction")
+    if direction not in ("long", "short") and not (settled and direction is None):
+        raise ValueError("invalid direction")
+    unit = body.get("unit")
+    if unit is not None or not (settled or body["action"] == "close_all"):
+        if product == "future":
+            unit = FUTURE_UNITS.get(unit) if isinstance(unit, str) else None
+        if (
+            not isinstance(unit, str) or not unit.strip() or len(unit.strip()) > 16
+            or any(unicodedata.category(char).startswith("C") for char in unit)
+        ):
+            raise ValueError("invalid unit")
+        body["unit"] = unit.strip()
+
+    # Keep the normalized historical futures request shape for journal replays.
+    classic = (
+        not settled and product == "future" and CONTRACT.fullmatch(symbol)
+        and market in MARKETS and currency == MARKETS[market]
+        and type(body.get("quantity")) in (int, type(None))
+    )
+    body["product"] = None if classic else product
+    body["currency"] = None if classic else currency
+    for key in ("product", "currency", "market", "unit", "direction"):
+        if body.get(key) is None:
+            body.pop(key, None)
+
+
+def _trade_time(body, now):
     occurred = day(body.get("trade_day"))
     at = body.get("trade_at")
     if (
@@ -291,20 +345,68 @@ def _fill(body, now):
         )
     if at is not None:
         body["trade_at"] = at.astimezone(UTC).isoformat()
-    if body["action"] != "close_all" or body.get("quantity") is not None:
-        _quantity(body.get("quantity"))
+
+
+def _trade_values(body):
     for key in ("distinct_fill", "overlap_pending"):
         if key in body and type(body[key]) is not bool:
             raise ValueError(f"invalid {key}")
     _numbers(body, PRICES)
     _labels(body)
-    if RESULT_FIELDS & body.keys():
-        _normalize_result(body)
-    for key in PRICES | ROUND_FACTS | {"trade_at", "round_id"}:
+    for key in PRICES | ROUND_FACTS | {"trade_at", "round_id", "quantity"}:
         if body.get(key) is None:
             body.pop(key, None)
-    if body["action"] == "close_all" and body.get("quantity") is None:
-        body.pop("quantity", None)
+
+
+def _fill(body, now, *, legacy=False):
+    close_all = body["action"] == "close_all"
+    if set(body) - (
+        TRADE_FIELDS | {"round_id"}
+        | (SETTLEMENT_FIELDS | set(PNL_NAMES) if close_all else set())
+    ):
+        raise ValueError("unrecognized fill field")
+    if body.get("environment") != "SIMULATE":
+        raise ValueError("manual fills require SIMULATE")
+    if legacy and type(body.get("quantity")) is not int:
+        raise ValueError("legacy opening quantity must be a positive integer")
+    if not close_all or body.get("quantity") is not None:
+        body["quantity"] = _quantity(body.get("quantity"))
+    _instrument(body, legacy=legacy)
+    ref = body.get("round_id")
+    if ref is not None and (not isinstance(ref, str) or not HEX_DIGEST.fullmatch(ref)):
+        raise ValueError("invalid manual round identity")
+    _trade_time(body, now)
+    _trade_values(body)
+    if close_all:
+        _normalize_result(body)
+
+
+def _closed_round(body, now):
+    if set(body) - (TRADE_FIELDS | (SETTLEMENT_FIELDS - {"multiplier"})
+                    | set(PNL_NAMES) | ROUND_AMOUNTS):
+        raise ValueError("unrecognized closed round field")
+    if body.get("environment") != "SIMULATE":
+        raise ValueError("manual closed rounds require SIMULATE")
+    _trade_time(body, now)
+    _trade_values(body)
+    _normalize_result(body)
+    if not RESULT_FACTS & body.keys():
+        raise ValueError("closed round requires pnl, return_rate or outcome")
+    _require_attribution(body)
+    body["group"] = body["group"].strip()
+    if "quantity" in body:
+        body["quantity"] = _quantity(body["quantity"])
+    _instrument(body, settled=True)
+    _numbers(body, ROUND_AMOUNTS)
+    for key in ROUND_AMOUNTS & body.keys():
+        if body[key] is None or Decimal(body[key]) <= 0:
+            raise ValueError(f"{key} must be positive")
+
+
+def _require_attribution(body):
+    for key in ("group", "discipline"):
+        if not body.get(key):
+            raise ValueError(f"round settlement requires {key}")
 
 
 def _labels(body):
@@ -346,17 +448,19 @@ def _project(rows, report_day, as_of):
         action, event_id, round_id = (
             row[key] for key in ("action", "event_id", "round_id")
         )
-        if action in FILL_ACTIONS:
+        if action in FILL_ACTIONS or action == "closed_round":
             fills[event_id] = dict(row)
             if round_id not in rounds:
                 rounds[round_id] = dict(row)
         # Subsequent changes are interpreted against original immutable IDs.
     for row in rows:
         if row["action"] == "close_all":
+            fields = RESULT_FIELDS | {"pnl_basis"}
             rounds[row["round_id"]].update(
-                {key: row[key] for key in RESULT_FIELDS & row.keys()}
+                {key: row[key] for key in fields & row.keys()}
             )
-        if row["action"] not in FILL_ACTIONS:
+            rounds[row["round_id"]].update(row.get("settlement_attribution", {}))
+        if row["action"] in {"correct", "result"}:
             if row["round_id"] not in rounds:
                 continue
             if row["action"] == "correct":
@@ -373,14 +477,15 @@ def _project(rows, report_day, as_of):
                                 row["changes"]["overlap_pending"] is False
                             )
             elif row["action"] == "result":
+                fields = SETTLEMENT_FIELDS | {"group", "discipline", "currency"}
                 rounds[row["round_id"]].update(
-                    {key: row[key] for key in RESULT_FIELDS & row.keys()}
+                    {key: row[key] for key in fields & row.keys()}
                 )
                 closes = [
                     fill
                     for fill in fills.values()
                     if fill["round_id"] == row["round_id"]
-                    and fill["action"] in {"close", "close_all"}
+                    and fill["action"] in {"close", "close_all", "closed_round"}
                 ]
                 if closes:
                     closes[-1].setdefault("updates", []).append(
@@ -388,14 +493,14 @@ def _project(rows, report_day, as_of):
                     )
                     if "outcome" in row:
                         closes[-1]["outcome"] = row["outcome"]
-    totals = dict.fromkeys(rounds, 0)
+    totals = dict.fromkeys(rounds, Decimal(0))
     averages = dict.fromkeys(rounds)
     entered = set()
     for fill in sorted(fills.values(), key=lambda row: row["trade_day"]):
-        if fill.get("overlap_pending"):
+        if fill.get("overlap_pending") or fill["action"] == "closed_round":
             continue
         rid = fill["round_id"]
-        qty = fill["quantity"]
+        qty = Decimal(fill["quantity"])
         if fill["action"] in {"open", "add"}:
             if rid in entered and totals[rid] == 0:
                 raise ValueError("an addition cannot reopen a fully closed round")
@@ -409,27 +514,44 @@ def _project(rows, report_day, as_of):
                     if previous is not None and price is not None
                     else None
                 )
-            totals[rid] += qty
+            totals[rid] = _balance_after(totals[rid], qty)
             entered.add(rid)
         else:
-            totals[rid] -= qty
+            totals[rid] = _balance_after(totals[rid], qty.copy_negate())
             if rid not in entered or totals[rid] < 0:
                 raise ValueError("manual close exceeds the available quantity")
     for rid, opening in rounds.items():
         if not totals[rid] and (outcome := _checked_outcome(opening)) is not None:
             opening["outcome"] = outcome
+        if opening["action"] == "closed_round":
+            _check_closed_currency(opening)
+            fills[opening["event_id"]].update(opening)
         opening["average_entry"] = (
             format(averages[rid], "f") if averages[rid] is not None else None
         )
     return rounds, list(fills.values()), totals
 
 
+def _same_instrument(request, saved):
+    return (
+        all(request.get(key) == saved.get(key) for key in ("market", "contract"))
+        and request.get("product", "future") == saved.get("product", "future")
+        and _currency(request) == _currency(saved)
+    )
+
+
+def _currency(row):
+    return row.get("currency", MARKETS.get(row.get("market")))
+
+
 def _select_round(body, rounds, totals, distinct):
-    identity = tuple(body[key] for key in IDENTITY)
     candidates = [
         key
         for key, remaining in totals.items()
-        if remaining > 0 and tuple(rounds[key][name] for name in IDENTITY) == identity
+        if remaining > 0
+        and _same_instrument(body, rounds[key])
+        and body["direction"] == rounds[key]["direction"]
+        and body.get("unit") in (None, rounds[key]["unit"])
     ]
     ref = body.get("round_id")
     if ref is not None:
@@ -449,25 +571,36 @@ def _select_round(body, rounds, totals, distinct):
         raise ValueError("manual fill requires a matching open round")
     rid = candidates[0]
     if body["action"] == "close_all":
-        if body.get("quantity") not in (None, totals[rid]):
+        quantity = _quantity_value(totals[rid])
+        if body.get("quantity") not in (None, quantity):
             raise ValueError("full close quantity must match the open balance")
-        body["quantity"] = totals[rid]
+        body["quantity"] = quantity
+        body.setdefault("unit", rounds[rid]["unit"])
+        if RESULT_FACTS & body.keys():
+            opening = rounds[rid]
+            _settlement_attribution(body, opening)
+            if supplied := {
+                key: body[key]
+                for key in ("group", "discipline")
+                if not opening.get(key)
+            }:
+                body["settlement_attribution"] = supplied
     return rid
 
 
 def _same_occurrence(request, saved):
-    if saved["action"] not in FILL_ACTIONS:
-        return False
     openings = {"open", "add"}
-    fields = (*IDENTITY, "trade_day")
     return (
         (
             request["action"] == saved["action"]
             or (request["action"] in openings and saved["action"] in openings)
         )
-        and all(request[key] == saved[key] for key in fields)
+        and _same_instrument(request, saved)
+        and request.get("direction") == saved.get("direction")
+        and request["trade_day"] == saved["trade_day"]
+        and request.get("unit") in (None, saved.get("unit"))
         and request.get("round_id") in (None, saved["round_id"])
-        and request.get("quantity") in (None, saved["quantity"])
+        and request.get("quantity") in (None, saved.get("quantity"))
         and not (
             request.get("trade_at")
             and saved.get("trade_at")
@@ -499,13 +632,27 @@ def _existing(db, source_id, request, fingerprint, distinct):
         raise ValueError("more than one matching fill; identify the original event")
     if exact:
         result = strict_json(exact[0]["body"])
+    elif request["action"] == "closed_round":
+        if any(
+            row["action"] == "closed_round"
+            and row.get("market") == request.get("market")
+            and row["contract"] == request["contract"]
+            and row["trade_day"] == request["trade_day"]
+            and not (
+                row.get("trade_at") and request.get("trade_at")
+                and row["trade_at"] != request["trade_at"]
+            )
+            for row in _rows(db)
+        ):
+            raise ValueError("possible replay; identify the original closed round")
+        return None
     elif request["action"] in FILL_ACTIONS:
         possible = [row for row in _rows(db) if _same_occurrence(request, row)]
         if not possible:
             return None
         if len(possible) != 1 or any(
             request.get(key) is not None and request[key] != possible[0].get(key)
-            for key in PRICES | ROUND_FACTS | RESULT_FIELDS | {"overlap_pending"}
+            for key in PRICES | ROUND_FACTS | SETTLEMENT_FIELDS | {"overlap_pending"}
         ):
             raise ValueError(
                 "possible replay; identify the original fill or confirm another"
@@ -528,41 +675,75 @@ def _correction(body):
         or not HEX_DIGEST.fullmatch(target)
         or not isinstance(changes, dict)
         or not changes
-        or set(changes) - (PRICES | ROUND_FACTS | {"quantity", "overlap_pending"})
+        or set(changes) - (PRICES | ROUND_FACTS | SETTLEMENT_FIELDS | set(PNL_NAMES)
+                           | {"quantity", "overlap_pending", "currency"})
     ):
         raise ValueError("correction requires the original fill and supported changes")
+    changes = body["changes"] = dict(changes)
     if "quantity" in changes:
-        _quantity(changes["quantity"])
+        changes["quantity"] = _quantity(changes["quantity"])
     if "overlap_pending" in changes and type(changes["overlap_pending"]) is not bool:
         raise ValueError("invalid overlap status")
     _numbers(changes, PRICES)
     _labels(changes)
+    _normalize_result(changes)
 
 
 def _result(body):
     rid = body.get("round_id")
+    facts = SETTLEMENT_FIELDS | set(PNL_NAMES) | {"currency"}
     if (
-        set(body) - (RESULT_FIELDS | {"action", "round_id"})
-        or not RESULT_FIELDS & body.keys()
+        set(body) - (facts | {"action", "round_id", "group", "discipline"})
+        or not facts & body.keys()
         or not isinstance(rid, str)
         or not HEX_DIGEST.fullmatch(rid)
     ):
         raise ValueError("round result requires a matching round and confirmed facts")
     _normalize_result(body)
+    _labels(body)
+    for key in ("group", "discipline"):
+        if body.get(key) is None:
+            body.pop(key, None)
 
 
 def _normalize_result(body):
+    for alias in PNL_NAMES[1:]:
+        if alias in body:
+            val = decimal(body.pop(alias))
+            if val is None or ("net_pnl" in body and val != decimal(body["net_pnl"])):
+                raise ValueError("invalid or conflicting pnl")
+            body.setdefault("net_pnl", format(val, "f"))
     fields = RESULT_FIELDS & body.keys()
-    if ("outcome" in body and body["outcome"] not in {"win", "loss", "flat"}) or any(
+    if ("outcome" in body and body["outcome"] not in ("win", "loss", "flat")) or any(
         body[key] is None for key in fields
     ):
         raise ValueError("round result requires confirmed facts")
-    _numbers(body, fields - {"outcome"}, signed={"net_pnl", "return_rate"})
+    _numbers(body, (fields | {"fees"}) - {"outcome"}, signed={"net_pnl", "return_rate"})
     for key in {"return_base", "multiplier"} & fields:
         if Decimal(body[key]) <= 0:
             raise ValueError(f"{key} must be positive")
+    if "pnl_basis" in body and body["pnl_basis"] not in ("gross", "net"):
+        raise ValueError("invalid pnl_basis")
     if (outcome := _checked_outcome(body)) is not None:
         body["outcome"] = outcome
+
+
+def _settlement_attribution(body, opening):
+    for key in ("group", "discipline"):
+        if opening.get(key) and body.get(key) not in (None, opening[key]):
+            raise ValueError(f"round settlement conflicts with opening {key}")
+    _require_attribution(opening | body)
+
+
+def _check_closed_currency(body):
+    currency = _currency(body)
+    if (
+        (currency is None and "net_pnl" in body)
+        or (currency is not None and (
+            not isinstance(currency, str) or not CURRENCY.fullmatch(currency)
+        ))
+    ):
+        raise ValueError("invalid or missing currency for round settlement")
 
 
 def _checked_outcome(facts):
@@ -593,16 +774,125 @@ def _checked_outcome(facts):
 
 def _result_day(body, rounds, fills, totals):
     rid = body["round_id"]
-    round_fills = [fill for fill in fills if fill["round_id"] == rid]
-    if (
-        not round_fills
-        or totals[rid]
-        or not any(fill["action"] in {"close", "close_all"} for fill in round_fills)
-    ):
+    closes = [
+        fill for fill in fills
+        if fill["round_id"] == rid
+        and fill["action"] in {"close", "close_all", "closed_round"}
+    ]
+    if not closes or totals[rid]:
         raise ValueError("round result requires a fully closed round")
-    if (outcome := _checked_outcome(rounds[rid] | body)) is not None:
+    opening = rounds[rid]
+    _settlement_attribution(body, opening)
+    if "currency" in body and opening["action"] != "closed_round":
+        raise ValueError("result currency must match the opening fill")
+    if (outcome := _checked_outcome(opening | body)) is not None:
         body["outcome"] = outcome
-    return max(fill["trade_day"] for fill in round_fills)
+    return max(fill["trade_day"] for fill in closes)
+
+
+def _record_item(db, body, source_id, origin, now):
+    body = dict(body)
+    action = body.get("action")
+    if not isinstance(action, str):
+        raise ValueError("unrecognized manual trade action")
+    if action in FILL_ACTIONS:
+        _fill(body, now, legacy=origin["kind"] == "legacy")
+    elif action == "closed_round":
+        _closed_round(body, now)
+    elif action == "correct":
+        _correction(body)
+    elif action == "result":
+        _result(body)
+    else:
+        raise ValueError("unrecognized manual trade action")
+    distinct = body.pop("distinct_fill", False)
+    fingerprint = _digest(body)
+    result = _existing(db, source_id, body, fingerprint, distinct)
+    if result is not None:
+        return _receipt(result)
+    rows = _rows(db)
+    report_day = now.astimezone(TAIPEI).date().isoformat()
+    body["event_id"] = _digest(["event", source_id])
+    body["origin"] = origin
+    if action == "correct":
+        _, fills, _ = _project(rows, report_day, now)
+        target = next(
+            (fill for fill in fills if fill["event_id"] == body["target_event"]),
+            None,
+        )
+        if target is None:
+            raise ValueError("correction requires an existing fill")
+        if target["action"] != "closed_round" and set(body["changes"]) - (
+            PRICES | ROUND_FACTS | {"quantity", "overlap_pending"}
+        ):
+            raise ValueError("settlement correction requires a direct closed round")
+        if set(body["changes"]) & ROUND_FACTS and target["action"] not in (
+            "open", "closed_round",
+        ):
+            raise ValueError("opening attribution requires the original opening fill")
+        if target["action"] == "closed_round":
+            _require_attribution(target | body["changes"])
+        body.update(round_id=target["round_id"], trade_day=target["trade_day"])
+    elif action == "result":
+        rounds, fills, totals = _project(rows, report_day, now)
+        body["trade_day"] = _result_day(body, rounds, fills, totals)
+    elif action == "closed_round":
+        body["round_id"] = _digest(["round", body["event_id"]])
+    else:
+        rounds, _, totals = _project(rows, body["trade_day"], now)
+        body["round_id"] = _select_round(body, rounds, totals, distinct)
+        opening = rounds.get(body["round_id"], {})
+        if (
+            body.get("trade_at")
+            and opening.get("trade_at")
+            and (instant(body["trade_at"]) < instant(opening["trade_at"]))
+        ):
+            raise ValueError("manual fill predates the round opening")
+    recorded_at = now.astimezone(UTC).isoformat()
+    _project(rows + [body | {"recorded_at": recorded_at}], report_day, now)
+    db.execute(
+        "INSERT INTO events (event_id, source_id, fingerprint, recorded_at, body)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (body["event_id"], source_id, fingerprint, recorded_at, _encoded(body)),
+    )
+    return _receipt(body)
+
+
+def _record_batch(db, body, operator_id, origin, now, saved):
+    items = body.get("items")
+    expected_fields = {"action", "items"}
+    if saved is not None and (
+        set(body) != expected_fields or saved["fingerprint"] != _digest(items)
+    ):
+        raise ValueError("original message already recorded with different facts")
+    if (
+        set(body) != expected_fields
+        or not isinstance(items, list) or not 1 <= len(items) <= 100
+        or any(
+            not isinstance(item, dict)
+            or "source" in item
+            or item.get("action") == "batch"
+            for item in items
+        )
+    ):
+        raise ValueError(
+            "batch requires 1 to 100 trade items without their own sources"
+        )
+    if saved is None:
+        if db.execute(
+            "SELECT 1 FROM events WHERE source_id=? "
+            "UNION ALL SELECT 1 FROM source_replays WHERE source_id=?",
+            (operator_id, operator_id),
+        ).fetchone() is not None:
+            raise ValueError("original message already recorded with different facts")
+        db.execute("INSERT INTO batches VALUES (?, ?)", (operator_id, _digest(items)))
+    return {
+        "items": [
+            _record_item(db, item, _digest(["operator-item", operator_id, index]),
+                         origin, now)
+            for index, item in enumerate(items)
+        ],
+    }
 
 
 def record(root, home, body, now, *, legacy=None, clock=None):
@@ -621,64 +911,21 @@ def record(root, home, body, now, *, legacy=None, clock=None):
         if legacy
         else operator_id
     )
-    action = body.get("action")
-    if action in FILL_ACTIONS:
-        _fill(body, now)
-    elif action == "correct":
-        _correction(body)
-    elif action == "result":
-        _result(body)
-    else:
-        raise ValueError("unrecognized manual trade action")
-    distinct = body.pop("distinct_fill", False)
-    fingerprint = _digest(body)
+    origin = (legacy or {}) | {
+        "kind": "operator" if legacy is None else "legacy",
+        "operator_source": reference,
+        "operator_message": operator_id,
+    }
     with _database(root, write=True, create=True) as db:
-        result = _existing(db, source_id, body, fingerprint, distinct)
-        if result is not None:
-            return _receipt(result)
         now = clock() if clock else now
-        rows = _rows(db)
-        report_day = now.astimezone(TAIPEI).date().isoformat()
-        body["event_id"] = _digest(["event", source_id])
-        body["origin"] = (legacy or {}) | {
-            "kind": "operator" if legacy is None else "legacy",
-            "operator_source": reference,
-            "operator_message": operator_id,
-        }
-        if action == "correct":
-            _, fills, _ = _project(rows, report_day, now)
-            target = next(
-                (fill for fill in fills if fill["event_id"] == body["target_event"]),
-                None,
-            )
-            if target is None:
-                raise ValueError("correction requires an existing fill")
-            if set(body["changes"]) & ROUND_FACTS and target["action"] != "open":
-                raise ValueError(
-                    "opening attribution requires the original opening fill"
-                )
-            body.update(round_id=target["round_id"], trade_day=target["trade_day"])
-        elif action == "result":
-            rounds, fills, totals = _project(rows, report_day, now)
-            body["trade_day"] = _result_day(body, rounds, fills, totals)
-        else:
-            rounds, _, totals = _project(rows, body["trade_day"], now)
-            body["round_id"] = _select_round(body, rounds, totals, distinct)
-            opening = rounds.get(body["round_id"], {})
-            if (
-                body.get("trade_at")
-                and opening.get("trade_at")
-                and (instant(body["trade_at"]) < instant(opening["trade_at"]))
-            ):
-                raise ValueError("manual fill predates the round opening")
-        recorded_at = now.astimezone(UTC).isoformat()
-        _project(rows + [body | {"recorded_at": recorded_at}], report_day, now)
-        db.execute(
-            "INSERT INTO events (event_id, source_id, fingerprint, recorded_at, body)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (body["event_id"], source_id, fingerprint, recorded_at, _encoded(body)),
-        )
-    return _receipt(body)
+        saved = db.execute(
+            "SELECT fingerprint FROM batches WHERE operator_id=?", (operator_id,),
+        ).fetchone()
+        if body.get("action") == "batch":
+            return _record_batch(db, body, operator_id, origin, now, saved)
+        if saved is not None:
+            raise ValueError("original message already recorded with different facts")
+        return _record_item(db, body, source_id, origin, now)
 
 
 def _original_legacy(item, market, now):
@@ -823,6 +1070,15 @@ def backfill_at(trade_day, recorded_at):
     return recorded.isoformat() if recorded.date().isoformat() > trade_day else None
 
 
+def _public_facts(row):
+    if "product" not in row:
+        return row
+    result = row | {"symbol": row["contract"], "code": instrument_code(row)}
+    if "net_pnl" in row:
+        result["pnl"] = row["net_pnl"]
+    return result
+
+
 def read_snapshot(root, report_day, as_of, *, delivery=False):
     try:
         with _database(root) as db:
@@ -849,16 +1105,18 @@ def read_snapshot(root, report_day, as_of, *, delivery=False):
     positions = [
         {
             "round_id": key,
-            "code": f"{opening['market']}.{opening['contract']}",
+            "code": instrument_code(opening),
             "market": opening["market"],
-            "currency": MARKETS[opening["market"]],
-            "quantity": -totals[key]
-            if opening["direction"] == "short"
-            else totals[key],
+            "currency": _currency(opening),
+            "quantity": _quantity_value(
+                totals[key].copy_negate()
+                if opening["direction"] == "short"
+                else totals[key]
+            ),
             "trade_day": opening["trade_day"],
             "direction": opening["direction"],
             "unit": opening["unit"],
-            "product": "future",
+            "product": opening.get("product", "future"),
             "average_entry": opening["average_entry"],
             "unrealized_pnl": None,
             "source": "manual",
@@ -873,15 +1131,15 @@ def read_snapshot(root, report_day, as_of, *, delivery=False):
         "positions": positions,
         "event_ids": [row["event_id"] for row in rows],
         "rounds": [
-            opening
+            _public_facts(opening)
             | {
-                "remaining": totals[rid],
+                "remaining": _quantity_value(totals[rid]),
                 "source": "manual",
                 "overlap_pending": rid in pending,
             }
             for rid, opening in rounds.items()
         ],
-        "fills": [fill | {"price": fill.get("price")} for fill in fills],
+        "fills": [_public_facts(fill) | {"price": fill.get("price")} for fill in fills],
     }
 
     if delivery:
@@ -926,8 +1184,8 @@ def main(argv=None, *, clock=None):
     now = clock()
     try:
         if args.command in ("record", "import-legacy"):
-            raw = sys.stdin.read(65_537)
-            if len(raw) > 65_536:
+            raw = sys.stdin.read(MAX_INPUT_CHARS + 1)
+            if len(raw) > MAX_INPUT_CHARS:
                 raise ValueError("manual trade input exceeds the supported size")
             body = strict_json(raw)
             result = (

@@ -120,6 +120,20 @@ PAPER_REASONS = {
     "instrument_type": "产品类型",
 }
 PAPER_CODE = re.compile(r"[A-Z0-9][A-Z0-9_.-]{0,39}", re.IGNORECASE | re.ASCII)
+SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9._:/-]{0,39}", re.ASCII)
+MARKET = re.compile(r"[A-Z][A-Z0-9_-]{1,15}", re.ASCII)
+CURRENCY = re.compile(r"[A-Z]{3,6}", re.ASCII)
+PRODUCTS = {"stock", "etf", "future", "perpetual", "crypto", "option", "other"}
+_MANUAL_CODE = re.compile(r"[A-Z0-9][A-Z0-9._:/-]{0,56}", re.ASCII)
+_MONEY_PREFIX = {
+    "USD": "US$", "HKD": "HK$", "CNY": "¥", "JPY": "¥",
+    "SGD": "S$", "AUD": "A$", "CAD": "C$", "MYR": "RM",
+}
+_OUTCOMES = {"win": "赢", "loss": "负", "flat": "平"}
+_PRODUCT_LABELS = {
+    "stock": "股票", "etf": "ETF", "future": "期货", "perpetual": "永续合约",
+    "crypto": "加密货币", "option": "期权", "other": "其他",
+}
 PAPER_PLACEHOLDER = '        <p class="positions-note">未接入</p>'
 KELLY_PLACEHOLDER = '<p class="positions-note">未接入</p>'
 LEGACY_KELLY_PLACEHOLDER = "<div><dt>模拟盘</dt><dd>未接入</dd></div>"
@@ -206,6 +220,7 @@ _KELLY_STYLE_V3 = _KELLY_STYLE_OPEN + """\
 KELLY_TABLE_STYLES = {
     1: _KELLY_STYLE_V1, 2: _KELLY_STYLE_V2,
     3: _KELLY_STYLE_V3, 4: _KELLY_STYLE_V3, 5: _KELLY_STYLE_V3,
+    6: _KELLY_STYLE_V3,
 }
 KELLY_COLUMNS = (
     "资产大类", "确认轮次", "有效收益", "胜率", "平均收益率", "盈亏比", "Kelly",
@@ -225,6 +240,12 @@ KELLY_COLUMNS_V5 = tuple(
     "有效收益率样本数" if column == "有效收益" else column for column in KELLY_COLUMNS
 )
 SAMPLE_KELLY_NOTE = GROSS_KELLY_NOTE.replace("有效收益", "有效收益率样本数")
+UNIVERSAL_KELLY_NOTE = (
+    "确认轮次含零收益。手工模拟按已报胜负计入胜率，并采用已报或可核算的收益率。"
+    "盈亏比为正收益率均值与负收益率绝对值均值之比；Kelly 仅用有效且非零收益。"
+    "单边或无样本显示 —。平多自动轮次按费前成交金额统计；部分平仓不计入。"
+    "其他自动样本须确认费用。"
+)
 
 
 def _kelly_matches(kelly, report_day, revision):
@@ -346,11 +367,19 @@ def _kelly_held_exit_detail(cohorts, *, modern=False, aggregate_samples=()):
 
 def _kelly_group_rows(
     index, group, metrics, trades, cohorts, *, modern=False, aggregate_samples=(),
+    manual=(),
 ):
     detail = "".join(_kelly_trade(row, order_detail=True) for row in trades)
     detail += _kelly_held_exit_detail(
         cohorts, modern=modern, aggregate_samples=aggregate_samples,
     )
+    for row in manual:
+        code = row.get("code")
+        if isinstance(code, str) and _MANUAL_CODE.fullmatch(code):
+            words = [f"手工模拟 · 纪律 {row['discipline']}", code, *_settled_words(row)]
+            if outcome := _OUTCOMES.get(row.get("outcome")):
+                words.append(outcome)
+            detail += f'<p class="kelly-order-facts">{escape(" · ".join(words))}</p>'
     label = '<p class="kelly-detail-label">模拟单明细</p>'
     if not detail:
         label = (
@@ -390,6 +419,7 @@ def render_kelly(kelly, report_day, revision, *, table_version=5):
     ]
     if table_version < 3:
         parts.append("<tbody>")
+    manual = kelly.get("manual_details", {}) if table_version >= 6 else {}
     for index, group in enumerate(kelly["groups"], start=1):
         values = kelly.get("metrics", {}).get(group, ("—",) * 6)
         metrics = "".join(f"<td>{escape(str(value))}</td>" for value in values)
@@ -399,6 +429,7 @@ def render_kelly(kelly, report_day, revision, *, table_version=5):
             parts.append(_kelly_group_rows(
                 index, group, metrics, orders, cohorts, modern=table_version >= 5,
                 aggregate_samples=kelly.get("aggregate_samples", {}).get(group, ()),
+                manual=manual.get(group, ()),
             ))
             continue
         details = "".join(_kelly_trade(row) for row in orders)
@@ -417,6 +448,8 @@ def render_kelly(kelly, report_day, revision, *, table_version=5):
         note = GROSS_KELLY_NOTE
     if table_version >= 5:
         note = SAMPLE_KELLY_NOTE
+    if manual:
+        note = UNIVERSAL_KELLY_NOTE
     parts.append(f'</table></div><p class="kelly-note">{note}</p>')
     return "".join(parts)
 
@@ -494,6 +527,7 @@ def render_exits(rows, *, modern=True):
 
 def render_simulation(
     paper, report_day, report_revision, *, favorite_heat=None, modern=True,
+    universal=True,
 ):
     if (
         not isinstance(report_revision, str)
@@ -512,9 +546,10 @@ def render_simulation(
             if paper.get("manual_status") == "unavailable" else ""
         )
         return pending + render_holdings(
-            paper["holdings"], report_day, report_revision, favorite_heat=favorite_heat
+            paper["holdings"], report_day, report_revision, favorite_heat=favorite_heat,
+            universal=universal,
         ) + render_exits(paper.get("held_exits"), modern=modern) + render_manual_fills(
-            paper.get("manual_fills", ()),
+            paper.get("manual_fills", ()), universal=universal,
         )
     rows = []
     for record in paper["results"] + paper["skipped"]:
@@ -593,30 +628,73 @@ def render_simulation(
     return section
 
 
-def render_manual_fills(fills):
+def instrument_code(row):
+    symbol = row["contract"]
+    return f"{row['market']}.{symbol}" if row.get("market") else symbol
+
+
+def _settled_words(row):
+    words = []
+    if product := _PRODUCT_LABELS.get(row.get("product")):
+        words.append(product)
+    if direction := {"long": "做多", "short": "做空"}.get(row.get("direction")):
+        words.append(direction)
+    amount = holding_number(row.get("pnl", row.get("net_pnl")))
+    currency = row.get("currency")
+    if (
+        amount is not None
+        and isinstance(currency, str)
+        and CURRENCY.fullmatch(currency)
+    ):
+        words.append(f"已结盈亏 {amount:+,.2f} {currency}")
+    rate = holding_number(row.get("return", row.get("return_rate")))
+    if rate is None and amount is not None:
+        base = holding_number(row.get("return_base"))
+        if base is not None and base > 0:
+            rate = amount / base
+    if rate is not None:
+        words.append(f"收益率 {rate:.2%}")
+    if row.get("trade_day") and "remaining" in row:
+        words.append(f"交易日 {row['trade_day']}")
+    return words
+
+
+def render_manual_fills(fills, *, universal=True):
     rows = []
     for fill in fills:
-        market, contract, quantity = (
-            fill.get("market"), fill.get("contract"), fill.get("quantity"),
-        )
-        code = f"{market}.{contract}"
-        direction = {
-            "long": "做多" if fill.get("action") in ("open", "add") else "平多",
-            "short": "开空" if fill.get("action") in ("open", "add") else "平空",
-        }.get(fill.get("direction"))
-        if not PAPER_CODE.fullmatch(code) or direction is None or (
-            type(quantity) is not int or quantity <= 0
-        ):
+        if "contract" not in fill:
+            continue
+        code = instrument_code(fill)
+        pattern = _MANUAL_CODE if universal else PAPER_CODE
+        if not pattern.fullmatch(code):
             continue
         try:
             trade_day = date.fromisoformat(fill.get("trade_day", "")).isoformat()
         except (TypeError, ValueError):
             continue
-        words = [f"交易日 {trade_day}", code, direction, f"已成交 {quantity} 手"]
+        words = [f"交易日 {trade_day}", code]
+        if universal and fill.get("action") == "closed_round":
+            words.extend(_settled_words(fill))
+        else:
+            opening = fill.get("action") in ("open", "add")
+            direction = {
+                "long": "做多" if opening else "平多",
+                "short": "开空" if opening else "平空",
+            }.get(fill.get("direction"))
+            qty = fill.get("quantity")
+            if not universal and type(qty) is not int:
+                continue
+            quantity = holding_number(qty)
+            if direction is None or quantity is None or quantity <= 0:
+                continue
+            unit = fill.get("unit", "手") if universal else "手"
+            words.extend((direction, f"已成交 {_quantity_text(quantity)} {unit}"))
         if fill.get("overlap_pending") is True:
             words.append("待核")
-        if result := {"win": "赢", "loss": "负", "flat": "平"}.get(fill.get("outcome")):
+        if result := _OUTCOMES.get(fill.get("outcome")):
             words.append(result)
+        if universal and fill.get("action") == "closed_round":
+            words.extend(fill[key] for key in ("group", "discipline") if fill.get(key))
         if fill.get("backfill_at"):
             words.append("补录 " + fill["backfill_at"])
         rows.append("<li>" + escape(" · ".join(words)) + "</li>")
@@ -681,7 +759,19 @@ def holding_number(value):
         return None
 
 
-def render_holdings(holdings, report_day, revision, *, favorite_heat=None):
+def _quantity_text(amount):
+    return format(amount, "f").rstrip("0") if amount % 1 else str(int(amount))
+
+
+def _money_text(amount, currency):
+    if prefix := _MONEY_PREFIX.get(currency):
+        return prefix + f"{amount:,.2f}"
+    return f"{amount:,.2f} {currency}"
+
+
+def render_holdings(
+    holdings, report_day, revision, *, favorite_heat=None, universal=True,
+):
     if (
         not isinstance(holdings, dict)
         or holdings.get("schema") != "trend-v3-paper-holdings.v1"
@@ -701,30 +791,25 @@ def render_holdings(holdings, report_day, revision, *, favorite_heat=None):
         "CA": "加拿大股票",
         "MY": "马股",
     }
-    money = {
-        "USD": "US$",
-        "HKD": "HK$",
-        "CNY": "¥",
-        "JPY": "¥",
-        "SGD": "S$",
-        "AUD": "A$",
-        "CAD": "C$",
-        "MYR": "RM",
-    }
     groups = {}
     for row in holdings["positions"]:
         if not isinstance(row, dict):
             continue
         code, market, product = row.get("code"), row.get("market"), row.get("product")
+        currency = row.get("currency")
+        is_manual = row.get("source") == "manual"
+        pattern = _MANUAL_CODE if universal and is_manual else PAPER_CODE
+        products = PRODUCTS if universal else {"stock", "etf", "future", "crypto"}
         if (
             not isinstance(code, str)
-            or not PAPER_CODE.fullmatch(code)
-            or market not in names
-        ):
-            continue
-        if (
-            product not in {"stock", "etf", "future", "crypto"}
-            or row.get("currency") not in money
+            or not pattern.fullmatch(code)
+            or not isinstance(market, str)
+            or (market not in names and not (universal and MARKET.fullmatch(market)))
+            or product not in products
+            or not isinstance(currency, str)
+            or (currency not in _MONEY_PREFIX and not (
+                universal and CURRENCY.fullmatch(currency)
+            ))
         ):
             continue
         qty = holding_number(row.get("quantity"))
@@ -734,7 +819,6 @@ def render_holdings(holdings, report_day, revision, *, favorite_heat=None):
             holding_number(row.get("average_entry")),
             holding_number(row.get("unrealized_pnl")),
         )
-        prefix = money[row["currency"]]
         unit = (
             code.split(".")[-1]
             if product == "crypto"
@@ -744,21 +828,18 @@ def render_holdings(holdings, report_day, revision, *, favorite_heat=None):
             if product == "future"
             else "股"
         )
-        quantity = (
-            "—"
-            if qty is None
-            else format(qty, "f").rstrip("0").rstrip(".")
-            if qty % 1
-            else str(int(qty))
-        )
+        if universal and is_manual and isinstance(row.get("unit"), str) and row["unit"]:
+            unit = row["unit"]
+        quantity = "—" if qty is None else _quantity_text(qty)
         quantity = quantity.replace("-", "−") + (" " + unit if qty is not None else "")
-        price = "—" if average is None or average < 0 else prefix + f"{average:,.2f}"
+        price = (
+            "—" if average is None or average < 0 else _money_text(average, currency)
+        )
         profit = (
             "—"
             if pnl is None
             else ("+" if pnl > 0 else "−" if pnl < 0 else "")
-            + prefix
-            + f"{abs(pnl):,.2f}"
+            + _money_text(pnl.copy_abs(), currency)
         )
         tone = (
             "profit"
@@ -767,12 +848,22 @@ def render_holdings(holdings, report_day, revision, *, favorite_heat=None):
             if pnl is not None and pnl < 0
             else ""
         )
-        label = names[market]
+        label = names.get(market, market)
         if product == "future":
             label = {"HK": "香港期货", "US": "美国期货", "JP": "日本期货"}.get(
                 market, label + "期货"
             )
-        symbol = escape(code.split(".", 1)[-1])
+        if product == "perpetual":
+            label = "永续合约"
+        elif product == "option":
+            label = (label if market in names else "") + "期权"
+        elif product == "other":
+            label = "其他模拟持仓"
+        symbol = escape(
+            code.removeprefix(market + ".")
+            if universal and is_manual
+            else code.split(".", 1)[-1]
+        )
         if row.get("source") == "manual":
             direction = {"long": "做多", "short": "开空"}.get(row.get("direction"))
             try:
@@ -835,7 +926,7 @@ def render_holdings(holdings, report_day, revision, *, favorite_heat=None):
         rows = groups[label]
         sections.append(
             '<div class="holdings"><h3>'
-            + label
+            + escape(label)
             + "</h3><table><thead><tr>"
             + "".join(
                 '<th scope="col">' + title + "</th>"

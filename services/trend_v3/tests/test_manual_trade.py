@@ -11,10 +11,15 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+import pytest
+
 SERVICE = Path(__file__).resolve().parents[1]
 
 
-def operator(home, trade, *, message=None, source_role="user", session=None):
+def operator(
+    home, trade, *, message=None, source_role="user", session=None, images=None,
+    metadata=None,
+):
     session = session or str(uuid4())
     base = home / ".codex/sessions/2026/11/03"
     base.mkdir(parents=True, exist_ok=True)
@@ -41,9 +46,13 @@ def operator(home, trade, *, message=None, source_role="user", session=None):
                             if source_role == "user"
                             else "output_text",
                             "text": content,
-                        }
+                        },
+                        *(images or ()),
                     ],
-                },
+                } | (
+                    {"internal_chat_message_metadata_passthrough": metadata}
+                    if metadata is not None else {}
+                ),
             }
         )
         + "\n",
@@ -1271,7 +1280,7 @@ def test_closed_manual_round_still_binds_next_day_display(tmp_path):
     _, reader, info, cutoff, _ = edition(home, NEXT)
     root = rooted(home)
     manifest = refresh_report(root, NEXT, RELEASE, cutoff + timedelta(minutes=5))
-    assert manifest["presentation"] == "kelly-table-v8"
+    assert manifest["presentation"] == "kelly-table-v9"
     snapshot = manifest["manual_snapshot"]
     assert len(snapshot["rounds"]) == 1
     assert snapshot["positions"] == snapshot["display_fills"] == []
@@ -1298,7 +1307,7 @@ def test_closed_manual_round_still_binds_next_day_display(tmp_path):
             rejected.append((candidate["presentation"], candidate["as_of"]))
     assert rejected == [
         (manifest["presentation"], manifest["as_of"]),
-        ("kelly-table-v8", manifest["as_of"]),
+        ("kelly-table-v9", manifest["as_of"]),
         ("kelly-table-v7", manifest["as_of"]),
         ("kelly-table-v5", manifest["as_of"]),
         (None, manifest["as_of"]),
@@ -1369,19 +1378,28 @@ def test_legacy_manual_display_survives_v8_refresh(tmp_path):
     }
     old_bytes = verified_display(root, info, manifest=legacy)
     assert "CN.EX2703" in old_bytes.decode() and "1 手</td>" in old_bytes.decode()
+    frozen_v8 = legacy | {
+        "presentation": "kelly-table-v8",
+        "display_sha256": (
+            "f4e6270fa74bbdc6090a32f8cc482c67ef2eb904c41c78d6bd2b42acb29f614e"
+        ),
+    }
+    v8_bytes = verified_display(root, info, manifest=frozen_v8)
     reader.write_bytes(old_bytes)
     manifest_path = private_json(path.parent / "paper-display.json", legacy)
 
     refreshed_at = legacy_at + timedelta(minutes=1)
     refreshed = refresh_report(root, D, RELEASE, refreshed_at)
-    assert refreshed["presentation"] == "kelly-table-v8"
+    assert refreshed["presentation"] == "kelly-table-v9"
     new_bytes = reader.read_bytes()
     assert verified_display(root, info, manifest=refreshed) == new_bytes
     assert verified_display(root, info, manifest=legacy) == old_bytes
     # There is already one marker in the frozen source, with no closing body tag.
     marker = b"<!-- paper-display: kelly-table-v8 -->"
     assert old_bytes.count(marker) == 1
-    assert new_bytes == old_bytes + marker
+    assert v8_bytes == old_bytes + marker
+    assert verified_display(root, info, manifest=frozen_v8) == v8_bytes
+    assert new_bytes.endswith(b"<!-- paper-display: kelly-table-v9 -->")
 
     inodes = reader.stat().st_ino, manifest_path.stat().st_ino
     repeated = refresh_report(root, D, RELEASE, refreshed_at + timedelta(minutes=1))
@@ -1403,7 +1421,7 @@ def test_unchanged_auto_display_survives_v8_refresh_after_manual_round(tmp_path)
     database.parent.mkdir(mode=0o700, parents=True)
     observed = cutoff.isoformat()
     position = {
-        "code": "US.ABC",
+        "code": "US.EXSTK",
         "market": "US",
         "product": "stock",
         "currency": "USD",
@@ -1416,11 +1434,11 @@ def test_unchanged_auto_display_survives_v8_refresh_after_manual_round(tmp_path)
     with transaction(database) as store:
         store.execute(
             "INSERT INTO position_history VALUES (?, ?, ?)",
-            ("US.ABC", observed, json.dumps(position)),
+            ("US.EXSTK", observed, json.dumps(position)),
         )
     _, reader, info, _, html = edition(home, NEXT, cutoff=cutoff)
     original = html.encode()
-    assert "<td>ABC</td><td>7 股</td>" in html
+    assert "<td>EXSTK</td><td>7 股</td>" in html
 
     auto_at = cutoff + timedelta(minutes=1)
     auto = refresh_report(root, NEXT, RELEASE, auto_at)
@@ -1433,7 +1451,7 @@ def test_unchanged_auto_display_survives_v8_refresh_after_manual_round(tmp_path)
     record(home, trade(action="close_all", quantity=None), now=D + "T19:10:00+08:00")
     manual_at = cutoff + timedelta(minutes=11)
     manual = refresh_report(root, NEXT, RELEASE, manual_at)
-    assert manual["presentation"] == "kelly-table-v8"
+    assert manual["presentation"] == "kelly-table-v9"
     snapshot = manual["manual_snapshot"]
     assert len(snapshot["rounds"]) == 1
     assert snapshot["positions"] == snapshot["display_fills"] == []
@@ -1441,7 +1459,7 @@ def test_unchanged_auto_display_survives_v8_refresh_after_manual_round(tmp_path)
     assert verified_display(root, info, manifest=manual) == new_bytes
     assert verified_display(root, info, manifest=auto) == original
     head, tail = original.rsplit(b"</body>", 1)
-    assert new_bytes == head + b"<!-- paper-display: kelly-table-v8 --></body>" + tail
+    assert new_bytes == head + b"<!-- paper-display: kelly-table-v9 --></body>" + tail
 
     (root / "manual-paper/trades.sqlite3").write_bytes(b"corrupt")
     assert verified_display(root, info, manifest=auto) == original
@@ -1535,3 +1553,244 @@ def test_preseal_render_rejects_draft_in_selection_evidence(tmp_path):
     private_json(selected, draft)
     draft_html = render_daily(home, path, home / "draft.html")
     assert '<table class="kelly-stats">' not in draft_html
+
+
+def settled(symbol="EXPERPUSDT", **facts):
+    return {
+        "action": "closed_round",
+        "environment": "SIMULATE",
+        "symbol": symbol,
+        "trade_day": D,
+        "group": GROUP,
+        "discipline": "v1",
+        **facts,
+    }
+
+
+def test_universal_fills_keep_units_and_fractional_balances_across_days(tmp_path):
+    home = tmp_path / "home"
+    for symbol, product, market, currency, quantity, unit in (
+        ("EXSTK", "stock", "US", None, 10, "股"),
+        ("EXETF", "etf", "HK", None, 2, "份"),
+        ("EX-PERP", "perpetual", "EX_VENUE", "USDT", "0.500", "枚"),
+        ("EXCOINUSDC", "crypto", "CRYPTO", "USDC", "0.051", "枚"),
+        ("EXOPT2612C100", "option", "GLOBAL", "EUR", 3, "张"),
+    ):
+        fill = trade(
+            symbol=symbol, product=product, market=market, quantity=quantity,
+            unit=unit, price="33.25",
+        )
+        del fill["contract"]
+        if currency:
+            fill["currency"] = currency
+        record(home, fill, now=D + "T08:40:00+08:00")
+    perp = trade(
+        contract="EX-PERP", product="perpetual", market="EX_VENUE",
+        currency="USDT", unit="枚",
+    )
+    record(home, perp | {"action": "close", "quantity": "0.20"},
+           now=D + "T09:00:00+08:00")
+    rows = {row["code"]: row for row in status(home, NEXT)["positions"]}
+    assert rows["EX_VENUE.EX-PERP"]["quantity"] == "0.3"
+    assert rows["US.EXSTK"]["quantity"] == 10
+    assert rows["US.EXSTK"]["currency"] == "USD"
+    _, _, _, _, html = edition(home, NEXT)
+    for display in (
+        "0.3 枚", "33.25 USDT", "33.25 USDC", "10 股", "2 份", "3 张",
+        "永续合约", "期权",
+    ):
+        assert display in html
+    record(
+        home, perp | {"action": "add", "quantity": "0.00000000000000000001"},
+        now=NEXT + "T08:50:00+08:00",
+    )
+    positions = {row["code"]: row for row in status(home, NEXT)["positions"]}
+    assert positions["EX_VENUE.EX-PERP"]["quantity"] == "0.30000000000000000001"
+    close = perp | {"action": "close_all", "quantity": "0.30000000000000000001"}
+    del close["unit"]
+    record(home, close, now=NEXT + "T09:00:00+08:00")
+    assert len(status(home, NEXT)["positions"]) == 4
+
+
+def test_closed_rounds_feed_kelly_and_verified_daily_html(tmp_path):
+    from trend_v3.paper_report import refresh_report, verified_display
+
+    home = tmp_path / "home"
+    path, reader, info, _, _ = edition(home, D)
+    at = D + "T09:10:00+08:00"
+    winner = settled(return_rate="0.10", product="perpetual")
+    receipt = record(home, winner, now=at)
+    assert record(home, winner, now=at) == receipt
+    conflict = cli(
+        home, "record", body=operator(home, winner | {"return_rate": "0.20"}), now=at,
+    )
+    assert conflict.returncode == 1
+    assert record(home, winner | {"distinct_fill": True}, now=at) != receipt
+    record(home, settled("EXSTK", market="US", net_pnl="-5", return_base="100"),
+           now=at)
+    money = record(home, settled("EXCOINUSDC", realized_pnl="20", currency="USDC"),
+                   now=at)
+    record(home, settled("EXETF", outcome="loss"), now=at)
+    journal = status(home)
+    assert journal["positions"] == []
+    assert len(journal["rounds"]) == 5
+    assert all(row["remaining"] == 0 for row in journal["rounds"])
+    assert paper_statistics(home, path, at)["metrics"][GROUP] == (
+        5, 3, "60.00%", "5.00%", "2", "0.5",
+    )
+    result = record(home, {
+        "action": "result", "round_id": money["round_id"], "return_base": "100",
+    }, now=at)
+    assert result["round_id"] == money["round_id"]
+    assert paper_statistics(home, path, at)["metrics"][GROUP] == (
+        5, 4, "60.00%", "8.75%", "2.66667", "0.65625",
+    )
+    corrected = record(home, {
+        "action": "correct", "target_event": money["event_id"],
+        "changes": {"fees": "1", "pnl_basis": "gross"},
+    }, now=at)
+    root = rooted(home)
+    manifest = refresh_report(root, D, RELEASE, datetime.fromisoformat(at))
+    assert manifest["presentation"] == "kelly-table-v9"
+    assert result["event_id"] in manifest["manual_events"]
+    assert corrected["event_id"] in manifest["manual_events"]
+    assert verified_display(root, info) == reader.read_bytes()
+    html = render_daily(home, path, home / "universal.html", verified=True)
+    kelly = html.split('<section id="kelly"', 1)[1]
+    assert "模拟单明细" in kelly and "手工模拟 · 纪律 v1" in kelly
+    assert "EXCOINUSDC" in kelly and "+20.00 USDC" in kelly
+    assert "收益率 20.00%" in kelly
+    assert "已结盈亏 +20.00 USDC" in html
+
+
+@pytest.mark.parametrize(("overrides", "error"), [
+    ({"environment": "LIVE"}, "SIMULATE"),
+    ({"group": "  "}, "group"),
+    ({"discipline": None}, "discipline"),
+    ({"symbol": "EX<script>"}, "symbol"),
+    ({"currency": "US$"}, "currency"),
+    ({"quantity": "NaN"}, "quantity"),
+    ({"pnl": "-10", "currency": "USDT"}, "outcome conflicts"),
+    ({"pnl": "10", "currency": "USDT", "return_rate": "0.2", "return_base": "100"},
+     "rate conflicts"),
+    ({"pnl": "10"}, "currency"),
+    ({"fees": "-1"}, "fees"),
+])
+def test_closed_round_rejects_invalid_facts(tmp_path, overrides, error):
+    home = tmp_path / "home"
+    body = operator(home, settled(outcome="win") | overrides)
+    rejected = cli(home, "record", body=body)
+    assert rejected.returncode == 1 and error in rejected.stderr
+    assert status(home)["rounds"] == []
+
+
+def test_settlement_requires_attribution_from_opening_or_result(tmp_path):
+    home = tmp_path / "home"
+    opened = record(home, trade(group=GROUP), now=D + "T08:40:00+08:00")
+    close = trade(action="close_all", quantity=None)
+    closed_with_result = cli(home, "record", body=operator(home, close | {
+        "outcome": "win",
+    }), now=D + "T09:00:00+08:00")
+    assert closed_with_result.returncode == 1
+    assert "discipline" in closed_with_result.stderr
+    assert status(home)["positions"][0]["quantity"] == 1
+    record(home, close, now=D + "T09:00:00+08:00")
+    result = {"action": "result", "round_id": opened["round_id"], "outcome": "win"}
+    missing = cli(
+        home, "record", body=operator(home, result), now=D + "T09:01:00+08:00",
+    )
+    assert missing.returncode == 1 and "discipline" in missing.stderr
+    record(home, result | {"discipline": "v1"}, now=D + "T09:02:00+08:00")
+    assert status(home)["rounds"][0]["discipline"] == "v1"
+
+
+def test_batch_is_atomic_and_binds_the_entire_original_message(tmp_path):
+    home = tmp_path / "home"
+    items = [
+        settled(symbol, currency=currency, pnl="5", product="perpetual")
+        for symbol, currency in (
+            ("EXPERP1USDT", "USDT"), ("EXCOIN2USDC", "USDC"), ("EXPERP3USDT", "USDT"),
+        )
+    ]
+    body = operator(home, {"action": "batch", "items": items})
+    invalid = body | {"items": [items[0], items[1] | {"pnl": "-5", "outcome": "win"}]}
+    at = D + "T09:20:00+08:00"
+    error = cli(home, "record", body=invalid, now=at)
+    assert error.returncode == 1 and "outcome conflicts" in error.stderr
+    assert status(home)["rounds"] == []
+    receipts = answer(cli(home, "record", body=body, now=at))["items"]
+    assert len({row["event_id"] for row in receipts}) == 3
+    assert answer(cli(home, "record", body=body, now=at)) == {"items": receipts}
+    for changed in (
+        [], items[:-1], [*items, settled("EXETF", outcome="win")],
+        [items[0] | {"pnl": "10"}, *items[1:]],
+    ):
+        error = cli(home, "record", body=body | {"items": changed}, now=at)
+        assert error.returncode == 1 and "already recorded" in error.stderr
+    assert len(status(home)["rounds"]) == 3
+
+
+def test_manual_source_accepts_user_text_with_user_images_only(tmp_path):
+    home = tmp_path / "home"
+    images = [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]
+    text = "  请登记这笔示例模拟成交。\n"
+    user = {"provenance": {"type": "user"}}
+    kinds = ["user.text", "user.image"]
+    at = D + "T08:40:00+08:00"
+    for role, message, entries in (
+        ("assistant", text, [user, user]),
+        ("system", text, [user, user]),
+        ("user", "<hc from=fixture>示例</hc>", [user, user]),
+        ("user", text, [user, {"provenance": {"type": "tool"}}]),
+        ("user", text, [user]),
+    ):
+        attempt = operator(
+            home, trade(), message=message, source_role=role, images=images,
+            metadata={"content_item_kinds": kinds, "content_item_metadata": entries},
+        )
+        error = cli(home, "record", body=attempt, now=at)
+        assert error.returncode == 1
+        assert "operator message is unverified" in error.stderr
+    saved = record(
+        home, trade(), now=at, message=text, images=images,
+        metadata={"content_item_kinds": kinds, "content_item_metadata": [user, user]},
+    )
+    assert status(home)["event_ids"] == [saved["event_id"]]
+
+
+def test_closed_stock_round_does_not_duplicate_automatic_holding(tmp_path):
+    from trend_v3.paper_store import transaction
+
+    home = tmp_path / "home"
+    path, _, _, _, _ = edition(home, D)
+    at = D + "T09:25:00+08:00"
+    database = rooted(home) / "reports/_evidence/.paper-entry/state.sqlite3"
+    database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    position = {
+        "code": "SH.EXSTK",
+        "market": "CN",
+        "product": "stock",
+        "currency": "CNY",
+        "quantity": "10",
+        "average_entry": "5",
+        "attribution_verified": True,
+        "as_of": at,
+    }
+    with transaction(database) as store:
+        store.execute(
+            "INSERT INTO position_history VALUES (?, ?, ?)",
+            (position["code"], at, json.dumps(position)),
+        )
+    receipt = record(
+        home,
+        settled("EXSTK", market="CN", product="stock", direction="long", outcome="win"),
+        now=at,
+    )
+    stats = paper_statistics(home, path, at)
+    assert stats["manual_samples"] == 0
+    assert stats["manual_snapshot"]["rounds"][0]["overlap_pending"]
+    record(home, {
+        "action": "correct", "target_event": receipt["event_id"],
+        "changes": {"overlap_pending": False},
+    }, now=at)
+    assert paper_statistics(home, path, at)["manual_samples"] == 1
