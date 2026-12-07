@@ -108,18 +108,14 @@ def class_version_key(row, page):
     return ["page", page]
 
 
-def applicable_class(board, row, report_day, observed):
-    """Use the original-day verified calendar for this row's proven market.
-
-    Page clocks, green dots and newer child quotes cannot supply a parent day.
-    Observation-only legacy payloads remain readable but authorize no actions.
-    """
-    market = row.get("market")
+def verified_market_target(board, market, report_day, observed):
     scope = board.get("applicability")
     if not board_text(market) or not isinstance(scope, dict):
-        return False
+        return None
     try:
         target = scope.get("targets", {}).get(market)
+        if target is None:
+            return None
         proof = scope.get("target_evidence", {}).get(market)
         validate_targets(report_day, {
             "targets": {market: target}, "target_evidence": {market: proof},
@@ -127,10 +123,20 @@ def applicable_class(board, row, report_day, observed):
         if isinstance(proof, dict) and "observed_at" in proof:
             at = instant(proof["observed_at"])
             if at is None or at > observed:
-                return False
-        return target is not None and valid_date(row.get("row_date")) == target
+                return None
+        return target
     except (AttributeError, TypeError, ValueError):
-        return False
+        return None
+
+
+def applicable_class(board, row, report_day, observed):
+    """Use the original-day verified calendar for this row's proven market.
+
+    Page clocks, green dots and newer child quotes cannot supply a parent day.
+    Observation-only legacy payloads remain readable but authorize no actions.
+    """
+    target = verified_market_target(board, row.get("market"), report_day, observed)
+    return target is not None and valid_date(row.get("row_date")) == target
 
 
 def drilldown_candidate(state, row, updated, key, row_date, *, applicable, update):
@@ -936,10 +942,19 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             update=update_status(row.get("indicator"), today),
         ):
             return "pending_candidates"
-    current_publishable = publishable_board_classes(
+    prior_publishable = set(state.get("publishable_classes") or ())
+    current_publishable = set(publishable_board_classes(
         board, baseline["rows"], args.day, updated, observed,
+    ))
+    # A revocation requires verified calendar evidence for the affected market.
+    revoked = any(
+        row["name"] in prior_publishable and row["name"] not in current_publishable
+        and verified_market_target(
+            board, row.get("market"), args.day, observed,
+        ) is not None
+        for row in baseline["rows"]
     )
-    if set(current_publishable) - set(state.get("publishable_classes") or ()):
+    if current_publishable - prior_publishable or revoked:
         return "publishable_classes_changed"
     return None
 

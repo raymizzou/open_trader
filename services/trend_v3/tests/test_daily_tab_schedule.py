@@ -909,6 +909,89 @@ def test_hourly_visual_probe_requires_full_scan_on_new_publishable_calendar(host
     assert settled["scan_required"] is False
 
 
+def test_hourly_visual_probe_requires_full_scan_on_verified_publishable_revocation(
+    host,
+):
+    page = "2026-12-01T15:30+08:00"
+    board_date = "2026-12-01"
+    rows = [
+        group("A", strength=55, market="us_equity", data_date=board_date),
+        group("B", strength=55, market="hk_equity", data_date=board_date),
+    ]
+    targets = {"us_equity": board_date, "hk_equity": board_date}
+    calendars = {
+        market: {
+            "state": "verified", "kind": "equity", "report_date": "2026-12-02",
+            "basis_date": board_date, "covered_through": board_date,
+            "sessions": [board_date], "source": f"fixture/{market}-calendar",
+        }
+        for market in targets
+    }
+    host.tick("2026-12-01T16:00:00")
+    baseline = board("2026-12-01T16:01:00", page, rows) | {
+        "applicability": {"targets": targets, "target_evidence": calendars},
+    }
+    first = host.skill("board", baseline)
+    assert first["publishable_classes"] == ["A", "B"]
+    assert first["candidates"] == []
+
+    corrected_us = calendars["us_equity"] | {"sessions": ["2026-11-30"]}
+    corrected_targets = targets | {"us_equity": "2026-11-30"}
+    hk_only = {
+        "targets": {"hk_equity": board_date},
+        "target_evidence": {"hk_equity": calendars["hk_equity"]},
+    }
+    invalid_corrections = [
+        corrected_us | {"state": "unverified"},
+        corrected_us | {"sessions": "2026-11-30"},
+        corrected_us | {"observed_at": "2026-12-01T20:05:00+08:00"},
+    ]
+    negative_scopes = [
+        None,
+        *(
+            {
+                "targets": corrected_targets,
+                "target_evidence": calendars | {"us_equity": proof},
+            }
+            for proof in invalid_corrections
+        ),
+        hk_only,
+    ]
+    for hour, scope in enumerate(negative_scopes, 17):
+        host.tick(f"2026-12-01T{hour}:00:00")
+        head = board(f"2026-12-01T{hour}:01:00", page, rows[:1], complete=False)
+        del head["applicability"]
+        if scope is not None:
+            head["applicability"] = scope
+        result = host.skill("probe", head)
+        assert result["status"] == "unchanged"
+        assert result["scan_required"] is False
+
+    corrected_scope = {
+        "targets": corrected_targets,
+        "target_evidence": calendars | {"us_equity": corrected_us},
+    }
+    host.tick("2026-12-01T22:00:00")
+    head = board("2026-12-01T22:01:00", page, rows[:1], complete=False) | {
+        "applicability": corrected_scope,
+    }
+    assert host.skill("probe", head) == {
+        "status": "scan_required", "scan_required": True,
+        "reason": "publishable_classes_changed",
+        "candidates": [], "publishable_classes": [],
+    }
+    rescanned = host.skill("board", board("2026-12-01T22:02:00", page, rows) | {
+        "applicability": corrected_scope,
+    })
+    assert rescanned["publishable_classes"] == ["B"]
+    assert rescanned["candidates"] == []
+
+    host.tick("2026-12-01T23:00:00")
+    settled = host.skill("probe", head | {"observed_at": "2026-12-01T23:01:00+08:00"})
+    assert settled["status"] == "unchanged"
+    assert settled["scan_required"] is False
+
+
 def test_hourly_visual_probe_preserves_unfinished_candidate_across_retry(host):
     host.tick("2026-12-01T16:00:00")
     baseline = board(
