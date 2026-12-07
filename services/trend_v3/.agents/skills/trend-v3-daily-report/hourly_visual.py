@@ -197,31 +197,51 @@ def confirmed_ineligible_candidate(
     )
 
 
-def publishable_board_classes(board, raw_rows, report_day, updated, observed):
+def publishable_fact_signature(row, current):
+    strength = format(Decimal(strength_value(row["strength"])).normalize(), "f")
+    return [
+        strength,
+        valid_date(row.get("row_date")),
+        row.get("market"),
+        class_version_key(row, current),
+    ]
+
+
+def publishable_board_facts(board, raw_rows, report_day, current, updated, observed):
     # Publication of independently verified parent facts does not need a second
     # page version, complete members, or a fully read board. Formal projection
     # still validates each field's source and applicable calendar separately.
     today = updated.date() == observed.date()
     raw_rows = raw_rows if isinstance(raw_rows, list) else []
     names = [row.get("name") for row in raw_rows if isinstance(row, dict)]
-    return [
-        row["name"] for row in raw_rows if isinstance(row, dict)
+    return {
+        row["name"]: publishable_fact_signature(row, current)
+        for row in raw_rows if isinstance(row, dict)
         and board_text(row.get("name")) and names.count(row["name"]) == 1
         and board_text(row.get("source"))
         and strength_value(row.get("strength")) is not None
         and update_status(row.get("indicator"), today) == "updated"
         and applicable_class(board, row, report_day, observed)
         and row["row_date"] <= updated.date().isoformat()
-    ]
+    }
 
 
-def merge_publishable_classes(
-    prior, board, raw_rows, publishable, report_day, updated, observed,
+def read_publishable_facts(by_page, current):
+    facts = by_page.get(current, {})
+    if isinstance(facts, list):
+        # Legacy entries establish the names. The next verified read supplies
+        # their row facts.
+        return {name: [] for name in facts if board_text(name)}
+    return facts
+
+
+def merge_publishable_facts(
+    prior, board, raw_rows, current_facts, report_day, updated, observed,
 ):
-    current_set = set(publishable)
-    kept = set(prior) | current_set
+    kept = dict(prior)
+    kept.update(current_facts)
     if not isinstance(raw_rows, list):
-        return sorted(kept)
+        return kept
     rows = [
         row for row in raw_rows
         if isinstance(row, dict) and board_text(row.get("name"))
@@ -229,11 +249,11 @@ def merge_publishable_classes(
     names = [row["name"] for row in rows]
     for row in rows:
         name = row["name"]
-        if name not in kept or name in current_set or names.count(name) != 1:
+        if name not in kept or name in current_facts or names.count(name) != 1:
             continue
         if has_verified_date_conflict(board, row, report_day, updated, observed):
-            kept.discard(name)
-    return sorted(kept)
+            kept.pop(name, None)
+    return kept
 
 
 def read_probe_scope(state, args):
@@ -290,16 +310,16 @@ def board_observation(state, args, board, observed):
     if not settled_header:
         record_unsettled_header(scope, observed)
     by_page = scope["publishable_by_page"]
-    prior_publishable = by_page.get(current, ())
+    prior_publishable = read_publishable_facts(by_page, current)
     raw_rows = board.get("rows")
-    publishable = publishable_board_classes(
-        board, raw_rows, args.day, updated, observed,
+    publishable_facts = publishable_board_facts(
+        board, raw_rows, args.day, current, updated, observed,
     )
-    empty["publishable_classes"] = publishable
+    empty["publishable_classes"] = list(publishable_facts)
     rows = full_board_rows(board)
     if not rows:
-        merged = merge_publishable_classes(
-            prior_publishable, board, raw_rows, publishable,
+        merged = merge_publishable_facts(
+            prior_publishable, board, raw_rows, publishable_facts,
             args.day, updated, observed,
         )
         by_page[current] = merged
@@ -357,8 +377,12 @@ def board_observation(state, args, board, observed):
     }
     pending.update(candidates)
     scope["pending_candidates"] = pending
-    merged = merge_publishable_classes(
-        set(prior_publishable).intersection(rows_by_name), board, rows, publishable,
+    prior_present = {
+        name: signature for name, signature in prior_publishable.items()
+        if name in rows_by_name
+    }
+    merged = merge_publishable_facts(
+        prior_present, board, rows, publishable_facts,
         args.day, updated, observed,
     )
     scope["publishable_by_page"] = prune_page_map(by_page, updated) | {current: merged}
@@ -1065,16 +1089,17 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             update=update_status(row.get("indicator"), today),
         ):
             return "pending_candidates"
-    prior_publishable = set(scope["publishable_by_page"].get(current, ()))
-    current_publishable = set(publishable_board_classes(
-        board, baseline["rows"], args.day, updated, observed,
-    ))
+    prior_facts = read_publishable_facts(scope["publishable_by_page"], current)
+    current_facts = publishable_board_facts(
+        board, baseline["rows"], args.day, current, updated, observed,
+    )
+    changed = any(prior_facts.get(name) != sig for name, sig in current_facts.items())
     revoked = any(
-        row["name"] in prior_publishable and row["name"] not in current_publishable
+        row["name"] in prior_facts and row["name"] not in current_facts
         and has_verified_date_conflict(board, row, args.day, updated, observed)
         for row in baseline["rows"]
     )
-    if current_publishable - prior_publishable or revoked:
+    if changed or revoked:
         return "publishable_classes_changed"
     return None
 

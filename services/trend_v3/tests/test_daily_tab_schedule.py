@@ -1531,6 +1531,60 @@ def test_hourly_visual_probe_matches_equivalent_slot_timestamp_spellings(
     assert duplicate["status"] == "board_already_observed"
 
 
+@pytest.mark.parametrize("facts", ["changed", "identical"])
+def test_hourly_visual_probe_requires_scan_when_changed_row_gains_calendar(host, facts):
+    page = "2026-12-01T17:30+08:00"
+    original = group("A", strength=79, data_date="2026-11-30", market="us_equity")
+    old_calendar = us_equity_applicability("2026-11-30")
+    host.tick("2026-12-01T18:00:00")
+    first = board("2026-12-01T18:01:00", page, [original]) | {
+        "applicability": old_calendar,
+    }
+    assert host.skill("board", first)["publishable_classes"] == ["A"]
+
+    if facts == "changed":
+        current = original | {"strength": 82, "row_date": "2026-12-01"}
+        calendar = us_equity_applicability("2026-12-01")
+    else:
+        current = original | {"strength": "79.00", "source": "fixture/unchanged-board"}
+        calendar = old_calendar
+    host.tick("2026-12-01T19:00:00")
+    unproven = board("2026-12-01T19:01:00", page, [current])
+    del unproven["applicability"]
+    second = host.skill("board", unproven)
+    assert second["publishable_classes"] == second["candidates"] == []
+
+    host.tick("2026-12-01T20:00:00")
+    fresh = current | {"source": "fixture/probe-screen"}
+    head = board("2026-12-01T20:01:00", page, [fresh]) | {
+        "applicability": calendar,
+    }
+    result = host.skill("probe", head)
+    if facts == "identical":
+        assert result["status"] == "unchanged"
+        assert result["scan_required"] is False
+        return
+
+    assert result == {
+        "status": "scan_required", "scan_required": True,
+        "reason": "publishable_classes_changed",
+        "candidates": [], "publishable_classes": [],
+    }
+    reread = board("2026-12-01T20:02:00", page, [current]) | {
+        "applicability": calendar,
+    }
+    assert host.skill("board", reread)["publishable_classes"] == ["A"]
+
+    host.tick("2026-12-01T21:00:00")
+    next_head = head | {
+        "observed_at": "2026-12-01T21:01:00+08:00",
+        "rows": [current | {"source": "fixture/next-probe-screen"}],
+    }
+    settled = host.skill("probe", next_head)
+    assert settled["status"] == "unchanged"
+    assert settled["scan_required"] is False
+
+
 @pytest.mark.parametrize("change", [
     "no_baseline", "timestamp_advanced", "flashing_page",
     "flashing_row_same_timestamp", "row_strength_changed_same_timestamp",
