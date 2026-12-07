@@ -37,7 +37,7 @@ TRANSCRIPT_SIZE_ERROR = "native session transcript exceeds the supported size"
 TRANSCRIPT_LINE_SIZE_ERROR = "native session transcript line exceeds the supported size"
 
 
-def strict_json(value):
+def strict_json(value, *, parse_float=None):
     def object_pairs(pairs):
         result = {}
         for key, item in pairs:
@@ -50,7 +50,8 @@ def strict_json(value):
         raise ValueError("nonfinite number in paper input")
 
     return json.loads(
-        value, object_pairs_hook=object_pairs, parse_constant=invalid_number
+        value, object_pairs_hook=object_pairs, parse_constant=invalid_number,
+        parse_float=parse_float,
     )
 
 
@@ -364,6 +365,33 @@ def message_text(item, role):
     if not isinstance(part, dict) or part.get("type") != expected:
         return None
     content = part.get("text")
+    return content if isinstance(content, str) else None
+
+
+def operator_message_text(item):
+    if not visible_message(item, "user"):
+        return None
+    parts = item.get("content")
+    kinds_by_type = {"input_text": "user.text", "input_image": "user.image"}
+    if not isinstance(parts, list) or any(
+        not isinstance(part, dict)
+        or part.get("type") not in ("input_text", "input_image")
+        for part in parts
+    ):
+        return None
+    kinds = [kinds_by_type[part["type"]] for part in parts]
+    if kinds.count("user.text") != 1:
+        return None
+    if "user.image" in kinds or "internal_chat_message_metadata_passthrough" in item:
+        meta = item.get("internal_chat_message_metadata_passthrough")
+        if (
+            not isinstance(meta, dict)
+            or meta.get("content_item_kinds") != kinds
+            or meta.get("content_item_metadata")
+            != [{"provenance": {"type": "user"}}] * len(kinds)
+        ):
+            return None
+    content = parts[kinds.index("user.text")].get("text")
     return content if isinstance(content, str) else None
 
 
