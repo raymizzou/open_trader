@@ -896,7 +896,7 @@ def _spot_balance(account: dict[str, Any], base_asset: str) -> tuple[Decimal, De
 def _require_flat(
     client: BinanceDemoClient,
     rules: SymbolRules,
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any], Decimal] | None:
     base, prefix = _market_endpoint(client, rules.market)
     if rules.market == "futures" and _futures_position(client, rules.symbol) != 0:
         raise PreconditionError("The futures position must be flat before entry")
@@ -916,14 +916,39 @@ def _require_flat(
     free, locked = _spot_balance(account, rules.base_asset)
     if locked > 0 or free >= rules.step_size:
         raise PreconditionError("The spot base balance must be flat before entry")
-    return account
+    return account, free
 
 
-def _spot_taker_fee(account: dict[str, Any]) -> Decimal:
-    rates = account.get("commissionRates", {})
-    if not isinstance(rates, dict):
-        raise OrderSizingError("Could not verify the spot commission rates")
-    return _finite_decimal(rates.get("taker", _DEFAULT_SPOT_TAKER_FEE))
+def _spot_buy_fee_rate(account: dict[str, Any]) -> Decimal:
+    if "commissionRates" in account:
+        rates = account["commissionRates"]
+        if not isinstance(rates, dict) or "taker" not in rates:
+            raise OrderSizingError(
+                "Spot commissionRates requires a verifiable taker rate"
+            )
+        taker = _finite_decimal(rates["taker"])
+        buyer = _finite_decimal(rates.get("buyer", 0))
+        if not (0 <= taker < 1 and 0 <= buyer < 1):
+            raise OrderSizingError("Spot taker and buyer fee rates must be in [0, 1)")
+        rate = taker + buyer
+    elif "takerCommission" in account:
+        taker_bps = account["takerCommission"]
+        buyer_bps = account.get("buyerCommission", 0)
+        if any(type(value) is not int or value < 0 for value in (taker_bps, buyer_bps)):
+            raise OrderSizingError(
+                "Spot commission basis points must be non-negative integers"
+            )
+        rate = Decimal(taker_bps + buyer_bps) / Decimal("10000")
+    else:
+        raise OrderSizingError(
+            "Spot account response lacks verifiable commission rates "
+            "for exit-safe sizing"
+        )
+    if rate >= 1:
+        raise OrderSizingError(
+            "Combined spot taker and buyer fee rate must be less than 1"
+        )
+    return rate
 
 
 @dataclass(frozen=True)
@@ -947,6 +972,9 @@ class _Order:
             "status": self.status,
             "executed_qty": format_decimal(self.executed_qty),
         }
+
+
+_UNKNOWN_EXECUTION_CODES = frozenset({-1006, -1007})
 
 
 _TERMINAL_ORDER_STATUSES = {
@@ -1217,6 +1245,18 @@ def _refresh_remaining(
     return free != 0 or locked != 0
 
 
+def _record_unknown_entry(
+    client: BinanceDemoClient,
+    rules: SymbolRules,
+    leg: dict[str, Any],
+    error: BinanceProbeError,
+) -> None:
+    warning = f"Entry exposure remains unverified: {error}"
+    leg.update(status="ENTRY_UNKNOWN_EXPOSURE", exposure_warning=warning)
+    if _refresh_remaining(client, rules, leg) is not False:
+        leg["close_warning"] = warning
+
+
 def _enter_roundtrip(
     client: BinanceDemoClient,
     rules: SymbolRules,
@@ -1232,21 +1272,25 @@ def _enter_roundtrip(
         try:
             response, _ = client.signed_request("POST", base, path, params)
         except BinanceApiError as error:
-            if 400 <= error.status < 500 and error.status not in {408, 429}:
+            if (
+                400 <= error.status < 500
+                and error.status not in {408, 429}
+                and error.code not in _UNKNOWN_EXECUTION_CODES
+            ):
                 leg.update(status="ENTRY_REJECTED", error=str(error))
                 return None
             raise
         entry = lookup.observe(response) or _poll_order(
             client, base, path, lookup, polling
         )
+    except ProbeSecurityError as error:
+        _record_unknown_entry(client, rules, leg, error)
+        return None
     except (BinanceApiError, BinanceTransportError):
         try:
             entry = _poll_order(client, base, path, lookup, polling, reconcile=True)
         except BinanceProbeError as error:
-            warning = f"Entry exposure remains unverified: {error}"
-            leg.update(status="ENTRY_UNKNOWN_EXPOSURE", exposure_warning=warning)
-            if _refresh_remaining(client, rules, leg) is not False:
-                leg["close_warning"] = warning
+            _record_unknown_entry(client, rules, leg, error)
             return None
 
     leg["entry"] = entry.evidence()
@@ -1295,16 +1339,25 @@ def _roundtrip_leg(
         leg.update(status="CLOSED_FLAT_EVIDENCE_INCOMPLETE", evidence_warning=warning)
         return leg
     if futures:
-        for kind, key in (
-            ("COMMISSION", "commission_income"),
-            ("FUNDING_FEE", "funding_fee_income"),
-        ):
-            leg[key], _ = client.signed_request(
-                "GET",
-                base,
-                "/fapi/v1/income",
-                {"symbol": rules.symbol, "incomeType": kind},
+        try:
+            for kind, key in (
+                ("COMMISSION", "commission_income"),
+                ("FUNDING_FEE", "funding_fee_income"),
+            ):
+                leg[key], _ = client.signed_request(
+                    "GET",
+                    base,
+                    "/fapi/v1/income",
+                    {"symbol": rules.symbol, "incomeType": kind},
+                )
+        except (BinanceApiError, BinanceTransportError) as error:
+            leg.update(
+                income_evidence_complete=False,
+                status="CLOSED_FLAT_EVIDENCE_INCOMPLETE",
+                evidence_warning=str(error),
             )
+            return leg
+        leg["income_evidence_complete"] = True
     return leg
 
 
@@ -1337,16 +1390,26 @@ def run_roundtrip_probe(
         market = leg_mode.split("-")[0]
         try:
             rules, sizing = _market_sizing(client, symbol, market, max_notional)
-            spot_account = _require_flat(client, rules)
-            if spot_account is None:
+            spot_state = _require_flat(client, rules)
+            if spot_state is None:
                 _ensure_futures_setup(client, symbol)
             else:
+                spot_account, initial_free = spot_state
+                fee_rate = _spot_buy_fee_rate(spot_account)
                 sizing = compute_spot_roundtrip_quantity(
                     rules,
                     sizing.reference_price,
                     max_notional,
-                    fee_rate=_spot_taker_fee(spot_account),
+                    fee_rate=fee_rate,
                 )
+                step = Fraction(rules.step_size)
+                net_bought = Fraction(sizing.quantity) * (1 - Fraction(fee_rate))
+                sellable = math.floor(net_bought / step) * step
+                if Fraction(initial_free) + net_bought - sellable >= step:
+                    raise PreconditionError(
+                        "Existing spot dust plus projected round-trip remainder "
+                        "reaches step_size; clear dust before running again"
+                    )
         except (
             PreconditionError,
             OrderSizingError,

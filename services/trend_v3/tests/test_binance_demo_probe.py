@@ -641,9 +641,15 @@ class RoundtripExchange:
         if path == "/api/v3/account":
             self.balance_reads.append(self.base_free)
             return 200, {
+                "commissionRates": {
+                    "maker": "0.001",
+                    "taker": "0.001",
+                    "buyer": "0",
+                    "seller": "0",
+                },
                 "balances": [
                     {"asset": "BTC", "free": str(self.base_free), "locked": "0"}
-                ]
+                ],
             }
         if path.endswith("/order"):
             return self.order(method, market, params)
@@ -1129,17 +1135,48 @@ def test_spot_roundtrip_sizing_covers_base_fee_and_sell_minimum(capsys):
             )
 
     exchange = RoundtripExchange()
-    for taker, cap in (("0.01", "10.5"), ("invalid", "15")):
+    for commission_fields, cap, step, minimum, expected_message in (
+        ({"commissionRates": {"taker": "0.01"}}, "10.5", "0.1", "10", "exceeds cap"),
+        (
+            {"commissionRates": {"taker": "invalid"}},
+            "15",
+            "0.1",
+            "10",
+            "finite decimal",
+        ),
+        (
+            {"commissionRates": {"taker": "0", "buyer": "0.001"}},
+            "10.5",
+            "0.1",
+            "10",
+            "exceeds cap",
+        ),
+        ({}, "15", "0.1", "10", "lacks verifiable commission rates"),
+        # 800 sell steps. At 15 bps the buy needs 802 steps ($80.20).
+        # At 10 bps only 801 steps would be needed ($80.10), inside the cap.
+        (
+            {"takerCommission": 10, "buyerCommission": 5},
+            "80.15",
+            "0.01",
+            "80",
+            "exceeds cap",
+        ),
+    ):
 
         def bounded_market(method, host, path, params):
             assert method == "GET", "Unverifiable exit sizing must prevent the buy"
             if path.endswith("/exchangeInfo"):
+                info = exchange_info("spot")
+                filters = info["symbols"][0]["filters"]
+                filters[0].update(stepSize=step, minQty=step)
+                filters[-1]["minNotional"] = minimum
                 return 200, info
             if path.endswith("/ticker/price"):
                 return 200, {"price": "10"}
             status, payload = exchange.respond(method, host, path, params)
             if path == "/api/v3/account":
-                payload["commissionRates"] = {"taker": taker}
+                payload.pop("commissionRates")
+                payload.update(commission_fields)
             return status, payload
 
         transport = RecordingTransport(bounded_market)
@@ -1160,7 +1197,9 @@ def test_spot_roundtrip_sizing_covers_base_fee_and_sell_minimum(capsys):
             )
             == 2
         )
-        assert json.loads(capsys.readouterr().out)["error"] == "OrderSizingError"
+        result = json.loads(capsys.readouterr().out)
+        assert result["error"] == "OrderSizingError"
+        assert expected_message in result["message"]
         assert all(method == "GET" for method, *_ in transport.calls)
 
     transport = RecordingTransport(exchange.respond)
@@ -1277,3 +1316,171 @@ def test_roundtrip_all_preserves_completed_legs_on_later_failure_and_normalizes_
     assert third["error"] == "PreconditionError" and third["message"]
     assert len(exchange.placements) == 4
     assert all(market == "futures" for market, *_ in exchange.placements)
+
+
+@pytest.mark.parametrize(
+    ("phase", "fresh_position"),
+    [("poll", True), ("post", True), ("reconcile", False)],
+)
+def test_roundtrip_entry_redirect_during_poll_reports_unknown_exposure(
+    capsys,
+    phase,
+    fresh_position,
+):
+    outcome = "post-timeout-filled" if phase == "reconcile" else "redirect"
+    exchange = UncertainEntryExchange(outcome)
+
+    def respond(method, host, path, params):
+        if path == "/fapi/v1/order":
+            if phase == "post":
+                assert method == "POST"
+                exchange.respond(method, host, path, params)
+                raise probe.ProbeSecurityError(
+                    "HTTP redirects are not allowed for Demo"
+                )
+            if method == "GET":
+                assert params["origClientOrderId"] == exchange.entry_client_id
+                raise probe.ProbeSecurityError(
+                    "HTTP redirects are not allowed for Demo"
+                )
+        if path == "/fapi/v2/positionRisk" and exchange.position and not fresh_position:
+            raise probe.BinanceTransportError("Could not verify remaining position")
+        return exchange.respond(method, host, path, params)
+
+    transport = RecordingTransport(respond)
+    assert (
+        probe.main(
+            ["roundtrip", "--credentials-from-env", *CONFIRM],
+            transport=transport,
+            env=ENV,
+            sleep=lambda _: None,
+        )
+        == 1
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False and len(result["legs"]) == 1
+    leg = result["legs"][0]
+    assert leg["status"] == "ENTRY_UNKNOWN_EXPOSURE"
+    assert leg["entry"]["client_order_id"] == exchange.entry_client_id
+    if phase == "poll":
+        assert leg["entry"]["order_id"] == 101
+    assert "redirects" in leg["exposure_warning"] and leg["close_warning"]
+    assert leg["remaining_position_amt"] == ("0.002" if fresh_position else None)
+    assert exchange.placements == [("futures", "BUY", "0.002")]
+    assert (
+        sum(
+            method == "POST" and url.endswith("/fapi/v1/order")
+            for method, url, *_ in transport.calls
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("code", [-1006, -1007])
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_roundtrip_entry_unknown_error_codes_reconcile_without_replay(
+    capsys, code, confirmed
+):
+    exchange = UncertainEntryExchange("unknown-code")
+
+    def respond(method, host, path, params):
+        if path == "/fapi/v1/order":
+            if method == "POST" and params.get("reduceOnly") != "true":
+                exchange.respond(method, host, path, params)
+                return 400, {"code": code, "msg": "Execution status unknown"}
+            if (
+                method == "GET"
+                and params["origClientOrderId"] == exchange.entry_client_id
+            ):
+                if not confirmed:
+                    exchange.entry_polls.append(params["origClientOrderId"])
+                    return 400, {"code": -2013, "msg": "Order does not exist"}
+        return exchange.respond(method, host, path, params)
+
+    transport = RecordingTransport(respond)
+    assert probe.main(
+        ["roundtrip", "--mode", "futures-long", "--credentials-from-env", *CONFIRM],
+        transport=transport,
+        env=ENV,
+        sleep=lambda _: None,
+    ) == (0 if confirmed else 1)
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is confirmed and len(result["legs"]) == 1
+    leg = result["legs"][0]
+    assert leg["entry"]["client_order_id"] == exchange.entry_client_id
+    assert exchange.entry_polls == [exchange.entry_client_id] * (1 if confirmed else 10)
+    assert exchange.placements.count(("futures", "BUY", "0.002")) == 1
+    if confirmed:
+        assert leg["status"] == "CLOSED_FLAT" and exchange.position == 0
+        assert exchange.placements[-1] == ("futures", "SELL", "0.002")
+    else:
+        assert leg["status"] == "ENTRY_UNKNOWN_EXPOSURE"
+        assert leg["remaining_position_amt"] == "0.002"
+        assert leg["exposure_warning"] and leg["close_warning"]
+        assert len(exchange.placements) == 1
+
+
+def test_spot_roundtrip_consecutive_runs_block_before_dust_reaches_step_size(capsys):
+    exchange = RoundtripExchange(fee_in_base=True)
+    transport = RecordingTransport(exchange.respond)
+    args = ["roundtrip", "--mode", "spot-long", "--credentials-from-env", *CONFIRM]
+
+    assert probe.main(args, transport=transport, env=ENV, sleep=lambda _: None) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["legs"][0]["status"] == "CLOSED_FLAT"
+    assert first["legs"][0]["residual_dust"] == "0.00000994"
+    assert exchange.base_free == Decimal("0.00000994")
+    placements = exchange.placements.copy()
+    calls = len(transport.calls)
+
+    assert probe.main(args, transport=transport, env=ENV, sleep=lambda _: None) == 2
+    second = json.loads(capsys.readouterr().out)
+    assert second["ok"] is False and second["error"] == "PreconditionError"
+    assert "clear dust" in second["message"]
+    assert exchange.placements == placements
+    assert exchange.base_free == Decimal("0.00000994")
+    assert all(method == "GET" for method, *_ in transport.calls[calls:])
+
+
+def test_roundtrip_futures_income_failure_preserves_flat_state_and_prior_legs(capsys):
+    exchange = RoundtripExchange()
+
+    def respond(method, host, path, params):
+        if (
+            path == "/fapi/v1/income"
+            and len(exchange.placements) == 4
+            and params["incomeType"] == "FUNDING_FEE"
+        ):
+            return 429, {"code": -1003, "msg": "Too many requests"}
+        return exchange.respond(method, host, path, params)
+
+    transport = RecordingTransport(respond)
+    assert (
+        probe.main(
+            ["roundtrip", "--credentials-from-env", *CONFIRM],
+            transport=transport,
+            env=ENV,
+            sleep=lambda _: None,
+        )
+        == 1
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False and len(result["legs"]) == 2
+    first, second = result["legs"]
+    assert first["mode"] == "futures-long" and first["status"] == "CLOSED_FLAT"
+    assert first["income_evidence_complete"] is True
+    assert [row["orderId"] for row in first["trades"]] == [101, 102]
+    assert second["mode"] == "futures-short"
+    assert second["status"] == "CLOSED_FLAT_EVIDENCE_INCOMPLETE"
+    assert second["position_flat"] is True and second["remaining_position_amt"] == "0"
+    assert second["trade_evidence_complete"] is True
+    assert (
+        second["income_evidence_complete"] is False
+        and "429" in second["evidence_warning"]
+    )
+    assert second["commission_income"] == [
+        {"incomeType": "COMMISSION", "income": "-0.01"}
+    ]
+    assert [row["orderId"] for row in second["trades"]] == [103, 104]
+    assert exchange.position == 0 and len(exchange.placements) == 4
+    assert all("demo-api.binance.com" not in url for _, url, *_ in transport.calls)
