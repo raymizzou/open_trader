@@ -1531,11 +1531,17 @@ def test_hourly_visual_probe_matches_equivalent_slot_timestamp_spellings(
     assert duplicate["status"] == "board_already_observed"
 
 
-@pytest.mark.parametrize("facts", ["changed", "identical"])
+@pytest.mark.parametrize("facts", ["changed", "identical", "high_precision_crossing"])
 def test_hourly_visual_probe_requires_scan_when_changed_row_gains_calendar(host, facts):
     page = "2026-12-01T17:30+08:00"
     original = group("A", strength=79, data_date="2026-11-30", market="us_equity")
     old_calendar = us_equity_applicability("2026-11-30")
+    if facts == "high_precision_crossing":
+        original |= {
+            "strength": "79.999999999999999999999999999",
+            "row_date": "2026-12-01",
+        }
+        old_calendar = us_equity_applicability("2026-12-01")
     host.tick("2026-12-01T18:00:00")
     first = board("2026-12-01T18:01:00", page, [original]) | {
         "applicability": old_calendar,
@@ -1545,6 +1551,9 @@ def test_hourly_visual_probe_requires_scan_when_changed_row_gains_calendar(host,
     if facts == "changed":
         current = original | {"strength": 82, "row_date": "2026-12-01"}
         calendar = us_equity_applicability("2026-12-01")
+    elif facts == "high_precision_crossing":
+        current = original | {"strength": 80}
+        calendar = old_calendar
     else:
         current = original | {"strength": "79.00", "source": "fixture/unchanged-board"}
         calendar = old_calendar

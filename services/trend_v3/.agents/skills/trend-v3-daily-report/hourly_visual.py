@@ -198,13 +198,23 @@ def confirmed_ineligible_candidate(
 
 
 def publishable_fact_signature(row, current):
-    strength = format(Decimal(strength_value(row["strength"])).normalize(), "f")
     return [
-        strength,
+        strength_value(row["strength"]),
         valid_date(row.get("row_date")),
         row.get("market"),
         class_version_key(row, current),
     ]
+
+
+def publishable_fact_matches(prior, current):
+    if not (isinstance(prior, list) and len(prior) == 4):
+        return False
+    old_strength = strength_value(prior[0])
+    return (
+        old_strength is not None
+        and Decimal(old_strength) == Decimal(current[0])
+        and prior[1:] == current[1:]
+    )
 
 
 def publishable_board_facts(board, raw_rows, report_day, current, updated, observed):
@@ -1093,7 +1103,10 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     current_facts = publishable_board_facts(
         board, baseline["rows"], args.day, current, updated, observed,
     )
-    changed = any(prior_facts.get(name) != sig for name, sig in current_facts.items())
+    changed = any(
+        not publishable_fact_matches(prior_facts.get(name), sig)
+        for name, sig in current_facts.items()
+    )
     revoked = any(
         row["name"] in prior_facts and row["name"] not in current_facts
         and has_verified_date_conflict(board, row, args.day, updated, observed)
