@@ -159,6 +159,38 @@ def drilldown_candidate(state, row, updated, key, row_date, *, applicable, updat
     return None
 
 
+def confirmed_ineligible_candidate(
+    state, board, row, current, updated, observed, report_day,
+):
+    if row is None or not state.get("advanced"):
+        return True
+    name = row["name"]
+    proven = board_text(row.get("source"))
+    key = class_version_key(row, current)
+    version = key[1] if key[0] == "class" else None
+    previous_class = state.get("prior_classes", {}).get(name)
+    completed = state.get("completed", {}).get(name)
+    strength = strength_value(row.get("strength"))
+    update = update_status(row.get("indicator"), updated.date() == observed.date())
+    market_target = verified_market_target(
+        board, row.get("market"), report_day, observed,
+    )
+    row_date = valid_date(row.get("row_date"))
+    return (
+        completed == key or (version is None and completed is not None)
+        or (proven and version is not None and version == previous_class)
+        or (
+            proven and update == "updated" and strength is not None
+            and Decimal(20) <= Decimal(strength) < Decimal(80)
+        )
+        or (
+            market_target is not None and row_date is not None
+            and row_date != market_target
+        )
+        or (row_date is not None and row_date > updated.date().isoformat())
+    )
+
+
 def publishable_board_classes(board, raw_rows, report_day, updated, observed):
     # Publication of independently verified parent facts does not need a second
     # page version, complete members, or a fully read board. Formal projection
@@ -175,6 +207,32 @@ def publishable_board_classes(board, raw_rows, report_day, updated, observed):
         and applicable_class(board, row, report_day, observed)
         and row["row_date"] <= updated.date().isoformat()
     ]
+
+
+def merge_publishable_classes(
+    prior, board, raw_rows, publishable, report_day, updated, observed,
+):
+    current_set = set(publishable)
+    kept = set(prior) | current_set
+    if not isinstance(raw_rows, list):
+        return sorted(kept)
+    rows = [
+        row for row in raw_rows
+        if isinstance(row, dict) and board_text(row.get("name"))
+    ]
+    names = [row["name"] for row in rows]
+    page_day = updated.date().isoformat()
+    for row in rows:
+        name = row["name"]
+        if name not in kept or name in current_set or names.count(name) != 1:
+            continue
+        target = verified_market_target(board, row.get("market"), report_day, observed)
+        row_date = valid_date(row.get("row_date"))
+        if target is not None and row_date is not None and (
+            row_date != target or row_date > page_day
+        ):
+            kept.discard(name)
+    return sorted(kept)
 
 
 def board_observation(state, args, board, observed):
@@ -194,12 +252,25 @@ def board_observation(state, args, board, observed):
     previous = state.get("page_timestamp")
     if previous and current < previous:
         return empty | {"status": "older_version"}
+    by_page = state.get("publishable_by_page") or {}
+    prior_publishable = by_page.get(current, ())
+    if current == previous:
+        prior_publishable = by_page.get(current, state.get("publishable_classes") or ())
+    raw_rows = board.get("rows")
     publishable = publishable_board_classes(
-        board, board.get("rows"), args.day, updated, observed,
+        board, raw_rows, args.day, updated, observed,
     )
     empty["publishable_classes"] = publishable
     rows = full_board_rows(board)
     if not rows:
+        merged = merge_publishable_classes(
+            prior_publishable, board, raw_rows, publishable,
+            args.day, updated, observed,
+        )
+        by_page[current] = merged
+        state["publishable_by_page"] = by_page
+        if current == previous:
+            state["publishable_classes"] = merged
         return empty | {"status": "partial"}
     old_versions = state.get("class_versions", {})
     if previous is None:
@@ -244,13 +315,23 @@ def board_observation(state, args, board, observed):
             state, row, updated, key, row_date, applicable=applicable, update=update,
         ):
             candidates[name] = candidate
+    rows_by_name = {row["name"]: row for row in rows}
     pending = {
         name: item for name, item in state.get("pending_candidates", {}).items()
-        if state["completed"].get(name) != item["version"]
+        if name not in candidates and state["completed"].get(name) != item["version"]
+        and not confirmed_ineligible_candidate(
+            state, board, rows_by_name.get(name), current, updated, observed, args.day,
+        )
     }
     pending.update(candidates)
     state["pending_candidates"] = pending
-    state["publishable_classes"] = publishable
+    merged = merge_publishable_classes(
+        set(prior_publishable).intersection(rows_by_name), board, rows, publishable,
+        args.day, updated, observed,
+    )
+    state["publishable_classes"] = merged
+    state["publishable_by_page"] = {current: merged}
+    state["baseline_page_settled"] = board.get("page_indicator") in (None, "green")
     state["active"] = dict(
         slot=args.slot, launch=args.launch, day=args.day,
         observed_at=observed.isoformat(), candidates=candidates, page_timestamp=current,
@@ -846,7 +927,7 @@ def matches_board_head(rows, baseline_rows, current):
         row_date = valid_date(row.get("row_date"))
         indicator = row.get("indicator")
         if not (
-            board_text(row.get("source"))
+            board_text(row.get("source")) and board_text(old.get("source"))
             and strength is not None and old_strength is not None
             and row_date and row_date == valid_date(old.get("row_date"))
             and Decimal(strength) == Decimal(old_strength)
@@ -887,6 +968,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     complete_rows = board_rows(baseline["rows"])
     if (
         len(complete_rows) != len(baseline["rows"])
+        or any(not board_text(row.get("source")) for row in baseline["rows"])
         or not count_reconciled(
             baseline, baseline.get("header_count"), len(complete_rows),
         )
@@ -901,7 +983,10 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         return "observation_date_changed"
     if payload.get("page_indicator") not in (None, "green"):
         return "page_not_settled"
-    if any(row.get("indicator") not in (None, "green") for row in baseline["rows"]):
+    if (
+        state.get("baseline_page_settled") is False
+        or any(row.get("indicator") not in (None, "green") for row in baseline["rows"])
+    ):
         return "baseline_not_settled"
     count = payload.get("header_count")
     if (
