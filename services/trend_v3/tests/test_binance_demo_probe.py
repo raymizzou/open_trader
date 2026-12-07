@@ -61,7 +61,7 @@ def test_host_allowlist_blocks_live_deprecated_http_and_redirects(monkeypatch):
 
     redirect = None
     monkeypatch.setattr(probe.urllib.request, "build_opener", build_opener)
-    transport = probe.UrllibTransport()
+    transport = probe.UrllibTransport(env={})
     with pytest.raises(probe.ProbeSecurityError, match="redirects"):
         transport.request("GET", "https://demo-api.binance.com/api/v3/time")
 
@@ -159,7 +159,9 @@ def test_credentials_permissions_symlink_env_and_redaction(tmp_path, monkeypatch
     monkeypatch.setattr(
         urllib.request, "build_opener", lambda *handlers: FailedOpener()
     )
-    client = probe.BinanceDemoClient(credentials)
+    client = probe.BinanceDemoClient(
+        credentials, transport=probe.UrllibTransport(env={})
+    )
     with pytest.raises(probe.BinanceTransportError) as caught:
         client.public_request("GET", probe.SPOT_DEMO_BASE_URL, "/api/v3/time")
     assert all(
@@ -361,10 +363,21 @@ def test_readonly_probe_and_margin_graceful_degradation(capsys, tmp_path):
         "/api/v3/myTrades": [{"orderId": 43}],
     }
     cases = [
-        (404, {"code": -1100, "msg": f"{API_KEY} signature=caFE {API_SECRET}"}),
-        (200, {"borrowEnabled": False, "tradeEnabled": True}),
+        (
+            404,
+            {"code": -1100, "msg": f"{API_KEY} signature=caFE {API_SECRET}"},
+            "unsupported",
+        ),
+        (401, {"code": -2015, "msg": "Invalid API-key"}, "unknown"),
+        (400, {"msg": "Margin endpoint is not supported"}, "unsupported"),
+        (400, {"code": -1100, "msg": "Unsupported margin parameter"}, "unknown"),
+        (429, {"msg": "Too many requests"}, "unknown"),
+        (503, {"msg": "Service unavailable"}, "unknown"),
+        (200, [], "unknown"),
+        (None, None, "unknown"),
+        (200, {"borrowEnabled": False, "tradeEnabled": True}, "supported"),
     ]
-    for status, margin in cases:
+    for status, margin, expected in cases:
 
         def respond(method, host, path, params):
             assert method == "GET"
@@ -389,6 +402,8 @@ def test_readonly_probe_and_margin_graceful_degradation(capsys, tmp_path):
             }:
                 assert len(params["signature"]) == 64
             if path == "/sapi/v1/margin/account":
+                if status is None:
+                    raise probe.BinanceTransportError("Offline margin transport")
                 return status, margin
             if path == "/fapi/v1/income":
                 return 200, [{"incomeType": params["incomeType"]}]
@@ -434,21 +449,21 @@ def test_readonly_probe_and_margin_graceful_degradation(capsys, tmp_path):
         assert spot["ticker_price"] == {"price": "100000"}
         assert spot["account"] == reads["/api/v3/account"]
         assert spot["my_trades"] == reads["/api/v3/myTrades"]
+        capability = spot["margin"]
+        assert capability["status"] == expected
+        assert (
+            capability["supported"]
+            is {"supported": True, "unsupported": False, "unknown": None}[expected]
+        )
+        assert capability["http_status"] == status
+        assert capability["binance_code"] == (
+            margin.get("code") if isinstance(margin, dict) else None
+        )
         if status == 404:
-            assert spot["margin"] == {
-                "supported": False,
-                "http_status": 404,
-                "binance_code": -1100,
-                "message": "[REDACTED] signature=[REDACTED] [REDACTED]",
-            }
-        else:
-            assert spot["margin"] == {
-                "supported": True,
-                "http_status": 200,
-                "binance_code": None,
-                "borrow_enabled": False,
-                "trade_enabled": True,
-            }
+            assert capability["message"] == "[REDACTED] signature=[REDACTED] [REDACTED]"
+        if expected == "supported":
+            assert capability["borrow_enabled"] is False
+            assert capability["trade_enabled"] is True
         assert len(transport.calls) == 16
         for method, url, headers, _ in transport.calls:
             assert method == "GET"
@@ -542,8 +557,13 @@ def test_roundtrip_requires_dual_confirmation_and_flat_precondition(capsys):
     assert transport.calls == []
 
     for leg, positions, balances, open_orders in (
-        ("futures-long", [{"positionAmt": "-0.001"}], [], []),
-        ("futures-short", [{"positionAmt": "0"}], [], [{"orderId": 1}]),
+        ("futures-long", [{"symbol": "BTCUSDT", "positionAmt": "-0.001"}], [], []),
+        (
+            "futures-short",
+            [{"symbol": "BTCUSDT", "positionAmt": "0"}],
+            [],
+            [{"orderId": 1}],
+        ),
         ("spot-long", [], [{"asset": "BTC", "free": "0.00001", "locked": "0"}], []),
         ("spot-long", [], [{"asset": "BTC", "free": "0", "locked": "0.000001"}], []),
         (
@@ -599,10 +619,6 @@ class RoundtripExchange:
 
     def respond(self, method, host, path, params):
         market = "futures" if host == "demo-fapi.binance.com" else "spot"
-        if path == "/api/v3/exchangeInfo":
-            status, info = market_response(method, host, path, params)
-            info["symbols"][0]["filters"][-1]["minNotional"] = "5.10"
-            return status, info
         if path.endswith(("/exchangeInfo", "/ticker/price")):
             return market_response(method, host, path, params)
         assert len(params["signature"]) == 64
@@ -677,19 +693,21 @@ class RoundtripExchange:
             "id": order_id,
             "commission": "0.01",
             "commissionAsset": "USDT",
+            "price": "70000" if market == "futures" else "100000",
             "qty": str(qty),
         }
         if market == "futures":
             self.position += qty if buy else -qty
         elif buy:
             if self.fee_in_base:
-                trade.update(commissionAsset="BTC", commission="0.000002")
+                trade.update(
+                    commissionAsset="BTC", commission=str(qty * Decimal("0.001"))
+                )
             self.base_free += qty - (
                 Decimal(trade["commission"]) if self.fee_in_base else 0
             )
         else:
-            # The market rises after the buy, so the post-fee sell clears $5.10.
-            assert qty <= self.base_free and qty * 102000 >= Decimal("5.10")
+            assert qty <= self.base_free and qty * 100000 >= Decimal("5")
             self.base_free -= qty
         self.trades[market].append(trade)
         return 200, {
@@ -736,9 +754,9 @@ def test_roundtrip_futures_long_short_and_spot_long_close_to_flat(capsys):
         ]
         assert sleeps == [0.5] * 6
         assert exchange.position == 0 and exchange.position_reads == [0, 0, 0, 0]
-        assert exchange.base_free == Decimal("0.000008" if fee_in_base else "0")
+        assert exchange.base_free == Decimal("0.00000994" if fee_in_base else "0")
         assert result["legs"][2]["residual_dust"] == (
-            "0.000008" if fee_in_base else "0"
+            "0.00000994" if fee_in_base else "0"
         )
         assert exchange.incomes == ["COMMISSION", "FUNDING_FEE"] * 2
         expected_fills = [[101, 102], [103, 104], [105, 106]]
@@ -818,7 +836,7 @@ def test_roundtrip_close_failure_reports_open_position_warning_and_stops(capsys)
         if mode == "spot-long":
             assert exchange.close_attempts == ["spot"]
             assert exchange.placements == [("spot", "BUY", "0.00006")]
-            assert leg["remaining_base_free"] == "0.000058"
+            assert leg["remaining_base_free"] == "0.00005994"
             assert leg["remaining_base_locked"] == "0"
         else:
             assert exchange.close_attempts == ["futures"]
@@ -834,44 +852,428 @@ def test_roundtrip_close_failure_reports_open_position_warning_and_stops(capsys)
             assert len(sleeps) == 11  # One entry poll plus the ten-attempt close bound.
 
 
+@pytest.mark.parametrize("source", ["explicit", "env", "system"])
 def test_urllib_transport_proxy_keeps_tls_verification_and_blocks_bad_proxy(
     monkeypatch,
+    capsys,
+    source,
 ):
     opener_handlers = []
 
+    class OfflineOpener:
+        def open(self, request, timeout):
+            raise urllib.error.URLError("Offline fixture")
+
     def build_opener(*handlers):
         opener_handlers.append(handlers)
-        return object()
+        return OfflineOpener()
 
     monkeypatch.setattr(urllib.request, "build_opener", build_opener)
-    for url in ("http://proxy.example:8080", "https://proxy.example:8443"):
-        assert probe.validate_proxy_url(url) == url
-        probe.UrllibTransport(proxy_url=url)
-        handlers = opener_handlers[-1]
-        proxy_handler = next(
-            h for h in handlers if isinstance(h, urllib.request.ProxyHandler)
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {})
+    url = "http://proxy.example:8080"
+    assert probe.validate_proxy_url(url) == url
+
+    def configure(value):
+        env = dict(ENV)
+        flags = []
+        if source == "env":
+            env["HTTPS_PROXY"] = value
+        elif source == "system":
+            monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": value})
+            # Omit the injected env for this transport-level system proxy check.
+            return probe.UrllibTransport()
+        else:
+            flags.extend(("--proxy", value))
+        return probe.main(["--credentials-from-env", *flags], env=env)
+
+    if source == "system":
+        configure(url)
+    else:
+        assert configure(url) == 1
+        assert json.loads(capsys.readouterr().out)["error"] == "BinanceTransportError"
+    proxy_handler = next(
+        h for h in opener_handlers[-1] if isinstance(h, urllib.request.ProxyHandler)
+    )
+    https_handler = next(
+        h for h in opener_handlers[-1] if isinstance(h, urllib.request.HTTPSHandler)
+    )
+    redirect_handler = next(
+        h
+        for h in opener_handlers[-1]
+        if isinstance(h, urllib.request.HTTPRedirectHandler)
+    )
+    assert proxy_handler.proxies == {"https": url}
+    assert isinstance(https_handler._context, ssl.SSLContext)
+    assert https_handler._context.check_hostname is True
+    assert https_handler._context.verify_mode == ssl.CERT_REQUIRED
+    with pytest.raises(probe.ProbeSecurityError, match="redirects"):
+        redirect_handler.redirect_request(
+            None,
+            None,
+            307,
+            "Redirect",
+            {},
+            "https://demo-api.binance.com/alternate",
         )
-        https_handler = next(
-            h for h in handlers if isinstance(h, urllib.request.HTTPSHandler)
+
+    for value in (
+        "https://proxy.example:8443",
+        "file:///tmp/proxy",
+        "ftp://fixture.invalid:8021",
+        "http:///missing-host",
+    ):
+        if source == "system":
+            with pytest.raises(probe.ProbeSecurityError):
+                configure(value)
+        else:
+            assert configure(value) == 2
+            assert json.loads(capsys.readouterr().out)["error"] == "ProbeSecurityError"
+    assert len(opener_handlers) == 1
+
+
+class UncertainEntryExchange(RoundtripExchange):
+    def __init__(self, outcome):
+        super().__init__()
+        self.outcome = outcome
+        self.entry_client_id = None
+        self.entry_polls = []
+        self.filled_entry = None
+
+    def order(self, method, market, params):
+        if method == "POST" and params.get("reduceOnly") != "true":
+            assert self.entry_client_id is None, "Entry POST must never be retried"
+            self.entry_client_id = params["newClientOrderId"]
+            if self.outcome == "rejected":
+                return 400, {"code": -2010, "msg": "Order rejected"}
+            response = super().order(method, market, params)
+            self.filled_entry = super().order(
+                "GET",
+                market,
+                {"symbol": params["symbol"], "origClientOrderId": self.entry_client_id},
+            )[1]
+            if self.outcome in {"post-timeout-filled", "post-timeout-open", "canceled"}:
+                raise probe.BinanceTransportError("Entry POST response timed out")
+            if self.outcome == "service-unavailable":
+                return 503, {"code": -1000, "msg": "Execution status unknown"}
+            return response
+
+        if method == "GET" and params["origClientOrderId"] == self.entry_client_id:
+            self.entry_polls.append(params["origClientOrderId"])
+            if self.outcome == "post-timeout-open":
+                return 400, {"code": -2013, "msg": "Order does not exist"}
+            if self.outcome == "poll-timeout-open":
+                return 200, {**self.filled_entry, "status": "PARTIALLY_FILLED"}
+            if self.outcome == "canceled":
+                self.position = Decimal(0)
+                return 200, {
+                    **self.filled_entry,
+                    "status": "CANCELED",
+                    "executedQty": "0",
+                }
+            return 200, self.filled_entry
+        return super().order(method, market, params)
+
+
+def test_roundtrip_entry_timeout_reconciles_or_reports_unknown_exposure(capsys):
+    for outcome in (
+        "post-timeout-filled",
+        "service-unavailable",
+        "post-timeout-open",
+        "poll-timeout-open",
+        "canceled",
+        "rejected",
+    ):
+        exchange = UncertainEntryExchange(outcome)
+        transport = RecordingTransport(exchange.respond)
+        recovered = outcome in {"post-timeout-filled", "service-unavailable"}
+        args = ["roundtrip", "--credentials-from-env", *CONFIRM]
+        if recovered:
+            args += ["--mode", "futures-long"]
+        assert probe.main(args, transport=transport, env=ENV, sleep=lambda _: None) == (
+            0 if recovered else 1
         )
-        redirect_handler = next(
-            h for h in handlers if isinstance(h, urllib.request.HTTPRedirectHandler)
+        result = json.loads(capsys.readouterr().out)
+        assert result["ok"] is recovered and len(result["legs"]) == 1
+        leg = result["legs"][0]
+        assert leg["entry"]["client_order_id"] == exchange.entry_client_id
+        if recovered:
+            assert leg["status"] == "CLOSED_FLAT" and exchange.position == 0
+            assert exchange.placements == [
+                ("futures", "BUY", "0.002"),
+                ("futures", "SELL", "0.002"),
+            ]
+            assert exchange.entry_polls == [exchange.entry_client_id]
+        elif outcome == "rejected":
+            assert leg["status"] == "ENTRY_REJECTED" and leg["error"]
+            assert not exchange.placements and not exchange.entry_polls
+        elif outcome == "canceled":
+            assert leg["status"] == "ENTRY_NOT_FILLED"
+            assert (
+                leg["entry"]["order_id"] == 101 and leg["remaining_position_amt"] == "0"
+            )
+            assert exchange.placements == [("futures", "BUY", "0.002")]
+        else:
+            assert leg["status"] == "ENTRY_UNKNOWN_EXPOSURE"
+            assert leg["remaining_position_amt"] == "0.002"
+            assert leg["exposure_warning"] and leg["close_warning"]
+            assert exchange.placements == [("futures", "BUY", "0.002")]
+            attempts = 20 if outcome == "poll-timeout-open" else 10
+            assert exchange.entry_polls == [exchange.entry_client_id] * attempts
+            if outcome == "poll-timeout-open":
+                assert leg["entry"]["order_id"] == 101
+        submissions = [
+            url
+            for method, url, *_ in transport.calls
+            if method == "POST" and url.endswith("/order")
+        ]
+        assert len(submissions) == (2 if recovered else 1)
+
+
+def test_futures_position_fails_closed_on_empty_or_mismatched_symbol(capsys):
+    for invalid in (
+        [],
+        [{"symbol": "ETHUSDT", "positionAmt": "0"}],
+        [{"positionAmt": "0"}],
+    ):
+        exchange = RoundtripExchange()
+
+        def invalid_before_entry(method, host, path, params):
+            assert method == "GET"
+            if path == "/fapi/v2/positionRisk":
+                return 200, invalid
+            return exchange.respond(method, host, path, params)
+
+        client = probe.BinanceDemoClient(
+            probe.DemoCredentials(API_KEY, API_SECRET),
+            transport=RecordingTransport(invalid_before_entry),
         )
-        assert proxy_handler.proxies == {"https": url}
-        assert isinstance(https_handler._context, ssl.SSLContext)
-        assert https_handler._context.check_hostname is True
-        assert https_handler._context.verify_mode == ssl.CERT_REQUIRED
-        with pytest.raises(probe.ProbeSecurityError, match="redirects"):
-            redirect_handler.redirect_request(
-                None,
-                None,
-                307,
-                "Redirect",
-                {},
-                "https://demo-api.binance.com/alternate",
+        with pytest.raises(probe.PreconditionError):
+            probe.run_roundtrip_probe(
+                client,
+                mode="futures-long",
+                execute_roundtrip=True,
+                confirm_demo_order=True,
+            )
+        assert exchange.placements == []
+
+        def invalid_after_close(method, host, path, params):
+            if path == "/fapi/v2/positionRisk" and len(exchange.placements) == 2:
+                return 200, invalid
+            return exchange.respond(method, host, path, params)
+
+        transport = RecordingTransport(invalid_after_close)
+        assert (
+            probe.main(
+                [
+                    "roundtrip",
+                    "--mode",
+                    "futures-long",
+                    "--credentials-from-env",
+                    *CONFIRM,
+                ],
+                transport=transport,
+                env=ENV,
+                sleep=lambda _: None,
+            )
+            == 1
+        )
+        result = json.loads(capsys.readouterr().out)
+        assert result["ok"] is False and exchange.position == 0
+        leg = result["legs"][0]
+        assert leg["status"] == "CLOSE_FAILED_POSITION_OPEN"
+        assert leg["remaining_position_amt"] is None
+
+
+def test_non_usdt_quote_asset_rejected_by_sizing():
+    info = exchange_info("spot")
+    info["symbols"][0].update(symbol="ETHBTC", baseAsset="ETH", quoteAsset="BTC")
+    info["symbols"][0]["filters"][-1]["minNotional"] = "0.0001"
+    rules = probe.parse_symbol_rules(info, "ETHBTC", market="spot")
+    with pytest.raises(probe.OrderSizingError, match="USDT-quoted"):
+        probe.compute_min_order_quantity(rules, Decimal("0.05"), Decimal("150"))
+
+
+def test_spot_roundtrip_sizing_covers_base_fee_and_sell_minimum(capsys):
+    info = exchange_info("spot")
+    filters = info["symbols"][0]["filters"]
+    filters[0].update(stepSize="0.1", minQty="0.1")
+    filters[-1]["minNotional"] = "10"
+    rules = probe.parse_symbol_rules(info, "BTCUSDT", market="spot")
+    fee_rate = Decimal("0.01")
+    sizing = probe.compute_spot_roundtrip_quantity(
+        rules,
+        Decimal("10"),
+        Decimal("15"),
+        fee_rate=fee_rate,
+    )
+    assert (sizing.quantity_str, sizing.estimated_notional) == ("1.1", Decimal("11"))
+    with pytest.raises(probe.OrderSizingError, match="exceeds cap"):
+        probe.compute_spot_roundtrip_quantity(
+            rules,
+            Decimal("10"),
+            Decimal("10.5"),
+            fee_rate=fee_rate,
+        )
+    for invalid in (
+        Decimal("-0.001"),
+        Decimal("1"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+    ):
+        with pytest.raises(probe.OrderSizingError):
+            probe.compute_spot_roundtrip_quantity(
+                rules,
+                Decimal("10"),
+                Decimal("15"),
+                fee_rate=invalid,
             )
 
-    for url in ("file:///tmp/proxy", "ftp://proxy.example", "https:///missing-host"):
-        with pytest.raises(probe.ProbeSecurityError):
-            probe.UrllibTransport(proxy_url=url)
-    assert len(opener_handlers) == 2
+    exchange = RoundtripExchange()
+    for taker, cap in (("0.01", "10.5"), ("invalid", "15")):
+
+        def bounded_market(method, host, path, params):
+            assert method == "GET", "Unverifiable exit sizing must prevent the buy"
+            if path.endswith("/exchangeInfo"):
+                return 200, info
+            if path.endswith("/ticker/price"):
+                return 200, {"price": "10"}
+            status, payload = exchange.respond(method, host, path, params)
+            if path == "/api/v3/account":
+                payload["commissionRates"] = {"taker": taker}
+            return status, payload
+
+        transport = RecordingTransport(bounded_market)
+        assert (
+            probe.main(
+                [
+                    "roundtrip",
+                    "--mode",
+                    "spot-long",
+                    "--max-notional",
+                    cap,
+                    "--credentials-from-env",
+                    *CONFIRM,
+                ],
+                transport=transport,
+                env=ENV,
+                sleep=lambda _: None,
+            )
+            == 2
+        )
+        assert json.loads(capsys.readouterr().out)["error"] == "OrderSizingError"
+        assert all(method == "GET" for method, *_ in transport.calls)
+
+    transport = RecordingTransport(exchange.respond)
+    assert (
+        probe.main(
+            ["roundtrip", "--mode", "spot-long", "--credentials-from-env", *CONFIRM],
+            transport=transport,
+            env=ENV,
+            sleep=lambda _: None,
+        )
+        == 0
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert exchange.placements == [
+        ("spot", "BUY", "0.00006"),
+        ("spot", "SELL", "0.00005"),
+    ]
+    assert result["legs"][0]["residual_dust"] == "0.00000994"
+
+
+def test_roundtrip_empty_trades_marks_evidence_incomplete(capsys):
+    for missing in ("all-trades", "close-fill", "valid-price"):
+        exchange = RoundtripExchange()
+
+        def respond(method, host, path, params):
+            if path.endswith("/userTrades"):
+                if missing == "all-trades":
+                    return 200, []
+                entry, close = exchange.trades["futures"]
+                if missing == "close-fill":
+                    return 200, [entry]
+                return 200, [entry, {**close, "price": "NaN"}]
+            return exchange.respond(method, host, path, params)
+
+        transport = RecordingTransport(respond)
+        assert (
+            probe.main(
+                [
+                    "roundtrip",
+                    "--mode",
+                    "futures-long",
+                    "--credentials-from-env",
+                    *CONFIRM,
+                ],
+                transport=transport,
+                env=ENV,
+                sleep=lambda _: None,
+            )
+            == 1
+        )
+        result = json.loads(capsys.readouterr().out)
+        leg = result["legs"][0]
+        assert result["ok"] is False
+        assert leg["position_flat"] is True and exchange.position == 0
+        assert leg["remaining_position_amt"] == "0"
+        assert leg["trade_evidence_complete"] is False
+        assert leg["status"] == "CLOSED_FLAT_EVIDENCE_INCOMPLETE"
+        assert leg["evidence_warning"]
+
+
+@pytest.mark.parametrize("symbol", ["BTCUSDT", " btcusdt ", "BAD SYMBOL!"])
+def test_roundtrip_all_preserves_completed_legs_on_later_failure_and_normalizes_symbol(
+    capsys,
+    symbol,
+):
+    exchange = RoundtripExchange()
+
+    def respond(method, host, path, params):
+        assert symbol != "BAD SYMBOL!", "Invalid symbols must fail before all API calls"
+        if "symbol" in params:
+            assert params["symbol"] == "BTCUSDT"
+        if path == "/api/v3/openOrders":
+            return 200, [{"orderId": 900}]
+        return exchange.respond(method, host, path, params)
+
+    transport = RecordingTransport(respond)
+    exit_code = probe.main(
+        ["roundtrip", "--symbol", symbol, "--credentials-from-env", *CONFIRM],
+        transport=transport,
+        env=ENV,
+        sleep=lambda _: None,
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False
+    if symbol == "BAD SYMBOL!":
+        assert exit_code == 2 and result["error"] == "_CliError"
+        client = probe.BinanceDemoClient(
+            probe.DemoCredentials(API_KEY, API_SECRET),
+            transport=transport,
+        )
+        for run, options in (
+            (probe.run_readonly_probe, {}),
+            (probe.run_order_test_probe, {}),
+            (
+                probe.run_roundtrip_probe,
+                {"execute_roundtrip": True, "confirm_demo_order": True},
+            ),
+        ):
+            with pytest.raises(probe.PreconditionError):
+                run(client, symbol=symbol, **options)
+        assert transport.calls == []
+        return
+    assert exit_code == 1 and result["symbol"] == "BTCUSDT"
+    first, second, third = result["legs"]
+    for leg, mode, order_ids in (
+        (first, "futures-long", [101, 102]),
+        (second, "futures-short", [103, 104]),
+    ):
+        assert leg["mode"] == mode and leg["status"] == "CLOSED_FLAT"
+        assert leg["position_flat"] and leg["trade_evidence_complete"]
+        assert [leg[stage]["order_id"] for stage in ("entry", "close")] == order_ids
+        assert [trade["orderId"] for trade in leg["trades"]] == order_ids
+    assert third["mode"] == "spot-long" and third["status"] == "FAILED_BEFORE_ENTRY"
+    assert third["error"] == "PreconditionError" and third["message"]
+    assert len(exchange.placements) == 4
+    assert all(market == "futures" for market, *_ in exchange.placements)

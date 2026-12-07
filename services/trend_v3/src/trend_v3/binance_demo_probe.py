@@ -18,6 +18,7 @@ import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -226,7 +227,7 @@ def validate_proxy_url(proxy_url: str) -> str:
     try:
         proxy = urllib.parse.urlsplit(proxy_url)
         allowed = (
-            proxy.scheme in {"http", "https"}
+            proxy.scheme == "http"
             and bool(proxy.hostname)
             and proxy.port != 0
             and not any(char.isspace() or ord(char) < 32 for char in proxy_url)
@@ -234,7 +235,10 @@ def validate_proxy_url(proxy_url: str) -> str:
     except ValueError:
         allowed = False
     if not allowed:
-        raise ProbeSecurityError("Expected an HTTP or HTTPS proxy URL with a host")
+        raise ProbeSecurityError(
+            "Only http:// CONNECT proxies are supported for verified HTTPS tunneling "
+            "to Binance Demo"
+        )
     return proxy_url
 
 
@@ -254,15 +258,24 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class UrllibTransport:
-    def __init__(self, *, timeout: float = 15.0, proxy_url: str | None = None):
+    def __init__(
+        self,
+        *,
+        timeout: float = 15.0,
+        proxy_url: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ):
         self.timeout = timeout
-        proxies = (
-            urllib.request.ProxyHandler()
-            if proxy_url is None
-            else urllib.request.ProxyHandler({"https": validate_proxy_url(proxy_url)})
-        )
+        if proxy_url is None:
+            proxy_url = (
+                urllib.request.getproxies().get("https")
+                if env is None
+                else env.get("https_proxy", env.get("HTTPS_PROXY"))
+            )
+        # CONNECT to the proxy is plaintext. TLS authenticates the Demo host.
+        proxies = {"https": validate_proxy_url(proxy_url)} if proxy_url else {}
         self._opener = urllib.request.build_opener(
-            proxies,
+            urllib.request.ProxyHandler(proxies),
             urllib.request.HTTPSHandler(context=ssl.create_default_context()),
             _NoRedirectHandler(),
         )
@@ -512,6 +525,10 @@ def compute_min_order_quantity(
     reference_price: Decimal,
     max_notional: Decimal,
 ) -> OrderSizing:
+    if rules.quote_asset != "USDT":
+        raise OrderSizingError(
+            "Demo max-notional cap in USDT requires a USDT-quoted symbol"
+        )
     step = rules.step_size
     if rules.status != "TRADING" or any(
         not value.is_finite() or value <= 0
@@ -541,6 +558,36 @@ def compute_min_order_quantity(
     )
 
 
+_DEFAULT_SPOT_TAKER_FEE = Decimal("0.001")
+
+
+def compute_spot_roundtrip_quantity(
+    rules: SymbolRules,
+    reference_price: Decimal,
+    max_notional: Decimal,
+    *,
+    fee_rate: Decimal = _DEFAULT_SPOT_TAKER_FEE,
+) -> OrderSizing:
+    if not fee_rate.is_finite() or not 0 <= fee_rate < 1:
+        raise OrderSizingError("Spot taker fee rate must be finite and in [0, 1)")
+    min_sell = compute_min_order_quantity(rules, reference_price, max_notional)
+    if fee_rate == 0:
+        return min_sell
+    # Round up the exact buy step count even when the fee is below Decimal precision.
+    net_per_step = Fraction(rules.step_size) * (1 - Fraction(fee_rate))
+    buy_steps = math.ceil(Fraction(min_sell.quantity) / net_per_step)
+    buy_qty = buy_steps * rules.step_size
+    notional = buy_qty * reference_price
+    if (rules.max_qty != 0 and buy_qty > rules.max_qty) or notional > max_notional:
+        raise OrderSizingError(
+            "Spot round-trip quantity covering base-asset fee and sell minimum "
+            "exceeds cap"
+        )
+    return OrderSizing(
+        buy_qty, format_decimal(buy_qty), reference_price, notional, max_notional
+    )
+
+
 def _decimal_fields(values: dict[str, Any]) -> dict[str, Any]:
     return {
         key: format_decimal(val) if isinstance(val, Decimal) else val
@@ -565,6 +612,27 @@ def _symbol_rules(
     return parse_symbol_rules(info, symbol, market=market)
 
 
+def _margin_unsupported(error: BinanceApiError) -> bool:
+    if error.code in {-2014, -2015, -1022}:
+        return False
+    if error.status in {404, 405, 501}:
+        return True
+    if error.status != 400 or (error.code is not None and -1136 <= error.code <= -1100):
+        return False
+    message = error.msg.casefold()
+    return (
+        re.search(r"\b(?:endpoint|feature|margin)\b", message) is not None
+        and re.search(r"\b(?:unsupported|not supported|not implemented)\b", message)
+        is not None
+        and re.search(
+            r"\b(?:parameters?|auth\w*|permissions?|credentials?|"
+            r"api[- ]?key|signature)\b",
+            message,
+        )
+        is None
+    )
+
+
 def _spot_margin(client: BinanceDemoClient) -> dict[str, Any]:
     try:
         account, response = client.signed_request(
@@ -580,14 +648,25 @@ def _spot_margin(client: BinanceDemoClient) -> dict[str, Any]:
                 "/sapi/v1/margin/account",
             )
     except BinanceApiError as error:
+        unsupported = _margin_unsupported(error)
         return {
-            "supported": False,
+            "supported": False if unsupported else None,
+            "status": "unsupported" if unsupported else "unknown",
             "http_status": error.status,
             "binance_code": error.code,
             "message": error.msg,
         }
+    except BinanceTransportError as error:
+        return {
+            "supported": None,
+            "status": "unknown",
+            "http_status": None,
+            "binance_code": None,
+            "message": str(error),
+        }
     return {
         "supported": True,
+        "status": "supported",
         "http_status": response.status,
         "binance_code": None,
         "borrow_enabled": account.get("borrowEnabled"),
@@ -598,6 +677,7 @@ def _spot_margin(client: BinanceDemoClient) -> dict[str, Any]:
 def run_readonly_probe(
     client: BinanceDemoClient, *, symbol: str = "BTCUSDT"
 ) -> dict[str, Any]:
+    symbol = _normalize_symbol(symbol)
     futures, spot = client.futures_base_url, client.spot_base_url
     pair = {"symbol": symbol}
     recent = {**pair, "limit": "5"}
@@ -709,6 +789,7 @@ def run_order_test_probe(
     symbol: str = "BTCUSDT",
     max_notional: Decimal = Decimal("150"),
 ) -> dict[str, Any]:
+    symbol = _normalize_symbol(symbol)
     futures = _market_sizing(client, symbol, "futures", max_notional)[1]
     spot = _market_sizing(client, symbol, "spot", max_notional)[1]
     legs = []
@@ -747,6 +828,13 @@ class PreconditionError(BinanceProbeError):
     """The required account or position state could not be verified."""
 
 
+def _normalize_symbol(symbol: str) -> str:
+    normalized = symbol.strip().upper() if isinstance(symbol, str) else ""
+    if not re.fullmatch(r"[A-Z0-9]{4,20}", normalized):
+        raise PreconditionError("Symbol must contain 4 to 20 letters or digits")
+    return normalized
+
+
 def _require_confirmation(execute_roundtrip: bool, confirm_demo_order: bool) -> None:
     if execute_roundtrip is not True or confirm_demo_order is not True:
         raise ConfirmationRequiredError(
@@ -761,8 +849,14 @@ def _futures_position(client: BinanceDemoClient, symbol: str) -> Decimal:
         "/fapi/v2/positionRisk",
         {"symbol": symbol},
     )
-    if not isinstance(rows, list):
-        raise PreconditionError("Futures position response must contain position rows")
+    if (
+        not isinstance(rows, list)
+        or not rows
+        or any(not isinstance(row, dict) or row.get("symbol") != symbol for row in rows)
+    ):
+        raise PreconditionError(
+            "Could not verify futures position rows for the requested symbol"
+        )
     try:
         amounts = [_finite_decimal(row["positionAmt"]) for row in rows]
     except (KeyError, TypeError, OrderSizingError):
@@ -776,10 +870,14 @@ def _futures_position(client: BinanceDemoClient, symbol: str) -> Decimal:
     return nonzero[0] if nonzero else Decimal(0)
 
 
-def _spot_balance(
-    client: BinanceDemoClient, base_asset: str
-) -> tuple[Decimal, Decimal]:
+def _spot_account(client: BinanceDemoClient) -> dict[str, Any]:
     account, _ = client.signed_request("GET", client.spot_base_url, "/api/v3/account")
+    if not isinstance(account, dict):
+        raise PreconditionError("Could not verify the spot account")
+    return account
+
+
+def _spot_balance(account: dict[str, Any], base_asset: str) -> tuple[Decimal, Decimal]:
     try:
         balances = account["balances"]
         if not isinstance(balances, list):
@@ -795,7 +893,10 @@ def _spot_balance(
     return free, locked
 
 
-def _require_flat(client: BinanceDemoClient, rules: SymbolRules) -> None:
+def _require_flat(
+    client: BinanceDemoClient,
+    rules: SymbolRules,
+) -> dict[str, Any] | None:
     base, prefix = _market_endpoint(client, rules.market)
     if rules.market == "futures" and _futures_position(client, rules.symbol) != 0:
         raise PreconditionError("The futures position must be flat before entry")
@@ -809,10 +910,20 @@ def _require_flat(client: BinanceDemoClient, rules: SymbolRules) -> None:
         raise PreconditionError(
             "The symbol must have a verified empty open-orders list before entry"
         )
-    if rules.market == "spot":
-        free, locked = _spot_balance(client, rules.base_asset)
-        if locked > 0 or free >= rules.step_size:
-            raise PreconditionError("The spot base balance must be flat before entry")
+    if rules.market == "futures":
+        return None
+    account = _spot_account(client)
+    free, locked = _spot_balance(account, rules.base_asset)
+    if locked > 0 or free >= rules.step_size:
+        raise PreconditionError("The spot base balance must be flat before entry")
+    return account
+
+
+def _spot_taker_fee(account: dict[str, Any]) -> Decimal:
+    rates = account.get("commissionRates", {})
+    if not isinstance(rates, dict):
+        raise OrderSizingError("Could not verify the spot commission rates")
+    return _finite_decimal(rates.get("taker", _DEFAULT_SPOT_TAKER_FEE))
 
 
 @dataclass(frozen=True)
@@ -867,6 +978,71 @@ def _ensure_futures_setup(client: BinanceDemoClient, symbol: str) -> None:
         raise PreconditionError("Could not verify 1x futures leverage")
 
 
+class _OrderLookup:
+    def __init__(self, params: dict[str, str]):
+        self.symbol = params["symbol"]
+        self.client_id = params["newClientOrderId"]
+        self.evidence: dict[str, Any] = {"client_order_id": self.client_id}
+        self.fills: list[dict[str, Any]] = []
+
+    def observe(self, response: Any, *, reconciled: bool = False) -> _Order | None:
+        known_id = self.evidence.get("order_id")
+        if not isinstance(response, dict) or (
+            response.get("clientOrderId", self.client_id) != self.client_id
+            or response.get("symbol", self.symbol) != self.symbol
+            or (known_id is not None and response.get("orderId") != known_id)
+            or (reconciled and known_id is None and "clientOrderId" not in response)
+        ):
+            raise BinanceTransportError(
+                f"Unverified order identity for {self.client_id}"
+            )
+        order_id = response.get("orderId")
+        if type(order_id) is int and order_id > 0:
+            self.evidence["order_id"] = order_id
+        if isinstance(response.get("fills"), list) and response["fills"]:
+            self.fills = response["fills"]
+        status = response.get("status")
+        if not isinstance(status, str) or status not in _TERMINAL_ORDER_STATUSES:
+            return None
+        try:
+            qty = _finite_decimal(response.get("executedQty"))
+        except OrderSizingError:
+            raise BinanceTransportError(
+                f"Unverified executed quantity for {self.client_id}"
+            ) from None
+        if type(order_id) is not int or order_id <= 0 or qty < 0:
+            raise BinanceTransportError(
+                f"Unverified terminal order details for {self.client_id}"
+            )
+        return _Order(self.client_id, order_id, status, qty, self.fills)
+
+
+def _poll_order(
+    client: BinanceDemoClient,
+    base: str,
+    path: str,
+    lookup: _OrderLookup,
+    polling: _Polling,
+    *,
+    reconcile: bool = False,
+) -> _Order:
+    query = {"symbol": lookup.symbol, "origClientOrderId": lookup.client_id}
+    for _ in range(polling.attempts):
+        client.sleep(polling.interval_s)
+        try:
+            response, _ = client.signed_request("GET", base, path, query)
+        except (BinanceTransportError, BinanceApiError):
+            if not reconcile:
+                raise
+            continue
+        order = lookup.observe(response, reconciled=reconcile)
+        if order is not None:
+            return order
+    raise BinanceTransportError(
+        f"Order {lookup.client_id} did not reach a verified terminal status"
+    )
+
+
 def _execute_order(
     client: BinanceDemoClient,
     base: str,
@@ -874,40 +1050,9 @@ def _execute_order(
     params: dict[str, str],
     polling: _Polling,
 ) -> _Order:
-    client_id = params["newClientOrderId"]
-    lookup = {"symbol": params["symbol"], "origClientOrderId": client_id}
+    lookup = _OrderLookup(params)
     response, _ = client.signed_request("POST", base, path, params)
-    seen_order_id = None
-    fills = []
-    for attempt in range(polling.attempts + 1):
-        if not isinstance(response, dict) or (
-            response.get("clientOrderId", client_id) != client_id
-            or response.get("symbol", params["symbol"]) != params["symbol"]
-            or (seen_order_id is not None and response.get("orderId") != seen_order_id)
-        ):
-            raise BinanceTransportError(f"Unverified order identity for {client_id}")
-        seen_order_id = response.get("orderId")
-        if isinstance(response.get("fills"), list) and response["fills"]:
-            fills = response["fills"]
-        status = response.get("status")
-        if isinstance(status, str) and status in _TERMINAL_ORDER_STATUSES:
-            try:
-                qty = _finite_decimal(response.get("executedQty"))
-            except OrderSizingError:
-                raise BinanceTransportError(
-                    f"Unverified executed quantity for {client_id}"
-                ) from None
-            if type(seen_order_id) is not int or seen_order_id <= 0 or qty < 0:
-                raise BinanceTransportError(
-                    f"Unverified terminal order details for {client_id}"
-                )
-            return _Order(client_id, seen_order_id, status, qty, fills)
-        if attempt < polling.attempts:
-            client.sleep(polling.interval_s)
-            response, _ = client.signed_request("GET", base, path, lookup)
-    raise BinanceTransportError(
-        f"Order {client_id} did not reach a verified terminal status"
-    )
+    return lookup.observe(response) or _poll_order(client, base, path, lookup, polling)
 
 
 def _order_trades(
@@ -928,6 +1073,44 @@ def _order_trades(
             "Trade response did not contain verified trade rows"
         )
     return [row for row in rows if row.get("orderId") in order_ids]
+
+
+def _trades_cover_orders(
+    trades: list[dict[str, Any]],
+    entry: _Order,
+    close: _Order,
+) -> bool:
+    totals = {entry.order_id: Decimal(0), close.order_id: Decimal(0)}
+    if len(totals) != 2:
+        return False
+    seen_trade_ids = set()
+    try:
+        for trade in trades:
+            order_id, trade_id = trade["orderId"], trade["id"]
+            asset = trade["commissionAsset"]
+            if (
+                type(order_id) is not int
+                or order_id not in totals
+                or type(trade_id) is not int
+                or trade_id < 0
+                or trade_id in seen_trade_ids
+                or not isinstance(asset, str)
+                or not asset.strip()
+            ):
+                return False
+            qty = _finite_decimal(trade["qty"])
+            if qty <= 0 or _finite_decimal(trade["price"]) <= 0:
+                return False
+            _finite_decimal(trade["commission"])
+            seen_trade_ids.add(trade_id)
+            totals[order_id] += qty
+    except (KeyError, OrderSizingError):
+        return False
+    return (
+        totals[entry.order_id] == entry.executed_qty
+        and totals[close.order_id] == close.executed_qty
+        and close.executed_qty > 0
+    )
 
 
 def _spot_sell_quantity(
@@ -953,7 +1136,7 @@ def _spot_sell_quantity(
         raise BinanceTransportError(
             "Could not verify spot base-asset commissions"
         ) from None
-    free, _ = _spot_balance(client, rules.base_asset)
+    free, _ = _spot_balance(_spot_account(client), rules.base_asset)
     net = min(entry.executed_qty - fees, free)
     return (net / rules.step_size).to_integral_value(
         rounding=ROUND_FLOOR
@@ -967,7 +1150,7 @@ def _close_roundtrip(
     entry: _Order,
     polling: _Polling,
     leg: dict[str, Any],
-) -> None:
+) -> _Order:
     futures = rules.market == "futures"
     quantity = (
         entry.executed_qty if futures else _spot_sell_quantity(client, rules, entry)
@@ -993,7 +1176,7 @@ def _close_roundtrip(
                 "Futures position is still open after closing order"
             )
     else:
-        free, locked = _spot_balance(client, rules.base_asset)
+        free, locked = _spot_balance(_spot_account(client), rules.base_asset)
         leg.update(
             remaining_base_free=format_decimal(free),
             remaining_base_locked=format_decimal(locked),
@@ -1003,35 +1186,75 @@ def _close_roundtrip(
                 "Spot base balance is still open after closing order"
             )
         leg["residual_dust"] = format_decimal(free)
-    leg["status"] = "CLOSED_FLAT"
+    leg.update(status="CLOSED_FLAT", position_flat=True)
+    return close
 
 
-def _record_close_failure(
+def _refresh_remaining(
     client: BinanceDemoClient,
     rules: SymbolRules,
     leg: dict[str, Any],
-    error: BinanceProbeError,
-) -> None:
-    leg.update(status="CLOSE_FAILED_POSITION_OPEN", close_warning=str(error))
+) -> bool | None:
+    """Record fresh remaining amounts and return whether exposure was observed."""
     if rules.market == "futures":
-        if "remaining_position_amt" not in leg:
-            leg["remaining_position_amt"] = None
-            try:
-                leg["remaining_position_amt"] = format_decimal(
-                    _futures_position(client, rules.symbol),
-                )
-            except BinanceProbeError:
-                pass  # Absence of fresh evidence must not be reported as flat.
-    elif "remaining_base_free" not in leg:
-        leg.update(remaining_base_free=None, remaining_base_locked=None)
+        leg["remaining_position_amt"] = None
         try:
-            free, locked = _spot_balance(client, rules.base_asset)
-            leg.update(
-                remaining_base_free=format_decimal(free),
-                remaining_base_locked=format_decimal(locked),
-            )
+            position = _futures_position(client, rules.symbol)
         except BinanceProbeError:
-            pass  # Retain the original close error and the unknown balance.
+            return None
+        leg["remaining_position_amt"] = format_decimal(position)
+        return position != 0
+
+    leg.update(remaining_base_free=None, remaining_base_locked=None)
+    try:
+        free, locked = _spot_balance(_spot_account(client), rules.base_asset)
+    except BinanceProbeError:
+        return None
+    leg.update(
+        remaining_base_free=format_decimal(free),
+        remaining_base_locked=format_decimal(locked),
+    )
+    return free != 0 or locked != 0
+
+
+def _enter_roundtrip(
+    client: BinanceDemoClient,
+    rules: SymbolRules,
+    params: dict[str, str],
+    polling: _Polling,
+    leg: dict[str, Any],
+) -> _Order | None:
+    base, prefix = _market_endpoint(client, rules.market)
+    path = f"{prefix}/order"
+    lookup = _OrderLookup(params)
+    leg["entry"] = lookup.evidence
+    try:
+        try:
+            response, _ = client.signed_request("POST", base, path, params)
+        except BinanceApiError as error:
+            if 400 <= error.status < 500 and error.status not in {408, 429}:
+                leg.update(status="ENTRY_REJECTED", error=str(error))
+                return None
+            raise
+        entry = lookup.observe(response) or _poll_order(
+            client, base, path, lookup, polling
+        )
+    except (BinanceApiError, BinanceTransportError):
+        try:
+            entry = _poll_order(client, base, path, lookup, polling, reconcile=True)
+        except BinanceProbeError as error:
+            warning = f"Entry exposure remains unverified: {error}"
+            leg.update(status="ENTRY_UNKNOWN_EXPOSURE", exposure_warning=warning)
+            if _refresh_remaining(client, rules, leg) is not False:
+                leg["close_warning"] = warning
+            return None
+
+    leg["entry"] = entry.evidence()
+    if entry.executed_qty == 0:
+        _refresh_remaining(client, rules, leg)
+        leg["status"] = "ENTRY_NOT_FILLED"
+        return None
+    return entry
 
 
 def _roundtrip_leg(
@@ -1042,33 +1265,35 @@ def _roundtrip_leg(
     polling: _Polling,
 ) -> dict[str, Any]:
     futures = rules.market == "futures"
-    if futures:
-        _ensure_futures_setup(client, rules.symbol)
     entry_side, close_side = (
         ("SELL", "BUY") if mode == "futures-short" else ("BUY", "SELL")
     )
     params = _order_parameters(rules.symbol, entry_side, sizing.quantity_str)
     params["newOrderRespType"] = "RESULT" if futures else "FULL"
     base, prefix = _market_endpoint(client, rules.market)
-    entry = _execute_order(client, base, f"{prefix}/order", params, polling)
-    if not entry.executed_qty:
-        raise BinanceTransportError(
-            f"Demo entry {entry.client_order_id} executed zero quantity"
-        )
-    leg = {
-        "mode": mode,
-        "sizing": _decimal_fields(asdict(sizing)),
-        "entry": entry.evidence(),
-    }
+    leg = {"mode": mode, "sizing": _decimal_fields(asdict(sizing))}
+    entry = _enter_roundtrip(client, rules, params, polling, leg)
+    if entry is None:
+        return leg
     try:
-        _close_roundtrip(client, rules, close_side, entry, polling, leg)
+        close = _close_roundtrip(client, rules, close_side, entry, polling, leg)
     except BinanceProbeError as error:
-        _record_close_failure(client, rules, leg, error)
+        leg.update(status="CLOSE_FAILED_POSITION_OPEN", close_warning=str(error))
+        if not {"remaining_position_amt", "remaining_base_free"} & leg.keys():
+            _refresh_remaining(client, rules, leg)
         return leg
 
-    leg["trades"] = _order_trades(
-        client, rules, entry.order_id, leg["close"]["order_id"]
-    )
+    try:
+        leg["trades"] = _order_trades(client, rules, entry.order_id, close.order_id)
+        complete = _trades_cover_orders(leg["trades"], entry, close)
+        warning = "Trade evidence does not cover both executed order quantities"
+    except (BinanceApiError, BinanceTransportError) as error:
+        complete = False
+        warning = str(error)
+    leg["trade_evidence_complete"] = complete
+    if not complete:
+        leg.update(status="CLOSED_FLAT_EVIDENCE_INCOMPLETE", evidence_warning=warning)
+        return leg
     if futures:
         for kind, key in (
             ("COMMISSION", "commission_income"),
@@ -1095,6 +1320,7 @@ def run_roundtrip_probe(
     poll_interval_s: float = 0.5,
 ) -> dict[str, Any]:
     _require_confirmation(execute_roundtrip, confirm_demo_order)
+    symbol = _normalize_symbol(symbol)
     if mode not in (*_ROUNDTRIP_LEGS, "all"):
         raise PreconditionError("Unknown Demo round-trip mode")
     if (
@@ -1109,11 +1335,38 @@ def run_roundtrip_probe(
     polling = _Polling(max_poll_attempts, poll_interval_s)
     for leg_mode in _ROUNDTRIP_LEGS if mode == "all" else (mode,):
         market = leg_mode.split("-")[0]
-        rules, sizing = _market_sizing(client, symbol, market, max_notional)
-        _require_flat(client, rules)
+        try:
+            rules, sizing = _market_sizing(client, symbol, market, max_notional)
+            spot_account = _require_flat(client, rules)
+            if spot_account is None:
+                _ensure_futures_setup(client, symbol)
+            else:
+                sizing = compute_spot_roundtrip_quantity(
+                    rules,
+                    sizing.reference_price,
+                    max_notional,
+                    fee_rate=_spot_taker_fee(spot_account),
+                )
+        except (
+            PreconditionError,
+            OrderSizingError,
+            BinanceApiError,
+            BinanceTransportError,
+        ) as error:
+            if not legs:
+                raise
+            legs.append(
+                {
+                    "mode": leg_mode,
+                    "status": "FAILED_BEFORE_ENTRY",
+                    "error": type(error).__name__,
+                    "message": str(error),
+                }
+            )
+            break
         leg = _roundtrip_leg(client, rules, sizing, leg_mode, polling)
         legs.append(leg)
-        if leg["status"] == "CLOSE_FAILED_POSITION_OPEN":
+        if leg["status"] != "CLOSED_FLAT":
             break
     return redact_payload(
         {
@@ -1155,7 +1408,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--credentials-from-env", action="store_true")
     parser.add_argument("--proxy")
     parser.add_argument("--timeout", type=float, default=15.0)
-    parser.add_argument("--max-notional", default="150")
+    parser.add_argument("--max-notional", default="150", help="Order cap in USDT")
     parser.add_argument(
         "--mode",
         choices=("futures-long", "futures-short", "spot-long", "all"),
@@ -1198,6 +1451,10 @@ def main(argv=None, *, transport=None, clock_ms=None, sleep=None, env=None) -> i
                 raise ConfirmationRequiredError(
                     "The confirmation flags are only valid for roundtrip",
                 )
+            try:
+                args.symbol = _normalize_symbol(args.symbol)
+            except PreconditionError as error:
+                raise _CliError(str(error)) from None
             if not math.isfinite(args.timeout) or args.timeout <= 0:
                 raise _CliError("--timeout must be positive and finite")
             proxy_url = None if args.proxy is None else validate_proxy_url(args.proxy)
@@ -1208,7 +1465,9 @@ def main(argv=None, *, transport=None, clock_ms=None, sleep=None, env=None) -> i
             )
             secrets = (credentials.api_key, credentials.api_secret)
             if transport is None:
-                transport = UrllibTransport(timeout=args.timeout, proxy_url=proxy_url)
+                transport = UrllibTransport(
+                    timeout=args.timeout, proxy_url=proxy_url, env=env
+                )
             client = BinanceDemoClient(
                 credentials,
                 transport=transport,
