@@ -42,7 +42,7 @@ COMPETING_TRIGGERS = (
 SOP = "daily-report-sop.md"
 PIN_FILE = "daily_release.py"
 HOST_SOURCES = ("run-daily.py", "daily_sync.py", "daily_host.py", "daily_paper.py",
-                "daily_handoff.py")
+                "daily_handoff.py", "daily_wechat_probe.py")
 HOST_FILES = (
     *HOST_SOURCES, "daily_lifecycle.py", "daily_support.py", PIN_FILE, SOP,
 )

@@ -2,14 +2,17 @@
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
 import stat
 import sys
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from time import sleep
 from zoneinfo import ZoneInfo
 
 from collection import (
@@ -28,11 +31,14 @@ from collection import (
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 from trend_v3.paper_authority import (  # noqa: E402
     read_json,
+    require_private_dir,
     scheduled_launch,
     strict_json,
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
+PROBE_LOCK_ATTEMPTS = 50
+PROBE_LOCK_DELAY = 0.1
 LOGIN_NOTICE = (
     "微信出现登录或安全验证，趋势动物读榜已暂停。"
     "请在官方微信手动处理，恢复后在原日报 tab 告知。"
@@ -291,6 +297,12 @@ def record_unsettled_header(scope, observed):
         scope["unsettled_observed_at"] = observed.isoformat()
 
 
+def record_verified_visual(state, observed):
+    prior = instant(state.get("last_verified_observed_at"))
+    if prior is None or observed > prior:
+        state["last_verified_observed_at"] = observed.isoformat()
+
+
 def prune_page_map(entries, updated):
     return {
         page: value for page, value in entries.items()
@@ -315,6 +327,7 @@ def board_observation(state, args, board, observed):
     previous = state.get("page_timestamp")
     if previous and current < previous:
         return empty | {"status": "older_version"}
+    record_verified_visual(state, observed)
     scope = write_probe_scope(state, args)
     settled_header = board.get("page_indicator") in (None, "green")
     if not settled_header:
@@ -624,26 +637,120 @@ def members_observation(state, args, payload, observed):
     }
 
 
-def apply_observation(state, args, payload, slot, observed):
+def recovery_observation_allowed(observed, launched_at, day):
+    if observed is None or observed < launched_at:
+        return False
+    observed_day = observed.date()
+    active_day = observed_day + timedelta(days=int(observed.hour >= 16))
+    return day in {observed_day.isoformat(), active_day.isoformat()}
+
+
+def current_time():
+    return datetime.now(TAIPEI)
+
+
+def reverify_grant(probe_state, visual, args, observed):
+    grant = probe_state.get("reverify") if probe_state else None
+    if not isinstance(grant, dict):
+        return False
+    token = grant.get("token")
+    issued_at = instant(grant.get("issued_at"))
+    expires_at = instant(grant.get("expires_at"))
+    now = current_time()
+    return (
+        grant.get("outcome") == "dispatched"
+        and grant.get("day") == args.day
+        and grant.get("launch") == args.launch
+        and grant.get("blocked_at") == visual.get("blocked_at")
+        and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token)
+        and re.fullmatch(r"[0-9a-f]{32}", args.reverify_token)
+        and hmac.compare_digest(token, args.reverify_token)
+        and issued_at is not None and expires_at is not None
+        and issued_at <= observed <= now <= expires_at
+    )
+
+
+def read_locked_probe_state(home, locks):
+    directory = home / ".config/trend-animals/daily-state"
+    path = directory / "wechat-probe-state.json"
+    try:
+        require_private_dir(directory)
+        path.lstat()
+        lock_probe_state(directory, locks)
+        state = read_json(path)
+    except BlockingIOError:
+        raise ValueError(
+            "hourly probe state is temporarily busy; retry shortly"
+        ) from None
+    except (OSError, ValueError):
+        return path, None
+    if type(state.get("schema")) is not int or state["schema"] != 1 or any(
+        state.get(key) is not None and not isinstance(state[key], dict)
+        for key in ("active_incident", "reverify")
+    ):
+        return path, None
+    return path, state
+
+
+def lock_probe_state(directory, locks):
+    # Acquire the scheduler's lock before the visual state's lock.
+    for attempt in range(PROBE_LOCK_ATTEMPTS):
+        try:
+            locks.enter_context(state_lock(directory / "hourly", nofollow=True))
+            return
+        except BlockingIOError:
+            if attempt + 1 == PROBE_LOCK_ATTEMPTS:
+                raise
+            sleep(PROBE_LOCK_DELAY)
+
+
+def finish_probe_recovery(path, probe_state, status, *, verified):
+    if status == "recovered":
+        probe_state["active_incident"] = None
+    if verified:
+        probe_state["reverify"].update(
+            token=None,
+            outcome="still_blocked" if status == "login_security" else status,
+        )
+    save(path, probe_state)
+
+
+def apply_observation(
+    state, args, payload, slot, observed, *, host_reverify_verified=False,
+):
     empty = {"candidates": [], "complete": False}
     latest = instant(state.get("slot"))
-    if latest and slot < latest:
-        return empty | {"status": "stale_slot"}
     if args.action == "recover":
+        if state.get("login_blocked") is not True:
+            status = "stale_slot" if latest and slot < latest else "recovery_unverified"
+            return empty | {"status": status}
+        if args.reverify_token is not None and not host_reverify_verified:
+            return empty | {"status": "recovery_unverified"}
+        if (
+            host_reverify_verified and payload.get("blocker") == "login_security"
+            and board_text(payload.get("source"))
+        ):
+            return empty | {"status": "login_security"}
+        observed_hour = observed.replace(minute=0, second=0, microsecond=0)
         updated = page_time(payload)
         blocked_at = instant(state.get("blocked_at"))
         if not (
-            state.get("login_blocked") is True
-            and blocked_at is not None and blocked_at < observed
-            and payload.get("manual_confirmation") is True
+            blocked_at is not None and blocked_at < observed
+            and (latest is None or observed_hour >= latest)
+            and (payload.get("manual_confirmation") is True or host_reverify_verified)
             and visual_scope(payload)
             and updated is not None and updated <= observed
         ):
             return empty | {"status": "recovery_unverified"}
-        state.update(login_blocked=False, slot=args.slot)
+        state.update(
+            login_blocked=False, slot=observed_hour.isoformat(timespec="minutes"),
+        )
         state.pop("active", None)
         state.pop("blocked_at", None)
+        record_verified_visual(state, observed)
         return empty | {"status": "recovered"}
+    if latest and slot < latest:
+        return empty | {"status": "stale_slot"}
     if state.get("login_blocked"):
         return empty | {"status": "login_security"}
     if slot != latest:
@@ -1174,6 +1281,7 @@ def probe_observation(state, args, payload, slot, observed, launched_at):
             "status": "scan_required", "scan_required": True, "reason": reason,
         }
     advance_probe_slot(state, args, args.slot)
+    record_verified_visual(state, observed)
     return empty | {"status": "unchanged", "page_timestamp": updated.isoformat()}
 
 
@@ -1265,20 +1373,25 @@ def main():
     parser.add_argument("--slot", required=True)
     parser.add_argument("--day", required=True)
     parser.add_argument("--launch", required=True)
+    parser.add_argument("--reverify-token")
     parser.add_argument(
         "action", choices=("status", "probe", "board", "members", "recover"),
     )
     parser.add_argument("input", type=Path, nargs="?")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
     slot = instant(args.slot)
     try:
+        if args.reverify_token is not None and args.action != "recover":
+            raise ValueError("reverify token is only valid for recovery")
         if slot is None:
             raise ValueError("visual observation needs a timezone-aware slot")
         report_day = slot.date() + timedelta(days=int(slot.hour >= 16))
         if (
-            slot.minute or slot.second or slot.microsecond
-            or report_day.isoformat() != args.day
-            or not re.fullmatch(r"[0-9a-f]{32}", args.launch)
+            not valid_date(args.day) or not re.fullmatch(r"[0-9a-f]{32}", args.launch)
+            or (args.action != "recover" and (
+                slot.minute or slot.second or slot.microsecond
+                or report_day.isoformat() != args.day
+            ))
         ):
             raise ValueError("invalid original report day, slot or launch")
         home = Path.home()
@@ -1299,14 +1412,24 @@ def main():
             raise ValueError("visual evidence path is required")
         payload = read_json(args.input)
         observed = instant(payload.get("observed_at"))
-        if not (observed and slot <= observed < slot + timedelta(hours=1)):
+        launched_at = datetime.fromtimestamp(receipt["created_ms"] / 1000, tz=TAIPEI)
+        if args.action == "recover":
+            if not recovery_observation_allowed(observed, launched_at, args.day):
+                raise ValueError(
+                    "visual recovery is outside the original report day or launch"
+                )
+        elif not (observed and slot <= observed < slot + timedelta(hours=1)):
             raise ValueError("visual evidence is outside its slot")
         if args.state.resolve() == args.input.resolve():
             raise ValueError("visual input and state paths must differ")
-        launched_at = datetime.fromtimestamp(receipt["created_ms"] / 1000, tz=TAIPEI)
         args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with state_lock(args.state):
+        with ExitStack() as locks:
+            probe_state, probe_path = None, None
+            if args.action == "recover":
+                probe_path, probe_state = read_locked_probe_state(home, locks)
+            locks.enter_context(state_lock(args.state))
             state = read_json(args.state) if args.state.exists() else {}
+            verified = False
             if args.action == "probe":
                 result = probe_observation(
                     state, args, payload, slot, observed, launched_at,
@@ -1315,9 +1438,23 @@ def main():
                 candidate = state.get("active", {}).get("candidates", {}).get(
                     payload.get("group")
                 ) if args.action == "members" else None
-                result = apply_observation(state, args, payload, slot, observed)
+                verified = (
+                    args.reverify_token is not None and probe_state is not None
+                    and reverify_grant(probe_state, state, args, observed)
+                )
+                result = apply_observation(
+                    state, args, payload, slot, observed,
+                    host_reverify_verified=verified,
+                )
                 archive_visual(args, payload, result, observed, candidate, launched_at)
             save(args.state, state)
+            status = result["status"]
+            if probe_state is not None and (
+                status == "recovered" or (verified and status == "login_security")
+            ):
+                finish_probe_recovery(
+                    probe_path, probe_state, status, verified=verified,
+                )
     except (OSError, ValueError, TypeError, AttributeError) as error:
         print(f"Hourly visual evidence rejected: {error}", file=sys.stderr)
         return 1

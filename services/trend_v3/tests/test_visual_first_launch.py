@@ -60,7 +60,7 @@ def test_host_prepare_loads_the_installed_space_and_packages_handoff(
     assert prepare.prepare(release, output, with_schedule=True) == PIN
     assert {p.name for p in output.iterdir()} == {
         "daily_host.py", "daily_sync.py", "daily_paper.py", "daily_handoff.py",
-        "daily_release.py", "run-daily.py", prior_job.name,
+        "daily_release.py", "daily_wechat_probe.py", "run-daily.py", prior_job.name,
     }
     assert prior_job.read_bytes() == original_plist
     assert plistlib.loads((output / prior_job.name).read_bytes()) == prior | {
@@ -91,8 +91,8 @@ def test_host_prepare_loads_the_installed_space_and_packages_handoff(
         )
         assert result.returncode == 0, result.stderr
     result = subprocess.run(
-        [sys.executable, "-B", "-c", "import daily_handoff"], cwd=install,
-        capture_output=True, text=True, env=environment, timeout=10,
+        [sys.executable, "-B", "-c", "import daily_handoff, daily_wechat_probe"],
+        cwd=install, capture_output=True, text=True, env=environment, timeout=10,
     )
     assert result.returncode == 0, result.stderr
 

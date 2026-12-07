@@ -19,12 +19,20 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import daily_wechat_probe
 from daily_lifecycle import cleanup_old_tabs, record_launch
 from daily_release import PIN, SERVICE_ROOT, SPACE_ID
+
+probe_wechat_window = daily_wechat_probe.probe_wechat_window
+notify_wechat_alert = daily_wechat_probe.send_configured_alert
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 HERDR_BUNDLE = Path("/Applications/Herdr.app")
 HERDR_STARTUP_SECONDS = 12
+CONFIRMED_NOT_SENT = frozenset({
+    "original tab busy", "Herdr focus unknown", "original tab activity changed",
+    "notice was not sent",
+})
 RESUME_ERROR = (
     "interrupted replacement cannot be safely resumed; inspect tabs and state"
 )
@@ -159,15 +167,17 @@ def hourly_command(root, day, launch, at):
     return shlex.join(command)
 
 
+def scheduled_origin(day, launch):
+    return (
+        f"Initialize the scheduled daily session for {day} (Asia/Taipei). "
+        f"Original immutable host launch ID: {launch}. "
+    )
+
+
 def hourly_prompt(home, day, launch, at, *, opening=False):
     skill = SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/SKILL.md"
     command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
-    origin = ""
-    if opening:
-        origin = (
-            f"Initialize the scheduled daily session for {day} (Asia/Taipei). "
-            f"Original immutable host launch ID: {launch}. "
-        )
+    origin = scheduled_origin(day, launch) if opening else ""
     return origin + (
         f"Read {home / '.config/trend-animals/daily-report-sop.md'} and {skill}. "
         f"小时视觉观察 {at.isoformat(timespec='minutes')}。"
@@ -205,6 +215,38 @@ def hourly_prompt(home, day, launch, at, *, opening=False):
         "T−1 日 16:00–23:59 只允许规划，不运行 scheduled-danger 或执行命令。"
         "从 T 日 00:00 起按同版 Skill 等独立执行交接。"
         "开仓须 T 日原 tab 新确认与有效市场窗口，旧回复不可跨日授权。"
+    )
+
+
+def available_evidence_prompt(home, day, launch, at, probe_status, *, opening=False):
+    command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
+    skill = SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/SKILL.md"
+    reason = daily_wechat_probe.ALERT_REASONS[probe_status]
+    origin = scheduled_origin(day, launch) if opening else ""
+    return origin + (
+        f"Read {home / '.config/trend-animals/daily-report-sop.md'} and {skill}. "
+        f"08:00 主机检查：{reason}。不要打开微信、操作登录或截取空白画面。\n"
+        f"小时命令: {command}\n"
+        "按同版 Skill 检查已有冻结视觉证据池，运行 generate.py held-exit-targets，"
+        "仅使用现有已授权的原件，缺失项留待核。已有经核实且适用于报告日的事实时，"
+        "用 generate.py publish-report 正常入口刊发完整日报。"
+    )
+
+
+def reverify_prompt(home, day, launch, at, token):
+    command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
+    verification = f"{command} recover --reverify-token {token}"
+    return (
+        "主机已检测到官方「趋势动物Pro」窗口，小时视觉暂停仍有效。"
+        "只读核实当前画面，不自动点击、打开微信或操作登录。"
+        "确认当前官方金融资产母榜及页面更新时间后，先提交现场证据：\n"
+        f"{verification} <evidence.json>\n"
+        "只在返回 recovered 后继续本小时观察和 held-exit-targets。"
+        "若仍显示登录或安全验证，保留观测时点、现场来源及 blocker: login_security，"
+        "运行以下命令并停止：\n"
+        f"{verification} <blocker.json>\n"
+        "以下小时指令仅在 recovered 后执行。\n"
+        + hourly_prompt(home, day, launch, at)
     )
 
 
@@ -247,7 +289,10 @@ def pinned_daily_sop(sop):
     return True
 
 
-def dispatch(home, root, day, tab_name, attempted, smoke, *, observation_at=None):
+def dispatch(
+    home, root, day, tab_name, attempted, smoke, *, observation_at=None,
+    unavailable_status=None,
+):
     app = home / ".local/bin/herdr-app"
     codex = home / ".local/bin/codex"
     sop = home / ".config/trend-animals/daily-report-sop.md"
@@ -308,7 +353,12 @@ def dispatch(home, root, day, tab_name, attempted, smoke, *, observation_at=None
         observation_at = observation_at or datetime.now(TAIPEI).replace(
             minute=0, second=0, microsecond=0,
         )
-        prompt = hourly_prompt(home, day, launch, observation_at, opening=True)
+        if unavailable_status is None:
+            prompt = hourly_prompt(home, day, launch, observation_at, opening=True)
+        else:
+            prompt = available_evidence_prompt(
+                home, day, launch, observation_at, unavailable_status, opening=True,
+            )
         try:
             cleanup_old_tabs(
                 home, root, observation_at.date().isoformat(),
@@ -385,7 +435,7 @@ def dispatch(home, root, day, tab_name, attempted, smoke, *, observation_at=None
     return f"tab created; terminal={terminals[0]} ({pending})"
 
 
-def run(home, day, tab_name, smoke, *, observation_at=None):
+def run(home, day, tab_name, smoke, *, observation_at=None, unavailable_status=None):
     root = home / ".local/share/trend-animals"
     state = root / ".dispatch"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -396,7 +446,7 @@ def run(home, day, tab_name, smoke, *, observation_at=None):
             return "dispatch already in progress; launch skipped"
         return dispatch(
             home, root, day, tab_name, state / f"{tab_name}.attempted", smoke,
-            observation_at=observation_at,
+            observation_at=observation_at, unavailable_status=unavailable_status,
         )
 
 
@@ -428,7 +478,7 @@ def notify_original(home, root, launch, notice):
         )
     except HerdrNotExecuted:
         return "notice was not sent"
-    except DispatchError:
+    except Exception:
         return "notice outcome unknown; slot reserved"
     if reply.get("started") is not True:
         return "notice acceptance unverified; slot reserved"
@@ -1673,6 +1723,44 @@ def replace_tab(home, root, day, now, *, clock=None):
         ) from None
 
 
+def observe_wechat(home, probe_path, visual, day, at):
+    try:
+        probe = probe_wechat_window()
+    except Exception:
+        probe = daily_wechat_probe.ProbeResult("probe_unavailable")
+    try:
+        state = daily_wechat_probe.update_probe_state(
+            home, probe_path, probe, visual, day, at, notify_wechat_alert,
+        )
+    except Exception:
+        # Independent alert I/O cannot stop the scheduled report. Without a
+        # trusted state write the scheduler cannot dispatch a reverify grant.
+        state = None
+    return probe, state
+
+
+def dispatch_reverify(home, root, launch, day, at, visual, probe, path, state):
+    try:
+        token = daily_wechat_probe.issue_reverify_grant(
+            path, state, visual, probe, day, launch["launch"], at,
+        )
+    except (OSError, ValueError):
+        return "visual checks paused"
+    try:
+        result = notify_original(
+            home, root, launch, reverify_prompt(home, day, launch["launch"], at, token),
+        )
+    except Exception:
+        result = "notice was not sent"
+    if result in CONFIRMED_NOT_SENT:
+        try:
+            daily_wechat_probe.mark_reverify_tab_busy(path, state)
+        except (OSError, ValueError):
+            # Preserve the reservation if the durable result is uncertain.
+            pass
+    return result
+
+
 def scheduled(home, now):
     at = now.astimezone(TAIPEI)
     if at.minute:
@@ -1693,22 +1781,50 @@ def scheduled(home, now):
         if marker.exists() and read_json(marker)["slot"] >= slot:
             return "slot already handled"
         reserve_slot(marker, {"slot": slot})
+        try:
+            visual = read_json(hourly_state(root))
+        except FileNotFoundError:
+            visual = {}
+        except (OSError, ValueError):
+            if at.hour == 16:
+                return run(home, day, f"trend507-{day}", False, observation_at=at)
+            return "visual checks paused"
+
+        probe_path = state / daily_wechat_probe.PROBE_STATE
+        probe, probe_state = observe_wechat(home, probe_path, visual, day, at)
         if at.hour == 16:
             return run(home, day, f"trend507-{day}", False, observation_at=at)
 
-        try:
-            if read_json(hourly_state(root)).get("login_blocked") is True:
+        if visual.get("login_blocked") is True:
+            if probe_state is None or not daily_wechat_probe.can_auto_reverify(
+                visual, probe_state, probe, day, at,
+            ):
                 return "visual checks paused"
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError):
-            return "visual checks paused"
+            try:
+                launch = scheduled_launch(home, root, day)
+            except FileNotFoundError:
+                return "visual checks paused"
+            return dispatch_reverify(
+                home, root, launch, day, at, visual, probe, probe_path, probe_state,
+            )
+
+        unavailable = probe.status in daily_wechat_probe.UNAVAILABLE
+        if unavailable and at.hour != 8:
+            return f"wechat unavailable ({probe.status})"
         try:
             launch = scheduled_launch(home, root, day)
         except FileNotFoundError:
             # Dispatch verifies inventory and prior attempts before creating a tab.
-            return run(home, day, f"trend507-{day}", False, observation_at=at)
-        notice = hourly_prompt(home, day, launch["launch"], at)
+            return run(
+                home, day, f"trend507-{day}", False, observation_at=at,
+                unavailable_status=probe.status if unavailable else None,
+            )
+        if unavailable:
+            notice = available_evidence_prompt(
+                home, day, launch["launch"], at, probe.status,
+            )
+        else:
+            notice = hourly_prompt(home, day, launch["launch"], at)
         return notify_original(home, root, launch, notice)
 
 

@@ -9,6 +9,18 @@
 - 新增 `python -m trend_v3.binance_demo_probe`，用于核对币安模拟盘现货及 USD-M 合约。默认只读，查询行情、账户、成交和现货杠杆接口支持情况。`order-test` 调用模拟盘的订单测试接口。`roundtrip` 需要双重确认，验证空仓和未挂单状态后才开仓。平仓失败会报告剩余仓位并停止后续操作。探针仅连接币安模拟盘白名单地址，JSON 输出会遮盖凭据与签名。
 - `--max-notional` 以 USDT 为单位，现货往返开仓前会预留基础币手续费并核对最低卖出金额。开仓结果不明时按客户订单号查询，保留已完成交易与可核实的仓位。代理仅支持 `http://` CONNECT，仍校验币安模拟盘的 HTTPS 证书。
 
+## 2026-12-07 — Trend V3 手工录入上下文校验与当日旧版日报手工刷新（#625）
+
+- 新增只读 `context`，核对可用的已冻结金融资产母榜、纪律版本和当日报告发布来源。`record --strict-context` 校验新填和结算沿用的大类与纪律，批量中有一项不符即整批回滚。
+- 已结回合支持更正截图中的买卖总额和均价。录入 Skill 先读取上下文，一次确认待核字段，并说明用户确认 USDT 与 USDC 按 1:1 折算时如何保留实际收益基数。
+- Mini 盘中切换发布版后，`--manual-delivery` 可刷新同一 launch 已上传的当天日报展示。刷新保留冻结源和版次，不更新执行授权时点或唤醒交接。Mini 发布切换须另行批准后运行 `release.py switch <SHA> --apply --sync-host`。
+
+## 2026-12-07 — Trend V3 宿主机微信只读探针、去重飞书提醒与无死锁恢复（#595）
+
+- 新增纯标准库宿主机模块 `services/trend_v3/host/daily_wechat_probe.py`（已同步纳入 `prepare.py` 与 `release.py` 打包、切换与回滚清单）：整点唤醒前以纯只读方式核验官方微信进程与「趋势动物Pro」窗口标题（零 `CGEvent` 注入、零窗口激活、零微信内部目录读取；无 Screen Recording 权限时对进程缺失与登录暂停照常生效，对微信已运行时的窗口标题核验诚实降级为 `probe_unavailable`）。
+- 宿主机 `run-daily.py` 在确认微信未运行或小程序窗口关闭时跳过无效夜间/日间整点唤醒，保留前一日 `16:00` 建 tab 与盘前 `08:00` 已有冻结视觉证据及 `held-exit-targets` 兜底唤醒；在 `daily-state/wechat-probe-state.json` 维护故障周期去重指纹，支持通过受控 `0600` 配置文件 `~/.config/trend-animals/wechat-alert.json` 复用现有 OpenTrader 飞书 App 机器人（内联或直接引用 `0600` env 文件，附确定性 `uuid` 幂等键，同时兼容飞书 Webhook、本地脚本与 macOS 通知），同一未恢复周期最多提醒 1 次、恢复后静默复位，通知异常脱敏且不阻塞调度。
+- 解除 `hourly_visual.py recover` 的整点、60 分钟槽位及 `16:00` 跨日死锁（支持任意时刻跨槽位与 `16:00` 后恢复当日报告，同时保留 launch 回执绑定、可见母榜证明、`blocked_at < observed_at`、`updated <= observed_at` 与 `manual_confirmation` 保护；正常 `status`/`probe`/`board`/`members` 仍严格按整点与 1 小时槽位校验）；`login_blocked` 下若探针确认窗口重现且满足冷却与防死循环守卫，宿主机签发一次性受信任 `--reverify-token` 驱动空闲原 tab 只读复验。此为源码与主机候选，Mini 定时发布切换及本机通知配置待另行授权。
+
 ## 2026-12-07 — Trend V3 通用手工模拟成交（#613）
 
 - 手工台账支持股票、ETF、期货、永续合约、加密货币和期权等标的，可登记小数数量、直接补记已结回合，并从同一条原始图文消息原子登记多笔。

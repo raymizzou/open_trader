@@ -9,20 +9,21 @@ release named by its full commit. It copies these candidates into a new output
 folder and generates `daily_release.py`. It reads the existing launcher’s
 literal space ID or its installed `daily_release.py` binding without executing
 either file. The release set includes `run-daily.py`, `daily_sync.py`,
-`daily_host.py`, `daily_paper.py`, `daily_handoff.py`, and `daily_release.py`.
+`daily_host.py`, `daily_paper.py`, `daily_handoff.py`, `daily_wechat_probe.py`,
+and `daily_release.py`.
 With `--with-lifecycle`, it also prepares the installed private `daily_lifecycle.py`
 with only its delivery-path lookup changed. It accepts the audited baseline hash
 or that exact compatibility patch, rejects other drift, and never executes the
-installed source. Include this seventh file in installation, backup and rollback.
+installed source. Include the lifecycle candidate in installation, backup and rollback.
 Installation remains a separately authorized operation. Keep the existing
 `daily_support.py`, Foundation metadata bridge, approved
 share identity and host ownership protections. Install outside the daily writable
 workspace. Verify the scheduled SOP, generated release, publisher and sync pin
 all identify the same release before enabling the candidates.
-Record hashes for all seven prepared files and the rendered SOP. Back up those
+Record hashes for the prepared files and the rendered SOP. Back up those
 same installed paths and record which paths are absent. A rollback restores
-the previous files and SOP together, including removal of the newly introduced
-`daily_handoff.py` if the backup recorded it as absent. Preserve revision,
+the previous files and SOP together and removes files the backup recorded as
+absent, including `daily_wechat_probe.py` on its first installation. Preserve revision,
 handoff, upload, broker, and order state for reconciliation.
 
 The existing host sync performs the copy. It recomputes the display from the
@@ -182,9 +183,44 @@ observes the current slot only. The host reserves each slot in trusted
 A selected idle original receives a native draft-aware send with the idle
 guard. A possibly submitted notice keeps its reservation after timeout.
 Unverifiable launches, previous attempts, same-name tabs and dispatch locks
-block replacements. A paused or unreadable shared visual state prevents
-hourly notices and recovery launches. The 16:00 startup can still create the
-next original and reads this state before accessing the mini-program.
+block replacements. An unreadable shared visual state pauses hourly notices.
+The 16:00 startup can still create the next original. That tab reads the visual
+state before accessing the mini-program.
+
+The scheduler checks the official WeChat process and exact `趋势动物Pro` window
+title before notifying an original. The probe reads existing Screen Recording
+permission and returns unavailable if it cannot verify window state. In that
+case the usual visual pause and dispatch rules apply. A confirmed absence
+skips the ordinary hourly wake. At 08:00, an existing original can use frozen,
+verified evidence and run `held-exit-targets` without opening WeChat. If its
+launch receipt is missing, the normal one-time startup rules apply.
+
+When the visual state records a login or security blocker, automatic
+reverification requires a visible window, at least 30 elapsed minutes and a
+later whole-hour slot. Only the verified original receives the single-use
+grant, which expires 55 minutes after issuance. If access is still blocked,
+another wake requires a changed window, a confirmed absence followed by
+visibility, or a different report day. A busy original can be retried at the
+next eligible hour. The tab reads the current screen first. Recovery requires
+verified financial-board evidence and preserves existing completed observations.
+Manual recovery can use the current observation outside its original hour.
+
+The optional owner-only `~/.config/trend-animals/wechat-alert.json` selects one
+alert sink. Keep this file and any referenced environment file private
+(`0600`, regular files, no symlinks).
+
+| `type` | Required fields |
+| --- | --- |
+| `feishu_app` | `app_id`, `app_secret`, `receive_id_type`, `receive_id`, or an absolute `env_file` with the corresponding `OPEN_TRADER_FEISHU_*` keys |
+| `feishu_webhook` | HTTPS `url`, with optional Feishu signing `secret` |
+| `command` | Absolute executable `path`, owned by the current user and writable only by that owner. It receives redacted JSON on stdin. |
+| `macos_notification` | No additional fields. Uses the system notification command. |
+
+The host stores one incident across consecutive outage kinds in private
+`daily-state/wechat-probe-state.json`. A failed alert can retry once with the
+same incident ID. Recovery clears the incident silently. Missing alert
+configuration or failed delivery leaves report dispatch independent. The
+probe state file stays in place across release switches and rollbacks.
 
 The original tab publishes through the same-release normal `publish-report`
 entry as soon as applicable verified facts are available after the previous
@@ -254,12 +290,22 @@ order receipts.
 只按该证据保留最近适用持仓并标待核。无可核上一笔数额时继续成稿，
 手工持仓显示待核。通用录入支持各类标的、非整数数量和直接已结回合。
 同条图文消息可用一次原文验证批量登记，某项失败时整批回滚。
+拟定或登记前先运行 `trend_v3.manual_trade context [report_day]`。此入口只读，
+报告日默认使用台北当天，`--as-of` 可指定有效的历史截至时点。核对
+`board_groups`、`active_discipline` 和当日报告与已安装 pin 的关系。
+录入使用 `trend_v3.manual_trade record --strict-context`，在大类、纪律或
+已有回合的结算归属无法通过校验时拒绝写入。仅用户明确要求按历史纪律
+补录时可省略该开关。
 手工回合按原大类和已冻结纪律计入胜率。用户已报或能由实报金额和正收益
 基数计算的收益率计入盈亏比和 Kelly。费用与盈亏口径可选。
 带手工账本的刷新用 `kelly-table-v9`，旧展示证据按原版本核验。
 
 已有当日正式报告时，从获准主机运行已安装的 `daily_host.py --manual-delivery`。
 入口使用台北当天与现有 launch 归属，沿用原版次、路径和完整文件校验。
+盘中切换 Mini `PIN` 后，若同一 launch 已上传当天日报且存在已核手工事件，
+该入口仍可刷新展示。刷新保留冻结源与原授权时点，规划和执行交接都不唤醒。
+旧版日报对应其他 launch 或缺少已核手工事件时，手工交付仍待处理。
+常规同步仅核对旧版日报已有字节。
 没有首版时留待正常首发。仅在当前版的完整目标文件读回、摘要和上传状态
 均核实后登记交付。以 `status DATE` 及原事件核对待交付或恢复。
 读取会话遵循正常官方回读路径；单独的状态输出留在私有证据。
