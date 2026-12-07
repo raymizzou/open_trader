@@ -342,6 +342,7 @@ def host_upgrade(mini, *, lifecycle=False):
     (target_host / "prepare.py").write_text(prepare)
     for name in (
         "daily_sync.py", "daily_host.py", "daily_paper.py", "daily_handoff.py",
+        "daily_wechat_probe.py",
     ):
         (target_host / name).write_text(f"# target {name}\n")
     (target_host / "run-daily.py").write_text(
@@ -352,6 +353,9 @@ def host_upgrade(mini, *, lifecycle=False):
 
 def test_switch_apply_sync_host_lifecycle_schedule_and_launchd_reload(mini):
     target = host_upgrade(mini, lifecycle=True)
+    probe_state = mini.state / "wechat-probe-state.json"
+    write_json(probe_state, {"schema": 1, "reverify": {"outcome": "dispatched"}})
+    saved_probe = probe_state.read_bytes()
 
     code, result = run(
         mini, "switch", target, "--sync-host", "--with-lifecycle",
@@ -359,8 +363,9 @@ def test_switch_apply_sync_host_lifecycle_schedule_and_launchd_reload(mini):
     )
 
     assert code == 0, result
+    assert probe_state.read_bytes() == saved_probe
     for name in ("run-daily.py", "daily_sync.py", "daily_host.py", "daily_paper.py",
-                 "daily_handoff.py"):
+                 "daily_handoff.py", "daily_wechat_probe.py"):
         source = mini.releases / target / "services/trend_v3/host" / name
         assert (mini.config / name).read_bytes() == source.read_bytes()
     expected_lifecycle = (
@@ -378,8 +383,8 @@ def test_switch_apply_sync_host_lifecycle_schedule_and_launchd_reload(mini):
     backup = json.loads(manifest.read_text())
     assert set(backup["prior_changed_files"]) == {
         "run-daily.py", "daily_sync.py", "daily_host.py", "daily_paper.py",
-        "daily_handoff.py", "daily_lifecycle.py", "daily_release.py",
-        "daily-report-sop.md", mini.plist.name,
+        "daily_handoff.py", "daily_wechat_probe.py", "daily_lifecycle.py",
+        "daily_release.py", "daily-report-sop.md", mini.plist.name,
     }
     assert backup["launchd_reloaded"] is True
     assert result["verification"]["launchd"]["loaded"] is True
@@ -439,6 +444,7 @@ def test_switch_blocks_on_inflight_work_and_mutation_lock(mini):
 def test_rollback_dry_run_and_apply_restores_manifest_and_unlinks_absent(mini):
     target = host_upgrade(mini)
     handoff = mini.config / "daily_handoff.py"
+    probe = mini.config / "daily_wechat_probe.py"
     receipt = mini.state / "2026-12-06.host-status.json"
     write_json(receipt, {"status": "denied"})
     existing = [mini.pin, mini.sop, mini.config / "run-daily.py", mini.plist]
@@ -446,7 +452,7 @@ def test_rollback_dry_run_and_apply_restores_manifest_and_unlinks_absent(mini):
         path.chmod(0o600)
     before = {path: (path.read_bytes(), path.stat().st_mode) for path in existing}
     history = tree_contents(mini.state)
-    assert not handoff.exists()
+    assert not handoff.exists() and not probe.exists()
     code, applied = run(
         mini, "switch", target, "--sync-host", "--with-schedule",
         "--reload-launchd", "--apply",
@@ -455,13 +461,14 @@ def test_rollback_dry_run_and_apply_restores_manifest_and_unlinks_absent(mini):
     backup = Path(applied["backup_dir"])
     manifest = json.loads((backup / "backup-manifest.json").read_text())
     assert manifest["prior_changed_files"][handoff.name] == {"present": False}
+    assert manifest["prior_changed_files"][probe.name] == {"present": False}
     switched = tree_contents(mini.home)
 
     code, plan = run(mini, "rollback")
     assert code == 0, plan
     assert plan["dry_run"] is True
     assert plan["backup_dir"] == str(backup)
-    assert handoff.name in plan["remove"]
+    assert handoff.name in plan["remove"] and probe.name in plan["remove"]
     assert mini.plist.name in plan["restore"]
     assert plan["reload_launchd"] is True
     assert tree_contents(mini.home) == switched
@@ -475,7 +482,7 @@ def test_rollback_dry_run_and_apply_restores_manifest_and_unlinks_absent(mini):
         path: (path.read_bytes(), path.stat().st_mode) for path in existing
     }
     assert restored_files == before
-    assert not handoff.exists()
+    assert not handoff.exists() and not probe.exists()
     assert mini.loaded.read_bytes() == before[mini.plist][0]
     assert tree_contents(mini.state) == history
     assert mini.launch_calls() == ["bootout", "bootstrap", "print"] * 2

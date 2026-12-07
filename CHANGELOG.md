@@ -4,6 +4,12 @@
 
 # Changelog
 
+## 2026-12-07 — Trend V3 宿主机微信只读探针、去重飞书提醒与无死锁恢复（#595）
+
+- 新增纯标准库宿主机模块 `services/trend_v3/host/daily_wechat_probe.py`（已同步纳入 `prepare.py` 与 `release.py` 打包、切换与回滚清单）：整点唤醒前以纯只读方式核验官方微信进程与「趋势动物Pro」窗口标题（零 `CGEvent` 注入、零窗口激活、零微信内部目录读取；无 Screen Recording 权限时对进程缺失与登录暂停照常生效，对微信已运行时的窗口标题核验诚实降级为 `probe_unavailable`）。
+- 宿主机 `run-daily.py` 在确认微信未运行或小程序窗口关闭时跳过无效夜间/日间整点唤醒，保留前一日 `16:00` 建 tab 与盘前 `08:00` 已有冻结视觉证据及 `held-exit-targets` 兜底唤醒；在 `daily-state/wechat-probe-state.json` 维护故障周期去重指纹，支持通过受控 `0600` 配置文件 `~/.config/trend-animals/wechat-alert.json` 复用现有 OpenTrader 飞书 App 机器人（内联或直接引用 `0600` env 文件，附确定性 `uuid` 幂等键，同时兼容飞书 Webhook、本地脚本与 macOS 通知），同一未恢复周期最多提醒 1 次、恢复后静默复位，通知异常脱敏且不阻塞调度。
+- 解除 `hourly_visual.py recover` 的整点、60 分钟槽位及 `16:00` 跨日死锁（支持任意时刻跨槽位与 `16:00` 后恢复当日报告，同时保留 launch 回执绑定、可见母榜证明、`blocked_at < observed_at`、`updated <= observed_at` 与 `manual_confirmation` 保护；正常 `status`/`probe`/`board`/`members` 仍严格按整点与 1 小时槽位校验）；`login_blocked` 下若探针确认窗口重现且满足冷却与防死循环守卫，宿主机签发一次性受信任 `--reverify-token` 驱动空闲原 tab 只读复验。此为源码与主机候选，Mini 定时发布切换及本机通知配置待另行授权。
+
 ## 2026-12-07 — Trend V3 通用手工模拟成交（#613）
 
 - 手工台账支持股票、ETF、期货、永续合约、加密货币和期权等标的，可登记小数数量、直接补记已结回合，并从同一条原始图文消息原子登记多笔。

@@ -9,20 +9,21 @@ release named by its full commit. It copies these candidates into a new output
 folder and generates `daily_release.py`. It reads the existing launcher’s
 literal space ID or its installed `daily_release.py` binding without executing
 either file. The release set includes `run-daily.py`, `daily_sync.py`,
-`daily_host.py`, `daily_paper.py`, `daily_handoff.py`, and `daily_release.py`.
+`daily_host.py`, `daily_paper.py`, `daily_handoff.py`, `daily_wechat_probe.py`,
+and `daily_release.py`.
 With `--with-lifecycle`, it also prepares the installed private `daily_lifecycle.py`
 with only its delivery-path lookup changed. It accepts the audited baseline hash
 or that exact compatibility patch, rejects other drift, and never executes the
-installed source. Include this seventh file in installation, backup and rollback.
+installed source. Include the lifecycle candidate in installation, backup and rollback.
 Installation remains a separately authorized operation. Keep the existing
 `daily_support.py`, Foundation metadata bridge, approved
 share identity and host ownership protections. Install outside the daily writable
 workspace. Verify the scheduled SOP, generated release, publisher and sync pin
 all identify the same release before enabling the candidates.
-Record hashes for all seven prepared files and the rendered SOP. Back up those
+Record hashes for the prepared files and the rendered SOP. Back up those
 same installed paths and record which paths are absent. A rollback restores
-the previous files and SOP together, including removal of the newly introduced
-`daily_handoff.py` if the backup recorded it as absent. Preserve revision,
+the previous files and SOP together and removes files the backup recorded as
+absent, including `daily_wechat_probe.py` on its first installation. Preserve revision,
 handoff, upload, broker, and order state for reconciliation.
 
 The existing host sync performs the copy. It recomputes the display from the
@@ -182,9 +183,44 @@ observes the current slot only. The host reserves each slot in trusted
 A selected idle original receives a native draft-aware send with the idle
 guard. A possibly submitted notice keeps its reservation after timeout.
 Unverifiable launches, previous attempts, same-name tabs and dispatch locks
-block replacements. A paused or unreadable shared visual state prevents
-hourly notices and recovery launches. The 16:00 startup can still create the
-next original and reads this state before accessing the mini-program.
+block replacements. An unreadable shared visual state pauses hourly notices.
+The 16:00 startup can still create the next original. That tab reads the visual
+state before accessing the mini-program.
+
+The scheduler checks the official WeChat process and exact `趋势动物Pro` window
+title before notifying an original. The probe reads existing Screen Recording
+permission and returns unavailable if it cannot verify window state. In that
+case the usual visual pause and dispatch rules apply. A confirmed absence
+skips the ordinary hourly wake. At 08:00, an existing original can use frozen,
+verified evidence and run `held-exit-targets` without opening WeChat. If its
+launch receipt is missing, the normal one-time startup rules apply.
+
+When the visual state records a login or security blocker, automatic
+reverification requires a visible window, at least 30 elapsed minutes and a
+later whole-hour slot. Only the verified original receives the single-use
+grant, which expires 55 minutes after issuance. If access is still blocked,
+another wake requires a changed window, a confirmed absence followed by
+visibility, or a different report day. A busy original can be retried at the
+next eligible hour. The tab reads the current screen first. Recovery requires
+verified financial-board evidence and preserves existing completed observations.
+Manual recovery can use the current observation outside its original hour.
+
+The optional owner-only `~/.config/trend-animals/wechat-alert.json` selects one
+alert sink. Keep this file and any referenced environment file private
+(`0600`, regular files, no symlinks).
+
+| `type` | Required fields |
+| --- | --- |
+| `feishu_app` | `app_id`, `app_secret`, `receive_id_type`, `receive_id`, or an absolute `env_file` with the corresponding `OPEN_TRADER_FEISHU_*` keys |
+| `feishu_webhook` | HTTPS `url`, with optional Feishu signing `secret` |
+| `command` | Absolute executable `path`, owned by the current user and writable only by that owner. It receives redacted JSON on stdin. |
+| `macos_notification` | No additional fields. Uses the system notification command. |
+
+The host stores one incident across consecutive outage kinds in private
+`daily-state/wechat-probe-state.json`. A failed alert can retry once with the
+same incident ID. Recovery clears the incident silently. Missing alert
+configuration or failed delivery leaves report dispatch independent. The
+probe state file stays in place across release switches and rollbacks.
 
 The original tab publishes through the same-release normal `publish-report`
 entry as soon as applicable verified facts are available after the previous
