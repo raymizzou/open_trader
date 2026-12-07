@@ -239,6 +239,21 @@ def _quantity_value(value):
     )
 
 
+def _reject_fractional_number(_value):
+    raise ValueError("fractional numbers must be quoted strings")
+
+
+def _check_exact_numbers(value):
+    if isinstance(value, float):
+        _reject_fractional_number(value)
+    if isinstance(value, dict):
+        for item in value.values():
+            _check_exact_numbers(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_exact_numbers(item)
+
+
 def _quantity(value):
     try:
         amount = Decimal(str(value))
@@ -393,7 +408,6 @@ def _closed_round(body, now):
     if not RESULT_FACTS & body.keys():
         raise ValueError("closed round requires pnl, return_rate or outcome")
     _require_attribution(body)
-    body["group"] = body["group"].strip()
     if "quantity" in body:
         body["quantity"] = _quantity(body["quantity"])
     _instrument(body, settled=True)
@@ -422,6 +436,8 @@ def _labels(body):
             or len(body[key]) > 120
         ):
             raise ValueError(f"invalid {key}")
+    if body.get("group") is not None:
+        body["group"] = body["group"].strip()
 
 
 def _rows(db):
@@ -582,7 +598,7 @@ def _select_round(body, rounds, totals, distinct):
             if supplied := {
                 key: body[key]
                 for key in ("group", "discipline")
-                if not opening.get(key)
+                if key in body and body[key] != opening.get(key)
             }:
                 body["settlement_attribution"] = supplied
     return rid
@@ -609,7 +625,53 @@ def _same_occurrence(request, saved):
     )
 
 
-def _existing(db, source_id, request, fingerprint, distinct):
+def _reported_product(row):
+    if row.get("explicit_future"):
+        return "future"
+    product = row.get("product")
+    if product == "future" and row["action"] != "closed_round":
+        return None
+    return product
+
+
+def _matching_settlement_instrument(request, saved):
+    requested_product = _reported_product(request)
+    saved_product = _reported_product(saved)
+    return (
+        request.get("market") == saved.get("market")
+        and request["contract"] == saved["contract"]
+        and (
+            requested_product == saved_product
+            or requested_product in (None, "other")
+            or saved_product in (None, "other")
+        )
+    )
+
+
+def _possible_settlement_replay(request, rows, now):
+    date = request["trade_day"]
+    rounds, fills, totals = _project(rows, date, now)
+    for fill in fills:
+        opening = rounds[fill["round_id"]]
+        if fill["trade_day"] != date or not _matching_settlement_instrument(
+            request, opening,
+        ):
+            continue
+        if fill["action"] == "closed_round":
+            requested_at, saved_at = request.get("trade_at"), fill.get("trade_at")
+            if not (requested_at and saved_at and requested_at != saved_at):
+                return True
+        elif (
+            fill["action"] in {"close", "close_all"}
+            and not fill.get("overlap_pending")
+            and not totals[fill["round_id"]]
+            and RESULT_FACTS & opening.keys()
+        ):
+            return True
+    return False
+
+
+def _existing(db, source_id, request, fingerprints, distinct, now):
     row = db.execute(
         "SELECT e.body, COALESCE(r.fingerprint, e.fingerprint) fingerprint "
         "FROM events e LEFT JOIN source_replays r "
@@ -618,14 +680,15 @@ def _existing(db, source_id, request, fingerprint, distinct):
         (source_id, source_id),
     ).fetchone()
     if row is not None:
-        if row["fingerprint"] != fingerprint:
+        if row["fingerprint"] not in fingerprints:
             raise ValueError("original message already recorded with different facts")
         return strict_json(row["body"])
     if distinct:
         return None
     exact = list(
         db.execute(
-            "SELECT body FROM events WHERE fingerprint=? ORDER BY seq", (fingerprint,)
+            "SELECT body FROM events WHERE fingerprint IN (?, ?) ORDER BY seq",
+            fingerprints,
         )
     )
     if len(exact) > 1:
@@ -633,18 +696,10 @@ def _existing(db, source_id, request, fingerprint, distinct):
     if exact:
         result = strict_json(exact[0]["body"])
     elif request["action"] == "closed_round":
-        if any(
-            row["action"] == "closed_round"
-            and row.get("market") == request.get("market")
-            and row["contract"] == request["contract"]
-            and row["trade_day"] == request["trade_day"]
-            and not (
-                row.get("trade_at") and request.get("trade_at")
-                and row["trade_at"] != request["trade_at"]
+        if _possible_settlement_replay(request, _rows(db), now):
+            raise ValueError(
+                "possible replay; identify the original fill or confirm another"
             )
-            for row in _rows(db)
-        ):
-            raise ValueError("possible replay; identify the original closed round")
         return None
     elif request["action"] in FILL_ACTIONS:
         possible = [row for row in _rows(db) if _same_occurrence(request, row)]
@@ -662,7 +717,7 @@ def _existing(db, source_id, request, fingerprint, distinct):
         return None
     db.execute(
         "INSERT INTO source_replays VALUES (?, ?, ?)",
-        (source_id, result["event_id"], fingerprint),
+        (source_id, result["event_id"], fingerprints[0]),
     )
     return result
 
@@ -730,7 +785,10 @@ def _normalize_result(body):
 
 def _settlement_attribution(body, opening):
     for key in ("group", "discipline"):
-        if opening.get(key) and body.get(key) not in (None, opening[key]):
+        recorded = opening.get(key)
+        if key == "group" and recorded:
+            recorded = recorded.strip()
+        if recorded and body.get(key) not in (None, recorded):
             raise ValueError(f"round settlement conflicts with opening {key}")
     _require_attribution(opening | body)
 
@@ -783,8 +841,14 @@ def _result_day(body, rounds, fills, totals):
         raise ValueError("round result requires a fully closed round")
     opening = rounds[rid]
     _settlement_attribution(body, opening)
-    if "currency" in body and opening["action"] != "closed_round":
-        raise ValueError("result currency must match the opening fill")
+    if "currency" in body:
+        effective = opening.get("currency") or MARKETS.get(opening.get("market"))
+        currency = body["currency"]
+        if (
+            not isinstance(currency, str) or not CURRENCY.fullmatch(currency)
+            or (effective is not None and currency != effective)
+        ):
+            raise ValueError("result currency must match the round currency")
     if (outcome := _checked_outcome(opening | body)) is not None:
         body["outcome"] = outcome
     return max(fill["trade_day"] for fill in closes)
@@ -795,6 +859,9 @@ def _record_item(db, body, source_id, origin, now):
     action = body.get("action")
     if not isinstance(action, str):
         raise ValueError("unrecognized manual trade action")
+    labels = body.get("changes") if action == "correct" else body
+    reported_group = labels.get("group") if isinstance(labels, dict) else None
+    explicit_future = action in FILL_ACTIONS and body.get("product") == "future"
     if action in FILL_ACTIONS:
         _fill(body, now, legacy=origin["kind"] == "legacy")
     elif action == "closed_round":
@@ -807,13 +874,29 @@ def _record_item(db, body, source_id, origin, now):
         raise ValueError("unrecognized manual trade action")
     distinct = body.pop("distinct_fill", False)
     fingerprint = _digest(body)
-    result = _existing(db, source_id, body, fingerprint, distinct)
+    previous_fingerprint = fingerprint
+    # Before group normalization, an exact retry could include padded attribution.
+    if (
+        action != "closed_round" and isinstance(reported_group, str)
+        and reported_group != reported_group.strip()
+    ):
+        previous_labels = {"group": reported_group}
+        previous_body = (
+            body | {"changes": body["changes"] | previous_labels}
+            if action == "correct" else body | previous_labels
+        )
+        previous_fingerprint = _digest(previous_body)
+    result = _existing(
+        db, source_id, body, (fingerprint, previous_fingerprint), distinct, now,
+    )
     if result is not None:
         return _receipt(result)
     rows = _rows(db)
     report_day = now.astimezone(TAIPEI).date().isoformat()
     body["event_id"] = _digest(["event", source_id])
     body["origin"] = origin
+    if explicit_future:
+        body["explicit_future"] = True
     if action == "correct":
         _, fills, _ = _project(rows, report_day, now)
         target = next(
@@ -830,8 +913,6 @@ def _record_item(db, body, source_id, origin, now):
             "open", "closed_round",
         ):
             raise ValueError("opening attribution requires the original opening fill")
-        if target["action"] == "closed_round":
-            _require_attribution(target | body["changes"])
         body.update(round_id=target["round_id"], trade_day=target["trade_day"])
     elif action == "result":
         rounds, fills, totals = _project(rows, report_day, now)
@@ -849,13 +930,41 @@ def _record_item(db, body, source_id, origin, now):
         ):
             raise ValueError("manual fill predates the round opening")
     recorded_at = now.astimezone(UTC).isoformat()
-    _project(rows + [body | {"recorded_at": recorded_at}], report_day, now)
+    projected, _, totals = _project(
+        rows + [body | {"recorded_at": recorded_at}], report_day, now,
+    )
+    if action == "correct":
+        rid = body["round_id"]
+        if not totals[rid] and RESULT_FACTS & projected[rid].keys():
+            _require_attribution(projected[rid])
     db.execute(
         "INSERT INTO events (event_id, source_id, fingerprint, recorded_at, body)"
         " VALUES (?, ?, ?, ?, ?)",
         (body["event_id"], source_id, fingerprint, recorded_at, _encoded(body)),
     )
     return _receipt(body)
+
+
+def _legacy_operator_id(operator_id):
+    return _digest(["legacy-operator", operator_id])
+
+
+def _operator_event(db, operator_id):
+    return db.execute("""
+        SELECT e.event_id, CASE
+            WHEN r.source_id = :legacy_alias THEN 'legacy'
+            WHEN r.source_id = :operator OR e.source_id = :operator THEN 'operator'
+            ELSE json_extract(e.body, '$.origin.kind')
+        END AS kind
+        FROM events e
+        LEFT JOIN source_replays r ON r.event_id = e.event_id
+            AND r.source_id IN (:operator, :legacy_alias)
+        WHERE e.source_id = :operator OR r.source_id IS NOT NULL
+           OR json_extract(e.body, '$.origin.operator_message') = :operator
+        ORDER BY e.seq
+        LIMIT 1
+    """, {"operator": operator_id, "legacy_alias": _legacy_operator_id(operator_id)}
+    ).fetchone()
 
 
 def _record_batch(db, body, operator_id, origin, now, saved):
@@ -879,11 +988,7 @@ def _record_batch(db, body, operator_id, origin, now, saved):
             "batch requires 1 to 100 trade items without their own sources"
         )
     if saved is None:
-        if db.execute(
-            "SELECT 1 FROM events WHERE source_id=? "
-            "UNION ALL SELECT 1 FROM source_replays WHERE source_id=?",
-            (operator_id, operator_id),
-        ).fetchone() is not None:
+        if _operator_event(db, operator_id) is not None:
             raise ValueError("original message already recorded with different facts")
         db.execute("INSERT INTO batches VALUES (?, ?)", (operator_id, _digest(items)))
     return {
@@ -898,6 +1003,7 @@ def _record_batch(db, body, operator_id, origin, now, saved):
 def record(root, home, body, now, *, legacy=None, clock=None):
     if not isinstance(body, dict):
         raise ValueError("manual trade input must be an object")
+    _check_exact_numbers(body)
     body = dict(body)
     reference = body.pop("source", None)
     mapping = (
@@ -925,7 +1031,20 @@ def record(root, home, body, now, *, legacy=None, clock=None):
             return _record_batch(db, body, operator_id, origin, now, saved)
         if saved is not None:
             raise ValueError("original message already recorded with different facts")
-        return _record_item(db, body, source_id, origin, now)
+        previous = _operator_event(db, operator_id)
+        if previous is not None and previous["kind"] != origin["kind"]:
+            raise ValueError("original message already recorded with different facts")
+        receipt = _record_item(db, body, source_id, origin, now)
+        if legacy:
+            if previous is not None and previous["event_id"] != receipt["event_id"]:
+                raise ValueError(
+                    "original message already recorded with different facts"
+                )
+            db.execute("""
+                INSERT OR IGNORE INTO source_replays
+                SELECT ?, event_id, fingerprint FROM events WHERE event_id = ?
+            """, (_legacy_operator_id(operator_id), receipt["event_id"]))
+        return receipt
 
 
 def _original_legacy(item, market, now):
@@ -1187,7 +1306,7 @@ def main(argv=None, *, clock=None):
             raw = sys.stdin.read(MAX_INPUT_CHARS + 1)
             if len(raw) > MAX_INPUT_CHARS:
                 raise ValueError("manual trade input exceeds the supported size")
-            body = strict_json(raw)
+            body = strict_json(raw, parse_float=_reject_fractional_number)
             result = (
                 record(root, home, body, now, clock=clock)
                 if args.command == "record"

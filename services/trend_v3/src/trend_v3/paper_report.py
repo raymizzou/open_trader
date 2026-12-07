@@ -792,7 +792,7 @@ def _automatic_holdings(existing, *, universal):
     return result
 
 
-def _automatic_round_openings(root, as_of, *, universal):
+def _automatic_round_occurrences(root, as_of, *, universal, include_settlements):
     """Use verified automatic account rounds to flag a possible manual replay."""
     from sqlite3 import Error as SQLiteError
 
@@ -803,12 +803,12 @@ def _automatic_round_openings(root, as_of, *, universal):
 
     path = root / "kelly-paper/paper-kelly.sqlite"
     markets_by_currency = {currency: market for market, currency in MARKETS.items()}
-    openings = set()
+    openings, settlements = set(), set()
     try:
         with KellyLedger(path).read() as ledger:
             require_formal_ledger(ledger)
             for row in ledger.execute("""
-                SELECT instrument_key, currency, direction, opened_at
+                SELECT instrument_key, currency, direction, opened_at, closed_at
                 FROM rounds WHERE environment='SIMULATE'
             """):
                 opened = instant(row["opened_at"])
@@ -825,11 +825,42 @@ def _automatic_round_openings(root, as_of, *, universal):
                 market, code = _overlap_instrument(market, code, universal=universal)
                 pattern = SYMBOL if universal else CONTRACT
                 if market is not None and pattern.fullmatch(code):
-                    date = opened.astimezone(TAIPEI).date().isoformat()
-                    openings.add(((market, code), row["direction"], date))
+                    instrument, direction = (market, code), row["direction"]
+                    opened_day = opened.astimezone(TAIPEI).date().isoformat()
+                    openings.add((instrument, direction, opened_day))
+                    if include_settlements:
+                        settlements.add((instrument, direction, opened_day, None))
+                        closed = instant(row["closed_at"])
+                        if closed is not None and opened <= closed <= as_of:
+                            closed_day = closed.astimezone(TAIPEI).date().isoformat()
+                            settlements.add((instrument, direction, closed_day, None))
     except (OSError, SQLiteError, ValueError):
+        openings.clear()
+        settlements.clear()
+    if include_settlements:
+        settlements.update(_automatic_gross_occurrences(root, as_of))
+    return openings, settlements
+
+
+def _automatic_gross_occurrences(root, as_of):
+    from sqlite3 import Error as SQLiteError
+
+    from .kelly_report import _gross_held_exits
+
+    try:
+        return {
+            (
+                _overlap_instrument(
+                    row["execution"]["market"], row["code"], universal=True,
+                ),
+                "long", date, row["execution"]["product"],
+            )
+            for row in _gross_held_exits(root, as_of) or ()
+            for date in (row.get("opened_at"), row["closed_at"])
+            if date is not None
+        }
+    except (OSError, SQLiteError, ValueError, AttributeError, KeyError, TypeError):
         return set()
-    return openings
 
 
 def _manual_record(manifest):
@@ -942,7 +973,12 @@ def manual_snapshot(root, report_day, as_of, *, verified_only=True, universal=Fa
         root, report_day, as_of, verified_only=verified_only,
     )
     automatic = _automatic_holdings(holdings, universal=universal)
-    automatic_rounds = _automatic_round_openings(root, as_of, universal=universal)
+    include_settlements = universal and any(
+        row["action"] == "closed_round" for row in snapshot["rounds"]
+    )
+    automatic_rounds, automatic_settlements = _automatic_round_occurrences(
+        root, as_of, universal=universal, include_settlements=include_settlements,
+    )
     overlapping = set()
     for row in snapshot["rounds"]:
         if row.get("overlap_confirmed_distinct"):
@@ -951,10 +987,26 @@ def manual_snapshot(root, report_day, as_of, *, verified_only=True, universal=Fa
             row.get("market"), instrument_code(row), universal=universal,
         )
         direction = row.get("direction")
-        if (
-            (row.get("product", "future"), instrument, direction) in automatic
-            or (instrument, direction, row["trade_day"]) in automatic_rounds
-        ):
+        product = row.get("product", "future")
+        if include_settlements and row["action"] == "closed_round":
+            match = any(
+                observed == instrument
+                and (direction is None or observed_direction == direction)
+                and (product == "other" or observed_product in (None, product))
+                for observed_product, observed, observed_direction in automatic
+            ) or any(
+                observed == instrument and date == row["trade_day"]
+                and (direction is None or observed_direction == direction)
+                and (product == "other" or observed_product in (None, product))
+                for observed, observed_direction, date, observed_product
+                in automatic_settlements
+            )
+        else:
+            match = (
+                (product, instrument, direction) in automatic
+                or (instrument, direction, row["trade_day"]) in automatic_rounds
+            )
+        if match:
             overlapping.add(row["round_id"])
     receipt_events, details, settled_days = [], [], {}
     for fill in snapshot["fills"]:

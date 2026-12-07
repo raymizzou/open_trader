@@ -30,7 +30,7 @@ NUMBERED_APPROVAL = re.compile(r"只?确认第([1-9][0-9]{0,2}(?:、[1-9][0-9]{0
 CODE_FENCE = re.compile(r"( {0,3})(`{3,}|~{3,})(.*)")
 
 
-def strict_json(value):
+def strict_json(value, *, parse_float=None):
     def object_pairs(pairs):
         result = {}
         for key, item in pairs:
@@ -43,7 +43,8 @@ def strict_json(value):
         raise ValueError("nonfinite number in paper input")
 
     return json.loads(
-        value, object_pairs_hook=object_pairs, parse_constant=invalid_number
+        value, object_pairs_hook=object_pairs, parse_constant=invalid_number,
+        parse_float=parse_float,
     )
 
 
@@ -326,8 +327,8 @@ def operator_message_text(item):
     kinds = [kinds_by_type[part["type"]] for part in parts]
     if kinds.count("user.text") != 1:
         return None
-    if "internal_chat_message_metadata_passthrough" in item:
-        meta = item["internal_chat_message_metadata_passthrough"]
+    if "user.image" in kinds or "internal_chat_message_metadata_passthrough" in item:
+        meta = item.get("internal_chat_message_metadata_passthrough")
         if (
             not isinstance(meta, dict)
             or meta.get("content_item_kinds") != kinds

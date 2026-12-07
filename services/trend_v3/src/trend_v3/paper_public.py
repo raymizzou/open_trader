@@ -839,7 +839,7 @@ def render_holdings(
             "—"
             if pnl is None
             else ("+" if pnl > 0 else "−" if pnl < 0 else "")
-            + _money_text(pnl.copy_abs(), currency)
+            + _money_text(abs(pnl), currency)
         )
         tone = (
             "profit"
