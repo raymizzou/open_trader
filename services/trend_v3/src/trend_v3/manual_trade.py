@@ -140,11 +140,28 @@ def _context_info(directory):
         return {}
 
 
+def _edition_cutoff(directory, info):
+    cutoff = instant(info.get("cutoff"))
+    if cutoff is None:
+        return None
+    try:
+        projection = read_json(directory / "reader-projection.json")
+        selection = read_json(directory / "selection-evidence.json")
+    except _UNVERIFIED:
+        return None
+    if (
+        instant(projection.get("cutoff")) != cutoff
+        or instant(selection.get("cutoff")) != cutoff
+    ):
+        return None
+    return cutoff
+
+
 def _today_context_revision(revisions, as_of):
     unreadable = (None, {})
     for index, revision in enumerate(revisions):
         info = _context_info(revision)
-        cutoff = instant(info.get("cutoff"))
+        cutoff = _edition_cutoff(revision, info)
         if cutoff is None:
             if index == 0:
                 return revision, info
@@ -169,7 +186,7 @@ def _context_pointer(pointer, revisions, revision, as_of):
         return name, False
     if pointed == revision:
         return name, True
-    cutoff = instant(_context_info(pointed).get("cutoff"))
+    cutoff = _edition_cutoff(pointed, _context_info(pointed))
     return name, (
         (revision is None or int(name[1:]) > int(revision.name[1:]))
         and cutoff is not None and cutoff > as_of

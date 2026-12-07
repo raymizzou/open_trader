@@ -2986,3 +2986,23 @@ def test_context_rejects_inconsistent_frozen_cutoffs_today_and_prior(tmp_path):
     prior = answer(cli(home, "context", NEXT, now=NEXT + "T10:30:00+08:00"))
     assert not prior["today_report"]["exists"]
     assert prior["board_groups"] == [] and prior["active_discipline"] is None
+
+
+@pytest.mark.parametrize("has_earlier_revision", [False, True])
+def test_context_rejects_inconsistent_cutoff_before_claimed_future_time(
+    tmp_path, has_earlier_revision,
+):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.1")
+    if has_earlier_revision:
+        edition(home, NEXT, rule="v3.1")
+    revision = "v02" if has_earlier_revision else "v01"
+    path, _, info, _, _ = edition(home, NEXT, revision=revision, rule="v3.1")
+    private_json(path.with_name("report-verification.json"), info | {
+        "cutoff": NEXT + "T10:00:00+08:00",
+    })
+    ctx = answer(cli(home, "context", NEXT, now=NEXT + "T09:30:00+08:00"))
+    assert ctx["today_report"]["exists"] and not ctx["today_report"]["verified"]
+    assert ctx["today_report"]["revision"] == revision
+    assert ctx["board_groups"] == []
+    assert ctx["active_discipline"] is None

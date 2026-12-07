@@ -1239,25 +1239,30 @@ def _verified_manual_events(snapshot):
     )
 
 
-def _confirmed_manual_display(root, info, reader, manifest_path, events):
+def _confirmed_manual_display(root, info, reader, manifest_path, events, delivery):
+    """Prove existing coverage, or allow a verified edition to add missing events."""
     try:
-        try:
-            previous = read_json(manifest_path)
-        except FileNotFoundError:
-            if sha256(private_bytes(reader)).hexdigest() == info["report_sha256"]:
-                return {
-                    "revision": info["revision"],
-                    "display_sha256": info["report_sha256"],
-                    "manual_events": events,
-                    "already_confirmed": True,
-                }
-            return None
-        if set(events).issubset(previous.get("manual_events", ())) and (
-            private_bytes(reader) == verified_display(root, info, manifest=previous)
+        previous = read_json(manifest_path)
+    except FileNotFoundError:
+        if sha256(private_bytes(reader)).hexdigest() != info["report_sha256"]:
+            raise ValueError("frozen reader does not match its verification")
+        binding = (info["report_date"], info["revision"], info["report_sha256"])
+        fields = ("report_day", "revision", "digest")
+        if all(
+            tuple(delivery[event].get(key) for key in fields) == binding
+            for event in events
         ):
-            return previous
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
+            return {
+                "revision": info["revision"],
+                "display_sha256": info["report_sha256"],
+                "manual_events": events,
+                "already_confirmed": True,
+            }
+        return None
+    if private_bytes(reader) != verified_display(root, info, manifest=previous):
+        raise ValueError("existing manual display does not match its verification")
+    if set(events).issubset(previous.get("manual_events", ())):
+        return previous | {"already_confirmed": True}
     return None
 
 
@@ -1303,9 +1308,11 @@ def refresh_report(
             if all(
                 delivery.get(event, {}).get("state") == "verified" for event in events
             ):
-                return _confirmed_manual_display(
-                    root, info, reader, manifest_path, events,
+                confirmed = _confirmed_manual_display(
+                    root, info, reader, manifest_path, events, delivery,
                 )
+                if confirmed is not None:
+                    return confirmed
         paper = stored_status(
             root, report_day, now, info, selection=source.selection,
             standalone_holdings=True,
