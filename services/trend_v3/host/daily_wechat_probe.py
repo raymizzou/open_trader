@@ -448,10 +448,8 @@ def confirmed_delivery_failure(error):
     if isinstance(error, AlertDeliveryError):
         return True
     if isinstance(error, HTTPError):
-        return (
-            type(error.code) is int and 400 <= error.code <= 599
-            and error.code not in {408, 502, 504}
-        )
+        code = error.code
+        return type(code) is int and 400 <= code <= 499 and code != 408
     if isinstance(error, URLError):
         error = error.reason
     return isinstance(error, ssl.SSLCertVerificationError)
@@ -573,12 +571,11 @@ def update_probe_state(home, path, probe, visual, day, now, notify):
 
     incident = state.get("active_incident")
     kind = "login_blocked" if visual.get("login_blocked") is True else probe.status
+    if incident is not None and fresh_visual(visual, incident):
+        incident = None
+        state["active_incident"] = None
     if kind not in ALERT_REASONS:
-        if incident and (
-            probe.status == "window_visible" or (
-                probe.status == "probe_unavailable" and fresh_visual(visual, incident)
-            )
-        ):
+        if probe.status == "window_visible":
             state["active_incident"] = None
         write_probe_state(path, state)
         return state
@@ -622,9 +619,9 @@ def fresh_visual(visual, incident):
     active = visual.get("active")
     if isinstance(active, dict):
         observed.append(instant(active.get("observed_at")))
-    opened_at = instant(incident["opened_at"])
-    return opened_at is not None and any(
-        at is not None and at > opened_at for at in observed
+    reference = instant(incident.get("last_seen_at")) or instant(incident["opened_at"])
+    return reference is not None and any(
+        at is not None and at > reference for at in observed
     )
 
 

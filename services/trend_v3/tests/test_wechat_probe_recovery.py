@@ -166,7 +166,10 @@ def test_host_skips_missing_window_and_deduplicates_across_kind_changes(
     assert len(host.actions.tabs) == 2
 
 
-def test_alert_failure_does_not_block_tab_and_retries_only_once(host, monkeypatch):
+@pytest.mark.parametrize("code", [400, 403, 429])
+def test_alert_failure_does_not_block_tab_and_retries_only_once(
+    host, monkeypatch, code,
+):
     from urllib.error import HTTPError
 
     from daily_wechat_probe import ProbeResult, send_configured_alert
@@ -176,7 +179,7 @@ def test_alert_failure_does_not_block_tab_and_retries_only_once(host, monkeypatc
     alert_config(host.home, {"type": "feishu_webhook", "url": endpoint})
 
     def reject(*_):
-        raise HTTPError(endpoint, 500, "/private/config", {}, None)
+        raise HTTPError(endpoint, code, "/private/config", {}, None)
 
     def fail(home, incident, alert):
         alerts.append((incident, alert))
@@ -193,7 +196,8 @@ def test_alert_failure_does_not_block_tab_and_retries_only_once(host, monkeypatc
     assert "SECRET" not in state and "/private/config" not in state
     incident = json.loads(state)["active_incident"]
     assert incident["alert_attempts"] == 2
-    assert (incident["alert_outcome"], incident["last_error"]) == ("failed", "HTTP 500")
+    assert incident["alert_outcome"] == "failed"
+    assert incident["last_error"] == f"HTTP {code}"
 
 
 def alert_config(tmp_path, config):
@@ -373,6 +377,7 @@ def test_interrupted_alert_reservation_is_not_replayed(host, probe_module, monke
 
 
 @pytest.mark.parametrize(("kind", "code"), [
+    ("feishu_webhook", 500), ("feishu_app", 500),
     ("feishu_webhook", 408), ("feishu_webhook", 502), ("feishu_webhook", 504),
     ("feishu_app", 408), ("feishu_app", 502), ("feishu_app", 504),
     ("feishu_app", None),
@@ -416,7 +421,7 @@ def test_uncertain_feishu_message_is_never_resent(
     assert len(messages) == grant_state(host)["active_incident"]["alert_attempts"] == 1
 
 
-@pytest.mark.parametrize("code", [None, 504], ids=["timeout", "gateway"])
+@pytest.mark.parametrize("code", [None, 500, 504], ids=["timeout", "server", "gateway"])
 def test_feishu_token_fetch_failure_retries_the_same_incident(
     host, probe_module, monkeypatch, code,
 ):
@@ -1000,9 +1005,13 @@ def test_probe_error_requires_fresh_readable_board_to_clear_outage(host, monkeyp
     assert grant_state(host)["active_incident"] is None
 
 
-@pytest.mark.parametrize("verified", [True, False], ids=["unchanged", "scan-required"])
+@pytest.mark.parametrize(("verified", "recurs"), [
+    pytest.param(True, False, id="unchanged"),
+    pytest.param(False, False, id="scan-required"),
+    pytest.param(True, True, id="outage-recurs"),
+])
 def test_first_screen_probe_only_retires_outage_after_verified_read(
-    host, monkeypatch, verified,
+    host, monkeypatch, verified, recurs,
 ):
     from daily_wechat_probe import ProbeResult
 
@@ -1040,6 +1049,17 @@ def test_first_screen_probe_only_retires_outage_after_verified_read(
     visual = json.loads(visual_path.read_text())
     assert "active" not in visual
 
+    if recurs:
+        status = "wechat_not_running"
+        wake = host.tick("2026-12-01T19:00:00")
+        assert wake == "wechat unavailable (wechat_not_running)"
+        incident = grant_state(host)["active_incident"]
+        assert incident["id"] != outage_id
+        assert alerts == [
+            (outage_id, "wechat_not_running"), (incident["id"], "wechat_not_running"),
+        ]
+        return
+
     host.tick("2026-12-01T19:00:00")
     active_incident = grant_state(host)["active_incident"]
     assert alerts == [(outage_id, "wechat_not_running")]
@@ -1053,3 +1073,34 @@ def test_first_screen_probe_only_retires_outage_after_verified_read(
     else:
         assert active_incident["id"] == outage_id
         assert visual["last_verified_observed_at"] == baseline["observed_at"]
+
+
+def test_late_verified_evidence_does_not_retire_a_newer_outage(host, monkeypatch):
+    from daily_wechat_probe import ProbeResult
+
+    alerts = []
+
+    def notify(_home, incident, _alert):
+        alerts.append(incident)
+        return "sent", None
+
+    monkeypatch.setattr(
+        host.launcher, "probe_wechat_window", lambda: ProbeResult("wechat_not_running"),
+    )
+    monkeypatch.setattr(host.launcher, "notify_wechat_alert", notify)
+    assert host.tick("2026-12-01T16:00:00").startswith("tab created")
+    host.tick("2026-12-01T17:00:00")
+    incident = grant_state(host)["active_incident"]
+    assert alerts == [incident["id"]]
+    assert incident["last_seen_at"] == "2026-12-01T17:00:00+08:00"
+
+    # Evidence submitted late was observed before the latest confirmed outage.
+    payload = board(
+        "2026-12-01T16:30:00", "2026-12-01T15:30+08:00", [group("美元")],
+    )
+    assert host.skill("board", payload)["status"] == "baseline"
+    host.tick("2026-12-01T18:00:00")
+    retained = grant_state(host)["active_incident"]
+    assert retained["id"] == incident["id"]
+    assert retained["last_seen_at"] == "2026-12-01T18:00:00+08:00"
+    assert alerts == [incident["id"]]
