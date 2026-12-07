@@ -882,17 +882,127 @@ def test_hourly_visual_probe_skips_full_scan_only_when_settled_baseline_matches(
     ))["complete"] is True
 
 
+def test_hourly_visual_probe_requires_full_scan_on_new_publishable_calendar(host):
+    page = "2026-12-01T19:30+08:00"
+    rows = [group("A", strength=55)]
+    host.tick("2026-12-01T20:00:00")
+    baseline = board("2026-12-01T20:01:00", page, rows)
+    del baseline["applicability"]
+    first = host.skill("board", baseline)
+    assert first["status"] == "baseline"
+    assert first["publishable_classes"] == first["candidates"] == []
+
+    host.tick("2026-12-01T21:00:00")
+    result = host.skill("probe", board("2026-12-01T21:01:00", page, rows))
+    assert result == {
+        "status": "scan_required", "scan_required": True,
+        "reason": "publishable_classes_changed",
+        "candidates": [], "publishable_classes": [],
+    }
+    published = host.skill("board", board("2026-12-01T21:02:00", page, rows))
+    assert published["publishable_classes"] == ["A"]
+    assert published["candidates"] == []
+
+    host.tick("2026-12-01T22:00:00")
+    settled = host.skill("probe", board("2026-12-01T22:01:00", page, rows))
+    assert settled["status"] == "unchanged"
+    assert settled["scan_required"] is False
+
+
+def test_hourly_visual_probe_preserves_unfinished_candidate_across_retry(host):
+    host.tick("2026-12-01T16:00:00")
+    baseline = board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("A", version="a0")],
+    )
+    assert host.skill("board", baseline)["candidates"] == []
+
+    page = "2026-12-01T20:30+08:00"
+    rows = [group("A", version="a1")]
+    host.tick("2026-12-01T21:00:00")
+    assert host.skill("board", board("2026-12-01T21:01:00", page, rows))[
+        "candidates"
+    ] == ["A"]
+
+    host.tick("2026-12-01T22:00:00")
+    head = board("2026-12-01T22:01:00", page, rows)
+    expected = {
+        "status": "scan_required", "scan_required": True,
+        "reason": "pending_candidates", "candidates": [], "publishable_classes": [],
+    }
+    assert host.skill("probe", head) == expected
+    del head["applicability"]
+    head["observed_at"] = "2026-12-01T22:02:00+08:00"
+    assert host.skill("probe", head) == expected
+
+    assert host.skill("board", board("2026-12-01T22:03:00", page, rows))[
+        "candidates"
+    ] == ["A"]
+    assert host.skill("members", membership(
+        "A", "2026-12-01T22:04:00", [member("A-current")],
+    ))["complete"] is True
+    host.tick("2026-12-01T23:00:00")
+    settled = host.skill("probe", board("2026-12-01T23:01:00", page, rows))
+    assert settled["status"] == "unchanged"
+    assert settled["scan_required"] is False
+
+
 @pytest.mark.parametrize("change", [
     "no_baseline", "timestamp_advanced", "flashing_page",
     "flashing_row_same_timestamp", "row_strength_changed_same_timestamp",
     "row_order_shifted", "header_count_changed", "crossed_midnight",
     "pending_candidate", "pending_member_rescan", "partial_baseline_only",
     "login_security", "older_version", "stale_slot",
+    "offscreen_strength_gap", "offscreen_flashing", "boolean_removed_count",
+    "older_closes_slot",
 ])
 def test_hourly_visual_probe_requires_full_scan_on_any_change_or_gap(host, change):
     page = "2026-12-01T20:30+08:00"
     rows = [group("A", version="a1"), group("B", version="b1")]
-    if change in {"no_baseline", "partial_baseline_only"}:
+    if change == "older_closes_slot":
+        host.tick("2026-12-01T16:00:00")
+        host.skill("board", board(
+            "2026-12-01T16:01:00", "2026-12-01T15:30+08:00",
+            [group("A", version="a0"), rows[1]],
+        ))
+        host.tick("2026-12-01T21:00:00")
+        assert host.skill("board", board("2026-12-01T21:01:00", page, rows))[
+            "candidates"
+        ] == ["A"]
+        host.tick("2026-12-01T22:00:00")
+        older = host.skill("probe", board(
+            "2026-12-01T22:01:00", "2026-12-01T19:30+08:00", rows[:1],
+            complete=False,
+        ))
+        assert older["status"] == "older_version"
+        assert older["scan_required"] is False
+        delayed = host.skill(
+            "members", membership("A", "2026-12-01T21:02:00", [member("A-current")]),
+            slot="2026-12-01T21:00+08:00",
+        )
+        assert delayed["status"] == "stale_slot"
+        head = board("2026-12-01T22:02:00", page, rows[:1], complete=False)
+        del head["applicability"]
+        retry = host.skill("probe", head)
+        assert retry["scan_required"] is True
+        assert retry["reason"] == "pending_candidates"
+        return
+    if change in {"offscreen_strength_gap", "offscreen_flashing"}:
+        rows[1] = rows[1] | (
+            {"strength": None} if change == "offscreen_strength_gap"
+            else {"indicator": "flashing_yellow"}
+        )
+        host.tick("2026-12-01T22:00:00")
+        host.skill("board", board("2026-12-01T22:01:00", page, rows))
+        if change == "offscreen_strength_gap":
+            export = host.run_offline(
+                visual_export_command(host, "2026-12-01T22:05+08:00"),
+                capture_output=True, text=True, timeout=10,
+            )
+            assert export.returncode == 0, export.stderr
+            assert json.loads(export.stdout)["board_acquisition"]["coverage"] == (
+                "partial"
+            )
+    elif change in {"no_baseline", "partial_baseline_only"}:
         host.tick("2026-12-01T22:00:00")
         if change == "partial_baseline_only":
             partial = board("2026-12-01T22:01:00", page, rows[:1], complete=False)
@@ -964,6 +1074,8 @@ def test_hourly_visual_probe_requires_full_scan_on_any_change_or_gap(host, chang
         head["rows"] = rows[1:]
     if change == "header_count_changed":
         head["header_count"] = 3
+    if change == "boolean_removed_count":
+        head["removed_count"] = False
     if change == "pending_member_rescan":
         del head["applicability"]
     result = host.skill("probe", head)
@@ -973,6 +1085,12 @@ def test_hourly_visual_probe_requires_full_scan_on_any_change_or_gap(host, chang
     assert result["candidates"] == result["publishable_classes"] == []
     if change in {"pending_candidate", "pending_member_rescan"}:
         assert result["reason"] == "pending_candidates"
+    if change == "offscreen_strength_gap":
+        assert result["reason"] == "incomplete_baseline"
+    if change == "offscreen_flashing":
+        assert result["reason"] == "baseline_not_settled"
+    if change == "boolean_removed_count":
+        assert result["reason"] == "board_count_changed"
     submitted = host.skill("board", board(slot[:-2] + "02:00", page, rows))
     assert submitted["status"] in {"baseline", "current"}
     assert submitted["page_timestamp"] == datetime.fromisoformat(page).isoformat()
