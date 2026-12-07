@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from time import sleep
 from zoneinfo import ZoneInfo
 
 from collection import (
@@ -36,6 +37,8 @@ from trend_v3.paper_authority import (  # noqa: E402
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
+PROBE_LOCK_ATTEMPTS = 50
+PROBE_LOCK_DELAY = 0.1
 LOGIN_NOTICE = (
     "微信出现登录或安全验证，趋势动物读榜已暂停。"
     "请在官方微信手动处理，恢复后在原日报 tab 告知。"
@@ -455,6 +458,10 @@ def recovery_observation_allowed(observed, launched_at, day):
     return day in {observed_day.isoformat(), active_day.isoformat()}
 
 
+def current_time():
+    return datetime.now(TAIPEI)
+
+
 def reverify_grant(probe_state, visual, args, observed):
     grant = probe_state.get("reverify") if probe_state else None
     if not isinstance(grant, dict):
@@ -462,6 +469,7 @@ def reverify_grant(probe_state, visual, args, observed):
     token = grant.get("token")
     issued_at = instant(grant.get("issued_at"))
     expires_at = instant(grant.get("expires_at"))
+    now = current_time()
     return (
         grant.get("outcome") == "dispatched"
         and grant.get("day") == args.day
@@ -471,7 +479,7 @@ def reverify_grant(probe_state, visual, args, observed):
         and re.fullmatch(r"[0-9a-f]{32}", args.reverify_token)
         and hmac.compare_digest(token, args.reverify_token)
         and issued_at is not None and expires_at is not None
-        and issued_at <= observed <= expires_at
+        and issued_at <= observed <= now <= expires_at
     )
 
 
@@ -480,20 +488,43 @@ def read_locked_probe_state(home, locks):
     path = directory / "wechat-probe-state.json"
     try:
         require_private_dir(directory)
-        # The scheduler uses this same lock to issue and retire grants.
-        locks.enter_context(state_lock(directory / "hourly", nofollow=True))
+        path.lstat()
+        lock_probe_state(directory, locks)
         state = read_json(path)
+    except BlockingIOError:
+        raise ValueError(
+            "hourly probe state is temporarily busy; retry shortly"
+        ) from None
     except (OSError, ValueError):
         return path, None
-    return path, state if state.get("schema") == 1 else None
+    if type(state.get("schema")) is not int or state["schema"] != 1 or any(
+        state.get(key) is not None and not isinstance(state[key], dict)
+        for key in ("active_incident", "reverify")
+    ):
+        return path, None
+    return path, state
 
 
-def finish_reverify(path, probe_state, status):
+def lock_probe_state(directory, locks):
+    # Acquire the scheduler's lock before the visual state's lock.
+    for attempt in range(PROBE_LOCK_ATTEMPTS):
+        try:
+            locks.enter_context(state_lock(directory / "hourly", nofollow=True))
+            return
+        except BlockingIOError:
+            if attempt + 1 == PROBE_LOCK_ATTEMPTS:
+                raise
+            sleep(PROBE_LOCK_DELAY)
+
+
+def finish_probe_recovery(path, probe_state, status, *, verified):
     if status == "recovered":
         probe_state["active_incident"] = None
-    probe_state["reverify"].update(
-        token=None, outcome="still_blocked" if status == "login_security" else status,
-    )
+    if verified:
+        probe_state["reverify"].update(
+            token=None,
+            outcome="still_blocked" if status == "login_security" else status,
+        )
     save(path, probe_state)
 
 
@@ -1008,23 +1039,29 @@ def main():
         args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with ExitStack() as locks:
             probe_state, probe_path = None, None
-            if args.reverify_token is not None:
+            if args.action == "recover":
                 probe_path, probe_state = read_locked_probe_state(home, locks)
             locks.enter_context(state_lock(args.state))
             state = read_json(args.state) if args.state.exists() else {}
             candidate = state.get("active", {}).get("candidates", {}).get(
                 payload.get("group")
             ) if args.action == "members" else None
-            verified = probe_state is not None and reverify_grant(
-                probe_state, state, args, observed,
+            verified = (
+                args.reverify_token is not None and probe_state is not None
+                and reverify_grant(probe_state, state, args, observed)
             )
             result = apply_observation(
                 state, args, payload, slot, observed, host_reverify_verified=verified,
             )
             archive_visual(args, payload, result, observed, candidate, launched_at)
             save(args.state, state)
-            if verified and result["status"] in {"recovered", "login_security"}:
-                finish_reverify(probe_path, probe_state, result["status"])
+            status = result["status"]
+            if probe_state is not None and (
+                status == "recovered" or (verified and status == "login_security")
+            ):
+                finish_probe_recovery(
+                    probe_path, probe_state, status, verified=verified,
+                )
     except (OSError, ValueError, TypeError, AttributeError) as error:
         print(f"Hourly visual evidence rejected: {error}", file=sys.stderr)
         return 1

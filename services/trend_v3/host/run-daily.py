@@ -29,6 +29,10 @@ notify_wechat_alert = daily_wechat_probe.send_configured_alert
 TAIPEI = ZoneInfo("Asia/Taipei")
 HERDR_BUNDLE = Path("/Applications/Herdr.app")
 HERDR_STARTUP_SECONDS = 12
+CONFIRMED_NOT_SENT = frozenset({
+    "original tab busy", "Herdr focus unknown", "original tab activity changed",
+    "notice was not sent",
+})
 RESUME_ERROR = (
     "interrupted replacement cannot be safely resumed; inspect tabs and state"
 )
@@ -163,15 +167,17 @@ def hourly_command(root, day, launch, at):
     return shlex.join(command)
 
 
+def scheduled_origin(day, launch):
+    return (
+        f"Initialize the scheduled daily session for {day} (Asia/Taipei). "
+        f"Original immutable host launch ID: {launch}. "
+    )
+
+
 def hourly_prompt(home, day, launch, at, *, opening=False):
     skill = SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/SKILL.md"
     command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
-    origin = ""
-    if opening:
-        origin = (
-            f"Initialize the scheduled daily session for {day} (Asia/Taipei). "
-            f"Original immutable host launch ID: {launch}. "
-        )
+    origin = scheduled_origin(day, launch) if opening else ""
     return origin + (
         f"Read {home / '.config/trend-animals/daily-report-sop.md'} and {skill}. "
         f"小时视觉观察 {at.isoformat(timespec='minutes')}。"
@@ -209,11 +215,12 @@ def hourly_prompt(home, day, launch, at, *, opening=False):
     )
 
 
-def available_evidence_prompt(home, day, launch, at, probe_status):
+def available_evidence_prompt(home, day, launch, at, probe_status, *, opening=False):
     command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
     skill = SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/SKILL.md"
     reason = daily_wechat_probe.ALERT_REASONS[probe_status]
-    return (
+    origin = scheduled_origin(day, launch) if opening else ""
+    return origin + (
         f"Read {home / '.config/trend-animals/daily-report-sop.md'} and {skill}. "
         f"08:00 主机检查：{reason}。不要打开微信、操作登录或截取空白画面。\n"
         f"小时命令: {command}\n"
@@ -279,7 +286,10 @@ def pinned_daily_sop(sop):
     return True
 
 
-def dispatch(home, root, day, tab_name, attempted, smoke, *, observation_at=None):
+def dispatch(
+    home, root, day, tab_name, attempted, smoke, *, observation_at=None,
+    unavailable_status=None,
+):
     app = home / ".local/bin/herdr-app"
     codex = home / ".local/bin/codex"
     sop = home / ".config/trend-animals/daily-report-sop.md"
@@ -340,7 +350,12 @@ def dispatch(home, root, day, tab_name, attempted, smoke, *, observation_at=None
         observation_at = observation_at or datetime.now(TAIPEI).replace(
             minute=0, second=0, microsecond=0,
         )
-        prompt = hourly_prompt(home, day, launch, observation_at, opening=True)
+        if unavailable_status is None:
+            prompt = hourly_prompt(home, day, launch, observation_at, opening=True)
+        else:
+            prompt = available_evidence_prompt(
+                home, day, launch, observation_at, unavailable_status, opening=True,
+            )
         try:
             cleanup_old_tabs(
                 home, root, observation_at.date().isoformat(),
@@ -417,7 +432,7 @@ def dispatch(home, root, day, tab_name, attempted, smoke, *, observation_at=None
     return f"tab created; terminal={terminals[0]} ({pending})"
 
 
-def run(home, day, tab_name, smoke, *, observation_at=None):
+def run(home, day, tab_name, smoke, *, observation_at=None, unavailable_status=None):
     root = home / ".local/share/trend-animals"
     state = root / ".dispatch"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -428,7 +443,7 @@ def run(home, day, tab_name, smoke, *, observation_at=None):
             return "dispatch already in progress; launch skipped"
         return dispatch(
             home, root, day, tab_name, state / f"{tab_name}.attempted", smoke,
-            observation_at=observation_at,
+            observation_at=observation_at, unavailable_status=unavailable_status,
         )
 
 
@@ -460,7 +475,7 @@ def notify_original(home, root, launch, notice):
         )
     except HerdrNotExecuted:
         return "notice was not sent"
-    except DispatchError:
+    except Exception:
         return "notice outcome unknown; slot reserved"
     if reply.get("started") is not True:
         return "notice acceptance unverified; slot reserved"
@@ -1734,7 +1749,7 @@ def dispatch_reverify(home, root, launch, day, at, visual, probe, path, state):
         )
     except Exception:
         result = "notice was not sent"
-    if result != "scheduled notice submitted":
+    if result in CONFIRMED_NOT_SENT:
         try:
             daily_wechat_probe.mark_reverify_tab_busy(path, state)
         except (OSError, ValueError):
@@ -1797,7 +1812,10 @@ def scheduled(home, now):
             launch = scheduled_launch(home, root, day)
         except FileNotFoundError:
             # Dispatch verifies inventory and prior attempts before creating a tab.
-            return run(home, day, f"trend507-{day}", False, observation_at=at)
+            return run(
+                home, day, f"trend507-{day}", False, observation_at=at,
+                unavailable_status=probe.status if unavailable else None,
+            )
         if unavailable:
             notice = available_evidence_prompt(
                 home, day, launch["launch"], at, probe.status,

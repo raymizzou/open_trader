@@ -2,6 +2,7 @@
 
 import base64
 import ctypes
+import errno
 import hashlib
 import hmac
 import json
@@ -80,6 +81,7 @@ def wechat_processes(run_ps, remaining, *, native_macos):
     if result.returncode:
         raise OSError("process table unavailable")
     parents, roots = {}, set()
+    lookup_failed = False
     output = result.stdout
     if isinstance(output, bytes):
         output = output.decode(errors="replace")
@@ -95,10 +97,16 @@ def wechat_processes(run_ps, remaining, *, native_macos):
             # executable paths with the kernel; argv is never an identity.
             if command != "WeChat" and not WECHAT_EXECUTABLE.startswith(command):
                 continue
-            command = macos_executable(pid)
+            try:
+                command = macos_executable(pid)
+            except OSError:
+                lookup_failed = True
+                continue
         if command == WECHAT_EXECUTABLE:
             roots.add(pid)
 
+    if not roots and lookup_failed:
+        raise OSError("process identity lookup failed")
     children = {}
     for pid, parent in parents.items():
         children.setdefault(parent, []).append(pid)
@@ -112,11 +120,17 @@ def wechat_processes(run_ps, remaining, *, native_macos):
 
 
 def macos_executable(pid):
-    proc_pidpath = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath
+    proc_pidpath = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidpath
     proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
     proc_pidpath.restype = ctypes.c_int
     path = ctypes.create_string_buffer(4096)
-    return os.fsdecode(path.value) if proc_pidpath(pid, path, len(path)) > 0 else None
+    ctypes.set_errno(0)
+    if proc_pidpath(pid, path, len(path)) > 0:
+        return os.fsdecode(path.value)
+    error = ctypes.get_errno()
+    if error == errno.ESRCH:
+        return None
+    raise OSError(error, "process identity lookup failed")
 
 
 def macos_framework(name):
@@ -190,7 +204,7 @@ def window_key(windows, pids):
         pid = window.get("pid")
         if (
             type(pid) is int and pid > 0 and window.get("layer") == 0
-            and (window.get("owner") == "WeChat" or pid in pids)
+            and pid in pids and window.get("owner") == "WeChat"
             and window.get("name") == "趋势动物Pro"
         ):
             number = window.get("window_number")
@@ -308,11 +322,11 @@ def post_json_http(url, body, headers, timeout):
     with opener.open(request, timeout=timeout) as response:
         body = response.read(FILE_LIMIT + 1)
     if len(body) > FILE_LIMIT:
-        raise AlertDeliveryError
+        raise OSError("alert response exceeds the supported size")
     try:
         return json.loads(body)
     except (ValueError, RecursionError):
-        raise AlertDeliveryError from None
+        raise OSError("alert response could not be read") from None
 
 
 class AlertDeliveryError(Exception):
@@ -324,7 +338,9 @@ def accepted(response, *keys):
         code = next((response[key] for key in keys if key in response), None)
         if (type(code) is int and code == 0) or code == "0":
             return
-    raise AlertDeliveryError
+        if type(code) is int or (isinstance(code, str) and code):
+            raise AlertDeliveryError
+    raise OSError("alert response did not confirm delivery")
 
 
 def send_feishu_app(settings, incident, text, post):
@@ -378,12 +394,16 @@ end run
 
 
 def run_alert_command(argv, payload, timeout):
-    result = subprocess.run(
-        argv, input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, timeout=timeout,
-    )
+    try:
+        result = subprocess.run(
+            argv, input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, timeout=timeout,
+        )
+    except (FileNotFoundError, PermissionError):
+        raise AlertDeliveryError from None
     if result.returncode:
-        raise AlertDeliveryError
+        # An executable can deliver before exiting with an error.
+        raise OSError("alert command did not confirm delivery")
 
 
 def send_command_alert(config, alert):
@@ -418,6 +438,16 @@ def safe_transport_error(error):
     return "transport error"
 
 
+def confirmed_delivery_failure(error):
+    if isinstance(error, AlertDeliveryError):
+        return True
+    if isinstance(error, HTTPError):
+        return type(error.code) is int and 400 <= error.code <= 599
+    if isinstance(error, URLError):
+        error = error.reason
+    return isinstance(error, ssl.SSLCertVerificationError)
+
+
 def send_configured_alert(home, incident, alert, *, post_json=None):
     try:
         config = read_object(home / CONFIG_DIR / "wechat-alert.json")
@@ -430,9 +460,12 @@ def send_configured_alert(home, incident, alert, *, post_json=None):
 
     def post(url, body, headers):
         http = post_json or post_json_http
-        return call_before(deadline, lambda: http(
-            url, body, headers, max(0, deadline - time.monotonic()),
-        ))
+        try:
+            return call_before(deadline, lambda: http(
+                url, body, headers, max(0, deadline - time.monotonic()),
+            ))
+        except (TypeError, ValueError, KeyError):
+            raise OSError("alert transport outcome unknown") from None
 
     try:
         kind = config.get("type")
@@ -457,7 +490,9 @@ def send_configured_alert(home, incident, alert, *, post_json=None):
     except (TypeError, ValueError, KeyError):
         return "failed", "invalid config"
     except Exception as error:
-        return "failed", safe_transport_error(error)
+        # Feishu App retries the same delivery UUID, even after an uncertain send.
+        retryable = kind == "feishu_app" or confirmed_delivery_failure(error)
+        return ("failed" if retryable else "unknown"), safe_transport_error(error)
     return "sent", None
 
 
@@ -554,13 +589,14 @@ def update_probe_state(home, path, probe, visual, day, now, notify):
     # Reserve the attempt durably before contacting the sink.
     incident.update(
         alert_attempts=incident["alert_attempts"] + 1,
+        alert_outcome="unknown",
         last_error="delivery outcome unknown",
     )
     write_probe_state(path, state)
     try:
         outcome, error = notify(home, incident["id"], alert_payload(kind, day, now))
     except Exception:
-        outcome, error = "failed", "transport error"
+        outcome, error = "unknown", "transport error"
     incident.update(alert_outcome=outcome, last_error=error)
     if outcome == "sent":
         incident["alerted_at"] = checked_at
