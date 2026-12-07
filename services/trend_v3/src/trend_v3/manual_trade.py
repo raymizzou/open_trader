@@ -641,8 +641,10 @@ def canonical_instrument(market, symbol):
         symbol = symbol.removeprefix(market + ".")
     else:
         prefix, _, rest = symbol.partition(".")
-        if rest and (prefix in MARKETS or prefix in ("CRYPTO", "SH", "SZ")):
+        if rest and (prefix in MARKETS or prefix in ("CC", "CRYPTO", "SH", "SZ")):
             market, symbol = prefix, rest
+    if market in ("CC", "CRYPTO"):
+        return "CRYPTO", symbol.removeprefix("CC.")
     if market == "CN":
         prefix, dot, rest = symbol.partition(".")
         if dot and prefix in ("SH", "SZ"):
@@ -757,7 +759,10 @@ def _same_legacy_file_replay(request, saved, origin, fingerprint):
     candidate = dict(request)
     for key in PRICES & request.keys() & saved.keys():
         current, previous = decimal(request[key]), decimal(saved[key])
-        if current is not None and current == previous:
+        if current is not None and (
+            current == previous
+            or format(Decimal(str(float(current))), "f") == saved[key]
+        ):
             candidate[key] = saved[key]
     group, old_group = request.get("group"), saved.get("group")
     if (

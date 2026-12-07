@@ -763,12 +763,18 @@ def _overlap_instrument(market, code, *, universal):
     from .manual_trade import canonical_instrument
 
     if universal:
-        market, code = canonical_instrument(market, code)
-        if market == "CRYPTO":
-            code = code.removeprefix("CC.")
-    elif market:
+        return canonical_instrument(market, code)
+    if market:
         code = code.removeprefix(market + ".")
     return market, code
+
+
+def _matches_automatic_instrument(observed, manual):
+    observed_market, observed_symbol = observed
+    manual_market, manual_symbol = manual
+    return observed_symbol == manual_symbol and (
+        manual_market is None or observed_market == manual_market
+    )
 
 
 def _automatic_holdings(existing, *, universal):
@@ -813,7 +819,7 @@ def _automatic_round_occurrences(root, as_of, *, universal, include_settlements)
                 if universal:
                     prefix, dot, symbol = code.partition(".")
                     if dot and MARKET.fullmatch(prefix) and (
-                        prefix in MARKETS or prefix == "CRYPTO"
+                        prefix in MARKETS or prefix in ("CC", "CRYPTO")
                     ):
                         market, code = prefix, symbol
                 market, code = _overlap_instrument(market, code, universal=universal)
@@ -985,12 +991,13 @@ def manual_snapshot(root, report_day, as_of, *, verified_only=True, universal=Fa
         product = row.get("product", "future")
         if include_settlements and row["action"] == "closed_round":
             match = any(
-                observed == instrument
+                _matches_automatic_instrument(observed, instrument)
                 and (direction is None or observed_direction == direction)
                 and (product == "other" or observed_product in (None, product))
                 for observed_product, observed, observed_direction in automatic
             ) or any(
-                observed == instrument and date == row["trade_day"]
+                _matches_automatic_instrument(observed, instrument)
+                and date == row["trade_day"]
                 and (direction is None or observed_direction == direction)
                 and (product == "other" or observed_product in (None, product))
                 for observed, observed_direction, date, observed_product
