@@ -1242,7 +1242,7 @@ def _verified_manual_events(snapshot):
 
 def _confirmed_manual_display(
     root, info, reader, manifest_path, events, delivery, *,
-    delivered_digest=None, delivered_events=None,
+    delivered_digest=None, delivered_events=None, on_legacy_coverage=None,
 ):
     """Verify the local reader and check the event coverage of the host copy."""
     try:
@@ -1273,17 +1273,31 @@ def _confirmed_manual_display(
         if not reader_matches_manifest:
             raise ValueError("existing manual display does not match its verification")
     else:
+        previous_matches = previous is not None and (
+            delivered_digest is None or display_digest == delivered_digest
+        )
+        verified_manual_events = (
+            list(previous.get("manual_events", ()))
+            if previous is not None
+            and previous.get("presentation") in _MANUAL_PRESENTATIONS
+            else []
+        )
+        previous_covers = (
+            previous_matches and event_set.issubset(verified_manual_events)
+        )
+        persist_legacy = (
+            on_legacy_coverage is not None
+            and delivered_events is None
+            and previous_matches
+            and reader_matches_manifest
+        )
         all_delivered = all(
             delivery.get(event, {}).get("state") == "verified" for event in events
         )
         if not all_delivered:
+            if persist_legacy:
+                on_legacy_coverage(list(verified_manual_events))
             return None
-        previous_matches = previous is not None and (
-            delivered_digest is None or display_digest == delivered_digest
-        )
-        previous_covers = previous_matches and event_set.issubset(
-            previous.get("manual_events", ())
-        )
         receipt_digest = (
             info["report_sha256"]
             if previous is None and delivered_digest is None
@@ -1306,6 +1320,8 @@ def _confirmed_manual_display(
         if not (previous_covers or receipts_cover):
             if delivered_events is None and not previous_matches:
                 return _COVERAGE_UNKNOWN
+            if persist_legacy:
+                on_legacy_coverage(list(verified_manual_events))
             return None
     return {
         "revision": info["revision"],
@@ -1318,7 +1334,7 @@ def _confirmed_manual_display(
 def refresh_report(
     root, report_day, release, now, *,
     trusted_manual=False, require_pending_manual=False,
-    delivered_digest=None, delivered_events=None,
+    delivered_digest=None, delivered_events=None, on_legacy_coverage=None,
 ):
     """Update only the display; preserve every original report evidence byte."""
     import fcntl
@@ -1359,6 +1375,7 @@ def refresh_report(
                 root, info, reader, manifest_path, events, delivery,
                 delivered_digest=delivered_digest,
                 delivered_events=delivered_events,
+                on_legacy_coverage=on_legacy_coverage,
             )
             if confirmed is _COVERAGE_UNKNOWN:
                 return None

@@ -319,11 +319,22 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     staging["refresh_sha256"] if staged_manual else existing["sha256"]
                 )
                 delivery_copy = staging if staged_manual else existing
+
+                def persist_legacy_coverage(verified_events):
+                    if "manual_events" not in existing:
+                        existing["manual_events"] = list(verified_events)
+                        save_history(home, history)
+
                 manifest = refresh_display(
                     root, day, at, release=expected_release,
                     require_pending_manual=True,
                     delivered_digest=recovery_digest,
                     delivered_events=delivery_copy.get("manual_events"),
+                    on_legacy_coverage=(
+                        persist_legacy_coverage
+                        if not staged_manual and "manual_events" not in existing
+                        else None
+                    ),
                 )
                 recovering_manual = (
                     (existing["status"] == "pending"

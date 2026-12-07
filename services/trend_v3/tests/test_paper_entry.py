@@ -12803,3 +12803,104 @@ def test_manual_delivery_denies_incomplete_pair_when_cloud_already_covers_event(
     assert code == 2
     assert target.read_bytes() == case.reader.read_bytes() == uploaded
     assert manifest.read_bytes() == before
+
+
+@pytest.mark.parametrize("new_manual_event", [False, True])
+def test_manual_delivery_keeps_legacy_coverage_after_render_before_staging(
+    manual_delivery_case, delivery_host, monkeypatch, new_manual_event,
+):
+    case = manual_delivery_case
+    event, at, target, manifest = prepare_manual_delivery_next_edition(
+        case, delivery_host, monkeypatch, "automatic",
+    )
+    old_cloud = target.read_bytes()
+    prior = json.loads(manifest.read_bytes())
+    assert prior["display_sha256"] == sha256(old_cloud).hexdigest()
+    assert not prior.get("manual_events")
+    history_path = case.state / f"{DAY}.deliveries.json"
+    history = json.loads(history_path.read_bytes())
+    del history["entries"][-1]["manual_events"]
+    private_input(case.state, history_path.name, history)
+    events = [event]
+    if new_manual_event:
+        events.append(record_manual_delivery_round(case, at, "EXPERPUSDT"))
+
+    def stop_before_copy(_copier):
+        os._exit(23)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(
+            delivery_host.VersionedCopy, "copy_verified", stop_before_copy,
+        )
+        crash_manual_delivery_case(case, delivery_host, at)
+    interrupted_history = json.loads(history_path.read_bytes())
+    assert "staging" not in interrupted_history
+    assert json.loads(manifest.read_bytes())["manual_events"] == events
+    assert b"EXPERPUSDC" in case.reader.read_bytes()
+    assert target.read_bytes() == old_cloud
+
+    code, result = case.invoke(at + timedelta(seconds=1))
+    assert code == 0 and result["uploaded"]
+    assert interrupted_history["entries"][-1]["manual_events"] == []
+    assert b"EXPERPUSDC" in target.read_bytes()
+    assert (b"EXPERPUSDT" in target.read_bytes()) == new_manual_event
+    entry = json.loads(history_path.read_bytes())["entries"][-1]
+    assert entry["revision"] == "v03" and entry["manual_events"] == events
+
+
+def test_manual_delivery_ignores_unvalidated_legacy_kelly_event_ids(
+    manual_delivery_case, delivery_host, monkeypatch,
+):
+    from trend_v3 import paper_report
+
+    case = manual_delivery_case
+    event, at, target, manifest_path = prepare_manual_delivery_next_edition(
+        case, delivery_host, monkeypatch, "automatic",
+    )
+    info = json.loads(manifest_path.with_name("report-verification.json").read_bytes())
+    original = manifest_path.with_name("reader-original.html").read_bytes()
+    historical = paper_report.display_bytes(
+        original, None, DAY, "v03", presentation=paper_report.KELLY_PRESENTATION,
+    )
+    manifest = {
+        "report_date": DAY, "revision": "v03", "source": info["source"],
+        "source_sha256": info["report_sha256"],
+        "display_sha256": sha256(historical).hexdigest(),
+        "as_of": at.isoformat(), "presentation": paper_report.KELLY_PRESENTATION,
+    }
+    assert (
+        paper_report.verified_display(case.root, info, manifest=manifest) == historical
+    )
+    paper_report.atomic_private(case.reader, historical)
+    private_input(manifest_path.parent, manifest_path.name, manifest)
+    sync, paper = sys.modules["daily_sync"], sys.modules["daily_paper"]
+    with monkeypatch.context() as old_host:
+        for module in (delivery_host, sync, paper):
+            old_host.setattr(module, "PIN", RELEASE)
+        old_host.setattr(delivery_host, "refresh_display", lambda *_: manifest)
+        delivered = delivery_host.host_sync_once(
+            case.home, DAY, NATIVE_LAUNCH, at.timestamp(), manual_only=True,
+        )
+    assert delivered["uploaded"] and target.read_bytes() == historical
+    assert b"EXPERPUSDC" not in historical
+
+    history_path = case.state / f"{DAY}.deliveries.json"
+    history = json.loads(history_path.read_bytes())
+    del history["entries"][-1]["manual_events"]
+    private_input(case.state, history_path.name, history)
+    manifest["manual_events"] = [event]
+    private_input(manifest_path.parent, manifest_path.name, manifest)
+    # The historical verifier authenticates the rendered bytes without
+    # authenticating the unexpected manual field.
+    assert (
+        paper_report.verified_display(case.root, info, manifest=manifest) == historical
+    )
+    snapshot = manual_trade.read_snapshot(case.root, DAY, at, delivery=True)
+    assert snapshot["delivery"][event]["revision"] == "v02"
+
+    code, result = case.invoke(at + timedelta(seconds=1))
+    assert code == 0 and result["uploaded"]
+    assert b"EXPERPUSDC" in target.read_bytes()
+    assert b"kelly-table-v9" in target.read_bytes()
+    entry = json.loads(history_path.read_bytes())["entries"][-1]
+    assert entry["manual_events"] == [event]

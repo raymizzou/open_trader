@@ -44,7 +44,7 @@ def display_digest(root, day, revision, verification, body, *, release=None):
 
 def refresh_display(
     root, day, at=None, *, release=None, require_pending_manual=False,
-    delivered_digest=None, delivered_events=None,
+    delivered_digest=None, delivered_events=None, on_legacy_coverage=None,
 ):
     return refresh_report(
         root, day, PIN if release is None else release,
@@ -53,6 +53,7 @@ def refresh_display(
         require_pending_manual=require_pending_manual,
         delivered_digest=delivered_digest,
         delivered_events=delivered_events,
+        on_legacy_coverage=on_legacy_coverage,
     )
 
 
