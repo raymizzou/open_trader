@@ -297,6 +297,12 @@ def record_unsettled_header(scope, observed):
         scope["unsettled_observed_at"] = observed.isoformat()
 
 
+def record_verified_visual(state, observed):
+    prior = instant(state.get("last_verified_observed_at"))
+    if prior is None or observed > prior:
+        state["last_verified_observed_at"] = observed.isoformat()
+
+
 def prune_page_map(entries, updated):
     return {
         page: value for page, value in entries.items()
@@ -321,6 +327,7 @@ def board_observation(state, args, board, observed):
     previous = state.get("page_timestamp")
     if previous and current < previous:
         return empty | {"status": "older_version"}
+    record_verified_visual(state, observed)
     scope = write_probe_scope(state, args)
     settled_header = board.get("page_indicator") in (None, "green")
     if not settled_header:
@@ -740,6 +747,7 @@ def apply_observation(
         )
         state.pop("active", None)
         state.pop("blocked_at", None)
+        record_verified_visual(state, observed)
         return empty | {"status": "recovered"}
     if latest and slot < latest:
         return empty | {"status": "stale_slot"}
@@ -1273,6 +1281,7 @@ def probe_observation(state, args, payload, slot, observed, launched_at):
             "status": "scan_required", "scan_required": True, "reason": reason,
         }
     advance_probe_slot(state, args, args.slot)
+    record_verified_visual(state, observed)
     return empty | {"status": "unchanged", "page_timestamp": updated.isoformat()}
 
 

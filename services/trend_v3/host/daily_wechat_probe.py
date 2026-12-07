@@ -330,7 +330,7 @@ def post_json_http(url, body, headers, timeout):
 
 
 class AlertDeliveryError(Exception):
-    """A sink rejected delivery without exposing its response."""
+    """Delivery was rejected or never attempted."""
 
 
 def accepted(response, *keys):
@@ -345,11 +345,15 @@ def accepted(response, *keys):
 
 def send_feishu_app(settings, incident, text, post):
     app_id, app_secret, id_type, receive_id = settings
-    result = post(
-        f"{FEISHU}/auth/v3/tenant_access_token/internal",
-        {"app_id": app_id, "app_secret": app_secret}, {},
-    )
-    accepted(result, "code")
+    try:
+        result = post(
+            f"{FEISHU}/auth/v3/tenant_access_token/internal",
+            {"app_id": app_id, "app_secret": app_secret}, {},
+        )
+        accepted(result, "code")
+    except Exception as error:
+        # No message request has been made.
+        raise AlertDeliveryError from error
     token = result.get("tenant_access_token")
     if not isinstance(token, str) or not token:
         raise AlertDeliveryError
@@ -424,6 +428,8 @@ def send_command_alert(config, alert):
 
 
 def safe_transport_error(error):
+    if isinstance(error, AlertDeliveryError) and error.__cause__ is not None:
+        error = error.__cause__
     if (
         isinstance(error, HTTPError) and type(error.code) is int
         and 100 <= error.code <= 599
@@ -442,7 +448,10 @@ def confirmed_delivery_failure(error):
     if isinstance(error, AlertDeliveryError):
         return True
     if isinstance(error, HTTPError):
-        return type(error.code) is int and 400 <= error.code <= 599
+        return (
+            type(error.code) is int and 400 <= error.code <= 599
+            and error.code not in {408, 502, 504}
+        )
     if isinstance(error, URLError):
         error = error.reason
     return isinstance(error, ssl.SSLCertVerificationError)
@@ -490,8 +499,7 @@ def send_configured_alert(home, incident, alert, *, post_json=None):
     except (TypeError, ValueError, KeyError):
         return "failed", "invalid config"
     except Exception as error:
-        # Feishu App retries the same delivery UUID, even after an uncertain send.
-        retryable = kind == "feishu_app" or confirmed_delivery_failure(error)
+        retryable = confirmed_delivery_failure(error)
         return ("failed" if retryable else "unknown"), safe_transport_error(error)
     return "sent", None
 
@@ -610,12 +618,14 @@ def fresh_visual(visual, incident):
         and visual.get("login_blocked") is False
     ):
         return True
+    observed = [instant(visual.get("last_verified_observed_at"))]
     active = visual.get("active")
-    if not isinstance(active, dict):
-        return False
-    observed_at = instant(active.get("observed_at"))
+    if isinstance(active, dict):
+        observed.append(instant(active.get("observed_at")))
     opened_at = instant(incident["opened_at"])
-    return observed_at is not None and opened_at is not None and observed_at > opened_at
+    return opened_at is not None and any(
+        at is not None and at > opened_at for at in observed
+    )
 
 
 def can_auto_reverify(visual, state, probe, day, now):
