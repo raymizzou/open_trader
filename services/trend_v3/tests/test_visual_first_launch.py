@@ -261,6 +261,22 @@ def test_scheduled_prompt_uses_unified_hourly_entry(launch_prompt, existing_repo
         assert removed not in prompt
 
 
+def test_scheduled_prompt_mentions_probe_light_check_and_keeps_guards(launch_prompt):
+    prompt = launch_prompt(smoke=False)
+    status = "先在此命令后加 status；有暂停则停手"
+    probe = "已有同启动完整母榜基线时可先交首屏给 probe"
+    skip = "返回 unchanged 跳过其余母榜翻页"
+    fallback = "仅无基线或返回 scan_required: true 时滚完整榜交 board 和本轮画面 JSON"
+    stop = "遇暂停或无效状态立即停手"
+    assert (
+        prompt.index(status) < prompt.index(probe) < prompt.index(skip)
+        < prompt.index(fallback) < prompt.index(stop)
+        < prompt.index("held-exit-targets")
+    )
+    for removed in ("08:30", "--formal", "paper_cli", "board-data API fallback"):
+        assert removed not in prompt
+
+
 def test_smoke_prompt_preserves_offline_mode(launch_prompt):
     prompt = launch_prompt(smoke=True)
 
