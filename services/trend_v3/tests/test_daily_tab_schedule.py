@@ -85,6 +85,11 @@ def host(tmp_path, monkeypatch):
     )
     launcher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(launcher)
+    monkeypatch.setattr(
+        launcher, "probe_wechat_window",
+        lambda: launcher.daily_wechat_probe.ProbeResult("probe_unavailable"),
+    )
+    monkeypatch.setattr(launcher, "notify_wechat_alert", lambda *_: ("disabled", None))
 
     def foreground_pid(terminal):
         return actions.foreground_pids.get(terminal, int(terminal[1:]))
@@ -2665,6 +2670,7 @@ sys.modules["daily_lifecycle"] = SimpleNamespace(
 sys.modules["daily_release"] = SimpleNamespace(
     PIN=None, SERVICE_ROOT=None, SPACE_ID=None,
 )
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
 write_exclusive = runpy.run_path(sys.argv[1])["write_exclusive"]
 fsync = os.fsync
 

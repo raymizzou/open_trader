@@ -1,0 +1,625 @@
+"""Read-only WeChat host probe and private daily-report outage alerts."""
+
+import base64
+import ctypes
+import hashlib
+import hmac
+import json
+import os
+import queue
+import secrets
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+
+CONFIG_DIR = Path(".config/trend-animals")
+PROBE_STATE = "wechat-probe-state.json"
+UNAVAILABLE = ("wechat_not_running", "mini_program_closed")
+WECHAT_EXECUTABLE = "/Applications/WeChat.app/Contents/MacOS/WeChat"
+PS = ("/bin/ps", "-eo", "pid=,ppid=,comm=,args=")
+FRAMEWORKS = Path("/System/Library/Frameworks")
+FILE_LIMIT = 65_536
+DELIVERY_TIMEOUT = 5.0
+REVERIFY_COOLDOWN = timedelta(minutes=30)
+FEISHU = "https://open.feishu.cn/open-apis"
+FEISHU_CONFIG = ("app_id", "app_secret", "receive_id_type", "receive_id")
+RECEIVE_ID_TYPES = {"open_id", "user_id", "union_id", "email", "chat_id"}
+ALERT_FIELDS = ("event", "kind", "day", "slot", "title", "message")
+ALERT_REASONS = {
+    "login_blocked": "微信出现登录或安全验证，读榜已暂停",
+    "wechat_not_running": "微信未运行",
+    "mini_program_closed": "「趋势动物Pro」窗口未打开",
+}
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    status: str
+    window_key: str | None = None
+    reason: str | None = None
+
+
+def call_before(deadline, operation):
+    """Keep OS calls without their own timeout off the scheduler's main thread."""
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+    result = queue.Queue(maxsize=1)
+
+    def work():
+        try:
+            result.put((operation(), None))
+        except Exception as error:
+            result.put((None, error))
+
+    threading.Thread(target=work, daemon=True).start()
+    try:
+        value, error = result.get(timeout=max(0, deadline - time.monotonic()))
+    except queue.Empty:
+        raise TimeoutError from None
+    if error is not None:
+        raise error
+    return value
+
+
+def wechat_processes(run_ps, remaining, *, native_macos):
+    result = run_ps(
+        list(PS), capture_output=True, stdin=subprocess.DEVNULL,
+        check=True, timeout=remaining,
+    )
+    if result.returncode:
+        raise OSError("process table unavailable")
+    parents, roots = {}, set()
+    output = result.stdout
+    if isinstance(output, bytes):
+        output = output.decode(errors="replace")
+    for row in output.splitlines():
+        fields = row.split(None, 3)
+        if len(fields) < 3:
+            continue
+        pid, parent = map(int, fields[:2])
+        parents[pid] = parent
+        command = fields[2]
+        if native_macos:
+            # Darwin truncates the non-final comm column. Confirm candidate
+            # executable paths with the kernel; argv is never an identity.
+            if command != "WeChat" and not WECHAT_EXECUTABLE.startswith(command):
+                continue
+            command = macos_executable(pid)
+        if command == WECHAT_EXECUTABLE:
+            roots.add(pid)
+
+    children = {}
+    for pid, parent in parents.items():
+        children.setdefault(parent, []).append(pid)
+    family, pending = set(roots), list(roots)
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in family:
+                family.add(child)
+                pending.append(child)
+    return family
+
+
+def macos_executable(pid):
+    proc_pidpath = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath
+    proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
+    proc_pidpath.restype = ctypes.c_int
+    path = ctypes.create_string_buffer(4096)
+    return os.fsdecode(path.value) if proc_pidpath(pid, path, len(path)) > 0 else None
+
+
+def macos_framework(name):
+    if sys.platform != "darwin":
+        raise OSError("macOS framework unavailable")
+    return ctypes.CDLL(str(FRAMEWORKS / f"{name}.framework" / name))
+
+
+def preflight_screen_capture():
+    preflight = macos_framework("CoreGraphics").CGPreflightScreenCaptureAccess
+    preflight.argtypes = []
+    preflight.restype = ctypes.c_bool
+    return preflight()
+
+
+def macos_windows():
+    cg = macos_framework("CoreGraphics")
+    cf = macos_framework("CoreFoundation")
+    ptr, index = ctypes.c_void_p, ctypes.c_long
+    functions = (
+        (cg.CGWindowListCopyWindowInfo, [ctypes.c_uint32, ctypes.c_uint32], ptr),
+        (cf.CFArrayGetCount, [ptr], index),
+        (cf.CFArrayGetValueAtIndex, [ptr, index], ptr),
+        (cf.CFDictionaryGetValue, [ptr, ptr], ptr),
+        (cf.CFNumberGetValue, [ptr, ctypes.c_int, ptr], ctypes.c_bool),
+        (cf.CFStringGetCString, [ptr, ptr, index, ctypes.c_uint32], ctypes.c_bool),
+        (cf.CFRelease, [ptr], None),
+    )
+    for function, args, result in functions:
+        function.argtypes = args
+        function.restype = result
+
+    # The exported dictionary keys are borrowed, as are the array's entries.
+    fields = (
+        ("layer", "kCGWindowLayer", int), ("pid", "kCGWindowOwnerPID", int),
+        ("window_number", "kCGWindowNumber", int),
+        ("name", "kCGWindowName", str), ("owner", "kCGWindowOwnerName", str),
+    )
+    keys = [(name, ptr.in_dll(cg, symbol), kind) for name, symbol, kind in fields]
+    # kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements.
+    windows = cg.CGWindowListCopyWindowInfo(1 << 4, 0)
+    if not windows:
+        raise OSError("window list unavailable")
+    result = []
+    try:
+        for i in range(cf.CFArrayGetCount(windows)):
+            entry = cf.CFArrayGetValueAtIndex(windows, i)
+            window = {}
+            for name, key, kind in keys:
+                value = cf.CFDictionaryGetValue(entry, key)
+                if not value:
+                    continue
+                if kind is int:
+                    number = ctypes.c_int64()
+                    # kCFNumberSInt64Type.
+                    if cf.CFNumberGetValue(value, 4, ctypes.byref(number)):
+                        window[name] = number.value
+                else:
+                    # kCFStringEncodingUTF8. Only exact, short titles can match.
+                    label = ctypes.create_string_buffer(1024)
+                    if cf.CFStringGetCString(value, label, len(label), 0x08000100):
+                        window[name] = label.value.decode("utf-8")
+            result.append(window)
+    finally:
+        cf.CFRelease(windows)
+    return result
+
+
+def window_key(windows, pids):
+    for window in windows:
+        pid = window.get("pid")
+        if (
+            type(pid) is int and pid > 0 and window.get("layer") == 0
+            and (window.get("owner") == "WeChat" or pid in pids)
+            and window.get("name") == "趋势动物Pro"
+        ):
+            number = window.get("window_number")
+            return f"{pid}:{number}" if number is not None else str(pid)
+    return None
+
+
+def probe_wechat_window(
+    *, timeout: float = 3.0, ps_runner=None, screen_capture_preflight=None,
+    window_list_provider=None,
+) -> ProbeResult:
+    deadline = time.monotonic() + timeout
+    try:
+        pids = call_before(deadline, lambda: wechat_processes(
+            ps_runner or subprocess.run, max(0, deadline - time.monotonic()),
+            native_macos=ps_runner is None and sys.platform == "darwin",
+        ))
+    except Exception:
+        return ProbeResult("probe_unavailable", reason="process_probe_failed")
+    if not pids:
+        return ProbeResult("wechat_not_running")
+    try:
+        preflight = screen_capture_preflight or preflight_screen_capture
+        permitted = call_before(deadline, preflight)
+    except Exception:
+        permitted = False
+    if not permitted:
+        return ProbeResult(
+            "probe_unavailable", reason="screen_capture_permission_unavailable",
+        )
+    try:
+        get_windows = window_list_provider or macos_windows
+        key = call_before(deadline, lambda: window_key(get_windows(), pids))
+    except Exception:
+        return ProbeResult("probe_unavailable", reason="window_probe_failed")
+    return ProbeResult("window_visible", window_key=key) if key else ProbeResult(
+        "mini_program_closed",
+    )
+
+
+def canonical_path(path):
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("invalid config")
+    return path
+
+
+def private_bytes(path):
+    path = canonical_path(path)
+    # Open from / without following links in any path component.
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open("/", directory_flags)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, directory_flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(path.name, flags, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077 or info.st_size > FILE_LIMIT
+            ):
+                raise ValueError("invalid config")
+            content = stream.read(FILE_LIMIT + 1)
+    finally:
+        os.close(directory)
+    if len(content) > FILE_LIMIT:
+        raise ValueError("invalid config")
+    return content
+
+
+def read_object(path):
+    value = json.loads(private_bytes(path))
+    if not isinstance(value, dict):
+        raise ValueError("invalid config")
+    return value
+
+
+def feishu_settings(config):
+    if "env_file" in config:
+        keys = {f"OPEN_TRADER_FEISHU_{key.upper()}": key for key in FEISHU_CONFIG}
+        values = {}
+        for line in private_bytes(Path(config["env_file"])).decode().splitlines():
+            key, _, value = line.partition("=")
+            field = keys.get(key.strip())
+            if field is not None:
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                    value = value[1:-1]
+                values[field] = value
+        config = values
+    if not all(isinstance(config.get(key), str) and config[key].strip()
+               for key in FEISHU_CONFIG):
+        raise ValueError("invalid config")
+    settings = tuple(config[key] for key in FEISHU_CONFIG)
+    if settings[2] not in RECEIVE_ID_TYPES:
+        raise ValueError("invalid config")
+    return settings
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def post_json_http(url, body, headers, timeout):
+    request = Request(
+        url, data=json.dumps(body, ensure_ascii=False).encode(), method="POST",
+        headers={"Content-Type": "application/json"} | headers,
+    )
+    https = HTTPSHandler(context=ssl.create_default_context())
+    opener = build_opener(NoRedirect(), https)
+    with opener.open(request, timeout=timeout) as response:
+        body = response.read(FILE_LIMIT + 1)
+    if len(body) > FILE_LIMIT:
+        raise AlertDeliveryError
+    try:
+        return json.loads(body)
+    except (ValueError, RecursionError):
+        raise AlertDeliveryError from None
+
+
+class AlertDeliveryError(Exception):
+    """A sink rejected delivery without exposing its response."""
+
+
+def accepted(response, *keys):
+    if isinstance(response, dict):
+        code = next((response[key] for key in keys if key in response), None)
+        if (type(code) is int and code == 0) or code == "0":
+            return
+    raise AlertDeliveryError
+
+
+def send_feishu_app(settings, incident, text, post):
+    app_id, app_secret, id_type, receive_id = settings
+    result = post(
+        f"{FEISHU}/auth/v3/tenant_access_token/internal",
+        {"app_id": app_id, "app_secret": app_secret}, {},
+    )
+    accepted(result, "code")
+    token = result.get("tenant_access_token")
+    if not isinstance(token, str) or not token:
+        raise AlertDeliveryError
+    delivery_id = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
+        [incident, app_id, id_type, receive_id],
+        ensure_ascii=False, separators=(",", ":"),
+    ))
+    result = post(f"{FEISHU}/im/v1/messages?receive_id_type={id_type}", {
+        "receive_id": receive_id, "msg_type": "text",
+        "content": json.dumps({"text": text}, ensure_ascii=False),
+        "uuid": str(delivery_id),
+    }, {"Authorization": f"Bearer {token}"})
+    accepted(result, "code")
+
+
+def send_feishu_webhook(config, text, post):
+    url = config.get("url")
+    if not isinstance(url, str):
+        raise ValueError("invalid config")
+    endpoint = urlsplit(url)
+    secret = config.get("secret")
+    if (
+        endpoint.scheme != "https" or not endpoint.hostname
+        or endpoint.username is not None or endpoint.password is not None
+        or (secret is not None and not isinstance(secret, str))
+    ):
+        raise ValueError("invalid config")
+    body = {"msg_type": "text", "content": {"text": text}}
+    if secret:
+        timestamp = str(int(time.time()))
+        key = f"{timestamp}\n{secret}".encode()
+        sign = base64.b64encode(hmac.digest(key, b"", hashlib.sha256)).decode("ascii")
+        body.update(timestamp=timestamp, sign=sign)
+    accepted(post(url, body, {}), "code", "StatusCode")
+
+
+NOTIFICATION_SCRIPT = """
+on run argv
+    display notification (item 2 of argv) with title (item 1 of argv)
+end run
+"""
+
+
+def run_alert_command(argv, payload, timeout):
+    result = subprocess.run(
+        argv, input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, timeout=timeout,
+    )
+    if result.returncode:
+        raise AlertDeliveryError
+
+
+def send_command_alert(config, alert):
+    path = canonical_path(Path(config.get("path", "")))
+    try:
+        info = path.lstat()
+    except OSError:
+        raise ValueError("invalid config") from None
+    if (
+        path.resolve(strict=True) != path or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid() or info.st_mode & 0o022
+        or not os.access(path, os.X_OK)
+    ):
+        raise ValueError("invalid config")
+    payload = {key: alert[key] for key in ALERT_FIELDS}
+    data = json.dumps(payload, ensure_ascii=False).encode()
+    run_alert_command([str(path)], data, DELIVERY_TIMEOUT)
+
+
+def safe_transport_error(error):
+    if (
+        isinstance(error, HTTPError) and type(error.code) is int
+        and 100 <= error.code <= 599
+    ):
+        return f"HTTP {error.code}"
+    if isinstance(error, URLError):
+        error = error.reason
+    if isinstance(error, ssl.SSLError):
+        return "TLS error"
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        return "timed out"
+    return "transport error"
+
+
+def send_configured_alert(home, incident, alert, *, post_json=None):
+    try:
+        config = read_object(home / CONFIG_DIR / "wechat-alert.json")
+    except FileNotFoundError:
+        return "disabled", None
+    except (OSError, ValueError, RecursionError):
+        return "failed", "invalid config"
+
+    deadline = time.monotonic() + DELIVERY_TIMEOUT
+
+    def post(url, body, headers):
+        http = post_json or post_json_http
+        return call_before(deadline, lambda: http(
+            url, body, headers, max(0, deadline - time.monotonic()),
+        ))
+
+    try:
+        kind = config.get("type")
+        text = f"{alert['title']}\n\n{alert['message']}"
+        if kind == "feishu_app":
+            try:
+                settings = feishu_settings(config)
+            except OSError:
+                raise ValueError("invalid config") from None
+            send_feishu_app(settings, incident, text, post)
+        elif kind == "feishu_webhook":
+            send_feishu_webhook(config, text, post)
+        elif kind == "command":
+            send_command_alert(config, alert)
+        elif kind == "macos_notification":
+            run_alert_command(
+                ["/usr/bin/osascript", "-e", NOTIFICATION_SCRIPT, "--",
+                 alert["title"], alert["message"]], b"", 3.0,
+            )
+        else:
+            raise ValueError("invalid config")
+    except (TypeError, ValueError, KeyError):
+        return "failed", "invalid config"
+    except Exception as error:
+        return "failed", safe_transport_error(error)
+    return "sent", None
+
+
+def write_probe_state(path, state):
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(state, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def read_probe_state(path):
+    directory = path.parent.lstat()
+    if (
+        not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid()
+        or directory.st_mode & 0o077
+    ):
+        raise ValueError("invalid probe state directory")
+    try:
+        value = read_object(path)
+    except FileNotFoundError:
+        return {"schema": 1, "active_incident": None, "reverify": None}
+    if value.get("schema") != 1 or any(
+        value.get(key) is not None and not isinstance(value[key], dict)
+        for key in ("active_incident", "reverify")
+    ):
+        raise ValueError("invalid probe state")
+    return value
+
+
+def instant(value):
+    try:
+        result = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return result if result.utcoffset() is not None else None
+
+
+def alert_payload(kind, day, now):
+    slot = now.strftime("%H:%M")
+    guidance = "请打开官方微信 → 趋势动物Pro。"
+    if kind == "login_blocked":
+        guidance = "请在官方微信手动处理登录或安全验证，再打开趋势动物Pro。"
+    return {
+        "event": "wechat_outage", "kind": kind, "day": day, "slot": slot,
+        "title": "趋势动物日报提醒",
+        "message": f"{ALERT_REASONS[kind]}。报告日 {day}，时段 {slot}。{guidance}",
+    }
+
+
+def update_probe_state(home, path, probe, visual, day, now, notify):
+    state = read_probe_state(path)
+    checked_at = now.isoformat()
+    state["last_probe"] = {
+        "status": probe.status, "checked_at": checked_at,
+        "window_key": probe.window_key,
+    }
+    previous_grant = state.get("reverify")
+    if previous_grant is not None and probe.status in UNAVAILABLE:
+        previous_grant["seen_non_visible"] = True
+
+    incident = state.get("active_incident")
+    kind = "login_blocked" if visual.get("login_blocked") is True else probe.status
+    if kind not in ALERT_REASONS:
+        if incident and (
+            probe.status == "window_visible" or (
+                probe.status == "probe_unavailable" and fresh_visual(visual, incident)
+            )
+        ):
+            state["active_incident"] = None
+        write_probe_state(path, state)
+        return state
+    if incident is None:
+        incident = {
+            "id": secrets.token_hex(16), "initial_kind": kind, "opened_at": checked_at,
+            "alerted_at": None, "alert_attempts": 0, "alert_outcome": "failed",
+            "last_error": None,
+        }
+        state["active_incident"] = incident
+    incident.update(latest_kind=kind, last_seen_at=checked_at)
+    if incident["alert_outcome"] != "failed" or incident["alert_attempts"] >= 2:
+        write_probe_state(path, state)
+        return state
+
+    # Reserve the attempt durably before contacting the sink.
+    incident.update(
+        alert_attempts=incident["alert_attempts"] + 1,
+        last_error="delivery outcome unknown",
+    )
+    write_probe_state(path, state)
+    try:
+        outcome, error = notify(home, incident["id"], alert_payload(kind, day, now))
+    except Exception:
+        outcome, error = "failed", "transport error"
+    incident.update(alert_outcome=outcome, last_error=error)
+    if outcome == "sent":
+        incident["alerted_at"] = checked_at
+    write_probe_state(path, state)
+    return state
+
+
+def fresh_visual(visual, incident):
+    if (
+        incident["latest_kind"] == "login_blocked"
+        and visual.get("login_blocked") is False
+    ):
+        return True
+    active = visual.get("active")
+    if not isinstance(active, dict):
+        return False
+    observed_at = instant(active.get("observed_at"))
+    opened_at = instant(incident["opened_at"])
+    return observed_at is not None and opened_at is not None and observed_at > opened_at
+
+
+def can_auto_reverify(visual, state, probe, day, now):
+    blocked_at = instant(visual.get("blocked_at"))
+    if (
+        visual.get("login_blocked") is not True or blocked_at is None
+        or probe.status != "window_visible" or now < blocked_at + REVERIFY_COOLDOWN
+    ):
+        return False
+    blocked_hour = blocked_at.astimezone(now.tzinfo).replace(
+        minute=0, second=0, microsecond=0,
+    )
+    if now.replace(minute=0, second=0, microsecond=0) <= blocked_hour:
+        return False
+    grant = state.get("reverify")
+    if (
+        grant is None or grant.get("blocked_at") != visual["blocked_at"]
+        or grant.get("outcome") == "tab_busy"
+    ):
+        return True
+    attempted_at = instant(grant.get("attempted_at"))
+    return attempted_at is not None and now >= attempted_at + REVERIFY_COOLDOWN and (
+        grant.get("seen_non_visible") is True or day != grant.get("day")
+        or (bool(probe.window_key) and probe.window_key != grant.get("window_key"))
+    )
+
+
+def issue_reverify_grant(path, state, visual, probe, day, launch, now):
+    token = secrets.token_hex(16)
+    state["reverify"] = {
+        "blocked_at": visual["blocked_at"], "attempted_at": now.isoformat(),
+        "day": day, "slot": now.isoformat(timespec="minutes"), "launch": launch,
+        "window_key": probe.window_key, "token": token, "issued_at": now.isoformat(),
+        "expires_at": (now + timedelta(minutes=55)).isoformat(),
+        "outcome": "dispatched", "seen_non_visible": False,
+    }
+    write_probe_state(path, state)
+    return token
+
+
+def mark_reverify_tab_busy(path, state):
+    state["reverify"].update(outcome="tab_busy", token=None)
+    write_probe_state(path, state)

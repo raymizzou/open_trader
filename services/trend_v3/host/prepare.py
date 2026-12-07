@@ -16,6 +16,7 @@ SOURCES = (
     "run-daily.py",
     "daily_paper.py",
     "daily_handoff.py",
+    "daily_wechat_probe.py",
 )
 DAILY_JOB = "com.ray.trend507-daily"
 HOURLY_CALENDAR = [{"Minute": 0}]

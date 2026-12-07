@@ -1,0 +1,644 @@
+"""Offline checks at the host scheduler, notification and visual CLI boundaries."""
+
+import json
+import os
+import re
+import shlex
+from pathlib import Path
+
+import pytest
+from test_daily_tab_schedule import board, group
+from test_daily_tab_schedule import host as schedule_host
+
+host = schedule_host
+
+
+def pause_visual(host):
+    host.tick("2026-12-01T16:00:00")
+    result = host.skill("board", {
+        "observed_at": "2026-12-01T16:04+08:00",
+        "blocker": "login_security", "source": "fixture/visible-security-prompt",
+        "rows": [], "page_timestamp": "2026-12-01T16:00+08:00",
+    })
+    assert result["status"] == "login_security"
+
+
+@pytest.mark.parametrize(("at", "slot"), [
+    ("08:27", "08:27"), ("08:27", "07:00"), ("10:45", "08:00"),
+    ("16:15", "08:00"),
+])
+def test_manual_recovery_accepts_current_evidence_outside_the_slot(host, at, slot):
+    pause_visual(host)
+    state = host.root / "reports/_evidence/.hourly-visual.json"
+    host.write_private(state, json.loads(state.read_text()) | {
+        "completed": {"美元": ["page", "prior"]},
+        "page_timestamp": "2026-12-01T10:00:00+08:00",
+        "active": {"launch": "a" * 32}, "other": "preserved",
+    })
+    payload = board(
+        f"2026-12-02T{at}:00", "2026-12-02T08:00+08:00", [group("美元")],
+    )
+    assert host.skill(
+        "recover", payload | {"manual_confirmation": True},
+        slot=f"2026-12-02T{slot}+08:00",
+    )["status"] == "recovered"
+    recovered = json.loads(state.read_text())
+    hour = at[:2] + ":00"
+    assert recovered["slot"] == f"2026-12-02T{hour}+08:00"
+    assert recovered["login_blocked"] is False
+    assert recovered["completed"] == {"美元": ["page", "prior"]}
+    assert recovered["page_timestamp"] == "2026-12-01T10:00:00+08:00"
+    assert recovered["other"] == "preserved"
+    assert "active" not in recovered and "blocked_at" not in recovered
+
+    # The 16:00 board belongs to the next report day; recovery may use T's receipt.
+    if hour == "16:00":
+        host.tick("2026-12-02T16:00:00")
+    next_board = payload | {"observed_at": f"2026-12-02T{at}:30+08:00"}
+    assert host.skill("board", next_board, slot=f"2026-12-02T{hour}+08:00")[
+        "status"
+    ] in {"baseline", "current", "partial"}
+
+
+@pytest.mark.parametrize("change", [
+    {"group": "全国房产"},
+    {"manual_confirmation": None},
+    {"observed_at": "2026-12-01T16:04+08:00",
+     "page_timestamp": "2026-12-01T16:00+08:00"},
+    {"page_timestamp": "2026-12-02T09:00+08:00"},
+])
+def test_manual_recovery_preserves_pause_if_evidence_is_invalid(host, change):
+    pause_visual(host)
+    payload = board(
+        "2026-12-02T08:27:00", "2026-12-02T08:00+08:00", [group("美元")],
+    )
+    payload = payload | {"manual_confirmation": True} | change
+    if payload["manual_confirmation"] is None:
+        del payload["manual_confirmation"]
+    assert host.skill("recover", payload)["status"] == "recovery_unverified"
+    assert host.skill("status", {})["status"] == "login_security"
+
+
+def test_manual_recovery_rejects_an_old_report_day(host):
+    pause_visual(host)
+    payload = board(
+        "2026-12-04T08:27:00", "2026-12-04T08:00+08:00", [group("美元")],
+    )
+    host.skill(
+        "recover", payload | {"manual_confirmation": True},
+        expected_error="visual recovery is outside the original report day or launch",
+    )
+    assert host.skill("status", {})["status"] == "login_security"
+
+
+@pytest.mark.parametrize("action", ["status", "board", "members"])
+def test_normal_visual_actions_still_require_an_hour_boundary(host, action):
+    pause_visual(host)
+    host.skill(
+        action, {"group": "美元", "observed_at": "2026-12-01T16:30+08:00"},
+        slot="2026-12-01T16:30+08:00", expected_error="invalid original report day",
+    )
+
+
+@pytest.mark.parametrize("action", ["board", "members"])
+def test_observations_still_expire_at_the_end_of_the_hour(host, action):
+    pause_visual(host)
+    host.skill(
+        action, {"group": "美元", "observed_at": "2026-12-01T17:00+08:00"},
+        expected_error="visual evidence is outside its slot",
+    )
+
+
+@pytest.mark.parametrize("kind", ["wechat_not_running", "mini_program_closed"])
+def test_host_skips_missing_window_and_deduplicates_across_kind_changes(
+    host, monkeypatch, kind,
+):
+    from daily_wechat_probe import ProbeResult
+
+    alerts = []
+    result = ProbeResult("window_visible")
+    monkeypatch.setattr(host.launcher, "probe_wechat_window", lambda: result)
+    def send_alert(*args):
+        alerts.append(args)
+        return "sent", None
+
+    monkeypatch.setattr(host.launcher, "notify_wechat_alert", send_alert)
+    host.tick("2026-12-01T16:00:00")
+    result = ProbeResult(kind)
+    assert host.tick("2026-12-01T20:00:00") == f"wechat unavailable ({kind})"
+    result = ProbeResult(
+        "mini_program_closed" if kind == "wechat_not_running" else "wechat_not_running",
+    )
+    host.tick("2026-12-01T21:00:00")
+    host.tick("2026-12-01T22:00:00")
+    assert len(alerts) == len(host.actions.events) == 1
+
+    state = host.state / "wechat-probe-state.json"
+    incident = json.loads(state.read_text())["active_incident"]
+    assert incident["initial_kind"] == kind and incident["latest_kind"] == result.status
+    assert incident["alert_outcome"] == "sent" and incident["alert_attempts"] == 1
+    assert state.stat().st_mode & 0o777 == 0o600
+
+    host.tick("2026-12-02T08:00:00")
+    prompt = host.actions.events[-1][1]
+    assert "小时命令: " in prompt
+    assert "held-exit-targets" in prompt and "publish-report" in prompt
+    assert "冻结" in prompt and "不要打开微信" in prompt
+    assert len(alerts) == 1
+
+    result = ProbeResult("window_visible", window_key="100:200")
+    host.tick("2026-12-02T09:00:00")
+    assert json.loads(state.read_text())["active_incident"] is None
+    assert len(alerts) == 1
+    result = ProbeResult(kind)
+    host.tick("2026-12-02T10:00:00")
+    assert len(alerts) == 2
+    host.tick("2026-12-02T16:00:00")
+    assert len(host.actions.tabs) == 2
+
+
+def test_alert_failure_does_not_block_tab_and_retries_only_once(host, monkeypatch):
+    from daily_wechat_probe import ProbeResult
+
+    alerts = []
+
+    def fail(_home, incident, alert):
+        alerts.append((incident, alert))
+        raise OSError("https://private.invalid/SECRET /private/config")
+
+    monkeypatch.setattr(host.launcher, "probe_wechat_window",
+                        lambda: ProbeResult("wechat_not_running"))
+    monkeypatch.setattr(host.launcher, "notify_wechat_alert", fail)
+    assert host.tick("2026-12-01T16:00:00").startswith("tab created")
+    host.tick("2026-12-01T17:00:00")
+    host.tick("2026-12-01T18:00:00")
+    assert len(alerts) == 2 and alerts[0][0] == alerts[1][0]
+    state = (host.state / "wechat-probe-state.json").read_text()
+    assert "SECRET" not in state and "/private/config" not in state
+    assert json.loads(state)["active_incident"]["alert_attempts"] == 2
+
+
+def alert_config(tmp_path, config):
+    home = tmp_path.resolve()
+    path = home / ".config/trend-animals/wechat-alert.json"
+    path.parent.mkdir(mode=0o700, parents=True)
+    path.write_text(json.dumps(config))
+    path.chmod(0o600)
+    return home, path
+
+
+def alert_payload():
+    return {
+        "event": "wechat_outage", "kind": "wechat_not_running",
+        "day": "2026-12-02", "slot": "20:00",
+        "title": "趋势动物日报提醒",
+        "message": "微信未运行。请打开官方微信 → 趋势动物Pro。",
+    }
+
+
+@pytest.mark.parametrize("use_env_file", [False, True])
+def test_feishu_app_uses_the_token_and_stable_delivery_uuid(
+    tmp_path, monkeypatch, use_env_file,
+):
+    import sys
+    import uuid
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "host"))
+    from daily_wechat_probe import send_configured_alert
+
+    config = {
+        "app_id": "cli_offline", "app_secret": "fixture-only",
+        "receive_id_type": "chat_id", "receive_id": "oc_test",
+    }
+    if use_env_file:
+        env_file = tmp_path.resolve() / "notify.env"
+        env_file.write_text(
+            '# only approved keys\n'
+            'OPEN_TRADER_FEISHU_APP_ID="cli_offline"\n'
+            "OPEN_TRADER_FEISHU_APP_SECRET='fixture-only'\n"
+            'OPEN_TRADER_FEISHU_RECEIVE_ID_TYPE=chat_id\n'
+            'OPEN_TRADER_FEISHU_RECEIVE_ID=oc_test\n'
+            f'PYTHONPATH={sys.executable}\n'
+        )
+        env_file.chmod(0o600)
+        config = {"env_file": str(env_file)}
+    home, _ = alert_config(tmp_path, {"type": "feishu_app"} | config)
+    calls = []
+
+    def post(url, payload, headers, timeout):
+        assert 0 < timeout <= 5
+        calls.append((url, payload, headers))
+        if len(calls) % 2:
+            return {"code": "0", "tenant_access_token": "mock-token"}
+        return {"code": 0}
+
+    incident = "d" * 32
+    alert = alert_payload()
+    for _ in range(2):
+        delivery = send_configured_alert(home, incident, alert, post_json=post)
+        assert delivery == ("sent", None)
+    assert calls[:2] == calls[2:]
+    assert calls[0] == (
+        "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+        {"app_id": "cli_offline", "app_secret": "fixture-only"}, {},
+    )
+    assert calls[1] == (
+        "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+        {
+            "receive_id": "oc_test", "msg_type": "text",
+            "content": json.dumps({"text": alert["title"] + "\n\n" + alert["message"]},
+                                  ensure_ascii=False),
+            "uuid": str(uuid.uuid5(
+                uuid.NAMESPACE_URL, f'["{incident}","cli_offline","chat_id","oc_test"]',
+            )),
+        },
+        {"Authorization": "Bearer mock-token"},
+    )
+
+
+@pytest.fixture
+def probe_module(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "host"))
+    return __import__("daily_wechat_probe")
+
+
+def test_webhook_config_and_transport_errors_are_redacted(tmp_path, probe_module):
+    import ssl
+    from urllib.error import URLError
+
+    endpoint = "https://open.feishu.cn/offline-secret"
+    home, _ = alert_config(tmp_path, {"type": "feishu_webhook", "url": endpoint})
+    alert = alert_payload()
+
+    def post(url, payload, headers, timeout):
+        assert url == endpoint and headers == {} and 0 < timeout <= 5
+        assert payload == {
+            "msg_type": "text",
+            "content": {"text": alert["title"] + "\n\n" + alert["message"]},
+        }
+        return {"StatusCode": "0"}
+
+    def tls_failure(*_):
+        raise URLError(ssl.SSLError("SECRET /private/absolute/path"))
+
+    delivery = probe_module.send_configured_alert(
+        home, "a" * 32, alert, post_json=post,
+    )
+    assert delivery == ("sent", None)
+    assert probe_module.send_configured_alert(
+        home, "a" * 32, alert, post_json=tls_failure,
+    ) == ("failed", "TLS error")
+
+
+def test_command_sink_uses_redacted_stdin_and_clean_environment(tmp_path, probe_module):
+    script = tmp_path.resolve() / "offline-command"
+    result = script.parent / "command-input"
+    script.write_text(
+        '#!/bin/sh\n[ "$PATH" = /usr/bin:/bin ] && [ "$LANG" = C.UTF-8 ] '
+        f'&& [ "$#" = 0 ] && /bin/cat > "{result}"\n'
+    )
+    script.chmod(0o700)
+    home, _ = alert_config(tmp_path, {"type": "command", "path": str(script)})
+    alert = alert_payload()
+    assert probe_module.send_configured_alert(
+        home, "a" * 32, alert | {"secret": "not delivered"},
+    ) == ("sent", None)
+    assert json.loads(result.read_text()) == alert
+
+
+@pytest.mark.parametrize("target", ["config", "env_file"])
+@pytest.mark.parametrize("unsafe", ["public", "symlink"])
+def test_alert_refuses_insecure_config_and_env_files(
+    tmp_path, probe_module, target, unsafe,
+):
+    env_file = tmp_path.resolve() / "notify.env"
+    env_file.write_text("OPEN_TRADER_FEISHU_APP_SECRET=synthetic\n")
+    env_file.chmod(0o600)
+    home, config = alert_config(
+        tmp_path, {"type": "feishu_app", "env_file": str(env_file)},
+    )
+    path = config if target == "config" else env_file
+    if unsafe == "public":
+        path.chmod(0o644)
+    else:
+        renamed = path.with_suffix(".original")
+        path.rename(renamed)
+        path.symlink_to(renamed)
+
+    def unexpected_post(*_):
+        pytest.fail("insecure input must not initiate delivery")
+
+    assert probe_module.send_configured_alert(
+        home, "a" * 32, alert_payload(), post_json=unexpected_post,
+    ) == ("failed", "invalid config")
+
+
+@pytest.fixture
+def paused_host(host, monkeypatch):
+    from daily_wechat_probe import ProbeResult
+
+    probe = ProbeResult("probe_unavailable")
+    alerts = []
+
+    def set_probe(status, key=None):
+        nonlocal probe
+        probe = ProbeResult(status, window_key=key)
+
+    def send_alert(_home, incident, alert):
+        alerts.append((incident, alert))
+        return "sent", None
+
+    monkeypatch.setattr(host.launcher, "probe_wechat_window", lambda: probe)
+    monkeypatch.setattr(host.launcher, "notify_wechat_alert", send_alert)
+    pause_visual(host)
+    return host, set_probe, alerts
+
+
+def grant_state(host):
+    return json.loads((host.state / "wechat-probe-state.json").read_text())
+
+
+def reverify_evidence():
+    return board(
+        "2026-12-01T17:05:00", "2026-12-01T17:00+08:00", [group("美元")],
+    )
+
+
+def test_scheduled_reverify_silently_consumes_grant_and_unpauses(paused_host):
+    host, probe, alerts = paused_host
+    probe("window_visible", "18:20")
+    assert host.tick("2026-12-01T17:00:00") == "scheduled notice submitted"
+    assert len(alerts) == 1 and alerts[0][1]["kind"] == "login_blocked"
+    grant = grant_state(host)["reverify"]
+    token = grant["token"]
+    notice = host.actions.events[-1][1]
+    assert f"recover --reverify-token {token}" in notice
+    assert "只读" in notice and "held-exit-targets" in notice
+    assert grant["outcome"] == "dispatched"
+    assert grant["expires_at"] == "2026-12-01T17:55:00+08:00"
+    evidence = reverify_evidence()
+    evidence_path = host.root / "visual-reverify.json"
+    host.write_private(evidence_path, evidence)
+    template = r"^(.+ recover --reverify-token .+) <evidence.json>$"
+    command = re.search(template, notice, re.M)
+    result = host.run_offline(
+        [*shlex.split(command[1]), str(evidence_path)], capture_output=True, text=True,
+        timeout=10, env=os.environ | {"HOME": str(host.home)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["status"] == "recovered"
+    state = grant_state(host)
+    assert state["active_incident"] is None
+    assert state["reverify"]["outcome"] == "recovered"
+    assert state["reverify"]["token"] is None
+    assert host.skill("board", evidence)["status"] == "baseline"
+    assert host.skill("recover", evidence, extra=("--reverify-token", token))[
+        "status"
+    ] == "recovery_unverified"
+    host.tick("2026-12-01T18:00:00")
+    assert len(alerts) == 1
+
+
+@pytest.mark.parametrize("change", ["window_key", "non_visible"])
+def test_still_blocked_requires_window_change_before_another_wake(paused_host, change):
+    host, probe, alerts = paused_host
+    probe("window_visible", "18:20")
+    assert host.tick("2026-12-01T17:00:00") == "scheduled notice submitted"
+    initial = grant_state(host)["reverify"]
+    blocker = {
+        "observed_at": "2026-12-01T17:05+08:00",
+        "blocker": "login_security", "source": "fixture/current-login",
+    }
+    assert host.skill(
+        "recover", blocker, extra=("--reverify-token", initial["token"]),
+    )["status"] == "login_security"
+    assert grant_state(host)["reverify"] == (
+        initial | {"outcome": "still_blocked", "token": None}
+    )
+    assert host.tick("2026-12-01T18:00:00") == "visual checks paused"
+    window = "18:21"
+    if change == "non_visible":
+        probe("mini_program_closed")
+        assert host.tick("2026-12-01T19:00:00") == "visual checks paused"
+        assert grant_state(host)["reverify"]["seen_non_visible"] is True
+        window = "18:20"
+    probe("window_visible", window)
+    assert host.tick("2026-12-01T20:00:00") == "scheduled notice submitted"
+    assert grant_state(host)["reverify"]["token"] != initial["token"]
+    assert grant_state(host)["reverify"]["blocked_at"] == initial["blocked_at"]
+    assert len(alerts) == 1
+
+
+def test_busy_original_and_unavailable_probe_do_not_burn_reverify(paused_host):
+    host, probe, alerts = paused_host
+    assert host.tick("2026-12-01T17:00:00") == "visual checks paused"
+    assert grant_state(host)["reverify"] is None
+    probe("window_visible", "18:20")
+    host.actions.status = "working"
+    assert host.tick("2026-12-01T18:00:00") == "original tab busy"
+    grant = grant_state(host)["reverify"]
+    assert grant["outcome"] == "tab_busy" and grant["token"] is None
+    host.actions.status = "idle"
+    assert host.tick("2026-12-01T19:00:00") == "scheduled notice submitted"
+    assert len(alerts) == 1 and len(host.actions.events) == 2
+
+
+@pytest.mark.parametrize("invalid", ["forged", "expired", "public", "symlink"])
+def test_reverify_refuses_invalid_grants(paused_host, invalid):
+    host, probe, _ = paused_host
+    probe("window_visible", "18:20")
+    host.tick("2026-12-01T17:00:00")
+    token = grant_state(host)["reverify"]["token"]
+    evidence = reverify_evidence()
+    path = host.state / "wechat-probe-state.json"
+    if invalid == "forged":
+        token = "a" * 32 if token != "a" * 32 else "b" * 32
+    elif invalid == "expired":
+        evidence["observed_at"] = "2026-12-01T17:56+08:00"
+    elif invalid == "public":
+        path.chmod(0o644)
+    else:
+        renamed = path.with_name("old-state.json")
+        path.rename(renamed)
+        path.symlink_to(renamed)
+    assert host.skill("recover", evidence, extra=("--reverify-token", token))[
+        "status"
+    ] == "recovery_unverified"
+    assert host.skill("status", {})["status"] == "login_security"
+
+
+def test_reverify_token_cannot_authorize_a_normal_action(paused_host):
+    host, _, _ = paused_host
+    host.skill(
+        "board", reverify_evidence(), extra=("--reverify-token", "a" * 32),
+        expected_error="reverify token is only valid for recovery",
+    )
+
+
+def test_probe_identifies_official_process_and_exact_window_title(probe_module):
+    from subprocess import CompletedProcess
+
+    official = "/Applications/WeChat.app/Contents/MacOS/WeChat"
+
+    def process_snapshot(rows):
+        def run(argv, **kwargs):
+            assert argv == ["/bin/ps", "-eo", "pid=,ppid=,comm=,args="]
+            assert 0 < kwargs["timeout"] <= 3
+            return CompletedProcess(argv, 0, stdout=rows.encode())
+        return run
+
+    assert probe_module.probe_wechat_window(
+        ps_runner=process_snapshot(
+            f"10 1 /usr/local/bin/WeChat /usr/local/bin/WeChat {official}\n",
+        ),
+        screen_capture_preflight=lambda: pytest.fail("no official process"),
+    ).status == "wechat_not_running"
+
+    ps = process_snapshot(
+        f"11 1 {official} {official}\n"
+        "12 11 /app/WeChatAppEx /app/WeChatAppEx\n"
+        "13 12 /app/helper /app/helper\n",
+    )
+    distractors = [
+        {"layer": 1, "owner": "WeChat", "pid": 11, "name": "趋势动物Pro"},
+        {"layer": 0, "owner": "Chrome", "pid": 14, "name": "趋势动物Pro"},
+        {"layer": 0, "owner": "WeChat", "pid": 11, "name": "微信"},
+    ]
+    for extra, status, key in (
+        ([], "mini_program_closed", None),
+        ([{"layer": 0, "owner": "Helper", "pid": 13, "name": "趋势动物Pro",
+           "window_number": 77}], "window_visible", "13:77"),
+        ([{"layer": 0, "owner": "WeChat", "pid": 11, "name": "趋势动物Pro"}],
+         "window_visible", "11"),
+    ):
+        result = probe_module.probe_wechat_window(
+            ps_runner=ps, screen_capture_preflight=lambda: True,
+            window_list_provider=lambda: distractors + extra,
+        )
+        assert (result.status, result.window_key) == (status, key)
+
+    result = probe_module.probe_wechat_window(
+        ps_runner=ps, screen_capture_preflight=lambda: False,
+        window_list_provider=lambda: pytest.fail("no screen recording permission"),
+    )
+    assert (result.status, result.reason) == (
+        "probe_unavailable", "screen_capture_permission_unavailable",
+    )
+
+
+@pytest.mark.parametrize("failure", [
+    "ps-error", "ps-exit", "ps-timeout", "window-error",
+])
+def test_probe_returns_redacted_unavailable_on_boundary_failure(probe_module, failure):
+    from subprocess import CompletedProcess, TimeoutExpired
+
+    def ps(argv, **_):
+        if failure == "ps-error":
+            raise OSError("/private/path")
+        if failure == "ps-exit":
+            return CompletedProcess(argv, 1)
+        if failure == "ps-timeout":
+            raise TimeoutExpired(argv, 3)
+        return CompletedProcess(
+            argv, 0, stdout=b"11 1 /Applications/WeChat.app/Contents/MacOS/WeChat cmd",
+        )
+
+    def window():
+        raise OSError("/private/path")
+
+    result = probe_module.probe_wechat_window(
+        ps_runner=ps, screen_capture_preflight=lambda: True,
+        window_list_provider=window,
+    )
+    assert (result.status, result.reason) == (
+        "probe_unavailable",
+        "window_probe_failed" if failure == "window-error" else "process_probe_failed",
+    )
+
+
+def test_probe_uses_one_deadline_even_if_a_window_provider_stalls(probe_module):
+    from subprocess import CompletedProcess
+    from threading import Event
+    from time import monotonic
+
+    release = Event()
+    started = Event()
+
+    def window():
+        started.set()
+        assert release.wait(5)
+        return []
+
+    try:
+        before = monotonic()
+        result = probe_module.probe_wechat_window(
+            timeout=0.2, ps_runner=lambda argv, **_: CompletedProcess(
+                argv, 0,
+                stdout=b"11 1 /Applications/WeChat.app/Contents/MacOS/WeChat cmd",
+            ),
+            screen_capture_preflight=lambda: True, window_list_provider=window,
+        )
+        assert result.status == "probe_unavailable"
+        assert result.reason == "window_probe_failed"
+        assert started.is_set() and monotonic() - before < 5
+    finally:
+        release.set()
+
+
+def test_probe_has_no_input_or_private_wechat_read_capability(probe_module):
+    source = Path(probe_module.__file__).read_text()
+    for forbidden in (
+        "CGEvent", "kCGEvent", "activateIgnoringOtherApps", "Library/Containers",
+        "MMKV", "CGRequestScreenCaptureAccess",
+    ):
+        assert forbidden not in source
+
+
+def test_morning_fallback_can_start_a_missing_original(host, monkeypatch):
+    from daily_wechat_probe import ProbeResult
+
+    monkeypatch.setattr(
+        host.launcher, "probe_wechat_window",
+        lambda: ProbeResult("mini_program_closed"),
+    )
+    early_wake = host.tick("2026-12-02T07:00:00")
+    assert early_wake == "wechat unavailable (mini_program_closed)"
+    assert host.actions.tabs == []
+    assert host.tick("2026-12-02T08:00:00").startswith("tab created")
+    assert [tab["name"] for tab in host.actions.tabs] == ["trend507-2026-12-02"]
+
+
+def test_login_reverify_waits_for_cooldown_and_later_whole_hour(host, monkeypatch):
+    from daily_wechat_probe import ProbeResult
+
+    monkeypatch.setattr(
+        host.launcher, "probe_wechat_window",
+        lambda: ProbeResult("window_visible", "11:22"),
+    )
+    host.tick("2026-12-01T16:00:00")
+    result = host.skill("board", {
+        "observed_at": "2026-12-01T16:45+08:00",
+        "blocker": "login_security", "source": "fixture/security-prompt",
+    })
+    assert result["status"] == "login_security"
+    assert host.tick("2026-12-01T17:00:00") == "visual checks paused"
+    assert grant_state(host)["reverify"] is None
+    assert host.tick("2026-12-01T18:00:00") == "scheduled notice submitted"
+
+
+def test_probe_error_requires_fresh_readable_board_to_clear_outage(host, monkeypatch):
+    from daily_wechat_probe import ProbeResult
+
+    result = ProbeResult("mini_program_closed")
+    monkeypatch.setattr(host.launcher, "probe_wechat_window", lambda: result)
+    host.tick("2026-12-01T16:00:00")
+    incident = grant_state(host)["active_incident"]["id"]
+    result = ProbeResult("probe_unavailable")
+    host.tick("2026-12-01T17:00:00")
+    assert grant_state(host)["active_incident"]["id"] == incident
+    payload = board(
+        "2026-12-01T17:01:00", "2026-12-01T17:00+08:00", [group("美元")],
+    )
+    assert host.skill("board", payload)["status"] == "baseline"
+    host.tick("2026-12-01T18:00:00")
+    assert grant_state(host)["active_incident"] is None
