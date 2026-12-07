@@ -80,6 +80,9 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 主机以 Asia/Taipei 的整点发送本轮指令。T−1 日 16:00 开 T 的原日报 tab；若漏开，在该报告日下一个合资格整点自动补建一次。16–23 时归次日报告日，00–15 时归当日报告日。已有启动保留、结果不明、同名 tab、回执或身份无法核实时，不建替代 tab；共享视觉状态暂停或无法核实时停发后续小时指令并暂停补建。16:00 的新原 tab 仍先读暂停状态。每轮只观察该整点起的 60 分钟，首次取得适用于 T 的已核实事实即按正常入口出版。T 日 16:00 起由次日的原 tab 接手。原 tab 被选中且空闲时，主机用带空闲检查的原生发送等候输入草稿清空。会话忙碌、运行状态或归属不确定、错过整点或发送结果未知时保留该时段记录，不补发。
 
 1. 用启动消息中固定 Python、同版 `hourly_visual.py` 及其 `--state`、`--day`、`--launch`、`--slot` 参数，先执行 `status`。已暂停或无法读回就结束。确认本次适用权限后，按[同版视觉技能的小时入口](../trend-animals-visual/SKILL.md#日报小时观察)实际核对母榜。小时观察只读官方可见 UI，零 API、零核价、零收藏修改、零交易；已核实事实经下述正常发布入口交付。
+
+   已有同启动完整母榜基线时，可先提交 `probe <首屏 JSON>`。首屏需记录步骤 2 的页面身份、页头时刻、灯色、行数、可见行及已有适用性证据。只有返回 `status: "unchanged"` 且 `scan_required: false` 才跳过其余母榜翻页。需要扫榜时在同一时段滚到组尾，并按步骤 2 提交 `board`。登录暂停、过时轮次和页面时刻倒退沿用既有停手规则。`held-exit-targets` 每轮仍独立按原流程核对。
+
 2. 当轮私有 JSON 传给 `board <输入文件>`。记录 `app: "趋势动物Pro"`、`page: "大类资产"`、`group: "金融资产"`、实际 `observed_at`、原样 `page_timestamp` 及 `page_indicator`。仅在日期和时区已核实时另填带时区 `page_time_iso`，原样时刻和标准时刻须一致。分别记录 `source`、`header_count`、`tail_seen`、`tail_evidence` 及所有 `rows: [{name, market, strength, row_date, indicator, source}]`。行内明确可核实的类版次写 `version`。所见绿点用 `green`，当轮确认闪黄用 `flashing_yellow`，未证实写 null。行数据日照实填；观察日、页面时刻和行数据日不互相推导。
 
    在 `board` 前，从该市场既有已获授权、可回读的独立日历原件，或明确适用于金融资产母榜的独立数据日证明，按报告日 T 核对覆盖与归属。沿用同版 `collection.py targets` 的正常入口（输入 `date: T` 和真实 `calendars`），并按正式投影既有 `collection.targets/target_evidence` 契约，把其结果及已核实的本报告日证明绑定到母榜 JSON 的 `applicability: {targets, target_evidence}`。每份证明保留实际 `source`、`state: verified`、`report_date`、`basis_date` 及原 `kind`；股市保留真实 `sessions` 和 `covered_through`。不能凭空填写 verified 或把旧报告日证明直接改日；旧原件须对 T 的覆盖重新核实并另绑定，不改原件。若有证明观察时刻，保留带时区 `observed_at`，不可晚于本轮观察。

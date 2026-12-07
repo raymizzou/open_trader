@@ -836,6 +836,148 @@ def evening_visual_scans(host):
     ))["complete"] is True
 
 
+def test_hourly_visual_probe_skips_full_scan_only_when_settled_baseline_matches(host):
+    evening_visual_scans(host)
+    pool = visual_pool(host, visual_launch(host))
+    original = pool.read_bytes()
+    host.tick("2026-12-01T23:00:00")
+    rows = [group("A", version="a1"), group("B", version="b1")]
+    head = board(
+        "2026-12-01T23:01:00", "2026-12-01T20:30+08:00", rows[:1],
+        complete=False,
+    )
+    expected = {
+        "status": "unchanged", "scan_required": False,
+        "candidates": [], "publishable_classes": [],
+        "page_timestamp": "2026-12-01T20:30:00+08:00",
+    }
+    assert host.skill("probe", head) == expected
+    assert host.skill("probe", head) == expected
+    assert pool.read_bytes() == original
+    export = host.run_offline(
+        visual_export_command(host, "2026-12-01T23:05+08:00"),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert export.returncode == 0, export.stderr
+    exported = json.loads(export.stdout)
+    assert exported["board"]["complete"] is True
+    assert exported["board"]["observed_at"] == "2026-12-01T22:01:00+08:00"
+    assert all(exported["classes"][name]["complete"] for name in ("A", "B"))
+
+    next_page = "2026-12-01T22:30+08:00"
+    rows[0] = group("A", version="a2")
+    assert host.skill("board", board("2026-12-01T23:06:00", next_page, rows))[
+        "candidates"
+    ] == ["A"]
+    saved = pool.read_bytes()
+    assert host.skill("probe", board(
+        "2026-12-01T23:07:00", next_page, rows[:1], complete=False,
+    )) == {
+        "status": "board_already_observed", "scan_required": False,
+        "candidates": [], "publishable_classes": [],
+    }
+    assert pool.read_bytes() == saved
+    assert host.skill("members", membership(
+        "A", "2026-12-01T23:08:00", [member("A-current")],
+    ))["complete"] is True
+
+
+@pytest.mark.parametrize("change", [
+    "no_baseline", "timestamp_advanced", "flashing_page",
+    "flashing_row_same_timestamp", "row_strength_changed_same_timestamp",
+    "row_order_shifted", "header_count_changed", "crossed_midnight",
+    "pending_candidate", "pending_member_rescan", "partial_baseline_only",
+    "login_security", "older_version", "stale_slot",
+])
+def test_hourly_visual_probe_requires_full_scan_on_any_change_or_gap(host, change):
+    page = "2026-12-01T20:30+08:00"
+    rows = [group("A", version="a1"), group("B", version="b1")]
+    if change in {"no_baseline", "partial_baseline_only"}:
+        host.tick("2026-12-01T22:00:00")
+        if change == "partial_baseline_only":
+            partial = board("2026-12-01T22:01:00", page, rows[:1], complete=False)
+            assert host.skill("board", partial)["status"] == "partial"
+    elif change in {"pending_candidate", "pending_member_rescan"}:
+        host.tick("2026-12-01T16:00:00")
+        host.skill("board", board(
+            "2026-12-01T16:01:00", "2026-12-01T15:30+08:00",
+            [group("A", version="a1"), group("B", version="b0")],
+        ))
+        if change == "pending_member_rescan":
+            host.tick("2026-12-01T21:00:00")
+            assert host.skill("board", board("2026-12-01T21:01:00", page, rows))[
+                "candidates"
+            ] == ["B"]
+            assert host.skill("members", membership(
+                "B", "2026-12-01T21:02:00", [member("B-current")], complete=False,
+            ))["status"] == "partial"
+        host.tick("2026-12-01T22:00:00")
+        baseline = board("2026-12-01T22:01:00", page, rows)
+        del baseline["applicability"]
+        assert host.skill("board", baseline)["candidates"] == []
+    else:
+        evening_visual_scans(host)
+
+    slot = "2026-12-02T00:00" if change == "crossed_midnight" else "2026-12-01T23:00"
+    host.tick(slot + ":00")
+    observed = slot[:-2] + "01:00"
+    head = board(observed, page, rows[:1], complete=False)
+    if change == "login_security":
+        assert host.skill("probe", {
+            "observed_at": head["observed_at"],
+            "source": "fixture/login-prompt", "blocker": "login_security",
+        }) == {
+            "status": "login_security", "scan_required": False, "candidates": [],
+            "publishable_classes": [],
+            "notice": (
+                "微信出现登录或安全验证，趋势动物读榜已暂停。"
+                "请在官方微信手动处理，恢复后在原日报 tab 告知。"
+            ),
+        }
+        assert host.skill("probe", head)["status"] == "login_security"
+        assert host.skill("board", board(observed, page, rows))[
+            "status"
+        ] == "login_security"
+        return
+    if change in {"older_version", "stale_slot"}:
+        if change == "older_version":
+            head["page_timestamp"] = "2026-12-01T19:30+08:00"
+            result = host.skill("probe", head)
+        else:
+            head["observed_at"] = "2026-12-01T21:03:00+08:00"
+            result = host.skill("probe", head, slot="2026-12-01T21:00+08:00")
+        assert result == {
+            "status": change, "scan_required": False,
+            "candidates": [], "publishable_classes": [],
+        }
+        return
+
+    if change == "timestamp_advanced":
+        page = head["page_timestamp"] = "2026-12-01T22:30+08:00"
+    if change == "flashing_page":
+        head["page_indicator"] = "flashing_yellow"
+    if change == "flashing_row_same_timestamp":
+        head["rows"] = [rows[0] | {"indicator": "flashing_yellow"}]
+    if change == "row_strength_changed_same_timestamp":
+        head["rows"] = [rows[0] | {"strength": "81"}]
+    if change == "row_order_shifted":
+        head["rows"] = rows[1:]
+    if change == "header_count_changed":
+        head["header_count"] = 3
+    if change == "pending_member_rescan":
+        del head["applicability"]
+    result = host.skill("probe", head)
+    assert result["status"] == "scan_required"
+    assert result["scan_required"] is True
+    assert result["reason"]
+    assert result["candidates"] == result["publishable_classes"] == []
+    if change in {"pending_candidate", "pending_member_rescan"}:
+        assert result["reason"] == "pending_candidates"
+    submitted = host.skill("board", board(slot[:-2] + "02:00", page, rows))
+    assert submitted["status"] in {"baseline", "current"}
+    assert submitted["page_timestamp"] == datetime.fromisoformat(page).isoformat()
+
+
 def test_visual_evidence_exports_verified_evening_scans_after_login_pause(host):
     evening_visual_scans(host)
     host.tick("2026-12-02T01:00:00")
