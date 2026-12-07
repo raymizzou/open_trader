@@ -761,22 +761,13 @@ def _retained_for_manual(root, report_day, as_of, *, verified_only=True):
 
 def _overlap_instrument(market, code, *, universal):
     from .manual_trade import canonical_instrument
-    from .paper_evidence import a_share_symbol
 
     if universal:
         market, code = canonical_instrument(market, code)
+        if market == "CRYPTO":
+            code = code.removeprefix("CC.")
     elif market:
         code = code.removeprefix(market + ".")
-    if universal and market in ("CN", "SH", "SZ"):
-        prefix, dot, symbol = code.partition(".")
-        if dot and market == "CN" and prefix in ("SH", "SZ"):
-            exchange, equity = a_share_symbol(prefix, symbol)
-            return (exchange, equity) if equity is not None else (market, symbol)
-        exchange, equity = a_share_symbol(market, code)
-        if equity is not None:
-            return exchange, equity
-    if universal and market == "CRYPTO":
-        code = code.removeprefix("CC.")
     return market, code
 
 

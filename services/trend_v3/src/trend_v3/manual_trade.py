@@ -22,7 +22,7 @@ from .paper_authority import (
     session_records,
     strict_json,
 )
-from .paper_evidence import TAIPEI, day, decimal, instant
+from .paper_evidence import TAIPEI, a_share_symbol, day, decimal, instant
 from .paper_public import CURRENCY, MARKET, PRODUCTS, SYMBOL, instrument_code
 
 JOURNAL = "manual-paper/trades.sqlite3"
@@ -638,19 +638,41 @@ def _reported_product(row):
 def canonical_instrument(market, symbol):
     """Compare known market prefixes without changing the recorded identity."""
     if market is not None:
-        return market, symbol.removeprefix(market + ".")
-    prefix, _, rest = symbol.partition(".")
-    if rest and (prefix in MARKETS or prefix in ("CRYPTO", "SH", "SZ")):
-        return prefix, rest
+        symbol = symbol.removeprefix(market + ".")
+    else:
+        prefix, _, rest = symbol.partition(".")
+        if rest and (prefix in MARKETS or prefix in ("CRYPTO", "SH", "SZ")):
+            market, symbol = prefix, rest
+    if market == "CN":
+        prefix, dot, rest = symbol.partition(".")
+        if dot and prefix in ("SH", "SZ"):
+            exchange, equity = a_share_symbol(prefix, rest)
+            return (exchange, equity) if equity is not None else (market, rest)
+    if market in ("CN", "SH", "SZ") or (
+        market is None and symbol.endswith((".SH", ".SZ"))
+    ):
+        exchange, equity = a_share_symbol(market or "CN", symbol)
+        if equity is not None:
+            return exchange, equity
     return market, symbol
 
 
 def _matching_settlement_instrument(request, saved):
+    requested_market, requested_symbol = canonical_instrument(
+        request.get("market"), request["contract"],
+    )
+    saved_market, saved_symbol = canonical_instrument(
+        saved.get("market"), saved["contract"],
+    )
     requested_product = _reported_product(request)
     saved_product = _reported_product(saved)
     return (
-        canonical_instrument(request.get("market"), request["contract"])
-        == canonical_instrument(saved.get("market"), saved["contract"])
+        requested_symbol == saved_symbol
+        and (
+            requested_market == saved_market
+            or requested_market is None
+            or saved_market is None
+        )
         and (
             requested_product == saved_product
             or requested_product in (None, "other")
@@ -666,29 +688,45 @@ def _matching_settlement_time(first, second):
     )
 
 
+def _effective_settlement_close(fills):
+    closes = [
+        fill for fill in fills
+        if fill["action"] in {"close", "close_all"} and not fill.get("overlap_pending")
+    ]
+    if not closes:
+        return None
+    final_day = max(fill["trade_day"] for fill in closes)
+    timed = [
+        (instant(fill.get("trade_at")), fill)
+        for fill in closes
+        if fill["trade_day"] == final_day
+    ]
+    if any(at is None for at, _ in timed):
+        return {"trade_day": final_day, "trade_at": None}
+    return max(timed, key=lambda entry: entry[0])[1]
+
+
 def _possible_settlement_replay(request, rows, now):
     date = request["trade_day"]
     rounds, fills, totals = _project(rows, date, now)
-    checked = set()
-    for fill in reversed(fills):
+    closing_fills = {}
+    for fill in fills:
+        action = fill["action"]
+        if action not in {"close", "close_all", "closed_round"}:
+            continue
         rid = fill["round_id"]
-        if fill["trade_day"] != date or rid in checked:
-            continue
         opening = rounds[rid]
-        if fill["action"] != "closed_round" and not (
-            fill["action"] in {"close", "close_all"}
-            and not fill.get("overlap_pending")
-            and not totals[rid]
-            and RESULT_FACTS & opening.keys()
-        ):
+        if not _matching_settlement_instrument(request, opening):
             continue
-        # Compare the settlement close, which can follow earlier partial exits.
-        checked.add(rid)
-        if _matching_settlement_time(request, fill) and _matching_settlement_instrument(
-            request, opening,
-        ):
-            return True
-    return False
+        if action == "closed_round":
+            if _matching_settlement_time(request, fill):
+                return True
+        elif not totals[rid] and RESULT_FACTS & opening.keys():
+            closing_fills.setdefault(rid, []).append(fill)
+    return any(
+        close is not None and _matching_settlement_time(request, close)
+        for close in map(_effective_settlement_close, closing_fills.values())
+    )
 
 
 def _require_distinct_settlement(body, opening, close, rounds, distinct):
@@ -707,16 +745,28 @@ def _require_distinct_settlement(body, opening, close, rounds, distinct):
         raise ValueError(_POSSIBLE_REPLAY)
 
 
-def _same_legacy_price_replay(request, saved, origin, fingerprint):
+def _same_legacy_file_replay(request, saved, origin, fingerprint):
     # Older imports rounded JSON numbers through float before hashing the fill.
-    return (
-        origin["kind"] == "legacy"
-        and saved["origin"]["kind"] == "legacy"
-        and origin.get("sha256") is not None
-        and origin["sha256"] == saved["origin"].get("sha256")
-        and "price" in request and "price" in saved
-        and _digest(request | {"price": saved["price"]}) == fingerprint
-    )
+    if (
+        origin["kind"] != "legacy"
+        or saved["origin"]["kind"] != "legacy"
+        or origin.get("sha256") is None
+        or origin["sha256"] != saved["origin"].get("sha256")
+    ):
+        return False
+    candidate = dict(request)
+    for key in PRICES & request.keys() & saved.keys():
+        current, previous = decimal(request[key]), decimal(saved[key])
+        if current is not None and current == previous:
+            candidate[key] = saved[key]
+    group, old_group = request.get("group"), saved.get("group")
+    if (
+        group is not None
+        and old_group is not None
+        and group.strip() == old_group.strip()
+    ):
+        candidate["group"] = old_group
+    return _digest(candidate) == fingerprint
 
 
 def _existing(db, source_id, request, fingerprints, distinct, now, origin):
@@ -729,7 +779,7 @@ def _existing(db, source_id, request, fingerprints, distinct, now, origin):
     ).fetchone()
     if row is not None:
         saved = strict_json(row["body"])
-        if row["fingerprint"] not in fingerprints and not _same_legacy_price_replay(
+        if row["fingerprint"] not in fingerprints and not _same_legacy_file_replay(
             request, saved, origin, row["fingerprint"],
         ):
             raise ValueError("original message already recorded with different facts")
@@ -885,14 +935,14 @@ def _checked_outcome(facts):
 
 def _result_close(body, rounds, fills, totals):
     rid = body["round_id"]
-    closes = [
-        fill for fill in fills
-        if fill["round_id"] == rid
-        and fill["action"] in {"close", "close_all", "closed_round"}
-    ]
-    if not closes or totals[rid]:
+    opening = rounds.get(rid)
+    if opening is None or totals[rid]:
         raise ValueError("round result requires a fully closed round")
-    opening = rounds[rid]
+    close = opening if opening["action"] == "closed_round" else (
+        _effective_settlement_close(fill for fill in fills if fill["round_id"] == rid)
+    )
+    if close is None:
+        raise ValueError("round result requires a fully closed round")
     _settlement_attribution(body, opening)
     if "currency" in body:
         effective = opening.get("currency") or MARKETS.get(opening.get("market"))
@@ -904,7 +954,7 @@ def _result_close(body, rounds, fills, totals):
             raise ValueError("result currency must match the round currency")
     if (outcome := _checked_outcome(opening | body)) is not None:
         body["outcome"] = outcome
-    return max(reversed(closes), key=lambda fill: fill["trade_day"])
+    return close
 
 
 def _record_item(db, body, source_id, origin, now):
@@ -977,11 +1027,17 @@ def _record_item(db, body, source_id, origin, now):
     elif action == "closed_round":
         body["round_id"] = _digest(["round", body["event_id"]])
     else:
-        rounds, _, totals = _project(rows, body["trade_day"], now)
+        rounds, fills, totals = _project(rows, body["trade_day"], now)
         body["round_id"] = _select_round(body, rounds, totals, distinct)
         opening = rounds.get(body["round_id"], {})
         if action == "close_all":
-            _require_distinct_settlement(body, opening, body, rounds, distinct)
+            close = body
+            if RESULT_FACTS & body.keys() and not body.get("overlap_pending"):
+                round_fills = [
+                    fill for fill in fills if fill["round_id"] == body["round_id"]
+                ]
+                close = _effective_settlement_close([*round_fills, body])
+            _require_distinct_settlement(body, opening, close, rounds, distinct)
         if (
             body.get("trade_at")
             and opening.get("trade_at")
@@ -1183,6 +1239,16 @@ def _original_legacy(item, market, now):
     return fill, original
 
 
+def _legacy_fill_numbers(fill):
+    result = dict(fill)
+    for key, value in fill.items():
+        if isinstance(value, Decimal):
+            if key not in PRICES:
+                raise ValueError("legacy decimal numbers require a price or fees field")
+            result[key] = str(value)
+    return result
+
+
 def import_legacy(root, home, path, authorization, now, *, clock=None):
     if (
         not isinstance(authorization, dict)
@@ -1191,7 +1257,7 @@ def import_legacy(root, home, path, authorization, now, *, clock=None):
     ):
         raise ValueError("legacy import requires an original operator message")
     raw = private_bytes(path.absolute(), limit=65_536)
-    item = strict_json(raw, parse_float=str)
+    item = strict_json(raw, parse_float=Decimal)
     if isinstance(item, dict) and "schema" not in item:
         recorded_market = item.get("market")
         proposed_market = authorization.get("market")
@@ -1207,7 +1273,7 @@ def import_legacy(root, home, path, authorization, now, *, clock=None):
         return record(
             root,
             home,
-            fill | {"source": authorization["source"]},
+            _legacy_fill_numbers(fill) | {"source": authorization["source"]},
             now,
             legacy=origin | {"sha256": sha256(raw).hexdigest()},
             clock=clock,
@@ -1235,7 +1301,8 @@ def import_legacy(root, home, path, authorization, now, *, clock=None):
         "sha256": sha256(raw).hexdigest()
     }
     return record(
-        root, home, item["fill"] | authorization, now, legacy=origin, clock=clock
+        root, home, _legacy_fill_numbers(item["fill"]) | authorization,
+        now, legacy=origin, clock=clock,
     )
 
 
