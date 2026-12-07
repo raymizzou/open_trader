@@ -35,6 +35,7 @@ from daily_sync import (
     retain_legacy_receipt,
     save_history,
     target_matches,
+    valid_confirmation,
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -137,6 +138,66 @@ def original_confirmation(path, folder, entry, day, launch, stamp):
     return published
 
 
+def _staged_manual_refresh(entry, staging):
+    return (
+        isinstance(staging, dict)
+        and staging.get("manual_refresh") is True
+        and staging.get("basename") == entry["basename"]
+        and "refresh_sha256" in staging
+    )
+
+
+def _recoverable_invalidation_receipt(path, folder, entry, day, launch, staging=None):
+    try:
+        prior = json.loads(read_file(path))
+    except (OSError, ValueError):
+        return False
+    if (
+        not isinstance(prior, dict)
+        or prior.get("day") != day
+        or prior.get("launch") != launch
+        or prior.get("uploaded") is not False
+    ):
+        return False
+    binding = {key: entry[key] for key in (
+        "basename", "release", "revision", "source_sha256",
+    )}
+    digests = (entry["sha256"],)
+    if _staged_manual_refresh(entry, staging):
+        digests += (staging["refresh_sha256"],)
+    marker = prior.get("manual_refresh_exchange")
+    if (
+        not isinstance(marker, dict)
+        or set(marker) != binding.keys() | {"sha256"}
+        or any(marker[key] != value for key, value in binding.items())
+        or marker["sha256"] not in digests
+    ):
+        return False
+    binding.update(path=str(folder / entry["basename"]), source="host Foundation")
+    return (
+        all(key not in prior or prior[key] == value for key, value in binding.items())
+        and ("sha256" not in prior or prior["sha256"] in digests)
+    )
+
+
+def _preserved_confirmation(entry, staging, stamp):
+    if _staged_manual_refresh(entry, staging) and "preserved_confirmation" in staging:
+        preserved = staging["preserved_confirmation"]
+    elif (
+        entry["status"] in ("pending", "uploaded")
+        and entry.get("manual_refreshed") is True
+    ):
+        preserved = entry.get("preserved_confirmation")
+    else:
+        return 0
+    if not valid_confirmation(preserved):
+        return 0
+    confirmed = entry.get("confirmed_at")
+    if valid_confirmation(confirmed):
+        preserved = min(preserved, confirmed)
+    return min(preserved, stamp)
+
+
 def record_corrupt_plan_block(home, root, day, launch, folder, entry, authorize, now):
     from trend_v3.paper_authority import latest_report as frozen_report
     from trend_v3.paper_authority import scheduled_launch
@@ -201,6 +262,9 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
         if record is not None and record.get("launch") != launch:
             raise SyncDenied("stale host launch caller")
         retain_legacy_receipt(home, day, launch)
+        folder = existing = staging = None
+        entry_launch = launch
+        upload_path = state / f"{day}.upload.json"
         try:
             if not (root / "reports" / f"{day}.html").is_file():
                 raise ValueError("daily report is unavailable")
@@ -219,17 +283,20 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 atomic_json(pinned, {k: identity[k] for k in keys})
 
             history = delivery_history(home, day, launch, identity)
+            staging = history.get("staging")
             at = (
                 datetime.fromtimestamp(now, TAIPEI)
                 if manual_only and now is not None else None
             )
             rev_name = latest_revision_name(root, day)
             existing = current_delivery(history, rev_name)
+            entry_launch = existing.get("launch", launch) if existing else launch
             expected_release = delivery_release(
                 folder, existing, active_release=PIN, active_launch=launch,
+                staging=staging, allow_staged_manual=manual_only,
             )
-            entry_launch = existing.get("launch", launch) if existing else launch
             is_current = expected_release == PIN and entry_launch == launch
+            allow_manual_refresh = False
             manifest = None
             corrupt_plan = False
             if is_current:
@@ -246,6 +313,44 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     corrupt_plan = True
                     # Only the independently verified reader can be published.
                     # The handoff records the corrupt plan without waking execution.
+            elif manual_only and existing is not None and entry_launch == launch:
+                staged_manual = _staged_manual_refresh(existing, staging)
+                recovery_digest = (
+                    staging["refresh_sha256"] if staged_manual else existing["sha256"]
+                )
+                delivery_copy = staging if staged_manual else existing
+
+                def persist_legacy_coverage(verified_events):
+                    if "manual_events" not in existing:
+                        existing["manual_events"] = list(verified_events)
+                        save_history(home, history)
+
+                manifest = refresh_display(
+                    root, day, at, release=expected_release,
+                    require_pending_manual=True,
+                    delivered_digest=recovery_digest,
+                    delivered_events=delivery_copy.get("manual_events"),
+                    on_legacy_coverage=(
+                        persist_legacy_coverage
+                        if not staged_manual and "manual_events" not in existing
+                        else None
+                    ),
+                )
+                recovering_manual = (
+                    (existing["status"] == "pending"
+                     and existing.get("manual_refreshed") is True)
+                    or staged_manual
+                )
+                if manifest is not None:
+                    display_digest = manifest.get("display_sha256")
+                    if manifest.get("already_confirmed") is True:
+                        allow_manual_refresh = (
+                            recovering_manual and display_digest == recovery_digest
+                        )
+                    else:
+                        allow_manual_refresh = (
+                            recovering_manual or display_digest != existing["sha256"]
+                        )
             try:
                 source, digest, revision = latest_report(
                     root, day, release=expected_release,
@@ -274,7 +379,13 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 raise
             if revision != rev_name:
                 raise SyncDenied("report revision changed during verification")
-            if not is_current and digest != existing["sha256"]:
+            manifest_matches = manifest is not None and (
+                manifest.get("revision"), manifest.get("display_sha256")
+            ) == (revision, digest)
+            if allow_manual_refresh and not manifest_matches:
+                raise SyncDenied("manual display changed before publication")
+            can_publish = is_current or allow_manual_refresh
+            if not can_publish and digest != existing["sha256"]:
                 raise SyncDenied("retained report delivery bytes changed")
 
             def authorize():
@@ -319,15 +430,48 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 }
             )
             entry = reserve_delivery(home, folder, history, binding)
+            was_recoverable_manual = (
+                not is_current
+                and entry_launch == launch
+                and entry["status"] in ("pending", "uploaded")
+                and entry.get("manual_refreshed") is True
+                and "preserved_confirmation" in entry
+            )
+            exchange_binding = None
+            if allow_manual_refresh or was_recoverable_manual:
+                exchange_binding = {
+                    "basename": entry["basename"],
+                    "revision": revision,
+                    "release": expected_release,
+                    "source_sha256": verification["report_sha256"],
+                    "sha256": digest,
+                }
 
             def invalidate_receipt():
-                atomic_json(
-                    state / f"{day}.upload.json",
-                    dict(day=day, launch=launch, uploaded=False),
-                )
+                invalidation = dict(day=day, launch=launch, uploaded=False)
+                if allow_manual_refresh:
+                    invalidation["manual_refresh_exchange"] = exchange_binding
+                atomic_json(upload_path, invalidation)
                 with directory(state) as fd:
                     os.fsync(fd)
 
+            prior_stamp = saved_preserved = 0
+            if allow_manual_refresh or was_recoverable_manual:
+                stamp_check = time.time() if now is None else now
+                if allow_manual_refresh:
+                    prior_stamp = original_confirmation(
+                        upload_path, folder, entry, day, entry_launch, stamp_check,
+                    )
+                    if prior_stamp == 0 and _recoverable_invalidation_receipt(
+                        upload_path, folder, entry, day, entry_launch, staging,
+                    ):
+                        prior_stamp = _preserved_confirmation(
+                            entry, staging, stamp_check,
+                        )
+                elif _recoverable_invalidation_receipt(
+                    upload_path, folder, entry, day, entry_launch,
+                ):
+                    saved_preserved = _preserved_confirmation(entry, None, stamp_check)
             result = retry_sync(
                 VersionedCopy(
                     source,
@@ -340,16 +484,26 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     history=history,
                     expected=digest,
                     invalidate_receipt=invalidate_receipt,
-                    allow_publish=is_current,
+                    allow_publish=can_publish,
+                    manual_refresh=allow_manual_refresh,
+                    preserved_confirmation=(
+                        prior_stamp if allow_manual_refresh else None
+                    ),
+                    manual_events=(
+                        manifest.get("manual_events") if allow_manual_refresh else None
+                    ),
                 ),
                 sleep=time.sleep,
             )
             if not authorize() or not target_matches(folder, entry):
                 raise SyncDenied("report/share/destination changed after upload check")
             stamp = time.time() if now is None else now
-            upload_path = state / f"{day}.upload.json"
             if result["uploaded"]:
                 entry["status"] = "uploaded"
+                if manifest_matches:
+                    entry["manual_events"] = list(manifest.get("manual_events", ()))
+                elif is_current and manifest is None:
+                    entry["manual_events"] = []
                 history["last_confirmed"] = entry["basename"]
                 if is_current:
                     entry["confirmed_at"] = stamp
@@ -359,10 +513,22 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 entry["timestamp"] = stamp
                 receipt_stamp = stamp
             else:
-                receipt_stamp = original_confirmation(
-                    upload_path, folder, entry, day, entry_launch, stamp,
+                receipt_stamp = (
+                    min(prior_stamp, stamp) if allow_manual_refresh
+                    else original_confirmation(
+                        upload_path, folder, entry, day, entry_launch, stamp,
+                    )
                 )
+                if (
+                    not allow_manual_refresh
+                    and receipt_stamp == 0
+                    and was_recoverable_manual
+                ):
+                    receipt_stamp = min(saved_preserved, stamp)
                 entry["verified_at"] = result["verified_at"] = stamp
+                if allow_manual_refresh or was_recoverable_manual:
+                    # Persist the resolved authority until the new receipt is durable.
+                    entry["preserved_confirmation"] = receipt_stamp
             save_history(home, history)
             result.update(
                 release=expected_release,
@@ -378,7 +544,14 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 source="host Foundation",
                 other_device_receipt="UNVERIFIED",
             )
+            if exchange_binding is not None and not result["uploaded"]:
+                result["manual_refresh_exchange"] = exchange_binding
             atomic_json(upload_path, result)
+            if result["uploaded"] and "preserved_confirmation" in entry:
+                with directory(state) as fd:
+                    os.fsync(fd)
+                entry.pop("preserved_confirmation")
+                save_history(home, history)
             atomic_json(
                 state / f"{day}.host-status.json",
                 dict(
@@ -389,9 +562,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 ),
             )
             if result["uploaded"]:
-                if manifest is None or (
-                    manifest.get("revision"), manifest.get("display_sha256")
-                ) != (revision, digest):
+                if not manifest_matches:
                     if manual_only:
                         result["manual_delivery"] = "pending"
                 else:
@@ -428,10 +599,32 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             return result
         except Exception as error:
             stamp = time.time() if now is None else now
-            atomic_json(
-                state / f"{day}.upload.json",
-                dict(day=day, launch=launch, uploaded=False, timestamp=stamp),
+            preserve_invalidation = (
+                folder is not None
+                and existing is not None
+                and entry_launch == launch
+                and (
+                    _staged_manual_refresh(existing, staging)
+                    or (
+                        existing.get("manual_refreshed") is True
+                        and (
+                            existing["status"] == "pending"
+                            or (
+                                existing["status"] == "uploaded"
+                                and "preserved_confirmation" in existing
+                            )
+                        )
+                    )
+                )
+                and _recoverable_invalidation_receipt(
+                    upload_path, folder, existing, day, entry_launch, staging,
+                )
             )
+            if not preserve_invalidation:
+                atomic_json(
+                    upload_path,
+                    dict(day=day, launch=launch, uploaded=False, timestamp=stamp),
+                )
             atomic_json(
                 state / f"{day}.host-status.json",
                 dict(

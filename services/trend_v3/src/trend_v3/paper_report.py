@@ -67,6 +67,7 @@ _KELLY_TABLE_VERSIONS = {
     DECOUPLED_PRESENTATION: 5, DECOUPLED_MANUAL_PRESENTATION: 5,
     UNIVERSAL_MANUAL_PRESENTATION: 6,
 }
+_COVERAGE_UNKNOWN = object()
 
 
 def normalize_field_sources(selection, report_day):
@@ -942,7 +943,10 @@ def _unavailable_manual(reason, ref=None, prior=None):
     }
 
 
-def manual_snapshot(root, report_day, as_of, *, verified_only=True, universal=False):
+def manual_snapshot(
+    root, report_day, as_of, *,
+    verified_only=True, universal=False, with_delivery=False,
+):
     """Read the journal or retain the last verified holdings as pending."""
     from sqlite3 import Error as SQLiteError
 
@@ -956,7 +960,7 @@ def manual_snapshot(root, report_day, as_of, *, verified_only=True, universal=Fa
     from .paper_evidence import TAIPEI
 
     try:
-        snapshot = read_snapshot(root, report_day, as_of)
+        snapshot = read_snapshot(root, report_day, as_of, delivery=with_delivery)
     except (OSError, SQLiteError, ValueError, AttributeError, KeyError, TypeError):
         snapshot = {"state": "unavailable"}
     if snapshot["state"] in {"unavailable", "missing"}:
@@ -1062,7 +1066,7 @@ def manual_snapshot(root, report_day, as_of, *, verified_only=True, universal=Fa
             )
         projected["overlap_pending"] = row["overlap_pending"] or rid in overlapping
         rounds.append(projected)
-    return {
+    result = {
         "state": "verified",
         "retained_holdings": holdings,
         "positions": [
@@ -1072,6 +1076,9 @@ def manual_snapshot(root, report_day, as_of, *, verified_only=True, universal=Fa
         "display_fills": details,
         "event_ids": receipt_events,
     }
+    if with_delivery:
+        result["delivery"] = snapshot["delivery"]
+    return result
 
 
 def _retain_manual_attestation(root, manifest):
@@ -1225,7 +1232,110 @@ def verified_display(root, info, *, manifest=None):
     return expected
 
 
-def refresh_report(root, report_day, release, now, *, trusted_manual=False):
+def _verified_manual_events(snapshot):
+    return (
+        isinstance(snapshot, dict)
+        and snapshot.get("state") == "verified"
+        and bool(snapshot.get("event_ids"))
+    )
+
+
+def _confirmed_manual_display(
+    root, info, reader, manifest_path, events, delivery, *,
+    delivered_digest=None, delivered_events=None, on_legacy_coverage=None,
+):
+    """Verify the local reader and check the event coverage of the host copy."""
+    try:
+        previous = read_json(manifest_path)
+    except FileNotFoundError:
+        previous = None
+    reader_bytes = private_bytes(reader)
+    reader_matches_manifest = True
+    if previous is None:
+        if sha256(reader_bytes).hexdigest() != info["report_sha256"]:
+            raise ValueError("frozen reader does not match its verification")
+        display_digest = info["report_sha256"]
+    else:
+        expected_display = verified_display(root, info, manifest=previous)
+        reader_matches_manifest = reader_bytes == expected_display
+        # The manifest is replaced first. A crash can leave an authentic
+        # manifest alongside the frozen reader or the last host-bound display.
+        if not reader_matches_manifest and sha256(reader_bytes).hexdigest() not in (
+            info["report_sha256"], delivered_digest,
+        ):
+            raise ValueError("existing manual display does not match its verification")
+        display_digest = previous["display_sha256"]
+    event_set = set(events)
+    explicit_covered = (
+        delivered_events is not None and event_set.issubset(delivered_events)
+    )
+    if explicit_covered:
+        if not reader_matches_manifest:
+            raise ValueError("existing manual display does not match its verification")
+    else:
+        previous_matches = previous is not None and (
+            delivered_digest is None or display_digest == delivered_digest
+        )
+        verified_manual_events = (
+            list(previous.get("manual_events", ()))
+            if previous is not None
+            and previous.get("presentation") in _MANUAL_PRESENTATIONS
+            else []
+        )
+        previous_covers = (
+            previous_matches and event_set.issubset(verified_manual_events)
+        )
+        persist_legacy = (
+            on_legacy_coverage is not None
+            and delivered_events is None
+            and previous_matches
+            and reader_matches_manifest
+        )
+        all_delivered = all(
+            delivery.get(event, {}).get("state") == "verified" for event in events
+        )
+        if not all_delivered:
+            if persist_legacy:
+                on_legacy_coverage(list(verified_manual_events))
+            return None
+        receipt_digest = (
+            info["report_sha256"]
+            if previous is None and delivered_digest is None
+            else delivered_digest
+        )
+        binding = (info["report_date"], info["revision"], receipt_digest)
+        fields = ("report_day", "revision", "digest")
+        receipts_cover = receipt_digest is not None and all(
+            tuple(delivery[event].get(key) for key in fields) == binding
+            for event in events
+        )
+        if not reader_matches_manifest:
+            if delivered_events is None:
+                return _COVERAGE_UNKNOWN
+            if receipts_cover:
+                raise ValueError(
+                    "existing manual display does not match its verification"
+                )
+            return None
+        if not (previous_covers or receipts_cover):
+            if delivered_events is None and not previous_matches:
+                return _COVERAGE_UNKNOWN
+            if persist_legacy:
+                on_legacy_coverage(list(verified_manual_events))
+            return None
+    return {
+        "revision": info["revision"],
+        "display_sha256": display_digest,
+        "manual_events": events,
+        "already_confirmed": True,
+    }
+
+
+def refresh_report(
+    root, report_day, release, now, *,
+    trusted_manual=False, require_pending_manual=False,
+    delivered_digest=None, delivered_events=None, on_legacy_coverage=None,
+):
     """Update only the display; preserve every original report evidence byte."""
     import fcntl
 
@@ -1235,17 +1345,42 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
 
     lock_path = root / "reports/_evidence/.paper-entry/display.lock"
     if not lock_path.parent.is_dir():
-        if manual_snapshot(root, report_day, now) is None:
+        available = manual_snapshot(
+            root, report_day, now, universal=require_pending_manual,
+        )
+        if available is None or (
+            require_pending_manual and not _verified_manual_events(available)
+        ):
             return None
         lock_path.parent.mkdir(mode=0o700, exist_ok=True)
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        snapshot = manual_snapshot(root, report_day, now, universal=True)
+        snapshot = manual_snapshot(
+            root, report_day, now, universal=True, with_delivery=require_pending_manual,
+        )
+        if require_pending_manual and not _verified_manual_events(snapshot):
+            return None
         source = FrozenReport(
             *latest_report(root, report_day, release, source_only=True)
         )
         info = source.info
+        reader = root / "reports" / f"{report_day}.html"
+        evidence = root / "reports/_evidence" / report_day / info["revision"]
+        manifest_path = evidence / "paper-display.json"
+        if require_pending_manual:
+            delivery = snapshot.pop("delivery")
+            events = snapshot["event_ids"]
+            confirmed = _confirmed_manual_display(
+                root, info, reader, manifest_path, events, delivery,
+                delivered_digest=delivered_digest,
+                delivered_events=delivered_events,
+                on_legacy_coverage=on_legacy_coverage,
+            )
+            if confirmed is _COVERAGE_UNKNOWN:
+                return None
+            if confirmed is not None:
+                return confirmed
         paper = stored_status(
             root, report_day, now, info, selection=source.selection,
             standalone_holdings=True,
@@ -1256,8 +1391,6 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
             else DECOUPLED_PRESENTATION
         )
         paper = manual_paper(paper, snapshot, report_day, info["revision"])
-        reader = root / "reports" / f"{report_day}.html"
-        evidence = root / "reports/_evidence" / report_day / info["revision"]
         kelly = report_kelly(
             root, evidence, source, now,
             manual=snapshot, allow_fallback=True, standalone=None,
@@ -1265,7 +1398,7 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
         original_path = evidence / "reader-original.html"
         previous = None
         try:
-            previous = read_json(evidence / "paper-display.json")
+            previous = read_json(manifest_path)
         except (OSError, ValueError):
             pass
         archived = original_path.exists()
@@ -1330,7 +1463,7 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
         if unchanged:
             manifest = previous
         if not unchanged:
-            atomic_private(evidence / "paper-display.json", encode(manifest).encode())
+            atomic_private(manifest_path, encode(manifest).encode())
             atomic_private(reader, output)
         if trusted_manual and private_bytes(reader) == output:
             _retain_manual_attestation(root, manifest)

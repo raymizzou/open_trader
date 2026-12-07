@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -241,6 +241,7 @@ def frozen_input(
     cutoff=None,
     release=RELEASE,
     rule="v1",
+    complete=True,
 ):
     from trend_v3.paper_report import prepare_report_evidence
 
@@ -265,7 +266,7 @@ def frozen_input(
         "collection": {
             "parent_board": {
                 "state": "verified",
-                "complete": True,
+                "complete": complete,
                 "source": "synthetic board",
                 "data_date": board_day,
                 "version": "synthetic-board",
@@ -328,7 +329,8 @@ def render_daily(home, path, output, revision="v01", *, verified=False, cwd=None
 
 
 def edition(
-    home, report_day, *, revision="v01", cutoff=None, release=RELEASE, rule="v1"
+    home, report_day, *, revision="v01", cutoff=None, release=RELEASE, rule="v1",
+    complete=True,
 ):
     from trend_v3.paper_report import atomic_private
 
@@ -339,6 +341,7 @@ def edition(
         cutoff=cutoff,
         release=release,
         rule=rule,
+        complete=complete,
     )
     candidate = path.parent / "reader-original.html"
     html = render_daily(home, path, candidate, revision)
@@ -2546,3 +2549,460 @@ def test_round4_r3_exact_legacy_file_reuses_float_rounded_receipt(tmp_path, shap
     refused = cli(home, "import-legacy", str(changed), body=authorization, now=at)
     assert refused.returncode == 1 and "already recorded" in refused.stderr
     assert len(status(home, "2026-11-05")["fills"]) == 1
+
+
+def installed_pin(home, pin):
+    path = home / ".config/trend-animals/daily_release.py"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'PIN = "{pin}"\nraise RuntimeError("must never execute")\n')
+    path.chmod(0o644)
+    return path
+
+
+@pytest.mark.parametrize("pin", [RELEASE, "6" * 40])
+def test_context_uses_verified_today_report_without_writing_ledger(tmp_path, pin):
+    home = tmp_path / "home"
+    _, _, _, cutoff, _ = edition(home, D, rule="v3.3")
+    installed_pin(home, pin)
+    now = D + "T01:10:00+00:00"
+    context = answer(cli(home, "context", now=now))
+    assert context == {
+        "report_day": D,
+        "as_of": now,
+        "board_groups": [GROUP, "Unrelated"],
+        "board_source_day": D,
+        "board_revision": "v01",
+        "active_discipline": "v3.3",
+        "discipline_source": "today_report",
+        "pin": pin,
+        "today_report": {
+            "exists": True, "verified": True, "revision": "v01",
+            "release": RELEASE, "cutoff": cutoff.isoformat(),
+            "discipline": "v3.3", "matches_pin": pin == RELEASE,
+        },
+    }
+    assert not (rooted(home) / "manual-paper").exists()
+    midnight = D + "T00:10:00+08:00"
+    utc_prior_day = datetime.fromisoformat(midnight).astimezone(UTC).isoformat()
+    assert answer(cli(home, "context", now=utc_prior_day))["report_day"] == D
+    assert not (rooted(home) / "manual-paper").exists()
+
+
+@pytest.mark.parametrize(
+    "today", ["missing", "partial", "partial-with-earlier-revision"],
+)
+def test_context_falls_back_to_complete_board_and_preserves_discipline(tmp_path, today):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.1")
+    pin = "6" * 40
+    installed_pin(home, pin)
+    pinned_discipline = home / ".config/trend-animals/skill-releases" / pin / "纪律.md"
+    pinned_discipline.parent.mkdir(parents=True)
+    pinned_discipline.write_text("# 趋势交易纪律 v3.3\n")
+    if today == "partial-with-earlier-revision":
+        edition(home, NEXT, release=pin, rule="v3.3")
+    if today != "missing":
+        edition(
+            home, NEXT, revision="v02", release="7" * 40, rule="v3.2", complete=False,
+        )
+    ctx = answer(cli(home, "context", NEXT, now=NEXT + "T09:30:00+08:00"))
+    assert ctx["board_groups"] == [GROUP, "Unrelated"]
+    assert ctx["board_revision"] == "v01"
+    assert ctx["board_source_day"] == (
+        NEXT if today == "partial-with-earlier-revision" else D
+    )
+    assert ctx["today_report"]["exists"] == (today != "missing")
+    assert (ctx["active_discipline"], ctx["discipline_source"]) == (
+        ("v3.3", "pinned_release") if today == "missing" else ("v3.2", "today_report")
+    )
+
+
+def test_context_historical_cutoff_excludes_future_revision_and_pin_discipline(
+    tmp_path,
+):
+    from trend_v3.manual_trade import read_context
+
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.1")
+    future = datetime.fromisoformat(NEXT + "T10:00:00+08:00")
+    pin = "6" * 40
+    edition(home, NEXT, revision="v02", cutoff=future, release=pin, rule="v3.3")
+    pin_path = installed_pin(home, pin)
+    cutoff = NEXT + "T08:59:00+08:00"
+    ctx = answer(cli(home, "context", NEXT, "--as-of", cutoff, now=future.isoformat()))
+    assert not ctx["today_report"]["exists"]
+    assert (ctx["board_source_day"], ctx["board_revision"]) == (D, "v01")
+    assert ctx["pin"] == pin
+    assert ctx["active_discipline"] == "v3.3"
+
+    # On an earlier report day the current pin cannot supply a historical rule.
+    date = "2026-11-05"
+    edition(home, date, rule="v3.1")
+    historical = read_context(rooted(home), "2026-11-06", datetime.fromisoformat(
+        "2026-11-07T09:00:00+08:00"
+    ))
+    assert historical["pin"] == pin
+    assert historical["active_discipline"] == "v3.1"
+    assert historical["discipline_source"] == "prior_report"
+
+    pin_path.chmod(0o664)
+    ctx = answer(cli(home, "context", NEXT, "--as-of", cutoff, now=future.isoformat()))
+    assert ctx["pin"] is None
+    assert ctx["active_discipline"] == "v3.1"
+    assert ctx["discipline_source"] == "prior_report"
+
+
+@pytest.mark.parametrize(
+    "damage", ["projection", "pointer", "verification", "no-board"],
+)
+def test_context_fails_closed_without_trusted_today_evidence(tmp_path, damage):
+    home = tmp_path / "home"
+    if damage != "no-board":
+        edition(home, D, rule="v3.1")
+        edition(home, NEXT, rule="v3.1")
+        path, _, _, _, _ = edition(
+            home, NEXT, revision="v02", release="6" * 40, rule="v3.3",
+        )
+        if damage == "projection":
+            path.write_text("{}")
+        elif damage == "pointer":
+            private_json(path.parent.parent / "latest-revision.json", {
+                "report_date": NEXT, "revision": "v01",
+            })
+        else:
+            (path.parent / "report-verification.json").write_text("{")
+        installed_pin(home, "6" * 40)
+    ctx = answer(cli(home, "context", NEXT, now=NEXT + "T09:30:00+08:00"))
+    assert ctx["today_report"]["exists"] == (damage != "no-board")
+    assert ctx["today_report"]["revision"] == ("v02" if damage != "no-board" else None)
+    assert not ctx["today_report"]["verified"]
+    assert ctx["board_groups"] == []
+    assert ctx["board_source_day"] is ctx["board_revision"] is None
+    assert ctx["active_discipline"] is ctx["discipline_source"] is None
+
+
+def test_context_does_not_replace_today_unbound_discipline(tmp_path):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.1")
+    edition(home, NEXT, release="6" * 40, rule=None)
+    installed_pin(home, RELEASE)
+    ctx = answer(cli(home, "context", NEXT, now=NEXT + "T09:30:00+08:00"))
+    assert ctx["today_report"]["verified"]
+    assert ctx["today_report"]["discipline"] is None
+    assert ctx["board_source_day"] == NEXT
+    assert ctx["active_discipline"] is ctx["discipline_source"] is None
+
+
+@pytest.mark.parametrize(("invalid", "error"), [
+    (
+        {"group": "FakeGroup"},
+        f"group 'FakeGroup' is not in verified board_groups: {GROUP}",
+    ),
+    ({"discipline": "v1"}, "discipline 'v1' does not match active_discipline 'v3.3'"),
+])
+def test_strict_record_validates_labels_and_keeps_opt_out(tmp_path, invalid, error):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.3")
+    at = D + "T09:30:00+08:00"
+    valid = settled(outcome="win", group=f" {GROUP} ", discipline="v3.3")
+    body = operator(home, valid | invalid)
+    denied = cli(home, "record", "--strict-context", body=body, now=at)
+    assert denied.returncode == 1 and error in denied.stderr
+    assert status(home)["event_ids"] == []
+    legacy = answer(cli(home, "record", body=body, now=at))
+    valid["symbol"] = "EXPERPUSDC"
+    accepted = answer(cli(
+        home, "record", "--strict-context", body=operator(home, valid), now=at,
+    ))
+    assert status(home)["event_ids"] == [legacy["event_id"], accepted["event_id"]]
+
+
+@pytest.mark.parametrize("context_missing", ["board_groups", "active_discipline"])
+def test_strict_record_requires_verified_context(tmp_path, context_missing):
+    from trend_v3.manual_trade import record as record_manual
+
+    home = tmp_path / "home"
+    if context_missing == "active_discipline":
+        edition(home, D, rule=None)
+    body = operator(home, settled(outcome="win"))
+    error = rf"strict context requires .*{context_missing}"
+    with pytest.raises(ValueError, match=error):
+        record_manual(
+            rooted(home), home, body, datetime.fromisoformat(D + "T09:30:00+08:00"),
+            strict_context=True,
+        )
+    assert status(home)["state"] == "missing"
+
+
+@pytest.mark.parametrize(("invalid", "field"), [
+    ({"group": "FakeGroup"}, "board_groups"),
+    ({"discipline": "v1"}, "active_discipline"),
+])
+def test_strict_record_batch_rolls_back_all_items_and_original_message(
+    tmp_path, invalid, field,
+):
+    import sqlite3
+    from contextlib import closing
+
+    from trend_v3.manual_trade import record as record_manual
+
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.3")
+    at = datetime.fromisoformat(D + "T09:30:00+08:00")
+    first = settled(outcome="win", discipline="v3.3")
+    second = settled("EXPERPUSDC", outcome="loss", discipline="v3.3")
+    body = operator(home, {"action": "batch", "items": [first, second | invalid]})
+    with pytest.raises(ValueError, match=field):
+        record_manual(rooted(home), home, body, at, strict_context=True)
+    with closing(sqlite3.connect(rooted(home) / "manual-paper/trades.sqlite3")) as db:
+        assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM batches").fetchone() == (0,)
+    saved = record_manual(
+        rooted(home), home, body | {"items": [first, second]}, at, strict_context=True,
+    )
+    assert status(home)["event_ids"] == [item["event_id"] for item in saved["items"]]
+
+
+@pytest.mark.parametrize("action", ["result", "close_all"])
+@pytest.mark.parametrize(("labels", "error"), [
+    ({"group": "FakeGroup", "discipline": "v3.3"}, "verified board_groups"),
+    ({"group": GROUP, "discipline": "v1"}, "active_discipline"),
+])
+def test_strict_record_rejects_inherited_settlement_labels(
+    tmp_path, action, labels, error,
+):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.3")
+    at = D + "T09:30:00+08:00"
+    opening = record(home, trade(**labels), now=at)
+    if action == "result":
+        record(home, trade(action="close_all"), now=at)
+        settlement = {"action": action, "round_id": opening["round_id"]}
+    else:
+        settlement = trade(action=action)
+    before = status(home)["event_ids"]
+    denied = cli(home, "record", "--strict-context",
+                 body=operator(home, settlement | {"return_rate": "0.10"}), now=at)
+    assert denied.returncode == 1 and error in denied.stderr
+    assert status(home)["event_ids"] == before
+
+
+def test_strict_correction_repairs_earlier_round_attribution(tmp_path):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.3")
+    at = D + "T09:30:00+08:00"
+    first = record(
+        home, settled(outcome="win", group="FakeGroup", discipline="v3.3"), now=at,
+    )
+    correction = {"action": "correct", "target_event": first["event_id"]}
+    denied = cli(
+        home, "record", "--strict-context", now=at,
+        body=operator(home, correction | {"changes": {"signal": "温转热"}}),
+    )
+    assert denied.returncode == 1 and "FakeGroup" in denied.stderr
+    answer(cli(
+        home, "record", "--strict-context", now=at,
+        body=operator(home, correction | {"changes": {"group": f" {GROUP} "}}),
+    ))
+    [corrected] = status(home)["rounds"]
+    assert corrected["group"] == GROUP
+
+
+def test_correct_closed_round_screenshot_amounts(tmp_path):
+    home = tmp_path / "home"
+    at = D + "T09:30:00+08:00"
+    amounts = {"buy_total": "182.50", "sell_total": "200.00",
+               "buy_average": "18.25", "sell_average": "20.00"}
+    opening = record(home, trade(), now=at)
+    closed = record(home, settled(outcome="win"), now=at)
+    correct = {"action": "correct", "target_event": closed["event_id"]}
+    for bad in ("0", "-1", None):
+        denied = cli(home, "record", now=at, body=operator(
+            home, correct | {"changes": {"buy_total": bad}},
+        ))
+        assert denied.returncode == 1 and "buy_total" in denied.stderr
+    denied = cli(home, "record", now=at, body=operator(home, correct | {
+        "target_event": opening["event_id"], "changes": amounts,
+    }))
+    assert denied.returncode == 1 and "requires a direct closed round" in denied.stderr
+    record(home, correct | {"changes": amounts}, now=at)
+    rounds = {row["round_id"]: row for row in status(home)["rounds"]}
+    assert {key: rounds[closed["round_id"]][key] for key in amounts} == amounts
+    assert not amounts.keys() & rounds[opening["round_id"]].keys()
+
+
+def test_context_uses_highest_eligible_revision_before_future_pointer(tmp_path):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.1")
+    unreadable, _, _, _, _ = edition(home, D, revision="v02", rule="v3.1")
+    (unreadable.parent / "report-verification.json").write_text("{")
+    future = datetime.fromisoformat(D + "T10:00:00+08:00")
+    edition(home, D, revision="v03", cutoff=future, release="6" * 40, rule="v3.3")
+    ctx = answer(cli(
+        home, "context", D, "--as-of", D + "T09:30:00+08:00", now=future.isoformat(),
+    ))
+    assert ctx["today_report"]["verified"]
+    assert ctx["today_report"]["revision"] == ctx["board_revision"] == "v01"
+    assert ctx["active_discipline"] == "v3.1"
+
+
+def test_context_verifies_prior_discipline_independently_of_board(tmp_path):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.1")
+    path, _, info, _, _ = edition(home, NEXT, release="6" * 40, rule="v3.3")
+    selection_path = path.with_name("selection-evidence.json")
+    selection = json.loads(selection_path.read_bytes())
+    selection["sources"] = {"parent_board": "board-acquisition.json"}
+    selection["source_sha256"] = {"parent_board": "e" * 64}
+    private_json(selection_path, selection)
+    private_json(path.with_name("report-verification.json"), info | {
+        "selection_sha256": hashlib.sha256(selection_path.read_bytes()).hexdigest(),
+    })
+    private_json(path.with_name("board-acquisition.json"), {"tampered": True})
+
+    current = answer(cli(home, "context", NEXT, now=NEXT + "T09:30:00+08:00"))
+    assert not current["today_report"]["verified"]
+    assert current["today_report"]["discipline"] == "v3.3"
+    assert current["active_discipline"] is None and current["board_groups"] == []
+
+    prior = answer(cli(home, "context", "2026-11-05", now="2026-11-05T09:30:00+08:00"))
+    assert prior["board_source_day"] == D
+    assert prior["active_discipline"] == "v3.3"
+    assert prior["discipline_source"] == "prior_report"
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("later", ["missing", "changed"])
+def test_strict_exact_retry_ignores_later_context(tmp_path, batch, later):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.3")
+    item = settled(outcome="win", discipline="v3.3")
+    body = operator(home, {"action": "batch", "items": [item]} if batch else item)
+    receipt = answer(cli(home, "record", "--strict-context", body=body,
+                         now=D + "T09:30:00+08:00"))
+    if later == "changed":
+        edition(home, NEXT, release="6" * 40, rule="v4")
+    else:
+        (rooted(home) / "reports").rename(home / "retained-reports")
+    at = NEXT + "T09:30:00+08:00"
+    assert answer(cli(home, "record", "--strict-context", body=body, now=at)) == receipt
+
+    changed = item | {"outcome": "loss"}
+    conflicting = body | ({"items": [changed]} if batch else changed)
+    result = cli(home, "record", "--strict-context", body=conflicting, now=at)
+    assert result.returncode == 1
+    assert "original message already recorded with different facts" in result.stderr
+    assert len(status(home, NEXT)["event_ids"]) == 1
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(("labels", "error"), [
+    ({"group": "OldGroup", "discipline": "v3.3"}, "verified board_groups"),
+    ({"group": GROUP, "discipline": "v1"}, "active_discipline"),
+    ({"group": GROUP, "discipline": "v3.3"}, None),
+])
+def test_strict_new_source_replay_checks_settled_round(tmp_path, batch, labels, error):
+    import sqlite3
+    from contextlib import closing
+
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.3")
+    at = D + "T09:30:00+08:00"
+    opening = record(home, trade(**labels), now=at)
+    record(home, trade(action="close_all"), now=at)
+    result = {
+        "action": "result", "round_id": opening["round_id"], "return_rate": "0.10",
+    }
+    receipt = record(home, result, now=at)
+    sibling = settled(outcome="win", discipline="v3.3")
+    body = operator(
+        home, {"action": "batch", "items": [sibling, result]} if batch else result,
+        message="重新报告虚构回合的收益率",
+    )
+    replay = cli(home, "record", "--strict-context", body=body, now=at)
+    if error is None:
+        response = answer(replay)
+        assert (response["items"][1] if batch else response) == receipt
+        (rooted(home) / "reports").rename(home / "retained-reports")
+        assert answer(cli(home, "record", "--strict-context", body=body,
+                          now=NEXT + "T09:30:00+08:00")) == response
+    else:
+        assert replay.returncode == 1 and error in replay.stderr
+        journal = rooted(home) / "manual-paper/trades.sqlite3"
+        with closing(sqlite3.connect(journal)) as db:
+            assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (3,)
+            assert db.execute("SELECT COUNT(*) FROM batches").fetchone() == (0,)
+            assert db.execute("SELECT COUNT(*) FROM source_replays").fetchone() == (0,)
+
+
+def test_strict_missing_context_leaves_new_journal_absent(tmp_path):
+    home = tmp_path / "home"
+    body = operator(home, settled(outcome="win"))
+    result = cli(
+        home, "record", "--strict-context", body=body, now=D + "T09:30:00+08:00",
+    )
+    assert result.returncode == 1 and "verified board_groups" in result.stderr
+    assert not (rooted(home) / "manual-paper/trades.sqlite3").exists()
+
+
+@pytest.mark.parametrize(
+    "shape", ["no-reader", "reader-only", "missing-latest", "future"],
+)
+def test_context_denies_dangling_latest_pointer(tmp_path, shape):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.1")
+    day_dir = rooted(home) / "reports/_evidence" / NEXT
+    day_dir.mkdir()
+    if shape == "reader-only":
+        (rooted(home) / "reports" / f"{NEXT}.html").write_text("Synthetic reader")
+    if shape in {"missing-latest", "future"}:
+        edition(home, NEXT, rule="v3.1")
+    if shape == "future":
+        future = datetime.fromisoformat(NEXT + "T10:00:00+08:00")
+        edition(home, NEXT, revision="v02", cutoff=future, rule="v3.1")
+    pointer_rev = {
+        "no-reader": "v01", "reader-only": "v01",
+        "missing-latest": "v02", "future": "v03",
+    }[shape]
+    private_json(day_dir / "latest-revision.json", {
+        "report_date": NEXT, "revision": pointer_rev,
+    })
+    ctx = answer(cli(home, "context", NEXT, now=NEXT + "T09:30:00+08:00"))
+    assert ctx["today_report"]["exists"] and not ctx["today_report"]["verified"]
+    if shape in {"no-reader", "reader-only"}:
+        assert ctx["today_report"]["revision"] == "v01"
+    assert ctx["board_groups"] == [] and ctx["active_discipline"] is None
+
+
+def test_context_rejects_inconsistent_frozen_cutoffs_today_and_prior(tmp_path):
+    home = tmp_path / "home"
+    path, _, info, _, _ = edition(home, D, rule="v3.3")
+    private_json(path.with_name("report-verification.json"), info | {
+        "cutoff": D + "T10:00:00+08:00",
+    })
+    today = answer(cli(home, "context", D, now=D + "T10:30:00+08:00"))
+    assert today["today_report"]["exists"] and not today["today_report"]["verified"]
+    assert today["board_groups"] == [] and today["active_discipline"] is None
+    prior = answer(cli(home, "context", NEXT, now=NEXT + "T10:30:00+08:00"))
+    assert not prior["today_report"]["exists"]
+    assert prior["board_groups"] == [] and prior["active_discipline"] is None
+
+
+@pytest.mark.parametrize("has_earlier_revision", [False, True])
+def test_context_rejects_inconsistent_cutoff_before_claimed_future_time(
+    tmp_path, has_earlier_revision,
+):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.1")
+    if has_earlier_revision:
+        edition(home, NEXT, rule="v3.1")
+    revision = "v02" if has_earlier_revision else "v01"
+    path, _, info, _, _ = edition(home, NEXT, revision=revision, rule="v3.1")
+    private_json(path.with_name("report-verification.json"), info | {
+        "cutoff": NEXT + "T10:00:00+08:00",
+    })
+    ctx = answer(cli(home, "context", NEXT, now=NEXT + "T09:30:00+08:00"))
+    assert ctx["today_report"]["exists"] and not ctx["today_report"]["verified"]
+    assert ctx["today_report"]["revision"] == revision
+    assert ctx["board_groups"] == []
+    assert ctx["active_discipline"] is None

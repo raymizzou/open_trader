@@ -4,6 +4,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -172,6 +173,21 @@ def native_launch_id(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
 
 
+def valid_confirmation(value):
+    return (
+        type(value) in (int, float)
+        and 0 <= value <= sys.float_info.max
+        and math.isfinite(value)
+    )
+
+
+def _valid_manual_events(value):
+    return isinstance(value, list) and all(
+        isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item)
+        for item in value
+    )
+
+
 def delivery_history(home, day, launch, identity):
     from trend_v3.paper_authority import read_json
 
@@ -225,9 +241,13 @@ def delivery_history(home, day, launch, identity):
         ):
             if not re.fullmatch("[0-9a-f]{" + str(length) + "}", entry.get(field, "")):
                 raise ValueError("invalid host delivery binding")
-        if not re.fullmatch(r"v[0-9]{2,}", entry.get("revision", "")) or entry.get(
-            "status"
-        ) not in ("reserved", "pending", "uploaded"):
+        if (
+            not re.fullmatch(r"v[0-9]{2,}", entry.get("revision", ""))
+            or entry.get("status") not in ("reserved", "pending", "uploaded")
+            or type(entry.get("manual_refreshed", False)) is not bool
+            or not valid_confirmation(entry.get("preserved_confirmation", 0))
+            or not _valid_manual_events(entry.get("manual_events", []))
+        ):
             raise ValueError("invalid host delivery state")
     return history
 
@@ -402,7 +422,10 @@ def current_delivery(history, revision):
     )
 
 
-def delivery_release(folder, entry, *, active_release, active_launch=None):
+def delivery_release(
+    folder, entry, *, active_release, active_launch=None, staging=None,
+    allow_staged_manual=False,
+):
     if entry is None:
         return active_release
     same_release = entry["release"] == active_release
@@ -411,7 +434,21 @@ def delivery_release(folder, entry, *, active_release, active_launch=None):
     )
     if same_release and same_launch:
         return active_release
-    if entry["status"] != "uploaded" or not target_matches(folder, entry):
+    status = entry["status"]
+    can_verify = status == "uploaded" or (
+        same_launch and status == "pending" and entry.get("manual_refreshed") is True
+    )
+    staged_manual = (
+        same_launch
+        and allow_staged_manual
+        and isinstance(staging, dict)
+        and staging.get("manual_refresh") is True
+        and staging.get("basename") == entry["basename"]
+        and "refresh_sha256" in staging
+        and status in ("uploaded", "pending")
+    )
+    # Staging only selects the release. Recovery still verifies both files.
+    if not (can_verify and target_matches(folder, entry)) and not staged_manual:
         raise SyncDenied(
             "interrupted older-release or superseded-launch delivery requires "
             "active-release revision or reconciliation"
@@ -485,6 +522,9 @@ class VersionedCopy:
         expected,
         invalidate_receipt,
         allow_publish=True,
+        manual_refresh=False,
+        preserved_confirmation=None,
+        manual_events=None,
     ):
         self.source, self.dest = source, folder / entry["basename"]
         self.authorize, self.uploaded = authorize, uploaded
@@ -493,6 +533,9 @@ class VersionedCopy:
         self.entry, self.remember = entry, remember
         self.stage, self.history = staging_path, history
         self.allow_publish = allow_publish
+        self.manual_refresh = manual_refresh
+        self.preserved_confirmation = preserved_confirmation
+        self.manual_events = list(manual_events) if manual_events is not None else None
 
     def clear_stage(self, fd):
         """Remove only the recorded private inode; never scan the shared folder."""
@@ -538,6 +581,12 @@ class VersionedCopy:
         intent = self.history.get("staging")
         if intent is None or "refresh_sha256" not in intent:
             return
+        manual_refresh = intent.get("manual_refresh") is True
+        if manual_refresh:
+            if not valid_confirmation(intent.get("preserved_confirmation", 0)):
+                raise SyncDenied("invalid preserved confirmation in report exchange")
+            if not _valid_manual_events(intent.get("manual_events", [])):
+                raise SyncDenied("invalid manual events in report exchange")
         name = intent["basename"]
         [prior] = [e for e in self.history["entries"] if e["basename"] == name]
         incoming = prior | {
@@ -577,6 +626,17 @@ class VersionedCopy:
                 status="pending",
                 holdings_refreshed=True,
             )
+            if manual_refresh:
+                prior["manual_refreshed"] = True
+                if "preserved_confirmation" in intent:
+                    prior["preserved_confirmation"] = intent["preserved_confirmation"]
+            else:
+                prior.pop("manual_refreshed", None)
+                prior.pop("preserved_confirmation", None)
+            if manual_refresh and "manual_events" in intent:
+                prior["manual_events"] = list(intent["manual_events"])
+            else:
+                prior.pop("manual_events", None)
             try:
                 self.remember()
             except Exception:
@@ -584,8 +644,12 @@ class VersionedCopy:
                 # failed or its outcome is uncertain.
                 self.history["staging"] = intent
                 prior.update(old)
-                if "holdings_refreshed" not in old:
-                    prior.pop("holdings_refreshed")
+                for field in (
+                    "holdings_refreshed", "manual_refreshed", "preserved_confirmation",
+                    "manual_events",
+                ):
+                    if field not in old:
+                        prior.pop(field, None)
                 raise
             return
 
@@ -652,9 +716,21 @@ class VersionedCopy:
                 if named_identity(private, self.stage.name) != identity:
                     raise SyncDenied("staging file changed before publication")
                 if refresh:
-                    self.invalidate_receipt()
+                    if not self.manual_refresh:
+                        self.invalidate_receipt()
                     intent["refresh_sha256"] = self.expected
+                    if self.manual_refresh:
+                        intent["manual_refresh"] = True
+                        if self.manual_events is not None:
+                            intent["manual_events"] = list(self.manual_events)
+                        if self.preserved_confirmation is not None:
+                            intent["preserved_confirmation"] = (
+                                self.preserved_confirmation
+                            )
                     self.remember()
+                    if self.manual_refresh:
+                        # Persist the old confirmation before revoking the old receipt.
+                        self.invalidate_receipt()
                     self.check_source(fd, body)
                     if not target_matches_at(fd, self.dest.name, self.entry):
                         raise SyncDenied("cannot prove current report destination")
