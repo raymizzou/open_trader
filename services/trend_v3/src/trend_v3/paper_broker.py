@@ -1,7 +1,7 @@
 """Dispatch simulation operations and receipts to their configured broker."""
 
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from .paper_evidence import text
 from .paper_futu import SECURITIES_MARKETS, SIMULATE, BrokerUnavailable
@@ -31,6 +31,10 @@ class BrokerRoute:
     products: frozenset[str] = frozenset()
     categories: frozenset[str] | None = None
     pairs: frozenset[tuple[str, str]] | None = None
+    scope_pairs: frozenset[tuple[str, str]] = field(init=False)
+    _declared_categories: frozenset[str] | None = field(
+        init=False, repr=False, compare=False,
+    )
 
     def __post_init__(self):
         if self.pairs is None:
@@ -48,19 +52,24 @@ class BrokerRoute:
             pairs = frozenset(configured)
             markets = frozenset(market for market, _ in pairs)
             products = frozenset(product for _, product in pairs)
-        derived_categories = frozenset(
-            PRODUCT_CATEGORIES[product] for product in products
-            if product in PRODUCT_CATEGORIES
-        )
-        categories = (
-            derived_categories
-            if self.categories is None
-            else frozenset(self.categories)
-        )
+        declared = None if self.categories is None else frozenset(self.categories)
+        if declared is None:
+            scope_pairs = frozenset(
+                (market, PRODUCT_CATEGORIES[product]) for market, product in pairs
+                if product in PRODUCT_CATEGORIES
+            )
+            categories = frozenset(category for _, category in scope_pairs)
+        else:
+            categories = declared
+            scope_pairs = frozenset(
+                (market, category) for market in markets for category in categories
+            )
         object.__setattr__(self, "markets", markets)
         object.__setattr__(self, "products", products)
         object.__setattr__(self, "categories", categories)
         object.__setattr__(self, "pairs", pairs)
+        object.__setattr__(self, "scope_pairs", scope_pairs)
+        object.__setattr__(self, "_declared_categories", declared)
 
 
 def futu_route(broker, name="futu"):
@@ -255,12 +264,7 @@ def _scope_parts(routes, expected, owners):
         matching = [
             route
             for route in routes
-            if account["category"] in route.categories
-            and any(
-                pair_market == market
-                and PRODUCT_CATEGORIES.get(product) == account["category"]
-                for pair_market, product in route.pairs
-            )
+            if (market, account["category"]) in route.scope_pairs
         ]
         if len(matching) > 1 and alias in owners:
             owner_route, identity = owners[alias]
@@ -384,7 +388,10 @@ class CompositePaperBroker:
                     raise BrokerUnavailable(
                         "simulation receipt readers must be independent"
                     )
-                readers.append(replace(route, broker=reader))
+                # Derived categories stay tied to exact pairs on the reader route.
+                readers.append(
+                    replace(route, broker=reader, categories=route._declared_categories)
+                )
                 if getattr(reader, "environment", None) != SIMULATE or hasattr(
                     reader, "place_market"
                 ):

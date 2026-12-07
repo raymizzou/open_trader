@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 from test_paper_entry import (
@@ -19,6 +20,7 @@ from test_paper_entry import (
 from trend_v3 import paper_broker, paper_entry
 from trend_v3.paper_futu import BrokerUnavailable, FutuPaperBroker
 from trend_v3.paper_risk import Portfolio
+from trend_v3.paper_store import DANGER_AUTHORIZATIONS, transaction
 
 
 class FakeBroker:
@@ -851,4 +853,161 @@ def test_futu_route_rejects_unconfigured_market_product_pairs(monkeypatch):
     monkeypatch.setattr(futu, "snapshot", lambda: broken_snapshot)
     with pytest.raises(BrokerUnavailable):
         broker.snapshot()
+    broker.close()
+
+
+def test_reconcile_danger_restores_scope_once(tmp_path):
+    class DiscoveryOpenD(OpenD):
+        discoveries = 0
+
+        def OpenSecTradeContext(self, *, filter_trdmarket, **address):
+            if filter_trdmarket == "N/A":
+                return SimpleNamespace(get_acc_list=self.discover, close=self.close)
+            return super().OpenSecTradeContext(
+                filter_trdmarket=filter_trdmarket, **address
+            )
+
+        def discover(self):
+            self.discoveries += 1
+            if self.discoveries > 1:
+                return -1, "second discovery unavailable"
+            return self.get_acc_list()
+
+    def wrapped(sdk):
+        futu = FutuPaperBroker({"port": 11111}, sdk=sdk)
+        return paper_broker.CompositePaperBroker([paper_broker.futu_route(futu)])
+
+    initial = wrapped(OpenD())
+    assert initial.planning_account("US", "stock", "USD", "US.STOCK", "1") == "paper-us"
+    database = tmp_path / "state.sqlite3"
+    opening = prepare(paper_entry.PaperEntry(database, initial, session()), "STOCK")
+    (line,) = opening["lines"]
+    line = line | {
+        "action": "exit-long",
+        "position_key": "position-1",
+        "origin": {"attempt": "opening-attempt"},
+    }
+    content = {
+        key: value
+        for key, value in opening.items()
+        if key not in {"id", "content_hash"}
+    } | {"held_exits": [], "lines": [line]}
+    content_hash = paper_entry.fingerprint(content)
+    plan_id = paper_entry.fingerprint([content_hash, opening["id"]])
+    plan = content | {"id": plan_id, "content_hash": content_hash}
+    economic_key = paper_entry.PaperEntry.economic_key(line)
+    token = "TV3" + paper_entry.fingerprint([economic_key, 1])[:25]
+    # Seed the durable records left by an already-submitted simulated exit.
+    with transaction(database) as store:
+        store.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?)",
+            (plan_id, plan["date"], paper_entry.encode(plan), PREOPEN.isoformat()),
+        )
+        store.execute(
+            """INSERT INTO attempts
+               (token, economic_key, plan, item, quantity, number,
+                state, order_id, filled)
+               VALUES (?, ?, ?, ?, '100', 1, 'active', 'paper-exit', '0')""",
+            (token, economic_key, plan_id, line["item"]),
+        )
+        store.execute(DANGER_AUTHORIZATIONS)
+        store.execute(
+            "INSERT INTO danger_authorizations VALUES (?, ?, ?)",
+            (
+                token,
+                paper_entry.encode({"authorized_at": OPEN.isoformat()}),
+                OPEN.isoformat(),
+            ),
+        )
+    initial.close()
+
+    def restarted(environment):
+        sdk = DiscoveryOpenD()
+        sdk.environment = environment
+        sdk.history = [
+            {
+                "acc_id": 42,
+                "trd_env": "SIMULATE",
+                "code": "US.STOCK",
+                "qty": 100,
+                "order_id": "paper-exit",
+                "order_status": "CANCELLED_ALL",
+                "dealt_qty": 0,
+                "order_type": "MARKET",
+                "trd_side": "SELL",
+                "remark": token,
+            }
+        ]
+        broker = wrapped(sdk)
+        assert broker.account_scope() == {}
+        return sdk, paper_entry.PaperEntry(database, broker, session())
+
+    now = OPEN + timedelta(seconds=1)
+    denied_sdk, denied = restarted("REAL")
+    with pytest.raises(BrokerUnavailable):
+        denied.reconcile_danger(now=now)
+    assert denied_sdk.discoveries == 1
+    assert denied_sdk.calls == [] and denied_sdk.writes == []
+    denied.broker.close()
+
+    sdk, resumed = restarted("SIMULATE")
+    (outcome,) = resumed.reconcile_danger(now=now)
+    assert (outcome["state"], outcome["filled"]) == ("cancelled", 0)
+    assert sdk.discoveries == 1
+    assert [kind for kind, _ in sdk.calls] == ["orders", "history"]
+    assert not sdk.writes
+    resumed.broker.close()
+
+
+def test_explicit_route_categories_restore_broker_and_receipt_scope():
+    child = FakeBroker("paper-perp", "CRYPTO", "futures", "USDT", ["crypto"])
+    route = paper_broker.BrokerRoute(
+        "crypto-futures",
+        child,
+        pairs={("CRYPTO", "crypto")},
+        categories={"futures"},
+    )
+    broker = paper_broker.CompositePaperBroker([route])
+    reader = broker.receipt_reader()
+    scope = broker.account_scope()
+    assert scope == child.accounts
+    assert broker.snapshot() == reader.snapshot() == child.balances
+
+    for adapter in (broker, reader):
+        adapter.restore_scope(scope)
+        child.calls.clear()
+        for changed in ({"market": "US"}, {"category": "crypto"}):
+            invalid = {child.alias: scope[child.alias] | changed}
+            with pytest.raises(BrokerUnavailable):
+                adapter.restore_scope(invalid)
+        assert child.calls == []
+        assert child.orders == []
+    reader.close()
+    broker.close()
+
+
+def test_derived_futu_scope_categories_follow_exact_market_product_pairs(monkeypatch):
+    futu = stock_and_crypto_futu()
+    broker = paper_broker.CompositePaperBroker([paper_broker.futu_route(futu)])
+    scope = broker.account_scope()
+    child_reader = futu.receipt_reader()
+    calls = []
+
+    def unexpected(expected):
+        calls.append(expected)
+
+    monkeypatch.setattr(futu, "restore_scope", unexpected)
+    monkeypatch.setattr(child_reader, "restore_scope", unexpected)
+    monkeypatch.setattr(futu, "receipt_reader", lambda: child_reader)
+    reader = broker.receipt_reader()
+    for adapter in (broker, reader):
+        for alias, category in (
+            ("paper-us", "crypto"),
+            ("paper-futu-crypto", "securities"),
+        ):
+            with pytest.raises(BrokerUnavailable):
+                adapter.restore_scope({alias: scope[alias] | {"category": category}})
+        assert calls == []
+    assert not futu.sdk.writes
+    reader.close()
     broker.close()

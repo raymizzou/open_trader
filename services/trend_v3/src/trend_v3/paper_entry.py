@@ -1200,11 +1200,16 @@ class PaperEntry:
         for plan, items in tracked:
             self.broker.restore_scope(plan["account_scope"])
             results.extend(
-                self.reconcile(plan["id"], now=now, pending_only=True, items=items)
+                self.reconcile(
+                    plan["id"], now=now, pending_only=True, items=items,
+                    _scope_restored=True,
+                )
             )
         return results
 
-    def reconcile(self, plan_id, *, now, pending_only=False, items=None):
+    def reconcile(
+        self, plan_id, *, now, pending_only=False, items=None, _scope_restored=False
+    ):
         # Receipt I/O must never hold the SQLite placement lock. Keep a snapshot
         # and discard a late response if another observer/retry changed it.
         with transaction(self.database) as store:
@@ -1229,6 +1234,7 @@ class PaperEntry:
                 pending.append((line, dict(attempt)))
         if (
             pending
+            and not _scope_restored
             and hasattr(self.broker, "restore_scope")
             and plan.get("account_scope")
         ):
