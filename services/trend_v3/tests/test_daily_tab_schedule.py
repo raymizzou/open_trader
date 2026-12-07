@@ -1223,6 +1223,220 @@ def test_hourly_visual_board_clears_confirmed_ineligible_pending_candidate_only(
     assert settled["scan_required"] is False
 
 
+def test_hourly_visual_probe_isolates_publishability_across_1600_handover(host):
+    page = "2026-12-01T14:30+08:00"
+    host.tick("2026-12-01T15:00:00")
+    previous_rows = [group("A", strength=55, data_date="2026-11-30")]
+    previous = host.skill("board", board("2026-12-01T15:01:00", page, previous_rows))
+    assert previous["publishable_classes"] == ["A"]
+    previous_launch = json.loads(
+        (host.state / "2026-12-01.launch.json").read_bytes()
+    )["launch"]
+
+    host.tick("2026-12-01T16:00:00")
+    assert visual_launch(host) != previous_launch
+    current_rows = [group("A", strength=55)]
+    unproven = board("2026-12-01T16:01:00", page, current_rows)
+    del unproven["applicability"]
+    first = host.skill("board", unproven)
+    assert first["publishable_classes"] == first["candidates"] == []
+
+    host.tick("2026-12-01T17:00:00")
+    head = board("2026-12-01T17:01:00", page, current_rows)
+    result = host.skill("probe", head)
+    assert result["scan_required"] is True
+    assert result["reason"] == "publishable_classes_changed"
+    published = host.skill(
+        "board", head | {"observed_at": "2026-12-01T17:02:00+08:00"},
+    )
+    assert published["publishable_classes"] == ["A"]
+
+    host.tick("2026-12-01T18:00:00")
+    settled = host.skill("probe", head | {"observed_at": "2026-12-01T18:01:00+08:00"})
+    assert settled["status"] == "unchanged"
+    assert settled["scan_required"] is False
+
+
+@pytest.mark.parametrize("evidence", ["candidate", "publishability"])
+def test_hourly_visual_unsourced_row_cannot_clear_candidate_or_publishability(
+    host, evidence,
+):
+    original = us_equity_applicability("2026-12-01")
+    row = group(
+        "A", market="us_equity", strength=80 if evidence == "candidate" else 55,
+        version="a1",
+    )
+    host.tick("2026-12-01T16:00:00")
+    baseline = board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [row | {"version": "a0"}],
+    ) | {"applicability": original}
+    assert host.skill("board", baseline)["candidates"] == []
+
+    page = "2026-12-01T16:30+08:00"
+    host.tick("2026-12-01T17:00:00")
+    full = board("2026-12-01T17:01:00", page, [row]) | {"applicability": original}
+    first = host.skill("board", full)
+    assert first["candidates"] == (["A"] if evidence == "candidate" else [])
+    assert first["publishable_classes"] == ["A"]
+
+    host.tick("2026-12-01T18:00:00")
+    unsourced = row | {"source": None, "row_date": "2026-11-30"}
+    conflict = board("2026-12-01T18:01:00", page, [unsourced]) | {
+        "applicability": original,
+    }
+    second = host.skill("board", conflict)
+    assert second["status"] == "current"
+    assert second["publishable_classes"] == second["candidates"] == []
+
+    host.tick("2026-12-01T19:00:00")
+    restored = board("2026-12-01T19:01:00", page, [row])
+    del restored["applicability"]
+    third = host.skill("board", restored)
+    assert third["publishable_classes"] == third["candidates"] == []
+
+    host.tick("2026-12-01T20:00:00")
+    head = restored | {"observed_at": "2026-12-01T20:01:00+08:00"}
+    if evidence == "publishability":
+        head["applicability"] = us_equity_applicability("2026-11-30")
+    result = host.skill("probe", head)
+    assert result["scan_required"] is True
+    assert result["reason"] == (
+        "pending_candidates" if evidence == "candidate"
+        else "publishable_classes_changed"
+    )
+
+
+def test_hourly_visual_probe_settles_after_midnight_scan_on_unchanged_page(host):
+    page = "2026-12-01T20:30+08:00"
+    rows = [group("A", strength=55, market="us_equity")]
+    original = us_equity_applicability("2026-12-01")
+    host.tick("2026-12-01T22:00:00")
+    evening = board("2026-12-01T22:01:00", page, rows) | {"applicability": original}
+    assert host.skill("board", evening)["publishable_classes"] == ["A"]
+
+    host.tick("2026-12-02T00:00:00")
+    midnight = board("2026-12-02T00:01:00", page, rows) | {"applicability": original}
+    result = host.skill("probe", midnight)
+    assert result["scan_required"] is True
+    assert result["reason"] == "observation_date_changed"
+    rescanned = host.skill(
+        "board", midnight | {"observed_at": "2026-12-02T00:02:00+08:00"},
+    )
+    assert rescanned["status"] == "baseline"
+    assert rescanned["page_timestamp"] == "2026-12-01T20:30:00+08:00"
+
+    for hour in (1, 2):
+        host.tick(f"2026-12-02T{hour:02}:00:00")
+        same = midnight | {"observed_at": f"2026-12-02T{hour:02}:01:00+08:00"}
+        settled = host.skill("probe", same)
+        assert settled["status"] == "unchanged"
+        assert settled["scan_required"] is False
+
+    host.tick("2026-12-02T03:00:00")
+    corrected = midnight | {
+        "observed_at": "2026-12-02T03:01:00+08:00",
+        "applicability": us_equity_applicability("2026-11-30"),
+    }
+    result = host.skill("probe", corrected)
+    assert result["scan_required"] is True
+    assert result["reason"] == "publishable_classes_changed"
+    verified = host.skill(
+        "board", corrected | {"observed_at": "2026-12-02T03:02:00+08:00"},
+    )
+    assert verified["publishable_classes"] == []
+
+    host.tick("2026-12-02T04:00:00")
+    settled = host.skill(
+        "probe", corrected | {"observed_at": "2026-12-02T04:01:00+08:00"},
+    )
+    assert settled["status"] == "unchanged"
+    assert settled["scan_required"] is False
+
+
+def test_hourly_visual_older_complete_board_retains_newer_partial_publishability(host):
+    older_page = "2026-12-01T15:30+08:00"
+    newer_page = "2026-12-01T16:30+08:00"
+    rows = [group("A", strength=55, market="us_equity")]
+    original = us_equity_applicability("2026-12-01")
+    host.tick("2026-12-01T16:00:00")
+    older = board("2026-12-01T16:01:00", older_page, rows) | {
+        "applicability": original,
+    }
+    assert host.skill("board", older)["status"] == "baseline"
+
+    host.tick("2026-12-01T17:00:00")
+    partial = board("2026-12-01T17:01:00", newer_page, rows, complete=False) | {
+        "applicability": original,
+    }
+    newer = host.skill("board", partial)
+    assert newer["status"] == "partial"
+    assert newer["publishable_classes"] == ["A"]
+
+    host.tick("2026-12-01T18:00:00")
+    older_again = host.skill(
+        "board", older | {"observed_at": "2026-12-01T18:01:00+08:00"},
+    )
+    assert older_again["status"] == "baseline"
+    assert older_again["page_timestamp"] == "2026-12-01T15:30:00+08:00"
+
+    host.tick("2026-12-01T19:00:00")
+    full = board("2026-12-01T19:01:00", newer_page, rows)
+    del full["applicability"]
+    rescanned = host.skill("board", full)
+    assert rescanned["status"] == "current"
+    assert rescanned["publishable_classes"] == []
+
+    host.tick("2026-12-01T20:00:00")
+    corrected_head = full | {
+        "observed_at": "2026-12-01T20:01:00+08:00",
+        "applicability": us_equity_applicability("2026-11-30"),
+    }
+    result = host.skill("probe", corrected_head)
+    assert result["scan_required"] is True
+    assert result["reason"] == "publishable_classes_changed"
+
+
+@pytest.mark.parametrize("updating_action", ["board", "probe"])
+def test_hourly_visual_partial_updating_header_invalidates_probe(host, updating_action):
+    page = "2026-12-01T15:30+08:00"
+    rows = [group("A", strength=55), group("B", strength=55)]
+    host.tick("2026-12-01T16:00:00")
+    first = host.skill("board", board("2026-12-01T16:01:00", page, rows))
+    assert first["status"] == "baseline"
+
+    host.tick("2026-12-01T17:00:00")
+    head = board("2026-12-01T17:01:00", page, rows[:1], complete=False)
+    assert host.skill("board", head)["status"] == "partial"
+    host.tick("2026-12-01T18:00:00")
+    settled = host.skill("probe", head | {"observed_at": "2026-12-01T18:01:00+08:00"})
+    assert settled["status"] == "unchanged"
+    assert settled["scan_required"] is False
+
+    host.tick("2026-12-01T19:00:00")
+    flashing = host.skill(updating_action, head | {
+        "observed_at": "2026-12-01T19:01:00+08:00", "page_indicator": "flashing_yellow",
+    })
+    if updating_action == "board":
+        assert flashing["status"] == "partial"
+        assert flashing["page_update"] == "updating"
+    else:
+        assert flashing["scan_required"] is True
+        assert flashing["reason"] == "page_not_settled"
+
+    host.tick("2026-12-01T20:00:00")
+    green = host.skill("probe", head | {"observed_at": "2026-12-01T20:01:00+08:00"})
+    assert green["scan_required"] is True
+    assert green["reason"] == "baseline_not_settled"
+    rescanned = host.skill("board", board("2026-12-01T20:02:00", page, rows))
+    assert rescanned["status"] == "baseline"
+    assert rescanned["page_update"] == "updated"
+
+    host.tick("2026-12-01T21:00:00")
+    settled = host.skill("probe", head | {"observed_at": "2026-12-01T21:01:00+08:00"})
+    assert settled["status"] == "unchanged"
+    assert settled["scan_required"] is False
+
+
 @pytest.mark.parametrize("change", [
     "no_baseline", "timestamp_advanced", "flashing_page",
     "flashing_row_same_timestamp", "row_strength_changed_same_timestamp",
