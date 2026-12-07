@@ -1239,36 +1239,57 @@ def _verified_manual_events(snapshot):
     )
 
 
-def _confirmed_manual_display(root, info, reader, manifest_path, events, delivery):
-    """Prove existing coverage, or allow a verified edition to add missing events."""
+def _confirmed_manual_display(
+    root, info, reader, manifest_path, events, delivery, *,
+    delivered_digest=None, delivered_events=None,
+):
+    """Verify the local reader and check the event coverage of the host copy."""
     try:
         previous = read_json(manifest_path)
     except FileNotFoundError:
+        previous = None
+    if previous is None:
         if sha256(private_bytes(reader)).hexdigest() != info["report_sha256"]:
             raise ValueError("frozen reader does not match its verification")
-        binding = (info["report_date"], info["revision"], info["report_sha256"])
-        fields = ("report_day", "revision", "digest")
-        if all(
-            tuple(delivery[event].get(key) for key in fields) == binding
-            for event in events
-        ):
-            return {
-                "revision": info["revision"],
-                "display_sha256": info["report_sha256"],
-                "manual_events": events,
-                "already_confirmed": True,
-            }
+        display_digest = info["report_sha256"]
+    else:
+        if private_bytes(reader) != verified_display(root, info, manifest=previous):
+            raise ValueError("existing manual display does not match its verification")
+        display_digest = previous["display_sha256"]
+    receipt_digest = delivered_digest
+    if previous is None and receipt_digest is None:
+        receipt_digest = info["report_sha256"]
+    event_set = set(events)
+    binding = (info["report_date"], info["revision"], receipt_digest)
+    fields = ("report_day", "revision", "digest")
+    cloud_covered = (
+        (delivered_events is not None and event_set.issubset(delivered_events))
+        or (
+            receipt_digest is not None and all(
+                tuple(delivery[event].get(key) for key in fields) == binding
+                for event in events
+            )
+        )
+        or (
+            previous is not None
+            and (delivered_digest is None or display_digest == delivered_digest)
+            and event_set.issubset(previous.get("manual_events", ()))
+        )
+    )
+    if not cloud_covered:
         return None
-    if private_bytes(reader) != verified_display(root, info, manifest=previous):
-        raise ValueError("existing manual display does not match its verification")
-    if set(events).issubset(previous.get("manual_events", ())):
-        return previous | {"already_confirmed": True}
-    return None
+    return {
+        "revision": info["revision"],
+        "display_sha256": display_digest,
+        "manual_events": events,
+        "already_confirmed": True,
+    }
 
 
 def refresh_report(
     root, report_day, release, now, *,
     trusted_manual=False, require_pending_manual=False,
+    delivered_digest=None, delivered_events=None,
 ):
     """Update only the display; preserve every original report evidence byte."""
     import fcntl
@@ -1310,6 +1331,8 @@ def refresh_report(
             ):
                 confirmed = _confirmed_manual_display(
                     root, info, reader, manifest_path, events, delivery,
+                    delivered_digest=delivered_digest,
+                    delivered_events=delivered_events,
                 )
                 if confirmed is not None:
                     return confirmed

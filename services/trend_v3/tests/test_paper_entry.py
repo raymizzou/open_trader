@@ -12188,13 +12188,11 @@ def test_manual_delivery_does_not_replace_cloud_from_local_refresh(
     assert case.reader.read_bytes() == local
 
 
-@pytest.mark.parametrize("previous_display", ["missing", "automatic"])
-def test_manual_delivery_covers_earlier_confirmed_event_in_new_edition(
-    manual_delivery_case, delivery_host, monkeypatch, previous_display,
+def prepare_manual_delivery_next_edition(
+    case, delivery_host, monkeypatch, previous_display,
 ):
     from trend_v3.manual_trade import manual_host_evidence
 
-    case = manual_delivery_case
     at = PREOPEN + timedelta(seconds=600)
     event = record_manual_delivery_round(case, at, "EXPERPUSDC")
     assert case.invoke(at)[0] == 0
@@ -12245,6 +12243,17 @@ def test_manual_delivery_covers_earlier_confirmed_event_in_new_edition(
     at += timedelta(seconds=1)
     if previous_display == "missing":
         store_manual_delivery_case_holding(case, at, "7")
+    return event, at, target, manifest
+
+
+@pytest.mark.parametrize("previous_display", ["missing", "automatic"])
+def test_manual_delivery_covers_earlier_confirmed_event_in_new_edition(
+    manual_delivery_case, delivery_host, monkeypatch, previous_display,
+):
+    case = manual_delivery_case
+    event, at, target, manifest = prepare_manual_delivery_next_edition(
+        case, delivery_host, monkeypatch, previous_display,
+    )
     code, result = case.invoke(at)
     assert code == 0 and result["revision"] == "v03"
     delivered = target.read_bytes()
@@ -12409,3 +12418,125 @@ def test_manual_refresh_recovers_crash_after_uploaded_history_before_receipt(
     assert "preserved_confirmation" not in json.loads(path.read_bytes())["entries"][0]
     assert target.read_bytes() == swapped
     assert len(case.boundary.wakes) == 1
+
+
+@pytest.mark.parametrize("foreign_field", ["path", "launch"])
+def test_manual_exchange_recovery_ignores_generic_error_after_foreign_receipt(
+    manual_delivery_case, delivery_host, monkeypatch, foreign_field,
+):
+    case = manual_delivery_case
+    at = PREOPEN + timedelta(seconds=600)
+    record_manual_delivery_round(case, at, "EXPERPUSDC")
+    sync = sys.modules["daily_sync"]
+    exchange = sync.exchange_files
+
+    def crash_after_exchange(*args):
+        exchange(*args)
+        os._exit(23)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(sync, "exchange_files", crash_after_exchange)
+        crash_manual_delivery_case(case, delivery_host, at)
+    history = json.loads((case.state / f"{DAY}.deliveries.json").read_bytes())
+    assert history["staging"]["preserved_confirmation"] == PREOPEN.timestamp()
+    foreign = case.first | {"uploaded": False}
+    foreign[foreign_field] = (
+        "/synthetic/foreign.html" if foreign_field == "path" else "8" * 32
+    )
+    private_input(case.state, case.upload.name, foreign)
+
+    at += timedelta(seconds=1)
+    with pytest.raises(sync.SyncDenied, match="interrupted older-release"):
+        delivery_host.host_sync_once(case.home, DAY, NATIVE_LAUNCH, at.timestamp())
+    assert json.loads(case.upload.read_bytes()) == {
+        "day": DAY, "launch": NATIVE_LAUNCH, "uploaded": False,
+        "timestamp": at.timestamp(),
+    }
+
+    code, result = case.invoke(at + timedelta(seconds=1))
+    assert code == 0 and result["uploaded"] and result["timestamp"] == 0
+    assert "manual_refresh_exchange" not in json.loads(case.upload.read_bytes())
+
+
+def test_manual_delivery_retries_rendered_but_unstaged_new_edition(
+    manual_delivery_case, delivery_host, monkeypatch,
+):
+    case = manual_delivery_case
+    event, at, target, manifest = prepare_manual_delivery_next_edition(
+        case, delivery_host, monkeypatch, "missing",
+    )
+    uploaded = target.read_bytes()
+
+    def stop_before_copy(_copier):
+        os._exit(23)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(
+            delivery_host.VersionedCopy, "copy_verified", stop_before_copy,
+        )
+        crash_manual_delivery_case(case, delivery_host, at)
+    history_path = case.state / f"{DAY}.deliveries.json"
+    assert "staging" not in json.loads(history_path.read_bytes())
+    assert json.loads(manifest.read_bytes())["manual_events"] == [event]
+    assert b"EXPERPUSDC" in case.reader.read_bytes()
+    assert target.read_bytes() == uploaded
+
+    code, result = case.invoke(at + timedelta(seconds=1))
+    assert code == 0 and result["uploaded"]
+    assert b"EXPERPUSDC" in target.read_bytes()
+    entry = json.loads(history_path.read_bytes())["entries"][-1]
+    assert entry["revision"] == "v03" and entry["manual_events"] == [event]
+
+
+@pytest.mark.parametrize("interruption", ["upload_pending", "exchange_crash"])
+@pytest.mark.parametrize("local_change", ["automatic", "unchanged", "new_manual"])
+def test_manual_delivery_recovers_only_authorized_pending_display(
+    manual_delivery_case, delivery_host, monkeypatch, interruption, local_change,
+):
+    from trend_v3.paper_report import refresh_report
+
+    case = manual_delivery_case
+    event, at, target, _ = prepare_manual_delivery_next_edition(
+        case, delivery_host, monkeypatch, "missing",
+    )
+    if interruption == "exchange_crash":
+        sync = sys.modules["daily_sync"]
+        exchange = sync.exchange_files
+
+        def stop_after_exchange(*args):
+            exchange(*args)
+            os._exit(23)
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(sync, "exchange_files", stop_after_exchange)
+            crash_manual_delivery_case(case, delivery_host, at)
+    else:
+        case.boundary.uploaded = False
+        code, pending = case.invoke(at)
+        assert code == 2 and not pending["uploaded"]
+        case.boundary.uploaded = True
+    pending_bytes = target.read_bytes()
+    assert b"EXPERPUSDC" in pending_bytes
+
+    at += timedelta(seconds=1)
+    events = [event]
+    if local_change == "automatic":
+        store_manual_delivery_case_holding(case, at, "17")
+        assert refresh_report(case.root, DAY, RELEASE, at) is not None
+        assert case.reader.read_bytes() != pending_bytes
+    elif local_change == "new_manual":
+        events.append(record_manual_delivery_round(case, at, "EXPERPUSDT"))
+
+    code, result = case.invoke(at)
+    if local_change == "automatic":
+        assert code == 2
+        assert target.read_bytes() == pending_bytes
+    else:
+        assert code == 0 and result["uploaded"]
+        assert target.read_bytes() == case.reader.read_bytes()
+        assert (b"EXPERPUSDT" in target.read_bytes()) == (local_change == "new_manual")
+    history = json.loads((case.state / f"{DAY}.deliveries.json").read_bytes())
+    if local_change == "automatic" and interruption == "exchange_crash":
+        assert history["staging"]["manual_events"] == events
+    else:
+        assert history["entries"][-1]["manual_events"] == events

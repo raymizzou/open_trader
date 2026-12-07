@@ -181,6 +181,13 @@ def valid_confirmation(value):
     )
 
 
+def _valid_manual_events(value):
+    return isinstance(value, list) and all(
+        isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item)
+        for item in value
+    )
+
+
 def delivery_history(home, day, launch, identity):
     from trend_v3.paper_authority import read_json
 
@@ -239,6 +246,7 @@ def delivery_history(home, day, launch, identity):
             or entry.get("status") not in ("reserved", "pending", "uploaded")
             or type(entry.get("manual_refreshed", False)) is not bool
             or not valid_confirmation(entry.get("preserved_confirmation", 0))
+            or not _valid_manual_events(entry.get("manual_events", []))
         ):
             raise ValueError("invalid host delivery state")
     return history
@@ -516,6 +524,7 @@ class VersionedCopy:
         allow_publish=True,
         manual_refresh=False,
         preserved_confirmation=None,
+        manual_events=None,
     ):
         self.source, self.dest = source, folder / entry["basename"]
         self.authorize, self.uploaded = authorize, uploaded
@@ -526,6 +535,7 @@ class VersionedCopy:
         self.allow_publish = allow_publish
         self.manual_refresh = manual_refresh
         self.preserved_confirmation = preserved_confirmation
+        self.manual_events = list(manual_events) if manual_events is not None else None
 
     def clear_stage(self, fd):
         """Remove only the recorded private inode; never scan the shared folder."""
@@ -571,10 +581,12 @@ class VersionedCopy:
         intent = self.history.get("staging")
         if intent is None or "refresh_sha256" not in intent:
             return
-        if intent.get("manual_refresh") is True and not valid_confirmation(
-            intent.get("preserved_confirmation", 0),
-        ):
-            raise SyncDenied("invalid preserved confirmation in report exchange")
+        manual_refresh = intent.get("manual_refresh") is True
+        if manual_refresh:
+            if not valid_confirmation(intent.get("preserved_confirmation", 0)):
+                raise SyncDenied("invalid preserved confirmation in report exchange")
+            if not _valid_manual_events(intent.get("manual_events", [])):
+                raise SyncDenied("invalid manual events in report exchange")
         name = intent["basename"]
         [prior] = [e for e in self.history["entries"] if e["basename"] == name]
         incoming = prior | {
@@ -614,13 +626,17 @@ class VersionedCopy:
                 status="pending",
                 holdings_refreshed=True,
             )
-            if intent.get("manual_refresh") is True:
+            if manual_refresh:
                 prior["manual_refreshed"] = True
                 if "preserved_confirmation" in intent:
                     prior["preserved_confirmation"] = intent["preserved_confirmation"]
             else:
                 prior.pop("manual_refreshed", None)
                 prior.pop("preserved_confirmation", None)
+            if manual_refresh and "manual_events" in intent:
+                prior["manual_events"] = list(intent["manual_events"])
+            else:
+                prior.pop("manual_events", None)
             try:
                 self.remember()
             except Exception:
@@ -630,6 +646,7 @@ class VersionedCopy:
                 prior.update(old)
                 for field in (
                     "holdings_refreshed", "manual_refreshed", "preserved_confirmation",
+                    "manual_events",
                 ):
                     if field not in old:
                         prior.pop(field, None)
@@ -704,6 +721,8 @@ class VersionedCopy:
                     intent["refresh_sha256"] = self.expected
                     if self.manual_refresh:
                         intent["manual_refresh"] = True
+                        if self.manual_events is not None:
+                            intent["manual_events"] = list(self.manual_events)
                         if self.preserved_confirmation is not None:
                             intent["preserved_confirmation"] = (
                                 self.preserved_confirmation
