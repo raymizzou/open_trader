@@ -473,13 +473,17 @@ def render(
     template = template.replace(
         PAPER_PLACEHOLDER + "<!-- paper-entry -->",
         render_simulation(
-            paper, day, report_revision, favorite_heat=favorite_heat
+            paper, day, report_revision, favorite_heat=favorite_heat,
+            universal=snapshot is not None,
         ).replace("$", "$$"),
         1,
     )
     template = template.replace(
         KELLY_PLACEHOLDER + "<!-- paper-kelly -->",
-        render_kelly(kelly, day.isoformat(), report_revision).replace("$", "$$"),
+        render_kelly(
+            kelly, day.isoformat(), report_revision,
+            table_version=6 if snapshot is not None else 5,
+        ).replace("$", "$$"),
         1,
     )
     fragments = {name: Template(markup) for name, markup in FRAGMENT.findall(template)}
@@ -658,7 +662,7 @@ def render_input(args, raw):
                 except (OSError, ValueError, KeyError, TypeError):
                     selection = None
             if selection is not None:
-                snapshot = manual_snapshot(root, report["date"], cutoff)
+                snapshot = manual_snapshot(root, report["date"], cutoff, universal=True)
                 pre_info = {
                     "report_date": report["date"],
                     "revision": args.report_revision,

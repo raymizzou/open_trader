@@ -1366,7 +1366,8 @@ def _manual_groups(snapshot, verified_groups):
             or not row.get("discipline") or not row.get("outcome")
         ):
             continue
-        net, base = decimal(row.get("net_pnl")), decimal(row.get("return_base"))
+        net = decimal(row.get("pnl", row.get("net_pnl")))
+        base = decimal(row.get("return_base"))
         value = decimal(row.get("return_rate"))
         if value is None and net is not None and base is not None and base > 0:
             with localcontext(prec=64):
@@ -1405,7 +1406,7 @@ def report_kelly(
     if manual is _READ_MANUAL:
         from .paper_report import manual_snapshot
 
-        manual = manual_snapshot(root, report_day, as_of)
+        manual = manual_snapshot(root, report_day, as_of, universal=True)
     if (
         cutoff is None
         or cutoff != instant(report.projection.get("cutoff"))
@@ -1604,6 +1605,7 @@ def report_kelly(
     } | ({
         "manual_snapshot": manual, "manual_samples": manual_count,
         "manual_cohorts": dict(manual_cohorts),
+        "manual_details": manual_groups,
     } if manual is not None else {}) | ({
         "standalone_paper": standalone_paper,
     } if standalone_paper is not None else {})
@@ -1697,6 +1699,7 @@ def offline_verified_reader(path, report_day, revision, input_sha256):
         DECOUPLED_MANUAL_PRESENTATION,
         DECOUPLED_PRESENTATION,
         MANUAL_PRESENTATION,
+        UNIVERSAL_MANUAL_PRESENTATION,
         display_bytes,
         manual_paper,
         read_favorite_display,
@@ -1711,6 +1714,7 @@ def offline_verified_reader(path, report_day, revision, input_sha256):
         MANUAL_PRESENTATION,
         DECOUPLED_PRESENTATION,
         DECOUPLED_MANUAL_PRESENTATION,
+        UNIVERSAL_MANUAL_PRESENTATION,
     ):
         return reader
     kelly = report_kelly(root, path.parent, report, as_of, standalone=None)
@@ -1722,7 +1726,7 @@ def offline_verified_reader(path, report_day, revision, input_sha256):
         standalone_holdings=True,
     )
     target_presentation = (
-        DECOUPLED_MANUAL_PRESENTATION
+        UNIVERSAL_MANUAL_PRESENTATION
         if snapshot is not None
         else DECOUPLED_PRESENTATION
     )

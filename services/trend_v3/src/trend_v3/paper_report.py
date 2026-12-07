@@ -47,19 +47,25 @@ MANUAL_PRESENTATION = "kelly-table-v6"
 DECOUPLED_PRESENTATION = "kelly-table-v7"
 DECOUPLED_MANUAL_PRESENTATION = "kelly-table-v8"
 _MANUAL_DISPLAY_MARKER = "<!-- paper-display: kelly-table-v8 -->"
-_DECOUPLED_PRESENTATIONS = (
-    DECOUPLED_PRESENTATION, DECOUPLED_MANUAL_PRESENTATION,
-)
+UNIVERSAL_MANUAL_PRESENTATION = "kelly-table-v9"
+_UNIVERSAL_MANUAL_DISPLAY_MARKER = "<!-- paper-display: kelly-table-v9 -->"
+_MANUAL_MARKERS = {
+    DECOUPLED_MANUAL_PRESENTATION: _MANUAL_DISPLAY_MARKER,
+    UNIVERSAL_MANUAL_PRESENTATION: _UNIVERSAL_MANUAL_DISPLAY_MARKER,
+}
+_MANUAL_PRESENTATIONS = (MANUAL_PRESENTATION, *_MANUAL_MARKERS)
+_DECOUPLED_PRESENTATIONS = (DECOUPLED_PRESENTATION, *_MANUAL_MARKERS)
 _MODERN_PRESENTATIONS = (
     KELLY_PRESENTATION,
     MANUAL_PRESENTATION,
     DECOUPLED_PRESENTATION,
-    DECOUPLED_MANUAL_PRESENTATION,
+    *_MANUAL_MARKERS,
 )
 _KELLY_TABLE_VERSIONS = {
     "kelly-table-v1": 1, "kelly-table-v2": 2, "kelly-table-v3": 3,
     "kelly-table-v4": 4, KELLY_PRESENTATION: 5, MANUAL_PRESENTATION: 5,
     DECOUPLED_PRESENTATION: 5, DECOUPLED_MANUAL_PRESENTATION: 5,
+    UNIVERSAL_MANUAL_PRESENTATION: 6,
 }
 
 
@@ -195,7 +201,9 @@ def prepare_report_evidence(
     }
 
 
-def simulation_section(paper, report_day, revision, favorite_heat=None, *, modern=True):
+def simulation_section(
+    paper, report_day, revision, favorite_heat=None, *, modern=True, universal=True,
+):
     """Use the exact same allowlist as the scheduled reader."""
     from datetime import date
 
@@ -203,7 +211,7 @@ def simulation_section(paper, report_day, revision, favorite_heat=None, *, moder
 
     return render_simulation(
         paper, date.fromisoformat(report_day), revision, favorite_heat=favorite_heat,
-        modern=modern
+        modern=modern, universal=universal,
     )
 
 
@@ -263,6 +271,7 @@ def _present_reader(reader, report_day, revision, kelly, *, table_version):
         KELLY_PLACEHOLDER,
         KELLY_TABLE_STYLES,
         SAMPLE_KELLY_NOTE,
+        UNIVERSAL_KELLY_NOTE,
         render_kelly,
     )
 
@@ -282,7 +291,10 @@ def _present_reader(reader, report_day, revision, kelly, *, table_version):
             and body.count('<table class="kelly-stats">') == 1
             and body.count("</table>") == 1
             and any(body.endswith(f'<p class="kelly-note">{note}</p>')
-                    for note in (KELLY_NOTE, GROSS_KELLY_NOTE, SAMPLE_KELLY_NOTE))
+                    for note in (
+                        KELLY_NOTE, GROSS_KELLY_NOTE, SAMPLE_KELLY_NOTE,
+                        UNIVERSAL_KELLY_NOTE,
+                    ))
         ):
             kelly_display_slot(reader)
         reader = reader[:start] + f"\n        {content}\n      " + reader[end:]
@@ -334,6 +346,7 @@ def display_bytes(
             + simulation_section(
                 paper, report_day, revision, favorite_heat,
                 modern=presentation in _MODERN_PRESENTATIONS,
+                universal=presentation == UNIVERSAL_MANUAL_PRESENTATION,
             )
             + "\n      "
             + match[2],
@@ -359,14 +372,14 @@ def display_bytes(
             + render_legacy_kelly(kelly, report_day, revision)
             + result[slot.end():]
         )
-    if presentation == DECOUPLED_MANUAL_PRESENTATION:
+    if marker := _MANUAL_MARKERS.get(presentation):
         # Bind the manual proof requirement to the digest even when the visible
         # display is identical to an older presentation.
         head, closing_body, tail = result.rpartition("</body>")
         if closing_body:
-            result = head + _MANUAL_DISPLAY_MARKER + closing_body + tail
+            result = head + marker + closing_body + tail
         else:
-            result += _MANUAL_DISPLAY_MARKER
+            result += marker
     return result.encode("utf-8")
 
 
@@ -706,7 +719,7 @@ def read_favorite_display(directory, info):
 
 
 def manual_paper(paper, snapshot, report_day, revision):
-    """Merge read-only manual futures into the existing four-column holdings."""
+    """Merge read-only manual trades into the existing four-column holdings."""
     if snapshot is None:
         return paper
     paper = paper or {
@@ -746,48 +759,108 @@ def _retained_for_manual(root, report_day, as_of, *, verified_only=True):
         return None
 
 
-def _automatic_futures(existing):
+def _overlap_instrument(market, code, *, universal):
+    from .manual_trade import canonical_instrument
+
+    if universal:
+        return canonical_instrument(market, code)
+    if market:
+        code = code.removeprefix(market + ".")
+    return market, code
+
+
+def _matches_automatic_instrument(observed, manual):
+    observed_market, observed_symbol = observed
+    manual_market, manual_symbol = manual
+    return observed_symbol == manual_symbol and (
+        manual_market is None or observed_market == manual_market
+    )
+
+
+def _automatic_holdings(existing, *, universal):
     result = set()
     for row in (existing or {}).get("positions", ()):
         quantity = decimal(row.get("quantity"))
         market, code = row.get("market"), row.get("code")
-        if row.get("product") != "future" or not market or not code or not quantity:
+        if not market or not code or not quantity:
             continue
-        code = code if code.startswith(market + ".") else f"{market}.{code}"
-        result.add((market, code.upper(), "long" if quantity > 0 else "short"))
+        result.add((
+            row.get("product"),
+            _overlap_instrument(market, code.upper(), universal=universal),
+            "long" if quantity > 0 else "short",
+        ))
     return result
 
 
-def _automatic_round_openings(root, as_of):
+def _automatic_round_occurrences(root, as_of, *, universal, include_settlements):
     """Use verified automatic account rounds to flag a possible manual replay."""
     from sqlite3 import Error as SQLiteError
 
     from .kelly_ledger import KellyLedger
     from .kelly_paper_receipts import require_formal_ledger
-    from .manual_trade import CONTRACT, MARKETS
+    from .manual_trade import CONTRACT, MARKET, MARKETS, SYMBOL
     from .paper_evidence import TAIPEI
 
     path = root / "kelly-paper/paper-kelly.sqlite"
     markets_by_currency = {currency: market for market, currency in MARKETS.items()}
-    openings = set()
+    openings, settlements = set(), set()
     try:
         with KellyLedger(path).read() as ledger:
             require_formal_ledger(ledger)
             for row in ledger.execute("""
-                SELECT instrument_key, currency, direction, opened_at
+                SELECT instrument_key, currency, direction, opened_at, closed_at
                 FROM rounds WHERE environment='SIMULATE'
             """):
                 opened = instant(row["opened_at"])
-                market = markets_by_currency.get(row["currency"])
-                if opened is None or opened > as_of or market is None:
+                if opened is None or opened > as_of:
                     continue
-                code = row["instrument_key"].upper().removeprefix(market + ".")
-                if CONTRACT.fullmatch(code):
-                    date = opened.astimezone(TAIPEI).date().isoformat()
-                    openings.add((market, code, row["direction"], date))
+                code = row["instrument_key"].upper()
+                market = markets_by_currency.get(row["currency"])
+                if universal:
+                    prefix, dot, symbol = code.partition(".")
+                    if dot and MARKET.fullmatch(prefix) and (
+                        prefix in MARKETS or prefix in ("CC", "CRYPTO")
+                    ):
+                        market, code = prefix, symbol
+                market, code = _overlap_instrument(market, code, universal=universal)
+                pattern = SYMBOL if universal else CONTRACT
+                if market is not None and pattern.fullmatch(code):
+                    instrument, direction = (market, code), row["direction"]
+                    opened_day = opened.astimezone(TAIPEI).date().isoformat()
+                    openings.add((instrument, direction, opened_day))
+                    if include_settlements:
+                        settlements.add((instrument, direction, opened_day, None))
+                        closed = instant(row["closed_at"])
+                        if closed is not None and opened <= closed <= as_of:
+                            closed_day = closed.astimezone(TAIPEI).date().isoformat()
+                            settlements.add((instrument, direction, closed_day, None))
     except (OSError, SQLiteError, ValueError):
+        openings.clear()
+        settlements.clear()
+    if include_settlements:
+        settlements.update(_automatic_gross_occurrences(root, as_of))
+    return openings, settlements
+
+
+def _automatic_gross_occurrences(root, as_of):
+    from sqlite3 import Error as SQLiteError
+
+    from .kelly_report import _gross_held_exits
+
+    try:
+        return {
+            (
+                _overlap_instrument(
+                    row["execution"]["market"], row["code"], universal=True,
+                ),
+                "long", date, row["execution"]["product"],
+            )
+            for row in _gross_held_exits(root, as_of) or ()
+            for date in (row.get("opened_at"), row["closed_at"])
+            if date is not None
+        }
+    except (OSError, SQLiteError, ValueError, AttributeError, KeyError, TypeError):
         return set()
-    return openings
 
 
 def _manual_record(manifest):
@@ -869,11 +942,17 @@ def _unavailable_manual(reason, ref=None, prior=None):
     }
 
 
-def manual_snapshot(root, report_day, as_of, *, verified_only=True):
+def manual_snapshot(root, report_day, as_of, *, verified_only=True, universal=False):
     """Read the journal or retain the last verified holdings as pending."""
     from sqlite3 import Error as SQLiteError
 
-    from .manual_trade import backfill_at, manual_host_evidence, read_snapshot
+    from .manual_trade import (
+        MARKETS,
+        backfill_at,
+        instrument_code,
+        manual_host_evidence,
+        read_snapshot,
+    )
     from .paper_evidence import TAIPEI
 
     try:
@@ -893,19 +972,49 @@ def manual_snapshot(root, report_day, as_of, *, verified_only=True):
     holdings = _retained_for_manual(
         root, report_day, as_of, verified_only=verified_only,
     )
-    automatic = _automatic_futures(holdings)
-    automatic_rounds = _automatic_round_openings(root, as_of)
-    overlapping = {
-        row["round_id"] for row in snapshot["rounds"]
-        if not row.get("overlap_confirmed_distinct") and (
-            (row["market"], f'{row["market"]}.{row["contract"]}', row["direction"])
-            in automatic
-            or (row["market"], row["contract"], row["direction"], row["trade_day"])
-            in automatic_rounds
+    automatic = _automatic_holdings(holdings, universal=universal)
+    include_settlements = universal and any(
+        row["action"] == "closed_round" for row in snapshot["rounds"]
+    )
+    automatic_rounds, automatic_settlements = _automatic_round_occurrences(
+        root, as_of, universal=universal, include_settlements=include_settlements,
+    )
+    overlapping = set()
+    for row in snapshot["rounds"]:
+        if row.get("overlap_confirmed_distinct"):
+            continue
+        instrument = _overlap_instrument(
+            row.get("market"), row["contract"] if universal else instrument_code(row),
+            universal=universal,
         )
-    }
-    receipt_events, details = [], []
+        direction = row.get("direction")
+        product = row.get("product", "future")
+        if include_settlements and row["action"] == "closed_round":
+            match = any(
+                _matches_automatic_instrument(observed, instrument)
+                and (direction is None or observed_direction == direction)
+                and (product == "other" or observed_product in (None, product))
+                for observed_product, observed, observed_direction in automatic
+            ) or any(
+                _matches_automatic_instrument(observed, instrument)
+                and date == row["trade_day"]
+                and (direction is None or observed_direction == direction)
+                and (product == "other" or observed_product in (None, product))
+                for observed, observed_direction, date, observed_product
+                in automatic_settlements
+            )
+        else:
+            match = (
+                (product, instrument, direction) in automatic
+                or (instrument, direction, row["trade_day"]) in automatic_rounds
+            )
+        if match:
+            overlapping.add(row["round_id"])
+    receipt_events, details, settled_days = [], [], {}
     for fill in snapshot["fills"]:
+        if fill["action"] in {"close", "close_all", "closed_round"}:
+            rid, date = fill["round_id"], fill["trade_day"]
+            settled_days[rid] = max(date, settled_days.get(rid, date))
         late = backfill_at(fill["trade_day"], fill["recorded_at"])
         events = [(fill["event_id"], fill["recorded_at"]), *fill.get("updates", ())]
         observed_on_day = any(
@@ -918,6 +1027,12 @@ def manual_snapshot(root, report_day, as_of, *, verified_only=True):
                 "market", "contract", "direction", "action", "trade_day",
                 "quantity", "outcome",
             )
+            if "product" in fill:
+                fields += (
+                    "symbol", "code", "product", "currency", "unit", "pnl",
+                    "pnl_basis", "return_base", "return_rate", "buy_average",
+                    "sell_average", "group", "discipline",
+                )
             details.append({key: fill[key] for key in fields if key in fill} | {
                 "backfill_at": late,
                 "overlap_pending": fill.get("overlap_pending", False)
@@ -927,18 +1042,33 @@ def manual_snapshot(root, report_day, as_of, *, verified_only=True):
         "round_id", "remaining", "group", "discipline", "outcome", "net_pnl",
         "return_base", "return_rate",
     )
+    general_fields = (
+        "trade_day", "symbol", "code", "product", "currency", "unit", "pnl",
+        "pnl_basis", "buy_average", "sell_average",
+    )
+    rounds = []
+    for row in snapshot["rounds"]:
+        rid = row["round_id"]
+        projected = {key: row[key] for key in round_fields if key in row}
+        if "product" in row:
+            projected.update({key: row[key] for key in general_fields if key in row})
+        if universal and not row["remaining"] and row.get("outcome"):
+            projected.update(
+                trade_day=settled_days.get(rid, row["trade_day"]),
+                symbol=row["contract"],
+                code=instrument_code(row),
+                product=row.get("product", "future"),
+                currency=row.get("currency", MARKETS.get(row.get("market"))),
+            )
+        projected["overlap_pending"] = row["overlap_pending"] or rid in overlapping
+        rounds.append(projected)
     return {
         "state": "verified",
         "retained_holdings": holdings,
         "positions": [
             row for row in snapshot["positions"] if row["round_id"] not in overlapping
         ],
-        "rounds": [
-            {key: row[key] for key in round_fields if key in row}
-            | {"overlap_pending": row["overlap_pending"]
-               or row["round_id"] in overlapping}
-            for row in snapshot["rounds"]
-        ],
+        "rounds": rounds,
         "display_fills": details,
         "event_ids": receipt_events,
     }
@@ -985,7 +1115,7 @@ def _retain_manual_attestation(root, manifest):
 
 
 def _verify_manual_snapshot(
-    root, report_day, as_of, manifest, *, verified_only=True,
+    root, report_day, as_of, manifest, *, verified_only=True, universal=False,
 ):
     from .manual_trade import manual_host_evidence
 
@@ -997,7 +1127,7 @@ def _verify_manual_snapshot(
     store = manual_host_evidence(root)
     if snapshot.get("state") == "verified":
         current = manual_snapshot(
-            root, report_day, as_of, verified_only=verified_only,
+            root, report_day, as_of, verified_only=verified_only, universal=universal,
         )
         if (current or {}).get("state") != "unavailable":
             if current == snapshot:
@@ -1055,13 +1185,14 @@ def verified_display(root, info, *, manifest=None):
         standalone_holdings=is_decoupled,
     )
     snapshot = None
-    if presentation in (MANUAL_PRESENTATION, DECOUPLED_MANUAL_PRESENTATION):
+    if presentation in _MANUAL_PRESENTATIONS:
         snapshot = _verify_manual_snapshot(
             root,
             report_day,
             as_of,
             manifest,
-            verified_only=presentation == DECOUPLED_MANUAL_PRESENTATION,
+            verified_only=is_decoupled,
+            universal=presentation == UNIVERSAL_MANUAL_PRESENTATION,
         )
         paper = manual_paper(paper, snapshot, report_day, revision)
     elif presentation == DECOUPLED_PRESENTATION:
@@ -1110,7 +1241,7 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        snapshot = manual_snapshot(root, report_day, now)
+        snapshot = manual_snapshot(root, report_day, now, universal=True)
         source = FrozenReport(
             *latest_report(root, report_day, release, source_only=True)
         )
@@ -1120,7 +1251,7 @@ def refresh_report(root, report_day, release, now, *, trusted_manual=False):
             standalone_holdings=True,
         )
         presentation = (
-            DECOUPLED_MANUAL_PRESENTATION
+            UNIVERSAL_MANUAL_PRESENTATION
             if snapshot is not None
             else DECOUPLED_PRESENTATION
         )
