@@ -1843,17 +1843,10 @@ def test_round1_f2_direct_settlement_requires_distinct_fill_after_close(tmp_path
     assert paper_statistics(home, path, at)["manual_samples"] == 2
 
 
-@pytest.mark.parametrize(
-    ("closing_day", "direction"), [(NEXT, "long"), (D, None)],
-    ids=["overnight", "unknown-direction"],
-)
-def test_round1_f3_direct_rounds_overlap_automatic_closes(
-    tmp_path, closing_day, direction,
-):
+def automatic_stock_close(home, closing_day):
     from trend_v3.kelly_ledger import Fill, KellyLedger, RoundIdentity
     from trend_v3.kelly_paper_source import frozen_report
 
-    home = tmp_path / "home"
     opened_path, _, _, _, _ = edition(home, D)
     path = opened_path if closing_day == D else edition(home, closing_day)[0]
     root = rooted(home)
@@ -1876,6 +1869,18 @@ def test_round1_f3_direct_rounds_overlap_automatic_closes(
         rid, event_key="settle-exstk", occurred_at=closing_day + "T08:37:00+08:00",
         receipt_ref="settled",
     )
+    return path
+
+
+@pytest.mark.parametrize(
+    ("closing_day", "direction"), [(NEXT, "long"), (D, None)],
+    ids=["overnight", "unknown-direction"],
+)
+def test_round1_f3_direct_rounds_overlap_automatic_closes(
+    tmp_path, closing_day, direction,
+):
+    home = tmp_path / "home"
+    path = automatic_stock_close(home, closing_day)
     at = closing_day + "T09:05:00+08:00"
     receipt = record(home, settled(
         "EXSTK", market="US", product="stock", trade_day=closing_day,
@@ -2080,4 +2085,178 @@ def test_round1_f10_group_is_canonical_in_settlement_and_correction(tmp_path, ac
             "changes": {"group": padded},
         }, now=at)
     assert status(home)["rounds"][0]["group"] == GROUP
+    assert paper_statistics(home, path, at)["manual_samples"] == 1
+
+
+@pytest.mark.parametrize("market", [None, "US"], ids=["implicit", "redundant"])
+def test_round2_r1_prefixed_direct_round_cannot_bypass_fill_replay(tmp_path, market):
+    home = tmp_path / "home"
+    at = D + "T09:06:00+08:00"
+    opened = record(home, stock_trade(), now=at)
+    record(home, stock_trade(action="close_all", return_rate="0.10"), now=at)
+    direct = settled("US.EXSTK", market=market, product="stock", return_rate="0.10")
+    rejected = cli(home, "record", body=operator(home, direct), now=at)
+    assert rejected.returncode == 1 and "possible replay" in rejected.stderr
+    assert len(status(home)["rounds"]) == 1
+    confirmed = record(home, direct | {"distinct_fill": True}, now=at)
+    assert confirmed["round_id"] != opened["round_id"]
+    row = status(home)["rounds"][1]
+    assert (row.get("market"), row["contract"]) == (market, "US.EXSTK")
+
+
+def test_round2_r1_prefixed_direct_round_overlaps_overnight_automatic(tmp_path):
+    home = tmp_path / "home"
+    path = automatic_stock_close(home, NEXT)
+    at = NEXT + "T09:06:00+08:00"
+    record(home, settled(
+        "US.EXSTK", trade_day=NEXT, direction="long", product="stock",
+        return_rate="0.10",
+    ), now=at)
+    stats = paper_statistics(home, path, at)
+    assert stats["manual_snapshot"]["rounds"][0]["overlap_pending"]
+    assert stats["manual_samples"] == 0
+
+    record(home, settled(
+        "EXCH.EXSTK", trade_day=NEXT, direction="long", product="stock",
+        return_rate="0.10",
+    ), now=at)
+    stats = paper_statistics(home, path, at)
+    assert not stats["manual_snapshot"]["rounds"][1]["overlap_pending"]
+    assert stats["manual_samples"] == 1
+
+
+@pytest.mark.parametrize(
+    "order", ["direct-last", "close-all-last", "result-last"],
+)
+def test_round2_r2_replay_guard_is_symmetric_and_preserves_enrichment(tmp_path, order):
+    home = tmp_path / "home"
+    path, _, _, _, _ = edition(home, D)
+    at = D + "T09:06:00+08:00"
+    direct = settled("EXSTK", market="US", product="stock", return_rate="0.10")
+    closing = stock_trade(action="close_all", return_rate="0.10")
+    if order == "close-all-last":
+        record(home, direct, now=at)
+    opened = record(home, stock_trade(), now=at)
+    rid = opened["round_id"]
+    if order == "direct-last":
+        record(home, closing, now=at)
+        second = direct
+    elif order == "close-all-last":
+        second = closing
+    else:
+        record(home, stock_trade(action="close_all"), now=at)
+        record(home, direct, now=at)
+        second = {"action": "result", "round_id": rid, "return_rate": "0.10"}
+    attempt = cli(home, "record", body=operator(home, second), now=at)
+    assert attempt.returncode == 1 and "possible replay" in attempt.stderr
+    assert paper_statistics(home, path, at)["manual_samples"] == 1
+    explicit = operator(home, second | {"distinct_fill": True})
+    first = answer(cli(home, "record", body=explicit, now=at))
+    assert answer(cli(home, "record", body=explicit, now=at)) == first
+    assert paper_statistics(home, path, at)["manual_samples"] == 2
+
+    record(home, {
+        "action": "result", "round_id": rid, "pnl": "10", "return_base": "100",
+    }, now=at)
+    assert paper_statistics(home, path, at)["metrics"][GROUP][:4] == (
+        2, 2, "100.00%", "10.00%",
+    )
+
+
+@pytest.mark.parametrize("order", ["direct-last", "close-all-last", "result-last"])
+def test_round2_r2_exact_different_settlement_times_remain_distinct(tmp_path, order):
+    home = tmp_path / "home"
+    path, _, _, _, _ = edition(home, D)
+    at = D + "T09:06:00+08:00"
+    close = stock_trade(action="close_all", trade_at=D + "T08:55:00+08:00")
+    opened = record(home, stock_trade(quantity=2), now=at)
+    earlier = D + "T08:54:00+08:00"
+    record(home, stock_trade(action="close", trade_at=earlier), now=at)
+    if order == "direct-last":
+        record(home, close | {"return_rate": "0.10"}, now=at)
+    elif order == "result-last":
+        record(home, close, now=at)
+    record(home, settled(
+        "EXSTK", market="US", product="stock", return_rate="0.10",
+        trade_at=earlier,
+    ), now=at)
+    if order == "close-all-last":
+        record(home, close | {"return_rate": "0.10"}, now=at)
+    elif order == "result-last":
+        record(home, {
+            "action": "result", "round_id": opened["round_id"], "return_rate": "0.10",
+        }, now=at)
+    assert paper_statistics(home, path, at)["manual_samples"] == 2
+
+
+@pytest.mark.parametrize("shape", ["original", "v1"])
+def test_round2_r3_legacy_numeric_price_preserves_receipt(tmp_path, shape):
+    home = tmp_path / "home"
+    at = "2026-11-05T11:30:00+08:00"
+    if shape == "original":
+        fixture = SERVICE / "tests/fixtures/manual-trade-legacy-original.json"
+        body = json.loads(fixture.read_bytes()) | {
+            "opening_price": "33.25", "market": "CN",
+        }
+    else:
+        fixture = SERVICE / "tests/fixtures/manual-trade-legacy.json"
+        body = json.loads(fixture.read_bytes())
+        body["fill"]["price"] = "33.25"
+    quoted = private_json(tmp_path / "quoted.json", body)
+    numeric = tmp_path / "numeric.json"
+    numeric.write_bytes(quoted.read_bytes().replace(b'"33.25"', b"33.25"))
+    numeric.chmod(0o600)
+    origin = {"source": operator(home, {}, message="请导入已核对的虚构成交")["source"]}
+    first, retried, by_text = [
+        answer(cli(home, "import-legacy", str(path), body=origin, now=at))
+        for path in (numeric, numeric, quoted)
+    ]
+    assert first == retried == by_text
+    journal = status(home, "2026-11-05")
+    assert len(journal["fills"]) == 1
+    assert journal["fills"][0]["price"] == "33.25"
+
+
+def restore_padded_opening(home, opening, raw_group):
+    """Set up the exact event shape that earlier recorders retained."""
+    import sqlite3
+    from contextlib import closing
+
+    journal = rooted(home) / "manual-paper/trades.sqlite3"
+    with closing(sqlite3.connect(journal)) as db, db:
+        (raw,) = db.execute(
+            "SELECT body FROM events WHERE event_id=?", (opening["event_id"],),
+        ).fetchone()
+        historical = json.loads(raw) | {"group": raw_group}
+        request = {key: value for key, value in historical.items()
+                   if key not in {"event_id", "round_id", "origin"}}
+        digest = hashlib.sha256(
+            json.dumps(request, ensure_ascii=False, sort_keys=True).encode(),
+        ).hexdigest()
+        db.execute(
+            "UPDATE events SET body=?, fingerprint=? WHERE event_id=?",
+            (json.dumps(historical, ensure_ascii=False, sort_keys=True),
+             digest, opening["event_id"]),
+        )
+
+
+@pytest.mark.parametrize("action", ["close_all", "result"])
+def test_round2_r4_new_settlement_canonicalizes_historical_group(tmp_path, action):
+    home = tmp_path / "home"
+    at = D + "T09:06:00+08:00"
+    path, _, _, _, _ = edition(home, D)
+    request = operator(home, trade(group=f" {GROUP} ", discipline="v1"))
+    opening = answer(cli(home, "record", body=request, now=at))
+    restore_padded_opening(home, opening, request["group"])
+    assert answer(cli(home, "record", body=request, now=at)) == opening
+    if action == "close_all":
+        record(home, trade(action="close_all", return_rate="0.10"), now=at)
+    else:
+        record(home, trade(action="close_all"), now=at)
+        record(home, {
+            "action": "result", "round_id": opening["round_id"], "return_rate": "0.10",
+        }, now=at)
+    journal = status(home)
+    assert journal["fills"][0]["group"] == f" {GROUP} "
+    assert journal["rounds"][0]["group"] == GROUP
     assert paper_statistics(home, path, at)["manual_samples"] == 1

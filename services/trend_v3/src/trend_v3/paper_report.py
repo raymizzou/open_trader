@@ -760,9 +760,12 @@ def _retained_for_manual(root, report_day, as_of, *, verified_only=True):
 
 
 def _overlap_instrument(market, code, *, universal):
+    from .manual_trade import canonical_instrument
     from .paper_evidence import a_share_symbol
 
-    if market:
+    if universal:
+        market, code = canonical_instrument(market, code)
+    elif market:
         code = code.removeprefix(market + ".")
     if universal and market in ("CN", "SH", "SZ"):
         prefix, dot, symbol = code.partition(".")
@@ -984,7 +987,8 @@ def manual_snapshot(root, report_day, as_of, *, verified_only=True, universal=Fa
         if row.get("overlap_confirmed_distinct"):
             continue
         instrument = _overlap_instrument(
-            row.get("market"), instrument_code(row), universal=universal,
+            row.get("market"), row["contract"] if universal else instrument_code(row),
+            universal=universal,
         )
         direction = row.get("direction")
         product = row.get("product", "future")
