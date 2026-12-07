@@ -242,7 +242,7 @@ def read_probe_scope(state, args):
         return scope
     return {
         "publishable_by_page": {},
-        "baseline_page_settled": {},
+        "unsettled_observed_at": None,
         "pending_candidates": {},
     }
 
@@ -253,6 +253,12 @@ def write_probe_scope(state, args):
         scope["scope"] = [args.day, args.launch]
         state["probe_scope"] = scope
     return scope
+
+
+def record_unsettled_header(scope, observed):
+    prior = instant(scope.get("unsettled_observed_at"))
+    if prior is None or observed > prior:
+        scope["unsettled_observed_at"] = observed.isoformat()
 
 
 def prune_page_map(entries, updated):
@@ -280,6 +286,9 @@ def board_observation(state, args, board, observed):
     if previous and current < previous:
         return empty | {"status": "older_version"}
     scope = write_probe_scope(state, args)
+    settled_header = board.get("page_indicator") in (None, "green")
+    if not settled_header:
+        record_unsettled_header(scope, observed)
     by_page = scope["publishable_by_page"]
     prior_publishable = by_page.get(current, ())
     raw_rows = board.get("rows")
@@ -294,8 +303,6 @@ def board_observation(state, args, board, observed):
             args.day, updated, observed,
         )
         by_page[current] = merged
-        if board.get("page_indicator") not in (None, "green"):
-            scope["baseline_page_settled"][current] = False
         return empty | {"status": "partial"}
     old_versions = state.get("class_versions", {})
     if previous is None:
@@ -355,10 +362,10 @@ def board_observation(state, args, board, observed):
         args.day, updated, observed,
     )
     scope["publishable_by_page"] = prune_page_map(by_page, updated) | {current: merged}
-    settled_by_page = scope["baseline_page_settled"]
-    scope["baseline_page_settled"] = prune_page_map(settled_by_page, updated) | {
-        current: board.get("page_indicator") in (None, "green"),
-    }
+    if settled_header:
+        unsettled = instant(scope.get("unsettled_observed_at"))
+        if unsettled is None or observed >= unsettled:
+            scope["unsettled_observed_at"] = None
     state["active"] = dict(
         slot=args.slot, launch=args.launch, day=args.day,
         observed_at=observed.isoformat(), candidates=candidates, page_timestamp=current,
@@ -1012,7 +1019,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         return "page_not_settled"
     scope = read_probe_scope(state, args)
     if (
-        scope["baseline_page_settled"].get(current) is False
+        scope.get("unsettled_observed_at") is not None
         or any(row.get("indicator") not in (None, "green") for row in baseline["rows"])
     ):
         return "baseline_not_settled"
@@ -1104,23 +1111,22 @@ def probe_observation(state, args, payload, slot, observed, launched_at):
         state.update(login_blocked=True, blocked_at=observed.isoformat())
         return empty | {"status": "login_security", "notice": LOGIN_NOTICE}
     active = state.get("active", {})
-    if (active.get("slot"), active.get("launch")) == (args.slot, args.launch):
+    if (instant(active.get("slot")), active.get("launch")) == (slot, args.launch):
         return empty | {"status": "board_already_observed"}
 
     updated = page_time(payload)
     previous = state.get("page_timestamp")
-    if (
-        previous and updated is not None and updated <= observed
-        and updated.isoformat() < previous and visual_scope(payload)
-    ):
+    verified_page = (
+        visual_scope(payload) and updated is not None and updated <= observed
+    )
+    if verified_page and previous and updated.isoformat() < previous:
         if slot != latest:
             close_probe_slot(state, args.slot)
         return empty | {"status": "older_version"}
+    if verified_page and payload.get("page_indicator") not in (None, "green"):
+        record_unsettled_header(write_probe_scope(state, args), observed)
     reason = probe_scan_reason(state, args, payload, updated, observed, launched_at)
     if reason:
-        if reason == "page_not_settled":
-            scope = write_probe_scope(state, args)
-            scope["baseline_page_settled"][updated.isoformat()] = False
         if slot != latest:
             if reason in {"unverified_scope", "unverified_page_time"}:
                 close_probe_slot(state, args.slot)

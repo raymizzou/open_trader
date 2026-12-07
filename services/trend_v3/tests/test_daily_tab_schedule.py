@@ -1437,6 +1437,100 @@ def test_hourly_visual_partial_updating_header_invalidates_probe(host, updating_
     assert settled["scan_required"] is False
 
 
+def test_hourly_visual_flashing_newer_page_probe_requires_settled_scan(host):
+    settled_page = "2026-12-01T17:30+08:00"
+    rows = [group("A", strength=55), group("B", strength=55)]
+    host.tick("2026-12-01T18:00:00")
+    baseline = board("2026-12-01T18:01:00", settled_page, rows)
+    assert host.skill("board", baseline)["page_update"] == "updated"
+
+    host.tick("2026-12-01T19:00:00")
+    newer = board(
+        "2026-12-01T19:01:00", "2026-12-01T18:30+08:00", rows[:1],
+        complete=False, indicator="flashing_yellow",
+    )
+    flash = host.skill("probe", newer)
+    assert flash["scan_required"] is True
+    assert flash["reason"] == "page_timestamp_changed"
+
+    host.tick("2026-12-01T20:00:00")
+    green = board("2026-12-01T20:01:00", settled_page, rows[:1], complete=False)
+    retry = host.skill("probe", green)
+    assert retry["scan_required"] is True
+    assert retry["reason"] == "baseline_not_settled"
+    rescanned = host.skill("board", board("2026-12-01T20:02:00", settled_page, rows))
+    assert rescanned["page_update"] == "updated"
+
+    host.tick("2026-12-01T21:00:00")
+    settled = host.skill("probe", green | {"observed_at": "2026-12-01T21:01:00+08:00"})
+    assert settled["status"] == "unchanged"
+    assert settled["scan_required"] is False
+
+
+@pytest.mark.parametrize("flash_source", ["probe", "partial_board"])
+def test_hourly_visual_older_green_board_cannot_clear_newer_flash(host, flash_source):
+    page = "2026-12-01T17:30+08:00"
+    rows = [group("A", strength=55), group("B", strength=55)]
+    host.tick("2026-12-01T18:00:00")
+    assert host.skill("board", board("2026-12-01T18:01:00", page, rows))[
+        "page_update"
+    ] == "updated"
+
+    host.tick("2026-12-01T19:00:00")
+    flash = board(
+        "2026-12-01T19:10:00", page, rows[:1],
+        complete=False, indicator="flashing_yellow",
+    )
+    if flash_source == "probe":
+        result = host.skill("probe", flash)
+        assert result["scan_required"] is True
+        assert result["reason"] == "page_not_settled"
+    else:
+        result = host.skill("board", flash)
+        assert result["status"] == "partial"
+        assert result["page_update"] == "updating"
+    delayed = host.skill("board", board("2026-12-01T19:05:00", page, rows))
+    assert delayed["status"] == "baseline"
+    assert delayed["page_update"] == "updated"
+
+    host.tick("2026-12-01T20:00:00")
+    green = board("2026-12-01T20:01:00", page, rows[:1], complete=False)
+    result = host.skill("probe", green)
+    assert result["scan_required"] is True
+    assert result["reason"] == "baseline_not_settled"
+    verified = host.skill("board", board("2026-12-01T20:02:00", page, rows))
+    assert verified["page_update"] == "updated"
+
+    host.tick("2026-12-01T21:00:00")
+    settled = host.skill("probe", green | {"observed_at": "2026-12-01T21:01:00+08:00"})
+    assert settled["status"] == "unchanged"
+    assert settled["scan_required"] is False
+
+
+@pytest.mark.parametrize("equivalent_slot", [
+    "2026-12-01T18:00:00+08:00", "2026-12-01T10:00:00+00:00",
+])
+def test_hourly_visual_probe_matches_equivalent_slot_timestamp_spellings(
+    host, equivalent_slot,
+):
+    page = "2026-12-01T17:30+08:00"
+    rows = [group("A", strength=55), group("B", strength=55)]
+    host.tick("2026-12-01T18:00:00")
+    original = board("2026-12-01T18:01:00", page, rows)
+    assert host.skill("board", original, slot="2026-12-01T18:00+08:00")[
+        "status"
+    ] == "baseline"
+
+    head = board("2026-12-01T18:02:00", page, rows[:1], complete=False)
+    result = host.skill("probe", head, slot=equivalent_slot)
+    assert result == {
+        "status": "board_already_observed", "scan_required": False,
+        "candidates": [], "publishable_classes": [],
+    }
+    duplicate = host.skill("board", board("2026-12-01T18:03:00", page, rows))
+    assert duplicate["status"] == "board_already_observed"
+
+
 @pytest.mark.parametrize("change", [
     "no_baseline", "timestamp_advanced", "flashing_page",
     "flashing_row_same_timestamp", "row_strength_changed_same_timestamp",
