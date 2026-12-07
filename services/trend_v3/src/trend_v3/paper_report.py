@@ -1256,28 +1256,40 @@ def _confirmed_manual_display(
         if private_bytes(reader) != verified_display(root, info, manifest=previous):
             raise ValueError("existing manual display does not match its verification")
         display_digest = previous["display_sha256"]
-    receipt_digest = delivered_digest
-    if previous is None and receipt_digest is None:
-        receipt_digest = info["report_sha256"]
     event_set = set(events)
-    binding = (info["report_date"], info["revision"], receipt_digest)
-    fields = ("report_day", "revision", "digest")
-    cloud_covered = (
-        (delivered_events is not None and event_set.issubset(delivered_events))
-        or (
-            receipt_digest is not None and all(
+    explicit_covered = (
+        delivered_events is not None and event_set.issubset(delivered_events)
+    )
+    if not explicit_covered:
+        all_delivered = all(
+            delivery.get(event, {}).get("state") == "verified" for event in events
+        )
+        if not all_delivered:
+            return None
+        previous_matches = previous is not None and (
+            delivered_digest is None or display_digest == delivered_digest
+        )
+        previous_covers = previous_matches and event_set.issubset(
+            previous.get("manual_events", ())
+        )
+        if delivered_events is None:
+            # A legacy entry has unknown coverage unless its verified display
+            # matches the host digest and shows that an event is missing.
+            if previous_matches and not previous_covers:
+                return None
+        elif not previous_covers:
+            receipt_digest = (
+                info["report_sha256"]
+                if previous is None and delivered_digest is None
+                else delivered_digest
+            )
+            binding = (info["report_date"], info["revision"], receipt_digest)
+            fields = ("report_day", "revision", "digest")
+            if receipt_digest is None or not all(
                 tuple(delivery[event].get(key) for key in fields) == binding
                 for event in events
-            )
-        )
-        or (
-            previous is not None
-            and (delivered_digest is None or display_digest == delivered_digest)
-            and event_set.issubset(previous.get("manual_events", ()))
-        )
-    )
-    if not cloud_covered:
-        return None
+            ):
+                return None
     return {
         "revision": info["revision"],
         "display_sha256": display_digest,
@@ -1326,16 +1338,13 @@ def refresh_report(
         if require_pending_manual:
             delivery = snapshot.pop("delivery")
             events = snapshot["event_ids"]
-            if all(
-                delivery.get(event, {}).get("state") == "verified" for event in events
-            ):
-                confirmed = _confirmed_manual_display(
-                    root, info, reader, manifest_path, events, delivery,
-                    delivered_digest=delivered_digest,
-                    delivered_events=delivered_events,
-                )
-                if confirmed is not None:
-                    return confirmed
+            confirmed = _confirmed_manual_display(
+                root, info, reader, manifest_path, events, delivery,
+                delivered_digest=delivered_digest,
+                delivered_events=delivered_events,
+            )
+            if confirmed is not None:
+                return confirmed
         paper = stored_status(
             root, report_day, now, info, selection=source.selection,
             standalone_holdings=True,

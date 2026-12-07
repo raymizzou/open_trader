@@ -262,6 +262,9 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
         if record is not None and record.get("launch") != launch:
             raise SyncDenied("stale host launch caller")
         retain_legacy_receipt(home, day, launch)
+        folder = existing = staging = None
+        entry_launch = launch
+        upload_path = state / f"{day}.upload.json"
         try:
             if not (root / "reports" / f"{day}.html").is_file():
                 raise ValueError("daily report is unavailable")
@@ -287,11 +290,11 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             )
             rev_name = latest_revision_name(root, day)
             existing = current_delivery(history, rev_name)
+            entry_launch = existing.get("launch", launch) if existing else launch
             expected_release = delivery_release(
                 folder, existing, active_release=PIN, active_launch=launch,
                 staging=staging, allow_staged_manual=manual_only,
             )
-            entry_launch = existing.get("launch", launch) if existing else launch
             is_current = expected_release == PIN and entry_launch == launch
             allow_manual_refresh = False
             manifest = None
@@ -416,7 +419,6 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 }
             )
             entry = reserve_delivery(home, folder, history, binding)
-            upload_path = state / f"{day}.upload.json"
             was_recoverable_manual = (
                 not is_current
                 and entry_launch == launch
@@ -586,10 +588,32 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             return result
         except Exception as error:
             stamp = time.time() if now is None else now
-            atomic_json(
-                state / f"{day}.upload.json",
-                dict(day=day, launch=launch, uploaded=False, timestamp=stamp),
+            preserve_invalidation = (
+                folder is not None
+                and existing is not None
+                and entry_launch == launch
+                and (
+                    _staged_manual_refresh(existing, staging)
+                    or (
+                        existing.get("manual_refreshed") is True
+                        and (
+                            existing["status"] == "pending"
+                            or (
+                                existing["status"] == "uploaded"
+                                and "preserved_confirmation" in existing
+                            )
+                        )
+                    )
+                )
+                and _recoverable_invalidation_receipt(
+                    upload_path, folder, existing, day, entry_launch, staging,
+                )
             )
+            if not preserve_invalidation:
+                atomic_json(
+                    upload_path,
+                    dict(day=day, launch=launch, uploaded=False, timestamp=stamp),
+                )
             atomic_json(
                 state / f"{day}.host-status.json",
                 dict(
