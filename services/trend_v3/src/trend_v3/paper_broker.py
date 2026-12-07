@@ -41,29 +41,36 @@ class BrokerRoute:
 
 
 def futu_route(broker, name="futu"):
+    read_scope = getattr(broker, "account_scope", None)
+    if read_scope is not None and any(
+        account.get("category") == "crypto" for account in read_scope().values()
+    ):
+        return BrokerRoute(
+            name, broker, FUTU_MARKETS | {"CC", "CRYPTO"}, FUTU_PRODUCTS | {"crypto"}
+        )
     return BrokerRoute(name, broker, FUTU_MARKETS, FUTU_PRODUCTS)
 
 
-def _index_accounts(accounts, route, aliases, identities):
+def _index_accounts(accounts, route, owners, identities):
     if not isinstance(accounts, dict):
         raise BrokerUnavailable("simulation accounts are unverified")
     for alias, account in accounts.items():
         identity = account.get("identity") if isinstance(account, dict) else None
         if not text(alias) or not text(identity):
             raise BrokerUnavailable("simulation account identity is unverified")
-        if alias in aliases or identity in identities:
+        if alias in owners or identity in identities:
             raise BrokerUnavailable("simulation account alias or identity is ambiguous")
-        aliases[alias] = route
-        identities[identity] = route
+        owners[alias] = (route, identity)
+        identities.add(identity)
 
 
 def _scopes(routes):
-    aliases, identities, merged = {}, {}, {}
+    owners, identities, merged = {}, set(), {}
     for route in routes:
         accounts = route.broker.account_scope()
-        _index_accounts(accounts, route, aliases, identities)
+        _index_accounts(accounts, route, owners, identities)
         merged.update(accounts)
-    return merged, aliases, identities
+    return merged, owners
 
 
 def _within_route(values, allowed):
@@ -75,10 +82,10 @@ def _within_route(values, allowed):
 
 
 def _snapshots(routes):
-    aliases, identities, merged = {}, {}, {}
+    owners, identities, merged = {}, set(), {}
     for route in routes:
         accounts = route.broker.snapshot()
-        _index_accounts(accounts, route, aliases, identities)
+        _index_accounts(accounts, route, owners, identities)
         for account in accounts.values():
             if (
                 account.get("environment") != SIMULATE
@@ -87,7 +94,7 @@ def _snapshots(routes):
             ):
                 raise BrokerUnavailable("simulation snapshot exceeds broker route")
         merged.update(accounts)
-    return merged, aliases, identities
+    return merged, owners
 
 
 def _close_all(routes):
@@ -176,20 +183,16 @@ def _quote_route(routes, method, parameters):
     return route
 
 
-def _line_route(routes, line, aliases, identities):
+def _line_route(routes, line, accounts):
     if not text(line.get("market")) or not text(line.get("product")):
         raise BrokerUnavailable("simulation order route is unverified")
     route = _route_for_pair(routes, line["market"], line["product"])
     alias, identity = line.get("account"), line.get("account_identity")
-    if not text(alias) or (identity is not None and not text(identity)):
+    if not text(alias) or not text(identity) or alias not in accounts:
         raise BrokerUnavailable("simulation order account is unverified")
-    if (
-        aliases.get(alias, route) is not route
-        or identities.get(identity, route) is not route
-    ):
-        raise BrokerUnavailable(
-            "simulation order account belongs to a different broker"
-        )
+    owner_route, owner_identity = accounts[alias]
+    if owner_route is not route or owner_identity != identity:
+        raise BrokerUnavailable("simulation order account does not match the route")
     return route
 
 
@@ -202,10 +205,10 @@ def _scope_market(account):
     )
 
 
-def _scope_parts(routes, expected):
+def _scope_parts(routes, expected, owners):
     if not expected:
         raise BrokerUnavailable("persisted simulation account scope is unavailable")
-    _index_accounts(expected, None, {}, {})
+    _index_accounts(expected, None, {}, set())
     parts = {}
     for alias, account in expected.items():
         if (
@@ -221,6 +224,12 @@ def _scope_parts(routes, expected):
             for route in routes
             if market in route.markets and account["category"] in route.categories
         ]
+        if len(matching) > 1 and alias in owners:
+            owner_route, identity = owners[alias]
+            matching = [
+                route for route in matching
+                if route is owner_route and account["identity"] == identity
+            ]
         if len(matching) != 1:
             raise BrokerUnavailable("persisted simulation account route is unverified")
         parts.setdefault(matching[0].name, {})[alias] = account
@@ -276,8 +285,10 @@ class CompositePaperBroker:
         alias = route.broker.planning_account(
             market, product, currency, code, multiplier
         )
-        _, aliases, _ = _scopes(self._routes)
-        if alias is not None and (not text(alias) or aliases.get(alias) is not route):
+        _, accounts = _scopes(self._routes)
+        if alias is not None and (
+            not text(alias) or alias not in accounts or accounts[alias][0] is not route
+        ):
             raise BrokerUnavailable("simulation account alias is unverified")
         return alias
 
@@ -288,23 +299,24 @@ class CompositePaperBroker:
         return _snapshots(self._routes)[0]
 
     def restore_scope(self, expected):
-        parts = _scope_parts(self._routes, expected)
+        _, owners = _scopes(self._routes)
+        parts = _scope_parts(self._routes, expected, owners)
         _restore_parts(self._routes, parts)
-        merged, aliases, _ = _scopes(self._routes)
+        merged, accounts = _scopes(self._routes)
         if any(
             {
                 alias: merged[alias]
-                for alias, route in aliases.items()
+                for alias, (route, _) in accounts.items()
                 if route.name == name
             }
-            != accounts
-            for name, accounts in parts.items()
+            != expected_accounts
+            for name, expected_accounts in parts.items()
         ):
             raise BrokerUnavailable("persisted simulation account scope changed")
 
     def _line_broker(self, line):
-        _, aliases, identities = _scopes(self._routes)
-        return _line_route(self._routes, line, aliases, identities).broker
+        _, accounts = _scopes(self._routes)
+        return _line_route(self._routes, line, accounts).broker
 
     def capacity(self, line):
         return self._line_broker(line).capacity(line)
@@ -329,7 +341,7 @@ class CompositePaperBroker:
         return self._line_broker(line).find_order(line, token, known_id, quantity)
 
     def receipt_reader(self):
-        _, aliases, identities = _scopes(self._routes)
+        _, accounts = _scopes(self._routes)
         readers = []
         try:
             for route in self._routes:
@@ -352,8 +364,10 @@ class CompositePaperBroker:
         by_name = {route.name: route for route in readers}
         return CompositeReceiptReader(
             readers,
-            {alias: by_name[route.name] for alias, route in aliases.items()},
-            {identity: by_name[route.name] for identity, route in identities.items()},
+            {
+                alias: (by_name[route.name], identity)
+                for alias, (route, identity) in accounts.items()
+            },
         )
 
     def close(self):
@@ -365,48 +379,36 @@ class CompositeReceiptReader:
 
     environment = SIMULATE
 
-    def __init__(self, routes, aliases, identities):
+    def __init__(self, routes, accounts):
         self._routes = tuple(routes)
-        self._ownership = aliases, identities
+        self._accounts = accounts
 
     def snapshot(self):
-        accounts, aliases, identities = _snapshots(self._routes)
-        self._ownership = aliases, identities
-        return accounts
+        snapshot, self._accounts = _snapshots(self._routes)
+        return snapshot
 
     def restore_scope(self, expected):
-        parts = _scope_parts(self._routes, expected)
+        parts = _scope_parts(self._routes, expected, self._accounts)
         routes = tuple(route for route in self._routes if route.name in parts)
         _restore_parts(routes, parts)
-        # Individual readers verify the persisted scope, including contract
-        # metadata. Their snapshots prove the cross-broker ownership boundary.
-        merged, aliases, identities = _snapshots(routes)
-        if merged.keys() != expected.keys() or any(
-            alias not in parts.get(aliases[alias].name, {})
-            or merged[alias]["identity"] != scope["identity"]
-            or merged[alias].get("currency") != scope["currency"]
-            or _scope_market(scope) not in merged[alias]["markets"]
-            or any(
-                PRODUCT_CATEGORIES.get(product) != scope["category"]
-                for product in merged[alias]["products"]
-            )
-            for alias, scope in expected.items()
-        ):
-            raise BrokerUnavailable("persisted simulation receipt scope changed")
-        retained = tuple(
-            {key: route for key, route in index.items() if route.name not in parts}
-            for index in self._ownership
-        )
-        if (
-            aliases.keys() & retained[0].keys()
-            or identities.keys() & retained[1].keys()
-        ):
-            raise BrokerUnavailable("simulation account alias or identity is ambiguous")
-        self._ownership = retained[0] | aliases, retained[1] | identities
+        accounts = {
+            alias: (route, identity)
+            for alias, (route, identity) in self._accounts.items()
+            if route.name not in parts
+        }
+        identities = {identity for _, identity in accounts.values()}
+        for route in routes:
+            scope = parts[route.name]
+            read_scope = getattr(route.broker, "account_scope", None)
+            if read_scope is not None and read_scope() != scope:
+                raise BrokerUnavailable("persisted simulation receipt scope changed")
+            # Minimal readers verify the supplied scope inside restore_scope().
+            _index_accounts(scope, route, accounts, identities)
+        self._accounts = accounts
 
     def find_order(self, line, token, known_id, quantity):
         # Receipt verification is independent of the availability of balances.
-        reader = _line_route(self._routes, line, *self._ownership).broker
+        reader = _line_route(self._routes, line, self._accounts).broker
         return reader.find_order(line, token, known_id, quantity)
 
     def close(self):

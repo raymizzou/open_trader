@@ -519,3 +519,206 @@ def test_composite_broker_single_futu_equivalence(tmp_path):
     assert direct[4][0]["filled"] == 100
     (position,) = direct[7]["holdings"]["positions"]
     assert position["quantity"] == "100" and Decimal(position["average_entry"]) == 20
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        trading_line(account="unknown-account"),
+        trading_line(account="paper-removed", account_identity="paper-removed-id"),
+        trading_line(account_identity="expired-id"),
+        trading_line(account_identity="paper-us-secondary-id"),
+        trading_line(account_identity=None),
+    ],
+    ids=["unknown-alias", "removed-alias", "expired-id", "unpaired-id", "missing-id"],
+)
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "capacity",
+        "market_open",
+        "exit_inventory",
+        "place_market",
+        "find_order",
+        "receipt",
+    ],
+)
+def test_composite_rejects_unverified_account_pairs(line, operation):
+    futu, crypto, routes = fake_routes()
+    for alias in ("paper-us-secondary", "paper-removed"):
+        futu.accounts[alias] = futu.accounts[futu.alias] | {"identity": f"{alias}-id"}
+    broker = paper_broker.CompositePaperBroker(routes)
+    del futu.accounts["paper-removed"]
+    reader = broker.receipt_reader()
+    arg_lists = {"place_market": (1, "token"), "find_order": ("token", None, 1)}
+    if operation == "receipt":
+        method, args = reader.find_order, arg_lists["find_order"]
+    else:
+        method, args = getattr(broker, operation), arg_lists.get(operation, ())
+    with pytest.raises(BrokerUnavailable):
+        method(line, *args)
+    assert not futu.calls and not crypto.calls
+    assert not futu.orders and not crypto.orders
+    reader.close()
+
+
+def test_restore_scope_disambiguates_shared_market_and_category():
+    stocks = FakeBroker("paper-us", "US", "securities", "USD", ["stock"])
+    funds = FakeBroker("paper-etf", "US", "securities", "USD", ["etf"])
+    broker = paper_broker.CompositePaperBroker(
+        [
+            paper_broker.BrokerRoute("stocks", stocks, {"US"}, {"stock"}),
+            paper_broker.BrokerRoute("funds", funds, {"US"}, {"etf"}),
+        ]
+    )
+    scope = broker.account_scope()
+    reader = broker.receipt_reader()
+    for adapter in (broker, reader):
+        adapter.restore_scope(scope)
+        adapter.restore_scope(funds.accounts)
+        assert (
+            adapter.find_order(trading_line(), "stock-token", "stock-order", 1)
+            == stocks.alias
+        )
+        fund = trading_line(
+            product="etf",
+            account=funds.alias,
+            account_identity="paper-etf-id",
+        )
+        assert adapter.find_order(fund, "fund-token", "fund-order", 1) == funds.alias
+        with pytest.raises(BrokerUnavailable):
+            adapter.restore_scope({"unknown": scope[stocks.alias]})
+        with pytest.raises(BrokerUnavailable):
+            adapter.restore_scope({stocks.alias: scope[funds.alias]})
+    reader.close()
+
+
+@pytest.mark.parametrize("failed_route", ["futu", "crypto"])
+def test_composite_receipt_restore_does_not_fetch_child_balances(
+    failed_route, monkeypatch
+):
+    futu, crypto, routes = fake_routes()
+    broker = paper_broker.CompositePaperBroker(routes)
+    reader = broker.receipt_reader()
+    balance_queries = []
+
+    def unavailable():
+        balance_queries.append(failed_route)
+        raise BrokerUnavailable("balance snapshot unavailable")
+
+    child = futu if failed_route == "futu" else crypto
+    monkeypatch.setattr(child, "snapshot", unavailable)
+    reader.restore_scope(broker.account_scope())
+    assert (
+        reader.find_order(trading_line(), "stock-token", "stock-order", 1) == futu.alias
+    )
+    coin = trading_line(
+        market="CRYPTO",
+        product="crypto",
+        code="CC.COIN",
+        account=crypto.alias,
+        account_identity="paper-crypto-id",
+    )
+    assert (
+        reader.find_order(coin, "coin-token", "coin-order", Decimal("0.001"))
+        == crypto.alias
+    )
+    assert balance_queries == []
+    reader.close()
+
+
+def test_wrapped_futu_receipt_restores_scope_during_balance_outage(
+    tmp_path, monkeypatch
+):
+    sdk = OpenD()
+    futu = FutuPaperBroker(paper_settings(), sdk=sdk)
+    broker = paper_broker.CompositePaperBroker([paper_broker.futu_route(futu)])
+    service = paper_entry.PaperEntry(
+        tmp_path / "state.sqlite3",
+        broker,
+        session(),
+        verify_reply=offline_reply,
+    )
+    plan = prepare(service, "STOCK")
+    (line,) = plan["lines"]
+    assert service.approve(plan["id"], approval(plan), now=PREOPEN)
+    (submitted,) = service.submit(plan["id"], now=OPEN)
+    assert submitted["state"] == "active"
+    (write,) = sdk.writes
+    sdk.history = [
+        write
+        | {
+            "order_id": "paper-a",
+            "order_status": "FILLED_ALL",
+            "dealt_qty": 100,
+            "dealt_avg_price": "20",
+        }
+    ]
+    balance_queries = []
+
+    def unavailable(**params):
+        balance_queries.append(params)
+        return -1, "balance snapshot unavailable"
+
+    monkeypatch.setattr(sdk, "accinfo_query", unavailable)
+    reader = broker.receipt_reader()
+    reader.restore_scope(plan["account_scope"])
+    receipt = reader.find_order(line, submitted["attempt"], "paper-a", 100)
+    assert receipt["state"] == "filled" and receipt["filled"] == 100
+    assert balance_queries == []
+    reader.close()
+    broker.close()
+
+
+def test_futu_route_preserves_explicit_simulated_crypto_scope():
+    class CryptoContext(OpenD):
+        def get_acc_list(self):
+            _, (account,) = super().get_acc_list()
+            return 0, [account | {"acc_id": 43, "trdmarket_auth": ["CRYPTO"]}]
+
+        def query(self, kind, params, rows):
+            assert params["trd_env"] == "SIMULATE" and params["acc_id"] == 43
+            return 0, rows
+
+        def accinfo_query(self, **params):
+            return self.query(
+                "funds",
+                params,
+                [
+                    {
+                        "currency": "USDT",
+                        "total_assets": "3000",
+                        "available_funds": "2000",
+                    }
+                ],
+            )
+
+    class StocksAndCryptoOpenD(OpenD):
+        def OpenCryptoTradeContext(self, **address):
+            return CryptoContext()
+
+    config = paper_settings()
+    config["accounts"]["paper-futu-crypto"] = {
+        "id": 43,
+        "category": "crypto",
+        "trade_market": "CRYPTO",
+        "currency": "USDT",
+    }
+    direct = FutuPaperBroker(config, sdk=StocksAndCryptoOpenD())
+    child = FutuPaperBroker(config, sdk=StocksAndCryptoOpenD())
+    route = paper_broker.futu_route(child)
+    wrapped = paper_broker.CompositePaperBroker([route])
+    scope = direct.account_scope()
+    assert wrapped.account_scope() == scope
+    assert wrapped.snapshot() == direct.snapshot()
+    assert wrapped.restore_scope(scope) == direct.restore_scope(scope)
+    reader = wrapped.receipt_reader()
+    reader.restore_scope(scope)
+    assert reader.snapshot() == direct.snapshot()
+    reader.close()
+
+    _, _, (_, other_crypto) = fake_routes()
+    with pytest.raises(ValueError, match="overlapping"):
+        paper_broker.CompositePaperBroker([route, other_crypto])
+    wrapped.close()
+    direct.close()

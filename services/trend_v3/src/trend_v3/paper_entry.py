@@ -87,6 +87,16 @@ def fingerprint(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
+def canonical_reply(reply):
+    return {
+        **reply,
+        "items": [
+            {**item, "quantity": quantity_value(item["quantity"])}
+            for item in reply["items"]
+        ],
+    }
+
+
 def line_quantity(line, value):
     """Validate a quantity at an operator or broker boundary."""
     if is_integer_step(line) and type(value) is not int:
@@ -417,7 +427,9 @@ class PaperEntry:
                     **row,
                     "item": fingerprint(row)[:24],
                     "quantity": quantity_value(quantity),
-                    "notional": format(notional, "f"),
+                    "notional": (
+                        str(notional) if is_integer_step(row) else format(notional, "f")
+                    ),
                 }
             )
             portfolio.reserve(row, quantity)
@@ -582,7 +594,7 @@ class PaperEntry:
                 return None
             inserted = store.execute(
                 "INSERT OR IGNORE INTO replies VALUES (?, ?, ?)",
-                (reply["event_id"], plan_id, encode(reply)),
+                (reply["event_id"], plan_id, encode(canonical_reply(reply))),
             )
             if not inserted.rowcount:
                 return None
@@ -667,8 +679,10 @@ class PaperEntry:
             or selected.get("open") != line["opens_at"]
             or quantity is None
             or quantity <= 0
-            or step is None
-            or not is_step_multiple(quantity, step)
+            or (
+                not is_integer_step(line)
+                and (step is None or not is_step_multiple(quantity, step))
+            )
             or (attempt_qty := quantity_decimal(attempt["quantity"])) is None
             or (filled := quantity_decimal(attempt["filled"])) is None
             or quantity != decimal_difference(attempt_qty, filled)
@@ -678,7 +692,7 @@ class PaperEntry:
             return False
         inserted = store.execute(
             "INSERT OR IGNORE INTO replies VALUES (?, ?, ?)",
-            (reply["event_id"], plan["id"], encode(reply)),
+            (reply["event_id"], plan["id"], encode(canonical_reply(reply))),
         )
         if not inserted.rowcount:
             return False
@@ -723,7 +737,7 @@ class PaperEntry:
 
     def submit_line(self, plan_id, line, now, retry, current_portfolio, late_reply):
         with transaction(self.database) as store:
-            plan, _ = self.current(store, plan_id)
+            plan, created = self.current(store, plan_id)
             if plan is None:
                 return self.outcome(line, "skipped", reason="plan_superseded")
             if self.check_plan is not None and not self.check_plan(plan):
@@ -760,6 +774,7 @@ class PaperEntry:
                 if late_reply is not None:
                     authorization = (plan_id, line["item"], late_reply.get("event_id"))
                     reply_at = instant(late_reply.get("at"))
+                    by_item = {planned["item"]: planned for planned in plan["lines"]}
                     event = store.execute(
                         "SELECT body FROM replies WHERE event_id=? AND plan=?",
                         (late_reply.get("event_id"), plan_id),
@@ -771,14 +786,17 @@ class PaperEntry:
                         == quantity_decimal(line["quantity"])
                         and reply_at == instant(approved["at"])
                         and event
-                        and event["body"] == encode(late_reply)
+                        and self.valid_reply(late_reply, plan, created, now)
                         and late_reply.get("late_timing_disclosed") is True
                         and late_reply.get("decision") == "approve"
-                        and any(
-                            self.valid_selection(item, line)
-                            and item["item"] == line["item"]
+                        and all(
+                            self.valid_selection(item, by_item.get(item["item"]))
                             for item in late_reply["items"]
                         )
+                        and any(
+                            item["item"] == line["item"] for item in late_reply["items"]
+                        )
+                        and event["body"] == encode(canonical_reply(late_reply))
                         and reply_at <= now < reply_at + LATE_DISPATCH_SLACK
                         and late_trade_date(line, reply_at)
                         and late_trade_date(line, now)

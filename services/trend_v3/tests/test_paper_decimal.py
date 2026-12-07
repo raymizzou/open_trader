@@ -19,7 +19,12 @@ from test_paper_entry import (
 
 from host import release
 from trend_v3 import kelly_paper, paper_authority, paper_cli, paper_entry, paper_public
-from trend_v3.kelly_paper_source import FrozenReport, read_execution, report_execution
+from trend_v3.kelly_paper_source import (
+    FrozenReport,
+    authorized_attempt,
+    read_execution,
+    report_execution,
+)
 from trend_v3.paper_risk import Portfolio, existing_reservations
 from trend_v3.paper_store import transaction
 
@@ -536,3 +541,164 @@ def test_decimal_approval_validation_and_plan_idempotency(tmp_path):
     )["results"]
     assert "retry_reply" not in results[0]
     assert f" {line['item']} 0.0025 TV3" in results[1]["retry_reply"]
+
+
+def test_decimal_reply_quantities_round_trip_as_authorization(tmp_path):
+    class ScopedCryptoBroker(CryptoBroker):
+        def account_scope(self):
+            return {
+                "paper-crypto": {
+                    "identity": "fixture-crypto-account",
+                    "market": "CRYPTO",
+                    "category": "crypto",
+                    "currency": "USDT",
+                    "multipliers": {},
+                }
+            }
+
+    broker = ScopedCryptoBroker()
+    service = decimal_service(tmp_path, broker)
+    data, facts = crypto_report("COIN", price="20000000000", step="0.00000001")
+    frozen = FrozenReport(
+        data,
+        {},
+        {
+            "report_date": data["date"],
+            "revision": "v01",
+            "projection_sha256": "a" * 64,
+            "selection_sha256": "b" * 64,
+        },
+    )
+    facts.update(
+        report_version="v01", report_revision=1, daily_evidence_hash=frozen.digest
+    )
+    plan = service.plan(data, facts, now=PREOPEN)
+    (line,) = plan["lines"]
+    assert line["quantity"] == "0.00000001"
+    quantity = Decimal("0.00000001")
+    reply = approval(plan, selection=[line | {"quantity": quantity}])
+    assert service.approve(plan["id"], reply, now=PREOPEN)
+
+    (submitted,) = service.submit(plan["id"], now=OPEN)
+    assert submitted["state"] == "active"
+    assert broker.orders[0][2] == quantity
+    with read_execution(service.database) as (db, schema):
+        snapshot = report_execution(db, schema, frozen)
+        attempt, _, _, _ = authorized_attempt(submitted["attempt"], snapshot)
+        assert attempt["quantity"] == "0.00000001"
+
+    now = OPEN + timedelta(seconds=2)
+    broker.reconciled = {"state": "cancelled", "id": "order-1", "filled": "0"}
+    (cancelled,) = service.reconcile(plan["id"], now=now)
+    now += timedelta(seconds=1)
+    reply = retry_reply(plan, cancelled, now, quantity)
+    assert service.approve(plan["id"], reply, now=now)
+    broker.reply = {"state": "filled", "id": "order-2", "filled": "0.00000001"}
+    (retried,) = service.submit(plan["id"], now=now, retry=True)
+    assert retried["state"] == "filled"
+    assert [order[2] for order in broker.orders] == [quantity, quantity]
+    with read_execution(service.database) as (db, schema):
+        snapshot = report_execution(db, schema, frozen)
+        attempt, _, _, _ = authorized_attempt(retried["attempt"], snapshot)
+        assert attempt["filled"] == "0.00000001"
+        bodies = [
+            json.loads(row["body"]) for row in db.execute("SELECT body FROM replies")
+        ]
+        assert [body["items"][0]["quantity"] for body in bodies] == ["0.00000001"] * 2
+
+
+def test_canonical_late_reply_preserves_integer_authorization(tmp_path):
+    service = decimal_service(tmp_path, Broker())
+    service.recheck_late = lambda line, now: (line, None)
+    plan = service.plan(*report("STOCK"), now=PREOPEN)
+    now = OPEN + timedelta(seconds=1)
+    reply = approval(plan, now, late_timing_disclosed=True)
+    assert service.approve(plan["id"], reply, now=now)
+
+    for invalid in ("100", 100.0, True, None):
+        changed = reply | {"items": [reply["items"][0] | {"quantity": invalid}]}
+        (rejected,) = service.submit(plan["id"], now=now, late_reply=changed)
+        assert rejected["reason"] == "late_not_authorized"
+        assert not service.broker.orders
+
+    (submitted,) = service.submit(plan["id"], now=now, late_reply=reply)
+    assert submitted["state"] == "active"
+    assert [order[2] for order in service.broker.orders] == [100]
+    with sqlite3.connect(service.database) as db:
+        (body,) = db.execute("SELECT body FROM replies").fetchone()
+        assert type(json.loads(body)["items"][0]["quantity"]) is int
+
+
+def test_integer_odd_lot_retry_preserves_baseline_contract(tmp_path):
+    broker = Broker()
+    broker.capacity = lambda line: 50
+    service = decimal_service(tmp_path, broker)
+    data, facts = report("STOCK")
+    facts["instruments"]["STOCK"]["route"]["value"]["lot"] = 10
+    plan = service.plan(data, facts, now=PREOPEN)
+    assert plan["lines"][0]["quantity"] == 50
+    assert service.approve(plan["id"], approval(plan), now=PREOPEN)
+    broker.reply = {"state": "active", "id": "stock-1", "filled": 1}
+    (submitted,) = service.submit(plan["id"], now=OPEN)
+    assert submitted["remaining"] == 49
+    now = OPEN + timedelta(seconds=2)
+    broker.reconciled = {"state": "cancelled", "id": "stock-1", "filled": 1}
+    (cancelled,) = service.reconcile(plan["id"], now=now)
+    now += timedelta(seconds=1)
+    assert service.approve(plan["id"], retry_reply(plan, cancelled, now, 49), now=now)
+    broker.reply = {"state": "filled", "id": "stock-2", "filled": 49}
+    (retried,) = service.submit(plan["id"], now=now, retry=True)
+    assert retried["state"] == "filled"
+    assert [order[2] for order in broker.orders] == [50, 49]
+    assert all(type(order[2]) is int for order in broker.orders)
+
+
+def test_fractional_retry_still_requires_a_step_multiple(tmp_path):
+    service = decimal_service(tmp_path)
+    plan = service.plan(*crypto_report("COIN"), now=PREOPEN)
+    assert service.approve(plan["id"], approval(plan), now=PREOPEN)
+    service.broker.reply = {"state": "active", "id": "coin-1", "filled": "0.0005"}
+    service.submit(plan["id"], now=OPEN)
+    now = OPEN + timedelta(seconds=2)
+    service.broker.reconciled = {
+        "state": "cancelled",
+        "id": "coin-1",
+        "filled": "0.0005",
+    }
+    (cancelled,) = service.reconcile(plan["id"], now=now)
+    assert cancelled["remaining"] == "0.0025"
+    now += timedelta(seconds=1)
+    assert not service.approve(
+        plan["id"],
+        retry_reply(plan, cancelled, now, "0.0025"),
+        now=now,
+    )
+    service.submit(plan["id"], now=now, retry=True)
+    assert len(service.broker.orders) == 1
+
+
+def test_plan_notional_preserves_integer_fingerprint_and_exact_fractional_text(
+    tmp_path,
+):
+    stock_path, coin_path = tmp_path / "stock", tmp_path / "coin"
+    stock_path.mkdir()
+    coin_path.mkdir()
+    stock_broker = Broker()
+    stock_broker.capacity = lambda line: 50
+    stock = decimal_service(stock_path, stock_broker)
+    data, facts = report("STOCK")
+    facts["instruments"]["STOCK"]["route"]["value"]["reference_price"] = "2E+1"
+    (stock_line,) = stock.plan(data, facts, now=PREOPEN)["lines"]
+    assert (stock_line["quantity"], stock_line["notional"]) == (50, "1.00E+3")
+
+    coin_broker = CryptoBroker()
+    coin_broker.capacity = lambda line: "0.00000001"
+    coin = decimal_service(coin_path, coin_broker)
+    (coin_line,) = coin.plan(
+        *crypto_report("COIN", price="1", step="0.00000001"),
+        now=PREOPEN,
+    )["lines"]
+    assert (coin_line["quantity"], coin_line["notional"]) == (
+        "0.00000001",
+        "0.00000001",
+    )
