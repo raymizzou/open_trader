@@ -10,6 +10,10 @@ FUTU_MARKETS = frozenset(
     market for markets in SECURITIES_MARKETS.values() for market in markets
 )
 FUTU_PRODUCTS = frozenset({"stock", "etf", "future"})
+FUTU_PAIRS = frozenset(
+    (market, product) for market in FUTU_MARKETS for product in FUTU_PRODUCTS
+)
+FUTU_CRYPTO_PAIRS = frozenset({("CC", "crypto"), ("CRYPTO", "crypto")})
 PRODUCT_CATEGORIES = {
     "stock": "securities",
     "etf": "securities",
@@ -23,32 +27,50 @@ QUOTE_PRODUCTS = {product.upper(): product for product in PRODUCT_CATEGORIES}
 class BrokerRoute:
     name: str
     broker: object
-    markets: frozenset[str]
-    products: frozenset[str]
+    markets: frozenset[str] = frozenset()
+    products: frozenset[str] = frozenset()
     categories: frozenset[str] | None = None
+    pairs: frozenset[tuple[str, str]] | None = None
 
     def __post_init__(self):
-        object.__setattr__(self, "markets", frozenset(self.markets))
-        object.__setattr__(self, "products", frozenset(self.products))
-        categories = self.categories
-        if categories is None:
-            categories = {
-                PRODUCT_CATEGORIES[product]
-                for product in self.products
-                if product in PRODUCT_CATEGORIES
-            }
-        object.__setattr__(self, "categories", frozenset(categories))
+        if self.pairs is None:
+            markets, products = frozenset(self.markets), frozenset(self.products)
+            pairs = frozenset(
+                (market, product) for market in markets for product in products
+            )
+        else:
+            configured = tuple(self.pairs)
+            if not configured or not all(
+                isinstance(pair, tuple) and len(pair) == 2 and all(map(text, pair))
+                for pair in configured
+            ):
+                raise ValueError("invalid simulation market/product pairs")
+            pairs = frozenset(configured)
+            markets = frozenset(market for market, _ in pairs)
+            products = frozenset(product for _, product in pairs)
+        derived_categories = frozenset(
+            PRODUCT_CATEGORIES[product] for product in products
+            if product in PRODUCT_CATEGORIES
+        )
+        categories = (
+            derived_categories
+            if self.categories is None
+            else frozenset(self.categories)
+        )
+        object.__setattr__(self, "markets", markets)
+        object.__setattr__(self, "products", products)
+        object.__setattr__(self, "categories", categories)
+        object.__setattr__(self, "pairs", pairs)
 
 
 def futu_route(broker, name="futu"):
     read_scope = getattr(broker, "account_scope", None)
+    pairs = FUTU_PAIRS
     if read_scope is not None and any(
         account.get("category") == "crypto" for account in read_scope().values()
     ):
-        return BrokerRoute(
-            name, broker, FUTU_MARKETS | {"CC", "CRYPTO"}, FUTU_PRODUCTS | {"crypto"}
-        )
-    return BrokerRoute(name, broker, FUTU_MARKETS, FUTU_PRODUCTS)
+        pairs |= FUTU_CRYPTO_PAIRS
+    return BrokerRoute(name, broker, pairs=pairs)
 
 
 def _index_accounts(accounts, route, owners, identities):
@@ -91,6 +113,11 @@ def _snapshots(routes):
                 account.get("environment") != SIMULATE
                 or not _within_route(account.get("markets"), route.markets)
                 or not _within_route(account.get("products"), route.products)
+                or any(
+                    (market, product) not in route.pairs
+                    for market in account["markets"]
+                    for product in account["products"]
+                )
             ):
                 raise BrokerUnavailable("simulation snapshot exceeds broker route")
         merged.update(accounts)
@@ -111,7 +138,7 @@ def _close_all(routes):
 
 def _route_for_pair(routes, market, product):
     for route in routes:
-        if market in route.markets and product in route.products:
+        if (market, product) in route.pairs:
             return route
     raise BrokerUnavailable("no configured simulation broker for market and product")
 
@@ -169,7 +196,13 @@ def _quote_route(routes, method, parameters):
     supported = [route for route in routes if products <= route.products]
     choices = (
         [
-            [route for route in supported if market in route.markets]
+            [
+                route for route in supported
+                if any(
+                    (market, product) in route.pairs
+                    for product in products or route.products
+                )
+            ]
             for market in markets
         ]
         if markets
@@ -222,7 +255,12 @@ def _scope_parts(routes, expected, owners):
         matching = [
             route
             for route in routes
-            if market in route.markets and account["category"] in route.categories
+            if account["category"] in route.categories
+            and any(
+                pair_market == market
+                and PRODUCT_CATEGORIES.get(product) == account["category"]
+                for pair_market, product in route.pairs
+            )
         ]
         if len(matching) > 1 and alias in owners:
             owner_route, identity = owners[alias]
@@ -251,11 +289,7 @@ class CompositePaperBroker:
         if not self._routes:
             raise ValueError("at least one simulation broker route is required")
         for route in self._routes:
-            configured = {
-                (market, product)
-                for market in route.markets
-                for product in route.products
-            }
+            configured = route.pairs
             if (
                 not text(route.name)
                 or route.name in names

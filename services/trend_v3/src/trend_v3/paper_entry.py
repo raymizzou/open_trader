@@ -8,6 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .paper_evidence import (
+    INTEGER_PRODUCTS,
     TAIPEI,
     candidate_gap,
     candidates,
@@ -680,7 +681,7 @@ class PaperEntry:
             or quantity is None
             or quantity <= 0
             or (
-                not is_integer_step(line)
+                line.get("product") not in INTEGER_PRODUCTS
                 and (step is None or not is_step_multiple(quantity, step))
             )
             or (attempt_qty := quantity_decimal(attempt["quantity"])) is None
@@ -1226,6 +1227,15 @@ class PaperEntry:
                 ):
                     continue
                 pending.append((line, dict(attempt)))
+        if (
+            pending
+            and hasattr(self.broker, "restore_scope")
+            and plan.get("account_scope")
+        ):
+            try:
+                self.broker.restore_scope(plan["account_scope"])
+            except Exception:
+                pending = []
         for line, snapshot in pending:
             observed = self.clock() if self.clock else now
             if pending_only and observed >= instant(line["closes_at"]):

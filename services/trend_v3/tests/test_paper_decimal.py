@@ -702,3 +702,26 @@ def test_plan_notional_preserves_integer_fingerprint_and_exact_fractional_text(
         "0.00000001",
         "0.00000001",
     )
+
+
+@pytest.mark.parametrize(("filled", "allowed"), [(1, False), (5, True)])
+def test_integer_step_crypto_retry_still_requires_a_step_multiple(
+    tmp_path, filled, allowed
+):
+    broker = CryptoBroker()
+    broker.capacity = lambda line: 20
+    service = decimal_service(tmp_path, broker)
+    plan = service.plan(*crypto_report("COIN", price="20", step="5"), now=PREOPEN)
+    (line,) = plan["lines"]
+    assert line["quantity"] == 10 and line["step_size"] == "5"
+    assert service.approve(plan["id"], approval(plan), now=PREOPEN)
+    broker.reply = {"state": "active", "id": "coin-1", "filled": filled}
+    (submitted,) = service.submit(plan["id"], now=OPEN)
+    assert submitted["state"] == "active"
+    now = OPEN + timedelta(seconds=2)
+    broker.reconciled = {"state": "cancelled", "id": "coin-1", "filled": filled}
+    (cancelled,) = service.reconcile(plan["id"], now=now)
+    assert cancelled["remaining"] == 10 - filled
+    now += timedelta(seconds=1)
+    retry = retry_reply(plan, cancelled, now, 10 - filled)
+    assert service.approve(plan["id"], retry, now=now) is allowed

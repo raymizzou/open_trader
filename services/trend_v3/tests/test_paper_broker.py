@@ -670,7 +670,7 @@ def test_wrapped_futu_receipt_restores_scope_during_balance_outage(
     broker.close()
 
 
-def test_futu_route_preserves_explicit_simulated_crypto_scope():
+def stock_and_crypto_futu():
     class CryptoContext(OpenD):
         def get_acc_list(self):
             _, (account,) = super().get_acc_list()
@@ -704,8 +704,12 @@ def test_futu_route_preserves_explicit_simulated_crypto_scope():
         "trade_market": "CRYPTO",
         "currency": "USDT",
     }
-    direct = FutuPaperBroker(config, sdk=StocksAndCryptoOpenD())
-    child = FutuPaperBroker(config, sdk=StocksAndCryptoOpenD())
+    return FutuPaperBroker(config, sdk=StocksAndCryptoOpenD())
+
+
+def test_futu_route_preserves_explicit_simulated_crypto_scope():
+    direct = stock_and_crypto_futu()
+    child = stock_and_crypto_futu()
     route = paper_broker.futu_route(child)
     wrapped = paper_broker.CompositePaperBroker([route])
     scope = direct.account_scope()
@@ -722,3 +726,129 @@ def test_futu_route_preserves_explicit_simulated_crypto_scope():
         paper_broker.CompositePaperBroker([route, other_crypto])
     wrapped.close()
     direct.close()
+
+
+def test_reconcile_restores_autodiscovered_futu_scope_after_restart(tmp_path):
+    class ReceiptOpenD(OpenD):
+        def accinfo_query(self, **params):
+            self.query("balance-outage", params, [])
+            return -1, "balance snapshot unavailable"
+
+    results = []
+    for wrap in (False, True):
+        initial_sdk = OpenD()
+        initial_futu = FutuPaperBroker({"port": 11111}, sdk=initial_sdk)
+        initial = initial_futu
+        if wrap:
+            initial = paper_broker.CompositePaperBroker(
+                [paper_broker.futu_route(initial)]
+            )
+        assert (
+            initial.planning_account("US", "stock", "USD", "US.STOCK", "1")
+            == "paper-us"
+        )
+        database = tmp_path / f"state-{wrap}.sqlite3"
+        service = paper_entry.PaperEntry(
+            database,
+            initial,
+            session(),
+            verify_reply=offline_reply,
+        )
+        plan = prepare(service, "STOCK")
+        assert service.approve(plan["id"], approval(plan), now=PREOPEN)
+        (submitted,) = service.submit(plan["id"], now=OPEN)
+        assert submitted["state"] == "active" and submitted["filled"] == 0
+        (write,) = initial_sdk.writes
+        initial.close()
+
+        restarted_sdk = ReceiptOpenD()
+        restarted_sdk.history = [
+            write
+            | {
+                "order_id": "paper-a",
+                "order_status": "FILLED_ALL",
+                "dealt_qty": 100,
+                "dealt_avg_price": "20",
+            }
+        ]
+        restarted_futu = FutuPaperBroker({"port": 11111}, sdk=restarted_sdk)
+        restarted = restarted_futu
+        if wrap:
+            restarted = paper_broker.CompositePaperBroker(
+                [paper_broker.futu_route(restarted)]
+            )
+        assert restarted.account_scope() == {}
+        resumed = paper_entry.PaperEntry(database, restarted, session())
+        now = OPEN + timedelta(seconds=1)
+
+        if wrap:
+            restarted_sdk.environment = "REAL"
+            (unverified,) = resumed.reconcile(plan["id"], now=now)
+            assert unverified["state"] == "active" and unverified["filled"] == 0
+            assert restarted_sdk.calls == []
+            restarted_sdk.environment = "SIMULATE"
+
+        (filled,) = resumed.reconcile(plan["id"], now=now)
+        assert (filled["state"], filled["filled"]) == ("filled", 100), wrap
+        assert restarted.account_scope() == plan["account_scope"]
+        assert restarted_sdk.calls[0][0] == "orders"
+        assert not restarted_sdk.writes
+        if wrap:
+            restarted_sdk.calls.clear()
+            (line,) = plan["lines"]
+            for changed in (
+                line | {"account": "removed"},
+                line | {"account_identity": "stale"},
+            ):
+                with pytest.raises(BrokerUnavailable):
+                    restarted.find_order(changed, submitted["attempt"], "paper-a", 100)
+            assert restarted_sdk.calls == [] and not restarted_sdk.writes
+        results.append(filled)
+        restarted.close()
+    assert results[0] == results[1]
+
+
+def test_futu_route_rejects_unconfigured_market_product_pairs(monkeypatch):
+    futu = stock_and_crypto_futu()
+    broker = paper_broker.CompositePaperBroker([paper_broker.futu_route(futu)])
+    scope = broker.account_scope()
+    broker.restore_scope(scope)
+    balances = broker.snapshot()
+    assert set(balances) == {"paper-us", "paper-futu-crypto"}
+    assert broker.planning_account("US", "stock", "USD", "US.STOCK", "1") == "paper-us"
+    calls = []
+
+    def unexpected(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    for method in (
+        "planning_account",
+        "planning_quote",
+        "place_market",
+        "restore_scope",
+    ):
+        monkeypatch.setattr(futu, method, unexpected)
+    for market, product in (("US", "crypto"), ("CRYPTO", "stock")):
+        with pytest.raises(BrokerUnavailable):
+            broker.planning_account(market, product, "USD", "US.STOCK", "1")
+        with pytest.raises(BrokerUnavailable):
+            broker.planning_quote("quote", market=market, product=product)
+        line = trading_line(
+            market=market,
+            product=product,
+            account_identity=scope["paper-us"]["identity"],
+        )
+        with pytest.raises(BrokerUnavailable):
+            broker.place_market(line, 1, "token")
+    broken_scope = {"paper-us": scope["paper-us"] | {"category": "crypto"}}
+    with pytest.raises(BrokerUnavailable):
+        broker.restore_scope(broken_scope)
+    assert calls == [] and not futu.sdk.writes
+
+    broken_snapshot = balances | {
+        "paper-us": balances["paper-us"] | {"products": ["stock", "crypto"]},
+    }
+    monkeypatch.setattr(futu, "snapshot", lambda: broken_snapshot)
+    with pytest.raises(BrokerUnavailable):
+        broker.snapshot()
+    broker.close()
