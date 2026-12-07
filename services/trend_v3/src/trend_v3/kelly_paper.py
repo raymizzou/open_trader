@@ -10,6 +10,7 @@ from .kelly_ledger import KellyLedger
 from .kelly_paper_receipts import DemoLedgerError, require_formal_ledger, sync_receipts
 from .kelly_paper_source import execution_snapshot, frozen_report, report_catalog
 from .paper_authority import read_json
+from .paper_evidence import quantity_decimal
 
 
 def execution_counts(snapshot):
@@ -21,13 +22,16 @@ def execution_counts(snapshot):
     return {
         "plans": len(snapshot.plans),
         "approved_lines": sum(
-            row["quantity"] > 0 for row in snapshot.approvals.values()
+            (quantity_decimal(row["quantity"]) or 0) > 0
+            for row in snapshot.approvals.values()
         ),
         "attempts": len(snapshot.attempts),
         "accepted": len(accepted),
-        "accepted_without_fills": sum(row["filled"] == 0 for row in accepted),
+        "accepted_without_fills": sum(
+            quantity_decimal(row["filled"]) == 0 for row in accepted
+        ),
         "attempts_reporting_fills": sum(
-            row["state"] != "unknown" and (row["filled"] or 0) > 0
+            row["state"] != "unknown" and (quantity_decimal(row["filled"]) or 0) > 0
             for row in snapshot.attempts
         ),
         "unknown_attempts": sum(row["state"] == "unknown" for row in snapshot.attempts),

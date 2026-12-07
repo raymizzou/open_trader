@@ -2,9 +2,17 @@
 
 import json
 from collections import defaultdict
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
-from .paper_evidence import decimal, instant, text
+from .paper_evidence import (
+    decimal,
+    format_quantity,
+    instant,
+    is_integer_step,
+    quantity_decimal,
+    step_size_for,
+    text,
+)
 
 ENTRY_FRACTION = Decimal("0.02")
 # Present unresolved orders before verified orders, then existing holdings.
@@ -71,7 +79,7 @@ class Portfolio:
             self.currency_gaps.add(name)
         elif value is not None and (value > 0 or (kind == "positions" and value == 0)):
             # A known zero valuation contributes no exposure but remains a holding.
-            self.gross[name] += value
+            self.gross[name] = decimal_sum((self.gross[name], value))
         elif kind == "orders" and text(token) and text(order):
             key = (name, order, code, token)
             if key in self.unpriced_orders:
@@ -84,38 +92,54 @@ class Portfolio:
             if kind == "orders" and item.get("state") == "active"
             else kind
         )
-        self.footprints[code].append((name, abs(amount), footprint))
+        self.footprints[code].append((name, amount.copy_abs(), footprint))
         if kind == "orders" and order:
             self.order_ids.add((name, order, code))
 
     def reserve(self, row, quantity, kind="reserved", *, debit=True):
         name, code = row["account"], row["code"]
+        quantity = quantity_decimal(quantity)
         if (
             name not in self.accounts
             or row["currency"] != self.accounts[name]["currency"]
             or self.accounts[name]["identity"] != row["account_identity"]
         ):
             raise PortfolioUnknown("portfolio_account_unverified")
-        value = unit_notional(row) * quantity
+        if quantity is None or quantity <= 0:
+            raise PortfolioUnknown("account_or_size_unverified")
+        value = decimal_product(unit_notional(row), quantity)
         if debit:
-            self.cash[name] -= value
-        self.gross[name] += value
+            self.cash[name] = decimal_difference(self.cash[name], value)
+        self.gross[name] = decimal_sum((self.gross[name], value))
         self.footprints[code].append((name, quantity, kind))
 
     def quantity(self, row, *, previous_fills=0, approved_quantity=None):
         name, code = row["account"], row["code"]
         account = self.accounts.get(name, {})
+        previous = quantity_decimal(previous_fills)
+        step = step_size_for(row)
+        approved = quantity_decimal(approved_quantity)
         if (
             row["market"] not in account.get("markets", [])
             or row["product"] not in account.get("products", [])
             or account.get("currency") != row["currency"]
             or row["account_identity"] != account.get("identity")
+            or previous is None
+            or previous < 0
+            or step is None
+            or (
+                approved_quantity is not None
+                and (
+                    approved is None or approved <= 0
+                    or not is_step_multiple(approved, step)
+                )
+            )
         ):
             return 0, "account_or_size_unverified"
         if name in self.currency_gaps:
             return 0, "portfolio_currency_unverified"
         holdings = self.footprints.get(code, [])
-        position_size = sum(
+        position_size = decimal_sum(
             amount for _, amount, kind in holdings if kind == "positions"
         )
         if (
@@ -123,8 +147,8 @@ class Portfolio:
                 alias != name or kind not in {"positions", "confirmed_fill"}
                 for alias, _, kind in holdings
             )
-            or position_size > previous_fills
-            or (holdings and previous_fills == 0)
+            or position_size > previous
+            or (holdings and previous == 0)
         ):
             kinds = {kind for _, _, kind in holdings}
             reason = next(
@@ -132,14 +156,17 @@ class Portfolio:
                 "instrument_busy",
             )
             return 0, reason
-        unit, lot = unit_notional(row), row["lot"]
+        unit = unit_notional(row)
         limits = (
-            self.net[name] * ENTRY_FRACTION - previous_fills * unit,
+            decimal_difference(
+                decimal_product(self.net[name], ENTRY_FRACTION),
+                decimal_product(previous, unit),
+            ),
             self.cash[name],
-            self.net[name] - self.gross[name],
+            decimal_difference(self.net[name], self.gross[name]),
         )
-        if approved_quantity is not None:
-            required = unit * approved_quantity
+        if approved is not None:
+            required = decimal_product(unit, approved)
             for limit, reason in zip(
                 limits,
                 (
@@ -152,13 +179,57 @@ class Portfolio:
                 if limit < required:
                     return 0, reason
         budget = min(limits)
-        if budget < unit * lot:
+        step_cost = decimal_product(unit, step)
+        if budget < step_cost:
             return 0, "account_or_size_unverified"
-        return min(int(budget // (unit * lot)) * lot, (2**53 // lot) * lot), None
+        steps = min(step_count(budget, step_cost), step_count(Decimal(2**53), step))
+        sized = decimal_product(Decimal(steps), step)
+        return (
+            int(sized) if is_integer_step(row) else Decimal(format_quantity(sized)),
+            None,
+        )
+
+
+def decimal_product(left, right):
+    with localcontext() as context:
+        context.prec = len(left.as_tuple().digits) + len(right.as_tuple().digits)
+        return left * right
+
+
+def decimal_sum(amounts):
+    values = [value for value in amounts if value != 0]
+    if not values:
+        return Decimal(0)
+    # Allocate room for all fractional digits and a carry across the terms.
+    places = min(value.as_tuple().exponent for value in values)
+    highest = max(value.adjusted() for value in values)
+    with localcontext() as context:
+        context.prec = highest - places + 1 + len(str(len(values)))
+        return sum(values, Decimal(0))
+
+
+def decimal_difference(left, right):
+    return decimal_sum((left, right.copy_negate()))
+
+
+def _step_ratio(amount, step):
+    numerator, denominator = amount.as_integer_ratio()
+    step_numerator, step_denominator = step.as_integer_ratio()
+    return numerator * step_denominator, denominator * step_numerator
+
+
+def step_count(amount, step):
+    numerator, denominator = _step_ratio(amount, step)
+    return numerator // denominator
+
+
+def is_step_multiple(amount, step):
+    numerator, denominator = _step_ratio(amount, step)
+    return numerator % denominator == 0
 
 
 def unit_notional(row):
-    return Decimal(row["reference_price"]) * Decimal(row["multiplier"])
+    return decimal_product(Decimal(row["reference_price"]), Decimal(row["multiplier"]))
 
 
 def existing_reservations(store, portfolio, now):
@@ -167,14 +238,25 @@ def existing_reservations(store, portfolio, now):
            FROM attempts
            JOIN plans ON plans.id = attempts.plan
            LEFT JOIN attempt_dispatches ON attempt_dispatches.token = attempts.token
-           WHERE attempts.state IN ('active', 'unknown') OR attempts.filled > 0"""
+           WHERE attempts.state IN ('active', 'unknown')
+           OR attempts.filled IS NOT NULL"""
     )
     for attempt in rows:
+        pending = attempt["state"] in {"active", "unknown"}
+        raw_filled = attempt["filled"]
+        filled = Decimal(0) if raw_filled is None else quantity_decimal(raw_filled)
+        quantity = quantity_decimal(attempt["quantity"])
+        if (
+            quantity is None or quantity <= 0
+            or filled is None or not 0 <= filled <= quantity
+        ):
+            raise PortfolioUnknown("portfolio_exposure_unverified")
+        if not pending and filled == 0:
+            continue
         plan = json.loads(attempt["body"])
         row = next(line for line in plan["lines"] if line["item"] == attempt["item"])
         if attempt["reference_price"] is not None:
             row["reference_price"] = attempt["reference_price"]
-        pending = attempt["state"] in {"active", "unknown"}
         positions = portfolio.footprints.get(row["code"], [])
         has_position = any(
             alias == row["account"] and kind == "positions"
@@ -185,27 +267,32 @@ def existing_reservations(store, portfolio, now):
             attempt["order_id"],
             row["code"],
         ) in portfolio.order_ids
-        filled = attempt["filled"] or 0
         key = (row["account"], attempt["order_id"], row["code"], attempt["token"])
         if row.get("action") == "exit-long":
             if key in portfolio.unpriced_orders:
                 currency, amount = portfolio.unpriced_orders.pop(key)
-                if currency != row["currency"] or not 0 < amount <= attempt["quantity"]:
+                if currency != row["currency"] or not 0 < amount <= quantity:
                     raise PortfolioUnknown("portfolio_exposure_unverified")
             if pending and not has_order:
                 portfolio.footprints[row["code"]].append((
-                    row["account"], attempt["quantity"] - filled, "orders",
+                    row["account"], decimal_difference(quantity, filled), "orders",
                 ))
             continue
         if key in portfolio.unpriced_orders:
             currency, amount = portfolio.unpriced_orders.pop(key)
-            if currency != row["currency"] or not 0 < amount <= attempt["quantity"]:
+            if currency != row["currency"] or not 0 < amount <= quantity:
                 raise PortfolioUnknown("portfolio_exposure_unverified")
             portfolio.reserve(row, amount, debit=False)
         if pending and not has_order:
-            portfolio.reserve(
-                row, attempt["quantity"] - (filled if has_position else 0), "orders",
+            remaining = (
+                decimal_difference(quantity, filled) if has_position else quantity
             )
+            if remaining:
+                portfolio.reserve(row, remaining, "orders")
+            else:
+                portfolio.footprints[row["code"]].append(
+                    (row["account"], remaining, "orders")
+                )
         elif filled and not has_position and now < instant(row["closes_at"]):
             portfolio.reserve(row, filled, "confirmed_fill", debit=False)
     if portfolio.unpriced_orders:

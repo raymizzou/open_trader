@@ -9,7 +9,13 @@ from hashlib import sha256
 from pathlib import Path
 
 from .paper_authority import latest_report, read_json, require_private_dir, strict_json
-from .paper_entry import PaperEntry, fingerprint, late_deadline, late_trade_date
+from .paper_entry import (
+    PaperEntry,
+    fingerprint,
+    late_deadline,
+    late_trade_date,
+    line_quantity,
+)
 from .paper_evidence import (
     board_seat_verified,
     board_verified,
@@ -19,10 +25,13 @@ from .paper_evidence import (
     instant,
     paper_report_projection,
     product_for,
+    quantity_decimal,
+    quantity_value,
     target,
     text,
 )
 from .paper_facts import verify_membership
+from .paper_risk import decimal_difference
 from .paper_store import DANGER_AUTHORIZATIONS, EXIT_RECEIPTS, SCHEMA
 
 _DISPATCH_SCHEMA = frozenset(
@@ -160,6 +169,13 @@ def execution_snapshot(path: Path, report: FrozenReport, *, root=None, tokens=()
         )
 
 
+def _execution_attempt(row):
+    return dict(row) | {
+        "quantity": quantity_value(row["quantity"]),
+        "filled": quantity_value(row["filled"]) if row["filled"] is not None else None,
+    }
+
+
 def report_execution(db, schemas, report):
     plans = {}
     for row in db.execute(
@@ -188,7 +204,7 @@ def report_execution(db, schemas, report):
     order_plans = {}
     for row in db.execute("SELECT * FROM attempts"):
         if row["plan"] in plans:
-            attempts.append(dict(row))
+            attempts.append(_execution_attempt(row))
         if row["order_id"]:
             if row["plan"] not in order_plans:
                 (body,) = db.execute(
@@ -201,12 +217,15 @@ def report_execution(db, schemas, report):
             key = (order_plans[row["plan"]][row["item"]], row["order_id"])
             orders.setdefault(key, []).append(row["token"])
     approvals = {
-        (row["plan"], row["item"]): dict(row)
+        (row["plan"], row["item"]): dict(row) | {
+            "quantity": quantity_value(row["quantity"]),
+        }
         for row in db.execute("SELECT * FROM approvals")
         if row["plan"] in plans
     }
     retries = {
-        row["token"]: dict(row) for row in db.execute("SELECT * FROM retries")
+        row["token"]: dict(row) | {"quantity": quantity_value(row["quantity"])}
+        for row in db.execute("SELECT * FROM retries")
     }
     replies = [
         (row["plan"], row["event_id"], strict_json(row["body"]))
@@ -295,7 +314,8 @@ def held_exit_attempts(db, schemas, root, opening, tokens):
                 or not at <= earliest < late_deadline(line, at)
                 or stored != expected[0] | {"authorized_at": at.isoformat()}
                 or row["number"] != 1
-                or row["quantity"] != line["quantity"]
+                or (quantity := quantity_decimal(row["quantity"])) is None
+                or quantity != quantity_decimal(line["quantity"])
                 or row["economic_key"] != PaperEntry.economic_key(line)
                 or row["token"] != "TV3" + fingerprint([row["economic_key"], 1])[:25]
                 or row["token"] in snapshot.dispatches
@@ -303,7 +323,7 @@ def held_exit_attempts(db, schemas, root, opening, tokens):
                 != [row["token"]]
             ):
                 raise ValueError("official danger authorization is unverified")
-            attempt, bound = dict(row), line
+            attempt, bound = _execution_attempt(row), line
             scope = plan["account_scope"][line["account"]]
         if (
             bound != line
@@ -326,9 +346,11 @@ def held_exit_attempts(db, schemas, root, opening, tokens):
                 if (
                     at is not None and at >= earliest and body["quantity"] == "0"
                     and body.get("attribution_verified") is True
-                    and watermarks.get(row["token"]) == line["quantity"]
+                    and quantity_decimal(watermarks.get(row["token"]))
+                    == quantity_decimal(line["quantity"])
                     and all(
-                        watermarks.get(token) == fill["quantity"]
+                        quantity_decimal(watermarks.get(token))
+                        == quantity_decimal(fill["quantity"])
                         for token, fill in line["origin"]["open_fills"].items()
                     )
                 ):
@@ -455,21 +477,31 @@ def authorized_attempt(token, snapshot):
         ]
         proof, lower, upper = snapshot.retries[previous["token"]], opens, closes
         earliest = instant(proof["at"])
+        previous_quantity = quantity_decimal(previous["quantity"])
+        previous_filled = quantity_decimal(previous["filled"])
         if (
             previous["state"] not in {"cancelled", "rejected"}
             or not previous["reconciled"]
             or instant(previous["reconciled"]) >= instant(proof["at"])
-            or previous["quantity"] - previous["filled"] != proof["quantity"]
+            or previous_quantity is None
+            or previous_filled is None
+            or decimal_difference(previous_quantity, previous_filled)
+            != quantity_decimal(proof["quantity"])
             or dispatch is not None
             and dispatch["mode"] != "retry"
         ):
             raise ValueError("retry proof does not match the earlier attempt")
     decision = "approve" if number == 1 else "retry"
     at = instant(proof["at"])
+    approved = quantity_decimal(proof["quantity"])
+    planned = quantity_decimal(line["quantity"])
     if not (
         at is not None
         and lower <= at < upper
-        and 0 < proof["quantity"] == attempt["quantity"] <= line["quantity"]
+        and approved is not None
+        and planned is not None
+        and 0 < approved <= planned
+        and approved == quantity_decimal(attempt["quantity"])
         and any(
             key == plan["id"]
             and event_id == reply.get("event_id")
@@ -487,7 +519,7 @@ def authorized_attempt(token, snapshot):
             and (dispatch is None or event_id == dispatch["event_id"])
             and any(
                 selected.get("item") == line["item"]
-                and selected.get("quantity") == proof["quantity"]
+                and line_quantity(line, selected.get("quantity")) == approved
                 and selected.get("open") == line["opens_at"]
                 and (number == 1 or selected.get("after_attempt") == previous["token"])
                 for selected in reply["items"]

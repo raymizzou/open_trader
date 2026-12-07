@@ -839,8 +839,9 @@ def paper_report_refs(db, tables):
             "SELECT attempts.token, item, state, filled, body, report_day "
             "FROM attempts LEFT JOIN plans ON plans.id=attempts.plan"
         ):
+            filled_qty = Decimal(str(filled)) if filled is not None else Decimal(0)
             check_close = state not in {"rejected", "cancelled"}
-            if not check_close and not (filled and unresolved):
+            if not check_close and not (filled_qty > 0 and unresolved):
                 continue
             plan = json.loads(body)
             matches = [line for line in plan["lines"] if line["item"] == item]
@@ -851,7 +852,7 @@ def paper_report_refs(db, tables):
                 yield from close_origin_refs(line)
                 if state != "filled":
                     yield day, plan["report_version"], "pending paper attempt"
-            if filled and unresolved:
+            if filled_qty > 0 and unresolved:
                 identity = sha256(json.dumps([
                     line[field] for field in (
                         "account_identity", "code", "market", "product", "currency",
@@ -859,7 +860,7 @@ def paper_report_refs(db, tables):
                     )
                 ], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
                 flat = unresolved.get(identity, {}).get("flat_attempts", {})
-                if identity in unresolved and filled > flat.get(token, 0):
+                if identity in unresolved and filled_qty > Decimal(str(flat.get(token, 0))):
                     resolved.add(identity)
                     yield day, plan["report_version"], "open paper position"
     if "danger_authorizations" in tables and db.execute(

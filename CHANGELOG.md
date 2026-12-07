@@ -4,6 +4,12 @@
 
 # Changelog
 
+## 2026-12-07 — Trend V3 执行内核兼容小数数量与多券商路由底座（#617）
+
+- 模拟盘执行内核（`paper_evidence.py`、`paper_risk.py`、`paper_entry.py`、`paper_store.py` 及相关读取方）支持精确 `Decimal` 数量与小数步长（`step_size`），覆盖 2% 预算向下取整、敞口预留、部分成交与重试核对，并消除浮点舍入漂移。股票、ETF 与期货路由仍保持既有整数 `lot` 强校验与计划指纹不变。
+- `paper_store.py` 中 `approvals.quantity`、`attempts.quantity`、`attempts.filled` 与 `retries.quantity` 统一升级为精确 `TEXT` 存储（不再兼容旧 `INTEGER` 表结构，需使用干净新库）；`kelly_paper_source.py`、`paper_store.py` 与 `host/release.py` 同步完成精确 `Decimal` 读写与整数还原适配，保持 `kelly_paper_receipts.py` 零回归。
+- 新增零第三方依赖多券商路由层 `paper_broker.py`（`CompositePaperBroker`、`BrokerRoute`、`futu_route`、`CompositeReceiptReader`）：按市场与品种分发全部模拟券商协议方法，强制所有子券商均为 `SIMULATE`、全局账户别名与 `identity` 唯一及快照路由边界隔离，并支持多券商与单券商 `restore_scope` 一致性核验及只读回执观测。本变更不含币安适配器，尚未接入线上或切换 Mini 发布。
+
 ## 2026-12-07 — Trend V3 新增币安模拟盘独立探针（#616）
 
 - 新增 `python -m trend_v3.binance_demo_probe`，用于核对币安模拟盘现货及 USD-M 合约。默认只读，查询行情、账户、成交和现货杠杆接口支持情况。`order-test` 调用模拟盘的订单测试接口。`roundtrip` 需要双重确认，验证空仓和未挂单状态后才开仓。平仓失败会报告剩余仓位并停止后续操作。探针仅连接币安模拟盘白名单地址，JSON 输出会遮盖凭据与签名。

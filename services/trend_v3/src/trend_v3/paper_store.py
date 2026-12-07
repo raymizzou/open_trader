@@ -11,7 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from .paper_authority import require_private_dir, strict_json
-from .paper_evidence import decimal, instant, text
+from .paper_evidence import decimal, instant, quantity_value, text
 
 EXIT_RECEIPTS = """CREATE TABLE IF NOT EXISTS exit_receipts (
     token TEXT NOT NULL REFERENCES attempts(token),
@@ -42,7 +42,7 @@ SCHEMA = (
     )""",
     """CREATE TABLE IF NOT EXISTS approvals (
         plan TEXT NOT NULL REFERENCES plans(id), item TEXT NOT NULL,
-        quantity INTEGER NOT NULL, at TEXT NOT NULL,
+        quantity TEXT NOT NULL, at TEXT NOT NULL,
         PRIMARY KEY (plan, item)
     )""",
     """CREATE TABLE IF NOT EXISTS decisions (
@@ -52,15 +52,15 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS attempts (
         token TEXT PRIMARY KEY, economic_key TEXT NOT NULL,
         plan TEXT NOT NULL REFERENCES plans(id),
-        item TEXT NOT NULL, quantity INTEGER NOT NULL, number INTEGER NOT NULL,
-        state TEXT NOT NULL, order_id TEXT, filled INTEGER, filled_notional TEXT,
+        item TEXT NOT NULL, quantity TEXT NOT NULL, number INTEGER NOT NULL,
+        state TEXT NOT NULL, order_id TEXT, filled TEXT, filled_notional TEXT,
         reason TEXT, reconciled TEXT,
         UNIQUE (economic_key, number)
     )""",
     """CREATE TABLE IF NOT EXISTS retries (
         token TEXT PRIMARY KEY REFERENCES attempts(token),
         event_id TEXT NOT NULL REFERENCES replies(event_id),
-        quantity INTEGER NOT NULL, at TEXT NOT NULL
+        quantity TEXT NOT NULL, at TEXT NOT NULL
     )""",
     """CREATE TABLE IF NOT EXISTS attempt_dispatches (
         token TEXT PRIMARY KEY REFERENCES attempts(token) ON DELETE CASCADE,
@@ -473,6 +473,9 @@ def save_exit_receipt(store, token, now):
         "SELECT state, order_id, quantity, filled, filled_notional, reason "
         "FROM attempts WHERE token=?", (token,)
     ).fetchone())
+    current["quantity"] = quantity_value(current["quantity"])
+    if current["filled"] is not None:
+        current["filled"] = quantity_value(current["filled"])
     if exit_receipt(store, token, now) != current:
         store.execute(
             "INSERT OR IGNORE INTO exit_receipts VALUES (?, ?, ?)",
