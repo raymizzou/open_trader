@@ -155,6 +155,27 @@ def _today_context_revision(revisions, as_of):
     return unreadable
 
 
+def _context_pointer(pointer, revisions, revision, as_of):
+    """Return the named edition and whether the present pointer is consistent."""
+    try:
+        selected = read_json(pointer)
+    except _UNVERIFIED:
+        return None, False
+    name = selected.get("revision")
+    if not isinstance(name, str) or not REVISION.fullmatch(name):
+        return None, False
+    pointed = next((path for path in revisions if path.name == name), None)
+    if pointed is None or selected.get("report_date") != pointer.parent.name:
+        return name, False
+    if pointed == revision:
+        return name, True
+    cutoff = instant(_context_info(pointed).get("cutoff"))
+    return name, (
+        (revision is None or int(name[1:]) > int(revision.name[1:]))
+        and cutoff is not None and cutoff > as_of
+    )
+
+
 def _context_commit(info):
     source = info.get("source")
     commit = source.get("commit") if isinstance(source, dict) else None
@@ -169,6 +190,11 @@ def _context_frozen(root, directory, info, as_of):
     report = frozen_report(root, directory.parent.name, directory.name, commit)
     if report.info != info:
         raise ValueError("report verification changed while reading context")
+    if (
+        instant(report.projection.get("cutoff")) != cutoff
+        or instant(report.selection.get("cutoff")) != cutoff
+    ):
+        raise ValueError("frozen report cutoffs disagree")
     return report
 
 
@@ -240,14 +266,14 @@ def read_context(root, report_day, as_of, *, home=None):
             cutoff=info.get("cutoff") if isinstance(info.get("cutoff"), str) else None,
             matches_pin=(commit == pin if commit and pin else None),
         )
+    pointer = directory / "latest-revision.json"
+    if os.path.lexists(pointer):
+        pointed, consistent = _context_pointer(pointer, revisions, revision, as_of)
+        if not consistent:
+            today.update(exists=True, revision=today["revision"] or pointed)
+            return context
+    if revision is not None:
         try:
-            pointer = directory / "latest-revision.json"
-            if revision == revisions[0] and os.path.lexists(pointer):
-                selected = read_json(pointer)
-                if (selected.get("report_date"), selected.get("revision")) != (
-                    report_day, revision.name,
-                ):
-                    raise ValueError("latest daily report pointer does not match")
             report = _context_frozen(root, revision, info, as_of)
             groups, _, complete, tampered = _current_board_groups(
                 report, revision, as_of,
@@ -1030,7 +1056,7 @@ def _same_legacy_file_replay(request, saved, origin, fingerprint):
     return _digest(candidate) == fingerprint
 
 
-def _existing(db, source_id, request, fingerprints, distinct, now, origin):
+def _source_replay(db, source_id, request, fingerprints, origin):
     row = db.execute(
         "SELECT e.body, COALESCE(r.fingerprint, e.fingerprint) fingerprint "
         "FROM events e LEFT JOIN source_replays r "
@@ -1045,6 +1071,9 @@ def _existing(db, source_id, request, fingerprints, distinct, now, origin):
         ):
             raise ValueError("original message already recorded with different facts")
         return saved
+
+
+def _content_replay(db, request, fingerprints, distinct, now):
     if distinct:
         return None
     exact = list(
@@ -1073,10 +1102,6 @@ def _existing(db, source_id, request, fingerprints, distinct, now, origin):
         result = possible[0]
     else:
         return None
-    db.execute(
-        "INSERT INTO source_replays VALUES (?, ?, ?)",
-        (source_id, result["event_id"], fingerprints[0]),
-    )
     return result
 
 
@@ -1234,7 +1259,14 @@ def _strict_labels(labels, context, *, settled=False):
         )
 
 
-def _record_item(db, body, source_id, origin, now, *, strict_context=None):
+def _check_strict_settlement(round_id, projected, totals, context):
+    if round_id not in projected:
+        raise ValueError("round is unavailable at the strict context cutoff")
+    if not totals[round_id] and RESULT_FACTS & projected[round_id].keys():
+        _strict_labels(projected[round_id], context, settled=True)
+
+
+def _record_item(db, body, source_id, origin, now, *, require_context=None):
     body = dict(body)
     action = body.get("action")
     if not isinstance(action, str):
@@ -1252,9 +1284,6 @@ def _record_item(db, body, source_id, origin, now, *, strict_context=None):
         _result(body)
     else:
         raise ValueError("unrecognized manual trade action")
-    if strict_context is not None:
-        labels = body["changes"] if action == "correct" else body
-        _strict_labels(labels, strict_context)
     distinct = body.pop("distinct_fill", False)
     fingerprint = _digest(body)
     previous_fingerprint = fingerprint
@@ -1269,13 +1298,26 @@ def _record_item(db, body, source_id, origin, now, *, strict_context=None):
             if action == "correct" else body | previous_labels
         )
         previous_fingerprint = _digest(previous_body)
-    result = _existing(
-        db, source_id, body, (fingerprint, previous_fingerprint), distinct, now, origin,
-    )
+    fingerprints = (fingerprint, previous_fingerprint)
+    result = _source_replay(db, source_id, body, fingerprints, origin)
     if result is not None:
         return _receipt(result)
-    rows = _rows(db)
+    context = require_context() if require_context is not None else None
+    if context is not None:
+        labels = body["changes"] if action == "correct" else body
+        _strict_labels(labels, context)
     report_day = now.astimezone(TAIPEI).date().isoformat()
+    result = _content_replay(db, body, fingerprints, distinct, now)
+    if result is not None:
+        if context is not None:
+            projected, _, totals = _project(_rows(db), report_day, now)
+            _check_strict_settlement(result["round_id"], projected, totals, context)
+        db.execute(
+            "INSERT INTO source_replays VALUES (?, ?, ?)",
+            (source_id, result["event_id"], fingerprint),
+        )
+        return _receipt(result)
+    rows = _rows(db)
     body["event_id"] = _digest(["event", source_id])
     body["origin"] = origin
     if explicit_future:
@@ -1328,13 +1370,11 @@ def _record_item(db, body, source_id, origin, now, *, strict_context=None):
     projected, _, totals = _project(
         rows + [body | {"recorded_at": recorded_at}], report_day, now,
     )
-    if action == "correct" or strict_context is not None:
-        rid = body["round_id"]
-        if not totals[rid] and RESULT_FACTS & projected[rid].keys():
-            if strict_context is not None:
-                _strict_labels(projected[rid], strict_context, settled=True)
-            if action == "correct":
-                _require_attribution(projected[rid])
+    rid = body["round_id"]
+    if context is not None:
+        _check_strict_settlement(rid, projected, totals, context)
+    if action == "correct" and not totals[rid] and RESULT_FACTS & projected[rid].keys():
+        _require_attribution(projected[rid])
     db.execute(
         "INSERT INTO events (event_id, source_id, fingerprint, recorded_at, body)"
         " VALUES (?, ?, ?, ?, ?)",
@@ -1365,7 +1405,7 @@ def _operator_event(db, operator_id):
     ).fetchone()
 
 
-def _record_batch(db, body, operator_id, origin, now, saved, *, strict_context=None):
+def _record_batch(db, body, operator_id, origin, now, saved, *, require_context=None):
     items = body.get("items")
     expected_fields = {"action", "items"}
     if saved is not None and (
@@ -1388,12 +1428,14 @@ def _record_batch(db, body, operator_id, origin, now, saved, *, strict_context=N
     if saved is None:
         if _operator_event(db, operator_id) is not None:
             raise ValueError("original message already recorded with different facts")
+        if require_context is not None:
+            require_context()
         db.execute("INSERT INTO batches VALUES (?, ?)", (operator_id, _digest(items)))
     return {
         "items": [
             _record_item(
                 db, item, _digest(["operator-item", operator_id, index]),
-                origin, now, strict_context=strict_context,
+                origin, now, require_context=require_context,
             )
             for index, item in enumerate(items)
         ],
@@ -1422,10 +1464,12 @@ def record(root, home, body, now, *, legacy=None, clock=None, strict_context=Fal
         "operator_source": reference,
         "operator_message": operator_id,
     }
-    with _database(root, write=True, create=True) as db:
-        now = clock() if clock else now
-        context = None
-        if strict_context:
+    context = None
+    context_at = None
+
+    def current_context():
+        nonlocal context, context_at
+        if context_at != now:
             report_day = now.astimezone(TAIPEI).date().isoformat()
             context = read_context(root, report_day, now, home=home)
             if not context["board_groups"]:
@@ -1438,19 +1482,30 @@ def record(root, home, body, now, *, legacy=None, clock=None, strict_context=Fal
                     "strict context requires a verified active_discipline; "
                     "run context to inspect"
                 )
+            context_at = now
+        return context
+
+    if strict_context and not os.path.lexists(root / JOURNAL):
+        current_context()
+    require_context = current_context if strict_context else None
+    with _database(root, write=True, create=True) as db:
+        now = clock() if clock else now
         saved = db.execute(
             "SELECT fingerprint FROM batches WHERE operator_id=?", (operator_id,),
         ).fetchone()
         if body.get("action") == "batch":
             return _record_batch(
-                db, body, operator_id, origin, now, saved, strict_context=context,
+                db, body, operator_id, origin, now, saved,
+                require_context=require_context,
             )
         if saved is not None:
             raise ValueError("original message already recorded with different facts")
         previous = _operator_event(db, operator_id)
         if previous is not None and previous["kind"] != origin["kind"]:
             raise ValueError("original message already recorded with different facts")
-        receipt = _record_item(db, body, source_id, origin, now, strict_context=context)
+        receipt = _record_item(
+            db, body, source_id, origin, now, require_context=require_context,
+        )
         if legacy:
             if previous is not None and previous["event_id"] != receipt["event_id"]:
                 raise ValueError(
@@ -1628,6 +1683,8 @@ def _public_facts(row):
 def read_snapshot(root, report_day, as_of, *, delivery=False):
     try:
         with _database(root) as db:
+            if delivery:
+                db.execute("BEGIN")
             rows = _visible(_rows(db), report_day, as_of)
             receipts = (
                 {

@@ -11,7 +11,6 @@ sys.path.insert(0, str(SERVICE_ROOT / "src"))
 from trend_v3.manual_trade import confirm_delivery  # noqa: E402
 from trend_v3.paper_authority import latest_report  # noqa: E402
 from trend_v3.paper_report import (  # noqa: E402
-    manual_snapshot,
     pending_until,
     refresh_report,
     verified_display,
@@ -43,22 +42,12 @@ def display_digest(root, day, revision, verification, body, *, release=None):
     source_digest(root, day, revision, verification, body, release=release)
 
 
-def refresh_display(root, day, at=None, *, release=None):
+def refresh_display(root, day, at=None, *, release=None, require_pending_manual=False):
     return refresh_report(
         root, day, PIN if release is None else release,
         at if at is not None else datetime.now(UTC),
         trusted_manual=True,
-    )
-
-
-def has_manual_snapshot(root, day, at=None):
-    snapshot = manual_snapshot(
-        root, day, at if at is not None else datetime.now(UTC), universal=True,
-    )
-    return (
-        isinstance(snapshot, dict)
-        and snapshot.get("state") == "verified"
-        and bool(snapshot.get("event_ids"))
+        require_pending_manual=require_pending_manual,
     )
 
 

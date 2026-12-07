@@ -2731,7 +2731,7 @@ def test_strict_record_requires_verified_context(tmp_path, context_missing):
             rooted(home), home, body, datetime.fromisoformat(D + "T09:30:00+08:00"),
             strict_context=True,
         )
-    assert status(home)["event_ids"] == []
+    assert status(home)["state"] == "missing"
 
 
 @pytest.mark.parametrize(("invalid", "field"), [
@@ -2869,3 +2869,120 @@ def test_context_verifies_prior_discipline_independently_of_board(tmp_path):
     assert prior["board_source_day"] == D
     assert prior["active_discipline"] == "v3.3"
     assert prior["discipline_source"] == "prior_report"
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("later", ["missing", "changed"])
+def test_strict_exact_retry_ignores_later_context(tmp_path, batch, later):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.3")
+    item = settled(outcome="win", discipline="v3.3")
+    body = operator(home, {"action": "batch", "items": [item]} if batch else item)
+    receipt = answer(cli(home, "record", "--strict-context", body=body,
+                         now=D + "T09:30:00+08:00"))
+    if later == "changed":
+        edition(home, NEXT, release="6" * 40, rule="v4")
+    else:
+        (rooted(home) / "reports").rename(home / "retained-reports")
+    at = NEXT + "T09:30:00+08:00"
+    assert answer(cli(home, "record", "--strict-context", body=body, now=at)) == receipt
+
+    changed = item | {"outcome": "loss"}
+    conflicting = body | ({"items": [changed]} if batch else changed)
+    result = cli(home, "record", "--strict-context", body=conflicting, now=at)
+    assert result.returncode == 1
+    assert "original message already recorded with different facts" in result.stderr
+    assert len(status(home, NEXT)["event_ids"]) == 1
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(("labels", "error"), [
+    ({"group": "OldGroup", "discipline": "v3.3"}, "verified board_groups"),
+    ({"group": GROUP, "discipline": "v1"}, "active_discipline"),
+    ({"group": GROUP, "discipline": "v3.3"}, None),
+])
+def test_strict_new_source_replay_checks_settled_round(tmp_path, batch, labels, error):
+    import sqlite3
+    from contextlib import closing
+
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.3")
+    at = D + "T09:30:00+08:00"
+    opening = record(home, trade(**labels), now=at)
+    record(home, trade(action="close_all"), now=at)
+    result = {
+        "action": "result", "round_id": opening["round_id"], "return_rate": "0.10",
+    }
+    receipt = record(home, result, now=at)
+    sibling = settled(outcome="win", discipline="v3.3")
+    body = operator(
+        home, {"action": "batch", "items": [sibling, result]} if batch else result,
+        message="重新报告虚构回合的收益率",
+    )
+    replay = cli(home, "record", "--strict-context", body=body, now=at)
+    if error is None:
+        response = answer(replay)
+        assert (response["items"][1] if batch else response) == receipt
+        (rooted(home) / "reports").rename(home / "retained-reports")
+        assert answer(cli(home, "record", "--strict-context", body=body,
+                          now=NEXT + "T09:30:00+08:00")) == response
+    else:
+        assert replay.returncode == 1 and error in replay.stderr
+        journal = rooted(home) / "manual-paper/trades.sqlite3"
+        with closing(sqlite3.connect(journal)) as db:
+            assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (3,)
+            assert db.execute("SELECT COUNT(*) FROM batches").fetchone() == (0,)
+            assert db.execute("SELECT COUNT(*) FROM source_replays").fetchone() == (0,)
+
+
+def test_strict_missing_context_leaves_new_journal_absent(tmp_path):
+    home = tmp_path / "home"
+    body = operator(home, settled(outcome="win"))
+    result = cli(
+        home, "record", "--strict-context", body=body, now=D + "T09:30:00+08:00",
+    )
+    assert result.returncode == 1 and "verified board_groups" in result.stderr
+    assert not (rooted(home) / "manual-paper/trades.sqlite3").exists()
+
+
+@pytest.mark.parametrize(
+    "shape", ["no-reader", "reader-only", "missing-latest", "future"],
+)
+def test_context_denies_dangling_latest_pointer(tmp_path, shape):
+    home = tmp_path / "home"
+    edition(home, D, rule="v3.1")
+    day_dir = rooted(home) / "reports/_evidence" / NEXT
+    day_dir.mkdir()
+    if shape == "reader-only":
+        (rooted(home) / "reports" / f"{NEXT}.html").write_text("Synthetic reader")
+    if shape in {"missing-latest", "future"}:
+        edition(home, NEXT, rule="v3.1")
+    if shape == "future":
+        future = datetime.fromisoformat(NEXT + "T10:00:00+08:00")
+        edition(home, NEXT, revision="v02", cutoff=future, rule="v3.1")
+    pointer_rev = {
+        "no-reader": "v01", "reader-only": "v01",
+        "missing-latest": "v02", "future": "v03",
+    }[shape]
+    private_json(day_dir / "latest-revision.json", {
+        "report_date": NEXT, "revision": pointer_rev,
+    })
+    ctx = answer(cli(home, "context", NEXT, now=NEXT + "T09:30:00+08:00"))
+    assert ctx["today_report"]["exists"] and not ctx["today_report"]["verified"]
+    if shape in {"no-reader", "reader-only"}:
+        assert ctx["today_report"]["revision"] == "v01"
+    assert ctx["board_groups"] == [] and ctx["active_discipline"] is None
+
+
+def test_context_rejects_inconsistent_frozen_cutoffs_today_and_prior(tmp_path):
+    home = tmp_path / "home"
+    path, _, info, _, _ = edition(home, D, rule="v3.3")
+    private_json(path.with_name("report-verification.json"), info | {
+        "cutoff": D + "T10:00:00+08:00",
+    })
+    today = answer(cli(home, "context", D, now=D + "T10:30:00+08:00"))
+    assert today["today_report"]["exists"] and not today["today_report"]["verified"]
+    assert today["board_groups"] == [] and today["active_discipline"] is None
+    prior = answer(cli(home, "context", NEXT, now=NEXT + "T10:30:00+08:00"))
+    assert not prior["today_report"]["exists"]
+    assert prior["board_groups"] == [] and prior["active_discipline"] is None

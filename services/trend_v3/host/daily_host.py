@@ -16,12 +16,7 @@ from zoneinfo import ZoneInfo
 
 from daily_handoff import check_handoff
 from daily_lifecycle import atomic_json
-from daily_paper import (
-    acknowledge_manual_display,
-    continuing,
-    has_manual_snapshot,
-    refresh_display,
-)
+from daily_paper import acknowledge_manual_display, continuing, refresh_display
 from daily_support import SyncDenied, retry_sync, sync_allowed
 from daily_sync import (
     PIN,
@@ -40,6 +35,7 @@ from daily_sync import (
     retain_legacy_receipt,
     save_history,
     target_matches,
+    valid_confirmation,
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -142,6 +138,26 @@ def original_confirmation(path, folder, entry, day, launch, stamp):
     return published
 
 
+def _preserved_confirmation(entry, staging, stamp):
+    if (
+        isinstance(staging, dict)
+        and staging.get("manual_refresh") is True
+        and staging.get("basename") == entry["basename"]
+        and "preserved_confirmation" in staging
+    ):
+        preserved = staging["preserved_confirmation"]
+    elif entry["status"] == "pending" and entry.get("manual_refreshed") is True:
+        preserved = entry.get("preserved_confirmation")
+    else:
+        return 0
+    if not valid_confirmation(preserved):
+        return 0
+    confirmed = entry.get("confirmed_at")
+    if valid_confirmation(confirmed):
+        preserved = min(preserved, confirmed)
+    return min(preserved, stamp)
+
+
 def record_corrupt_plan_block(home, root, day, launch, folder, entry, authorize, now):
     from trend_v3.paper_authority import latest_report as frozen_report
     from trend_v3.paper_authority import scheduled_launch
@@ -236,13 +252,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             )
             entry_launch = existing.get("launch", launch) if existing else launch
             is_current = expected_release == PIN and entry_launch == launch
-            allow_manual_refresh = (
-                manual_only
-                and not is_current
-                and existing is not None
-                and entry_launch == launch
-                and has_manual_snapshot(root, day, at)
-            )
+            allow_manual_refresh = False
             manifest = None
             corrupt_plan = False
             if is_current:
@@ -259,8 +269,16 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     corrupt_plan = True
                     # Only the independently verified reader can be published.
                     # The handoff records the corrupt plan without waking execution.
-            elif allow_manual_refresh:
-                manifest = refresh_display(root, day, at, release=expected_release)
+            elif manual_only and existing is not None and entry_launch == launch:
+                manifest = refresh_display(
+                    root, day, at, release=expected_release,
+                    require_pending_manual=True,
+                )
+                allow_manual_refresh = manifest is not None and (
+                    manifest.get("display_sha256") != existing["sha256"]
+                    or existing["status"] == "pending"
+                    or bool(history.get("staging"))
+                )
             try:
                 source, digest, revision = latest_report(
                     root, day, release=expected_release,
@@ -345,12 +363,23 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 with directory(state) as fd:
                     os.fsync(fd)
 
-            prior_stamp = 0
-            if allow_manual_refresh:
+            was_pending_manual = (
+                not is_current and entry["status"] == "pending"
+                and entry.get("manual_refreshed") is True
+            )
+            prior_stamp = saved_preserved = 0
+            if allow_manual_refresh or was_pending_manual:
                 stamp_check = time.time() if now is None else now
-                prior_stamp = original_confirmation(
-                    upload_path, folder, entry, day, entry_launch, stamp_check,
-                )
+                if allow_manual_refresh:
+                    prior_stamp = original_confirmation(
+                        upload_path, folder, entry, day, entry_launch, stamp_check,
+                    )
+                    if prior_stamp == 0:
+                        prior_stamp = _preserved_confirmation(
+                            entry, history.get("staging"), stamp_check,
+                        )
+                else:
+                    saved_preserved = _preserved_confirmation(entry, None, stamp_check)
             result = retry_sync(
                 VersionedCopy(
                     source,
@@ -365,6 +394,9 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     invalidate_receipt=invalidate_receipt,
                     allow_publish=can_publish,
                     manual_refresh=allow_manual_refresh,
+                    preserved_confirmation=(
+                        prior_stamp if allow_manual_refresh else None
+                    ),
                 ),
                 sleep=time.sleep,
             )
@@ -373,6 +405,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             stamp = time.time() if now is None else now
             if result["uploaded"]:
                 entry["status"] = "uploaded"
+                entry.pop("preserved_confirmation", None)
                 history["last_confirmed"] = entry["basename"]
                 if is_current:
                     entry["confirmed_at"] = stamp
@@ -388,6 +421,12 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                         upload_path, folder, entry, day, entry_launch, stamp,
                     )
                 )
+                if (
+                    not allow_manual_refresh
+                    and receipt_stamp == 0
+                    and was_pending_manual
+                ):
+                    receipt_stamp = min(saved_preserved, stamp)
                 entry["verified_at"] = result["verified_at"] = stamp
             save_history(home, history)
             result.update(

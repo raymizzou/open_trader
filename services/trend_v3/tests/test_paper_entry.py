@@ -11981,9 +11981,12 @@ def test_manual_delivery_keeps_superseded_launch_bytes(
     assert pending["delivery"] == {event: {"state": "pending"}}
 
 
-@pytest.mark.parametrize("interruption", ["upload_pending", "exchange_crash"])
+@pytest.mark.parametrize("foreign_receipt", [False, True])
+@pytest.mark.parametrize(
+    "interruption", ["upload_pending", "exchange_crash", "ordinary_retry"],
+)
 def test_manual_delivery_recovers_interrupted_same_launch_refresh(
-    manual_delivery_case, delivery_host, monkeypatch, interruption,
+    manual_delivery_case, delivery_host, monkeypatch, interruption, foreign_receipt,
 ):
     import multiprocessing
 
@@ -11992,6 +11995,10 @@ def test_manual_delivery_recovers_interrupted_same_launch_refresh(
     original = target.read_bytes()
     at = PREOPEN + timedelta(seconds=600)
     event = record_manual_delivery_round(case, at, "EXPERPUSDC")
+    if foreign_receipt:
+        private_input(
+            case.state, case.upload.name, case.first | {"path": str(case.home)},
+        )
     if interruption == "exchange_crash":
         sync = sys.modules["daily_sync"]
         exchange = sync.exchange_files
@@ -12026,9 +12033,16 @@ def test_manual_delivery_recovers_interrupted_same_launch_refresh(
     pending = manual_trade.read_snapshot(case.root, DAY, at, delivery=True)
     assert pending["delivery"] == {event: {"state": "pending"}}
     at += timedelta(seconds=1)
+    expected_stamp = 0 if foreign_receipt else PREOPEN.timestamp()
+    if interruption == "ordinary_retry":
+        ordinary = delivery_host.host_sync_once(
+            case.home, DAY, NATIVE_LAUNCH, at.timestamp(),
+        )
+        assert ordinary["uploaded"] and ordinary["timestamp"] == expected_stamp
+        at += timedelta(seconds=1)
     code, result = case.invoke(at)
     assert code == 0 and result["uploaded"]
-    assert result["timestamp"] <= PREOPEN.timestamp()
+    assert result["timestamp"] == expected_stamp
     assert set(case.boundary.cloud.iterdir()) == {target}
     ordinary = delivery_host.host_sync_once(
         case.home, DAY, NATIVE_LAUNCH, (at + timedelta(seconds=1)).timestamp(),
@@ -12038,3 +12052,113 @@ def test_manual_delivery_recovers_interrupted_same_launch_refresh(
     assert len(case.boundary.wakes) == 1
     confirmed = manual_trade.read_snapshot(case.root, DAY, at, delivery=True)
     assert confirmed["delivery"][event]["digest"] == sha256(pending_bytes).hexdigest()
+
+
+def test_manual_delivery_denies_journal_lost_at_display_lock(
+    manual_delivery_case, monkeypatch,
+):
+    import fcntl
+
+    case = manual_delivery_case
+    target = Path(case.first["path"])
+    original = target.read_bytes()
+    manifest = case.verification.with_name("paper-display.json")
+    original_manifest = manifest.read_bytes() if manifest.exists() else None
+    at = PREOPEN + timedelta(seconds=600)
+    record_manual_delivery_round(case, at, "EXPERPUSDC")
+    journal = case.root / manual_trade.JOURNAL
+    display_lock = case.verification.parent.parent.parent / ".paper-entry/display.lock"
+    flock = fcntl.flock
+    lock_seen = []
+
+    def remove_journal_at_display_lock(fd, op):
+        result = flock(fd, op)
+        descriptor = fd if isinstance(fd, int) else fd.fileno()
+        if display_lock.is_file() and os.path.samestat(
+            os.fstat(descriptor), display_lock.stat(),
+        ):
+            if journal.exists():
+                journal.rename(journal.with_suffix(".unavailable"))
+                lock_seen.append(True)
+        return result
+
+    monkeypatch.setattr(fcntl, "flock", remove_journal_at_display_lock)
+    code, result = case.invoke(at)
+    assert lock_seen == [True]
+    assert code == 2 and result["manual_delivery"] == "pending"
+    assert target.read_bytes() == case.reader.read_bytes() == original
+    assert (manifest.read_bytes() if manifest.exists() else None) == original_manifest
+
+
+def store_manual_delivery_case_holding(case, at, quantity):
+    path = case.root / "reports/_evidence/.paper-entry/state.sqlite3"
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    with paper_entry.transaction(path) as store:
+        store.execute(
+            "INSERT INTO position_history VALUES (?, ?, ?)",
+            ("fictional-holding", at.isoformat(), json.dumps({
+                "code": "US.EXHOLD", "market": "US", "product": "stock",
+                "currency": "USD", "quantity": quantity, "average_entry": "20",
+                "unrealized_pnl": "1", "attribution_verified": True,
+                "as_of": at.isoformat(),
+            })),
+        )
+
+
+def test_manual_delivery_confirmed_events_leave_existing_display_unchanged(
+    manual_delivery_case,
+):
+    case = manual_delivery_case
+    target = Path(case.first["path"])
+    at = PREOPEN + timedelta(seconds=600)
+    store_manual_delivery_case_holding(case, at - timedelta(seconds=1), "7")
+    event = record_manual_delivery_round(case, at, "EXPERPUSDC")
+    assert case.invoke(at)[0] == 0
+    snapshot = manual_trade.read_snapshot(case.root, DAY, at, delivery=True)
+    assert snapshot["delivery"][event]["state"] == "verified"
+    manifest = case.verification.with_name("paper-display.json")
+    before = {path: (path.stat().st_ino, path.read_bytes())
+              for path in (target, case.reader, manifest)}
+    at += timedelta(seconds=1)
+    store_manual_delivery_case_holding(case, at, "17")
+    code, result = case.invoke(at)
+    assert code == 0 and result["uploaded"]
+    for path, expected in before.items():
+        assert (path.stat().st_ino, path.read_bytes()) == expected, path.name
+
+
+def test_older_release_denies_pending_ordinary_exchange_after_manual_refresh(
+    manual_delivery_case, delivery_host, monkeypatch,
+):
+    case = manual_delivery_case
+    sync = sys.modules["daily_sync"]
+    paper = sys.modules["daily_paper"]
+    target = Path(case.first["path"])
+    at = PREOPEN + timedelta(seconds=600)
+    store_manual_delivery_case_holding(case, at - timedelta(seconds=1), "7")
+    record_manual_delivery_round(case, at, "EXPERPUSDC")
+    assert case.invoke(at)[0] == 0
+    manual_display = target.read_bytes()
+    history = case.state / f"{DAY}.deliveries.json"
+    assert json.loads(history.read_bytes())["entries"][0]["manual_refreshed"] is True
+
+    for module in (delivery_host, sync, paper):
+        monkeypatch.setattr(module, "PIN", RELEASE)
+    at += timedelta(seconds=1)
+    store_manual_delivery_case_holding(case, at, "17")
+    case.boundary.uploaded = False
+    pending = delivery_host.host_sync_once(
+        case.home, DAY, NATIVE_LAUNCH, at.timestamp(),
+    )
+    assert not pending["uploaded"]
+    assert target.read_bytes() != manual_display
+    assert json.loads(history.read_bytes())["entries"][0]["status"] == "pending"
+
+    for module in (delivery_host, sync, paper):
+        monkeypatch.setattr(module, "PIN", "9" * 40)
+    case.boundary.uploaded = True
+    at += timedelta(seconds=1)
+    with pytest.raises(sync.SyncDenied, match="interrupted older-release"):
+        delivery_host.host_sync_once(case.home, DAY, NATIVE_LAUNCH, at.timestamp())
+    entry = json.loads(history.read_bytes())["entries"][0]
+    assert "manual_refreshed" not in entry and "preserved_confirmation" not in entry
