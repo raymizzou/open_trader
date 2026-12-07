@@ -16,7 +16,12 @@ from zoneinfo import ZoneInfo
 
 from daily_handoff import check_handoff
 from daily_lifecycle import atomic_json
-from daily_paper import acknowledge_manual_display, continuing, refresh_display
+from daily_paper import (
+    acknowledge_manual_display,
+    continuing,
+    has_manual_snapshot,
+    refresh_display,
+)
 from daily_support import SyncDenied, retry_sync, sync_allowed
 from daily_sync import (
     PIN,
@@ -227,9 +232,17 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             existing = current_delivery(history, rev_name)
             expected_release = delivery_release(
                 folder, existing, active_release=PIN, active_launch=launch,
+                staging=history.get("staging"), allow_staged_manual=manual_only,
             )
             entry_launch = existing.get("launch", launch) if existing else launch
             is_current = expected_release == PIN and entry_launch == launch
+            allow_manual_refresh = (
+                manual_only
+                and not is_current
+                and existing is not None
+                and entry_launch == launch
+                and has_manual_snapshot(root, day, at)
+            )
             manifest = None
             corrupt_plan = False
             if is_current:
@@ -246,6 +259,8 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     corrupt_plan = True
                     # Only the independently verified reader can be published.
                     # The handoff records the corrupt plan without waking execution.
+            elif allow_manual_refresh:
+                manifest = refresh_display(root, day, at, release=expected_release)
             try:
                 source, digest, revision = latest_report(
                     root, day, release=expected_release,
@@ -274,7 +289,8 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 raise
             if revision != rev_name:
                 raise SyncDenied("report revision changed during verification")
-            if not is_current and digest != existing["sha256"]:
+            can_publish = is_current or allow_manual_refresh
+            if not can_publish and digest != existing["sha256"]:
                 raise SyncDenied("retained report delivery bytes changed")
 
             def authorize():
@@ -319,15 +335,22 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 }
             )
             entry = reserve_delivery(home, folder, history, binding)
+            upload_path = state / f"{day}.upload.json"
 
             def invalidate_receipt():
                 atomic_json(
-                    state / f"{day}.upload.json",
+                    upload_path,
                     dict(day=day, launch=launch, uploaded=False),
                 )
                 with directory(state) as fd:
                     os.fsync(fd)
 
+            prior_stamp = 0
+            if allow_manual_refresh:
+                stamp_check = time.time() if now is None else now
+                prior_stamp = original_confirmation(
+                    upload_path, folder, entry, day, entry_launch, stamp_check,
+                )
             result = retry_sync(
                 VersionedCopy(
                     source,
@@ -340,14 +363,14 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     history=history,
                     expected=digest,
                     invalidate_receipt=invalidate_receipt,
-                    allow_publish=is_current,
+                    allow_publish=can_publish,
+                    manual_refresh=allow_manual_refresh,
                 ),
                 sleep=time.sleep,
             )
             if not authorize() or not target_matches(folder, entry):
                 raise SyncDenied("report/share/destination changed after upload check")
             stamp = time.time() if now is None else now
-            upload_path = state / f"{day}.upload.json"
             if result["uploaded"]:
                 entry["status"] = "uploaded"
                 history["last_confirmed"] = entry["basename"]
@@ -359,8 +382,11 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 entry["timestamp"] = stamp
                 receipt_stamp = stamp
             else:
-                receipt_stamp = original_confirmation(
-                    upload_path, folder, entry, day, entry_launch, stamp,
+                receipt_stamp = (
+                    min(prior_stamp, stamp) if allow_manual_refresh
+                    else original_confirmation(
+                        upload_path, folder, entry, day, entry_launch, stamp,
+                    )
                 )
                 entry["verified_at"] = result["verified_at"] = stamp
             save_history(home, history)

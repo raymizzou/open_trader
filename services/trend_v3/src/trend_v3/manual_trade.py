@@ -1,6 +1,7 @@
 """Private, append-only journal of operator-reported simulated trades."""
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -14,11 +15,16 @@ from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 from pathlib import Path
 
+from .kelly_paper_source import frozen_report
+from .kelly_report import _UNVERIFIED, _current_board_groups, _held_exit_cohort
 from .paper_authority import (
     HEX_DIGEST,
+    HEX_SHA,
+    REVISION,
     SESSION_ID,
     operator_message_text,
     private_bytes,
+    read_json,
     session_records,
     strict_json,
 )
@@ -53,6 +59,252 @@ TRADE_FIELDS = INSTRUMENT_FIELDS | PRICES | ROUND_FACTS | {
 
 def home_root(home):
     return home / ".local/share/trend-animals"
+
+
+def _read_release_artifact(path, limit):
+    if path.resolve(strict=True) != path:
+        raise ValueError("release artifact must have a canonical path")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022
+            or info.st_nlink != 1
+            or info.st_size > limit
+        ):
+            raise ValueError("release artifact is not owner-controlled")
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("release artifact exceeds the supported size")
+    return raw.decode()
+
+
+def _installed_pin(home):
+    if home is None:
+        return None
+    try:
+        path = home / ".config/trend-animals/daily_release.py"
+        assignments = [
+            node.value
+            for node in ast.parse(_read_release_artifact(path, 65_536)).body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "PIN"
+                for target in node.targets
+            )
+        ]
+    except (OSError, RuntimeError, SyntaxError, ValueError):
+        return None
+    if len(assignments) == 1 and isinstance(assignments[0], ast.Constant):
+        value = assignments[0].value
+        if isinstance(value, str) and HEX_SHA.fullmatch(value):
+            return value
+    return None
+
+
+def _read_release_discipline(home, pin):
+    path = home / ".config/trend-animals/skill-releases" / pin / "纪律.md"
+    try:
+        for directory in (path.parent.parent, path.parent):
+            info = directory.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o022
+            ):
+                return None
+        raw = _read_release_artifact(path, 1_000_000)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    match = re.search(r"^# 趋势交易纪律 (v[0-9]+(?:\.[0-9]+)*)\b", raw, re.M)
+    return match[1] if match else None
+
+
+def _context_revisions(directory):
+    if not directory.is_dir():
+        return []
+    return sorted(
+        (path for path in directory.iterdir()
+         if REVISION.fullmatch(path.name) and path.is_dir()),
+        key=lambda path: (int(path.name[1:]), path.name),
+        reverse=True,
+    )
+
+
+def _context_info(directory):
+    try:
+        return read_json(directory / "report-verification.json")
+    except _UNVERIFIED:
+        return {}
+
+
+def _today_context_revision(revisions, as_of):
+    unreadable = (None, {})
+    for index, revision in enumerate(revisions):
+        info = _context_info(revision)
+        cutoff = instant(info.get("cutoff"))
+        if cutoff is None:
+            if index == 0:
+                return revision, info
+            if unreadable[0] is None:
+                unreadable = revision, info
+        elif cutoff <= as_of:
+            return revision, info
+    return unreadable
+
+
+def _context_commit(info):
+    source = info.get("source")
+    commit = source.get("commit") if isinstance(source, dict) else None
+    return commit if isinstance(commit, str) and HEX_SHA.fullmatch(commit) else None
+
+
+def _context_frozen(root, directory, info, as_of):
+    cutoff = instant(info.get("cutoff"))
+    commit = _context_commit(info)
+    if cutoff is None or cutoff > as_of or commit is None:
+        raise ValueError("report has no verified release or cutoff")
+    report = frozen_report(root, directory.parent.name, directory.name, commit)
+    if report.info != info:
+        raise ValueError("report verification changed while reading context")
+    return report
+
+
+def _context_discipline(report):
+    try:
+        return _held_exit_cohort(report)[1]
+    except _UNVERIFIED:
+        return None
+
+
+def _prior_context_reports(root, report_day, today_revision, as_of):
+    evidence = root / "reports/_evidence"
+    if not evidence.is_dir():
+        return
+    candidates = []
+    for directory in evidence.iterdir():
+        candidate_day = directory.name
+        if day(candidate_day) is None or candidate_day > report_day:
+            continue
+        for revision in _context_revisions(directory):
+            number = int(revision.name[1:])
+            if candidate_day == report_day and (
+                today_revision is None or number >= int(today_revision[1:])
+            ):
+                continue
+            info = _context_info(revision)
+            cutoff = instant(info.get("cutoff"))
+            if cutoff is not None and cutoff <= as_of:
+                candidates.append((cutoff, candidate_day, number, revision, info))
+    for _, _, _, revision, info in sorted(
+        candidates, key=lambda item: item[:3], reverse=True,
+    ):
+        try:
+            report = _context_frozen(root, revision, info, as_of)
+        except _UNVERIFIED:
+            continue
+        yield revision, report
+
+
+def read_context(root, report_day, as_of, *, home=None):
+    """Read the board and discipline available at the requested report cutoff."""
+    if day(report_day) is None or as_of is None:
+        raise ValueError("context requires a valid report day and cutoff")
+    if home is None and root.parts[-3:] == (".local", "share", "trend-animals"):
+        home = root.parents[2]
+    pin = _installed_pin(home)
+    context = {
+        "report_day": report_day,
+        "as_of": as_of.isoformat(),
+        "board_groups": [],
+        "board_source_day": None,
+        "board_revision": None,
+        "active_discipline": None,
+        "discipline_source": None,
+        "pin": pin,
+        "today_report": {
+            "exists": False, "verified": False, "revision": None, "release": None,
+            "cutoff": None, "discipline": None, "matches_pin": None,
+        },
+    }
+    directory = root / "reports/_evidence" / report_day
+    revisions = _context_revisions(directory)
+    today = context["today_report"]
+    revision, info = _today_context_revision(revisions, as_of)
+    if revision is not None:
+        commit = _context_commit(info)
+        today.update(
+            exists=True, revision=revision.name, release=commit,
+            cutoff=info.get("cutoff") if isinstance(info.get("cutoff"), str) else None,
+            matches_pin=(commit == pin if commit and pin else None),
+        )
+        try:
+            pointer = directory / "latest-revision.json"
+            if revision == revisions[0] and os.path.lexists(pointer):
+                selected = read_json(pointer)
+                if (selected.get("report_date"), selected.get("revision")) != (
+                    report_day, revision.name,
+                ):
+                    raise ValueError("latest daily report pointer does not match")
+            report = _context_frozen(root, revision, info, as_of)
+            groups, _, complete, tampered = _current_board_groups(
+                report, revision, as_of,
+            )
+        except _UNVERIFIED:
+            return context
+        discipline = _context_discipline(report)
+        today.update(verified=not tampered, discipline=discipline)
+        if tampered:
+            return context
+        if groups and complete:
+            context.update(
+                board_groups=list(groups), board_source_day=report_day,
+                board_revision=revision.name,
+            )
+        if discipline is not None:
+            context.update(
+                active_discipline=discipline, discipline_source="today_report",
+            )
+
+    cutoff_day = as_of.astimezone(TAIPEI).date().isoformat()
+    if not today["exists"] and pin and report_day >= cutoff_day:
+        discipline = _read_release_discipline(home, pin)
+        if discipline is not None:
+            context.update(
+                active_discipline=discipline, discipline_source="pinned_release",
+            )
+
+    needs_discipline = not today["exists"] and context["active_discipline"] is None
+    if needs_discipline or not context["board_groups"]:
+        for revision, report in _prior_context_reports(
+            root, report_day, today["revision"], as_of,
+        ):
+            if not context["board_groups"]:
+                try:
+                    groups, _, complete, tampered = _current_board_groups(
+                        report, revision, as_of,
+                    )
+                except _UNVERIFIED:
+                    pass
+                else:
+                    if groups and complete and not tampered:
+                        context.update(
+                            board_groups=list(groups),
+                            board_source_day=revision.parent.name,
+                            board_revision=revision.name,
+                        )
+            if needs_discipline:
+                discipline = _context_discipline(report)
+                if discipline is not None:
+                    context.update(
+                        active_discipline=discipline, discipline_source="prior_report",
+                    )
+                    needs_discipline = False
+            if context["board_groups"] and not needs_discipline:
+                break
+    return context
 
 
 def manual_host_evidence(root):
@@ -412,6 +664,10 @@ def _closed_round(body, now):
     if "quantity" in body:
         body["quantity"] = _quantity(body["quantity"])
     _instrument(body, settled=True)
+    _positive_round_amounts(body)
+
+
+def _positive_round_amounts(body):
     _numbers(body, ROUND_AMOUNTS)
     for key in ROUND_AMOUNTS & body.keys():
         if body[key] is None or Decimal(body[key]) <= 0:
@@ -833,6 +1089,7 @@ def _correction(body):
         or not isinstance(changes, dict)
         or not changes
         or set(changes) - (PRICES | ROUND_FACTS | SETTLEMENT_FIELDS | set(PNL_NAMES)
+                           | ROUND_AMOUNTS
                            | {"quantity", "overlap_pending", "currency"})
     ):
         raise ValueError("correction requires the original fill and supported changes")
@@ -842,6 +1099,7 @@ def _correction(body):
     if "overlap_pending" in changes and type(changes["overlap_pending"]) is not bool:
         raise ValueError("invalid overlap status")
     _numbers(changes, PRICES)
+    _positive_round_amounts(changes)
     _labels(changes)
     _normalize_result(changes)
 
@@ -962,7 +1220,21 @@ def _result_close(body, rounds, fills, totals):
     return close
 
 
-def _record_item(db, body, source_id, origin, now):
+def _strict_labels(labels, context, *, settled=False):
+    group, discipline = labels.get("group"), labels.get("discipline")
+    if (settled or group is not None) and group not in context["board_groups"]:
+        raise ValueError(
+            f"group {group!r} is not in verified board_groups: "
+            + ", ".join(context["board_groups"])
+        )
+    active = context["active_discipline"]
+    if (settled or discipline is not None) and discipline != active:
+        raise ValueError(
+            f"discipline {discipline!r} does not match active_discipline {active!r}"
+        )
+
+
+def _record_item(db, body, source_id, origin, now, *, strict_context=None):
     body = dict(body)
     action = body.get("action")
     if not isinstance(action, str):
@@ -980,6 +1252,9 @@ def _record_item(db, body, source_id, origin, now):
         _result(body)
     else:
         raise ValueError("unrecognized manual trade action")
+    if strict_context is not None:
+        labels = body["changes"] if action == "correct" else body
+        _strict_labels(labels, strict_context)
     distinct = body.pop("distinct_fill", False)
     fingerprint = _digest(body)
     previous_fingerprint = fingerprint
@@ -1053,10 +1328,13 @@ def _record_item(db, body, source_id, origin, now):
     projected, _, totals = _project(
         rows + [body | {"recorded_at": recorded_at}], report_day, now,
     )
-    if action == "correct":
+    if action == "correct" or strict_context is not None:
         rid = body["round_id"]
         if not totals[rid] and RESULT_FACTS & projected[rid].keys():
-            _require_attribution(projected[rid])
+            if strict_context is not None:
+                _strict_labels(projected[rid], strict_context, settled=True)
+            if action == "correct":
+                _require_attribution(projected[rid])
     db.execute(
         "INSERT INTO events (event_id, source_id, fingerprint, recorded_at, body)"
         " VALUES (?, ?, ?, ?, ?)",
@@ -1087,7 +1365,7 @@ def _operator_event(db, operator_id):
     ).fetchone()
 
 
-def _record_batch(db, body, operator_id, origin, now, saved):
+def _record_batch(db, body, operator_id, origin, now, saved, *, strict_context=None):
     items = body.get("items")
     expected_fields = {"action", "items"}
     if saved is not None and (
@@ -1113,14 +1391,16 @@ def _record_batch(db, body, operator_id, origin, now, saved):
         db.execute("INSERT INTO batches VALUES (?, ?)", (operator_id, _digest(items)))
     return {
         "items": [
-            _record_item(db, item, _digest(["operator-item", operator_id, index]),
-                         origin, now)
+            _record_item(
+                db, item, _digest(["operator-item", operator_id, index]),
+                origin, now, strict_context=strict_context,
+            )
             for index, item in enumerate(items)
         ],
     }
 
 
-def record(root, home, body, now, *, legacy=None, clock=None):
+def record(root, home, body, now, *, legacy=None, clock=None, strict_context=False):
     if not isinstance(body, dict):
         raise ValueError("manual trade input must be an object")
     _check_exact_numbers(body)
@@ -1144,17 +1424,33 @@ def record(root, home, body, now, *, legacy=None, clock=None):
     }
     with _database(root, write=True, create=True) as db:
         now = clock() if clock else now
+        context = None
+        if strict_context:
+            report_day = now.astimezone(TAIPEI).date().isoformat()
+            context = read_context(root, report_day, now, home=home)
+            if not context["board_groups"]:
+                raise ValueError(
+                    "strict context requires verified board_groups; "
+                    "run context to inspect"
+                )
+            if not context["active_discipline"]:
+                raise ValueError(
+                    "strict context requires a verified active_discipline; "
+                    "run context to inspect"
+                )
         saved = db.execute(
             "SELECT fingerprint FROM batches WHERE operator_id=?", (operator_id,),
         ).fetchone()
         if body.get("action") == "batch":
-            return _record_batch(db, body, operator_id, origin, now, saved)
+            return _record_batch(
+                db, body, operator_id, origin, now, saved, strict_context=context,
+            )
         if saved is not None:
             raise ValueError("original message already recorded with different facts")
         previous = _operator_event(db, operator_id)
         if previous is not None and previous["kind"] != origin["kind"]:
             raise ValueError("original message already recorded with different facts")
-        receipt = _record_item(db, body, source_id, origin, now)
+        receipt = _record_item(db, body, source_id, origin, now, strict_context=context)
         if legacy:
             if previous is not None and previous["event_id"] != receipt["event_id"]:
                 raise ValueError(
@@ -1417,12 +1713,16 @@ def confirm_delivery(root, event_ids, day, revision, digest, basename):
 def main(argv=None, *, clock=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("record")
+    record_command = commands.add_parser("record")
+    record_command.add_argument("--strict-context", action="store_true")
     legacy = commands.add_parser("import-legacy")
     legacy.add_argument("input", type=Path)
     status = commands.add_parser("status")
     status.add_argument("report_day")
     status.add_argument("--as-of")
+    context = commands.add_parser("context")
+    context.add_argument("report_day", nargs="?")
+    context.add_argument("--as-of")
     args = parser.parse_args(argv)
     home = Path.home()
     root = home_root(home)
@@ -1439,15 +1739,27 @@ def main(argv=None, *, clock=None):
                 raise ValueError("manual trade input exceeds the supported size")
             body = strict_json(raw, parse_float=_reject_fractional_number)
             result = (
-                record(root, home, body, now, clock=clock)
+                record(
+                    root, home, body, now, clock=clock,
+                    strict_context=args.strict_context,
+                )
                 if args.command == "record"
                 else import_legacy(root, home, args.input, body, now, clock=clock)
             )
         else:
             as_of = instant(args.as_of) if args.as_of else now
-            if day(args.report_day) is None or as_of is None or as_of > now:
-                raise ValueError("status requires a valid report day and past cutoff")
-            result = read_snapshot(root, args.report_day, as_of, delivery=True)
+            report_day = args.report_day
+            if args.command == "context" and report_day is None:
+                report_day = now.astimezone(TAIPEI).date().isoformat()
+            if day(report_day) is None or as_of is None or as_of > now:
+                raise ValueError(
+                    f"{args.command} requires a valid report day and past cutoff"
+                )
+            result = (
+                read_context(root, report_day, as_of, home=home)
+                if args.command == "context"
+                else read_snapshot(root, report_day, as_of, delivery=True)
+            )
     except (OSError, sqlite3.Error, TypeError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 1

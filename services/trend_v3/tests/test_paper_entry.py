@@ -1459,8 +1459,10 @@ def test_over_64mb_legitimate_transcript_passes_scope_window_and_tail_consumers(
             PIN=RELEASE, SERVICE_ROOT=service_root, SPACE_ID="official-space",
         ),
     )
+    host = service_root / "host"
+    monkeypatch.syspath_prepend(str(host))
     spec = importlib.util.spec_from_file_location(
-        "large_rollout_launcher", service_root / "host/run-daily.py",
+        "large_rollout_launcher", host / "run-daily.py",
     )
     launcher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(launcher)
@@ -11828,3 +11830,211 @@ def test_host_handoff_requires_matching_journal_display(
         paper_cli.verify_host_handoff(
             home, scope, info, notice["token"], fresh=True, execution=True,
         )
+
+
+@pytest.fixture
+def manual_delivery_case(tmp_path, monkeypatch, capsys, delivery_host):
+    home = tmp_path.resolve()
+    data, _ = report("EXSTK")
+    data["cutoff"] = PREOPEN.isoformat()
+    data["collection"]["parent_board"] = {
+        "state": "verified", "complete": True, "source": "synthetic board",
+        "data_date": DATA_DAY, "version": "v1", "row_count": 1,
+        "observed_at": PREOPEN.isoformat(),
+        "groups": [{"name": "Verified board group", "strength": 85}],
+    }
+    root, live, _ = daily_files(home, data)
+    revision = root / "reports/_evidence" / DAY / "v02"
+    reader = root / "reports" / f"{DAY}.html"
+    reader.write_text(reader.read_text().replace(
+        "</html>", '<section id="kelly"><h2>当前凯利胜率</h2>'
+        '<p class="positions-note">未接入</p></section></html>',
+    ))
+    verification = revision / "report-verification.json"
+    info = json.loads(verification.read_bytes())
+    info["report_sha256"] = sha256(reader.read_bytes()).hexdigest()
+    private_input(revision, verification.name, info)
+    selection = json.loads((revision / "selection-evidence.json").read_bytes())
+    selection.update(cutoff=PREOPEN.isoformat(), held_exit_kelly={
+        "schema": "trend-v3-held-exit-kelly/v1",
+        "discipline": {"release": RELEASE, "sha256": "a" * 64, "version": "v3.3"},
+    })
+    update_selection(revision, selection)
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
+    assert first["uploaded"] and len(boundary.wakes) == 1
+    state = home / ".config/trend-animals/daily-state"
+    upload = state / f"{DAY}.upload.json"
+
+    sync, paper = sys.modules["daily_sync"], sys.modules["daily_paper"]
+    for module in (delivery_host, sync, paper):
+        monkeypatch.setattr(module, "PIN", "9" * 40)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _: home))
+    installed = home / ".config/trend-animals/daily_host.py"
+    monkeypatch.setattr(delivery_host, "__file__", str(installed))
+    monkeypatch.setattr(sys, "argv", [str(installed), "--manual-delivery"])
+
+    def invoke(at):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, zone=None):
+                return at.astimezone(zone)
+
+        monkeypatch.setattr(delivery_host, "datetime", Clock)
+        code = delivery_host.main()
+        return code, json.loads(capsys.readouterr().out)
+
+    return SimpleNamespace(
+        home=home, root=root, boundary=boundary, first=first, state=state,
+        upload=upload, verification=verification, invoke=invoke, reader=reader,
+    )
+
+
+def record_manual_delivery_round(case, at, symbol):
+    text = f"登记虚构模拟成交 {symbol}"
+    tab_record(case.home, "user", text, at)
+    return manual_trade.record(case.root, case.home, {
+        "action": "closed_round", "environment": "SIMULATE", "trade_day": DAY,
+        "symbol": symbol, "group": "Verified board group", "discipline": "v3.3",
+        "pnl": "20", "currency": "USDC", "return_base": "100",
+        "source": {
+            "session": NATIVE_SESSION, "cwd": str(case.root), "at": at.isoformat(),
+            "text_sha256": sha256(text.encode()).hexdigest(),
+        },
+    }, at)["event_id"]
+
+
+@pytest.mark.parametrize("foreign_receipt", [False, True])
+def test_manual_delivery_refreshes_same_launch_after_pin_switch(
+    manual_delivery_case, delivery_host, monkeypatch, foreign_receipt,
+):
+    case = manual_delivery_case
+    target = Path(case.first["path"])
+    frozen = case.verification.read_bytes()
+    original = target.read_bytes()
+    original_notice = case.state / f"{DAY}.paper-handoff.json"
+    notice = original_notice.read_bytes()
+    at = PREOPEN + timedelta(seconds=600)
+    event = record_manual_delivery_round(case, at, "EXPERPUSDC")
+    before = delivery_host.host_sync_once(case.home, DAY, NATIVE_LAUNCH, at.timestamp())
+    assert before["uploaded"] and target.read_bytes() == original
+    if foreign_receipt:
+        private_input(case.state, case.upload.name, before | {"path": str(case.home)})
+    code, result = case.invoke(at)
+    assert code == 0 and result["uploaded"] and "manual_delivery" not in result
+    assert result["path"] == str(target)
+    html = target.read_text()
+    assert "EXPERPUSDC" in html and "kelly-table-v9" in html
+    assert '<table class="kelly-stats">' in html and "收益率 20.00%" in html
+    assert case.verification.read_bytes() == frozen
+    assert case.verification.with_name("reader-original.html").read_bytes() == original
+    assert (result["release"], result["source_sha256"], result["revision"]) == (
+        RELEASE, sha256(original).hexdigest(), "v02",
+    )
+    confirmed = manual_trade.read_snapshot(case.root, DAY, at, delivery=True)
+    assert confirmed["delivery"][event]["state"] == "verified"
+    digest = sha256(target.read_bytes()).hexdigest()
+    assert confirmed["delivery"][event]["digest"] == digest
+    prior_stamp = 0 if foreign_receipt else PREOPEN.timestamp()
+    assert json.loads(case.upload.read_bytes())["timestamp"] == prior_stamp
+    assert original_notice.read_bytes() == notice and len(case.boundary.wakes) == 1
+    info = json.loads(frozen)
+    scope = {"date": DAY, "launch": NATIVE_LAUNCH, "id": NATIVE_SESSION}
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: at)
+    with pytest.raises(ValueError, match="matching host planning notice"):
+        paper_cli.verify_host_handoff(
+            case.home, scope, info, json.loads(notice)["token"],
+            fresh=True, execution=True,
+        )
+
+    at += timedelta(seconds=1)
+    second = record_manual_delivery_round(case, at, "EXPERPUSDT")
+    code, again = case.invoke(at)
+    assert code == 0 and again["uploaded"] and again["timestamp"] == prior_stamp
+    updated = target.read_bytes()
+    assert updated != html.encode() and b"EXPERPUSDT" in updated
+    confirmed = manual_trade.read_snapshot(case.root, DAY, at, delivery=True)
+    assert confirmed["delivery"][second]["digest"] == sha256(updated).hexdigest()
+    assert case.invoke(at + timedelta(seconds=1))[0] == 0
+    assert target.read_bytes() == updated and len(case.boundary.wakes) == 1
+
+
+def test_manual_delivery_keeps_superseded_launch_bytes(
+    manual_delivery_case,
+):
+    case = manual_delivery_case
+    at = PREOPEN + timedelta(seconds=600)
+    event = record_manual_delivery_round(case, at, "EXPERPUSDC")
+    new_launch = "8" * 32
+    for ending in ("launch", "deliveries"):
+        path = case.state / f"{DAY}.{ending}.json"
+        value = json.loads(path.read_bytes()) | {"launch": new_launch}
+        if ending == "deliveries":
+            value["prior_launches"] = [NATIVE_LAUNCH]
+        private_input(case.state, path.name, value)
+    original = Path(case.first["path"]).read_bytes()
+    code, result = case.invoke(at)
+    assert code == 2 and result["uploaded"] and result["manual_delivery"] == "pending"
+    assert Path(result["path"]).read_bytes() == original == case.reader.read_bytes()
+    assert len(case.boundary.wakes) == 1
+    pending = manual_trade.read_snapshot(case.root, DAY, at, delivery=True)
+    assert pending["delivery"] == {event: {"state": "pending"}}
+
+
+@pytest.mark.parametrize("interruption", ["upload_pending", "exchange_crash"])
+def test_manual_delivery_recovers_interrupted_same_launch_refresh(
+    manual_delivery_case, delivery_host, monkeypatch, interruption,
+):
+    import multiprocessing
+
+    case = manual_delivery_case
+    target = Path(case.first["path"])
+    original = target.read_bytes()
+    at = PREOPEN + timedelta(seconds=600)
+    event = record_manual_delivery_round(case, at, "EXPERPUSDC")
+    if interruption == "exchange_crash":
+        sync = sys.modules["daily_sync"]
+        exchange = sync.exchange_files
+
+        def crash_after_exchange(*args):
+            exchange(*args)
+            os._exit(23)
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(sync, "exchange_files", crash_after_exchange)
+            process = multiprocessing.get_context("fork").Process(
+                target=delivery_host.host_sync_once,
+                args=(case.home, DAY, NATIVE_LAUNCH, at.timestamp()),
+                kwargs={"manual_only": True},
+            )
+            process.start()
+            try:
+                process.join(15)
+                assert process.exitcode == 23
+            finally:
+                if process.is_alive():
+                    process.terminate()
+                    process.join(5)
+    else:
+        case.boundary.uploaded = False
+        code, pending = case.invoke(at)
+        assert code == 2 and not pending["uploaded"]
+        case.boundary.uploaded = True
+
+    pending_bytes = target.read_bytes()
+    assert pending_bytes != original and b"EXPERPUSDC" in pending_bytes
+    pending = manual_trade.read_snapshot(case.root, DAY, at, delivery=True)
+    assert pending["delivery"] == {event: {"state": "pending"}}
+    at += timedelta(seconds=1)
+    code, result = case.invoke(at)
+    assert code == 0 and result["uploaded"]
+    assert result["timestamp"] <= PREOPEN.timestamp()
+    assert set(case.boundary.cloud.iterdir()) == {target}
+    ordinary = delivery_host.host_sync_once(
+        case.home, DAY, NATIVE_LAUNCH, (at + timedelta(seconds=1)).timestamp(),
+    )
+    assert ordinary["uploaded"] and target.read_bytes() == pending_bytes
+    assert not (case.state / f"{DAY}.stage").exists()
+    assert len(case.boundary.wakes) == 1
+    confirmed = manual_trade.read_snapshot(case.root, DAY, at, delivery=True)
+    assert confirmed["delivery"][event]["digest"] == sha256(pending_bytes).hexdigest()

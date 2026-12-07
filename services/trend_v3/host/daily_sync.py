@@ -225,9 +225,11 @@ def delivery_history(home, day, launch, identity):
         ):
             if not re.fullmatch("[0-9a-f]{" + str(length) + "}", entry.get(field, "")):
                 raise ValueError("invalid host delivery binding")
-        if not re.fullmatch(r"v[0-9]{2,}", entry.get("revision", "")) or entry.get(
-            "status"
-        ) not in ("reserved", "pending", "uploaded"):
+        if (
+            not re.fullmatch(r"v[0-9]{2,}", entry.get("revision", ""))
+            or entry.get("status") not in ("reserved", "pending", "uploaded")
+            or type(entry.get("manual_refreshed", False)) is not bool
+        ):
             raise ValueError("invalid host delivery state")
     return history
 
@@ -402,7 +404,10 @@ def current_delivery(history, revision):
     )
 
 
-def delivery_release(folder, entry, *, active_release, active_launch=None):
+def delivery_release(
+    folder, entry, *, active_release, active_launch=None, staging=None,
+    allow_staged_manual=False,
+):
     if entry is None:
         return active_release
     same_release = entry["release"] == active_release
@@ -411,7 +416,21 @@ def delivery_release(folder, entry, *, active_release, active_launch=None):
     )
     if same_release and same_launch:
         return active_release
-    if entry["status"] != "uploaded" or not target_matches(folder, entry):
+    status = entry["status"]
+    can_verify = status == "uploaded" or (
+        same_launch and status == "pending" and entry.get("manual_refreshed") is True
+    )
+    staged_manual = (
+        same_launch
+        and allow_staged_manual
+        and isinstance(staging, dict)
+        and staging.get("manual_refresh") is True
+        and staging.get("basename") == entry["basename"]
+        and "refresh_sha256" in staging
+        and status in ("uploaded", "pending")
+    )
+    # Staging only selects the release. Recovery still verifies both files.
+    if not (can_verify and target_matches(folder, entry)) and not staged_manual:
         raise SyncDenied(
             "interrupted older-release or superseded-launch delivery requires "
             "active-release revision or reconciliation"
@@ -485,6 +504,7 @@ class VersionedCopy:
         expected,
         invalidate_receipt,
         allow_publish=True,
+        manual_refresh=False,
     ):
         self.source, self.dest = source, folder / entry["basename"]
         self.authorize, self.uploaded = authorize, uploaded
@@ -493,6 +513,7 @@ class VersionedCopy:
         self.entry, self.remember = entry, remember
         self.stage, self.history = staging_path, history
         self.allow_publish = allow_publish
+        self.manual_refresh = manual_refresh
 
     def clear_stage(self, fd):
         """Remove only the recorded private inode; never scan the shared folder."""
@@ -577,6 +598,8 @@ class VersionedCopy:
                 status="pending",
                 holdings_refreshed=True,
             )
+            if intent.get("manual_refresh") is True:
+                prior["manual_refreshed"] = True
             try:
                 self.remember()
             except Exception:
@@ -584,8 +607,9 @@ class VersionedCopy:
                 # failed or its outcome is uncertain.
                 self.history["staging"] = intent
                 prior.update(old)
-                if "holdings_refreshed" not in old:
-                    prior.pop("holdings_refreshed")
+                for field in ("holdings_refreshed", "manual_refreshed"):
+                    if field not in old:
+                        prior.pop(field, None)
                 raise
             return
 
@@ -654,6 +678,8 @@ class VersionedCopy:
                 if refresh:
                     self.invalidate_receipt()
                     intent["refresh_sha256"] = self.expected
+                    if self.manual_refresh:
+                        intent["manual_refresh"] = True
                     self.remember()
                     self.check_source(fd, body)
                     if not target_matches_at(fd, self.dest.name, self.entry):

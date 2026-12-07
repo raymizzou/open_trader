@@ -4,6 +4,12 @@
 
 # Changelog
 
+## 2026-12-07 — Trend V3 手工录入上下文校验与当日旧版日报手工刷新（#625）
+
+- 新增只读 `context`，核对可用的已冻结金融资产母榜、纪律版本和当日报告发布来源。`record --strict-context` 校验新填和结算沿用的大类与纪律，批量中有一项不符即整批回滚。
+- 已结回合支持更正截图中的买卖总额和均价。录入 Skill 先读取上下文，一次确认待核字段，并说明用户确认 USDT 与 USDC 按 1:1 折算时如何保留实际收益基数。
+- Mini 盘中切换发布版后，`--manual-delivery` 可刷新同一 launch 已上传的当天日报展示。刷新保留冻结源和版次，不更新执行授权时点或唤醒交接。Mini 发布切换须另行批准后运行 `release.py switch <SHA> --apply --sync-host`。
+
 ## 2026-12-07 — Trend V3 宿主机微信只读探针、去重飞书提醒与无死锁恢复（#595）
 
 - 新增纯标准库宿主机模块 `services/trend_v3/host/daily_wechat_probe.py`（已同步纳入 `prepare.py` 与 `release.py` 打包、切换与回滚清单）：整点唤醒前以纯只读方式核验官方微信进程与「趋势动物Pro」窗口标题（零 `CGEvent` 注入、零窗口激活、零微信内部目录读取；无 Screen Recording 权限时对进程缺失与登录暂停照常生效，对微信已运行时的窗口标题核验诚实降级为 `probe_unavailable`）。
