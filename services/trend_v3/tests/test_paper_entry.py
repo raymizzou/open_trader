@@ -15,10 +15,17 @@ from pathlib import Path
 from textwrap import indent
 from threading import Event, current_thread
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from trend_v3 import paper_authority, paper_cli, paper_entry
+from trend_v3 import (
+    manual_trade,
+    paper_authority,
+    paper_cli,
+    paper_entry,
+    paper_held_window,
+)
 from trend_v3.paper_futu import BrokerUnavailable, FutuPaperBroker
 
 DAY = "2026-11-24"
@@ -1301,6 +1308,298 @@ def run_daily_plan(home, broker, now, live, monkeypatch, *, command=("plan",)):
         lambda config, **options: FutuPaperBroker(config, sdk=broker, **options),
     )
     return paper_cli.main(["--session", NATIVE_SESSION, *command])
+
+
+def scheduled_rollout(home):
+    return home / f".codex/sessions/rollout-{NATIVE_SESSION}.jsonl"
+
+
+def append_large_rollout(transcript):
+    with transcript.open("a", encoding="utf-8") as stream:
+        stream.write('{"type":"event_msg","payload":{"type":"task_started"}}\n')
+        for index in range(65):
+            payload = {
+                "type": "function_call_output",
+                "call_id": f"call-{index}",
+                "output": "private fixture screenshot data\n" * 32_000,
+            }
+            stream.write(
+                paper_entry.encode({"type": "response_item", "payload": payload}) + "\n"
+            )
+    assert transcript.stat().st_size > 64_000_000
+
+
+def held_rollout_window(home, live, start):
+    live["created_ms"] = int(start.timestamp() * 1000)
+    state = home / ".config/trend-animals/daily-state"
+    path = state / f"{DAY}.launch.json"
+    launch = json.loads(path.read_bytes()) | {
+        "created_ms": live["created_ms"], "session": NATIVE_SESSION,
+    }
+    private_input(state, path.name, launch)
+    window = {
+        "schema": "trend-v3-held-window/v1",
+        "report_date": DAY,
+        "source_revision": "v02",
+        "source_release": RELEASE,
+        "session": NATIVE_SESSION,
+        "launch": launch,
+    }
+    return private_input(state, "held-exit-window.json", window)
+
+
+def test_over_64mb_legitimate_transcript_passes_scope_window_and_tail_consumers(
+    tmp_path, monkeypatch, capsys,
+):
+    home = tmp_path.resolve()
+    data, _ = report("ABC")
+    root, live, _ = daily_reader(home, data)
+    taipei = ZoneInfo("Asia/Taipei")
+    start = datetime(2026, 11, 23, 16, tzinfo=taipei)
+    window = held_rollout_window(home, live, start)
+    sdk = PlanningOpenD()
+    assert run_daily_plan(home, sdk, PREOPEN, live, monkeypatch) == 0
+    initial_plan = json.loads(capsys.readouterr().out)
+
+    rollout = scheduled_rollout(home)
+    append_large_rollout(rollout)
+    shown_at = PREOPEN + timedelta(seconds=1)
+    approved_at = PREOPEN + timedelta(seconds=2)
+    trade_at = PREOPEN + timedelta(seconds=4)
+    now = PREOPEN + timedelta(seconds=5)
+    show_plan(home, initial_plan, shown_at)
+    tab_record(home, "user", "确认全部", approved_at)
+    holdings = {
+        "schema": "trend-v3-manual-holdings.v1",
+        "strategy": "trend-v3",
+        "environment": "SIMULATE",
+        "date": DAY,
+        "report_version": "v02",
+        "account": "manual-crypto",
+        "positions": [{
+            "code": "BTC", "market": "CRYPTO", "product": "crypto", "currency": "USD",
+            "quantity": "0.025", "average_entry": "64000", "unrealized_pnl": None,
+        }],
+    }
+    snapshot = private_input(root, "manual.json", holdings)
+    tab_record(
+        home, "user", "模拟持仓 " + paper_entry.encode(holdings),
+        PREOPEN + timedelta(seconds=3),
+    )
+    operator = "请手工记一笔已成交的模拟期货，CN EX2703 开多 1 手"
+    tab_record(home, "user", operator, trade_at)
+    with rollout.open("a", encoding="utf-8") as stream:
+        stream.write('{"type":"event_msg","payload":{"type":"task_complete"}}\n')
+
+    scope = paper_authority.scheduled_scope(home, root, DAY, NATIVE_SESSION)
+    assert scope == {
+        "owner": "official-tab", "id": NATIVE_SESSION, "date": DAY,
+        "kind": "scheduled", "launch": NATIVE_LAUNCH, "author": "scheduled_tab_user",
+    }
+    assert paper_held_window.verified_window(
+        json.loads(window.read_bytes()), DAY, "v02", RELEASE, current=True, root=root,
+    ) == start
+    assert paper_cli.main(["--session", NATIVE_SESSION, "plan"]) == 0
+    repeated_plan = json.loads(capsys.readouterr().out)
+    (line,) = repeated_plan["lines"]
+    assert (line["code"], line["quantity"], line["order_type"]) == (
+        "US.ABC", 100, "MARKET",
+    )
+    assert repeated_plan["execution"] == "awaiting_scheduled_tab_approval"
+    assert repeated_plan["id"] == initial_plan["id"]
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    service = paper_entry.PaperEntry(database, paper_cli.OfflineBroker(), scope)
+    plan, created = service.current_plan(repeated_plan["id"])
+    reply, holdings_reply, trade_reply = paper_authority.transcript_replies(
+        home, root, scope, plan, created, now,
+    )
+    assert holdings_reply is trade_reply is None
+    assert reply["decision"] == "approve"
+    assert reply["plan"] == initial_plan["id"]
+    assert (reply["owner"], reply["session"]) == ("official-tab", NATIVE_SESSION)
+    assert (reply["delivered_at"], reply["at"]) == (
+        shown_at.isoformat(), approved_at.isoformat(),
+    )
+    assert reply["items"] == [{
+        "item": line["item"], "quantity": 100, "open": OPEN.isoformat(),
+    }]
+
+    before = (list(sdk.calls), list(sdk.quote_calls))
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: now)
+    assert paper_cli.main(
+        ["--session", NATIVE_SESSION, "manual-holdings", str(snapshot)]
+    ) == 0
+    assert json.loads(capsys.readouterr().out) == {"recorded": True}
+    assert "0.025 BTC" in (root / "reports" / f"{DAY}.html").read_text()
+    assert (sdk.calls, sdk.quote_calls) == before
+    assert sdk.writes == []
+
+    receipt = manual_trade.record(root, home, {
+        "environment": "SIMULATE", "market": "CN", "contract": "EX2703",
+        "direction": "long", "unit": "手", "action": "open",
+        "trade_day": DAY, "quantity": 1,
+        "source": {
+            "session": NATIVE_SESSION, "cwd": str(root), "at": trade_at.isoformat(),
+            "text_sha256": sha256(operator.encode()).hexdigest(),
+        },
+    }, now)
+    (position,) = manual_trade.read_snapshot(root, DAY, now)["positions"]
+    assert (position["code"], position["quantity"], position["round_id"]) == (
+        "CN.EX2703", 1, receipt["round_id"],
+    )
+
+    service_root = Path(__file__).resolve().parents[1]
+    monkeypatch.setitem(
+        sys.modules, "daily_lifecycle",
+        SimpleNamespace(cleanup_old_tabs=None, record_launch=None),
+    )
+    monkeypatch.setitem(
+        sys.modules, "daily_release",
+        SimpleNamespace(
+            PIN=RELEASE, SERVICE_ROOT=service_root, SPACE_ID="official-space",
+        ),
+    )
+    spec = importlib.util.spec_from_file_location(
+        "large_rollout_launcher", service_root / "host/run-daily.py",
+    )
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    assert launcher.idle_transcript(
+        paper_authority.session_records(home, NATIVE_SESSION, root)
+    ) is True
+
+
+@pytest.mark.parametrize(("violation", "error_type", "message"), [
+    ("group-writable", PermissionError,
+     "paper input ownership, type or permissions do not match"),
+    ("writable-directory", PermissionError,
+     "native transcript directory is not owner-controlled"),
+    ("symlink", OSError, None),
+    ("hardlink", PermissionError,
+     "paper input ownership, type or permissions do not match"),
+    ("wrong-launch", ValueError,
+     "native scheduled tab or original launch prompt is unverified"),
+    ("bad-meta", ValueError,
+     "native scheduled tab or original launch prompt is unverified"),
+    ("duplicate", ValueError,
+     "native scheduled tab or original launch prompt is unverified"),
+])
+def test_over_64mb_transcript_still_rejects_security_and_launch_violations(
+    tmp_path, monkeypatch, violation, error_type, message,
+):
+    home = tmp_path.resolve()
+    data, _ = report("ABC")
+    root, live, _ = daily_files(home, data)
+    rollout = scheduled_rollout(home)
+    original = rollout.read_text().splitlines()
+    if violation == "bad-meta":
+        original[0] = '{"type":"session_meta","payload":[]}'
+    if violation == "wrong-launch":
+        original[-1] = original[-1].replace(NATIVE_LAUNCH, "9" * 32)
+    rollout.write_text("\n".join(original) + "\n")
+    append_large_rollout(rollout)
+    if violation == "group-writable":
+        rollout.chmod(0o664)
+    if violation == "writable-directory":
+        rollout.parent.chmod(0o775)
+    if violation == "symlink":
+        target = rollout.rename(home / "other.jsonl")
+        rollout.symlink_to(target)
+    if violation == "hardlink":
+        os.link(rollout, home / "other.jsonl")
+    if violation == "duplicate":
+        duplicate = rollout.with_name(f"second-{NATIVE_SESSION}.jsonl")
+        duplicate.write_text("\n".join(original) + "\n")
+        duplicate.chmod(0o600)
+
+    monkeypatch.setattr(paper_authority, "native_terminal", lambda *_: live)
+    with pytest.raises(error_type) as rejected:
+        paper_authority.scheduled_scope(home, root, DAY, NATIVE_SESSION)
+    assert type(rejected.value) is error_type
+    if message is not None:
+        assert str(rejected.value) == message
+    sdk = PlanningOpenD()
+    with pytest.raises(SystemExit) as exited:
+        run_daily_plan(home, sdk, PREOPEN, live, monkeypatch)
+    assert exited.value.code == 2
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
+
+
+@pytest.mark.parametrize("boundary", ["private", "transcript", "line", "growth"])
+def test_oversized_private_bytes_and_transcript_report_distinguishable_size_errors(
+    tmp_path, monkeypatch, capsys, boundary,
+):
+    home = tmp_path.resolve()
+    if boundary == "private":
+        path = home / "private-input"
+        path.write_bytes(b"x" * 129)
+        path.chmod(0o600)
+        with pytest.raises(ValueError) as rejected:
+            paper_authority.private_bytes(path, limit=128)
+        assert str(rejected.value) == "paper input exceeds the supported size"
+        return
+
+    data, _ = report("ABC")
+    root, live, _ = daily_files(home, data)
+    start = datetime(2026, 11, 23, 16, tzinfo=ZoneInfo("Asia/Taipei"))
+    window = held_rollout_window(home, live, start)
+    rollout = scheduled_rollout(home)
+    transcript_error = "native session transcript exceeds the supported size"
+    line_error = "native session transcript line exceeds the supported size"
+
+    if boundary == "growth":
+        monkeypatch.setattr(
+            paper_authority, "SESSION_TRANSCRIPT_MAX_BYTES", rollout.stat().st_size,
+        )
+        records = paper_authority.session_records(home, NATIVE_SESSION, root)
+        assert next(records)["payload"]["content"] == [
+            {"text": "# AGENTS.md instructions"}
+        ]
+        with rollout.open("ab") as stream:
+            stream.write(b'{"type":"event_msg","payload":{"type":"task_complete"}}\n')
+        with pytest.raises(ValueError) as rejected:
+            list(records)
+        assert str(rejected.value) == transcript_error
+        return
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(paper_authority, "native_terminal", lambda *_: live)
+    if boundary == "transcript":
+        with rollout.open("r+b") as stream:
+            stream.truncate(1_000_000_001)
+        with pytest.raises(ValueError) as rejected:
+            paper_held_window.verified_window(
+                json.loads(window.read_bytes()), DAY, "v02", RELEASE,
+                current=True, root=root,
+            )
+        assert str(rejected.value) == transcript_error
+        rollout.chmod(0o664)
+        with pytest.raises(PermissionError) as insecure:
+            paper_authority.scheduled_scope(home, root, DAY, NATIVE_SESSION)
+        assert str(insecure.value) == (
+            "paper input ownership, type or permissions do not match"
+        )
+        rollout.chmod(0o600)
+        expected = transcript_error
+    else:
+        oversized_line = b'{"output":"' + b"x" * 32_000_000 + b'"}\n'
+        with rollout.open("ab") as stream:
+            stream.write(oversized_line)
+        with pytest.raises(ValueError) as rejected:
+            list(paper_authority.session_records(home, NATIVE_SESSION, root))
+        assert str(rejected.value) == line_error
+        rollout.write_bytes(oversized_line)
+        expected = line_error
+
+    with pytest.raises(ValueError) as rejected:
+        paper_authority.scheduled_scope(home, root, DAY, NATIVE_SESSION)
+    assert str(rejected.value) == expected
+    sdk = PlanningOpenD()
+    with pytest.raises(SystemExit) as exited:
+        run_daily_plan(home, sdk, PREOPEN, live, monkeypatch)
+    assert exited.value.code == 2
+    assert capsys.readouterr().err == f"Paper planning stopped: {expected}.\n"
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
 
 
 def test_original_tab_direct_parent_plans_without_process_listing(
