@@ -19,6 +19,9 @@ from time import sleep as sleep_lock
 from time import sleep as sleep_open
 
 from .paper_authority import (
+    PAPER_INPUT_SIZE_ERROR,
+    TRANSCRIPT_LINE_SIZE_ERROR,
+    TRANSCRIPT_SIZE_ERROR,
     delivery_card,
     handoff_identity,
     latest_report,
@@ -285,6 +288,9 @@ def main(argv=None):
 
 
 PUBLIC_ERRORS = {
+    PAPER_INPUT_SIZE_ERROR,
+    TRANSCRIPT_SIZE_ERROR,
+    TRANSCRIPT_LINE_SIZE_ERROR,
     "original scheduled Codex session is unavailable",
     "original scheduled report date is unavailable",
     "report date must match the current scheduled report",

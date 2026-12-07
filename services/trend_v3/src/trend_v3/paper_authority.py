@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import subprocess
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 
@@ -28,6 +29,12 @@ PLAN_HEADER = re.compile(
 )
 NUMBERED_APPROVAL = re.compile(r"只?确认第([1-9][0-9]{0,2}(?:、[1-9][0-9]{0,2})*)项")
 CODE_FENCE = re.compile(r"( {0,3})(`{3,}|~{3,})(.*)")
+
+SESSION_TRANSCRIPT_MAX_BYTES = 1_000_000_000
+SESSION_TRANSCRIPT_MAX_LINE_BYTES = 32_000_000
+PAPER_INPUT_SIZE_ERROR = "paper input exceeds the supported size"
+TRANSCRIPT_SIZE_ERROR = "native session transcript exceeds the supported size"
+TRANSCRIPT_LINE_SIZE_ERROR = "native session transcript line exceeds the supported size"
 
 
 def strict_json(value, *, parse_float=None):
@@ -53,6 +60,21 @@ def private_bytes(path, *, limit=16_000_000, reopen_unlinked=False):
 
 
 def _owned_bytes(path, *, limit, transcript_root=None, reopen_unlinked=False):
+    with _open_owned(
+        path, limit=limit, transcript_root=transcript_root,
+        reopen_unlinked=reopen_unlinked, size_error=PAPER_INPUT_SIZE_ERROR,
+    ) as stream:
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(PAPER_INPUT_SIZE_ERROR)
+        return raw
+
+
+@contextmanager
+def _open_owned(
+    path, *, limit=None, transcript_root=None, reopen_unlinked=False,
+    size_error=PAPER_INPUT_SIZE_ERROR,
+):
     path = Path(path)
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("paper input path is not canonical")
@@ -62,24 +84,35 @@ def _owned_bytes(path, *, limit, transcript_root=None, reopen_unlinked=False):
         raise ValueError("native transcript is outside the Codex session directory")
     flags = os.O_RDONLY | os.O_NOFOLLOW
     parent_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    stream = None
     try:
-        for depth, part in enumerate(path.parts[1:-1], start=1):
-            new_fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent_fd)
-            os.close(parent_fd)
-            parent_fd = new_fd
-            if transcript_root is not None and depth >= len(transcript_root.parts) - 1:
-                directory = os.fstat(parent_fd)
-                if directory.st_uid != os.geteuid() or directory.st_mode & 0o022:
-                    raise PermissionError(
-                        "native transcript directory is not owner-controlled"
-                    )
-        for can_reopen in (reopen_unlinked, False):
-            fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent_fd)
-            with os.fdopen(fd, "rb") as stream:
+        try:
+            for depth, part in enumerate(path.parts[1:-1], start=1):
+                new_fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent_fd)
+                os.close(parent_fd)
+                parent_fd = new_fd
+                if (
+                    transcript_root is not None
+                    and depth >= len(transcript_root.parts) - 1
+                ):
+                    directory = os.fstat(parent_fd)
+                    if directory.st_uid != os.geteuid() or directory.st_mode & 0o022:
+                        raise PermissionError(
+                            "native transcript directory is not owner-controlled"
+                        )
+            for can_reopen in (reopen_unlinked, False):
+                fd = os.open(path.name, flags | os.O_NONBLOCK, dir_fd=parent_fd)
+                try:
+                    stream = os.fdopen(fd, "rb")
+                except BaseException:
+                    os.close(fd)
+                    raise
                 info = os.fstat(stream.fileno())
                 # An atomic display refresh can unlink the open inode. Discard
                 # it and apply every check to a fresh descriptor for the name.
                 if can_reopen and info.st_nlink == 0:
+                    stream.close()
+                    stream = None
                     continue
                 forbidden_mode = 0o077 if transcript_root is None else 0o022
                 if (
@@ -87,17 +120,19 @@ def _owned_bytes(path, *, limit, transcript_root=None, reopen_unlinked=False):
                     or info.st_uid != os.geteuid()
                     or info.st_nlink != 1
                     or info.st_mode & forbidden_mode
-                    or info.st_size > limit
                 ):
                     raise PermissionError(
                         "paper input ownership, type or permissions do not match"
                     )
-                raw = stream.read(limit + 1)
-                if len(raw) > limit:
-                    raise ValueError("paper input exceeds the supported size")
-                return raw
+                if limit is not None and info.st_size > limit:
+                    raise ValueError(size_error)
+                break
+        finally:
+            os.close(parent_fd)
+        yield stream
     finally:
-        os.close(parent_fd)
+        if stream is not None:
+            stream.close()
 
 
 def read_json(path):
@@ -151,21 +186,41 @@ def is_ancestor(pid):
     return False
 
 
+def _transcript_records(stream):
+    total_bytes = 0
+    while raw_line := stream.readline(SESSION_TRANSCRIPT_MAX_LINE_BYTES + 1):
+        if len(raw_line) > SESSION_TRANSCRIPT_MAX_LINE_BYTES:
+            raise ValueError(TRANSCRIPT_LINE_SIZE_ERROR)
+        total_bytes += len(raw_line)
+        if total_bytes > SESSION_TRANSCRIPT_MAX_BYTES:
+            raise ValueError(TRANSCRIPT_SIZE_ERROR)
+        if line := raw_line.rstrip(b"\r\n"):
+            yield strict_json(line)
+
+
 def session_records(home, session, root):
     codex_dir = home / ".codex"
     session_dir = codex_dir / "sessions"
     paths = list(session_dir.glob(f"**/*{session}.jsonl"))
     if len(paths) != 1:
         raise ValueError("native scheduled tab or original launch prompt is unverified")
-    raw = _owned_bytes(paths[0], limit=64_000_000, transcript_root=codex_dir)
-    records = (strict_json(line) for line in raw.splitlines() if line)
-    first = next(records, {})
-    if first.get("type") != "session_meta" or (
-        first.get("payload", {}).get("id"),
-        first.get("payload", {}).get("cwd"),
-    ) != (session, str(root)):
-        raise ValueError("native scheduled tab or original launch prompt is unverified")
-    yield from records
+    with _open_owned(
+        paths[0], limit=SESSION_TRANSCRIPT_MAX_BYTES, transcript_root=codex_dir,
+        size_error=TRANSCRIPT_SIZE_ERROR,
+    ) as stream:
+        records = _transcript_records(stream)
+        first = next(records, None)
+        if not (
+            isinstance(first, dict)
+            and first.get("type") == "session_meta"
+            and isinstance(first.get("payload"), dict)
+            and (first["payload"].get("id"), first["payload"].get("cwd"))
+            == (session, str(root))
+        ):
+            raise ValueError(
+                "native scheduled tab or original launch prompt is unverified"
+            )
+        yield from records
 
 
 def original_prompt(home, session, root, launch, report_day):
