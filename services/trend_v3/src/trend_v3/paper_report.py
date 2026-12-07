@@ -67,6 +67,7 @@ _KELLY_TABLE_VERSIONS = {
     DECOUPLED_PRESENTATION: 5, DECOUPLED_MANUAL_PRESENTATION: 5,
     UNIVERSAL_MANUAL_PRESENTATION: 6,
 }
+_COVERAGE_UNKNOWN = object()
 
 
 def normalize_field_sources(selection, report_day):
@@ -1248,19 +1249,30 @@ def _confirmed_manual_display(
         previous = read_json(manifest_path)
     except FileNotFoundError:
         previous = None
+    reader_bytes = private_bytes(reader)
+    reader_matches_manifest = True
     if previous is None:
-        if sha256(private_bytes(reader)).hexdigest() != info["report_sha256"]:
+        if sha256(reader_bytes).hexdigest() != info["report_sha256"]:
             raise ValueError("frozen reader does not match its verification")
         display_digest = info["report_sha256"]
     else:
-        if private_bytes(reader) != verified_display(root, info, manifest=previous):
+        expected_display = verified_display(root, info, manifest=previous)
+        reader_matches_manifest = reader_bytes == expected_display
+        # The manifest is replaced first. A crash can leave an authentic
+        # manifest alongside the frozen reader or the last host-bound display.
+        if not reader_matches_manifest and sha256(reader_bytes).hexdigest() not in (
+            info["report_sha256"], delivered_digest,
+        ):
             raise ValueError("existing manual display does not match its verification")
         display_digest = previous["display_sha256"]
     event_set = set(events)
     explicit_covered = (
         delivered_events is not None and event_set.issubset(delivered_events)
     )
-    if not explicit_covered:
+    if explicit_covered:
+        if not reader_matches_manifest:
+            raise ValueError("existing manual display does not match its verification")
+    else:
         all_delivered = all(
             delivery.get(event, {}).get("state") == "verified" for event in events
         )
@@ -1272,24 +1284,29 @@ def _confirmed_manual_display(
         previous_covers = previous_matches and event_set.issubset(
             previous.get("manual_events", ())
         )
-        if delivered_events is None:
-            # A legacy entry has unknown coverage unless its verified display
-            # matches the host digest and shows that an event is missing.
-            if previous_matches and not previous_covers:
-                return None
-        elif not previous_covers:
-            receipt_digest = (
-                info["report_sha256"]
-                if previous is None and delivered_digest is None
-                else delivered_digest
-            )
-            binding = (info["report_date"], info["revision"], receipt_digest)
-            fields = ("report_day", "revision", "digest")
-            if receipt_digest is None or not all(
-                tuple(delivery[event].get(key) for key in fields) == binding
-                for event in events
-            ):
-                return None
+        receipt_digest = (
+            info["report_sha256"]
+            if previous is None and delivered_digest is None
+            else delivered_digest
+        )
+        binding = (info["report_date"], info["revision"], receipt_digest)
+        fields = ("report_day", "revision", "digest")
+        receipts_cover = receipt_digest is not None and all(
+            tuple(delivery[event].get(key) for key in fields) == binding
+            for event in events
+        )
+        if not reader_matches_manifest:
+            if delivered_events is None:
+                return _COVERAGE_UNKNOWN
+            if receipts_cover:
+                raise ValueError(
+                    "existing manual display does not match its verification"
+                )
+            return None
+        if not (previous_covers or receipts_cover):
+            if delivered_events is None and not previous_matches:
+                return _COVERAGE_UNKNOWN
+            return None
     return {
         "revision": info["revision"],
         "display_sha256": display_digest,
@@ -1343,6 +1360,8 @@ def refresh_report(
                 delivered_digest=delivered_digest,
                 delivered_events=delivered_events,
             )
+            if confirmed is _COVERAGE_UNKNOWN:
+                return None
             if confirmed is not None:
                 return confirmed
         paper = stored_status(

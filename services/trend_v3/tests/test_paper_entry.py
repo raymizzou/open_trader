@@ -12625,6 +12625,8 @@ def test_manual_delivery_keeps_legacy_cloud_unless_missing_coverage_is_proven(
     code, result = case.invoke(at)
     if cloud_covers_event:
         assert code == 2 and target.read_bytes() == uploaded
+        entry = json.loads(history_path.read_bytes())["entries"][-1]
+        assert "manual_events" not in entry
     else:
         assert code == 0 and result["uploaded"]
         assert b"EXPERPUSDC" in target.read_bytes()
@@ -12654,3 +12656,150 @@ def test_ordinary_decline_preserves_genuine_manual_exchange_receipt(
     assert code == 0 and result["uploaded"]
     assert result["timestamp"] == PREOPEN.timestamp()
     assert after_decline == genuine
+
+
+def test_manual_delivery_leaves_legacy_edition_pending_without_coverage_proof(
+    manual_delivery_case, delivery_host, monkeypatch,
+):
+    case = manual_delivery_case
+    event, at, target, manifest = prepare_manual_delivery_next_edition(
+        case, delivery_host, monkeypatch, "missing",
+    )
+    original = target.read_bytes()
+    assert not manifest.exists() and b"EXPERPUSDC" not in original
+    history_path = case.state / f"{DAY}.deliveries.json"
+    history = json.loads(history_path.read_bytes())
+    del history["entries"][-1]["manual_events"]
+    private_input(case.state, history_path.name, history)
+
+    for retry_at in (at, at + timedelta(seconds=1)):
+        code, result = case.invoke(retry_at)
+        assert code == 2 and result["uploaded"]
+        assert result["manual_delivery"] == "pending"
+        assert target.read_bytes() == case.reader.read_bytes() == original
+        assert not manifest.exists()
+        entry = json.loads(history_path.read_bytes())["entries"][-1]
+        assert entry["revision"] == "v03" and "manual_events" not in entry
+        snapshot = manual_trade.read_snapshot(case.root, DAY, retry_at, delivery=True)
+        assert snapshot["delivery"][event]["revision"] == "v02"
+
+
+def test_manual_delivery_keeps_legacy_edition_with_verified_cloud_coverage(
+    manual_delivery_case, delivery_host, monkeypatch,
+):
+    case = manual_delivery_case
+    event, at, target, manifest = prepare_manual_delivery_next_edition(
+        case, delivery_host, monkeypatch, "automatic",
+    )
+    assert case.invoke(at)[0] == 0
+    uploaded = target.read_bytes()
+    evidence = manifest.read_bytes()
+    assert json.loads(evidence)["manual_events"] == [event]
+    history_path = case.state / f"{DAY}.deliveries.json"
+    history = json.loads(history_path.read_bytes())
+    del history["entries"][-1]["manual_events"]
+    private_input(case.state, history_path.name, history)
+
+    code, result = case.invoke(at + timedelta(seconds=1))
+    assert code == 0 and result["uploaded"]
+    assert target.read_bytes() == case.reader.read_bytes() == uploaded
+    assert manifest.read_bytes() == evidence
+
+
+@pytest.mark.parametrize("scenario", ["first_delivery", "earlier_edition"])
+@pytest.mark.parametrize("damage", ["none", "reader", "manifest"])
+def test_manual_delivery_recovers_interrupted_manifest_reader_pair(
+    manual_delivery_case, delivery_host, monkeypatch, scenario, damage,
+):
+    from trend_v3 import paper_report
+
+    case = manual_delivery_case
+    if scenario == "first_delivery":
+        at = PREOPEN + timedelta(seconds=600)
+        event = record_manual_delivery_round(case, at, "EXPERPUSDC")
+        target = Path(case.first["path"])
+        verification = case.verification
+        manifest = verification.with_name("paper-display.json")
+    else:
+        event, at, target, manifest = prepare_manual_delivery_next_edition(
+            case, delivery_host, monkeypatch, "automatic",
+        )
+        verification = manifest.with_name("report-verification.json")
+    prior_reader = target.read_bytes()
+    assert b"EXPERPUSDC" not in prior_reader
+    atomic_private = paper_report.atomic_private
+
+    def stop_after_manifest(path, raw):
+        atomic_private(path, raw)
+        if path == manifest:
+            os._exit(23)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(paper_report, "atomic_private", stop_after_manifest)
+        crash_manual_delivery_case(case, delivery_host, at)
+    info = json.loads(verification.read_bytes())
+    manifest_data = json.loads(manifest.read_bytes())
+    assert manifest_data["manual_events"] == [event]
+    assert manifest_data["display_sha256"] != sha256(prior_reader).hexdigest()
+    assert case.reader.read_bytes() == target.read_bytes() == prior_reader
+    if damage == "reader":
+        atomic_private(case.reader, b"synthetic tampered reader")
+    elif damage == "manifest":
+        private_input(manifest.parent, manifest.name, manifest_data | {
+            "display_sha256": "a" * 64,
+        })
+    interrupted_pair = case.reader.read_bytes(), manifest.read_bytes()
+
+    at += timedelta(seconds=1)
+    code, result = case.invoke(at)
+    if damage != "none":
+        assert code == 2 and target.read_bytes() == prior_reader
+        assert (case.reader.read_bytes(), manifest.read_bytes()) == interrupted_pair
+        return
+    assert code == 0 and result["uploaded"]
+    assert b"EXPERPUSDC" in target.read_bytes()
+    assert target.read_bytes() == case.reader.read_bytes()
+    assert target.read_bytes() == paper_report.verified_display(case.root, info)
+    snapshot = manual_trade.read_snapshot(case.root, DAY, at, delivery=True)
+    assert snapshot["delivery"][event]["state"] == "verified"
+    assert snapshot["delivery"][event]["revision"] == "v02"
+    history = json.loads((case.state / f"{DAY}.deliveries.json").read_bytes())
+    assert history["entries"][-1]["manual_events"] == [event]
+
+
+def test_manual_delivery_denies_incomplete_pair_when_cloud_already_covers_event(
+    manual_delivery_case, monkeypatch,
+):
+    from trend_v3 import paper_report
+
+    case = manual_delivery_case
+    target = Path(case.first["path"])
+    at = PREOPEN + timedelta(seconds=600)
+    store_manual_delivery_case_holding(case, at - timedelta(seconds=1), "7")
+    event = record_manual_delivery_round(case, at, "EXPERPUSDC")
+    assert case.invoke(at)[0] == 0
+    uploaded = target.read_bytes()
+    manifest = case.verification.with_name("paper-display.json")
+    at += timedelta(seconds=1)
+    store_manual_delivery_case_holding(case, at, "17")
+    atomic_private = paper_report.atomic_private
+
+    def stop_after_manifest(path, raw):
+        atomic_private(path, raw)
+        if path == manifest:
+            raise OSError("synthetic interruption after manifest")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(paper_report, "atomic_private", stop_after_manifest)
+        with pytest.raises(OSError, match="synthetic interruption"):
+            paper_report.refresh_report(case.root, DAY, RELEASE, at)
+    before = manifest.read_bytes()
+    manifest_data = json.loads(before)
+    assert manifest_data["manual_events"] == [event]
+    assert manifest_data["display_sha256"] != sha256(uploaded).hexdigest()
+    assert case.reader.read_bytes() == uploaded
+
+    code, _ = case.invoke(at + timedelta(seconds=1))
+    assert code == 2
+    assert target.read_bytes() == case.reader.read_bytes() == uploaded
+    assert manifest.read_bytes() == before
