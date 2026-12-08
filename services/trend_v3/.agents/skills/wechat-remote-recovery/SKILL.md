@@ -14,7 +14,7 @@ Use this skill to recover an exited or logged-out official `/Applications/WeChat
 - **macOS Accessibility permission**: Required by `CGPreflightPostEventAccess()` and `CGEvent.post(tap: .cghidEventTap)` in [open_trend_pro.swift](./scripts/open_trend_pro.swift).
 - **External `0600` configs only**: Never store credentials, personal identifiers, or user-specific paths in repository files. All private configs must be canonical, non-symlink, regular files owned by the current user with `0600` permissions:
   - `~/.config/trend-animals/wechat-alert.json` (overridable via `--config`), with `"type": "feishu_app"` and either inline keys (`app_id`, `app_secret`, `receive_id_type`, `receive_id`, optional `api_base`) or `"env_file"` pointing to a `0600` regular non-symlink `.env` file (`OPEN_TRADER_FEISHU_APP_ID`, `OPEN_TRADER_FEISHU_APP_SECRET`, `OPEN_TRADER_FEISHU_RECEIVE_ID_TYPE`, `OPEN_TRADER_FEISHU_RECEIVE_ID`, optional `OPEN_TRADER_FEISHU_API_BASE`).
-  - `~/.config/trend-animals/wechat-recovery.json` (overridable via `--recovery-config` or `--config`), optional external config for iCloud fallback (`icloud_dir`, optional `expected_owner`, optional `cloud_metadata_bin`) and click-coordinate overrides (`discover`, `mini_programs`, `pinned_trend_pro`, `recent_trend_pro`).
+  - `~/.config/trend-animals/wechat-recovery.json` (overridable via `--recovery-config` or `--config`), optional external config for the opt-in iCloud fallback (`icloud_dir`, required `expected_owner`, optional `cloud_metadata_bin`) and click-coordinate overrides (`discover`, `mini_programs`, `pinned_trend_pro`, `recent_trend_pro`).
 
 ## Hard-Stop Red Lines
 
@@ -53,7 +53,10 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
    ```
 
    - Uses `/usr/sbin/screencapture -x -o -l <wid>` into its built-in canonical `0600` non-symlink temporary PNG file and returns its path in JSON `output_path`.
-   - Runs macOS Vision `VNDetectBarcodesRequest` locally to confirm a genuine `https://login.weixin.qq.com/...` QR payload before any delivery (reporting redacted `qr_verified: true` and `qr_host`, never exposing the live login token URL). Never delivers a blurred spinner.
+   - Runs macOS Vision `VNDetectBarcodesRequest` and `VNRecognizeTextRequest` locally:
+     - Hard-stops immediately (`security_challenge`, zero restarts) if challenge text (`滑块`, `安全验证`, `短信`, `辅助验证`, `封禁`, `冻结`, etc.) is detected.
+     - Polls the confirmed `"微信"` login window up to the deadline for a verified `https://login.weixin.qq.com/...` (or `login.wechat.com` / `weixin.qq.com/x/...`) QR payload (reporting redacted `qr_verified: true` and `qr_host`, never exposing the live login token URL). Never delivers a blurred spinner.
+     - Allows bounded restarts only when routine login/spinner text (`为了你的账号安全，请重新登录`, `仅传输文件`, etc.) is positively identified; stops with zero restarts on missing, non-WeChat-titled, or unrecognized screens (`unknown_login_state`).
    - If the main window (`width >= 700, height >= 500`, ignoring any residual `280x380` login window) is already present, returns `already_logged_in` with zero restarts.
 
 2. **Deliver the verified QR privately**:
@@ -66,19 +69,24 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
 
      (where `"$qr_path"` is the `output_path` returned by `capture_wechat_qr.py capture --max-restarts 2`).
 
+     - Validates real PNG structure (`IHDR` through `IEND`) before calling HTTP transport or touching cleanup.
      - Uploads via `POST <api_base>/im/v1/images` (`multipart/form-data`, default timeout `20.0`s), sends optional `--caption` right above the image, and sends `msg_type="image"` via `POST <api_base>/im/v1/messages`.
      - Hard-blocks `chat_id` and rejects insecure (`!= 0600`) or symlinked configs/env files and non-HTTPS or credential-bearing `api_base` URLs.
      - If Feishu returns error `99991672`, reports redacted `missing_upload_scope` (the app lacks `im:resource:upload` permission) without leaking `app_id`, `app_secret`, `receive_id`, or `tenant_access_token`.
-     - Deletes `"$qr_path"` inside `finally` on both success and failure.
+     - Deletes `"$qr_path"` inside `finally` on both success and failure (surfacing `local_cleanup_ok: false` without resending if local removal fails after a confirmed send).
 
-   - **Optional explicit fallback (shared iCloud Drive folder)**:
+   - **Optional explicit fallback (1:1 owner-shared iCloud Drive folder)**:
+
+     > **Important**: If `deliver_qr.py feishu` fails (such as `missing_upload_scope`), its `finally` cleanup has already removed `"$qr_path"`. Before switching to the opt-in iCloud fallback, run `capture_wechat_qr.py capture` again to recapture a fresh QR and pass its new `output_path`.
 
      ```sh
-     python3 ./scripts/deliver_qr.py icloud --qr "$qr_path" --recovery-config ~/.config/trend-animals/wechat-recovery.json
+     python3 ./scripts/capture_wechat_qr.py capture --max-restarts 2
+     python3 ./scripts/deliver_qr.py icloud --qr "$fresh_qr_path" --recovery-config ~/.config/trend-animals/wechat-recovery.json
      ```
 
-     - Accepts `icloud_dir` (plus optional `expected_owner` and `cloud_metadata_bin`) only from the external `0600` recovery config or explicit CLI flags (`--icloud-dir`, `--expected-owner`, `--cloud-metadata`).
-     - Verifies `shared: true` and `expected_owner` via `cloud-metadata`, removes stale `wechat-login-qr-*.png` files first, writes a timestamped `wechat-login-qr-YYYYMMDD-HHMMSS.png` to avoid iOS Files caching, polls until `uploaded: true`, and NEVER touches `YYYY-MM-DD*.html` daily report files.
+     - This fallback requires `expected_owner` and is strictly for a temporary 1:1 owner-shared folder while Feishu `im:resource:upload` is pending.
+     - Accepts `icloud_dir` and required `expected_owner` (plus optional `cloud_metadata_bin`) only from the external `0600` recovery config or explicit CLI flags (`--icloud-dir`, `--expected-owner`, `--cloud-metadata`).
+     - Binds an open directory descriptor (`dir_fd`) across metadata verification, stale `wechat-login-qr-*.png` cleanup, timestamped atomic `wechat-login-qr-YYYYMMDD-HHMMSS.png` creation, and `uploaded: true` polling (verifying `shared: true` and `expected_owner` match while NEVER touching `YYYY-MM-DD*.html` daily report files).
      - Always run cleanup immediately after scan or timeout:
 
        ```sh
@@ -111,7 +119,7 @@ If a QR scan is required and the operator only has a single phone with no second
    ```
 
    - Bypasses WeChat 4.x main-window anti-screenshot (`NSWindow.sharingType = .none`) and broken Qt Accessibility (`AXError.notImplemented` / `frame: null`) using bounded `CGEvent.post(tap: .cghidEventTap)` clicks.
-   - Verifies `CGPreflightPostEventAccess()`, exact on-screen WeChat main window (`width >= 700, height >= 500`), `com.tencent.xinWeChat` frontmost focus before every click, and relative coordinate bounds (`0 <= x < width`, `0 <= y < height`, finite).
+   - Verifies `CGPreflightPostEventAccess()`, exact on-screen WeChat main window (`width >= 700, height >= 500`), `com.tencent.xinWeChat` frontmost focus before every click, topmost unoccluded window ownership at the exact click point (`topmostWindowAt`), and relative coordinate bounds (`0 <= x < width`, `0 <= y < height`, finite).
    - Default click sequence: `discover` `(29, 250)` -> `mini_programs` `(155, 260)` -> `pinned_trend_pro` `(350, 355)` -> fallback `recent_trend_pro` `(350, 218)` if `"趋势动物Pro"` is not yet open. Coordinates are overridable via external `0600` JSON config or CLI flags (`--discover`, `--mini-programs`, `--pinned`, `--recent`).
 
 2. Once 「趋势动物Pro」 is `window_visible`, verify readability via single-window capture or hand off to the existing `daily_wechat_probe.py` probe and `trend-animals-visual` / `hourly_visual.py recover` flow.

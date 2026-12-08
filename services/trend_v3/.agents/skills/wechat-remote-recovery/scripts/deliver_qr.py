@@ -11,10 +11,9 @@ import secrets
 import ssl
 import stat
 import subprocess
-import tempfile
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -60,6 +59,8 @@ class DeliveryResult:
     message_id: str | None = None
     remote_path: str | None = None
     reason: str | None = None
+    local_cleanup_ok: bool = True
+    cleanup_error: str | None = None
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -199,6 +200,37 @@ def load_feishu_config(config_path: Path | str) -> FeishuConfig:
     )
 
 
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_IHDR_PREFIX = b"\x00\x00\x00\rIHDR"
+PNG_IEND_CHUNK = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+
+
+def _validate_png_bytes(data: bytes) -> None:
+    if (
+        len(data) < 33
+        or data[:8] != PNG_SIGNATURE
+        or data[8:16] != PNG_IHDR_PREFIX
+    ):
+        raise ValueError("qr_path is not a valid PNG image")
+    pos = 8
+    while pos + 12 <= len(data):
+        length = int.from_bytes(data[pos : pos + 4], "big")
+        chunk_type = data[pos + 4 : pos + 8]
+        next_pos = pos + 12 + length
+        if next_pos > len(data):
+            raise ValueError("qr_path is not a valid PNG image")
+        if chunk_type == b"IEND":
+            if (
+                length != 0
+                or data[pos:next_pos] != PNG_IEND_CHUNK
+                or next_pos != len(data)
+            ):
+                raise ValueError("qr_path is not a valid PNG image")
+            return
+        pos = next_pos
+    raise ValueError("qr_path is not a valid PNG image")
+
+
 def _read_qr_image_bytes(qr_path: Path) -> bytes:
     if ".." in qr_path.parts:
         raise ValueError("path traversal '..' is forbidden in qr_path")
@@ -212,6 +244,7 @@ def _read_qr_image_bytes(qr_path: Path) -> bytes:
         data = stream.read(QR_IMAGE_LIMIT + 1)
     if len(data) > QR_IMAGE_LIMIT or not data:
         raise ValueError("invalid QR image size")
+    _validate_png_bytes(data)
     return data
 
 
@@ -274,14 +307,16 @@ def _safe_error_reason(error: Exception) -> str:
     return "delivery error"
 
 
-def _cleanup_local_qr(path: Path, *, delete_after: bool) -> None:
+def _cleanup_local_qr(path: Path, *, delete_after: bool) -> tuple[bool, str | None]:
     if not delete_after:
-        return
+        return True, None
     try:
-        if not path.is_symlink():
-            path.unlink(missing_ok=True)
+        if path.is_symlink():
+            return False, "local QR cleanup skipped: symlink"
+        path.unlink(missing_ok=True)
+        return True, None
     except OSError:
-        pass
+        return False, "local QR cleanup failed"
 
 
 def _send_feishu_message(
@@ -337,6 +372,7 @@ def deliver_feishu(
         _cleanup_local_qr(path, delete_after=delete_after)
         raise
 
+    result: DeliveryResult | None = None
     try:
         token_raw = transport(
             f"{cfg.api_base}/auth/v3/tenant_access_token/internal",
@@ -349,101 +385,122 @@ def deliver_feishu(
         )
         token_json = json.loads(token_raw.decode("utf-8"))
         if token_json.get("code") not in (0, "0"):
-            return DeliveryResult(
+            result = DeliveryResult(
                 status="failed",
                 channel="feishu",
                 reason="token request rejected",
             )
-        token = token_json.get("tenant_access_token")
-        if not isinstance(token, str) or not token:
-            return DeliveryResult(
-                status="failed",
-                channel="feishu",
-                reason="missing tenant token",
-            )
-
-        mp_body, mp_content_type = _encode_multipart_image(png_bytes)
-        upload_raw = transport(
-            f"{cfg.api_base}/im/v1/images",
-            mp_body,
-            {
-                "Authorization": f"Bearer {token}",
-                "Content-Type": mp_content_type,
-            },
-            timeout,
-        )
-        upload_json = json.loads(upload_raw.decode("utf-8"))
-        if upload_json.get("code") == FEISHU_MISSING_UPLOAD_SCOPE_CODE:
-            return DeliveryResult(
-                status="missing_upload_scope",
-                channel="feishu",
-                reason="missing im:resource:upload scope",
-            )
-        if upload_json.get("code") not in (0, "0"):
-            return DeliveryResult(
-                status="failed",
-                channel="feishu",
-                reason="image upload rejected",
-            )
-        image_key = (upload_json.get("data") or {}).get("image_key")
-        if not isinstance(image_key, str) or not image_key:
-            return DeliveryResult(
-                status="failed",
-                channel="feishu",
-                reason="missing image_key",
-            )
-
-        if caption and caption.strip():
-            cap_json = _send_feishu_message(
-                transport, cfg, token, "text", {"text": caption.strip()}, timeout
-            )
-            if cap_json.get("code") not in (0, "0"):
-                return DeliveryResult(
+        else:
+            token = token_json.get("tenant_access_token")
+            if not isinstance(token, str) or not token:
+                result = DeliveryResult(
                     status="failed",
                     channel="feishu",
-                    image_key=image_key,
-                    reason="caption send rejected",
+                    reason="missing tenant token",
                 )
-
-        msg_json = _send_feishu_message(
-            transport, cfg, token, "image", {"image_key": image_key}, timeout
-        )
-        if msg_json.get("code") not in (0, "0"):
-            return DeliveryResult(
-                status="failed",
-                channel="feishu",
-                image_key=image_key,
-                reason="message send rejected",
-            )
-        message_id = (msg_json.get("data") or {}).get("message_id")
-
-        return DeliveryResult(
-            status="sent",
-            channel="feishu",
-            image_key=image_key,
-            message_id=message_id,
-        )
+            else:
+                mp_body, mp_content_type = _encode_multipart_image(png_bytes)
+                upload_raw = transport(
+                    f"{cfg.api_base}/im/v1/images",
+                    mp_body,
+                    {
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": mp_content_type,
+                    },
+                    timeout,
+                )
+                upload_json = json.loads(upload_raw.decode("utf-8"))
+                if upload_json.get("code") == FEISHU_MISSING_UPLOAD_SCOPE_CODE:
+                    result = DeliveryResult(
+                        status="missing_upload_scope",
+                        channel="feishu",
+                        reason="missing im:resource:upload scope",
+                    )
+                elif upload_json.get("code") not in (0, "0"):
+                    result = DeliveryResult(
+                        status="failed",
+                        channel="feishu",
+                        reason="image upload rejected",
+                    )
+                else:
+                    image_key = (upload_json.get("data") or {}).get("image_key")
+                    if not isinstance(image_key, str) or not image_key:
+                        result = DeliveryResult(
+                            status="failed",
+                            channel="feishu",
+                            reason="missing image_key",
+                        )
+                    else:
+                        if caption and caption.strip():
+                            cap_json = _send_feishu_message(
+                                transport,
+                                cfg,
+                                token,
+                                "text",
+                                {"text": caption.strip()},
+                                timeout,
+                            )
+                            if cap_json.get("code") not in (0, "0"):
+                                result = DeliveryResult(
+                                    status="failed",
+                                    channel="feishu",
+                                    image_key=image_key,
+                                    reason="caption send rejected",
+                                )
+                        if result is None:
+                            msg_json = _send_feishu_message(
+                                transport,
+                                cfg,
+                                token,
+                                "image",
+                                {"image_key": image_key},
+                                timeout,
+                            )
+                            if msg_json.get("code") not in (0, "0"):
+                                result = DeliveryResult(
+                                    status="failed",
+                                    channel="feishu",
+                                    image_key=image_key,
+                                    reason="message send rejected",
+                                )
+                            else:
+                                message_id = (msg_json.get("data") or {}).get(
+                                    "message_id"
+                                )
+                                result = DeliveryResult(
+                                    status="sent",
+                                    channel="feishu",
+                                    image_key=image_key,
+                                    message_id=message_id,
+                                )
     except HTTPError as error:
         err_bytes = error.read(RESPONSE_LIMIT) if hasattr(error, "read") else b""
         if _extract_feishu_error_code(err_bytes) == FEISHU_MISSING_UPLOAD_SCOPE_CODE:
-            return DeliveryResult(
+            result = DeliveryResult(
                 status="missing_upload_scope",
                 channel="feishu",
                 reason="missing im:resource:upload scope",
             )
-        return DeliveryResult(
-            status="failed",
-            channel="feishu",
-            reason=f"HTTP {error.code}",
-        )
+        else:
+            result = DeliveryResult(
+                status="failed",
+                channel="feishu",
+                reason=f"HTTP {error.code}",
+            )
     except Exception as error:
-        return DeliveryResult(
+        result = DeliveryResult(
             status="failed",
             channel="feishu",
             reason=_safe_error_reason(error),
         )
     finally:
-        _cleanup_local_qr(path, delete_after=delete_after)
+        cleanup_ok, cleanup_err = _cleanup_local_qr(path, delete_after=delete_after)
+    assert result is not None
+    if not cleanup_ok:
+        return replace(
+            result, local_cleanup_ok=False, cleanup_error=cleanup_err
+        )
+    return result
 
 
 def load_recovery_config(config_path: Path | str) -> RecoveryConfig:
@@ -520,6 +577,18 @@ def _open_icloud_dir(target_dir: Path) -> int:
         raise ValueError("icloud directory is missing or invalid") from error
 
 
+def _cleanup_icloud_fd(dir_fd: int) -> list[str]:
+    removed: list[str] = []
+    for entry in sorted(os.scandir(dir_fd), key=lambda item: item.name):
+        if not QR_ICLOUD_NAME_RE.fullmatch(entry.name):
+            continue
+        info = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            os.unlink(entry.name, dir_fd=dir_fd)
+            removed.append(entry.name)
+    return removed
+
+
 def cleanup_icloud(
     *,
     icloud_dir: Path | str | None = None,
@@ -533,15 +602,8 @@ def cleanup_icloud(
         cloud_metadata_bin=None,
     )
     dir_fd = _open_icloud_dir(target_dir)
-    removed: list[str] = []
     try:
-        for entry in sorted(os.scandir(dir_fd), key=lambda item: item.name):
-            if not QR_ICLOUD_NAME_RE.fullmatch(entry.name):
-                continue
-            info = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
-            if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-                os.unlink(entry.name, dir_fd=dir_fd)
-                removed.append(entry.name)
+        removed = _cleanup_icloud_fd(dir_fd)
     finally:
         os.close(dir_fd)
     return {"status": "cleaned", "removed": removed, "count": len(removed)}
@@ -565,22 +627,41 @@ def _default_cloud_metadata(bridge_bin: Path, target: Path) -> dict:
     return value
 
 
-def _write_atomic_png(target_dir: Path, filename: str, png_bytes: bytes) -> Path:
-    dest_path = target_dir / filename
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".wechat-qr-", suffix=".tmp", dir=target_dir
-    )
-    tmp_path = Path(tmp_name)
+def _verify_dir_identity(target_dir: Path, dir_fd: int) -> None:
+    fd_stat = os.fstat(dir_fd)
+    try:
+        path_stat = os.stat(target_dir, follow_symlinks=False)
+    except OSError as error:
+        raise ValueError("icloud directory identity unavailable") from error
+    if (
+        not stat.S_ISDIR(path_stat.st_mode)
+        or (path_stat.st_dev, path_stat.st_ino) != (fd_stat.st_dev, fd_stat.st_ino)
+    ):
+        raise ValueError("icloud directory identity changed")
+
+
+def _write_atomic_png_fd(
+    target_dir: Path, dir_fd: int, filename: str, png_bytes: bytes
+) -> Path:
+    tmp_name = f".wechat-qr-{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+    replaced = False
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(png_bytes)
             stream.flush()
             os.fsync(stream.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, dest_path)
+        _verify_dir_identity(target_dir, dir_fd)
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
     finally:
-        tmp_path.unlink(missing_ok=True)
-    return dest_path
+        if not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+    return target_dir / filename
 
 
 def deliver_icloud(
@@ -605,6 +686,8 @@ def deliver_icloud(
     sleeper = sleep or time.sleep
     now_provider = now_fn or (lambda: datetime.now().astimezone())
 
+    result: DeliveryResult | None = None
+    dir_fd: int | None = None
     try:
         target_dir, resolved_owner, resolved_meta_bin = _resolve_icloud_settings(
             icloud_dir=icloud_dir,
@@ -612,52 +695,66 @@ def deliver_icloud(
             expected_owner=expected_owner,
             cloud_metadata_bin=cloud_metadata_bin,
         )
+        if not isinstance(resolved_owner, str) or not resolved_owner.strip():
+            raise ValueError("expected_owner is required for iCloud delivery")
         dir_fd = _open_icloud_dir(target_dir)
-        os.close(dir_fd)
+        _verify_dir_identity(target_dir, dir_fd)
 
         get_meta = metadata_runner or (
             lambda target: _default_cloud_metadata(resolved_meta_bin, target)
         )
         folder_meta = get_meta(target_dir)
+        _verify_dir_identity(target_dir, dir_fd)
         if folder_meta.get("shared") is not True:
             raise ValueError("icloud folder is not shared")
         if "icloud" in folder_meta and folder_meta["icloud"] is not True:
             raise ValueError("icloud folder check failed")
         if "safe" in folder_meta and folder_meta["safe"] is not True:
             raise ValueError("icloud folder failed safety check")
-        if resolved_owner is not None and folder_meta.get("owner") != resolved_owner:
+        if folder_meta.get("owner") != resolved_owner:
             raise ValueError("icloud expected_owner mismatch")
 
-        cleanup_icloud(icloud_dir=target_dir)
+        _cleanup_icloud_fd(dir_fd)
         stamp = now_provider().strftime("%Y%m%d-%H%M%S")
-        dest_path = _write_atomic_png(
-            target_dir, f"wechat-login-qr-{stamp}.png", png_bytes
+        dest_path = _write_atomic_png_fd(
+            target_dir, dir_fd, f"wechat-login-qr-{stamp}.png", png_bytes
         )
 
         deadline = clock() + max(0.0, upload_timeout)
         while True:
+            _verify_dir_identity(target_dir, dir_fd)
             file_meta = get_meta(dest_path)
             if (
                 file_meta.get("uploaded") is True
                 and file_meta.get("upload_error") is not True
             ):
-                return DeliveryResult(
+                result = DeliveryResult(
                     status="sent",
                     channel="icloud",
                     remote_path=str(dest_path),
                 )
+                break
             now = clock()
             if now >= deadline:
-                return DeliveryResult(
+                result = DeliveryResult(
                     status="upload_timeout",
                     channel="icloud",
                     remote_path=str(dest_path),
                     reason="icloud upload timed out",
                 )
+                break
             step = min(max(0.05, poll_interval), deadline - now)
             sleeper(step)
     finally:
-        _cleanup_local_qr(path, delete_after=delete_after)
+        if dir_fd is not None:
+            os.close(dir_fd)
+        cleanup_ok, cleanup_err = _cleanup_local_qr(path, delete_after=delete_after)
+    assert result is not None
+    if not cleanup_ok:
+        return replace(
+            result, local_cleanup_ok=False, cleanup_error=cleanup_err
+        )
+    return result
 
 
 def _build_parser() -> argparse.ArgumentParser:

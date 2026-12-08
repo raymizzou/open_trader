@@ -7,6 +7,7 @@ import ctypes
 import errno
 import json
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -27,7 +28,31 @@ MIN_MAIN_HEIGHT = 500
 MIN_LOGIN_WIDTH = 150
 MIN_LOGIN_HEIGHT = 150
 WECHAT_NAMES = {"WeChat", "微信"}
-QR_HOSTS = {"login.weixin.qq.com", "login.wechat.com", "weixin.qq.com"}
+DESKTOP_LOGIN_HOSTS = {"login.weixin.qq.com", "login.wechat.com"}
+DESKTOP_LOGIN_PATH_RE = re.compile(r"/(?:l|q)/[A-Za-z0-9_=-]{6,}")
+WEIXIN_SHORT_PATH_RE = re.compile(r"/x/[A-Za-z0-9_=-]{6,}")
+SECURITY_CHALLENGE_MARKERS = (
+    "滑块",
+    "安全验证",
+    "短信",
+    "辅助验证",
+    "限制登录",
+    "封禁",
+    "账号异常",
+    "冻结",
+    "验证码",
+    "security verification",
+    "captcha",
+    "sms verification",
+)
+ROUTINE_LOGIN_MARKERS = (
+    "为了你的账号安全",
+    "请重新登录",
+    "仅传输文件",
+    "扫码登录",
+    "进入微信",
+    "重新登录",
+)
 
 VISION_QR_SWIFT = """import Foundation
 import Vision
@@ -41,12 +66,19 @@ guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
       let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
     exit(3)
 }
-let request = VNDetectBarcodesRequest()
-request.symbologies = [.qr]
+let qrRequest = VNDetectBarcodesRequest()
+qrRequest.symbologies = [.qr]
+let textRequest = VNRecognizeTextRequest()
+textRequest.recognitionLanguages = ["zh-Hans", "en-US"]
+textRequest.recognitionLevel = .accurate
 let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-try handler.perform([request])
-let payloads = (request.results ?? []).compactMap { $0.payloadStringValue }
-let data = try JSONSerialization.data(withJSONObject: payloads)
+try handler.perform([qrRequest, textRequest])
+let payloads = (qrRequest.results ?? []).compactMap { $0.payloadStringValue }
+let textLines = (textRequest.results ?? []).compactMap {
+    $0.topCandidates(1).first?.string
+}
+let out: [String: Any] = ["qr": payloads, "text": textLines]
+let data = try JSONSerialization.data(withJSONObject: out)
 if let text = String(data: data, encoding: .utf8) {
     print(text)
 }
@@ -281,7 +313,7 @@ def _is_main_window(window: dict, pids: set[int] | None) -> bool:
 def _is_login_window(window: dict, pids: set[int] | None) -> bool:
     if not _is_official_wechat_window(window, pids):
         return False
-    if window.get("name") == "趋势动物Pro":
+    if window.get("name") not in WECHAT_NAMES:
         return False
     wid = window.get("window_number")
     if type(wid) is not int or wid <= 0:
@@ -327,7 +359,7 @@ def _default_capture_window(window_id: int, output_path: Path) -> None:
     )
 
 
-def _default_decode_qr(image_path: Path) -> list[str]:
+def _default_analyze_image(image_path: Path) -> tuple[list[str], list[str]]:
     proc = subprocess.run(
         ["/usr/bin/swift", "-", str(image_path)],
         input=VISION_QR_SWIFT,
@@ -336,10 +368,24 @@ def _default_decode_qr(image_path: Path) -> list[str]:
         check=True,
         timeout=15.0,
     )
-    payloads = json.loads(proc.stdout or "[]")
-    if not isinstance(payloads, list):
-        return []
-    return [p for p in payloads if isinstance(p, str)]
+    parsed = json.loads(proc.stdout or "{}")
+    if isinstance(parsed, dict):
+        qr = [p for p in parsed.get("qr", []) if isinstance(p, str)]
+        text = [t for t in parsed.get("text", []) if isinstance(t, str)]
+        return qr, text
+    if isinstance(parsed, list):
+        return [p for p in parsed if isinstance(p, str)], []
+    return [], []
+
+
+def _has_security_challenge(lines: list[str]) -> bool:
+    folded = "\n".join(lines).casefold()
+    return any(marker.casefold() in folded for marker in SECURITY_CHALLENGE_MARKERS)
+
+
+def _has_routine_login_text(lines: list[str]) -> bool:
+    folded = "\n".join(lines).casefold()
+    return any(marker.casefold() in folded for marker in ROUTINE_LOGIN_MARKERS)
 
 
 def _default_restart_wechat(
@@ -379,11 +425,18 @@ def is_valid_qr_payload(payload: str) -> bool:
     if not text:
         return False
     parsed = urlsplit(text)
-    return (
-        parsed.scheme in ("https", "http")
-        and parsed.hostname in QR_HOSTS
-        and bool(parsed.path and parsed.path != "/")
-    )
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        return False
+    if parsed.hostname in DESKTOP_LOGIN_HOSTS:
+        return bool(DESKTOP_LOGIN_PATH_RE.fullmatch(parsed.path))
+    if parsed.hostname == "weixin.qq.com":
+        return bool(WEIXIN_SHORT_PATH_RE.fullmatch(parsed.path))
+    return False
 
 
 def _create_stage_file(parent: Path) -> Path:
@@ -404,6 +457,7 @@ def capture_qr(
     window_list_provider: Callable[[], list[dict]] | None = None,
     capture_runner: Callable[[int, Path], None] | None = None,
     qr_decoder: Callable[[Path], list[str]] | None = None,
+    screen_text_reader: Callable[[Path], list[str]] | None = None,
     restart_runner: Callable[[set[int]], None] | None = None,
     monotonic: Callable[[], float] | None = None,
     sleep: Callable[[float], None] | None = None,
@@ -437,14 +491,25 @@ def capture_qr(
 
     get_windows = window_list_provider or macos_windows
     capture = capture_runner or _default_capture_window
-    decode = qr_decoder or _default_decode_qr
     restarter = restart_runner or (
         lambda pids: _default_restart_wechat(pids, monotonic=clock, sleep=sleeper)
     )
     use_native_ps = ps_runner is None and sys.platform == "darwin"
     run_ps = ps_runner or subprocess.run
 
-    last_reason = "login_window_not_found"
+    def analyze_frame(image_path: Path) -> tuple[list[str], list[str]]:
+        if qr_decoder is None and screen_text_reader is None:
+            return _default_analyze_image(image_path)
+        if qr_decoder is None:
+            qr_list, _ = _default_analyze_image(image_path)
+        else:
+            qr_list = qr_decoder(image_path)
+        if screen_text_reader is None:
+            text_list: list[str] = []
+        else:
+            text_list = screen_text_reader(image_path)
+        return qr_list, text_list
+
     for restarts in range(max_restarts + 1):
         try:
             roots, family = wechat_processes(run_ps, native_macos=use_native_ps)
@@ -464,8 +529,8 @@ def capture_qr(
             )
 
         deadline = clock() + max(0.0, login_window_timeout)
-        main_win: dict | None = None
-        login_win: dict | None = None
+        saw_routine_login = False
+        had_unrecognized_text = False
         while True:
             if not family:
                 try:
@@ -485,55 +550,72 @@ def capture_qr(
                     )
                 for win in windows:
                     if _is_main_window(win, family):
-                        main_win = win
-                        break
-                if main_win is not None:
-                    break
-                for win in windows:
-                    if _is_login_window(win, family):
-                        login_win = win
-                        break
+                        return CaptureResult(
+                            status="already_logged_in",
+                            window_id=win.get("window_number"),
+                            restarts=restarts,
+                        )
+                login_win = next(
+                    (win for win in windows if _is_login_window(win, family)),
+                    None,
+                )
                 if login_win is not None:
-                    break
+                    wid = int(login_win["window_number"])
+                    stage_path = _create_stage_file(target_path.parent)
+                    try:
+                        capture(wid, stage_path)
+                        if stage_path.is_symlink():
+                            raise ValueError("capture target became a symlink")
+                        os.chmod(stage_path, 0o600)
+                        payloads, ocr_lines = analyze_frame(stage_path)
+                        if _has_security_challenge(ocr_lines):
+                            return CaptureResult(
+                                status="security_challenge",
+                                window_id=wid,
+                                restarts=restarts,
+                                reason="security_challenge_detected",
+                            )
+                        valid = [
+                            p.strip() for p in payloads if is_valid_qr_payload(p)
+                        ]
+                        if valid:
+                            os.chmod(stage_path, 0o600)
+                            os.replace(stage_path, target_path)
+                            qr_host = urlsplit(valid[0]).hostname
+                            return CaptureResult(
+                                status="qr_ready",
+                                output_path=str(target_path),
+                                window_id=wid,
+                                qr_verified=True,
+                                qr_host=qr_host,
+                                restarts=restarts,
+                            )
+                        if _has_routine_login_text(ocr_lines):
+                            saw_routine_login = True
+                        else:
+                            had_unrecognized_text = True
+                    finally:
+                        stage_path.unlink(missing_ok=True)
             now = clock()
             if now >= deadline:
                 break
-            sleeper(min(poll_interval, max(0.0, deadline - now)))
+            step = min(max(0.05, poll_interval), deadline - now)
+            sleeper(step)
 
-        if main_win is not None:
+        if not saw_routine_login:
+            if owns_output:
+                target_path.unlink(missing_ok=True)
+            if had_unrecognized_text:
+                return CaptureResult(
+                    status="unknown_login_state",
+                    restarts=restarts,
+                    reason="unrecognized_login_screen",
+                )
             return CaptureResult(
-                status="already_logged_in",
-                window_id=main_win.get("window_number"),
+                status="qr_not_ready",
                 restarts=restarts,
+                reason="login_window_not_found",
             )
-
-        if login_win is not None:
-            wid = int(login_win["window_number"])
-            stage_path = _create_stage_file(target_path.parent)
-            try:
-                capture(wid, stage_path)
-                if stage_path.is_symlink():
-                    raise ValueError("capture target became a symlink")
-                os.chmod(stage_path, 0o600)
-                payloads = decode(stage_path)
-                valid = [p.strip() for p in payloads if is_valid_qr_payload(p)]
-                if valid:
-                    os.chmod(stage_path, 0o600)
-                    os.replace(stage_path, target_path)
-                    qr_host = urlsplit(valid[0]).hostname
-                    return CaptureResult(
-                        status="qr_ready",
-                        output_path=str(target_path),
-                        window_id=wid,
-                        qr_verified=True,
-                        qr_host=qr_host,
-                        restarts=restarts,
-                    )
-                last_reason = "qr_decode_failed"
-            finally:
-                stage_path.unlink(missing_ok=True)
-        else:
-            last_reason = "login_window_not_found"
 
         if restarts < max_restarts:
             restarter(roots or family)
@@ -543,7 +625,7 @@ def capture_qr(
     return CaptureResult(
         status="qr_not_ready",
         restarts=max_restarts,
-        reason=last_reason,
+        reason="qr_decode_failed",
     )
 
 

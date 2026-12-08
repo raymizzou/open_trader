@@ -23,6 +23,27 @@ struct WindowCandidate {
     let windowNumber: Int
     let isOnscreen: Bool
     let bounds: CGRect
+    let alpha: Double
+
+    init(
+        layer: Int,
+        owner: String,
+        name: String,
+        pid: Int32,
+        windowNumber: Int,
+        isOnscreen: Bool,
+        bounds: CGRect,
+        alpha: Double = 1.0
+    ) {
+        self.layer = layer
+        self.owner = owner
+        self.name = name
+        self.pid = pid
+        self.windowNumber = windowNumber
+        self.isOnscreen = isOnscreen
+        self.bounds = bounds
+        self.alpha = alpha
+    }
 }
 
 enum OpenerError: Error, CustomStringConvertible {
@@ -31,6 +52,7 @@ enum OpenerError: Error, CustomStringConvertible {
     case permissionDenied(String)
     case focusLost(String)
     case invalidWindow(String)
+    case windowOccluded(String)
     case invalidCoordinates(String)
     case eventCreationFailed(String)
 
@@ -41,6 +63,7 @@ enum OpenerError: Error, CustomStringConvertible {
         case .permissionDenied(let msg): return msg
         case .focusLost(let msg): return msg
         case .invalidWindow(let msg): return msg
+        case .windowOccluded(let msg): return msg
         case .invalidCoordinates(let msg): return msg
         case .eventCreationFailed(let msg): return msg
         }
@@ -101,11 +124,26 @@ func resolveClickPoint(relative: RelativePoint, windowBounds: CGRect) throws -> 
     return CGPoint(x: absX, y: absY)
 }
 
+func topmostWindowAt(point: CGPoint, orderedWindows: [WindowCandidate]) -> WindowCandidate? {
+    for win in orderedWindows {
+        guard win.isOnscreen,
+              win.layer >= 0,
+              win.alpha > 0.0 else {
+            continue
+        }
+        if win.bounds.contains(point) {
+            return win
+        }
+    }
+    return nil
+}
+
 func validateClickPreconditions(
     preflightAccess: Bool,
     frontmostBundleID: String?,
     mainWindow: WindowCandidate,
-    relative: RelativePoint
+    relative: RelativePoint,
+    orderedWindows: [WindowCandidate]
 ) throws -> CGPoint {
     guard preflightAccess else {
         throw OpenerError.permissionDenied("Accessibility permission unavailable (CGPreflightPostEventAccess)")
@@ -116,7 +154,11 @@ func validateClickPreconditions(
     guard isMainWeChatWindow(mainWindow) else {
         throw OpenerError.invalidWindow("main WeChat window is not visible with minimum 700x500 size")
     }
-    return try resolveClickPoint(relative: relative, windowBounds: mainWindow.bounds)
+    let screenPoint = try resolveClickPoint(relative: relative, windowBounds: mainWindow.bounds)
+    guard topmostWindowAt(point: screenPoint, orderedWindows: orderedWindows)?.windowNumber == mainWindow.windowNumber else {
+        throw OpenerError.windowOccluded("target click point is covered by another window")
+    }
+    return screenPoint
 }
 
 func parsePointString(_ raw: String) throws -> RelativePoint {
@@ -155,26 +197,35 @@ func parseJSONPoint(_ value: Any) throws -> RelativePoint {
 }
 
 func readPrivateConfigJSON(at path: String) throws -> [String: Any] {
-    guard !path.isEmpty, !(path as NSString).pathComponents.contains("..") else {
+    guard path.hasPrefix("/") else {
+        throw OpenerError.insecureConfig("config path must be absolute")
+    }
+    let components = (path as NSString).pathComponents
+    guard components.count >= 2,
+          components.first == "/",
+          !components.contains(".."),
+          !components.dropFirst().contains(".") else {
         throw OpenerError.insecureConfig("noncanonical config path")
     }
-    var st = stat()
-    if lstat(path, &st) != 0 {
-        throw OpenerError.insecureConfig("cannot stat config file")
+    let leaf = components.last!
+    guard !leaf.isEmpty, leaf != "/" else {
+        throw OpenerError.insecureConfig("invalid config filename")
     }
-    if (st.st_mode & S_IFMT) == S_IFLNK {
-        throw OpenerError.insecureConfig("symlink config file is forbidden")
+
+    var dirFD = open("/", O_RDONLY | O_DIRECTORY)
+    guard dirFD >= 0 else {
+        throw OpenerError.insecureConfig("unable to open root directory")
     }
-    guard (st.st_mode & S_IFMT) == S_IFREG else {
-        throw OpenerError.insecureConfig("config must be a regular file")
+    for component in components.dropFirst().dropLast() {
+        let nextFD = openat(dirFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        close(dirFD)
+        guard nextFD >= 0 else {
+            throw OpenerError.insecureConfig("symlink or invalid parent directory component")
+        }
+        dirFD = nextFD
     }
-    guard st.st_uid == getuid() else {
-        throw OpenerError.insecureConfig("config owner mismatch")
-    }
-    guard (st.st_mode & 0o077) == 0 else {
-        throw OpenerError.insecureConfig("config permissions must be 0600 or stricter")
-    }
-    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    let fd = openat(dirFD, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    close(dirFD)
     guard fd >= 0 else {
         throw OpenerError.insecureConfig("unable to open config securely")
     }
@@ -245,6 +296,41 @@ func executablePathForPID(_ pid: Int32) -> String? {
     return String(cString: buffer)
 }
 
+func parseWindowCandidate(_ entry: [String: Any]) -> WindowCandidate? {
+    guard let layer = entry[kCGWindowLayer as String] as? Int,
+          let pidNum = entry[kCGWindowOwnerPID as String] as? Int,
+          let wid = entry[kCGWindowNumber as String] as? Int,
+          let owner = entry[kCGWindowOwnerName as String] as? String else {
+        return nil
+    }
+    let pid = Int32(pidNum)
+    let name = (entry[kCGWindowName as String] as? String) ?? ""
+    let onscreen = (entry[kCGWindowIsOnscreen as String] as? Bool) ?? false
+    let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+    var rect = CGRect.zero
+    if let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary {
+        _ = CGRectMakeWithDictionaryRepresentation(boundsDict, &rect)
+    }
+    return WindowCandidate(
+        layer: layer,
+        owner: owner,
+        name: name,
+        pid: pid,
+        windowNumber: wid,
+        isOnscreen: onscreen,
+        bounds: rect,
+        alpha: alpha
+    )
+}
+
+func allOnscreenWindows() -> [WindowCandidate] {
+    let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+    guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+        return []
+    }
+    return rawList.compactMap(parseWindowCandidate)
+}
+
 func liveWeChatWindows() -> [WindowCandidate] {
     let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
     guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
@@ -253,13 +339,10 @@ func liveWeChatWindows() -> [WindowCandidate] {
     var pidCache: [Int32: Bool] = [:]
     var out: [WindowCandidate] = []
     for entry in rawList {
-        guard let layer = entry[kCGWindowLayer as String] as? Int,
-              let pidNum = entry[kCGWindowOwnerPID as String] as? Int,
-              let wid = entry[kCGWindowNumber as String] as? Int,
-              let owner = entry[kCGWindowOwnerName as String] as? String else {
+        guard let candidate = parseWindowCandidate(entry) else {
             continue
         }
-        let pid = Int32(pidNum)
+        let pid = candidate.pid
         let isOfficial: Bool
         if let cached = pidCache[pid] {
             isOfficial = cached
@@ -271,23 +354,7 @@ func liveWeChatWindows() -> [WindowCandidate] {
             pidCache[pid] = false
         }
         guard isOfficial else { continue }
-        let name = (entry[kCGWindowName as String] as? String) ?? ""
-        let onscreen = (entry[kCGWindowIsOnscreen as String] as? Bool) ?? false
-        var rect = CGRect.zero
-        if let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary {
-            _ = CGRectMakeWithDictionaryRepresentation(boundsDict, &rect)
-        }
-        out.append(
-            WindowCandidate(
-                layer: layer,
-                owner: owner,
-                name: name,
-                pid: pid,
-                windowNumber: wid,
-                isOnscreen: onscreen,
-                bounds: rect
-            )
-        )
+        out.append(candidate)
     }
     return out
 }
@@ -410,15 +477,58 @@ func runSelfTest() throws {
     try expect(!isMainWeChatWindow(offscreenMain), "offscreen window accepted as main")
 
     let seq = ClickSequence()
+    let nonCoveringSibling = WindowCandidate(
+        layer: 0,
+        owner: "Finder",
+        name: "Finder",
+        pid: 202,
+        windowNumber: 88,
+        isOnscreen: true,
+        bounds: CGRect(x: 1200, y: 900, width: 300, height: 200)
+    )
+    let transparentOverlay = WindowCandidate(
+        layer: 0,
+        owner: "WeChat",
+        name: "",
+        pid: 101,
+        windowNumber: 89,
+        isOnscreen: true,
+        bounds: CGRect(x: 100, y: 80, width: 900, height: 650),
+        alpha: 0.0
+    )
     for pt in [seq.discover, seq.miniPrograms, seq.pinnedTrendPro, seq.recentTrendPro] {
         let screen = try validateClickPreconditions(
             preflightAccess: true,
             frontmostBundleID: officialBundleID,
             mainWindow: validMain,
-            relative: pt
+            relative: pt,
+            orderedWindows: [transparentOverlay, nonCoveringSibling, validMain]
         )
         try expect(screen.x == 100 + pt.x && screen.y == 80 + pt.y, "screen coordinate mismatch")
     }
+
+    let modalCoveringPoint = WindowCandidate(
+        layer: 0,
+        owner: "WeChat",
+        name: "微信",
+        pid: 101,
+        windowNumber: 90,
+        isOnscreen: true,
+        bounds: CGRect(x: 110, y: 310, width: 200, height: 200)
+    )
+    var occlusionRejected = false
+    do {
+        _ = try validateClickPreconditions(
+            preflightAccess: true,
+            frontmostBundleID: officialBundleID,
+            mainWindow: validMain,
+            relative: seq.discover,
+            orderedWindows: [modalCoveringPoint, validMain]
+        )
+    } catch OpenerError.windowOccluded {
+        occlusionRejected = true
+    }
+    try expect(occlusionRejected, "occluding WeChat modal window was not rejected")
 
     let badPoints = [
         RelativePoint(x: -1, y: 10),
@@ -443,7 +553,8 @@ func runSelfTest() throws {
             preflightAccess: false,
             frontmostBundleID: officialBundleID,
             mainWindow: validMain,
-            relative: seq.discover
+            relative: seq.discover,
+            orderedWindows: [validMain]
         )
     } catch OpenerError.permissionDenied {
         permissionRejected = true
@@ -456,28 +567,56 @@ func runSelfTest() throws {
             preflightAccess: true,
             frontmostBundleID: "com.apple.Terminal",
             mainWindow: validMain,
-            relative: seq.discover
+            relative: seq.discover,
+            orderedWindows: [validMain]
         )
     } catch OpenerError.focusLost {
         focusRejected = true
     }
     try expect(focusRejected, "non-WeChat frontmost app was not rejected")
 
-    let tempDir = FileManager.default.temporaryDirectory
+    let rawTempPath = FileManager.default.temporaryDirectory.path
+    guard let resolvedCStr = realpath(rawTempPath, nil) else {
+        throw OpenerError.insecureConfig("unable to resolve temp directory")
+    }
+    let resolvedTempBase = URL(fileURLWithPath: String(cString: resolvedCStr))
+    free(resolvedCStr)
+    let tempDir = resolvedTempBase
         .appendingPathComponent("trend-opener-selftest-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
-    let cfgPath = tempDir.appendingPathComponent("coords.json").path
+    var relativeRejected = false
+    do {
+        _ = try readPrivateConfigJSON(at: "coords.json")
+    } catch OpenerError.insecureConfig {
+        relativeRejected = true
+    }
+    try expect(relativeRejected, "relative config path was not rejected")
+
+    let realSubdir = tempDir.appendingPathComponent("real-dir")
+    try FileManager.default.createDirectory(at: realSubdir, withIntermediateDirectories: true)
+    let cfgInSubdir = realSubdir.appendingPathComponent("coords.json").path
     let cfgData = try JSONSerialization.data(withJSONObject: [
         "discover": [33, 255],
         "mini_programs": ["x": 160, "y": 265],
     ])
     FileManager.default.createFile(
-        atPath: cfgPath,
+        atPath: cfgInSubdir,
         contents: cfgData,
         attributes: [.posixPermissions: 0o600]
     )
+    let symParentDir = tempDir.appendingPathComponent("sym-dir").path
+    try FileManager.default.createSymbolicLink(atPath: symParentDir, withDestinationPath: realSubdir.path)
+    var symParentRejected = false
+    do {
+        _ = try readPrivateConfigJSON(at: "\(symParentDir)/coords.json")
+    } catch OpenerError.insecureConfig {
+        symParentRejected = true
+    }
+    try expect(symParentRejected, "symlinked parent directory in config path was not rejected")
+
+    let cfgPath = cfgInSubdir
     var overridden = ClickSequence()
     let loaded = try readPrivateConfigJSON(at: cfgPath)
     try applyConfigOverrides(loaded, to: &overridden)
@@ -685,7 +824,8 @@ func main() -> Int32 {
                 preflightAccess: CGPreflightPostEventAccess(),
                 frontmostBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
                 mainWindow: freshMain,
-                relative: relative
+                relative: relative,
+                orderedWindows: allOnscreenWindows()
             )
             try postLeftClick(at: screenPoint)
         }
