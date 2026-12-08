@@ -4,6 +4,17 @@
 
 # Changelog
 
+## 2026-12-08 — Trend V3 修复微信远程恢复实测暴露的 6 项 macOS 运行时边界（#627）
+
+- 修复 `capture_wechat_qr.py` 在 Mac mini 端到端实测中暴露的 6 项运行时问题：
+  - `is_valid_qr_payload` 兼容微信 4.x 桌面端实测登录码形态 `http://weixin.qq.com/x/<token>`（同时接受 `http`/`https`，严格拒绝凭据、query、fragment、显式端口与普通网页），`login.weixin.qq.com` / `login.wechat.com` 仍强制 `https`。
+  - `_default_restart_wechat` 在 macOS 优先通过 AppKit `NSRunningApplication.terminate()`（绑定 `com.tencent.xinWeChat`，30s 超时）干净退出，卡死时再按 `SIGTERM` → `NSRunningApplication.forceTerminate()` 逐级升级并确认退出后重开微信，解决微信卡模糊转圈时忽略 `SIGTERM` 的问题。
+  - `_default_capture_window` 与 `capture_qr` 轮询对新窗刚创建瞬间 `screencapture` 返回 0 但未落盘或空文件的情形按瞬态帧（`capture_frame_unavailable`）安全重试至截止时间，不再抛出 `FileNotFoundError`。
+  - 新增 `_VisionAnalyzer` 上下文管理器在单次 `capture` 中用 `swiftc -O` 一次性预编译 Vision 助手至私有 `0700` 临时目录（退出及 `KeyboardInterrupt` 自动清理，单帧超时提升至 30s，失败回退 `swift -`），并将首次编译与冷扫耗时补偿出 `login_window_timeout` 预算。
+  - 区分 L1「进入微信 + 切换账号」快捷登录页与 L2 模糊转圈二维码：将 `进入微信` 移出 `ROUTINE_LOGIN_MARKERS`，遇到 L1 页时零重启返回 `quick_relogin_available`（CLI 退出码 `1`，避免误投递空路径）。
+  - 收紧 `wechat_processes` 命令前缀过滤（避免极短系统命令如 `/` 触发多余 `proc_pidpath` 查询）并在 `capture_qr` / `wait_for_login` 对微信退出瞬态 `OSError` 做最多 3 次 × 0.5s 重试，持久失败仍 fail-closed。
+- 同步更新 `services/trend_v3/.agents/skills/wechat-remote-recovery/SKILL.md`（补充 `http://weixin.qq.com/x/...`、`NSRunningApplication.terminate()`、`quick_relogin_available` 与 macOS `/tmp` 符号链接规范路径提示）及离线单测 `test_wechat_remote_recovery_skill.py`（14 项全绿）；不触碰 `deliver_qr.py`、`open_trend_pro.swift`、`host/*` 或线上发布版本。
+
 ## 2026-12-08 — Trend V3 新增微信远程辅助恢复 Skill 与配套脚本（#627）
 
 - 新增独立仓库 Skill `services/trend_v3/.agents/skills/wechat-remote-recovery/`（`SKILL.md` 及配套可执行脚本 `capture_wechat_qr.py`、`deliver_qr.py`、`open_trend_pro.swift`），沉淀 L1/L2/L3 分层恢复流程、真风控（滑块/验证码/短信/封禁）硬停手红线、微信禁止单手机相册扫码的平台约束（需第二块屏配合摄像头或远程桌面），以及与既有 `daily_wechat_probe.py`、`trend-animals-visual` 和 `hourly_visual.py recover` 的衔接。
