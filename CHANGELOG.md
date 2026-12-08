@@ -11,6 +11,14 @@
 - 解除 `hourly_visual.py` 中成分页时间戳必须字面等于母榜时间戳的强耦合（修复 `12/08 16:30` 国债期货/股指期权页被 `12/08 17:40` 母榜拒收为 `version_unverified` 的问题）：改按目标交易日、亚太日间市场收盘门槛（`CN/SHFE` 与 `CFFEX` 股指期货 15:00、`CFFEX` 国债期货及默认 15:15、`HK` 16:00/半日市 12:00）与离线导出下界校验新鲜度；无固定收盘钟点的 `US`（23 小时交易）与 `加密币` 结合完整榜、部分榜及启动基线旧水位核验（亚太有收盘门槛的市场不再受母榜旧行时钟阻拦），同时保留显式 `class_version`、期权系列身份/到期组与历史成员对比校验。
 - 在 `hourly_visual.py` 新增跨市场滞后组合大类下钻（4a 规则）：当 `market=None` 的组合大类（如「老登资产代表」）母榜强度达标（≥80/≤20）且本轮有明确更新信号（当日绿点、基于既有前版的显式类版次推进或同页变化；被动相对排名浮动不触发）时，即使组合行副标日期仍滞后前一日（如 `12-07`），也纳入下钻候选而不伪造父类日期；综合类（含混合节假日）成分页核验及离线导出按各标的所属市场 `target_day`、成分页日期上界与收盘门槛严格区分当期最新与陈旧标的，且日历覆盖或同页日期修正可正确重开已完成扫描。未改动 `paper_facts.py` 模拟盘常规交易时段；此为源码候选，Mini 定时发布切换需另行授权。
 
+## 2026-12-08 — Trend V3 补强微信远程恢复飞书超时、过期刷码与登录后切前台稳定性（#627）
+
+- 针对 Mac mini 原样实测 #3 暴露的 3 项零上下文易错点加固 `services/trend_v3/.agents/skills/wechat-remote-recovery/`：
+  - `deliver_qr.py` 将飞书 HTTP 默认超时 `DEFAULT_HTTP_TIMEOUT` 从 `20.0s` 提升至 `45.0s`（覆盖实测 `24s–34s` 上传耗时，保留 `>= 15.0s` 下限、脱敏与 `finally` 删图保障）。
+  - `capture_wechat_qr.py` 新增 `capture --refresh` 显式刷码选项（须 `max_restarts >= 1`），用于微信 4.x 过期二维码界面仍清晰无“已失效”字样时先在限时内解码记录旧码内存临时指纹再执行最多 1 次受控优雅重启抓新码（未取到旧码指纹时返回 `refresh_baseline_qr_not_found` 零重启停手，不盲目重启；重启后若帧中含任何已知旧码——包括单旧码或新旧混帧——均继续轮询直至换出纯净新码或超时返回 `qr_unchanged_after_refresh` 不出图；若快捷重登文案与二维码同时出现则按冲突界面 `conflicting_quick_relogin_and_qr` 零重启、不出图停手或待画面消除冲突），严格限制显式刷新总重启上限为 1 次，并保留 `already_logged_in`、`security_challenge`（弹窗及 OCR）、L1 `quick_relogin_available` 与未知界面零重启门禁，冷启动未运行微信时不做多余重启。
+  - `open_trend_pro.swift` 将 `activateOfficialWeChat` 扩展至基于单调时钟（`ProcessInfo.processInfo.systemUptime`）的 `4.0s` 窗口，并在协作式 `NSRunningApplication.activate` `0.5s` 未生效时回退调用传入绝对单调截止时间（`min(总截止时间, 当前 + 2.0s)`）的 `/usr/bin/open -a /Applications/WeChat.app`（使进程启动与轮询共享同一预算，绝不超出总激活截止时间，且仍严格核验官方 `com.tencent.xinWeChat` 与可执行路径及每次点击前无遮挡门禁），并在 `--self-test` 补充激活、回退与单调截止预算零 UI 事件自测。
+  - 同步更新 `SKILL.md` 零上下文操作指引（默认 `45.0s` 超时、`--refresh` 过期刷码与 `refresh_baseline_qr_not_found`、L1 `quick_relogin_available` 分支、L1 直通交接与 L2 逐路径 `local_cleanup_ok` + `test ! -e` 删图核验，且 `local_cleanup_ok: false` 时严禁无条件删文件而改为上报 `cleanup_error`）与 `test_wechat_remote_recovery_skill.py` 回归单测；不触碰 `host/*`、数据库或线上发布版本。
+
 ## 2026-12-08 — Trend V3 修复微信抓码预热图尺寸与截屏暂存点文件拒写问题（#627）
 
 - 修复 `services/trend_v3/.agents/skills/wechat-remote-recovery/scripts/capture_wechat_qr.py` 在 Mac mini 实测 #2 中暴露的 2 项真实 macOS 运行时阻塞：
