@@ -1278,26 +1278,12 @@ def capture_qr(
                                                         for p in payloads
                                                         if is_valid_qr_payload(p)
                                                     ]
-                                                    fresh_valid = [
-                                                        p
+                                                    has_stale_qr = any(
+                                                        _qr_fingerprint(p)
+                                                        in stale_qr_fingerprints
                                                         for p in valid
-                                                        if _qr_fingerprint(p)
-                                                        not in stale_qr_fingerprints
-                                                    ]
-                                                    if (
-                                                        refresh_pending
-                                                        and not (
-                                                            _is_quick_relogin_screen(
-                                                                ocr_lines
-                                                            )
-                                                        )
-                                                        and (
-                                                            valid
-                                                            or _has_routine_login_text(
-                                                                ocr_lines
-                                                            )
-                                                        )
-                                                    ):
+                                                    )
+                                                    if refresh_pending and valid:
                                                         stale_qr_fingerprints.update(
                                                             _qr_fingerprint(p)
                                                             for p in valid
@@ -1312,7 +1298,11 @@ def capture_qr(
                                                         )
                                                         refresh_pending = False
                                                         refresh_triggered = True
-                                                    elif fresh_valid:
+                                                    elif (
+                                                        not refresh_pending
+                                                        and valid
+                                                        and not has_stale_qr
+                                                    ):
                                                         os.chmod(stage_path, 0o600)
                                                         promote_path = (
                                                             _create_promote_file(
@@ -1323,7 +1313,7 @@ def capture_qr(
                                                             stage_path, promote_path
                                                         )
                                                         ready_qr_host = urlsplit(
-                                                            fresh_valid[0]
+                                                            valid[0]
                                                         ).hostname
                                                     elif valid:
                                                         current_routine_login = True
@@ -1357,14 +1347,29 @@ def capture_qr(
                                                     elif _has_routine_login_text(
                                                         ocr_lines
                                                     ):
-                                                        current_routine_login = True
-                                                        last_login_wid = wid
-                                                        last_non_ready_status = (
-                                                            "qr_not_ready"
-                                                        )
-                                                        last_non_ready_reason = (
-                                                            "qr_decode_failed"
-                                                        )
+                                                        if refresh_pending:
+                                                            current_routine_login = (
+                                                                False
+                                                            )
+                                                            last_login_wid = None
+                                                            last_non_ready_status = (
+                                                                "qr_not_ready"
+                                                            )
+                                                            last_non_ready_reason = (
+                                                                "refresh_baseline_"
+                                                                "qr_not_found"
+                                                            )
+                                                        else:
+                                                            current_routine_login = (
+                                                                True
+                                                            )
+                                                            last_login_wid = wid
+                                                            last_non_ready_status = (
+                                                                "qr_not_ready"
+                                                            )
+                                                            last_non_ready_reason = (
+                                                                "qr_decode_failed"
+                                                            )
                                                     else:
                                                         current_routine_login = False
                                                         last_login_wid = None

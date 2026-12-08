@@ -373,6 +373,10 @@ func isOfficialWeChatFrontmost() -> Bool {
 }
 
 func openOfficialWeChatBundle(timeoutSeconds: TimeInterval = 2.0) {
+    let clampedTimeout = max(0.0, timeoutSeconds)
+    guard clampedTimeout > 0.0 else {
+        return
+    }
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     proc.arguments = ["-a", officialAppBundle]
@@ -383,9 +387,14 @@ func openOfficialWeChatBundle(timeoutSeconds: TimeInterval = 2.0) {
     } catch {
         return
     }
-    let deadline = Date().addingTimeInterval(max(0.0, timeoutSeconds))
-    while proc.isRunning && Date() < deadline {
-        usleep(50_000)
+    let deadline = Date().addingTimeInterval(clampedTimeout)
+    while proc.isRunning {
+        let remaining = deadline.timeIntervalSinceNow
+        if remaining <= 0.0 {
+            break
+        }
+        let step = min(0.05, remaining)
+        usleep(useconds_t(max(1.0, step * 1_000_000.0)))
     }
     if proc.isRunning {
         proc.terminate()
@@ -395,12 +404,13 @@ func openOfficialWeChatBundle(timeoutSeconds: TimeInterval = 2.0) {
 func activateOfficialWeChatWithHooks(
     isFrontmost: () -> Bool,
     activateCooperative: () -> Void,
-    openFallback: () -> Void,
+    openFallback: (TimeInterval) -> Void,
     now: () -> TimeInterval,
     sleepStep: (TimeInterval) -> Void,
     timeoutSeconds: TimeInterval = 4.0,
     fallbackDelaySeconds: TimeInterval = 0.5,
-    pollIntervalSeconds: TimeInterval = 0.1
+    pollIntervalSeconds: TimeInterval = 0.1,
+    maxFallbackTimeoutSeconds: TimeInterval = 2.0
 ) -> Bool {
     if isFrontmost() {
         return true
@@ -420,9 +430,13 @@ func activateOfficialWeChatWithHooks(
         }
         if !fallbackRan && current >= fallbackAt {
             fallbackRan = true
-            openFallback()
-            if isFrontmost() {
-                return true
+            let remaining = max(0.0, deadline - current)
+            let fallbackBudget = min(max(0.0, maxFallbackTimeoutSeconds), remaining)
+            if fallbackBudget > 0.0 {
+                openFallback(fallbackBudget)
+                if isFrontmost() {
+                    return true
+                }
             }
         }
         let step = min(pollIntervalSeconds, max(0.0, deadline - now()))
@@ -441,7 +455,7 @@ func activateOfficialWeChat(timeoutSeconds: Double = 4.0) -> Bool {
     return activateOfficialWeChatWithHooks(
         isFrontmost: isOfficialWeChatFrontmost,
         activateCooperative: { _ = official.activate(options: []) },
-        openFallback: { openOfficialWeChatBundle() },
+        openFallback: { budget in openOfficialWeChatBundle(timeoutSeconds: budget) },
         now: { Date().timeIntervalSinceReferenceDate },
         sleepStep: { step in usleep(useconds_t(max(1.0, step * 1_000_000.0))) },
         timeoutSeconds: timeoutSeconds
@@ -770,28 +784,34 @@ func runSelfTest() throws {
     let alreadyFront = activateOfficialWeChatWithHooks(
         isFrontmost: { true },
         activateCooperative: { actCalls += 1 },
-        openFallback: { openCalls += 1 },
+        openFallback: { _ in openCalls += 1 },
         now: { fakeTime },
         sleepStep: { fakeTime += $0 }
     )
     try expect(alreadyFront && actCalls == 0 && openCalls == 0, "already frontmost should not activate")
 
-    // 2. Cooperative activate ignored on macOS 14+ -> LaunchServices open fallback brings WeChat front.
+    // 2. Cooperative activate ignored on macOS 14+ -> LaunchServices open fallback brings WeChat front
+    //    and receives at most the 2.0s cap when ample activation budget remains.
     actCalls = 0
     openCalls = 0
     fakeTime = 0.0
     var becameFront = false
+    var capturedBudget: TimeInterval = -1.0
     let recoveredFront = activateOfficialWeChatWithHooks(
         isFrontmost: { becameFront },
         activateCooperative: { actCalls += 1 },
-        openFallback: {
+        openFallback: { budget in
             openCalls += 1
+            capturedBudget = budget
             becameFront = true
         },
         now: { fakeTime },
         sleepStep: { fakeTime += $0 }
     )
-    try expect(recoveredFront && actCalls == 1 && openCalls == 1, "open fallback should recover frontmost focus")
+    try expect(
+        recoveredFront && actCalls == 1 && openCalls == 1 && abs(capturedBudget - 2.0) < 1e-6,
+        "open fallback should recover frontmost focus with 2.0s budget cap"
+    )
 
     // 3. Persistent inability to focus fails closed after timeout without looping openFallback.
     actCalls = 0
@@ -800,11 +820,40 @@ func runSelfTest() throws {
     let stuckFront = activateOfficialWeChatWithHooks(
         isFrontmost: { false },
         activateCooperative: { actCalls += 1 },
-        openFallback: { openCalls += 1 },
+        openFallback: { _ in openCalls += 1 },
         now: { fakeTime },
         sleepStep: { fakeTime += $0 }
     )
     try expect(!stuckFront && actCalls == 1 && openCalls == 1, "persistent focus failure must fail closed")
+
+    // 4. Late poll resume at 3.9s of 4.0s deadline must cap fallback wait to remaining 0.1s.
+    actCalls = 0
+    openCalls = 0
+    fakeTime = 0.0
+    capturedBudget = -1.0
+    var lateSleep = true
+    let lateResult = activateOfficialWeChatWithHooks(
+        isFrontmost: { false },
+        activateCooperative: { actCalls += 1 },
+        openFallback: { budget in
+            openCalls += 1
+            capturedBudget = budget
+            fakeTime += budget
+        },
+        now: { fakeTime },
+        sleepStep: { step in
+            if lateSleep {
+                lateSleep = false
+                fakeTime = 3.9
+            } else {
+                fakeTime += step
+            }
+        }
+    )
+    try expect(
+        !lateResult && actCalls == 1 && openCalls == 1 && abs(capturedBudget - 0.1) < 1e-6 && fakeTime <= 4.0001,
+        "openFallback must cap budget to remaining activation window (got budget=\(capturedBudget), t=\(fakeTime))"
+    )
 
     let output: [String: Any] = [
         "status": "PASS",

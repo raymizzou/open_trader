@@ -59,7 +59,7 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
      python3 ./scripts/capture_wechat_qr.py capture --refresh --max-restarts 2
      ```
 
-     `--refresh` requires `max_restarts >= 1`, caps total restarts at 1 (polling until deadline without a second restart), keeps only an ephemeral in-memory fingerprint of the prior QR to reject unchanged stale QRs (`qr_unchanged_after_refresh`), and preserves all safety gates (zero restarts on `already_logged_in`, `security_challenge` dialogs/OCR, `quick_relogin_available`, or unrecognized screens).
+     `--refresh` requires `max_restarts >= 1`, waits up to the login-window deadline to decode and record an ephemeral in-memory fingerprint of the prior QR before performing at most 1 restart (polling until deadline without a second restart), rejects unchanged or mixed frames containing that stale QR (`qr_unchanged_after_refresh`), and stops with `qr_not_ready` (`refresh_baseline_qr_not_found`, zero restarts) rather than restarting blind if no baseline QR decodes (use regular `capture --max-restarts 2` without `--refresh` for a blurred spinner with no readable QR). It preserves all safety gates (zero restarts on `already_logged_in`, `security_challenge` dialogs/OCR, `quick_relogin_available`, or unrecognized screens).
    - Uses `/usr/sbin/screencapture -x -o -l <wid>` into a private `0700` staging directory with a non-dot filename (`frame.png`), hardens to `0600` before atomic promotion to the canonical non-symlink temporary PNG in the resolved process temp directory (`TMPDIR`, e.g. `/private/var/folders/...` on macOS), and returns it in JSON `output_path`; transient empty or missing frames right after relaunch are retried cleanly until the deadline (`capture_frame_unavailable`, zero restarts).
    - Precompiles a one-time macOS Vision `VNDetectBarcodesRequest` and `VNRecognizeTextRequest` helper (`30s` timeout per analysis) locally:
      - Hard-stops immediately (`security_challenge`, zero restarts) if challenge text (`滑块`, `安全验证`, `短信`, `辅助验证`, `封禁`, `冻结`, etc.) is detected.
@@ -131,8 +131,19 @@ If a QR scan is required and the operator only has a single phone with no second
    - Brings official `/Applications/WeChat.app` frontmost via `NSRunningApplication.activate` with a bounded `/usr/bin/open -a /Applications/WeChat.app` fallback (reliable on macOS 14+ immediately after `wait-login`), then verifies `CGPreflightPostEventAccess()`, exact on-screen WeChat main window (`width >= 700, height >= 500`), `com.tencent.xinWeChat` frontmost focus before every click, topmost unoccluded window ownership at the exact click point (`topmostWindowAt`), and relative coordinate bounds (`0 <= x < width`, `0 <= y < height`, finite).
    - Default click sequence: `discover` `(29, 250)` -> `mini_programs` `(155, 260)` -> `pinned_trend_pro` `(350, 355)` -> fallback `recent_trend_pro` `(350, 218)` if `"趋势动物Pro"` is not yet open. Coordinates are overridable via external `0600` JSON config or CLI flags (`--discover`, `--mini-programs`, `--pinned`, `--recent`).
 
-2. Once 「趋势动物Pro」 is `window_visible`, verify with the read-only host probe (`daily_wechat_probe.py`) and hand off to `trend-animals-visual` / `hourly_visual.py recover` (confirming `ProbeResult(status='window_visible', ...)` and zero leftover temporary QR files):
+2. Once 「趋势动物Pro」 is `window_visible`, verify WeChat and 「趋势动物Pro」 window visibility with the read-only host probe (`daily_wechat_probe.py`, expecting `ProbeResult(status='window_visible', ...)`):
 
    ```sh
    PYTHONPATH=~/.config/trend-animals python3 -c "import daily_wechat_probe; print(daily_wechat_probe.probe_wechat_window())"
    ```
+
+3. Before reporting QR cleanup complete or handing off to `trend-animals-visual` / `hourly_visual.py recover`, verify cleanup explicitly (never infer QR cleanup from `daily_wechat_probe.py` alone, which checks process and window visibility only):
+
+   - Confirm `deliver_qr.py` reported `"local_cleanup_ok": true` (and if the iCloud fallback was used, confirm `deliver_qr.py cleanup` succeeded).
+   - Confirm the exact `"$qr_path"` (`output_path` returned by `capture_wechat_qr.py`) is absent on disk:
+
+     ```sh
+     test ! -e "$qr_path"
+     ```
+
+   - If `"local_cleanup_ok"` was `false` or `"$qr_path"` still exists, delete it (`rm -f -- "$qr_path"`) and re-verify `test ! -e "$qr_path"` before reporting cleanup complete.
