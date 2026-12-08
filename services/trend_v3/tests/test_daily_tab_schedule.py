@@ -5675,3 +5675,58 @@ def test_earlier_cutoff_export_accepts_later_legacy_us_member_record(host):
     assert [row["instrument_id"] for row in later["classes"][name]["members"]] == [
         "US-current",
     ]
+
+
+def test_probe_requests_board_scan_on_explicit_calendar_withdrawal(host):
+    day, report_day = "2026-12-08", "2026-12-09"
+    name, page = "综合类", f"{day}T17:40+08:00"
+    rows = [group(name, market=None, data_date=day)]
+    known = {"applicability": {
+        "targets": {"CN": day},
+        "target_evidence": {"CN": {
+            "state": "verified", "kind": "equity", "report_date": report_day,
+            "basis_date": day, "covered_through": day, "sessions": [day],
+            "source": "fixture/cn-equity-calendar",
+        }},
+    }}
+    withdrawn = {"applicability": {
+        "targets": {"CN": None}, "target_evidence": {"CN": {"state": "unknown"}},
+    }}
+    host.tick(f"{day}T16:00:00")
+    host.skill("board", board(
+        f"{day}T16:01:00", f"{day}T09:10+08:00",
+        [rows[0] | {"row_date": "2026-12-07", "indicator": None}],
+    ) | known)
+    host.tick(f"{day}T19:00:00")
+    assert host.skill("board", board(f"{day}T19:01:00", page, rows) | known)[
+        "candidates"
+    ] == [name]
+    assert host.skill("members", membership(
+        name, f"{day}T19:02:00", [member("CN-current", market="CN", data_date=day)],
+        page_timestamp=f"{day}T16:30+08:00",
+    ))["complete"] is True
+
+    host.tick(f"{day}T20:00:00")
+    identical = host.skill("probe", board(f"{day}T20:01:00", page, rows) | known)
+    assert identical["status"] == "unchanged" and identical["scan_required"] is False
+
+    host.tick(f"{day}T21:00:00")
+    observation_only = board(f"{day}T21:01:00", page, rows)
+    del observation_only["applicability"]
+    omitted = host.skill("probe", observation_only)
+    assert omitted["status"] == "unchanged" and omitted["scan_required"] is False
+
+    host.tick(f"{day}T22:00:00")
+    probe = host.skill("probe", board(f"{day}T22:01:00", page, rows) | withdrawn)
+    assert probe["scan_required"] is True and probe["reason"] == "pending_candidates"
+    assert host.skill("board", board(f"{day}T22:02:00", page, rows) | withdrawn)[
+        "candidates"
+    ] == []
+
+    export = host.run_offline(visual_export_command(
+        host, f"{day}T22:03+08:00", day=report_day, launched_at=f"{day}T16:00+08:00",
+    ), capture_output=True, text=True, timeout=10)
+    assert export.returncode == 0, export.stderr
+    scan = json.loads(export.stdout)["classes"][name]
+    assert scan["status"] == "pending_rescan"
+    assert scan["complete"] is False and scan["pending_rescan"] is True

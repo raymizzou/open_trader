@@ -2021,6 +2021,11 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     composite_targets = declared_member_targets(board, args.day, observed) or None
     for row in baseline["rows"]:
         name = row["name"]
+        if (
+            row.get("market") is None
+            and completed_targets_changed(state, name, composite_targets)
+        ):
+            return "pending_candidates"
         applicable = applicable_class(board, row, args.day, observed)
         update = update_status(row.get("indicator"), today)
         lagging_targets = None if applicable else lagging_composite_targets(
