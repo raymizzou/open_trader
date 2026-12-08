@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import re
@@ -810,6 +811,10 @@ def _default_restart_wechat(
     open_app()
 
 
+def _qr_fingerprint(payload: str) -> str:
+    return hashlib.sha256(payload.strip().encode("utf-8")).hexdigest()
+
+
 def is_valid_qr_payload(payload: str) -> bool:
     text = payload.strip()
     if not text or "?" in text or "#" in text or "@" in text:
@@ -942,6 +947,7 @@ def capture_qr(
     *,
     output_path: Path | str | None = None,
     max_restarts: int = 2,
+    refresh: bool = False,
     login_window_timeout: float = 15.0,
     poll_interval: float = 0.5,
     ps_runner: Callable[..., subprocess.CompletedProcess] | None = None,
@@ -957,6 +963,8 @@ def capture_qr(
     """Capture a WeChat login QR window and validate it locally with Vision."""
     if max_restarts < 0:
         raise ValueError("max_restarts must be non-negative")
+    if refresh and max_restarts < 1:
+        raise ValueError("refresh requires max_restarts >= 1")
 
     clock = monotonic or time.monotonic
     sleeper = sleep or time.sleep
@@ -993,6 +1001,10 @@ def capture_qr(
         vision_analyzer: _VisionAnalyzer | None = None
         vision_warmed_up = False
         warmup_compensated = False
+        refresh_pending = refresh
+        stale_qr_fingerprints: set[str] = set()
+        restart_limit = 1 if refresh else max_restarts
+        final_non_ready_reason = "qr_decode_failed"
 
         def analyze_frame(image_path: Path) -> tuple[list[str], list[str]]:
             analyze = (
@@ -1012,7 +1024,7 @@ def capture_qr(
                 text_list = screen_text_reader(image_path)
             return qr_list, text_list
 
-        for restarts in range(max_restarts + 1):
+        for restarts in range(restart_limit + 1):
             try:
                 roots, family = _probe_wechat_processes(
                     run_ps, native_macos=use_native_ps, sleeper=sleeper
@@ -1025,6 +1037,9 @@ def capture_qr(
                     restarts=restarts,
                     reason="process_probe_failed",
                 )
+
+            if restarts == 0 and not family:
+                refresh_pending = False
 
             if not family and ps_runner is None:
                 subprocess.run(
@@ -1108,6 +1123,7 @@ def capture_qr(
                             wid = int(classified_win["window_number"])
                             promote_path: Path | None = None
                             ready_qr_host: str | None = None
+                            refresh_triggered = False
                             try:
                                 try:
                                     with _stage_capture_path(
@@ -1262,7 +1278,46 @@ def capture_qr(
                                                         for p in payloads
                                                         if is_valid_qr_payload(p)
                                                     ]
-                                                    if valid:
+                                                    is_quick_relogin = (
+                                                        _is_quick_relogin_screen(
+                                                            ocr_lines
+                                                        )
+                                                    )
+                                                    has_stale_qr = any(
+                                                        _qr_fingerprint(p)
+                                                        in stale_qr_fingerprints
+                                                        for p in valid
+                                                    )
+                                                    if valid and is_quick_relogin:
+                                                        current_routine_login = False
+                                                        last_login_wid = None
+                                                        last_non_ready_status = (
+                                                            "unknown_login_state"
+                                                        )
+                                                        last_non_ready_reason = (
+                                                            "conflicting_quick_"
+                                                            "relogin_and_qr"
+                                                        )
+                                                    elif refresh_pending and valid:
+                                                        stale_qr_fingerprints.update(
+                                                            _qr_fingerprint(p)
+                                                            for p in valid
+                                                        )
+                                                        current_routine_login = True
+                                                        last_login_wid = wid
+                                                        last_non_ready_status = (
+                                                            "qr_not_ready"
+                                                        )
+                                                        last_non_ready_reason = (
+                                                            "qr_refresh_required"
+                                                        )
+                                                        refresh_pending = False
+                                                        refresh_triggered = True
+                                                    elif (
+                                                        not refresh_pending
+                                                        and valid
+                                                        and not has_stale_qr
+                                                    ):
                                                         os.chmod(stage_path, 0o600)
                                                         promote_path = (
                                                             _create_promote_file(
@@ -1275,9 +1330,17 @@ def capture_qr(
                                                         ready_qr_host = urlsplit(
                                                             valid[0]
                                                         ).hostname
-                                                    elif _is_quick_relogin_screen(
-                                                        ocr_lines
-                                                    ):
+                                                    elif valid:
+                                                        current_routine_login = True
+                                                        last_login_wid = wid
+                                                        last_non_ready_status = (
+                                                            "qr_not_ready"
+                                                        )
+                                                        last_non_ready_reason = (
+                                                            "qr_unchanged_after_"
+                                                            "refresh"
+                                                        )
+                                                    elif is_quick_relogin:
                                                         if owns_output:
                                                             target_path.unlink(
                                                                 missing_ok=True
@@ -1297,14 +1360,29 @@ def capture_qr(
                                                     elif _has_routine_login_text(
                                                         ocr_lines
                                                     ):
-                                                        current_routine_login = True
-                                                        last_login_wid = wid
-                                                        last_non_ready_status = (
-                                                            "qr_not_ready"
-                                                        )
-                                                        last_non_ready_reason = (
-                                                            "qr_decode_failed"
-                                                        )
+                                                        if refresh_pending:
+                                                            current_routine_login = (
+                                                                False
+                                                            )
+                                                            last_login_wid = None
+                                                            last_non_ready_status = (
+                                                                "qr_not_ready"
+                                                            )
+                                                            last_non_ready_reason = (
+                                                                "refresh_baseline_"
+                                                                "qr_not_found"
+                                                            )
+                                                        else:
+                                                            current_routine_login = (
+                                                                True
+                                                            )
+                                                            last_login_wid = wid
+                                                            last_non_ready_status = (
+                                                                "qr_not_ready"
+                                                            )
+                                                            last_non_ready_reason = (
+                                                                "qr_decode_failed"
+                                                            )
                                                     else:
                                                         current_routine_login = False
                                                         last_login_wid = None
@@ -1371,6 +1449,8 @@ def capture_qr(
                                     _remove_promote_file(
                                         promote_path, unwinding=True
                                     )
+                            if refresh_triggered:
+                                break
                 now = clock()
                 if now >= deadline:
                     break
@@ -1386,7 +1466,8 @@ def capture_qr(
                     reason=last_non_ready_reason,
                 )
 
-            if restarts < max_restarts:
+            final_non_ready_reason = last_non_ready_reason
+            if restarts < restart_limit:
                 try:
                     restarter(roots or family)
                 except (OSError, subprocess.SubprocessError):
@@ -1402,8 +1483,8 @@ def capture_qr(
         target_path.unlink(missing_ok=True)
     return CaptureResult(
         status="qr_not_ready",
-        restarts=max_restarts,
-        reason="qr_decode_failed",
+        restarts=restart_limit,
+        reason=final_non_ready_reason,
     )
 
 
@@ -1520,6 +1601,11 @@ def _build_parser() -> argparse.ArgumentParser:
     cap = subparsers.add_parser("capture", help="Capture and verify WeChat login QR.")
     cap.add_argument("--output", type=Path, default=None)
     cap.add_argument("--max-restarts", type=int, default=2)
+    cap.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Force one graceful restart on a live login QR screen before capturing.",
+    )
     cap.add_argument("--timeout", type=float, default=15.0)
     cap.add_argument("--poll-interval", type=float, default=0.5)
     wait = subparsers.add_parser(
@@ -1538,6 +1624,7 @@ def main(argv: list[str] | None = None) -> int:
             result = capture_qr(
                 output_path=args.output,
                 max_restarts=args.max_restarts,
+                refresh=args.refresh,
                 login_window_timeout=args.timeout,
                 poll_interval=args.poll_interval,
             )

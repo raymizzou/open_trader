@@ -9,6 +9,14 @@
 - 显式配置币安模拟盘后，核对台北报告日前一日的加密信号与收盘数据，支持在报告日 7×24 窗口内生成 U 本位 1 倍永续做多和做空计划。计划按模拟账户净值的 2% 及交易所数量步长计算，并核对最小下单量和名义额。富途与币安分别核对账户和预算。
 - Tab 卡片展示永续合约计划、参考价和有效窗口。币安模拟下单和杠杆修改仍禁用，执行接入由 #620 跟进。
 
+## 2026-12-08 — Trend V3 补强微信远程恢复飞书超时、过期刷码与登录后切前台稳定性（#627）
+
+- 针对 Mac mini 原样实测 #3 暴露的 3 项零上下文易错点加固 `services/trend_v3/.agents/skills/wechat-remote-recovery/`：
+  - `deliver_qr.py` 将飞书 HTTP 默认超时 `DEFAULT_HTTP_TIMEOUT` 从 `20.0s` 提升至 `45.0s`（覆盖实测 `24s–34s` 上传耗时，保留 `>= 15.0s` 下限、脱敏与 `finally` 删图保障）。
+  - `capture_wechat_qr.py` 新增 `capture --refresh` 显式刷码选项（须 `max_restarts >= 1`），用于微信 4.x 过期二维码界面仍清晰无“已失效”字样时先在限时内解码记录旧码内存临时指纹再执行最多 1 次受控优雅重启抓新码（未取到旧码指纹时返回 `refresh_baseline_qr_not_found` 零重启停手，不盲目重启；重启后若帧中含任何已知旧码——包括单旧码或新旧混帧——均继续轮询直至换出纯净新码或超时返回 `qr_unchanged_after_refresh` 不出图；若快捷重登文案与二维码同时出现则按冲突界面 `conflicting_quick_relogin_and_qr` 零重启、不出图停手或待画面消除冲突），严格限制显式刷新总重启上限为 1 次，并保留 `already_logged_in`、`security_challenge`（弹窗及 OCR）、L1 `quick_relogin_available` 与未知界面零重启门禁，冷启动未运行微信时不做多余重启。
+  - `open_trend_pro.swift` 将 `activateOfficialWeChat` 扩展至基于单调时钟（`ProcessInfo.processInfo.systemUptime`）的 `4.0s` 窗口，并在协作式 `NSRunningApplication.activate` `0.5s` 未生效时回退调用传入绝对单调截止时间（`min(总截止时间, 当前 + 2.0s)`）的 `/usr/bin/open -a /Applications/WeChat.app`（使进程启动与轮询共享同一预算，绝不超出总激活截止时间，且仍严格核验官方 `com.tencent.xinWeChat` 与可执行路径及每次点击前无遮挡门禁），并在 `--self-test` 补充激活、回退与单调截止预算零 UI 事件自测。
+  - 同步更新 `SKILL.md` 零上下文操作指引（默认 `45.0s` 超时、`--refresh` 过期刷码与 `refresh_baseline_qr_not_found`、L1 `quick_relogin_available` 分支、L1 直通交接与 L2 逐路径 `local_cleanup_ok` + `test ! -e` 删图核验，且 `local_cleanup_ok: false` 时严禁无条件删文件而改为上报 `cleanup_error`）与 `test_wechat_remote_recovery_skill.py` 回归单测；不触碰 `host/*`、数据库或线上发布版本。
+
 ## 2026-12-08 — Trend V3 修复微信抓码预热图尺寸与截屏暂存点文件拒写问题（#627）
 
 - 修复 `services/trend_v3/.agents/skills/wechat-remote-recovery/scripts/capture_wechat_qr.py` 在 Mac mini 实测 #2 中暴露的 2 项真实 macOS 运行时阻塞：
