@@ -128,8 +128,12 @@ class _FuturesDemoTransport:
             if self.delegate is not None:
                 return self.delegate.request(method, url, headers=headers, body=body)
             return self._open(method, url, headers=headers, body=body)
+        except ProbeSecurityError:
+            failure = ProbeSecurityError(
+                "Binance Demo redirect or unsafe request blocked"
+            )
         except BinanceProbeError:
-            raise
+            failure = BinanceTransportError("Binance Demo HTTPS request failed")
         except Exception as error:
             reason = error.reason if isinstance(error, urllib.error.URLError) else error
             if isinstance(reason, TimeoutError):
@@ -494,16 +498,18 @@ class BinanceDemoBroker:
         except BinanceApiError as error:
             if order_lookup and (error.status, error.code) == (400, -2013):
                 return _ORDER_NOT_FOUND
-            raise BrokerUnavailable("Binance Demo API request failed") from None
+            failure = BrokerUnavailable("Binance Demo API request failed")
         except ProbeSecurityError:
-            raise BrokerUnavailable(
+            failure = BrokerUnavailable(
                 "Binance Demo redirect or unsafe request blocked"
-            ) from None
+            )
         except (TimeoutError, ConnectionError):
             raise
         except (BinanceProbeError, OSError, ValueError, http.client.HTTPException):
-            raise BrokerUnavailable("Binance Demo request failed") from None
-        return data
+            failure = BrokerUnavailable("Binance Demo request failed")
+        else:
+            return data
+        raise failure from None
 
     def account_identity(self) -> str:
         scope = (
@@ -768,15 +774,22 @@ class BinanceDemoBroker:
         if rules.max_qty > 0:
             steps = min(steps, step_count(rules.max_qty, rules.step_size))
         sized = decimal_product(Decimal(steps), rules.step_size)
-        if sized < rules.min_qty or decimal_product(sized, price) < rules.min_notional:
-            sized = Decimal(0)
-        if sized and "quantity" in line:
+        minimum_quantity = sized
+        if "quantity" in line:
             requested = quantity_decimal(line["quantity"])
-            if not _order_size_allowed(requested, rules) or (
-                line.get("action") not in ("exit-long", "exit-short")
-                and not self._meets_min_notional(symbol, requested, rules.min_notional)
-            ):
-                sized = Decimal(0)
+            # If the smaller quantity clears the mark-price minimum, both do.
+            minimum_quantity = (
+                min(sized, requested)
+                if _order_size_allowed(requested, rules)
+                else Decimal(0)
+            )
+        if minimum_quantity < rules.min_qty or (
+            line.get("action") not in ("exit-long", "exit-short")
+            and not self._meets_min_notional(
+                symbol, minimum_quantity, rules.min_notional
+            )
+        ):
+            sized = Decimal(0)
         return int(sized) if is_integer_step(line) else Decimal(format_quantity(sized))
 
     def market_open(self, line, *, after_close=False) -> bool:

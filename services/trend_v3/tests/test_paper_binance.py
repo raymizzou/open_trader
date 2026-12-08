@@ -815,6 +815,7 @@ def test_find_order_reconciliation_statuses_and_conflicts():
 def test_error_handling_timeouts_api_errors_and_redaction(monkeypatch):
     from urllib.error import URLError
 
+    from trend_v3.binance_demo_probe import BinanceTransportError
     from trend_v3.paper_binance import BinanceDemoBroker
 
     http = DemoHTTP()
@@ -823,6 +824,42 @@ def test_error_handling_timeouts_api_errors_and_redaction(monkeypatch):
     signature = "b" * 64
     leak = f"{KEY} {SECRET} signature={signature}"
     order = ("GET", "/fapi/v1/order")
+
+    def assert_safe(error, message):
+        assert str(error) == message
+        pending = [error]
+        seen = set()
+        while pending:
+            item = pending.pop()
+            if item is None or item in seen:
+                continue
+            seen.add(item)
+            assert all(
+                value not in rendering
+                for value in (KEY, SECRET, "signature", leak)
+                for rendering in (str(item), repr(item))
+            )
+            pending.extend((item.__cause__, item.__context__))
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    class FailingDelegate:
+        def __init__(self, kind):
+            self.kind = kind
+
+        def request(self, method, url, *, headers=None, body=None):
+            raise self.kind(f"boom {leak} {url} {headers}")
+
+    for kind, message in (
+        (BinanceTransportError, "Binance Demo request failed"),
+        (ProbeSecurityError, "Binance Demo redirect or unsafe request blocked"),
+        (RuntimeError, "Binance Demo request failed"),
+    ):
+        broker_with_failing_delegate = demo_broker(FailingDelegate(kind))
+        with pytest.raises(BrokerUnavailable) as exc:
+            broker_with_failing_delegate.snapshot()
+        assert_safe(exc.value, message)
+
     for failure, expected, message in (
         (TimeoutError(leak), TimeoutError, "Binance Demo HTTPS request timed out"),
         (
@@ -850,34 +887,13 @@ def test_error_handling_timeouts_api_errors_and_redaction(monkeypatch):
         http.responses[order] = failure
         with pytest.raises(expected) as exc:
             broker.find_order(line, TOKEN, None, "0.0011")
-        assert str(exc.value) == message
-        assert all(value not in repr(exc.value) for value in (KEY, SECRET, signature))
-
-    class FailingDelegate:
-        def request(self, method, url, *, headers=None, body=None):
-            raise RuntimeError(f"boom {KEY} {SECRET} {url} {headers}")
-
-    broker_with_failing_delegate = demo_broker(FailingDelegate())
-    with pytest.raises(BrokerUnavailable, match="^Binance Demo request failed$") as exc:
-        broker_with_failing_delegate.snapshot()
-    pending = [exc.value]
-    seen = set()
-    while pending:
-        error = pending.pop()
-        if error is None or error in seen:
-            continue
-        seen.add(error)
-        assert all(
-            value not in rendering
-            for value in (KEY, SECRET, "signature=")
-            for rendering in (str(error), repr(error))
-        )
-        pending.extend((error.__cause__, error.__context__))
+        assert_safe(exc.value, message)
 
     broker.base_url = "https://demo-api.binance.com"
     http.calls.clear()
-    with pytest.raises(BrokerUnavailable):
+    with pytest.raises(BrokerUnavailable) as exc:
         broker.snapshot()
+    assert_safe(exc.value, "Binance Demo redirect or unsafe request blocked")
     assert http.calls == []
 
     class FailingOpener:
@@ -904,7 +920,7 @@ def test_error_handling_timeouts_api_errors_and_redaction(monkeypatch):
     ):
         with pytest.raises(expected) as exc:
             real_transport_broker.snapshot()
-        assert str(exc.value) == message
+        assert_safe(exc.value, message)
 
 
 def test_receipt_reader_is_readonly_and_independent(monkeypatch):
@@ -1301,6 +1317,8 @@ def test_place_market_rechecks_deadline_after_on_submit(tmp_path):
 
 
 def test_min_notional_uses_live_mark_price_on_both_sides():
+    from decimal import Decimal
+
     http = account_http()
     broker = demo_broker(http)
     line = order_line(broker)
@@ -1355,6 +1373,37 @@ def test_min_notional_uses_live_mark_price_on_both_sides():
             )["state"]
             == "filled"
         )
+    assert all((method, path) != premium for method, path, *_ in http.calls)
+
+    account = http.responses["GET", "/fapi/v2/account"]
+    account["assets"][0]["availableBalance"] = "51.5"
+    unfrozen = {key: value for key, value in line.items() if key != "quantity"}
+    for reference, mark, expected in (
+        ("46637", "45000", Decimal(0)),
+        ("45000", "46000", Decimal("0.0011")),
+    ):
+        http.responses[premium] = {"symbol": "BTCUSDT", "markPrice": mark}
+        for candidate in (unfrozen, line):
+            http.calls.clear()
+            assert (
+                broker.capacity({**candidate, "reference_price": reference}) == expected
+            )
+            requests = [
+                params
+                for method, path, params, _ in http.calls
+                if (method, path) == premium
+            ]
+            assert requests == [{"symbol": "BTCUSDT"}]
+
+    http.responses[premium]["markPrice"] = "45000"
+    http.calls.clear()
+    assert broker.capacity(
+        {
+            **line,
+            "reference_price": "45000",
+            "action": "exit-long",
+        }
+    ) == Decimal("0.0011")
     assert all((method, path) != premium for method, path, *_ in http.calls)
 
 
