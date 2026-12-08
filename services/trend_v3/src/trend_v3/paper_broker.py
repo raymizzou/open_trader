@@ -3,7 +3,7 @@
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 
-from .paper_evidence import text
+from .paper_evidence import decimal, text
 from .paper_futu import FUTURES_MARKETS, SECURITIES_MARKETS, SIMULATE, BrokerUnavailable
 
 FUTU_MARKETS = frozenset(
@@ -309,11 +309,30 @@ def _restore_parts(routes, parts, *, partial=False):
                 route.broker.restore_scope(parts[route.name])
 
 
+def _valid_futures_multiplier(frozen, line) -> bool:
+    code = line.get("code")
+    if not text(code):
+        return False
+    frozen_multiplier = decimal(frozen["multipliers"].get(code))
+    line_multiplier = decimal(line.get("multiplier"))
+    return (
+        frozen_multiplier is not None
+        and line_multiplier is not None
+        and frozen_multiplier > 0
+        and frozen_multiplier == line_multiplier
+    )
+
+
 def _compatible_frozen_account(route, plan, line, frozen):
     classify = attempt_route_reader(route.broker)
     if classify is not None:
         return classify(plan, line) is not None
     category, trade_market = frozen["category"], frozen["market"]
+    if (
+        category == "futures" and line["product"] == "future"
+        and not _valid_futures_multiplier(frozen, line)
+    ):
+        return False
     if route._declared_categories is not None:
         return category in route._declared_categories
     if PRODUCT_CATEGORIES.get(line["product"]) != category:
@@ -375,7 +394,10 @@ def valid_frozen_account(plan, line) -> bool:
             and market in SECURITIES_MARKETS.get(trade_market, ())
         )
     if category == "futures" and product == "future":
-        return market in FUTURES_MARKETS.get(trade_market, ())
+        return (
+            market in FUTURES_MARKETS.get(trade_market, ())
+            and _valid_futures_multiplier(frozen, line)
+        )
     if product != "crypto" or market not in {"CC", "CRYPTO"}:
         return False
     if category == "crypto":
@@ -385,6 +407,7 @@ def valid_frozen_account(plan, line) -> bool:
         and trade_market == "CRYPTO"
         and frozen["currency"] == "USDT"
         and line.get("contract_type") == "PERPETUAL"
+        and frozen["multipliers"] == {}
     )
 
 

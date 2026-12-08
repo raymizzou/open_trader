@@ -1588,6 +1588,27 @@ def test_pending_only_reconcile_skips_find_order_when_scope_restore_crosses_clos
     assert any(kind == "history" for kind, _ in sdk.calls)
 
 
+def offline_binance_only_broker(tmp_path, monkeypatch, sdk, http):
+    offline_demo_transport(monkeypatch, http)
+    monkeypatch.setattr(
+        paper_cli,
+        "FutuPaperBroker",
+        lambda config, **options: (FutuPaperBroker(config, sdk=sdk, **options)),
+    )
+    config = paper_settings() | {
+        "accounts": {
+            "futu-crypto": {
+                "id": 43,
+                "category": "crypto",
+                "trade_market": "CRYPTO",
+                "currency": "USD",
+            }
+        },
+        "binance": demo_settings(tmp_path),
+    }
+    return paper_cli.build_broker(tmp_path, config)
+
+
 @pytest.mark.parametrize("corrupt", [False, "missing", "contradictory"])
 def test_binance_only_weekend_plan_preserves_valid_futu_holding_and_invalidates_corrupt_scope(  # noqa: E501
     tmp_path,
@@ -1633,24 +1654,7 @@ def test_binance_only_weekend_plan_preserves_valid_futu_holding_and_invalidates_
     sdk.writes.clear()
     http.calls.clear()
 
-    offline_demo_transport(monkeypatch, http)
-    monkeypatch.setattr(
-        paper_cli,
-        "FutuPaperBroker",
-        lambda config, **options: (FutuPaperBroker(config, sdk=sdk, **options)),
-    )
-    config = paper_settings() | {
-        "accounts": {
-            "futu-crypto": {
-                "id": 43,
-                "category": "crypto",
-                "trade_market": "CRYPTO",
-                "currency": "USD",
-            }
-        },
-        "binance": demo_settings(tmp_path),
-    }
-    broker = paper_cli.build_broker(tmp_path, config)
+    broker = offline_binance_only_broker(tmp_path, monkeypatch, sdk, http)
     try:
         assert set(broker.account_scope()) == {"paper-binance-usdm"}
         saturday = NOW.replace(month=12, day=12)
@@ -1681,3 +1685,140 @@ def test_binance_only_weekend_plan_preserves_valid_futu_holding_and_invalidates_
             ] == [("US.ABC", "100", "13")]
     finally:
         broker.close()
+
+
+@pytest.mark.parametrize("multiplier_case", ["matching", "mismatched", "missing"])
+def test_binance_only_weekend_plan_validates_frozen_futures_multiplier(
+    tmp_path,
+    monkeypatch,
+    multiplier_case,
+):
+    sdk, http = StockAndFutureOpenD(), demo_http()
+    database = tmp_path / "paper.sqlite"
+    futu = FutuPaperBroker({"port": 11111}, sdk=sdk)
+    mounted = CompositePaperBroker([futu_route(futu)])
+    projection, facts = report("MESmain", product="future")
+    route = facts["instruments"]["MESmain"]["route"]["value"]
+    route.update(
+        code="US.MES2612",
+        contract_root="MES",
+        delivery_month="2026-12",
+        underlying_id="MESmain",
+        tradable_contract_verified=True,
+        multiplier="5",
+        account=futu.planning_account("US", "future", "USD", "US.MES2612", "5"),
+    )
+    service = PaperEntry(database, mounted, session(), verify_reply=offline_reply)
+    prior = service.plan(projection, facts, now=NOW)
+    [line] = prior["lines"]
+    assert (line["code"], line["quantity"], line["multiplier"]) == (
+        "US.MES2612",
+        6,
+        "5",
+    )
+    assert service.approve(
+        prior["id"],
+        approval(prior, NOW, delivered_at=NOW.isoformat()),
+        now=NOW,
+    )
+    opening = datetime.fromisoformat(line["opens_at"])
+    [placed] = service.submit(prior["id"], now=opening)
+    assert placed["state"] == "active"
+    [order] = sdk.futures.writes
+    sdk.futures.history = [
+        order
+        | {
+            "order_id": "paper-a",
+            "order_status": "FILLED_ALL",
+            "dealt_qty": 6,
+            "dealt_avg_price": "20",
+        }
+    ]
+    sdk.futures.positions = [
+        {
+            "acc_id": 43,
+            "code": "US.MES2612",
+            "qty": 6,
+            "nominal_price": "21",
+            "currency": "USD",
+            "cost_price_valid": True,
+            "cost_price": "20",
+            "unrealized_pl": "30",
+        }
+    ]
+    earlier = opening + timedelta(seconds=1)
+    [filled] = service.reconcile(prior["id"], now=earlier)
+    assert (filled["state"], filled["reconciled"]) == ("filled", True)
+    original = frozen_position(database)
+    assert (
+        original["code"],
+        original["quantity"],
+        original["attribution_verified"],
+        original["unrealized_pnl"],
+        original["as_of"],
+    ) == (
+        "US.MES2612",
+        "6",
+        True,
+        "30",
+        earlier.isoformat(),
+    )
+
+    scope = prior["account_scope"][line["account"]]
+    if multiplier_case == "mismatched":
+        scope["multipliers"]["US.MES2612"] = "50"
+    elif multiplier_case == "missing":
+        del scope["multipliers"]["US.MES2612"]
+    with transaction(database) as store:
+        store.execute(
+            "UPDATE plans SET body=? WHERE id=?", (json.dumps(prior), prior["id"])
+        )
+
+    mounted.close()
+    for adapter in (sdk, sdk.futures):
+        adapter.calls.clear()
+        adapter.quote_calls.clear()
+        adapter.writes.clear()
+    broker = offline_binance_only_broker(tmp_path, monkeypatch, sdk, http)
+    try:
+        assert set(broker.account_scope()) == {"paper-binance-usdm"}
+        saturday = NOW.replace(month=12, day=12)
+        projection, facts = saturday_btc_facts(tmp_path, broker, saturday)
+        weekend = PaperEntry(database, broker, session() | {"date": projection["date"]})
+        plan = weekend.plan(projection, facts, now=saturday)
+        assert [(row["code"], row["quantity"]) for row in plan["lines"]] == [
+            ("CC.BTCUSDT", "0.0022"),
+        ]
+        for adapter in (sdk, sdk.futures):
+            assert adapter.calls == adapter.quote_calls == adapter.writes == []
+        assert http.calls and all(method == "GET" for method, *_ in http.calls)
+
+        with transaction(database) as store:
+            holdings = weekend.read_status(store, saturday, verified_holdings=True)[
+                "holdings"
+            ]["positions"]
+        position = frozen_position(database)
+        if multiplier_case == "matching":
+            assert position == original
+            assert [
+                (row["code"], row["quantity"], row["unrealized_pnl"])
+                for row in holdings
+            ] == [("US.MES2612", "6", "30")]
+        else:
+            assert (position["attribution_verified"], position["unrealized_pnl"]) == (
+                False,
+                None,
+            )
+            assert holdings == []
+    finally:
+        broker.close()
+
+    target_route = "futu" if multiplier_case == "matching" else None
+    assert futu._attempt_route_name(prior, line) == target_route
+    assert mounted.attempt_route_name(prior, line) == target_route
+    scope_only = SimpleNamespace(
+        environment=futu.environment,
+        account_scope=futu.account_scope,
+    )
+    fallback = CompositePaperBroker([futu_route(scope_only)])
+    assert fallback.attempt_route_name(prior, line) == target_route

@@ -310,8 +310,18 @@ class FutuPaperBroker:
                 and market in SECURITIES_MARKETS.get(trade_market, ())
             )
         elif category == "futures":
-            matches = product == "future" and market in FUTURES_MARKETS.get(
-                trade_market, (),
+            code = line.get("code")
+            frozen_multiplier = (
+                decimal(frozen["multipliers"].get(code)) if text(code) else None
+            )
+            line_multiplier = decimal(line.get("multiplier"))
+            matches = (
+                product == "future"
+                and market in FUTURES_MARKETS.get(trade_market, ())
+                and frozen_multiplier is not None
+                and line_multiplier is not None
+                and frozen_multiplier > 0
+                and frozen_multiplier == line_multiplier
             )
         else:
             matches = (
