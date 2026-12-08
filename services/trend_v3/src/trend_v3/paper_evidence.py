@@ -77,7 +77,7 @@ def member_page_strength_eligible(row):
     if threshold is None:
         return True
     proof = row.get("class_page_evidence")
-    if not isinstance(proof, dict) or proof.get("state", "verified") != "verified":
+    if not isinstance(proof, dict) or proof.get("state") != "verified":
         return False
     score = decimal(proof.get("class_page_strength"))
     return score is not None and threshold <= score <= 100
@@ -167,7 +167,6 @@ def bridge_observations(report, selection, info):
             or not isinstance(labels, list)
             or event not in labels
             or not row["sources"]
-            or not member_page_strength_eligible(row)
         ):
             raise ValueError("daily observation evidence unverified")
     if projected:

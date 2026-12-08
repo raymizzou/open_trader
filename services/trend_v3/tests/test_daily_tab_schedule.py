@@ -870,6 +870,54 @@ def test_hourly_board_exports_new_composite_class_under_updating_header(
     assert acquisition["rows"][-1]["name"] == "老登资产代表"
 
 
+def test_hourly_same_page_uses_previous_daily_roster_for_first_read(host):
+    page = "2026-12-01T09:30+08:00"
+    rows = [group(f"既有 {index}", strength=55, data_date="2026-11-30")
+            for index in range(22)]
+    host.tick("2026-12-01T08:00:00")
+    host.closeout("2026-12-01", board(
+        "2026-12-01T15:14:00", page, rows,
+    ) | {"page_evidence": "fixture/screen"})
+
+    host.tick("2026-12-01T16:00:00")
+    current = board("2026-12-01T16:01:00", page, [
+        *rows, group("老登资产代表", market=None),
+    ])
+    assert host.skill("board", current)["candidates"] == ["老登资产代表"]
+
+
+@pytest.mark.parametrize(
+    "change", ["replacement", "strength", "version", "settled", "date"],
+)
+def test_hourly_same_page_detects_class_changes_at_constant_row_count(host, change):
+    day, page = "2026-12-02", "2026-12-02T07:50+08:00"
+    previous = {
+        "replacement": group("更换", strength=55),
+        "strength": group("达标", strength=79),
+        "version": group("达标", version="v0"),
+        "settled": group("达标", indicator="flashing_yellow"),
+        "date": group("达标", data_date="2026-11-30"),
+    }[change]
+    current = group("达标", version="v1") if change == "version" else group("达标")
+    fillers = [group(f"中间 {index}", strength=55) for index in range(20)]
+    host.tick("2026-12-01T16:00:00")
+    host.tick(f"{day}T08:00:00")
+    assert host.skill("board", board(
+        f"{day}T08:01:00", page, [previous, group("先完成", strength=79), *fillers],
+    ))["candidates"] == []
+    host.tick(f"{day}T09:00:00")
+    assert host.skill("board", board(
+        f"{day}T09:01:00", page, [previous, group("先完成"), *fillers],
+    ))["candidates"] == ["先完成"]
+    assert host.skill("members", membership(
+        "先完成", f"{day}T09:02:00", [member("finished")],
+    ))["complete"] is True
+    host.tick(f"{day}T10:00:00")
+    assert host.skill("board", board(
+        f"{day}T10:01:00", page, [current, group("先完成"), *fillers],
+    ))["candidates"] == ["达标"]
+
+
 def visual_launch(host, day="2026-12-02"):
     return json.loads((host.state / f"{day}.launch.json").read_bytes())["launch"]
 
@@ -961,20 +1009,25 @@ def test_hourly_option_series_requires_contract_scan_before_completion(host):
     contracts = [
         member(
             code, name=name, data_date="2026-12-07", instrument_type="option",
-            strength=99, temperature="热", signals=[label],
+            strength=99, temperature="热", signals=[label], expiry_group=expiry,
         )
-        for code, name, label in (
-            ("90007852", "深证100ETF沽3月4100", "温转热"),
-            ("90007846", "深证100ETF沽3月3500", "波动率放大"),
-            ("fixture-dec", "深证100ETF沽12月4100", "波动率放大"),
-            ("fixture-jun", "深证100ETF沽6月4100", "波动率放大"),
-            ("fixture-jan", "深证100ETF沽1月4100", "波动率放大"),
+        for code, name, label, expiry in (
+            ("90007852", "深证100ETF沽3月4100", "温转热", "2027年03月"),
+            ("90007846", "深证100ETF沽3月3500", "波动率放大", "2027年03月"),
+            ("fixture-dec", "深证100ETF沽12月4100", "波动率放大", "2026年12月"),
+            ("fixture-jun", "深证100ETF沽6月4100", "波动率放大", "2027年06月"),
+            ("fixture-jan", "深证100ETF沽1月4100", "波动率放大", "2027年01月"),
         )
     ]
     complete = membership(
         group_name, "2026-12-08T09:08:00", contracts, page="series_components",
         series=series,
-        expiry_groups=["2026年12月", "2027年03月", "2027年06月", "2027年01月"],
+        expiry_groups=[
+            {"name": expiry, "count": count} for expiry, count in (
+                ("2026年12月", 1), ("2027年03月", 2),
+                ("2027年06月", 1), ("2027年01月", 1),
+            )
+        ],
     )
     for minute, damage in enumerate((
         {"tail_seen": False},
@@ -1018,6 +1071,135 @@ def test_hourly_option_series_requires_contract_scan_before_completion(host):
     assert members["90007852"]["name"] == "深证100ETF沽3月4100"
     assert members["90007852"]["signals"] == ["温转热"]
     assert members["90007846"]["signals"] == ["波动率放大"]
+    assert members["90007852"]["expiry_group"] == "2027年03月"
+
+
+OPTION_CLASS = "股指期权"
+OPTION_DATE = "2026-12-08"
+
+
+def option_series_member(name):
+    return member(
+        name, name=name, data_date="2026-12-07", instrument_type="option_series",
+        temperature="热", signals=["温转热"],
+    )
+
+
+def option_contract_scan(series, time, **extra):
+    expiry = "2027年03月"
+    contracts = [
+        member(
+            series + "-contract", data_date="2026-12-07", instrument_type="option",
+            expiry_group=expiry,
+        ),
+    ]
+    return membership(
+        OPTION_CLASS, f"{OPTION_DATE}T{time}:00", contracts, page="series_components",
+        series=series, expiry_groups=[{"name": expiry, "count": len(contracts)}],
+    ) | extra
+
+
+def open_option_hourly_board(host):
+    page = f"{OPTION_DATE}T07:50+08:00"
+    rows = [group(
+        OPTION_CLASS, version="option-v1", market=None, data_date="2026-12-07",
+    )]
+    host.tick("2026-12-07T16:00:00")
+    host.skill("board", board(
+        "2026-12-07T16:01:00", "2026-12-07T15:30+08:00",
+        [rows[0] | {"version": "option-v0"}],
+    ))
+    host.tick(f"{OPTION_DATE}T08:00:00")
+    assert host.skill("board", board(f"{OPTION_DATE}T08:01:00", page, rows))[
+        "candidates"
+    ] == [OPTION_CLASS]
+    return page, rows
+
+
+def export_option_hourly_class(host):
+    result = host.run_offline(visual_export_command(
+        host, f"{OPTION_DATE}T09:10+08:00", day=OPTION_DATE,
+        launched_at="2026-12-07T16:00+08:00",
+    ), capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)["classes"][OPTION_CLASS]
+
+
+def test_visual_export_uses_latest_complete_first_level_series_manifest(host):
+    page, rows = open_option_hourly_board(host)
+    assert host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T08:02:00", [option_series_member("A")],
+    ))["pending_series"] == ["A"]
+
+    host.tick(f"{OPTION_DATE}T09:00:00")
+    host.skill("board", board(f"{OPTION_DATE}T09:01:00", page, rows))
+    assert host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T09:02:00",
+        [option_series_member("A"), option_series_member("B")],
+    ))["pending_series"] == ["A", "B"]
+    assert host.skill("members", option_contract_scan("A", "09:05"))[
+        "pending_series"
+    ] == ["B"]
+
+    projected = export_option_hourly_class(host)
+    assert projected["complete"] is False
+    assert projected["pending_series"] == ["B"]
+    assert projected["observed_at"] == f"{OPTION_DATE}T09:02:00+08:00"
+
+
+@pytest.mark.parametrize("continuation", ["same-page", "new-page", "repeat-class"])
+def test_hourly_option_series_progress_survives_next_board_read(host, continuation):
+    page, rows = open_option_hourly_board(host)
+    required = [option_series_member("A"), option_series_member("B")]
+    assert host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T08:02:00", required,
+    ))["pending_series"] == ["A", "B"]
+    assert host.skill("members", option_contract_scan("A", "08:03"))[
+        "pending_series"
+    ] == ["B"]
+
+    host.tick(f"{OPTION_DATE}T09:00:00")
+    if continuation == "new-page":
+        page = f"{OPTION_DATE}T08:50+08:00"
+    current = board(f"{OPTION_DATE}T09:01:00", page, rows)
+    assert host.skill("probe", current)["scan_required"] is True
+    assert host.skill("board", current)["candidates"] == [OPTION_CLASS]
+    if continuation == "repeat-class":
+        assert host.skill("members", membership(
+            OPTION_CLASS, f"{OPTION_DATE}T09:02:00", required,
+        ))["pending_series"] == ["B"]
+    assert host.skill("members", option_contract_scan("B", "09:05"))["complete"] is True
+    assert export_option_hourly_class(host)["complete"] is True
+
+
+@pytest.mark.parametrize(
+    "gap", ["missing-groups", "one-of-four", "missing-month", "unknown-month"],
+)
+def test_hourly_option_series_requires_verified_expiry_coverage(host, gap):
+    open_option_hourly_board(host)
+    host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T08:02:00", [option_series_member("A")],
+    ))
+    proof = option_contract_scan("A", "08:03")
+    if gap == "missing-groups":
+        del proof["expiry_groups"]
+    elif gap == "one-of-four":
+        proof.update(
+            member_count=4, tail_reconciled=True,
+            reconciliation_evidence="fixture tail",
+        )
+        proof["expiry_groups"].extend(
+            {"name": month, "count": 1}
+            for month in ("2026年12月", "2027年01月", "2027年06月")
+        )
+    elif gap == "missing-month":
+        del proof["members"][0]["expiry_group"]
+    else:
+        proof["members"][0]["expiry_group"] = "2028年03月"
+    result = host.skill("members", proof)
+    assert result["status"] == "partial"
+    assert result["complete"] is False
+    assert result["pending_series"] == ["A"]
 
 
 def test_hourly_visual_probe_skips_full_scan_only_when_settled_baseline_matches(host):

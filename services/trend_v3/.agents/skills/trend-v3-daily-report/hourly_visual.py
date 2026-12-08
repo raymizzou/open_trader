@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import sys
+from collections import Counter
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -180,30 +181,42 @@ def has_verified_date_conflict(board, row, report_day, updated, observed):
     )
 
 
+def threshold_strength(strength):
+    return strength is not None and (
+        Decimal(strength) >= 80 or Decimal(strength) <= 20
+    )
+
+
 def drilldown_candidate(
-    state, row, updated, key, row_date, *, applicable, update, added_to_page=False,
+    state, row, updated, key, row_date, *, applicable, update, changed_on_page=False,
+    series_progress=None,
 ):
     version = key[1] if key[0] == "class" else None
     previous_class = state.get("prior_classes", {}).get(row["name"])
     completed = state.get("completed", {}).get(row["name"])
     strength = strength_value(row.get("strength"))
     if (
-        (state.get("advanced") or added_to_page)
+        (state.get("advanced") or changed_on_page or series_progress)
         and applicable
-        and strength is not None
-        and (Decimal(strength) >= 80 or Decimal(strength) <= 20)
+        and threshold_strength(strength)
         and update not in ("stale", "updating")
         and board_text(row.get("source"))
-        and (version is None or version != previous_class)
+        and (
+            version is None or version != previous_class
+            or changed_on_page or series_progress
+        )
         and completed != key and (version is not None or completed is None)
         and row_date and row_date <= updated.date().isoformat()
     ):
-        return {"version": key, "row_date": row_date}
+        candidate = {"version": key, "row_date": row_date}
+        if series_progress:
+            candidate["series"] = series_progress
+        return candidate
     return None
 
 
 def confirmed_ineligible_candidate(
-    state, board, row, current, updated, observed, report_day,
+    state, board, row, current, updated, observed, report_day, *, changed_on_page=False,
 ):
     if row is None:
         return True
@@ -218,7 +231,7 @@ def confirmed_ineligible_candidate(
     update = update_status(row.get("indicator"), updated.date() == observed.date())
     return (
         completed == key or (version is None and completed is not None)
-        or (version is not None and version == previous_class)
+        or (version is not None and version == previous_class and not changed_on_page)
         or (
             update not in ("stale", "updating") and strength is not None
             and Decimal(20) < Decimal(strength) < Decimal(80)
@@ -304,6 +317,7 @@ def read_probe_scope(state, args):
         "publishable_by_page": {},
         "unsettled_observed_at": None,
         "pending_candidates": {},
+        "pending_series": {},
     }
 
 
@@ -332,6 +346,28 @@ def prune_page_map(entries, updated):
         page: value for page, value in entries.items()
         if (at := instant(page)) is not None and at > updated
     }
+
+
+def class_roster_facts(rows):
+    return {
+        row["name"]: {
+            "strength": strength_value(row.get("strength")),
+            "version": row.get("version"), "indicator": row.get("indicator"),
+            "row_date": valid_date(row.get("row_date")),
+        }
+        for row in rows
+    }
+
+
+def class_changed_on_page(current, previous):
+    return (
+        current["version"] != previous["version"]
+        or current["row_date"] != previous["row_date"]
+        or (current["indicator"] != "flashing_yellow"
+            and previous["indicator"] == "flashing_yellow")
+        or (threshold_strength(current["strength"])
+            and not threshold_strength(previous["strength"]))
+    )
 
 
 def board_observation(state, args, board, observed):
@@ -381,8 +417,9 @@ def board_observation(state, args, board, observed):
         )
         if baseline is not None:
             previous = page_time(baseline).isoformat()
+            baseline_rows = full_board_rows(baseline)
             old_versions = {
-                row["name"]: row["version"] for row in full_board_rows(baseline)
+                row["name"]: row["version"] for row in baseline_rows
                 if board_text(row.get("source")) and board_text(row.get("version"))
                 and row.get("indicator") != "flashing_yellow"
             }
@@ -393,6 +430,10 @@ def board_observation(state, args, board, observed):
                 prior_classes={}, completed={},
             )
             scope["pending_candidates"] = {}
+            scope["complete_roster"] = {
+                "page_timestamp": previous, "rows": class_roster_facts(baseline_rows),
+                "changed_classes": [],
+            }
     if current != previous:
         state.update(
             page_timestamp=current, advanced=previous is not None,
@@ -400,18 +441,51 @@ def board_observation(state, args, board, observed):
         )
         scope["pending_candidates"] = {}
     rows_by_name = {row["name"]: row for row in rows}
+    roster_facts = class_roster_facts(rows)
     previous_roster = scope.get("complete_roster", {})
-    added = set()
+    changed = set()
     if previous_roster.get("page_timestamp") == current:
-        added.update(previous_roster["added_classes"])
-        if len(rows) > len(previous_roster["names"]):
-            added.update(rows_by_name.keys() - set(previous_roster["names"]))
-    added.intersection_update(rows_by_name)
+        changed.update(previous_roster.get(
+            "changed_classes", previous_roster.get("added_classes", []),
+        ))
+        previous_facts = previous_roster.get("rows", {})
+        previous_names = previous_facts.keys() or set(previous_roster.get("names", []))
+        # Keep every observed roster for comparison, but only a proven row
+        # can establish a same-page change that authorizes a later drilldown.
+        changed.update(publishable_facts.keys() - previous_names)
+        changed.update(
+            name for name, facts in roster_facts.items()
+            if name in publishable_facts and name in previous_facts
+            and class_changed_on_page(facts, previous_facts[name])
+        )
+    changed.intersection_update(rows_by_name)
     scope["complete_roster"] = {
         "page_timestamp": current,
-        "names": list(rows_by_name),
-        "added_classes": sorted(added),
+        "rows": roster_facts,
+        "changed_classes": sorted(changed),
     }
+    pending_series = scope.setdefault("pending_series", {})
+    for name, progress in list(pending_series.items()):
+        row = rows_by_name.get(name)
+        if row is None:
+            del pending_series[name]
+            continue
+        if not board_text(row.get("source")):
+            continue
+        version = class_version_key(row, current)
+        row_date = valid_date(row.get("row_date"))
+        if (
+            (version != progress["version"]
+             and (version[0] == "class" or progress["version"][0] == "page"))
+            or (row_date is not None and row_date != progress["row_date"])
+            or has_verified_date_conflict(board, row, args.day, updated, observed)
+            or (
+                row.get("indicator") != "flashing_yellow"
+                and (score := strength_value(row.get("strength"))) is not None
+                and Decimal(20) < Decimal(score) < Decimal(80)
+            )
+        ):
+            del pending_series[name]
     candidates, classes = {}, []
     for row in rows:
         name = row["name"]
@@ -429,7 +503,7 @@ def board_observation(state, args, board, observed):
             state["class_versions"][name] = version
         if candidate := drilldown_candidate(
             state, row, updated, key, row_date, applicable=applicable, update=update,
-            added_to_page=name in added,
+            changed_on_page=name in changed, series_progress=pending_series.get(name),
         ):
             candidates[name] = candidate
     pending = {
@@ -437,6 +511,7 @@ def board_observation(state, args, board, observed):
         if name not in candidates and state["completed"].get(name) != item["version"]
         and not confirmed_ineligible_candidate(
             state, board, rows_by_name.get(name), current, updated, observed, args.day,
+            changed_on_page=name in changed,
         )
     }
     pending.update(candidates)
@@ -466,12 +541,32 @@ def board_observation(state, args, board, observed):
 
 IDENTITY = ("market", "instrument_type", "instrument_id")
 FIELDS = ("temperature", "strength", "signals")
-MEMBER_METADATA = ("name", "requires_series_drilldown")
+MEMBER_METADATA = ("name", "requires_series_drilldown", "expiry_group")
 CLASS_COMPONENTS = "class_components"
 SERIES_COMPONENTS = "series_components"
 
 
-def verified_members(proof, row_date, observed_date=None, *, page=CLASS_COMPONENTS):
+def expiry_group_counts(proof):
+    groups = proof.get("expiry_groups")
+    if not isinstance(groups, list) or not groups:
+        return None
+    counts = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            return None
+        name, count = group.get("name"), group.get("count")
+        if (
+            not board_text(name) or name in counts
+            or type(count) is not int or count < 0
+        ):
+            return None
+        counts[name] = count
+    return counts
+
+
+def verified_members(
+    proof, row_date, observed_date=None, *, page=CLASS_COMPONENTS, legacy_series=False,
+):
     members = proof.get("members")
     observed = instant(proof.get("observed_at"))
     max_date = (
@@ -483,6 +578,10 @@ def verified_members(proof, row_date, observed_date=None, *, page=CLASS_COMPONEN
         or not board_text(proof.get("source"))
         or valid_date(row_date) is None or max_date is None
     ):
+        return {}, {}, False
+    check_expiry = page == SERIES_COMPONENTS and not legacy_series
+    expiry_counts = expiry_group_counts(proof) if check_expiry else {}
+    if expiry_counts is None:
         return {}, {}, False
     facts, stale_facts = {}, {}
     seen = set()
@@ -523,6 +622,11 @@ def verified_members(proof, row_date, observed_date=None, *, page=CLASS_COMPONEN
             fact["name"] = row["name"]
         if row.get("requires_series_drilldown") is True:
             fact["requires_series_drilldown"] = True
+        if check_expiry:
+            expiry = row.get("expiry_group")
+            if not board_text(expiry) or expiry not in expiry_counts:
+                continue
+            fact["expiry_group"] = expiry
         if data_date == row_date:
             facts[identity] = fact
         else:
@@ -539,6 +643,12 @@ def verified_members(proof, row_date, observed_date=None, *, page=CLASS_COMPONEN
             proof, proof.get("member_count"), scanned_count, allow_zero_visible=True,
         )
     )
+    if check_expiry:
+        actual = Counter(
+            fact["expiry_group"]
+            for rows in (facts, stale_facts) for fact in rows.values()
+        )
+        complete = complete and actual == Counter(expiry_counts)
     return facts, stale_facts, complete
 
 
@@ -550,6 +660,12 @@ def required_option_series(facts):
         and (kind == "option_series" or fact.get("requires_series_drilldown") is True)
         and {"温转热", "凉转寒"}.intersection(fact["signals"])
     ]
+
+
+def unfinished_series(progress):
+    completed = set(progress.get("completed", []))
+    required = progress.get("required", [])
+    return [series for series in required if series not in completed]
 
 
 def daily_boards(state_path, day, before):
@@ -672,10 +788,11 @@ def members_observation(state, args, payload, observed):
         return {"status": "version_unverified", "complete": False}
     page = payload.get("page")
     series = payload.get("series")
+    parent_scan = candidate.get("series") or {}
+    pending = unfinished_series(parent_scan)
     if page == SERIES_COMPONENTS:
-        parent_scan = candidate.get("series")
         if (
-            not parent_scan or series not in parent_scan["pending"]
+            series not in pending
             or observed < instant(parent_scan["observed_at"])
         ):
             return {"status": "unverified", "complete": False}
@@ -683,20 +800,35 @@ def members_observation(state, args, payload, observed):
         payload, candidate["row_date"], observed.date().isoformat(),
         page=SERIES_COMPONENTS if page == SERIES_COMPONENTS else CLASS_COMPONENTS,
     )
+    scope = read_probe_scope(state, args)
+    series_progress = scope.setdefault("pending_series", {})
     if page == SERIES_COMPONENTS:
-        pending = parent_scan["pending"]
         if scan_complete:
-            pending.remove(series)
+            parent_scan["completed"].append(series)
+        pending = unfinished_series(parent_scan)
+        series_progress[name] = parent_scan
         changes = []
     else:
-        candidate.pop("series", None)
-        pending = required_option_series(facts) if scan_complete else []
-        if len(pending) != len(set(pending)):
-            scan_complete, pending = False, []
-        if pending:
-            candidate["series"] = {
-                "pending": pending, "observed_at": observed.isoformat(),
-            }
+        required = required_option_series(facts) if scan_complete else []
+        if len(required) != len(set(required)):
+            scan_complete = False
+        if scan_complete:
+            if required:
+                # An identical manifest continues the verified series scan.
+                # A changed roster supersedes that manifest's completion proof.
+                if set(required) != set(parent_scan.get("required", [])):
+                    parent_scan = {
+                        "version": candidate["version"],
+                        "row_date": candidate["row_date"],
+                        "required": required, "completed": [],
+                        "observed_at": observed.isoformat(),
+                        "page_timestamp": active["page_timestamp"],
+                    }
+                pending = unfinished_series(parent_scan)
+                candidate["series"] = series_progress[name] = parent_scan
+            else:
+                pending = []
+                candidate.pop("series", None)
         previous, previous_stale, previous_complete = prior_members(
             args, name, candidate, observed,
         )
@@ -708,7 +840,8 @@ def members_observation(state, args, payload, observed):
     if complete:
         state["completed"][name] = candidate["version"]
         del active["candidates"][name]
-        read_probe_scope(state, args)["pending_candidates"].pop(name, None)
+        scope["pending_candidates"].pop(name, None)
+        series_progress.pop(name, None)
     status = (
         "complete" if complete else "series_pending" if scan_complete else "partial"
     )
@@ -937,8 +1070,18 @@ def archive_visual(args, payload, result, observed, candidate, launched_at):
             and all(board_text(row.get(field)) for field in (*IDENTITY, "source"))
         } if isinstance(members, list) else {}
         record = select_fields(payload, ("group", "page", "member_count", *COUNT_PROOF))
+        progress = candidate.get("series")
         if is_series:
             record.update(select_fields(payload, ("series", "expiry_groups")))
+            record["manifest_page_timestamp"] = progress["page_timestamp"]
+            record["manifest_observed_at"] = progress["observed_at"]
+            record["expiry_group_schema"] = 1
+        elif (
+            status == "series_pending"
+            and progress["observed_at"] != observed.isoformat()
+        ):
+            record["manifest_observed_at"] = progress["observed_at"]
+            record["manifest_page_timestamp"] = progress["page_timestamp"]
         record.update(
             version=candidate["version"], row_date=candidate["row_date"],
             complete=status != "partial", members=[
@@ -1007,9 +1150,26 @@ def eligible_observations(records, launched, end, cutoff, *, member_page=None):
                 )
             ):
                 raise ValueError("invalid visual member scan scope")
+            if "manifest_page_timestamp" in record:
+                parent_page = instant(record["manifest_page_timestamp"])
+                parent_at = instant(record.get("manifest_observed_at"))
+                if (
+                    parent_page is None or parent_page > page
+                    or (page != parent_page and version[0] != "class")
+                    or (parent_at is not None and not launched <= parent_at <= at)
+                    or ("manifest_observed_at" in record and parent_at is None)
+                ):
+                    raise ValueError("invalid visual series manifest association")
+            legacy_series = (
+                member_page == SERIES_COMPONENTS
+                and record.get("expiry_group_schema") != 1
+            )
             facts, stale, complete = verified_members(
                 record, row_date, at.date().isoformat(), page=member_page,
+                legacy_series=legacy_series,
             )
+            if legacy_series:
+                record = record | {"complete": False}
             if (
                 len(facts) + len(stale) != len(members)
                 or record["complete"] and not complete
@@ -1147,20 +1307,6 @@ def project_visual_classes(scans, board, series_scans):
     parents = {row["name"]: row for row in board["rows"]} if board else {}
     by_class = {}
     for scan in scans:
-        if scan["complete"]:
-            series = required_option_series({
-                tuple(row[field] for field in IDENTITY): row for row in scan["members"]
-            })
-            if series:
-                matched = {
-                    record["series"] for record in series_scans
-                    if record["complete"] and all(
-                        record[field] == scan[field]
-                        for field in ("group", "version", "row_date", "page_timestamp")
-                    )
-                    and instant(record["observed_at"]) >= instant(scan["observed_at"])
-                }
-                scan = scan | {"complete": set(series) <= matched}
         by_class.setdefault(scan["group"], []).append(scan)
     classes, historical = {}, {}
     for name, readings in by_class.items():
@@ -1183,7 +1329,34 @@ def project_visual_classes(scans, board, series_scans):
             "complete", "version", "row_date", "page_timestamp", "observed_at",
             "source", "members", "stale_members",
         )) | {"first_observed_at": candidates[0]["observed_at"]}
-        if not scan["complete"]:
+        if scan["complete"]:
+            series = scan_option_series(scan)
+            manifest_at, manifest_page = scan["observed_at"], scan["page_timestamp"]
+            if "manifest_observed_at" in scan and any(
+                earlier["complete"]
+                and earlier["observed_at"] == scan["manifest_observed_at"]
+                and earlier["page_timestamp"] == scan["manifest_page_timestamp"]
+                and set(scan_option_series(earlier)) == set(series)
+                for earlier in candidates
+                if instant(earlier["observed_at"]) < instant(scan["observed_at"])
+            ):
+                manifest_at = scan["manifest_observed_at"]
+                manifest_page = scan["manifest_page_timestamp"]
+            matched = {
+                record["series"] for record in series_scans
+                if record["complete"] and all(
+                    record[field] == scan[field]
+                    for field in ("group", "version", "row_date")
+                )
+                and record.get("manifest_page_timestamp", record["page_timestamp"])
+                == manifest_page
+                and record.get("manifest_observed_at", manifest_at) == manifest_at
+                and instant(record["observed_at"]) >= instant(manifest_at)
+            } if series else set()
+            pending = [name for name in series if name not in matched]
+            if pending:
+                result.update(complete=False, pending_series=pending)
+        else:
             merged = {}
             for entry in candidates:
                 for field in ("members", "stale_members"):
@@ -1204,10 +1377,16 @@ def project_visual_classes(scans, board, series_scans):
             }
         else:
             classes[name] = result | {
-                "status": "complete" if scan["complete"] else "partial",
-                "pending_rescan": not scan["complete"],
+                "status": "complete" if result["complete"] else "partial",
+                "pending_rescan": not result["complete"],
             }
     return classes, historical
+
+
+def scan_option_series(scan):
+    return required_option_series({
+        tuple(row[field] for field in IDENTITY): row for row in scan["members"]
+    })
 
 
 def matches_board_head(rows, baseline_rows, current):
@@ -1313,6 +1492,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             item["version"] != completed.get(name)
             for name, item in scope["pending_candidates"].items()
         )
+        or scope.get("pending_series")
         or any(
             scan.get("pending_rescan") is True or scan.get("complete") is False
             for scan in classes.values()
@@ -1324,14 +1504,16 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         board = baseline | {"applicability": payload["applicability"]}
     today = updated.date() == observed.date()
     roster = scope.get("complete_roster", {})
-    added = roster["added_classes"] if roster.get("page_timestamp") == current else []
+    changed = []
+    if roster.get("page_timestamp") == current:
+        changed = roster.get("changed_classes", roster.get("added_classes", []))
     for row in baseline["rows"]:
         if drilldown_candidate(
             state, row, updated, class_version_key(row, current),
             valid_date(row.get("row_date")),
             applicable=applicable_class(board, row, args.day, observed),
             update=update_status(row.get("indicator"), today),
-            added_to_page=row["name"] in added,
+            changed_on_page=row["name"] in changed,
         ):
             return "pending_candidates"
     prior_facts = read_publishable_facts(scope["publishable_by_page"], current)

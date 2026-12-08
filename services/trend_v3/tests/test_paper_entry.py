@@ -5058,9 +5058,9 @@ DEC8_STOCKS = (
 )
 
 
-def dec8_bridge(root, groups):
+def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
     """Freeze a 12/08 synthetic native inventory with its independently dated close."""
-    cutoff = f"{DEC8}T08:30:00+08:00"
+    cutoff = cutoff or f"{DEC8}T08:30:00+08:00"
     info = {
         "report_date": DEC8, "revision": "v02", "cutoff": cutoff,
         "source": {"commit": RELEASE}, "projection_sha256": "b" * 64,
@@ -5085,8 +5085,10 @@ def dec8_bridge(root, groups):
         "state": "verified", "complete": True, "observed_at": cutoff, "version": "v1",
         "source": "fixture board", "groups": parents, "row_count": len(groups),
     }
-    observations, records = [], []
+    observations, records, components = [], [], []
     native_path = f"{DEC8}/v02/bridge-native.json"
+    components_path = f"{DEC8}/v02/component-observations.json"
+    frame = "frames/laodeng.png#row"
     for index, (group, board_strength, indicator, members) in enumerate(groups):
         parents.append({
             "name": group, "indicator": indicator, "market": None,
@@ -5138,7 +5140,16 @@ def dec8_bridge(root, groups):
             if strength is not None:
                 row["class_page_evidence"] = {
                     "state": "verified", "class_page_strength": strength,
+                    "evidence_source": f"{components_path}#records[{len(components)}]",
+                    "class_page_source": frame,
                 }
+                components.append({
+                    "group": group, "direction": "long", "report_date": DEC8,
+                    "identity": owner, "code": code, "market": "CN",
+                    "instrument_type": kind, "data_date": DEC7, "state": "verified",
+                    "class_page_version": "v1", "class_page_source": frame,
+                    "class_page_strength": (original_scores or {}).get(code, strength),
+                })
             observations.append(row)
     directory = root / DEC8 / "v02"
     directory.mkdir(parents=True, mode=0o700)
@@ -5148,11 +5159,23 @@ def dec8_bridge(root, groups):
     source = {"path": native_path, "sha256": sha256(native.read_bytes()).hexdigest()}
     for row in observations:
         row["sources"] = [source]
+    component_file = private_input(
+        directory, "component-observations.json", {"records": components},
+    )
+    frame_file = root / DEC8 / frame.split("#")[0]
+    frame_file.parent.mkdir(mode=0o700)
+    frame_file.write_bytes(b"synthetic component-page frame")
+    frame_file.chmod(0o600)
     selection = binding | {
         "schema": BRIDGE_SELECTION,
         "daily_bridge": binding | {
             "schema": BRIDGE_SCHEMA, "private_version": PRIVATE_RELEASE,
             "observations": observations,
+            "display_sources": [
+                {"path": str(path.relative_to(root)),
+                 "sha256": sha256(path.read_bytes()).hexdigest()}
+                for path in (component_file, frame_file)
+            ],
         },
     }
     return projection, selection, info
@@ -5181,6 +5204,7 @@ def test_dec8_bridge_qualifies_all_verified_laodeng_hits(tmp_path):
     rows = paper_evidence.bridge_observations(projection, selection, info)
     expected_codes = [stock[0] for stock in stocks] + ["90007852"]
     assert [row["code"] for row in rows] == expected_codes
+    assert all(paper_evidence.member_page_strength_eligible(row) for row in rows)
 
 
 @pytest.mark.parametrize(("member", "state"), [
@@ -5193,6 +5217,7 @@ def test_dec8_bridge_qualifies_all_verified_laodeng_hits(tmp_path):
     (("fixture-boolean", "布尔强度", True, "热", ["温转热"]), "verified"),
     (("fixture-high", "越界强度", 101, "热", ["温转热"]), "verified"),
     (("fixture-withdrawn", "撤回证明", 99, "热", ["温转热"]), "withdrawn"),
+    (("fixture-no-state", "缺核实状态", 99, "热", ["温转热"]), None),
 ])
 def test_dec8_bridge_rejects_laodeng_without_own_verified_strength(
     tmp_path, member, state,
@@ -5203,11 +5228,80 @@ def test_dec8_bridge_rejects_laodeng_without_own_verified_strength(
             (code, name, score, current, "stock", labels, "qualified"),
         ]),
     ])
+    [row] = selection["daily_bridge"]["observations"]
     if state is not None:
-        [row] = selection["daily_bridge"]["observations"]
         row["class_page_evidence"]["state"] = state
-    with pytest.raises(ValueError, match="daily observation evidence unverified"):
-        paper_evidence.bridge_observations(projection, selection, info)
+    elif score is not None:
+        del row["class_page_evidence"]["state"]
+    if not labels:
+        with pytest.raises(ValueError, match="daily observation evidence unverified"):
+            paper_evidence.bridge_observations(projection, selection, info)
+    else:
+        assert not paper_evidence.member_page_strength_eligible(row)
+
+
+@pytest.mark.parametrize("tampered_row_source", [False, True])
+def test_dec8_paper_plan_isolates_mismatched_component_strength(
+    tmp_path, tampered_row_source,
+):
+    projection, selection, info = dec8_bridge(tmp_path, [
+        (LAODENG, 80, "green", [
+            ("000651.SZ", "格力电器", 80, "热", "stock", ["温转热"], "qualified"),
+            ("600887.SH", "伊利股份", 99, "热", "stock", ["温转热"], "qualified"),
+        ]),
+    ], original_scores={"000651.SZ": 79})
+    if tampered_row_source:
+        bridge = selection["daily_bridge"]
+        row = bridge["observations"][0]
+        path = f"{DEC8}/v02/component-card.json"
+        original = b'{"records":[]}'
+        row["sources"].append({"path": path, "sha256": sha256(original).hexdigest()})
+        row["class_page_evidence"]["evidence_source"] = path + "#records[0]"
+        (tmp_path / path).write_bytes(b'{"records":[{}]}')
+        (tmp_path / path).chmod(0o600)
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{DEC7} 15:00:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    service = paper_entry.PaperEntry(
+        tmp_path / "paper.sqlite", FutuPaperBroker(config, sdk=sdk),
+        session() | {"date": DEC8},
+    )
+    plan = paper_cli.plan_report(
+        service, (projection, selection, info), tmp_path,
+        datetime.fromisoformat(f"{DEC8}T08:32:00+08:00"),
+    )
+    assert [line["code"] for line in plan["lines"]] == ["SH.600887"]
+    assert plan["skipped"] == [
+        {"code": "000651.SZ", "reason": "observation_unverified"},
+    ]
+    assert "第1项 | " in plan["display"]
+    assert all("000651" not in str(params) for _, params in sdk.quote_calls)
+    assert sdk.writes == []
+
+
+@pytest.mark.parametrize("option_only", [True, False])
+def test_dec8_evening_handoff_checks_paper_entry_eligibility(
+    tmp_path, delivery_host, option_only,
+):
+    evidence = tmp_path / "reports/_evidence"
+    cutoff = datetime.fromisoformat(f"{DEC7}T20:00:00+08:00")
+    groups = (
+        [("股指期权", 87, None, [
+            ("90007852", "深证100ETF沽3月4100", None,
+             "热", "option", ["温转热"], "qualified"),
+        ])] if option_only else [(LAODENG, 80, "green", [
+            ("000651.SZ", "格力电器", 80, "热", "stock", ["温转热"], "qualified"),
+        ])]
+    )
+    projection, selection, info = dec8_bridge(
+        evidence, groups, original_scores={"000651.SZ": 79}, cutoff=cutoff.isoformat(),
+    )
+    owner = {"day": DEC8, "created_ms": int(cutoff.timestamp() * 1000)}
+    assert delivery_host.handoff_phase(
+        tmp_path, tmp_path, owner, info, cutoff + timedelta(seconds=1),
+        frozen=(projection, selection, info),
+    ) is None
 
 
 def test_dec8_mixed_bridge_skips_option_and_numbers_stock_lines(tmp_path):
@@ -5272,6 +5366,17 @@ def test_dec8_zero_candidate_coverage_ignores_unrelated_null_target(tmp_path):
     collection["targets"]["HK"] = DEC7
     collection["target_evidence"]["HK"] = collection["target_evidence"].pop("CN")
     assert paper_facts.bridge_coverage_gap(projection, rows) == (
+        "daily_target_coverage_unverified"
+    )
+
+
+def test_dec8_composite_coverage_cannot_inherit_unverified_parent_date(tmp_path):
+    report, _, _ = dec8_bridge(tmp_path, [("股指期权", 87, None, [])])
+    parent = report["collection"]["parent_board"]
+    parent["data_date"] = DEC7
+    [row] = parent["groups"]
+    del row["row_date"]
+    assert paper_facts.bridge_coverage_gap(report, []) == (
         "daily_target_coverage_unverified"
     )
 
