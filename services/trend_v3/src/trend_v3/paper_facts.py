@@ -1536,7 +1536,8 @@ def previous_close_gap(
 
 def preflight_observations(rows, report, selection, root, broker, now, *, allow_late):
     result = {}
-    cached_routes = {}
+    stock_routes = {}
+    crypto_routes = {}
     report_day = day(report["date"])
     for row in rows:
         path = row["projection_path"]
@@ -1589,37 +1590,50 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
             if gap is not None:
                 item["reason"] = gap
                 continue
-        if route_key in cached_routes:
-            item.update(cached_routes[route_key], observation=row)
+        if route_key in stock_routes:
+            item.update(stock_routes[route_key], observation=row)
             continue
         try:
-            raw = ObservationRouteFacts(root, row, info={"cutoff": report["cutoff"]})
-            future = (
-                actual_future(broker, raw, {}, asset, report_day)
-                if product == "future" else None
-            )
-            route, session = build_route(
-                broker,
-                raw,
-                {},
-                asset,
-                product,
-                row["direction"],
-                report_day,
-                when,
-                now,
-                bridge=True,
-                allow_late=allow_late,
-                future=future,
-            )
-            if product == "future":
-                gap = previous_close_gap(
-                    report, row, root, broker=broker, opens_at=session["opens_at"],
+            if product == "crypto":
+                query, base = crypto_query_code(asset["code"], asset["currency"])
+                crypto_key = (
+                    market, row["identity"], row["direction"], when, query, base,
+                )
+                if crypto_key not in crypto_routes:
+                    crypto_routes[crypto_key] = build_crypto_route(
+                        broker, asset, row["direction"], report_day, when, now,
+                    )
+                route, session = crypto_routes[crypto_key]
+            else:
+                raw = ObservationRouteFacts(
+                    root, row, info={"cutoff": report["cutoff"]},
+                )
+                future = (
+                    actual_future(broker, raw, {}, asset, report_day)
+                    if product == "future" else None
+                )
+                route, session = build_route(
+                    broker,
+                    raw,
+                    {},
+                    asset,
+                    product,
+                    row["direction"],
+                    report_day,
+                    when,
+                    now,
+                    bridge=True,
+                    allow_late=allow_late,
                     future=future,
                 )
-                if gap is not None:
-                    item["reason"] = gap
-                    continue
+                if product == "future":
+                    gap = previous_close_gap(
+                        report, row, root, broker=broker, opens_at=session["opens_at"],
+                        future=future,
+                    )
+                    if gap is not None:
+                        item["reason"] = gap
+                        continue
         except FactsMissing as error:
             item["reason"] = str(error)
         except (OSError, KeyError, IndexError, ValueError, TypeError):
@@ -1636,8 +1650,8 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
                 CRYPTO_ROUTE_SOURCE if product == "crypto" else OPEND_ROUTE_SOURCE,
             )
             item["session"] = session
-        if product == "stock" or (product == "crypto" and "route" in item):
-            cached_routes[route_key] = item
+        if product == "stock":
+            stock_routes[route_key] = item
     return result
 
 

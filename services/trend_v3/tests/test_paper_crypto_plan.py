@@ -713,10 +713,7 @@ def test_futu_submit_reconcile_and_freeze_positions_isolate_binance_outage_and_d
     assert sdk.writes == [placed]
 
 
-@pytest.mark.parametrize("corrupt", [False, True])
-def test_autodiscovered_futu_unknown_attempt_does_not_block_crypto_plan(
-    tmp_path, corrupt
-):
+def futu_unknown_plan(tmp_path):
     class LostAck(PlanningOpenD):
         def place_order(self, **params):
             super().place_order(**params)
@@ -743,6 +740,14 @@ def test_autodiscovered_futu_unknown_attempt_does_not_block_crypto_plan(
     )
     [unknown] = earlier.submit(prior["id"], now=opening)
     assert unknown["state"] == "unknown"
+    return database, prior, data, facts, opening
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_autodiscovered_futu_unknown_attempt_does_not_block_crypto_plan(
+    tmp_path, corrupt
+):
+    database, prior, data, facts, opening = futu_unknown_plan(tmp_path)
     if corrupt:
         with transaction(database) as store:
             store.execute(
@@ -786,7 +791,7 @@ def test_autodiscovered_futu_unknown_attempt_does_not_block_crypto_plan(
 
 
 @pytest.mark.parametrize(
-    "case", ["duplicate", "direction-conflict", "stale-parent", "status"]
+    "case", ["duplicate", "alias-type", "direction-conflict", "stale-parent", "status"]
 )
 def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_disabled(  # noqa: E501
     tmp_path,
@@ -813,6 +818,11 @@ def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_
         duplicate.update(
             group="Second crypto group", projection_path=path, direction=direction
         )
+        if case == "alias-type":
+            groups[-1]["direct"] = [
+                group["direct"][0] | {"instrument_type": "crypto spot"}
+            ]
+            duplicate.update(instrument_type="crypto spot", version="second-evidence")
         if direction == "short":
             native["data"].append(
                 native["data"][0]
@@ -860,8 +870,18 @@ def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_
     [line] = plan["lines"]
     assert (line["code"], line["quantity"]) == ("CC.BTCUSDT", "0.0022")
     assert len(quotes) == 1
-    if case == "duplicate":
+    if case in {"duplicate", "alias-type"}:
         assert line["observation_paths"] == ["/long/0/direct/0", "/long/1/direct/0"]
+        assert plan["skipped"] == []
+    if case == "alias-type":
+        routes = facts["daily_bridge_routes"]
+        assert routes["/long/0/direct/0"]["route"]["instrument_type"] == "spot"
+        second = routes["/long/1/direct/0"]
+        assert second["asset"]["instrument_type"] == "crypto spot"
+        assert (second["route"]["instrument_type"], second["route"]["version"]) == (
+            "crypto spot",
+            "second-evidence",
+        )
     if case == "stale-parent":
         assert line["observation_paths"] == ["/long/0/direct/0"]
         assert [row["reason"] for row in plan["skipped"]] == [
@@ -1138,3 +1158,357 @@ def test_partial_receipt_scope_restore_retains_sibling_futu_account():
     finally:
         reader.close()
         broker.close()
+
+
+@pytest.mark.parametrize("configured", [True, False, "invalid-null"])
+def test_explicit_legacy_futu_crypto_only_accounts_never_autodiscover_stocks_when_binance_enabled(  # noqa: E501
+    tmp_path,
+    monkeypatch,
+    configured,
+):
+    now = NOW.replace(hour=8)
+    fixture = crypto_bridge(tmp_path, stock=True, cutoff=now)
+    sdk, http = PlanningOpenD(), demo_http()
+    offline_demo_transport(monkeypatch, http)
+    monkeypatch.setattr(
+        paper_cli,
+        "FutuPaperBroker",
+        lambda config, **options: (FutuPaperBroker(config, sdk=sdk, **options)),
+    )
+    config = {
+        "environment": "SIMULATE",
+        "port": 11111,
+        "binance": demo_settings(tmp_path),
+    }
+    if configured == "invalid-null":
+        with pytest.raises(ValueError, match="invalid futu paper configuration"):
+            paper_cli.build_broker(tmp_path, config | {"accounts": None})
+        assert sdk.calls == sdk.quote_calls == sdk.writes == []
+        assert http.calls == []
+        return
+    if configured:
+        config["accounts"] = {
+            "futu-crypto": {
+                "id": 43,
+                "category": "crypto",
+                "trade_market": "CRYPTO",
+                "currency": "USD",
+            }
+        }
+    broker = paper_cli.build_broker(tmp_path, config)
+    try:
+        assert set(broker.account_scope()) == {"paper-binance-usdm"}
+        plan = bridge_plan(fixture, broker, tmp_path / "paper.sqlite", now=now)
+        expected = {"CC.BTCUSDT"} if configured else {"CC.BTCUSDT", "US.ABC"}
+        assert {row["code"] for row in plan["lines"]} == expected
+        if configured:
+            assert {row["code"] for row in plan["skipped"]} == {"ABC"}
+            assert sdk.calls == sdk.quote_calls == []
+        assert sdk.writes == []
+        assert all(method == "GET" for method, *_ in http.calls)
+    finally:
+        broker.close()
+
+
+class StockAndFutureOpenD(PlanningOpenD):
+    class FutureAccount(TwoMarketOpenD):
+        def get_acc_list(self):
+            return 0, [
+                {
+                    "acc_id": 43,
+                    "trd_env": "SIMULATE",
+                    "acc_status": "ACTIVE",
+                    "trdmarket_auth": ["FUTURES_SIMULATE_US"],
+                    "sim_acc_type": "FUTURES",
+                }
+            ]
+
+        def accinfo_query(self, **params):
+            return self.query(
+                "funds",
+                params,
+                [
+                    {
+                        "currency": "USD",
+                        "total_assets": "100000",
+                        "available_funds": "100000",
+                    }
+                ],
+            )
+
+        def acctradinginfo_query(self, **params):
+            return self.query("capacity", params, [{"max_cash_and_margin_buy": 6}])
+
+    def __init__(self):
+        super().__init__()
+        self.futures = self.FutureAccount()
+
+    def OpenFutureTradeContext(self, **_address):
+        return self.futures
+
+    def get_market_state(self, *, code_list):
+        code = code_list[0]
+        state = "FUTURE_DAY_OPEN" if code == "US.MES2612" else "MORNING"
+        return 0, [{"code": code, "market_state": state}]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("selector", ["item", "opening"])
+def test_staggered_item_or_opening_submit_restores_full_same_broker_plan_scope(
+    tmp_path,
+    wrapped,
+    selector,
+):
+    now = NOW.replace(hour=8)
+    fixture = crypto_bridge(tmp_path, stock=True, btc=wrapped, cutoff=now)
+    http = demo_http()
+
+    def make_broker(sdk):
+        futu = FutuPaperBroker({"port": 11111}, sdk=sdk)
+        if wrapped:
+            return CompositePaperBroker(
+                [futu_route(futu), binance_route(demo_broker(http))]
+            )
+        return futu
+
+    sdk = StockAndFutureOpenD()
+    broker = make_broker(sdk)
+    projection, facts = produced_bridge(fixture, broker, now=now)
+    rows = facts["daily_bridge_routes"]
+    stock = next(row for row in rows.values() if row["asset"]["code"] == "ABC")
+    future_data, future_facts = report("MESmain", product="future")
+    [asset] = future_data["long"][0]["direct"]
+    route = future_facts["instruments"]["MESmain"]["route"]
+    route["value"].update(
+        code="US.MES2612",
+        contract_root="MES",
+        delivery_month="2026-12",
+        underlying_id="MESmain",
+        tradable_contract_verified=True,
+        multiplier="5",
+        account=broker.planning_account("US", "future", "USD", "US.MES2612", "5"),
+    )
+    future_open = datetime.fromisoformat(stock["session"]["opens_at"]) - timedelta(
+        minutes=2
+    )
+    rows["synthetic-future"] = {
+        "asset": asset,
+        "observation": stock["observation"] | {"code": "MESmain"},
+        "session": stock["session"] | {"opens_at": future_open.isoformat()},
+        "route": route,
+    }
+    database = tmp_path / "paper.sqlite"
+    service = PaperEntry(database, broker, session(), verify_reply=offline_reply)
+    plan = service.plan(projection, facts, now=now)
+    by_code = {line["code"]: line for line in plan["lines"]}
+    assert set(by_code) == (
+        {"US.ABC", "US.MES2612", "CC.BTCUSDT"} if wrapped else {"US.ABC", "US.MES2612"}
+    )
+    future, stock = by_code["US.MES2612"], by_code["US.ABC"]
+    reply = approval(plan, now, selection=[stock, future], delivered_at=now.isoformat())
+    assert service.approve(plan["id"], reply, now=now)
+
+    def submit_one(entry, line):
+        opening = datetime.fromisoformat(line["opens_at"])
+        args = {"item": line["item"]} if selector == "item" else {"opening": opening}
+        [outcome] = entry.submit(plan["id"], now=opening, **args)
+        return outcome
+
+    http.responses["GET", "/fapi/v2/account"] = TimeoutError("offline Demo account")
+    http.calls.clear()
+    assert submit_one(service, future)["state"] == "active"
+    assert [row["code"] for row in sdk.futures.writes] == ["US.MES2612"]
+    fresh_sdk = StockAndFutureOpenD()
+    fresh = PaperEntry(database, make_broker(fresh_sdk), session())
+    assert submit_one(fresh, stock)["state"] == "active"
+    assert [row["code"] for row in fresh_sdk.writes] == ["US.ABC"]
+    assert http.calls == []
+
+
+@pytest.mark.parametrize(
+    ("category", "market"),
+    [
+        ("futures", "FUTURES_SIMULATE_US"),
+        ("securities", "HK"),
+    ],
+)
+def test_contradictory_frozen_account_category_or_market_blocks_crypto_plan(
+    tmp_path,
+    category,
+    market,
+):
+    database, prior, _, _, opening = futu_unknown_plan(tmp_path)
+    [stock] = prior["lines"]
+    frozen = prior["account_scope"][stock["account"]]
+    tampered = prior | {
+        "account_scope": {
+            stock["account"]: frozen | {"category": category, "market": market},
+        }
+    }
+    with transaction(database) as store:
+        store.execute(
+            "UPDATE plans SET body=? WHERE id=?", (json.dumps(tampered), prior["id"])
+        )
+    sdk, http = PlanningOpenD(), demo_http()
+    broker = CompositePaperBroker(
+        [
+            futu_route(FutuPaperBroker({"port": 11111}, sdk=sdk)),
+            binance_route(demo_broker(http)),
+        ]
+    )
+    assert broker.attempt_route_name(prior, stock) == "futu"
+    assert broker.attempt_route_name(tampered, stock) is None
+    plan = bridge_plan(
+        crypto_bridge(tmp_path), broker, database, now=opening + timedelta(seconds=1)
+    )
+    assert plan["lines"] == []
+    assert [row["reason"] for row in plan["skipped"]] == [
+        "portfolio_account_unverified"
+    ]
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
+
+
+def test_weekend_crypto_only_plan_does_not_read_opend_for_historical_futu_positions(
+    tmp_path,
+):
+    sdk, http = PlanningOpenD(), demo_http()
+    broker = composite(sdk, http)
+    database = tmp_path / "paper.sqlite"
+    prior = PaperEntry(database, broker, session(), verify_reply=offline_reply)
+    day_at = NOW.replace(hour=8)
+    plan = prior.plan(*report("ABC"), now=day_at)
+    assert prior.approve(
+        plan["id"],
+        approval(plan, day_at, delivered_at=day_at.isoformat()),
+        now=day_at,
+    )
+    [line] = plan["lines"]
+    opening = datetime.fromisoformat(line["opens_at"])
+    [submitted] = prior.submit(plan["id"], now=opening)
+    assert submitted["state"] == "active"
+    [placed] = sdk.writes
+    sdk.history = [
+        placed
+        | {
+            "order_id": "paper-a",
+            "order_status": "FILLED_ALL",
+            "dealt_qty": 100,
+            "dealt_avg_price": "20",
+        }
+    ]
+    sdk.positions = [
+        {
+            "acc_id": 42,
+            "code": "US.ABC",
+            "qty": 100,
+            "market_val": "2013",
+            "currency": "USD",
+            "cost_price_valid": True,
+            "cost_price": "20",
+            "unrealized_pl": "13",
+        }
+    ]
+    earlier = opening + timedelta(seconds=1)
+    [filled] = prior.reconcile(plan["id"], now=earlier)
+    assert (filled["state"], filled["reconciled"]) == ("filled", True)
+
+    def frozen_position():
+        with transaction(database) as store:
+            [row] = store.execute("SELECT body FROM positions")
+        return json.loads(row["body"])
+
+    position = frozen_position()
+    assert (
+        position["code"],
+        position["attribution_verified"],
+        position["unrealized_pnl"],
+    ) == (
+        "US.ABC",
+        True,
+        "13",
+    )
+    sdk.calls.clear()
+    sdk.quote_calls.clear()
+    sdk.writes.clear()
+
+    # The planner accepts already-verified route facts. Give the crypto fixture
+    # a Saturday report window while retaining the original broker proof.
+    saturday = NOW.replace(month=12, day=12)
+    report_day = saturday.date().isoformat()
+    prior_day = (saturday.date() - timedelta(days=1)).isoformat()
+    projection, facts = produced_bridge(crypto_bridge(tmp_path), broker)
+    projection["date"] = report_day
+    facts["report_context"]["cutoff"] = saturday.isoformat()
+    [btc] = facts["daily_bridge_routes"].values()
+    btc["observation"]["target_day"] = prior_day
+    btc["route"]["data_date"] = prior_day
+    weekend_open = saturday.replace(hour=0, minute=0)
+    btc["session"].update(
+        report_date=report_day,
+        session_date=report_day,
+        data_date=prior_day,
+        opens_at=weekend_open.isoformat(),
+        closes_at=(weekend_open + timedelta(days=1)).isoformat(),
+    )
+    weekend = PaperEntry(database, broker, session() | {"date": report_day})
+    plan = weekend.plan(projection, facts, now=saturday)
+    assert [row["code"] for row in plan["lines"]] == ["CC.BTCUSDT"]
+    assert sdk.calls == sdk.quote_calls == sdk.writes == []
+    assert frozen_position() == position
+
+
+def test_pending_only_reconcile_skips_find_order_when_scope_restore_crosses_close(
+    tmp_path,
+):
+    sdk = PlanningOpenD()
+    config = paper_settings()
+    database = tmp_path / "paper.sqlite"
+    service = PaperEntry(
+        database,
+        FutuPaperBroker(config, sdk=sdk),
+        session(),
+        verify_reply=offline_reply,
+    )
+    plan = service.plan(*report("ABC"), now=NOW)
+    assert service.approve(
+        plan["id"],
+        approval(plan, NOW, delivered_at=NOW.isoformat()),
+        now=NOW,
+    )
+    [line] = plan["lines"]
+    [submitted] = service.submit(
+        plan["id"], now=datetime.fromisoformat(line["opens_at"])
+    )
+    assert submitted["state"] == "active"
+    [placed] = sdk.writes
+    sdk.history = [
+        placed
+        | {
+            "order_id": "paper-a",
+            "order_status": "FILLED_ALL",
+            "dealt_qty": 100,
+            "dealt_avg_price": "20",
+        }
+    ]
+    closes = datetime.fromisoformat(line["closes_at"])
+    before = closes - timedelta(seconds=1)
+    after = closes + timedelta(seconds=1)
+    clock = SimpleNamespace(at=before)
+
+    class SlowScopeFutu(FutuPaperBroker):
+        def _restore_scope_for(self, expected):
+            super()._restore_scope_for(expected)
+            clock.at = after
+
+    observer = PaperEntry(
+        database, SlowScopeFutu(config, sdk=sdk), session(), clock=lambda: clock.at
+    )
+    sdk.calls.clear()
+    [pending] = observer.reconcile(plan["id"], now=before, pending_only=True)
+    assert clock.at == after
+    assert not any(kind in {"orders", "history"} for kind, _ in sdk.calls)
+    assert pending["state"] == "active"
+
+    [filled] = observer.reconcile(plan["id"], now=after, pending_only=False)
+    assert (filled["state"], filled["reconciled"]) == ("filled", True)
+    assert any(kind == "history" for kind, _ in sdk.calls)

@@ -106,6 +106,9 @@ def build_broker(home, config, *, clock=utc_now):
         )
     if binance_cfg.get("environment") != "SIMULATE":
         raise ValueError("paper broker configuration must be explicitly SIMULATE")
+    raw_accounts = config.get("accounts", {})
+    if not isinstance(raw_accounts, dict):
+        raise ValueError("invalid futu paper configuration")
     try:
         for key, validate in (
             ("base_url", validate_futures_demo_url), ("proxy_url", validate_proxy_url),
@@ -146,14 +149,14 @@ def build_broker(home, config, *, clock=utc_now):
         raise
     try:
         accounts = {
-            name: account for name, account in config.get("accounts", {}).items()
+            name: account for name, account in raw_accounts.items()
             if not isinstance(account, dict) or account.get("category") != "crypto"
         }
-        futu = FutuPaperBroker(config | {"accounts": accounts}, clock=clock)
-        return CompositePaperBroker([
-            futu_route(futu),
-            binance_route(PlanningOnlyBinanceBroker(binance)),
-        ])
+        routes = [binance_route(PlanningOnlyBinanceBroker(binance))]
+        if not raw_accounts or accounts:
+            futu_config = config | {"accounts": accounts} if raw_accounts else config
+            routes.insert(0, futu_route(FutuPaperBroker(futu_config, clock=clock)))
+        return CompositePaperBroker(routes)
     except Exception:
         binance.close()
         raise

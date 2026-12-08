@@ -4,7 +4,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 
 from .paper_evidence import text
-from .paper_futu import SECURITIES_MARKETS, SIMULATE, BrokerUnavailable
+from .paper_futu import FUTURES_MARKETS, SECURITIES_MARKETS, SIMULATE, BrokerUnavailable
 
 FUTU_MARKETS = frozenset(
     market for markets in SECURITIES_MARKETS.values() for market in markets
@@ -309,6 +309,23 @@ def _restore_parts(routes, parts, *, partial=False):
                 route.broker.restore_scope(parts[route.name])
 
 
+def _compatible_frozen_account(route, plan, line, frozen):
+    classify = attempt_route_reader(route.broker)
+    if classify is not None:
+        return classify(plan, line) is not None
+    category, trade_market = frozen["category"], frozen["market"]
+    if route._declared_categories is not None:
+        return category in route._declared_categories
+    if PRODUCT_CATEGORIES.get(line["product"]) != category:
+        return False
+    market = line["market"]
+    if category == "securities":
+        return market in SECURITIES_MARKETS.get(trade_market, ())
+    if category == "futures":
+        return market in FUTURES_MARKETS.get(trade_market, ())
+    return trade_market in {"CC", "CRYPTO"} and market in {"CC", "CRYPTO"}
+
+
 def _attempt_route_name(routes, plan, line):
     market, product, alias = (line.get(key) for key in ("market", "product", "account"))
     scope = plan.get("account_scope")
@@ -328,6 +345,7 @@ def _attempt_route_name(routes, plan, line):
         route.name for route in routes if (
             (market, product) in route.pairs
             and (_scope_market(frozen), frozen["category"]) in route.scope_pairs
+            and _compatible_frozen_account(route, plan, line, frozen)
         )
     ]
     return matches[0] if len(matches) == 1 else None

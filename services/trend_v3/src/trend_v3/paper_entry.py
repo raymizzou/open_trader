@@ -346,7 +346,13 @@ class PaperEntry:
                 "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
                 (plan["date"], plan["id"]),
             )
-        self.freeze_positions(now)
+        if lines and attempt_route_reader(self.broker) is not None:
+            active_routes = {
+                self.frozen_route_key(plan, line) for line in lines
+            } - {None}
+            self.freeze_positions(now, routes=active_routes)
+        else:
+            self.freeze_positions(now)
         return plan
 
     def manual_candidates(self, preflight):
@@ -831,7 +837,8 @@ class PaperEntry:
             and (opening is None or instant(line["opens_at"]) == opening)
         ]
         snapshots = {}
-        scopes = self.frozen_scopes_by_route((plan, line) for line in lines)
+        # Reservations survive the opening or item filter used for dispatch.
+        scopes = self.frozen_scopes_by_route((plan, line) for line in plan["lines"])
         snapshot_for = scoped_snapshot(self.broker)
         restored_scope = None
 
@@ -1383,9 +1390,6 @@ class PaperEntry:
         latest_scope = None
         isolate_routes = attempt_route_reader(self.broker) is not None
         for line, snapshot in pending:
-            observed = self.clock() if self.clock else now
-            if pending_only and observed >= instant(line["closes_at"]):
-                continue
             route = self.frozen_route_key(plan, line)
             if route is None:
                 if _strict_scope:
@@ -1407,6 +1411,9 @@ class PaperEntry:
                     restored[route] = True
                     latest_scope = route
             if not restored[route]:
+                continue
+            observed = self.clock() if self.clock else now
+            if pending_only and observed >= instant(line["closes_at"]):
                 continue
             try:
                 response = self.broker.find_order(
@@ -1768,7 +1775,7 @@ class PaperEntry:
             ],
         }
 
-    def freeze_positions(self, now):
+    def freeze_positions(self, now, *, routes=None):
         """Freeze attributed net positions from existing simulation account reads."""
         if not hasattr(self.broker, "snapshot"):
             return
@@ -1809,6 +1816,11 @@ class PaperEntry:
                     "action": line.get("action"),
                 }
             )
+        if routes is not None:
+            groups = {
+                key: group for key, group in groups.items()
+                if self.frozen_route_key(group["plan"], group["line"]) in routes
+            }
         if not groups:
             return
         scopes = self.frozen_scopes_by_route(
