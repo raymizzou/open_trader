@@ -10,6 +10,11 @@
 - 扩展 `hourly_visual.py` 支持期权系列二级下钻（`page: "series_components"`）：一级成分页命中带「温转热」/「凉转寒」的期权系列（如 `股指期权 → 深证100ETF认沽`）后保持待完成，直至按最新一级完整名单扫全全部到期分组（含 `expiry_groups` 分组行数与逐合约 `expiry_group` 归属核验）及组尾证明（如命中 `深证100ETF沽3月4100 / 90007852`）才判完备并归档导出，且支持同版跨小时续扫。
 - 更新 `paper_evidence.py`、`paper_facts.py`、`paper_public.py` 与 `host/daily_host.py`：做多「温转热」当前温度对称放行 `热` / `沸`（覆盖 held-exit 开仓复核）；新增公开策略函数并在模拟盘预检与晚间交接回读原始成分页证据强制校验「老登资产代表」做多方向显式 `state="verified"` 的成分页内强度 `≥ 80`（不收窄其他大类，异常仅隔离单行，不阻断同日有效标的及历史报告读取）；`preflight_observations()` 与晚间交接对 `option` 显式跳过模拟盘下单（提示「模拟盘暂不支持期权下单（日报已保留可开仓）」），不再触发 OpenD 请求或连坐阻断同日支持品种生成编号计划；解除 `bridge_coverage_gap()` 对无关空市场键及无单一市场组合行的整份连坐阻断（组合父类仍要求行日或已核实公共目标日）。继续严格沿用人工确认后提交模拟仓，并同步更新两份 `SKILL.md`（本工单范围解除 2026-11-26 选股冻结）。此为源码候选，Mini 定时发布切换及宿主机私有分组层对齐需另行授权。
 
+## 2026-12-08 — Trend V3 实现币安模拟盘 U 本位永续合约适配器（#618）
+
+- 新增 `paper_binance.py` 的 `BinanceDemoBroker` 和 `binance_route`，支持币安模拟盘 USDT 本位永续合约的 1 倍杠杆做多、做空、只减仓平仓及只读回执核对。所有请求限定在 `https://demo-fapi.binance.com`，且只接受单向持仓和模拟账户。行情、账户及订单数据可供现有多券商组合读取。
+- `paper_facts.py` 和 `paper_cli.py` 的接入以及 Mini 发布切换留待后续工单（#619 起）。
+
 ## 2026-12-08 — Trend V3 新增微信远程辅助恢复 Skill 与配套脚本（#627）
 
 - 新增独立仓库 Skill `services/trend_v3/.agents/skills/wechat-remote-recovery/`（`SKILL.md` 及配套可执行脚本 `capture_wechat_qr.py`、`deliver_qr.py`、`open_trend_pro.swift`），沉淀 L1/L2/L3 分层恢复流程、真风控（滑块/验证码/短信/封禁）硬停手红线、微信禁止单手机相册扫码的平台约束（需第二块屏配合摄像头或远程桌面），以及与既有 `daily_wechat_probe.py`、`trend-animals-visual` 和 `hourly_visual.py recover` 的衔接。
