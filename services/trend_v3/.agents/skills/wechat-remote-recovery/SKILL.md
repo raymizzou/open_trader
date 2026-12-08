@@ -37,12 +37,12 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
 ### L1: Session Valid or Process Exited
 
 1. Launch the official app: `open -a /Applications/WeChat.app`.
-2. If clicking 「进入微信」 or confirming one-tap login on the phone restores the main `"微信"` layer-0 window (`width >= 700, height >= 500`), no QR scan is needed.
+2. If clicking 「进入微信」 or confirming one-tap login on the phone restores the main `"微信"` layer-0 window (`width >= 700, height >= 500`), no QR scan is needed. When `capture_wechat_qr.py capture` sees an L1 `进入微信` / `切换账号` prompt (without a QR code or routine security re-login text), it stops immediately with status `quick_relogin_available` (exit code `1`, zero restarts).
 3. Proceed directly to [Post-Login Reopening and Handoff](#post-login-reopening-and-handoff).
 
 ### L2: Routine Re-Login or QR Required (Second Screen Available)
 
-**Live finding**: Clicking 「我知道了 → 进入微信」 on WeChat 4.x's routine popup (`为了你的账号安全，请重新登录。`) frequently stalls the QR screen on an infinite blurred spinner for more than 40 seconds. A bounded graceful restart (`SIGTERM` followed by `open -a /Applications/WeChat.app`, default `max_restarts=2`) produces a crisp, scannable QR code in 4–5 seconds.
+**Live finding**: Clicking 「我知道了 → 进入微信」 on WeChat 4.x's routine popup (`为了你的账号安全，请重新登录。`) frequently stalls the QR screen on an infinite blurred spinner for more than 40 seconds, and WeChat 4.x ignores plain `SIGTERM` in that state. A bounded graceful restart (`NSRunningApplication.terminate()` for `com.tencent.xinWeChat`, escalating through `SIGTERM` and `forceTerminate()` only if needed, followed by `open -a /Applications/WeChat.app`, default `max_restarts=2`) produces a crisp, scannable QR code in 4–5 seconds.
 
 **Verified platform constraint**: WeChat mobile blocks album and long-press QR recognition for desktop logins (`无法识别 · 可直接使用微信的扫一扫摄像头进行扫码`). The operator must display the delivered QR image on a second screen (such as a laptop or tablet) and scan it with the phone camera. As an alternative when a second screen is available, the operator can also connect via macOS Screen Sharing / remote desktop.
 
@@ -52,10 +52,11 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
    python3 ./scripts/capture_wechat_qr.py capture --max-restarts 2
    ```
 
-   - Uses `/usr/sbin/screencapture -x -o -l <wid>` into its built-in canonical `0600` non-symlink temporary PNG file and returns its path in JSON `output_path`.
-   - Runs macOS Vision `VNDetectBarcodesRequest` and `VNRecognizeTextRequest` locally:
+   - Uses `/usr/sbin/screencapture -x -o -l <wid>` into its built-in canonical `0600` non-symlink temporary PNG file in the resolved process temp directory (canonical path from `TMPDIR`, e.g. `/private/var/folders/...` on macOS) and returns it in JSON `output_path`; transient empty or missing frames right after relaunch are retried cleanly until the deadline (`capture_frame_unavailable`, zero restarts).
+   - Precompiles a one-time macOS Vision `VNDetectBarcodesRequest` and `VNRecognizeTextRequest` helper (`30s` timeout per analysis) locally:
      - Hard-stops immediately (`security_challenge`, zero restarts) if challenge text (`滑块`, `安全验证`, `短信`, `辅助验证`, `封禁`, `冻结`, etc.) is detected.
-     - Polls the confirmed `"微信"` login window up to the deadline for a verified `https://login.weixin.qq.com/...` (or `login.wechat.com` / `weixin.qq.com/x/...`) QR payload (reporting redacted `qr_verified: true` and `qr_host`, never exposing the live login token URL). Never delivers a blurred spinner.
+     - Polls the confirmed `"微信"` login window up to the deadline for a verified `http://weixin.qq.com/x/...` or `https://...` (`login.weixin.qq.com`, `login.wechat.com`, `weixin.qq.com/x/...`) QR payload (reporting redacted `qr_verified: true` and `qr_host`, never exposing the live login token URL). Never delivers a blurred spinner.
+     - Returns `quick_relogin_available` (exit code `1`, zero restarts, no `output_path`) for L1 `进入微信` + `切换账号` prompts.
      - Allows bounded restarts only when routine login/spinner text (`为了你的账号安全，请重新登录`, `仅传输文件`, etc.) is positively identified; stops with zero restarts on missing, non-WeChat-titled, or unrecognized screens (`unknown_login_state`).
    - If the main window (`width >= 700, height >= 500`, ignoring any residual `280x380` login window) is already present, returns `already_logged_in` with zero restarts.
 
@@ -67,7 +68,7 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
      python3 ./scripts/deliver_qr.py feishu --qr "$qr_path" --config ~/.config/trend-animals/wechat-alert.json
      ```
 
-     (where `"$qr_path"` is the `output_path` returned by `capture_wechat_qr.py capture --max-restarts 2`).
+     (where `"$qr_path"` is the canonical `output_path` returned by `capture_wechat_qr.py capture --max-restarts 2`, passed verbatim to `deliver_qr.py --qr`; any custom `--output` or `--qr` path on macOS must be a canonical non-symlink path, avoiding the `/tmp` symlink in favor of `/private/tmp/...`).
 
      - Validates real PNG structure (`IHDR` through `IEND`) before calling HTTP transport or touching cleanup.
      - Uploads via `POST <api_base>/im/v1/images` (`multipart/form-data`, default timeout `20.0`s), sends optional `--caption` right above the image, and sends `msg_type="image"` via `POST <api_base>/im/v1/messages`.

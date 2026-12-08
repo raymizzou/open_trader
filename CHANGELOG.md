@@ -10,6 +10,17 @@
 - 扩展 `hourly_visual.py` 支持期权系列二级下钻（`page: "series_components"`）：一级成分页命中带「温转热」/「凉转寒」的期权系列（如 `股指期权 → 深证100ETF认沽`）后保持待完成，直至按最新一级完整身份名单核验子页 `source` / `series_identity` 并扫全全部到期分组（含 `expiry_groups` 分组行数与逐合约 `expiry_group` 归属核验）及组尾证明（如命中 `深证100ETF沽3月4100 / 90007852`）才判完备并归档导出，且支持同版跨小时续扫。
 - 更新 `collection.py`、`paper_evidence.py`、`paper_facts.py`、`paper_public.py` 与 `host/daily_host.py`：做多「温转热」当前温度对称放行 `热` / `沸`（覆盖 held-exit 开仓复核）；`component-observations` 顶层输出 `board_version`，模拟盘预检与晚间交接独立绑定母榜版次、成分页版次（不要求两时钟字面相等）并校验截至时间与显式 `state="verified"` 的「老登资产代表」成分页内强度 `≥ 80`（不收窄其他大类，异常与独立强度图损坏仅隔离单行，不阻断同日有效标的及历史报告读取）；`preflight_observations()` 与晚间交接对 `option` 显式跳过模拟盘下单（提示「模拟盘暂不支持期权下单（日报已保留可开仓）」），不再触发 OpenD 请求或连坐阻断同日支持品种生成编号计划；解除 `bridge_coverage_gap()` 对无关空市场键及无单一市场组合行的整份连坐阻断（组合父类仅在省略行日且具备已核实公共目标日时继承）。继续严格沿用人工确认后提交模拟仓，并同步更新两份 `SKILL.md`（本工单范围解除 2026-11-26 选股冻结）。此为源码候选，Mini 定时发布切换及宿主机私有分组层对齐需另行授权。
 
+## 2026-12-08 — Trend V3 修复微信远程恢复实测暴露的 6 项 macOS 运行时边界（#627）
+
+- 修复 `capture_wechat_qr.py` 在 Mac mini 端到端实测中暴露的 6 项运行时问题：
+  - `is_valid_qr_payload` 兼容微信 4.x 桌面端实测登录码形态 `http://weixin.qq.com/x/<token>`（同时接受 `http`/`https`，严格拒绝凭据、query、fragment、显式端口与普通网页），`login.weixin.qq.com` / `login.wechat.com` 仍强制 `https`。
+  - `_default_restart_wechat` 在 macOS 优先通过 AppKit `NSRunningApplication.terminate()`（绑定 `com.tencent.xinWeChat`，30s 超时）干净退出，卡死时再按 `SIGTERM` → `NSRunningApplication.forceTerminate()` 逐级升级并确认退出后重开微信，解决微信卡模糊转圈时忽略 `SIGTERM` 的问题。
+  - `_default_capture_window` 与 `capture_qr` 轮询对新窗刚创建瞬间 `screencapture` 返回 0 但未落盘或空文件的情形按瞬态帧（`capture_frame_unavailable`）安全重试至截止时间，不再抛出 `FileNotFoundError`。
+  - 新增 `_VisionAnalyzer` 上下文管理器在单次 `capture` 中用 `swiftc -O` 一次性预编译 Vision 助手至私有 `0700` 临时目录（退出及 `KeyboardInterrupt` 自动清理，单帧超时提升至 30s，失败回退 `swift -`），并将首次编译与冷扫耗时补偿出 `login_window_timeout` 预算。
+  - 区分 L1「进入微信 + 切换账号」快捷登录页与 L2 模糊转圈二维码：将 `进入微信` 移出 `ROUTINE_LOGIN_MARKERS`，遇到 L1 页时零重启返回 `quick_relogin_available`（CLI 退出码 `1`，避免误投递空路径）。
+  - 收紧 `wechat_processes` 命令前缀过滤（避免极短系统命令如 `/` 触发多余 `proc_pidpath` 查询）并在 `capture_qr` / `wait_for_login` 对微信退出瞬态 `OSError` 做最多 3 次 × 0.5s 重试，持久失败仍 fail-closed。
+- 同步更新 `services/trend_v3/.agents/skills/wechat-remote-recovery/SKILL.md`（补充 `http://weixin.qq.com/x/...`、`NSRunningApplication.terminate()`、`quick_relogin_available` 与 macOS `/tmp` 符号链接规范路径提示）及离线单测 `test_wechat_remote_recovery_skill.py`（14 项全绿）；不触碰 `deliver_qr.py`、`open_trend_pro.swift`、`host/*` 或线上发布版本。
+
 ## 2026-12-08 — Trend V3 实现币安模拟盘 U 本位永续合约适配器（#618）
 
 - 新增 `paper_binance.py` 的 `BinanceDemoBroker` 和 `binance_route`，支持币安模拟盘 USDT 本位永续合约的 1 倍杠杆做多、做空、只减仓平仓及只读回执核对。所有请求限定在 `https://demo-fapi.binance.com`，且只接受单向持仓和模拟账户。行情、账户及订单数据可供现有多券商组合读取。
