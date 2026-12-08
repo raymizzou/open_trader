@@ -2232,6 +2232,484 @@ def test_capture_qr_handles_vision_setup_and_warmup_errors(
     assert out_retry.is_file()
 
 
+def test_warmup_png_meets_macos_vision_minimum_dimensions(skill_scripts) -> None:
+    import capture_wechat_qr
+    import deliver_qr
+
+    raw = capture_wechat_qr._MINIMAL_WARMUP_PNG
+    assert isinstance(raw, bytes)
+    assert raw.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # Parse PNG chunks strictly (IHDR, IDAT, IEND with valid CRC32).
+    offset = 8
+    chunks: list[tuple[bytes, bytes]] = []
+    while offset < len(raw):
+        assert offset + 12 <= len(raw)
+        length = struct.unpack(">I", raw[offset : offset + 4])[0]
+        ctype = raw[offset + 4 : offset + 8]
+        cdata = raw[offset + 8 : offset + 8 + length]
+        crc_actual = struct.unpack(
+            ">I", raw[offset + 8 + length : offset + 12 + length]
+        )[0]
+        assert len(cdata) == length
+        assert (zlib.crc32(ctype + cdata) & 0xFFFFFFFF) == crc_actual
+        chunks.append((ctype, cdata))
+        offset += 12 + length
+    assert offset == len(raw)
+    assert chunks[0][0] == b"IHDR"
+    assert chunks[-1][0] == b"IEND"
+
+    width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(
+        ">IIBBBBB", chunks[0][1]
+    )
+    # macOS Vision rejects images <= 2px in either dimension with Code=13.
+    assert width >= 32
+    assert height >= 32
+    assert bit_depth == 8
+    assert color_type == 2
+    assert (comp, filt, interlace) == (0, 0, 0)
+
+    idat_bytes = b"".join(data for ctype, data in chunks if ctype == b"IDAT")
+    decompressed = zlib.decompress(idat_bytes)
+    assert len(decompressed) == height * (1 + width * 3)
+
+    # Also accepted by deliver_qr's strict PNG structural validator.
+    deliver_qr._validate_png_bytes(raw)
+
+
+def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
+    tmp_path: Path,
+    skill_scripts,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import capture_wechat_qr
+
+    clock = [0.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    ps = _fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n")
+    login_win = [
+        {
+            "layer": 0,
+            "owner": "WeChat",
+            "pid": 101,
+            "name": "微信",
+            "window_number": 99,
+            "is_onscreen": True,
+            "width": 280,
+            "height": 380,
+        }
+    ]
+
+    # (a) qr_ready: non-dot filename inside a 0700 child dir of target_path.parent;
+    #     final target hardened to 0600 even if screencapture wrote 0644; dir removed.
+    ok_dir = tmp_path / "stage_ok"
+    ok_dir.mkdir(mode=0o700)
+    out_ok = ok_dir / "qr.png"
+    seen_stages: list[tuple[Path, int]] = []
+
+    def capture_inspect_ok(_wid: int, stage: Path) -> None:
+        assert not stage.name.startswith(".")
+        assert stage.parent != ok_dir
+        assert stage.parent.parent == ok_dir
+        dir_mode = stat.S_IMODE(stage.parent.stat().st_mode)
+        assert dir_mode == 0o700
+        seen_stages.append((stage, dir_mode))
+        stage.write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
+        stage.chmod(0o644)
+
+    res_ok = capture_wechat_qr.capture_qr(
+        output_path=out_ok,
+        max_restarts=0,
+        login_window_timeout=0.0,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: login_win,
+        capture_runner=capture_inspect_ok,
+        qr_decoder=lambda _p: ["http://weixin.qq.com/x/ValidStageDir12345"],
+        screen_text_reader=lambda _p: ["扫码登录"],
+        restart_runner=lambda _pids: pytest.fail("must not restart"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_ok.status == "qr_ready"
+    assert len(seen_stages) == 1
+    assert not seen_stages[0][0].parent.exists()
+    assert list(ok_dir.iterdir()) == [out_ok]
+    assert stat.S_IMODE(out_ok.stat().st_mode) == 0o600
+
+    # (b) Failure, quick_relogin_available, security_challenge, and KeyboardInterrupt
+    #     all clean up the private stage dir completely.
+    for label, setup in (
+        ("capture_unavailable", "unavailable"),
+        ("quick_relogin", "quick"),
+        ("security_challenge", "challenge"),
+        ("keyboard_interrupt", "interrupt"),
+    ):
+        case_dir = tmp_path / f"stage_{label}"
+        case_dir.mkdir(mode=0o700)
+        out_case = case_dir / "qr.png"
+        case_stage_dirs: list[Path] = []
+
+        def case_capture(_wid: int, stage: Path, mode: str = setup) -> None:
+            assert not stage.name.startswith(".")
+            assert stage.parent.parent == case_dir
+            assert stat.S_IMODE(stage.parent.stat().st_mode) == 0o700
+            case_stage_dirs.append(stage.parent)
+            if mode == "unavailable":
+                raise capture_wechat_qr.CaptureFrameUnavailable("no frame")
+            if mode == "interrupt":
+                stage.write_bytes(b"\x89PNG\r\n\x1a\npartial")
+                raise KeyboardInterrupt("simulated ctrl-c")
+            stage.write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
+            stage.chmod(0o644)
+
+        ocr_map = {
+            "unavailable": [],
+            "quick": ["进入微信", "切换账号"],
+            "challenge": ["安全验证"],
+            "interrupt": [],
+        }
+
+        expected_outcomes = {
+            "unavailable": ("qr_not_ready", "capture_frame_unavailable"),
+            "quick": ("quick_relogin_available", "quick_relogin_prompt_detected"),
+            "challenge": ("security_challenge", "security_challenge_detected"),
+        }
+
+        if setup == "interrupt":
+            with pytest.raises(KeyboardInterrupt):
+                capture_wechat_qr.capture_qr(
+                    output_path=out_case,
+                    max_restarts=0,
+                    login_window_timeout=0.0,
+                    ps_runner=ps,
+                    screen_capture_preflight=lambda: True,
+                    window_list_provider=lambda: login_win,
+                    capture_runner=case_capture,
+                    qr_decoder=lambda _p: [],
+                    screen_text_reader=lambda _p: [],
+                    restart_runner=lambda _pids: pytest.fail("must not restart"),
+                    monotonic=fake_monotonic,
+                    sleep=fake_sleep,
+                )
+        else:
+            res_case = capture_wechat_qr.capture_qr(
+                output_path=out_case,
+                max_restarts=0,
+                login_window_timeout=0.0,
+                ps_runner=ps,
+                screen_capture_preflight=lambda: True,
+                window_list_provider=lambda: login_win,
+                capture_runner=case_capture,
+                qr_decoder=lambda _p: [],
+                screen_text_reader=lambda _p, lines=ocr_map[setup]: lines,
+                restart_runner=lambda _pids: pytest.fail("must not restart"),
+                monotonic=fake_monotonic,
+                sleep=fake_sleep,
+            )
+            exp_status, exp_reason = expected_outcomes[setup]
+            assert res_case.status == exp_status
+            assert res_case.reason == exp_reason
+            assert res_case.restarts == 0
+            assert res_case.output_path is None
+
+        assert len(case_stage_dirs) == 1
+        assert not case_stage_dirs[0].exists()
+        assert list(case_dir.iterdir()) == []
+
+    # (c) Denied stage cleanup after a frame is produced must NOT be swallowed:
+    #     security_challenge and timeout paths stop immediately with sanitized
+    #     cleanup_failed, preserve private 0600/0700 permissions, and never deliver.
+    real_unlink = Path.unlink
+    for label, ocr_lines, timeout_s in (
+        ("deny_on_security", ["安全验证"], 5.0),
+        ("deny_on_timeout", ["为了你的账号安全，请重新登录。"], 1.0),
+    ):
+        clock[0] = 0.0
+        deny_dir = tmp_path / label
+        deny_dir.mkdir(mode=0o700)
+        out_deny = deny_dir / "qr.png"
+        staged_frames: list[Path] = []
+        capture_calls = [0]
+
+        def write_0644_frame(_wid: int, stage: Path) -> None:
+            capture_calls[0] += 1
+            staged_frames.append(stage)
+            stage.write_bytes(b"\x89PNG\r\n\x1a\nsecret-qr-frame")
+            stage.chmod(0o644)
+
+        def deny_stage_unlink(self: Path, *args, **kwargs):
+            if staged_frames and self == staged_frames[-1]:
+                raise PermissionError(f"ACL denied for {self}")
+            return real_unlink(self, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "unlink", deny_stage_unlink)
+            res_deny = capture_wechat_qr.capture_qr(
+                output_path=out_deny,
+                max_restarts=2,
+                login_window_timeout=timeout_s,
+                poll_interval=0.5,
+                ps_runner=ps,
+                screen_capture_preflight=lambda: True,
+                window_list_provider=lambda: login_win,
+                capture_runner=write_0644_frame,
+                qr_decoder=lambda _p: [],
+                screen_text_reader=lambda _p, lines=ocr_lines: lines,
+                restart_runner=lambda _pids: pytest.fail("must not restart on error"),
+                monotonic=fake_monotonic,
+                sleep=fake_sleep,
+            )
+
+        assert res_deny.status == "cleanup_failed"
+        assert res_deny.reason == "stage_cleanup_failed"
+        assert res_deny.output_path is None
+        assert res_deny.qr_verified is False
+        assert res_deny.restarts == 0
+        assert capture_calls[0] == 1
+        assert str(deny_dir) not in json.dumps(asdict(res_deny))
+        assert not out_deny.exists()
+        assert len(staged_frames) == 1
+        stranded = staged_frames[0]
+        assert stranded.is_file()
+        assert stat.S_IMODE(stranded.stat().st_mode) == 0o600
+        assert stat.S_IMODE(stranded.parent.stat().st_mode) == 0o700
+        shutil.rmtree(stranded.parent)
+
+    # (d) Cancellation (KeyboardInterrupt) after writing a 0644 frame when unlink
+    #     also fails must surface _StageCleanupError and harden frame to 0600.
+    kb_deny_dir = tmp_path / "deny_on_interrupt"
+    kb_deny_dir.mkdir(mode=0o700)
+    out_kb = kb_deny_dir / "qr.png"
+    kb_frames: list[Path] = []
+
+    def interrupt_after_write(_wid: int, stage: Path) -> None:
+        kb_frames.append(stage)
+        stage.write_bytes(b"\x89PNG\r\n\x1a\nsecret-partial-frame")
+        stage.chmod(0o644)
+        raise KeyboardInterrupt("simulated cancel")
+
+    def deny_kb_unlink(self: Path, *args, **kwargs):
+        if kb_frames and self == kb_frames[-1]:
+            raise PermissionError(f"ACL denied for {self}")
+        return real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", deny_kb_unlink)
+        with pytest.raises(capture_wechat_qr._StageCleanupError) as exc_info:
+            capture_wechat_qr.capture_qr(
+                output_path=out_kb,
+                max_restarts=0,
+                login_window_timeout=0.0,
+                ps_runner=ps,
+                screen_capture_preflight=lambda: True,
+                window_list_provider=lambda: login_win,
+                capture_runner=interrupt_after_write,
+                qr_decoder=lambda _p: [],
+                screen_text_reader=lambda _p: [],
+                restart_runner=lambda _pids: pytest.fail("must not restart"),
+                monotonic=fake_monotonic,
+                sleep=fake_sleep,
+            )
+    assert str(exc_info.value) == "stage_cleanup_failed"
+    assert not out_kb.exists()
+    assert len(kb_frames) == 1
+    assert kb_frames[0].is_file()
+    assert stat.S_IMODE(kb_frames[0].stat().st_mode) == 0o600
+    assert stat.S_IMODE(kb_frames[0].parent.stat().st_mode) == 0o700
+    shutil.rmtree(kb_frames[0].parent)
+
+    # (e) Directory removal failure on qr_ready must NOT overwrite or delete a
+    #     pre-existing --output sentinel file, must clean up any promote temp file,
+    #     and must surface sanitized cleanup_failed with output_path=None.
+    rm_dir = tmp_path / "deny_on_rmdir"
+    rm_dir.mkdir(mode=0o700)
+    out_rm = rm_dir / "qr.png"
+    sentinel_bytes = b"existing-caller-output-sentinel-do-not-clobber"
+    out_rm.write_bytes(sentinel_bytes)
+    out_rm.chmod(0o600)
+    rm_stage_dirs: list[Path] = []
+    real_rmtree = capture_wechat_qr.shutil.rmtree
+
+    def write_ok_frame(_wid: int, stage: Path) -> None:
+        rm_stage_dirs.append(stage.parent)
+        stage.write_bytes(b"\x89PNG\r\n\x1a\nvalid-qr")
+        stage.chmod(0o644)
+
+    def failing_rmtree(path, *args, **kwargs):
+        if rm_stage_dirs and Path(path) == rm_stage_dirs[-1]:
+            raise PermissionError("simulated rmtree failure")
+        return real_rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(capture_wechat_qr.shutil, "rmtree", failing_rmtree)
+        res_rm = capture_wechat_qr.capture_qr(
+            output_path=out_rm,
+            max_restarts=0,
+            login_window_timeout=0.0,
+            ps_runner=ps,
+            screen_capture_preflight=lambda: True,
+            window_list_provider=lambda: login_win,
+            capture_runner=write_ok_frame,
+            qr_decoder=lambda _p: ["http://weixin.qq.com/x/ValidStageDir12345"],
+            screen_text_reader=lambda _p: ["扫码登录"],
+            restart_runner=lambda _pids: pytest.fail("must not restart"),
+            monotonic=fake_monotonic,
+            sleep=fake_sleep,
+        )
+    assert res_rm.status == "cleanup_failed"
+    assert res_rm.reason == "stage_cleanup_failed"
+    assert res_rm.output_path is None
+    assert res_rm.qr_verified is False
+    assert out_rm.is_file()
+    assert out_rm.read_bytes() == sentinel_bytes
+    assert len(rm_stage_dirs) == 1
+    assert sorted(p.name for p in rm_dir.iterdir()) == sorted(
+        [out_rm.name, rm_stage_dirs[0].name]
+    )
+    real_rmtree(rm_stage_dirs[0])
+
+    # (f) Final os.replace failure + denied promotion-file unlink (e.g. read-only
+    #     filesystem after staging cleanup) routes through sanitized cleanup_failed
+    #     in CLI main() (exit code 1, no private path leaked, sentinel preserved).
+    ro_dir = tmp_path / "deny_final_replace_and_promote_unlink"
+    ro_dir.mkdir(mode=0o700)
+    out_ro = ro_dir / "qr.png"
+    ro_sentinel = b"existing-caller-sentinel-ro-bytes"
+    out_ro.write_bytes(ro_sentinel)
+    out_ro.chmod(0o600)
+    real_os_replace = capture_wechat_qr.os.replace
+    ro_promotes: list[Path] = []
+
+    def failing_final_replace(src, dst):
+        src_p, dst_p = Path(src), Path(dst)
+        if dst_p == out_ro:
+            ro_promotes.append(src_p)
+            raise PermissionError(f"read-only filesystem replacing {dst_p}")
+        return real_os_replace(src, dst)
+
+    def deny_ro_promote_unlink(self: Path, *args, **kwargs):
+        if ro_promotes and self == ro_promotes[-1]:
+            raise PermissionError(f"read-only filesystem unlinking {self}")
+        return real_unlink(self, *args, **kwargs)
+
+    real_capture_qr = capture_wechat_qr.capture_qr
+
+    def wired_capture_qr(**kwargs):
+        kwargs.update(
+            ps_runner=ps,
+            screen_capture_preflight=lambda: True,
+            window_list_provider=lambda: login_win,
+            capture_runner=lambda _wid, stage: (
+                stage.write_bytes(b"\x89PNG\r\n\x1a\nverified-qr"),
+                stage.chmod(0o644),
+            ),
+            qr_decoder=lambda _p: ["http://weixin.qq.com/x/ValidStageDir12345"],
+            screen_text_reader=lambda _p: ["扫码登录"],
+            restart_runner=lambda _pids: pytest.fail("must not restart"),
+            monotonic=fake_monotonic,
+            sleep=fake_sleep,
+        )
+        return real_capture_qr(**kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(capture_wechat_qr.os, "replace", failing_final_replace)
+        mp.setattr(Path, "unlink", deny_ro_promote_unlink)
+        mp.setattr(capture_wechat_qr, "capture_qr", wired_capture_qr)
+        ro_rc = capture_wechat_qr.main(
+            [
+                "capture",
+                "--output",
+                str(out_ro),
+                "--max-restarts",
+                "0",
+                "--timeout",
+                "0",
+            ]
+        )
+    ro_json_text = capsys.readouterr().out
+    ro_out = json.loads(ro_json_text)
+    assert ro_rc == 1
+    assert ro_out["status"] == "cleanup_failed"
+    assert ro_out["reason"] == "stage_cleanup_failed"
+    assert ro_out["output_path"] is None
+    assert ro_out["qr_verified"] is False
+    assert str(ro_dir) not in ro_json_text
+    assert out_ro.is_file() and out_ro.read_bytes() == ro_sentinel
+    assert len(ro_promotes) == 1
+    assert ro_promotes[0].is_file()
+    assert stat.S_IMODE(ro_promotes[0].stat().st_mode) == 0o600
+    real_unlink(ro_promotes[0])
+
+    # (g) Stage rmtree failure + denied promotion-file unlink keeps sentinel intact,
+    #     preserves 0600 on stranded promote file, and surfaces cleanup_failed.
+    both_dir = tmp_path / "deny_rmtree_and_promote_unlink"
+    both_dir.mkdir(mode=0o700)
+    out_both = both_dir / "qr.png"
+    both_sentinel = b"existing-caller-sentinel-both-bytes"
+    out_both.write_bytes(both_sentinel)
+    out_both.chmod(0o600)
+    both_stage_dirs: list[Path] = []
+    both_promotes: list[Path] = []
+
+    def track_both_replace(src, dst):
+        dst_p = Path(dst)
+        if dst_p.parent == both_dir and dst_p.name.startswith("wechat-qr-promote-"):
+            both_promotes.append(dst_p)
+        return real_os_replace(src, dst)
+
+    def fail_both_rmtree(path, *args, **kwargs):
+        if both_stage_dirs and Path(path) == both_stage_dirs[-1]:
+            raise PermissionError("simulated rmtree failure")
+        return real_rmtree(path, *args, **kwargs)
+
+    def fail_both_promote_unlink(self: Path, *args, **kwargs):
+        if both_promotes and self == both_promotes[-1]:
+            raise PermissionError(f"cannot unlink {self}")
+        return real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(capture_wechat_qr.os, "replace", track_both_replace)
+        mp.setattr(capture_wechat_qr.shutil, "rmtree", fail_both_rmtree)
+        mp.setattr(Path, "unlink", fail_both_promote_unlink)
+        res_both = capture_wechat_qr.capture_qr(
+            output_path=out_both,
+            max_restarts=0,
+            login_window_timeout=0.0,
+            ps_runner=ps,
+            screen_capture_preflight=lambda: True,
+            window_list_provider=lambda: login_win,
+            capture_runner=lambda _wid, stage: (
+                both_stage_dirs.append(stage.parent),
+                stage.write_bytes(b"\x89PNG\r\n\x1a\nverified-qr"),
+                stage.chmod(0o644),
+            ),
+            qr_decoder=lambda _p: ["http://weixin.qq.com/x/ValidStageDir12345"],
+            screen_text_reader=lambda _p: ["扫码登录"],
+            restart_runner=lambda _pids: pytest.fail("must not restart"),
+            monotonic=fake_monotonic,
+            sleep=fake_sleep,
+        )
+    assert res_both.status == "cleanup_failed"
+    assert res_both.reason == "stage_cleanup_failed"
+    assert res_both.output_path is None
+    assert res_both.qr_verified is False
+    assert str(both_dir) not in json.dumps(asdict(res_both))
+    assert out_both.is_file() and out_both.read_bytes() == both_sentinel
+    assert len(both_promotes) == 1
+    assert both_promotes[0].is_file()
+    assert stat.S_IMODE(both_promotes[0].stat().st_mode) == 0o600
+    real_unlink(both_promotes[0])
+    real_rmtree(both_stage_dirs[0])
+
+
 def test_capture_qr_detects_quick_relogin_without_restart(
     tmp_path: Path,
     skill_scripts,
