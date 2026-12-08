@@ -97,7 +97,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
    母榜和成分页都要核实组首来源及组尾（`tail_seen: true` 和 `tail_evidence`），逐行查重。可见行数与页头相符时照实填。若页头仍计入已移出而未显示的行，用 `removed_count` 及 `removed_evidence`（或 `reconciliation_evidence`）证明差额。若另有读到组尾并对清全部可见行的证据，用 `tail_reconciled: true` 及 `reconciliation_evidence`，至少读到一行。缺证保持部分覆盖。
 
-   股指期权等父类的当期未移出系列带有「温转热」或「凉转寒」时，在一级 `members` 行保留系列名称和 `instrument_type: "option_series"`，或已核实的 `requires_series_drilldown: true`。对返回的每项 `pending_series` 进入其具体合约页，按实际页面顺序逐个到期分组从头扫到尾，不能因默认排序漏月。仍用 `members` 提交，注明 `page: "series_components"`、父类 `group`、返回的 `series`、同版时刻及版次，并保留每张合约的精确身份、名称和自身信号。用 `expiry_groups: [{name, count}]` 记录所有到期分组及各组行数，每张合约填对应的 `expiry_group`。逐组对清行数及组尾后，父类才计完整。仍适用的同版系列可以跨小时继续，重复确认同一份一级系列名单时接续已完成项。一级完整名单有变化时，以最新名单重新核对。正常 `export-visual-evidence` 在同版私有证据的 `series_observations` 保留截至内的具体合约，例如深证100ETF认沽下逐只区分 90007852 的温转热与无该信号的 90007846。
+   股指期权等父类的当期未移出系列带有「温转热」或「凉转寒」时，在一级 `members` 行保留系列名称和 `instrument_type: "option_series"`，或已核实的 `requires_series_drilldown: true`。对返回的每项 `pending_series` 进入其具体合约页，按实际页面顺序逐个到期分组从头扫到尾，不能因默认排序漏月。仍用 `members` 提交，注明 `page: "series_components"`、父类 `group`、返回的 `series`、同版时刻及版次。提交合约子页画面的 `source`，从该子页核实并填写 `series_identity: [market, instrument_type, instrument_id]`，逐项与一级系列身份相符。逐只保留具体合约的精确身份、名称和自身信号。用 `expiry_groups: [{name, count}]` 记录所有到期分组及各组行数，每张合约填对应的 `expiry_group`。逐组对清行数及组尾后，父类才计完整。仍适用的同版系列可以跨小时继续，重复确认同一份一级系列名单时接续已完成项。一级完整名单有变化时，以最新名单重新核对。正常 `export-visual-evidence` 在同版私有证据的 `series_observations` 保留截至内的具体合约，例如深证100ETF认沽下逐只区分 90007852 的温转热与无该信号的 90007846。
 
 5. `publishable_classes` 仅表示本轮有独立来源、已核实归属、匹配实证市场目标日和数值的母榜行，独立于用于避免重复下钻的 `candidates` 和页面版次前移。它不替代正式发布中的身份、适用市场日历、字段日期和证据校验；页头或个股更新不能证明父类更新。首次已有适用事实就发布，只有时刻标签而无可刊事实时留待下一轮。进入成稿时，方向区也显示同版冻结母榜已核实的陈旧或日期待核类，见「固定渲染入口」。
 

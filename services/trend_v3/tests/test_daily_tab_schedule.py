@@ -958,6 +958,39 @@ def test_hourly_class_date_correction_reopens_completed_same_version(host, versi
     assert host.skill("board", unchanged)["candidates"] == []
 
 
+def test_hourly_unreadable_version_keeps_completed_class_idempotent(host):
+    day = "2026-12-08"
+    data_date = "2026-12-07"
+    page = f"{day}T08:00+08:00"
+    name = "综合类"
+    row = group(name, market=None, data_date=data_date, version="v1")
+    host.tick("2026-12-07T16:00:00")
+    host.skill("board", board(
+        "2026-12-07T16:01:00", "2026-12-07T15:30+08:00",
+        [row | {"version": "v0"}],
+    ))
+    host.tick(f"{day}T08:00:00")
+    assert host.skill("board", board(f"{day}T08:01:00", page, [row]))[
+        "candidates"
+    ] == [name]
+    assert host.skill("members", membership(
+        name, f"{day}T08:02:00", [member("current", data_date=data_date)],
+    ))["complete"] is True
+
+    for hour, next_row in ((9, row | {"version": None}), (10, row)):
+        host.tick(f"{day}T{hour:02}:00:00")
+        assert host.skill("board", board(
+            f"{day}T{hour:02}:01:00", page, [next_row],
+        ))["candidates"] == []
+        state = host.root / "reports/_evidence/.hourly-visual.json"
+        assert json.loads(state.read_bytes())["completed"][name] == ["class", "v1"]
+
+    host.tick(f"{day}T11:00:00")
+    assert host.skill("board", board(
+        f"{day}T11:01:00", page, [row | {"version": "v2"}],
+    ))["candidates"] == [name]
+
+
 def visual_launch(host, day="2026-12-02"):
     return json.loads((host.state / f"{day}.launch.json").read_bytes())["launch"]
 
@@ -1061,7 +1094,7 @@ def test_hourly_option_series_requires_contract_scan_before_completion(host):
     ]
     complete = membership(
         group_name, "2026-12-08T09:08:00", contracts, page="series_components",
-        series=series,
+        series=series, series_identity=["US", "option_series", "sz100-put"],
         expiry_groups=[
             {"name": expiry, "count": count} for expiry, count in (
                 ("2026年12月", 1), ("2027年03月", 2),
@@ -1106,6 +1139,7 @@ def test_hourly_option_series_requires_contract_scan_before_completion(host):
         assert bool(verified) is expected_complete
     scan, = verified
     assert scan["group"] == group_name and scan["series"] == series
+    assert scan["series_identity"] == complete["series_identity"]
     assert scan["expiry_groups"] == complete["expiry_groups"]
     members = {row["instrument_id"]: row for row in scan["members"]}
     assert members["90007852"]["name"] == "深证100ETF沽3月4100"
@@ -1126,7 +1160,7 @@ def option_series_member(name, *, instrument_id=None):
     )
 
 
-def option_contract_scan(series, time, **extra):
+def option_contract_scan(series, time, *, instrument_id=None, **extra):
     expiry = "2027年03月"
     contracts = [
         member(
@@ -1136,7 +1170,8 @@ def option_contract_scan(series, time, **extra):
     ]
     return membership(
         OPTION_CLASS, f"{OPTION_DATE}T{time}:00", contracts, page="series_components",
-        series=series, expiry_groups=[{"name": expiry, "count": len(contracts)}],
+        series=series, series_identity=["US", "option_series", instrument_id or series],
+        expiry_groups=[{"name": expiry, "count": len(contracts)}],
     ) | extra
 
 
@@ -1164,6 +1199,43 @@ def export_option_hourly_class(host):
     ), capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)["classes"][OPTION_CLASS]
+
+
+def option_visual_pool(host):
+    return visual_pool(host, visual_launch(host, OPTION_DATE), OPTION_DATE)
+
+
+@pytest.mark.parametrize("missing", ["series_identity", "source"])
+def test_hourly_option_subpage_requires_its_own_proof(host, missing):
+    open_option_hourly_board(host)
+    host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T08:02:00", [option_series_member("A")],
+    ))
+    pool = option_visual_pool(host)
+    before = pool.read_bytes()
+    proof = option_contract_scan("A", "08:03")
+    del proof[missing]
+    assert host.skill("members", proof) == {"status": "unverified", "complete": False}
+    assert pool.read_bytes() == before
+    assert export_option_hourly_class(host)["pending_series"] == ["A"]
+    assert host.skill("members", option_contract_scan("A", "08:04"))["complete"] is True
+
+
+def test_visual_export_treats_legacy_series_without_identity_as_incomplete(host):
+    open_option_hourly_board(host)
+    host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T08:02:00", [option_series_member("A")],
+    ))
+    assert host.skill("members", option_contract_scan("A", "08:03"))["complete"] is True
+    pool = option_visual_pool(host)
+    evidence = json.loads(pool.read_bytes())
+    [observation] = evidence["series_observations"]
+    del observation["series_identity"]
+    host.write_private(pool, evidence)
+
+    projected = export_option_hourly_class(host)
+    assert projected["complete"] is False
+    assert projected["pending_series"] == ["A"]
 
 
 def test_visual_export_uses_latest_complete_first_level_series_manifest(host):
@@ -1211,6 +1283,61 @@ def test_hourly_option_series_rejects_out_of_order_first_level_scan(host, reconf
     projected = export_option_hourly_class(host)
     assert projected["complete"] is False
     assert projected["pending_series"] == ["B", "C"]
+
+
+def test_hourly_option_series_refuses_a_conflicting_manifest_at_the_same_time(host):
+    open_option_hourly_board(host)
+    first = membership(OPTION_CLASS, f"{OPTION_DATE}T08:02:00", [
+        option_series_member("A"), option_series_member("B"),
+    ])
+    assert host.skill("members", first)["pending_series"] == ["A", "B"]
+    assert host.skill("members", option_contract_scan("A", "08:03"))[
+        "pending_series"
+    ] == ["B"]
+
+    pool = option_visual_pool(host)
+    before = pool.read_bytes()
+    revised = [option_series_member("A"), option_series_member("C")]
+    for conflicting in (revised, []):
+        result = host.skill("members", first | {
+            "members": conflicting, "member_count": len(conflicting),
+        })
+        assert result == {"status": "unverified", "complete": False}
+        assert pool.read_bytes() == before
+    assert host.skill("members", first)["pending_series"] == ["B"]
+
+    assert host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T08:04:00", revised,
+    ))["pending_series"] == ["A", "C"]
+    result = host.skill("members", option_contract_scan("C", "08:05"))
+    assert result["complete"] is False
+    assert result["pending_series"] == ["A"]
+    projected = export_option_hourly_class(host)
+    assert projected["complete"] is False
+    assert projected["pending_series"] == ["A"]
+
+
+def test_visual_export_rejects_conflicting_first_level_manifests_at_same_time(host):
+    open_option_hourly_board(host)
+    host.skill("members", membership(OPTION_CLASS, f"{OPTION_DATE}T08:02:00", [
+        option_series_member("A"), option_series_member("B"),
+    ]))
+    host.skill("members", option_contract_scan("A", "08:03"))
+    assert host.skill("members", option_contract_scan("B", "08:04"))["complete"] is True
+
+    pool = option_visual_pool(host)
+    evidence = json.loads(pool.read_bytes())
+    [first] = evidence["member_observations"]
+    [series_a, series_b] = first["members"]
+    conflicting = first | {
+        "members": [series_a, series_b | {"name": "C", "instrument_id": "C"}],
+    }
+    evidence["member_observations"].insert(0, conflicting)
+    host.write_private(pool, evidence)
+
+    projected = export_option_hourly_class(host)
+    assert projected["complete"] is False
+    assert projected["pending_series"] == ["A", "B"]
 
 
 @pytest.mark.parametrize("continuation", ["same-page", "new-page", "repeat-class"])
@@ -1277,9 +1404,8 @@ def test_hourly_option_series_does_not_reuse_completion_for_a_new_identity(host)
         OPTION_CLASS, f"{OPTION_DATE}T08:02:00",
         [option_series_member("A", instrument_id="id-a1"), option_series_member("B")],
     ))
-    assert host.skill("members", option_contract_scan("A", "08:03"))[
-        "pending_series"
-    ] == ["B"]
+    first_contracts = option_contract_scan("A", "08:03", instrument_id="id-a1")
+    assert host.skill("members", first_contracts)["pending_series"] == ["B"]
     host.tick(f"{OPTION_DATE}T09:00:00")
     host.skill("board", board(f"{OPTION_DATE}T09:01:00", page, rows))
     result = host.skill("members", membership(
@@ -1287,6 +1413,12 @@ def test_hourly_option_series_does_not_reuse_completion_for_a_new_identity(host)
         [option_series_member("A", instrument_id="id-a2"), option_series_member("B")],
     ))
     assert result["pending_series"] == ["A", "B"]
+    pool = option_visual_pool(host)
+    before = pool.read_bytes()
+    assert host.skill("members", option_contract_scan(
+        "A", "09:04", instrument_id="id-a1",
+    )) == {"status": "unverified", "complete": False}
+    assert pool.read_bytes() == before
     result = host.skill("members", option_contract_scan("B", "09:05"))
     assert result["complete"] is False
     assert result["pending_series"] == ["A"]
