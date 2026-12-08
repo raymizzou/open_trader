@@ -1364,11 +1364,24 @@ def test_vision_analyzer_precompiles_once_and_recovers_on_timeout(
         exec_runner=lambda *_a, **_k: pytest.fail("must not execute uncompiled binary"),
     ) as fallback_analyzer:
         assert len(fallback_dirs) == 1 and not fallback_dirs[0].exists()
+        fallback_analyzer.warmup()
+        assert len(fallback_calls) == 1
+        assert fallback_calls[0][0].name.startswith("wechat-vision-warmup-")
+        assert not fallback_calls[0][0].exists()
         assert fallback_analyzer.analyze(img) == (
             ["https://login.weixin.qq.com/l/FallbackToken1"],
             ["扫码登录"],
         )
-    assert fallback_calls == [(img, 30.0)]
+    assert len(fallback_calls) == 2 and fallback_calls[1] == (img, 30.0)
+
+    def raising_exec(argv, **_kwargs):
+        raise subprocess.TimeoutExpired(argv, 30.0)
+
+    with capture_wechat_qr._VisionAnalyzer(
+        compiler_runner=fake_compile, exec_runner=raising_exec
+    ) as err_analyzer:
+        with pytest.raises(subprocess.TimeoutExpired):
+            err_analyzer.warmup()
 
     # (c) Transient TimeoutExpired in Vision analysis recovers on next poll;
     #     persistent TimeoutExpired -> unknown_login_state (vision_analysis_failed).
@@ -1736,6 +1749,351 @@ def test_capture_qr_compensates_one_time_vision_warmup_deadline(
     assert clock[0] == 20.0
 
 
+def test_capture_qr_rechecks_windows_on_fallback_or_slow_analysis(
+    tmp_path: Path, skill_scripts, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import capture_wechat_qr
+
+    monkeypatch.setattr(capture_wechat_qr.sys, "platform", "darwin")
+    ps = _fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n")
+    login_win = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "微信",
+        "window_number": 97,
+        "is_onscreen": True,
+        "width": 280,
+        "height": 380,
+    }
+    sms_win = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "SMS",
+        "window_number": 98,
+        "is_onscreen": True,
+        "width": 280,
+        "height": 380,
+    }
+    main_win = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "微信",
+        "window_number": 99,
+        "is_onscreen": True,
+        "width": 900,
+        "height": 680,
+    }
+
+    # (a) Fallback (_binary is None) + slow 18s analysis: window changes to SMS
+    #     challenge during analyze(); must return security_challenge, never qr_ready.
+    clock = [0.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    win_state = [[login_win]]
+
+    class FallbackSlowSecurityAnalyzer:
+        def __init__(self) -> None:
+            self._binary = None
+
+        def __enter__(self):
+            return self
+
+        def warmup(self) -> None:
+            clock[0] += 1.0
+
+        def analyze(self, _path: Path):
+            clock[0] += 18.0
+            win_state[0] = [sms_win, login_win]
+            return ["http://weixin.qq.com/x/StaleFallbackQr1"], ["扫码登录"]
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+    monkeypatch.setattr(
+        capture_wechat_qr, "_VisionAnalyzer", FallbackSlowSecurityAnalyzer
+    )
+    out_sec = tmp_path / "stale-fallback-sec.png"
+    res_sec = capture_wechat_qr.capture_qr(
+        output_path=out_sec,
+        max_restarts=2,
+        login_window_timeout=15.0,
+        poll_interval=0.5,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: win_state[0],
+        capture_runner=lambda _wid, p: p.write_bytes(b"\x89PNG\r\n\x1a\nfake"),
+        qr_decoder=None,
+        screen_text_reader=None,
+        restart_runner=lambda _pids: pytest.fail("must not restart on challenge"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_sec.status == "security_challenge"
+    assert res_sec.reason == "verification_dialog_ahead_of_login"
+    assert res_sec.output_path is None
+    assert res_sec.restarts == 0
+    assert not out_sec.exists()
+
+    # (b) Window vanishes during slow fallback analysis of blurred routine text ->
+    #     returns qr_not_ready (window_changed_during_analysis) with 0 restarts.
+    clock[0] = 0.0
+    win_state[0] = [login_win]
+
+    class FallbackVanishAnalyzer:
+        def __init__(self) -> None:
+            self._binary = None
+
+        def __enter__(self):
+            return self
+
+        def warmup(self) -> None:
+            clock[0] += 0.5
+
+        def analyze(self, _path: Path):
+            clock[0] += 2.0
+            win_state[0] = []
+            return [], ["为了你的账号安全，请重新登录。"]
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+    monkeypatch.setattr(capture_wechat_qr, "_VisionAnalyzer", FallbackVanishAnalyzer)
+    res_vanish = capture_wechat_qr.capture_qr(
+        output_path=tmp_path / "stale-vanish.png",
+        max_restarts=2,
+        login_window_timeout=1.0,
+        poll_interval=0.5,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: win_state[0],
+        capture_runner=lambda _wid, p: p.write_bytes(b"\x89PNG\r\n\x1a\nfake"),
+        qr_decoder=None,
+        screen_text_reader=None,
+        restart_runner=lambda _pids: pytest.fail(
+            "must not restart on stale vanished login frame"
+        ),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_vanish.status == "qr_not_ready"
+    assert res_vanish.reason == "window_changed_during_analysis"
+    assert res_vanish.restarts == 0
+
+    # (c) Window transitions to main window during slow analysis -> already_logged_in.
+    clock[0] = 0.0
+    win_state[0] = [login_win]
+
+    class SlowMainAnalyzer:
+        def __init__(self) -> None:
+            self._binary = Path("/tmp/fake_bin")
+
+        def __enter__(self):
+            return self
+
+        def warmup(self) -> None:
+            clock[0] += 0.5
+
+        def analyze(self, _path: Path):
+            clock[0] += 1.5
+            win_state[0] = [main_win]
+            return ["http://weixin.qq.com/x/StaleQrBeforeMain"], ["扫码登录"]
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+    monkeypatch.setattr(capture_wechat_qr, "_VisionAnalyzer", SlowMainAnalyzer)
+    out_main = tmp_path / "stale-main.png"
+    res_main = capture_wechat_qr.capture_qr(
+        output_path=out_main,
+        max_restarts=2,
+        login_window_timeout=5.0,
+        poll_interval=0.5,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: win_state[0],
+        capture_runner=lambda _wid, p: p.write_bytes(b"\x89PNG\r\n\x1a\nfake"),
+        qr_decoder=None,
+        screen_text_reader=None,
+        restart_runner=lambda _pids: pytest.fail("must not restart logged-in"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_main.status == "already_logged_in"
+    assert res_main.output_path is None
+    assert res_main.restarts == 0
+    assert not out_main.exists()
+
+
+def test_capture_qr_handles_vision_setup_and_warmup_errors(
+    tmp_path: Path, skill_scripts, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+
+    import capture_wechat_qr
+
+    monkeypatch.setattr(capture_wechat_qr.sys, "platform", "darwin")
+    ps = _fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n")
+    login_win = [
+        {
+            "layer": 0,
+            "owner": "WeChat",
+            "pid": 101,
+            "name": "微信",
+            "window_number": 97,
+            "is_onscreen": True,
+            "width": 280,
+            "height": 380,
+        }
+    ]
+    clock = [0.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    # (a) Persistent OSError(ENOSPC) inside _VisionAnalyzer.__enter__ fails closed
+    #     as unknown_login_state (vision_analysis_failed, 0 restarts) without crash.
+    class EnospcEnterAnalyzer:
+        def __enter__(self):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def warmup(self) -> None:
+            pytest.fail("must not reach warmup when __enter__ fails")
+
+        def analyze(self, _path: Path):
+            pytest.fail("must not analyze when setup failed")
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+    monkeypatch.setattr(capture_wechat_qr, "_VisionAnalyzer", EnospcEnterAnalyzer)
+    out_enter = tmp_path / "enospc-enter.png"
+    res_enter = capture_wechat_qr.capture_qr(
+        output_path=out_enter,
+        max_restarts=2,
+        login_window_timeout=1.0,
+        poll_interval=0.5,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: login_win,
+        capture_runner=lambda *_a: pytest.fail("must not capture on failed setup"),
+        qr_decoder=None,
+        screen_text_reader=None,
+        restart_runner=lambda _pids: pytest.fail("must not restart on vision failure"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_enter.status == "unknown_login_state"
+    assert res_enter.reason == "vision_analysis_failed"
+    assert res_enter.restarts == 0
+    assert res_enter.output_path is None
+    assert not out_enter.exists()
+
+    # (b) Persistent OSError(ENOSPC) inside _VisionAnalyzer.warmup() fails closed
+    #     as unknown_login_state (vision_analysis_failed, 0 restarts) without crash.
+    clock[0] = 0.0
+    enter_count = [0]
+
+    class EnospcWarmupAnalyzer:
+        def __enter__(self):
+            enter_count[0] += 1
+            return self
+
+        def warmup(self) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def analyze(self, _path: Path):
+            pytest.fail("must not analyze when warmup failed")
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+    monkeypatch.setattr(capture_wechat_qr, "_VisionAnalyzer", EnospcWarmupAnalyzer)
+    out_warmup = tmp_path / "enospc-warmup.png"
+    res_warmup = capture_wechat_qr.capture_qr(
+        output_path=out_warmup,
+        max_restarts=2,
+        login_window_timeout=1.0,
+        poll_interval=0.5,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: login_win,
+        capture_runner=lambda *_a: pytest.fail("must not capture on failed warmup"),
+        qr_decoder=None,
+        screen_text_reader=None,
+        restart_runner=lambda _pids: pytest.fail("must not restart on vision failure"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_warmup.status == "unknown_login_state"
+    assert res_warmup.reason == "vision_analysis_failed"
+    assert res_warmup.restarts == 0
+    assert res_warmup.output_path is None
+    assert enter_count[0] == 1
+    assert not out_warmup.exists()
+
+    # (c) Transient warmup TimeoutExpired on poll 1 recovers on poll 2 without
+    #     re-entering _VisionAnalyzer.
+    clock[0] = 0.0
+    enter_count[0] = 0
+    warmup_tries = [0]
+
+    class TransientWarmupAnalyzer:
+        def __init__(self) -> None:
+            self._binary = Path("/tmp/fake_bin")
+
+        def __enter__(self):
+            enter_count[0] += 1
+            return self
+
+        def warmup(self) -> None:
+            warmup_tries[0] += 1
+            if warmup_tries[0] == 1:
+                clock[0] += 5.0
+                raise subprocess.TimeoutExpired(["vision_qr"], 30.0)
+            clock[0] += 0.2
+
+        def analyze(self, _path: Path):
+            clock[0] += 0.1
+            return ["http://weixin.qq.com/x/WarmupRetryQr1"], ["扫码登录"]
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+    monkeypatch.setattr(capture_wechat_qr, "_VisionAnalyzer", TransientWarmupAnalyzer)
+    out_retry = tmp_path / "warmup-retry.png"
+    res_retry = capture_wechat_qr.capture_qr(
+        output_path=out_retry,
+        max_restarts=2,
+        login_window_timeout=2.0,
+        poll_interval=0.5,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: login_win,
+        capture_runner=lambda _wid, p: p.write_bytes(b"\x89PNG\r\n\x1a\nfake"),
+        qr_decoder=None,
+        screen_text_reader=None,
+        restart_runner=lambda _pids: pytest.fail("must not restart"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_retry.status == "qr_ready"
+    assert res_retry.restarts == 0
+    assert enter_count[0] == 1
+    assert warmup_tries[0] == 2
+    assert out_retry.is_file()
+
+
 def test_capture_qr_detects_quick_relogin_without_restart(
     tmp_path: Path,
     skill_scripts,
@@ -2034,6 +2392,31 @@ def test_wechat_processes_prefix_guard_and_transient_retry(
     )
     assert res_late_win.status == "timeout"
     assert res_late_win.reason == "login_timeout"
+
+    # (f) Underlying TimeoutError from ps_runner across all 3 attempts well before
+    #     120s deadline returns probe_unavailable (process_probe_failed), not timeout.
+    clock[0] = 0.0
+    sleeps.clear()
+    timeout_attempts = [0]
+
+    def timeout_ps(_argv, **_kwargs):
+        timeout_attempts[0] += 1
+        raise TimeoutError("ps timed out")
+
+    res_ps_timeout = capture_wechat_qr.wait_for_login(
+        timeout=120.0,
+        poll_interval=1.0,
+        ps_runner=timeout_ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: main_win,
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_ps_timeout.status == "probe_unavailable"
+    assert res_ps_timeout.reason == "process_probe_failed"
+    assert res_ps_timeout.elapsed == pytest.approx(1.0)
+    assert timeout_attempts[0] == 3
+    assert sleeps == [0.5, 0.5]
 
 
 def test_capture_wait_for_login_transition(skill_scripts) -> None:

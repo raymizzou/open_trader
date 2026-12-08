@@ -127,6 +127,10 @@ class CaptureFrameUnavailable(OSError):
     """Raised when screencapture completes without a readable regular image frame."""
 
 
+class _ProbeRetryDeadlineExceeded(Exception):
+    """Raised when process probe retries reach the caller login deadline."""
+
+
 @dataclass(frozen=True)
 class CaptureResult:
     status: str
@@ -265,10 +269,14 @@ def _probe_wechat_processes(
             if deadline is not None and monotonic is not None:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("process probe retry deadline exceeded")
+                    raise _ProbeRetryDeadlineExceeded(
+                        "process probe retry deadline exceeded"
+                    )
                 sleeper(min(retry_delay, remaining))
                 if monotonic() >= deadline:
-                    raise TimeoutError("process probe retry deadline exceeded")
+                    raise _ProbeRetryDeadlineExceeded(
+                        "process probe retry deadline exceeded"
+                    )
             else:
                 sleeper(retry_delay)
     raise AssertionError("unreachable")
@@ -594,20 +602,25 @@ class _VisionAnalyzer:
         return _parse_vision_output(proc.stdout)
 
     def warmup(self) -> None:
-        if self._binary is None or self._temp_dir is None:
-            return
-        warmup_path = self._temp_dir / "warmup.png"
-        warmup_path.unlink(missing_ok=True)
-        fd = os.open(warmup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if self._temp_dir is not None:
+            warmup_path = self._temp_dir / "warmup.png"
+            warmup_path.unlink(missing_ok=True)
+            fd = os.open(warmup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        else:
+            fd, name = tempfile.mkstemp(
+                prefix="wechat-vision-warmup-",
+                suffix=".png",
+                dir=Path(tempfile.gettempdir()).resolve(),
+            )
+            warmup_path = Path(name)
         try:
+            os.fchmod(fd, 0o600)
             os.write(fd, _MINIMAL_WARMUP_PNG)
         finally:
             os.close(fd)
         os.chmod(warmup_path, 0o600)
         try:
             self.analyze(warmup_path)
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-            pass
         finally:
             warmup_path.unlink(missing_ok=True)
 
@@ -816,6 +829,37 @@ def _create_stage_file(parent: Path) -> Path:
     return Path(name)
 
 
+def _non_login_window_result(
+    kind: str,
+    classified_win: dict | None,
+    restarts: int,
+    target_path: Path,
+    owns_output: bool,
+) -> CaptureResult | None:
+    if kind == "security_challenge":
+        if owns_output:
+            target_path.unlink(missing_ok=True)
+        return CaptureResult(
+            status="security_challenge",
+            window_id=(
+                classified_win.get("window_number") if classified_win else None
+            ),
+            restarts=restarts,
+            reason="verification_dialog_ahead_of_login",
+        )
+    if kind == "main":
+        if owns_output:
+            target_path.unlink(missing_ok=True)
+        return CaptureResult(
+            status="already_logged_in",
+            window_id=(
+                classified_win.get("window_number") if classified_win else None
+            ),
+            restarts=restarts,
+        )
+    return None
+
+
 def capture_qr(
     *,
     output_path: Path | str | None = None,
@@ -870,6 +914,7 @@ def capture_qr(
     with contextlib.ExitStack() as stack:
         vision_analyzer: _VisionAnalyzer | None = None
         vision_warmed_up = False
+        warmup_compensated = False
 
         def analyze_frame(image_path: Path) -> tuple[list[str], list[str]]:
             analyze = (
@@ -939,143 +984,198 @@ def capture_qr(
                     kind, classified_win = _classify_frontmost_wechat_window(
                         windows, family
                     )
-                    if kind == "security_challenge":
-                        if owns_output:
-                            target_path.unlink(missing_ok=True)
-                        return CaptureResult(
-                            status="security_challenge",
-                            window_id=(
-                                classified_win.get("window_number")
-                                if classified_win
-                                else None
-                            ),
-                            restarts=restarts,
-                            reason="verification_dialog_ahead_of_login",
-                        )
-                    if kind == "main":
-                        if owns_output:
-                            target_path.unlink(missing_ok=True)
-                        return CaptureResult(
-                            status="already_logged_in",
-                            window_id=(
-                                classified_win.get("window_number")
-                                if classified_win
-                                else None
-                            ),
-                            restarts=restarts,
-                        )
+                    early_result = _non_login_window_result(
+                        kind, classified_win, restarts, target_path, owns_output
+                    )
+                    if early_result is not None:
+                        return early_result
                     if kind == "none" or classified_win is None:
                         last_login_wid = None
                         last_non_ready_status = "qr_not_ready"
                         last_non_ready_reason = "login_window_not_found"
                     else:
+                        run_capture = True
                         if (
                             qr_decoder is None
                             and sys.platform == "darwin"
                             and not vision_warmed_up
                         ):
                             t0 = clock()
+                            warmup_ok = False
                             try:
-                                vision_analyzer = stack.enter_context(_VisionAnalyzer())
+                                if vision_analyzer is None:
+                                    vision_analyzer = stack.enter_context(
+                                        _VisionAnalyzer()
+                                    )
                                 vision_analyzer.warmup()
-                            finally:
-                                deadline += max(0.0, clock() - t0)
-                                vision_warmed_up = True
-                            continue
-                        wid = int(classified_win["window_number"])
-                        stage_path = _create_stage_file(target_path.parent)
-                        try:
-                            frame_available = True
-                            try:
-                                capture(wid, stage_path)
+                                warmup_ok = True
                             except (
-                                CaptureFrameUnavailable,
-                                subprocess.SubprocessError,
                                 OSError,
+                                subprocess.SubprocessError,
+                                json.JSONDecodeError,
                             ):
-                                frame_available = False
-                            if frame_available:
-                                try:
-                                    stage_stat = os.lstat(stage_path)
-                                except FileNotFoundError:
-                                    frame_available = False
-                                else:
-                                    if stat.S_ISLNK(stage_stat.st_mode):
-                                        raise ValueError(
-                                            "capture target became a symlink"
-                                        )
-                                    if not stat.S_ISREG(stage_stat.st_mode):
-                                        raise ValueError(
-                                            "capture target is not a regular file"
-                                        )
-                            if not frame_available:
                                 current_routine_login = False
                                 last_login_wid = None
-                                last_non_ready_status = "qr_not_ready"
-                                last_non_ready_reason = "capture_frame_unavailable"
-                            else:
-                                os.chmod(stage_path, 0o600)
+                                last_non_ready_status = "unknown_login_state"
+                                last_non_ready_reason = "vision_analysis_failed"
+                            finally:
+                                if not warmup_compensated:
+                                    deadline += max(0.0, clock() - t0)
+                                    warmup_compensated = True
+                            if warmup_ok:
+                                vision_warmed_up = True
+                                continue
+                            run_capture = False
+                        if run_capture:
+                            wid = int(classified_win["window_number"])
+                            stage_path = _create_stage_file(target_path.parent)
+                            try:
+                                frame_available = True
                                 try:
-                                    payloads, ocr_lines = analyze_frame(stage_path)
+                                    capture(wid, stage_path)
                                 except (
+                                    CaptureFrameUnavailable,
                                     subprocess.SubprocessError,
                                     OSError,
-                                    json.JSONDecodeError,
                                 ):
+                                    frame_available = False
+                                if frame_available:
+                                    try:
+                                        stage_stat = os.lstat(stage_path)
+                                    except FileNotFoundError:
+                                        frame_available = False
+                                    else:
+                                        if stat.S_ISLNK(stage_stat.st_mode):
+                                            raise ValueError(
+                                                "capture target became a symlink"
+                                            )
+                                        if not stat.S_ISREG(stage_stat.st_mode):
+                                            raise ValueError(
+                                                "capture target is not a regular file"
+                                            )
+                                if not frame_available:
                                     current_routine_login = False
                                     last_login_wid = None
-                                    last_non_ready_status = "unknown_login_state"
-                                    last_non_ready_reason = "vision_analysis_failed"
+                                    last_non_ready_status = "qr_not_ready"
+                                    last_non_ready_reason = "capture_frame_unavailable"
                                 else:
-                                    if _has_security_challenge(ocr_lines):
-                                        if owns_output:
-                                            target_path.unlink(missing_ok=True)
-                                        return CaptureResult(
-                                            status="security_challenge",
-                                            window_id=wid,
-                                            restarts=restarts,
-                                            reason="security_challenge_detected",
-                                        )
-                                    valid = [
-                                        p.strip()
-                                        for p in payloads
-                                        if is_valid_qr_payload(p)
-                                    ]
-                                    if valid:
-                                        os.chmod(stage_path, 0o600)
-                                        os.replace(stage_path, target_path)
-                                        qr_host = urlsplit(valid[0]).hostname
-                                        return CaptureResult(
-                                            status="qr_ready",
-                                            output_path=str(target_path),
-                                            window_id=wid,
-                                            qr_verified=True,
-                                            qr_host=qr_host,
-                                            restarts=restarts,
-                                        )
-                                    if _is_quick_relogin_screen(ocr_lines):
-                                        if owns_output:
-                                            target_path.unlink(missing_ok=True)
-                                        return CaptureResult(
-                                            status="quick_relogin_available",
-                                            window_id=wid,
-                                            restarts=restarts,
-                                            reason="quick_relogin_prompt_detected",
-                                        )
-                                    if _has_routine_login_text(ocr_lines):
-                                        current_routine_login = True
-                                        last_login_wid = wid
-                                        last_non_ready_status = "qr_not_ready"
-                                        last_non_ready_reason = "qr_decode_failed"
-                                    else:
+                                    os.chmod(stage_path, 0o600)
+                                    analyze_t0 = clock()
+                                    try:
+                                        payloads, ocr_lines = analyze_frame(stage_path)
+                                    except (
+                                        subprocess.SubprocessError,
+                                        OSError,
+                                        json.JSONDecodeError,
+                                    ):
                                         current_routine_login = False
                                         last_login_wid = None
                                         last_non_ready_status = "unknown_login_state"
-                                        last_non_ready_reason = (
-                                            "unrecognized_login_screen"
+                                        last_non_ready_reason = "vision_analysis_failed"
+                                    else:
+                                        analyze_dt = clock() - analyze_t0
+                                        if _has_security_challenge(ocr_lines):
+                                            if owns_output:
+                                                target_path.unlink(missing_ok=True)
+                                            return CaptureResult(
+                                                status="security_challenge",
+                                                window_id=wid,
+                                                restarts=restarts,
+                                                reason="security_challenge_detected",
+                                            )
+                                        stale_frame = False
+                                        is_fallback = (
+                                            vision_analyzer is not None
+                                            and getattr(
+                                                vision_analyzer, "_binary", object()
+                                            )
+                                            is None
                                         )
-                        finally:
-                            stage_path.unlink(missing_ok=True)
+                                        if is_fallback or analyze_dt >= 1.0:
+                                            try:
+                                                fresh_windows = get_windows()
+                                            except Exception:
+                                                if owns_output:
+                                                    target_path.unlink(missing_ok=True)
+                                                return CaptureResult(
+                                                    status="probe_unavailable",
+                                                    restarts=restarts,
+                                                    reason="window_probe_failed",
+                                                )
+                                            fresh_kind, fresh_win = (
+                                                _classify_frontmost_wechat_window(
+                                                    fresh_windows, family
+                                                )
+                                            )
+                                            fresh_early = _non_login_window_result(
+                                                fresh_kind,
+                                                fresh_win,
+                                                restarts,
+                                                target_path,
+                                                owns_output,
+                                            )
+                                            if fresh_early is not None:
+                                                return fresh_early
+                                            if (
+                                                fresh_kind != "login"
+                                                or fresh_win is None
+                                                or int(fresh_win["window_number"])
+                                                != wid
+                                            ):
+                                                stale_frame = True
+                                                current_routine_login = False
+                                                last_login_wid = None
+                                                last_non_ready_status = "qr_not_ready"
+                                                last_non_ready_reason = (
+                                                    "window_changed_during_analysis"
+                                                )
+                                        if not stale_frame:
+                                            valid = [
+                                                p.strip()
+                                                for p in payloads
+                                                if is_valid_qr_payload(p)
+                                            ]
+                                            if valid:
+                                                os.chmod(stage_path, 0o600)
+                                                os.replace(stage_path, target_path)
+                                                qr_host = urlsplit(valid[0]).hostname
+                                                return CaptureResult(
+                                                    status="qr_ready",
+                                                    output_path=str(target_path),
+                                                    window_id=wid,
+                                                    qr_verified=True,
+                                                    qr_host=qr_host,
+                                                    restarts=restarts,
+                                                )
+                                            if _is_quick_relogin_screen(ocr_lines):
+                                                if owns_output:
+                                                    target_path.unlink(missing_ok=True)
+                                                return CaptureResult(
+                                                    status="quick_relogin_available",
+                                                    window_id=wid,
+                                                    restarts=restarts,
+                                                    reason=(
+                                                        "quick_relogin_prompt_detected"
+                                                    ),
+                                                )
+                                            if _has_routine_login_text(ocr_lines):
+                                                current_routine_login = True
+                                                last_login_wid = wid
+                                                last_non_ready_status = "qr_not_ready"
+                                                last_non_ready_reason = (
+                                                    "qr_decode_failed"
+                                                )
+                                            else:
+                                                current_routine_login = False
+                                                last_login_wid = None
+                                                last_non_ready_status = (
+                                                    "unknown_login_state"
+                                                )
+                                                last_non_ready_reason = (
+                                                    "unrecognized_login_screen"
+                                                )
+                            finally:
+                                stage_path.unlink(missing_ok=True)
                 now = clock()
                 if now >= deadline:
                     break
@@ -1153,7 +1253,7 @@ def wait_for_login(
                     monotonic=clock,
                     deadline=deadline,
                 )
-            except TimeoutError:
+            except _ProbeRetryDeadlineExceeded:
                 return LoginWaitResult(
                     status="timeout",
                     elapsed=max(0.0, clock() - start),
