@@ -4,6 +4,11 @@
 
 # Changelog
 
+## 2026-12-08 — Trend V3 实现币安模拟盘 U 本位永续合约适配器（#618）
+
+- 新增 `paper_binance.py` 的 `BinanceDemoBroker` 和 `binance_route`，支持币安模拟盘 USDT 本位永续合约的 1 倍杠杆做多、做空、只减仓平仓及只读回执核对。所有请求限定在 `https://demo-fapi.binance.com`，且只接受单向持仓和模拟账户。行情、账户及订单数据可供现有多券商组合读取。
+- `paper_facts.py` 和 `paper_cli.py` 的接入以及 Mini 发布切换留待后续工单（#619 起）。
+
 ## 2026-12-07 — Trend V3 执行内核兼容小数数量与多券商路由底座（#617）
 
 - 模拟盘执行内核（`paper_evidence.py`、`paper_risk.py`、`paper_entry.py`、`paper_store.py` 及相关读取方）支持精确 `Decimal` 数量与小数步长（`step_size`），覆盖 2% 预算向下取整、敞口预留、部分成交与重试核对，并消除浮点舍入漂移。股票、ETF 与期货路由仍保持既有整数 `lot` 强校验与计划指纹不变。
