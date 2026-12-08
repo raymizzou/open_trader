@@ -4,6 +4,14 @@
 
 # Changelog
 
+## 2026-12-08 — Trend V3 补强微信远程恢复飞书超时、过期刷码与登录后切前台稳定性（#627）
+
+- 针对 Mac mini 原样实测 #3 暴露的 3 项零上下文易错点加固 `services/trend_v3/.agents/skills/wechat-remote-recovery/`：
+  - `deliver_qr.py` 将飞书 HTTP 默认超时 `DEFAULT_HTTP_TIMEOUT` 从 `20.0s` 提升至 `45.0s`（覆盖实测 `24s–34s` 上传耗时，保留 `>= 15.0s` 下限、脱敏与 `finally` 删图保障）。
+  - `capture_wechat_qr.py` 新增 `capture --refresh` 显式刷码选项（须 `max_restarts >= 1`），用于微信 4.x 过期二维码界面仍清晰无“已失效”字样时先执行 1 次受控优雅重启再抓新码；严格保留 `already_logged_in`、`security_challenge`（弹窗及 OCR）、L1 `quick_relogin_available` 与未知界面零重启门禁，冷启动未运行微信时不做多余重启。
+  - `open_trend_pro.swift` 将 `activateOfficialWeChat` 扩展至 `4.0s` 窗口并在协作式 `NSRunningApplication.activate` `0.5s` 未生效时回退调用受限时限（`2.0s`）的 `/usr/bin/open -a /Applications/WeChat.app`（仍严格核验官方 `com.tencent.xinWeChat` 与可执行路径及每次点击前无遮挡门禁），并在 `--self-test` 补充激活与回退零 UI 事件自测。
+  - 同步更新 `SKILL.md` 零上下文操作指引（默认 `45.0s` 超时、`--refresh` 过期刷码、L1 `quick_relogin_available` 分支及 `daily_wechat_probe` 核验命令）与 `test_wechat_remote_recovery_skill.py` 回归单测；不触碰 `host/*`、数据库或线上发布版本。
+
 ## 2026-12-08 — Trend V3 修复微信抓码预热图尺寸与截屏暂存点文件拒写问题（#627）
 
 - 修复 `services/trend_v3/.agents/skills/wechat-remote-recovery/scripts/capture_wechat_qr.py` 在 Mac mini 实测 #2 中暴露的 2 项真实 macOS 运行时阻塞：

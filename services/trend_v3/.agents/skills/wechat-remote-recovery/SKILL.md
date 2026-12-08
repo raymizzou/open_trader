@@ -38,6 +38,7 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
 
 1. Launch the official app: `open -a /Applications/WeChat.app`.
 2. If clicking 「进入微信」 or confirming one-tap login on the phone restores the main `"微信"` layer-0 window (`width >= 700, height >= 500`), no QR scan is needed. When `capture_wechat_qr.py capture` sees an L1 `进入微信` / `切换账号` prompt (without a QR code or routine security re-login text), it stops immediately with status `quick_relogin_available` (exit code `1`, zero restarts).
+   - Because `capture_wechat_qr.py` never injects `CGEvent` clicks, report `quick_relogin_available` clearly to the operator: ask whether they want to confirm L1 via macOS Screen Sharing / clicking 「进入微信」 on desktop or switch to L2 QR login (`切换账号`) before proceeding.
 3. Proceed directly to [Post-Login Reopening and Handoff](#post-login-reopening-and-handoff).
 
 ### L2: Routine Re-Login or QR Required (Second Screen Available)
@@ -52,7 +53,14 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
    python3 ./scripts/capture_wechat_qr.py capture --max-restarts 2
    ```
 
-   - Uses `/usr/sbin/screencapture -x -o -l <wid>` into its built-in canonical `0600` non-symlink temporary PNG file in the resolved process temp directory (canonical path from `TMPDIR`, e.g. `/private/var/folders/...` on macOS) and returns it in JSON `output_path`; transient empty or missing frames right after relaunch are retried cleanly until the deadline (`capture_frame_unavailable`, zero restarts).
+   - **Expired QR refresh**: WeChat 4.x may keep an expired QR visually crisp (`扫码登录` / `仅传输文件`) without displaying an "expired" overlay. If the operator reports the QR is expired (`失效`) or after a `wait-login` timeout, do **not** resend the stale on-screen QR; force a single graceful AppKit restart before capturing a fresh server QR:
+
+     ```sh
+     python3 ./scripts/capture_wechat_qr.py capture --refresh --max-restarts 2
+     ```
+
+     `--refresh` requires `max_restarts >= 1` and still preserves all safety gates (zero restarts on `already_logged_in`, `security_challenge` dialogs/OCR, `quick_relogin_available`, or unrecognized screens).
+   - Uses `/usr/sbin/screencapture -x -o -l <wid>` into a private `0700` staging directory with a non-dot filename (`frame.png`), hardens to `0600` before atomic promotion to the canonical non-symlink temporary PNG in the resolved process temp directory (`TMPDIR`, e.g. `/private/var/folders/...` on macOS), and returns it in JSON `output_path`; transient empty or missing frames right after relaunch are retried cleanly until the deadline (`capture_frame_unavailable`, zero restarts).
    - Precompiles a one-time macOS Vision `VNDetectBarcodesRequest` and `VNRecognizeTextRequest` helper (`30s` timeout per analysis) locally:
      - Hard-stops immediately (`security_challenge`, zero restarts) if challenge text (`滑块`, `安全验证`, `短信`, `辅助验证`, `封禁`, `冻结`, etc.) is detected.
      - Polls the confirmed `"微信"` login window up to the deadline for a verified `http://weixin.qq.com/x/...` or `https://...` (`login.weixin.qq.com`, `login.wechat.com`, `weixin.qq.com/x/...`) QR payload (reporting redacted `qr_verified: true` and `qr_host`, never exposing the live login token URL). Never delivers a blurred spinner.
@@ -71,7 +79,7 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
      (where `"$qr_path"` is the canonical `output_path` returned by `capture_wechat_qr.py capture --max-restarts 2`, passed verbatim to `deliver_qr.py --qr`; any custom `--output` or `--qr` path on macOS must be a canonical non-symlink path, avoiding the `/tmp` symlink in favor of `/private/tmp/...`).
 
      - Validates real PNG structure (`IHDR` through `IEND`) before calling HTTP transport or touching cleanup.
-     - Uploads via `POST <api_base>/im/v1/images` (`multipart/form-data`, default timeout `20.0`s), sends optional `--caption` right above the image, and sends `msg_type="image"` via `POST <api_base>/im/v1/messages`.
+     - Uploads via `POST <api_base>/im/v1/images` (`multipart/form-data`, default timeout `45.0`s), sends optional `--caption` right above the image, and sends `msg_type="image"` via `POST <api_base>/im/v1/messages`.
      - Hard-blocks `chat_id` and rejects insecure (`!= 0600`) or symlinked configs/env files and non-HTTPS or credential-bearing `api_base` URLs.
      - If Feishu returns error `99991672`, reports redacted `missing_upload_scope` (the app lacks `im:resource:upload` permission) without leaking `app_id`, `app_secret`, `receive_id`, or `tenant_access_token`.
      - Deletes `"$qr_path"` inside `finally` on both success and failure (surfacing `local_cleanup_ok: false` without resending if local removal fails after a confirmed send).
@@ -120,7 +128,11 @@ If a QR scan is required and the operator only has a single phone with no second
    ```
 
    - Bypasses WeChat 4.x main-window anti-screenshot (`NSWindow.sharingType = .none`) and broken Qt Accessibility (`AXError.notImplemented` / `frame: null`) using bounded `CGEvent.post(tap: .cghidEventTap)` clicks.
-   - Verifies `CGPreflightPostEventAccess()`, exact on-screen WeChat main window (`width >= 700, height >= 500`), `com.tencent.xinWeChat` frontmost focus before every click, topmost unoccluded window ownership at the exact click point (`topmostWindowAt`), and relative coordinate bounds (`0 <= x < width`, `0 <= y < height`, finite).
+   - Brings official `/Applications/WeChat.app` frontmost via `NSRunningApplication.activate` with a bounded `/usr/bin/open -a /Applications/WeChat.app` fallback (reliable on macOS 14+ immediately after `wait-login`), then verifies `CGPreflightPostEventAccess()`, exact on-screen WeChat main window (`width >= 700, height >= 500`), `com.tencent.xinWeChat` frontmost focus before every click, topmost unoccluded window ownership at the exact click point (`topmostWindowAt`), and relative coordinate bounds (`0 <= x < width`, `0 <= y < height`, finite).
    - Default click sequence: `discover` `(29, 250)` -> `mini_programs` `(155, 260)` -> `pinned_trend_pro` `(350, 355)` -> fallback `recent_trend_pro` `(350, 218)` if `"趋势动物Pro"` is not yet open. Coordinates are overridable via external `0600` JSON config or CLI flags (`--discover`, `--mini-programs`, `--pinned`, `--recent`).
 
-2. Once 「趋势动物Pro」 is `window_visible`, verify readability via single-window capture or hand off to the existing `daily_wechat_probe.py` probe and `trend-animals-visual` / `hourly_visual.py recover` flow.
+2. Once 「趋势动物Pro」 is `window_visible`, verify with the read-only host probe (`daily_wechat_probe.py`) and hand off to `trend-animals-visual` / `hourly_visual.py recover` (confirming `ProbeResult(status='window_visible', ...)` and zero leftover temporary QR files):
+
+   ```sh
+   PYTHONPATH=~/.config/trend-animals python3 -c "import daily_wechat_probe; print(daily_wechat_probe.probe_wechat_window())"
+   ```
