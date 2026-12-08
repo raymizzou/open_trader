@@ -40,6 +40,7 @@ from .paper_evidence import (
     instant,
     paper_report_projection,
     product_for,
+    quantity_decimal,
     text,
 )
 from .paper_facts import retained_bridge
@@ -672,7 +673,8 @@ def _position_attempts(db, positions, as_of):
         "SELECT attempts.*, plans.body, plans.created FROM attempts "
         "JOIN plans ON attempts.plan = plans.id"
     ):
-        if not row["filled"] and row["state"] not in {"active", "unknown"}:
+        filled = quantity_decimal(row["filled"]) or Decimal(0)
+        if not filled and row["state"] not in {"active", "unknown"}:
             continue
         created = instant(row["created"])
         if created is None:
@@ -686,9 +688,8 @@ def _position_attempts(db, positions, as_of):
         ])
         if key in positions:
             _, position = positions[key]
-            if not row["filled"] or row["filled"] > position["flat_attempts"].get(
-                row["token"], 0
-            ):
+            flat = quantity_decimal(position["flat_attempts"].get(row["token"], 0))
+            if not filled or filled > (flat or 0):
                 candidates[key].append((row["token"], plan))
     return candidates
 

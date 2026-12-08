@@ -3,16 +3,23 @@
 import hashlib
 import json
 from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .paper_evidence import (
+    INTEGER_PRODUCTS,
     TAIPEI,
     candidate_gap,
     candidates,
     day,
     decimal,
+    format_quantity,
     instant,
+    is_integer_step,
+    quantity_decimal,
+    quantity_value,
+    step_size_for,
     text,
 )
 from .paper_exit import (
@@ -26,7 +33,12 @@ from .paper_futu import MissedOpening
 from .paper_risk import (
     Portfolio,
     PortfolioUnknown,
+    decimal_difference,
+    decimal_product,
+    decimal_sum,
     existing_reservations,
+    is_step_multiple,
+    step_count,
     unit_notional,
 )
 from .paper_store import (
@@ -74,6 +86,45 @@ def encode(value):
 
 def fingerprint(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
+
+
+def canonical_reply(reply):
+    return {
+        **reply,
+        "items": [
+            {**item, "quantity": quantity_value(item["quantity"])}
+            for item in reply["items"]
+        ],
+    }
+
+
+def line_quantity(line, value):
+    """Validate a quantity at an operator or broker boundary."""
+    if is_integer_step(line) and type(value) is not int:
+        return None
+    return quantity_decimal(value)
+
+
+def broker_quantity(line, value):
+    """Convert an exact stored amount to the routed broker's numeric type."""
+    amount = quantity_decimal(value)
+    if amount is None or amount <= 0:
+        raise ValueError("quantity unverified")
+    if is_integer_step(line):
+        if amount != amount.to_integral_value():
+            raise ValueError("integer quantity unverified")
+        return int(amount)
+    return amount
+
+
+def remaining_quantity(quantity, filled):
+    if filled is None:
+        return None
+    remaining = decimal_difference(quantity, filled)
+    # A difference can be smaller than the minimum supported input quantity.
+    if remaining == remaining.to_integral_value():
+        return int(remaining)
+    return format_quantity(remaining)
 
 
 def plan_identity_matches(plan, plan_id, report_day):
@@ -356,7 +407,9 @@ class PaperEntry:
                     capacity = self.broker.capacity(row)
                 except (OSError, RuntimeError):
                     capacity = None
-                if type(capacity) is not int or capacity < row["lot"]:
+                step = step_size_for(row)
+                capacity = line_quantity(row, capacity)
+                if capacity is None or capacity < step:
                     reason = (
                         "short_capacity_unverified"
                         if row["direction"] == "short"
@@ -364,16 +417,20 @@ class PaperEntry:
                     )
                     quantity = 0
                 else:
-                    quantity = min(quantity, capacity // row["lot"] * row["lot"])
+                    capacity_steps = Decimal(step_count(capacity, step))
+                    quantity = min(quantity, decimal_product(capacity_steps, step))
             if not quantity:
                 skipped.append(candidate_gap(row, reason))
                 continue
+            notional = decimal_product(unit_notional(row), Decimal(quantity))
             lines.append(
                 {
                     **row,
                     "item": fingerprint(row)[:24],
-                    "quantity": quantity,
-                    "notional": str(unit_notional(row) * quantity),
+                    "quantity": quantity_value(quantity),
+                    "notional": (
+                        str(notional) if is_integer_step(row) else format(notional, "f")
+                    ),
                 }
             )
             portfolio.reserve(row, quantity)
@@ -483,7 +540,10 @@ class PaperEntry:
                         or item in opened
                         and self.first_not_submitted(attempt)
                     )
-                    and (item not in existing or existing[item]["quantity"] > 0)
+                    and (
+                        item not in existing
+                        or (quantity_decimal(existing[item]["quantity"]) or 0) > 0
+                    )
                     and (
                         item not in opened
                         or (
@@ -497,7 +557,10 @@ class PaperEntry:
 
                 def withdrawable(item):
                     line = items[item]
-                    if item in existing and existing[item]["quantity"] == 0:
+                    if (
+                        item in existing
+                        and quantity_decimal(existing[item]["quantity"]) == 0
+                    ):
                         return False
                     attempt = self.attempt(store, line)
                     if (
@@ -532,7 +595,7 @@ class PaperEntry:
                 return None
             inserted = store.execute(
                 "INSERT OR IGNORE INTO replies VALUES (?, ?, ?)",
-                (reply["event_id"], plan_id, encode(reply)),
+                (reply["event_id"], plan_id, encode(canonical_reply(reply))),
             )
             if not inserted.rowcount:
                 return None
@@ -544,7 +607,8 @@ class PaperEntry:
                     (
                         plan_id,
                         item,
-                        items[item]["quantity"] if decision == "approve" else 0,
+                        format_quantity(quantity_decimal(items[item]["quantity"]))
+                        if decision == "approve" else "0",
                         at,
                     )
                     for item in selected
@@ -590,8 +654,8 @@ class PaperEntry:
     def valid_selection(selected, line):
         return (
             line is not None
-            and type(selected.get("quantity")) is int
-            and selected["quantity"] == line["quantity"]
+            and (amount := line_quantity(line, selected.get("quantity"))) is not None
+            and amount == quantity_decimal(line["quantity"])
             and selected.get("open") == line["opens_at"]
         )
 
@@ -604,6 +668,8 @@ class PaperEntry:
             return False
         attempt = self.attempt(store, line)
         at = instant(reply["at"])
+        quantity = line_quantity(line, selected.get("quantity"))
+        step = step_size_for(line)
         if (
             attempt is None
             or attempt["plan"] != plan["id"]
@@ -612,21 +678,31 @@ class PaperEntry:
             or instant(attempt["reconciled"]) >= at
             or selected.get("after_attempt") != attempt["token"]
             or selected.get("open") != line["opens_at"]
-            or type(selected.get("quantity")) is not int
-            or not 0 < selected["quantity"] == attempt["quantity"] - attempt["filled"]
+            or quantity is None
+            or quantity <= 0
+            or (
+                line.get("product") not in INTEGER_PRODUCTS
+                and (step is None or not is_step_multiple(quantity, step))
+            )
+            or (attempt_qty := quantity_decimal(attempt["quantity"])) is None
+            or (filled := quantity_decimal(attempt["filled"])) is None
+            or quantity != decimal_difference(attempt_qty, filled)
             or not instant(line["opens_at"]) <= at <= now < instant(line["closes_at"])
             or now > at + RETRY_EXPIRY
         ):
             return False
         inserted = store.execute(
             "INSERT OR IGNORE INTO replies VALUES (?, ?, ?)",
-            (reply["event_id"], plan["id"], encode(reply)),
+            (reply["event_id"], plan["id"], encode(canonical_reply(reply))),
         )
         if not inserted.rowcount:
             return False
         store.execute(
             "INSERT OR REPLACE INTO retries VALUES (?, ?, ?, ?)",
-            (attempt["token"], reply["event_id"], selected["quantity"], reply["at"]),
+            (
+                attempt["token"], reply["event_id"],
+                format_quantity(quantity), reply["at"],
+            ),
         )
         return True
 
@@ -662,7 +738,7 @@ class PaperEntry:
 
     def submit_line(self, plan_id, line, now, retry, current_portfolio, late_reply):
         with transaction(self.database) as store:
-            plan, _ = self.current(store, plan_id)
+            plan, created = self.current(store, plan_id)
             if plan is None:
                 return self.outcome(line, "skipped", reason="plan_superseded")
             if self.check_plan is not None and not self.check_plan(plan):
@@ -679,7 +755,7 @@ class PaperEntry:
                 )
                 if pending_retry is None:
                     return self.attempt_outcome(store, line, attempt)
-                quantity = pending_retry["quantity"]
+                quantity = quantity_decimal(pending_retry["quantity"])
                 number = attempt["number"] + 1
                 deadline = min(
                     instant(pending_retry["at"]) + RETRY_EXPIRY,
@@ -699,6 +775,7 @@ class PaperEntry:
                 if late_reply is not None:
                     authorization = (plan_id, line["item"], late_reply.get("event_id"))
                     reply_at = instant(late_reply.get("at"))
+                    by_item = {planned["item"]: planned for planned in plan["lines"]}
                     event = store.execute(
                         "SELECT body FROM replies WHERE event_id=? AND plan=?",
                         (late_reply.get("event_id"), plan_id),
@@ -706,17 +783,21 @@ class PaperEntry:
                     if not (
                         authorization in self.late_authorizations
                         and approved
-                        and approved["quantity"] == line["quantity"]
+                        and quantity_decimal(approved["quantity"])
+                        == quantity_decimal(line["quantity"])
                         and reply_at == instant(approved["at"])
                         and event
-                        and event["body"] == encode(late_reply)
+                        and self.valid_reply(late_reply, plan, created, now)
                         and late_reply.get("late_timing_disclosed") is True
                         and late_reply.get("decision") == "approve"
-                        and any(
-                            self.valid_selection(item, line)
-                            and item["item"] == line["item"]
+                        and all(
+                            self.valid_selection(item, by_item.get(item["item"]))
                             for item in late_reply["items"]
                         )
+                        and any(
+                            item["item"] == line["item"] for item in late_reply["items"]
+                        )
+                        and event["body"] == encode(canonical_reply(late_reply))
                         and reply_at <= now < reply_at + LATE_DISPATCH_SLACK
                         and late_trade_date(line, reply_at)
                         and late_trade_date(line, now)
@@ -740,7 +821,7 @@ class PaperEntry:
                     )
                 if approved is None:
                     return self.finalize(store, plan_id, line, "not_approved")
-                quantity = approved["quantity"]
+                quantity = quantity_decimal(approved["quantity"])
                 if quantity == 0:
                     return self.finalize(
                         store, plan_id, line, "ray_denied", state="denied"
@@ -753,6 +834,10 @@ class PaperEntry:
                         return self.outcome(
                             line, "skipped", reason="approval_evidence_unavailable"
                         )
+            try:
+                quantity = broker_quantity(line, quantity)
+            except ValueError:
+                return self.outcome(line, "skipped", reason="approved_size_unavailable")
             expires = instant(self.session.get("expires_at"))
             if expires is not None:
                 deadline = min(deadline, expires)
@@ -801,7 +886,10 @@ class PaperEntry:
                 """INSERT INTO attempts
                    (token, economic_key, plan, item, quantity, number, state, reason)
                    VALUES (?, ?, ?, ?, ?, ?, 'unknown', 'awaiting_broker_receipt')""",
-                (token, economic_key, plan_id, line["item"], quantity, number),
+                (
+                    token, economic_key, plan_id, line["item"],
+                    format_quantity(quantity), number,
+                ),
             )
             store.execute(
                 "INSERT INTO attempt_dispatches VALUES (?, ?, ?, NULL, ?)",
@@ -832,13 +920,14 @@ class PaperEntry:
                 return self.attempt_outcome(store, line, attempt)
             if not late_trade_date(line, now):
                 return self.outcome(line, "skipped", reason="market_not_open")
+            quantity = broker_quantity(line, line["quantity"])
             key = self.economic_key(line)
             token = "TV3" + fingerprint([key, 1])[:25]
             store.execute(
                 """INSERT INTO attempts
                    (token, economic_key, plan, item, quantity, number, state, reason)
                    VALUES (?, ?, ?, ?, ?, 1, 'unknown', 'awaiting_broker_receipt')""",
-                (token, key, plan_id, item, line["quantity"]),
+                (token, key, plan_id, item, format_quantity(quantity)),
             )
             store.execute(DANGER_AUTHORIZATIONS)
             store.execute(
@@ -846,7 +935,7 @@ class PaperEntry:
                 (token, encode(proof | {"authorized_at": now.isoformat()})),
             )
         return self.send(
-            plan_id, line, token, line["quantity"], late_deadline(line, now),
+            plan_id, line, token, quantity, late_deadline(line, now),
             now=now, mode="danger", late_reply=None, verify_policy=verify_policy,
         )
 
@@ -875,17 +964,19 @@ class PaperEntry:
         late,
         after_close,
     ):
+        if (requested := line_quantity(line, quantity)) is None or requested <= 0:
+            return "approved_size_unavailable"
         try:
             portfolio = current_portfolio(store)
             allowed, reason = portfolio.quantity(
                 line,
                 previous_fills=previous_fills,
-                approved_quantity=quantity if late else None,
+                approved_quantity=requested if late else None,
             )
-            if allowed < quantity:
+            if allowed < requested:
                 return reason or "approved_size_unavailable"
-            capacity = self.broker.capacity(line)
-            if type(capacity) is not int or capacity < quantity:
+            capacity = line_quantity(line, self.broker.capacity(line))
+            if capacity is None or capacity < requested:
                 return "approved_size_unavailable"
             market_open = (
                 self.broker.market_open(line, after_close=True)
@@ -965,7 +1056,7 @@ class PaperEntry:
             ):
                 result = ("skipped", None, 0, "exit_policy_unverified")
             elif verify_policy is None and not retry and (
-                approval is None or approval["quantity"] != quantity
+                approval is None or quantity_decimal(approval["quantity"]) != quantity
             ):
                 result = ("denied", None, 0, "ray_denied")
             elif late_reply is not None and (
@@ -1015,7 +1106,9 @@ class PaperEntry:
                         deadline=deadline if self.clock else None,
                         on_submit=mark_submission,
                     )
-                    result = self.broker_result(response, quantity)
+                    result = self.broker_result(
+                        response, quantity, integer_only=is_integer_step(line)
+                    )
                 except DangerAuthorizationExpired:
                     result = ("skipped", None, 0, "exit_policy_unverified")
                 except MissedOpening:
@@ -1031,10 +1124,18 @@ class PaperEntry:
                 # as a decision without claiming that an order was attempted.
                 store.execute("DELETE FROM attempts WHERE token=?", (token,))
                 return self.finalize(store, plan_id, line, result[3], state=result[0])
+            state, order_id, filled, reason = result
             store.execute(
                 """UPDATE attempts SET state=?, order_id=?, filled=?, reason=?,
                    filled_notional=? WHERE token=?""",
-                (*result, self.filled_notional(response, result[2]), token),
+                (
+                    state,
+                    order_id,
+                    format_quantity(filled) if filled is not None else None,
+                    reason,
+                    self.filled_notional(response, filled),
+                    token,
+                ),
             )
             if line.get("action") == "exit-long":
                 save_exit_receipt(store, token, self.clock() if self.clock else now)
@@ -1099,11 +1200,16 @@ class PaperEntry:
         for plan, items in tracked:
             self.broker.restore_scope(plan["account_scope"])
             results.extend(
-                self.reconcile(plan["id"], now=now, pending_only=True, items=items)
+                self.reconcile(
+                    plan["id"], now=now, pending_only=True, items=items,
+                    _scope_restored=True,
+                )
             )
         return results
 
-    def reconcile(self, plan_id, *, now, pending_only=False, items=None):
+    def reconcile(
+        self, plan_id, *, now, pending_only=False, items=None, _scope_restored=False
+    ):
         # Receipt I/O must never hold the SQLite placement lock. Keep a snapshot
         # and discard a late response if another observer/retry changed it.
         with transaction(self.database) as store:
@@ -1126,13 +1232,24 @@ class PaperEntry:
                 ):
                     continue
                 pending.append((line, dict(attempt)))
+        if (
+            pending
+            and not _scope_restored
+            and hasattr(self.broker, "restore_scope")
+            and plan.get("account_scope")
+        ):
+            try:
+                self.broker.restore_scope(plan["account_scope"])
+            except Exception:
+                pending = []
         for line, snapshot in pending:
             observed = self.clock() if self.clock else now
             if pending_only and observed >= instant(line["closes_at"]):
                 continue
             try:
                 response = self.broker.find_order(
-                    line, snapshot["token"], snapshot["order_id"], snapshot["quantity"]
+                    line, snapshot["token"], snapshot["order_id"],
+                    broker_quantity(line, snapshot["quantity"]),
                 )
             except Exception:
                 continue
@@ -1152,8 +1269,10 @@ class PaperEntry:
 
     def reconcile_attempt(self, store, line, attempt, now, response):
         state, order_id, filled, reason = self.broker_result(
-            response, attempt["quantity"]
+            response, broker_quantity(line, attempt["quantity"]),
+            integer_only=is_integer_step(line),
         )
+        previous = quantity_decimal(attempt["filled"])
         explicit_conflict = (
             isinstance(response, dict) and response.get("conflict") is True
         )
@@ -1161,11 +1280,11 @@ class PaperEntry:
             return
         conflicting = explicit_conflict or (
             (attempt["order_id"] and attempt["order_id"] != order_id)
-            or filled < (attempt["filled"] or 0)
+            or filled < (previous or 0)
             or (
                 attempt["reconciled"] is not None
                 and attempt["state"] in RETRYABLE | {"filled"}
-                and (attempt["state"], attempt["filled"]) != (state, filled)
+                and (attempt["state"], previous) != (state, filled)
             )
         )
         if conflicting:
@@ -1180,17 +1299,19 @@ class PaperEntry:
                     store, attempt["token"], self.clock() if self.clock else now
                 )
             return
+        next_notional = self.filled_notional(response, filled)
+        if next_notional is None and previous == filled:
+            next_notional = attempt["filled_notional"]
         store.execute(
             """UPDATE attempts SET state=?, order_id=?, filled=?, reason=?,
-               filled_notional=COALESCE(?, CASE WHEN filled=? THEN filled_notional END),
+               filled_notional=?,
                reconciled=COALESCE(reconciled, ?) WHERE token=?""",
             (
                 state,
                 order_id,
-                filled,
+                format_quantity(filled),
                 reason,
-                self.filled_notional(response, filled),
-                filled,
+                next_notional,
                 (self.clock() if self.clock else now).isoformat()
                 if state != "active"
                 else None,
@@ -1203,15 +1324,23 @@ class PaperEntry:
             )
 
     @staticmethod
-    def broker_result(response, quantity):
-        if isinstance(response, dict):
+    def broker_result(response, quantity, *, integer_only=True):
+        ceiling = (
+            quantity_decimal(quantity)
+            if not integer_only or type(quantity) is int else None
+        )
+        if isinstance(response, dict) and ceiling is not None and ceiling > 0:
             state = response.get("state")
             order_id = response.get("id")
             filled = response.get("filled")
-            if text(order_id) and type(filled) is int and 0 <= filled <= quantity:
-                if state == "filled" and filled == quantity:
+            if not integer_only:
+                filled = quantity_decimal(filled)
+            if text(order_id) and (
+                type(filled) is int if integer_only else filled is not None
+            ) and 0 <= filled <= ceiling:
+                if state == "filled" and filled == ceiling:
                     return state, order_id, filled, None
-                if state in {"active", "cancelled", "rejected"} and filled < quantity:
+                if state in {"active", "cancelled", "rejected"} and filled < ceiling:
                     return state, order_id, filled, state if state != "active" else None
         return "unknown", None, None, "broker_receipt_unverified"
 
@@ -1257,17 +1386,18 @@ class PaperEntry:
             and attempt["number"] == 1
             and attempt["state"] == "skipped"
             and attempt["order_id"] is None
-            and attempt["filled"] == 0
+            and quantity_decimal(attempt["filled"]) == 0
             and attempt["reason"] in FIRST_NOT_SUBMITTED
         )
 
     def attempt_outcome(self, store, line, attempt):
         previous_fills = self.previous_fills(store, line, before=attempt["number"])
-        filled = attempt["filled"]
+        filled = quantity_decimal(attempt["filled"])
         outcome = self.outcome(
             line,
             attempt["state"],
-            previous_fills + filled if filled is not None else None,
+            decimal_sum((quantity_decimal(previous_fills), filled))
+            if filled is not None else None,
             attempt["reason"],
         )
         outcome["attempt"] = attempt["token"]
@@ -1275,43 +1405,45 @@ class PaperEntry:
         outcome["previous_fills"] = previous_fills
         outcome["filled_notional"] = attempt["filled_notional"]
         if filled is not None:
-            outcome["remaining"] = attempt["quantity"] - filled
+            outcome["remaining"] = remaining_quantity(
+                quantity_decimal(attempt["quantity"]), filled
+            )
         return outcome
 
     @staticmethod
     def outcome(line, state, filled=None, reason=None):
+        quantity = quantity_decimal(line["quantity"])
+        filled = quantity_decimal(filled)
         return {
             "item": line["item"],
             "code": line["code"],
             "direction": line["direction"],
             **({"action": line["action"]} if "action" in line else {}),
-            "quantity": line["quantity"],
+            "quantity": quantity_value(quantity),
             "state": state,
-            "filled": filled,
-            "remaining": line["quantity"] - filled if filled is not None else None,
+            "filled": quantity_value(filled) if filled is not None else None,
+            "remaining": remaining_quantity(quantity, filled),
             "active": None if state == "unknown" else state == "active",
             "reason": reason,
         }
 
     def previous_fills(self, store, line, *, before=None):
-        return (
-            store.execute(
-                """SELECT SUM(filled) FROM attempts
-               WHERE economic_key = ? AND (? IS NULL OR number < ?)""",
-                (self.economic_key(line), before, before),
-            ).fetchone()[0]
-            or 0
+        fills = store.execute(
+            """SELECT filled FROM attempts WHERE economic_key = ?
+               AND (? IS NULL OR number < ?) AND filled IS NOT NULL""",
+            (self.economic_key(line), before, before),
         )
+        total = decimal_sum(quantity_decimal(row["filled"]) for row in fills)
+        return quantity_value(total)
 
     def has_approval(self, plan_id):
         with transaction(self.database) as store:
             plan, _ = self.current(store, plan_id)
-            return (
-                plan is not None
-                and store.execute(
-                    "SELECT 1 FROM approvals WHERE plan=? AND quantity>0", (plan_id,)
-                ).fetchone()
-                is not None
+            return plan is not None and any(
+                (quantity_decimal(row["quantity"]) or 0) > 0
+                for row in store.execute(
+                    "SELECT quantity FROM approvals WHERE plan=?", (plan_id,)
+                )
             )
 
     def openings(self, plan_id):
@@ -1371,7 +1503,9 @@ class PaperEntry:
                 "SELECT quantity FROM approvals WHERE plan=? AND item=?",
                 (plan["id"], line["item"]),
             ).fetchone()
-            result["approved"] = approval["quantity"] if approval else None
+            result["approved"] = (
+                quantity_value(approval["quantity"]) if approval else None
+            )
             results.append(self.public_outcome(result))
             pending_codes.add(line["code"])
         has_danger = has_danger_authorizations(store)
@@ -1397,15 +1531,13 @@ class PaperEntry:
             )
             # Each row is one actual order, not cumulative fills collapsed by code.
             result = self.outcome(
-                line, attempt["state"], attempt["filled"], attempt["reason"]
+                {**line, "quantity": attempt["quantity"]},
+                attempt["state"], attempt["filled"], attempt["reason"],
             )
-            result["quantity"] = attempt["quantity"]
             policy = has_danger and store.execute(
                 "SELECT 1 FROM danger_authorizations WHERE token=?", (attempt["token"],)
             ).fetchone()
-            result["approved"] = None if policy else attempt["quantity"]
-            if attempt["filled"] is not None:
-                result["remaining"] = attempt["quantity"] - attempt["filled"]
+            result["approved"] = None if policy else result["quantity"]
             results.append(
                 self.public_outcome(result)
                 | {
@@ -1426,15 +1558,15 @@ class PaperEntry:
             decision = self.decision(store, plan["id"], line)
             receipt = exit_receipt(store, attempt["token"], now) if attempt else None
             if receipt is not None:
-                filled = receipt["filled"]
+                filled = quantity_decimal(receipt["filled"])
                 detail.update(
                     state=(
                         "partial" if receipt["state"] == "active" and filled
                         else receipt["state"]
                     ),
-                    filled=filled,
-                    remaining=(
-                        receipt["quantity"] - filled if filled is not None else None
+                    filled=quantity_value(filled) if filled is not None else None,
+                    remaining=remaining_quantity(
+                        quantity_decimal(receipt["quantity"]), filled
                     ),
                 )
             elif attempt is not None and attempt["state"] == "unknown":
@@ -1495,7 +1627,8 @@ class PaperEntry:
             plan = json.loads(attempt["body"])
             scopes.update(plan.get("account_scope") or {})
             line = next(row for row in plan["lines"] if row["item"] == attempt["item"])
-            if not attempt["filled"]:
+            filled = quantity_decimal(attempt["filled"])
+            if not filled or filled < 0:
                 continue
             key = fingerprint(
                 [
@@ -1510,7 +1643,11 @@ class PaperEntry:
             group = groups.setdefault(key, {"line": line, "attempts": []})
             group["attempts"].append(
                 dict(attempt)
-                | {"direction": line["direction"], "action": line.get("action")}
+                | {
+                    "filled": filled,
+                    "direction": line["direction"],
+                    "action": line.get("action"),
+                }
             )
         if not groups:
             return
@@ -1543,26 +1680,29 @@ class PaperEntry:
             line, attempts = group["line"], group["attempts"]
             old = previous.get(key, {})
             flat = old.get("flat_attempts", {})
-            quantity, cost, known_cost = 0, decimal(0), True
-            signed_quantity, reductions, directions = 0, 0, set()
+            quantity, cost, known_cost = Decimal(0), Decimal(0), True
+            signed_quantity, reductions, directions = Decimal(0), Decimal(0), set()
             for attempt in attempts:
-                amount = max(0, attempt["filled"] - flat.get(attempt["token"], 0))
+                consumed = quantity_decimal(flat.get(attempt["token"], 0)) or Decimal(0)
+                unaccounted = decimal_difference(attempt["filled"], consumed)
+                amount = max(Decimal(0), unaccounted)
                 if attempt["action"] == "exit-long":
-                    reductions += amount
+                    reductions = decimal_sum((reductions, amount))
                     continue
-                quantity += amount
+                quantity = decimal_sum((quantity, amount))
                 if amount:
                     direction = -1 if attempt["direction"] == "short" else 1
-                    signed_quantity += amount * direction
+                    signed_amount = amount.copy_negate() if direction < 0 else amount
+                    signed_quantity = decimal_sum((signed_quantity, signed_amount))
                     directions.add(direction)
                 notional = decimal(attempt["filled_notional"])
                 if amount:
-                    if notional is None or flat.get(attempt["token"], 0):
+                    if notional is None or consumed:
                         known_cost = False
                     else:
-                        cost += notional
+                        cost = decimal_sum((cost, notional))
             expected = (
-                decimal(signed_quantity - reductions)
+                decimal_difference(signed_quantity, reductions)
                 if len(directions) <= 1 and (not reductions or directions == {1})
                 and (not reductions or signed_quantity >= reductions) else None
             )
@@ -1604,10 +1744,14 @@ class PaperEntry:
             if actual == 0:
                 body["attribution_verified"] = True
                 body["quantity"] = "0"
-                body["flat_attempts"] = {a["token"]: a["filled"] for a in attempts}
+                body["flat_attempts"] = {
+                    a["token"]: quantity_value(a["filled"]) for a in attempts
+                }
             elif actual is not None and actual == expected:
                 body["attribution_verified"] = True
-                body["quantity"] = str(actual)
+                body["quantity"] = (
+                    str(actual) if is_integer_step(line) else format_quantity(actual)
+                )
                 multiplier = decimal(line["multiplier"])
                 average = (
                     cost / quantity / multiplier if known_cost and quantity else None
@@ -1777,7 +1921,7 @@ class PaperEntry:
             "SELECT quantity FROM approvals WHERE plan = ? AND item = ?",
             (plan_id, line["item"]),
         ).fetchone()
-        if approved and approved["quantity"] == 0:
+        if approved and quantity_decimal(approved["quantity"]) == 0:
             return self.outcome(line, "denied", reason="ray_denied")
         if now < instant(line["opens_at"]):
             reason = "waiting_for_open" if approved else "waiting_for_ray"

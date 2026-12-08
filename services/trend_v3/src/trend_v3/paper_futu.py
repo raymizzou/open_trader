@@ -115,6 +115,7 @@ class FutuPaperBroker:
 
         class Reader:
             environment = SIMULATE
+            account_scope = broker.account_scope
             snapshot = broker.snapshot
             restore_scope = broker.restore_scope
             find_order = broker.find_order

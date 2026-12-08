@@ -2,7 +2,10 @@
 
 import re
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from html import escape
+
+_QUANTITY_PATTERN = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?")
 
 FLAT_REASON = "原右侧开仓、当期温度为平"
 
@@ -569,11 +572,7 @@ def render_simulation(
         reason = reason_label(reason_code)
         if not reason and state == "已跳过":
             reason = "开仓条件待核或不符"
-        if (
-            state_code == "active"
-            and type(record.get("filled")) is int
-            and record["filled"] > 0
-        ):
+        if state_code == "active" and (quantity_decimal(record.get("filled")) or 0) > 0:
             state = "部分成交"
         if code is None and not reason:
             continue
@@ -581,9 +580,9 @@ def render_simulation(
         if reason:
             parts.append(reason)
         for field, label in (("filled", "已成交"), ("remaining", "剩余")):
-            amount = record.get(field)
-            if type(amount) is int and amount >= 0:
-                parts.append(f"{label} {amount}")
+            amount = quantity_decimal(record.get(field))
+            if amount is not None and amount >= 0:
+                parts.append(f"{label} {format_quantity(amount)}")
         if isinstance(state_code, str) and state_code in (
             "active",
             "unknown",
@@ -603,12 +602,12 @@ def render_simulation(
         direction = {"long": "做多", "short": "开空"}.get(str(record.get("direction")))
         if direction:
             parts.append(direction)
-        quantity = record.get("quantity")
-        if type(quantity) is int and quantity > 0:
-            parts.append(f"申请数量 {quantity}")
-        approved = record.get("approved")
-        if type(approved) is int and approved >= 0:
-            parts.append(f"批准数量 {approved}")
+        quantity = quantity_decimal(record.get("quantity"))
+        if quantity is not None and quantity > 0:
+            parts.append(f"申请数量 {format_quantity(quantity)}")
+        approved = quantity_decimal(record.get("approved"))
+        if approved is not None and approved >= 0:
+            parts.append(f"批准数量 {format_quantity(approved)}")
         ordinal = record.get("record")
         if type(ordinal) is int and ordinal > 0:
             parts.append(f"记录 {ordinal}")
@@ -747,9 +746,27 @@ font-size:clamp(10px,3vw,14px)}
 </style>"""
 
 
-def holding_number(value):
-    from decimal import Decimal, InvalidOperation
+def quantity_decimal(value):
+    """Parse quantities shared with the standalone renderer pinned to this release."""
+    if type(value) is int:
+        value = Decimal(value)
+    elif isinstance(value, str) and _QUANTITY_PATTERN.fullmatch(value):
+        value = Decimal(value)
+    if isinstance(value, Decimal) and value.is_finite() and (
+        not value or abs(value.adjusted()) <= 18
+    ):
+        return value
+    return None
 
+
+def format_quantity(value):
+    if not value:
+        return "0"
+    fixed = format(value, "f")
+    return fixed.rstrip("0").rstrip(".") if "." in fixed else fixed
+
+
+def holding_number(value):
     if isinstance(value, bool) or value is None:
         return None
     try:

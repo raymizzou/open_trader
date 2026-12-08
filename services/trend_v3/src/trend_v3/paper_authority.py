@@ -15,6 +15,9 @@ from .paper_evidence import (
     bridge_observations,
     day,
     instant,
+    is_integer_step,
+    quantity_decimal,
+    quantity_value,
 )
 from .paper_public import reason_label
 
@@ -548,11 +551,18 @@ def reply_from_text(content, plan, scope, event_id, delivered, at):
         for item in selected
     ]
     if decision == "retry":
-        if not re.fullmatch(r"[1-9][0-9]{0,15}", words[3]) or not re.fullmatch(
-            r"TV3[0-9a-f]{25}", words[4]
-        ):
+        if len(selected) != 1 or not re.fullmatch(r"TV3[0-9a-f]{25}", words[4]):
             return None
-        items[0].update(quantity=int(words[3]), after_attempt=words[4])
+        if is_integer_step(by_id[selected[0]]):
+            if not re.fullmatch(r"[1-9][0-9]{0,15}", words[3]):
+                return None
+            quantity = int(words[3])
+        else:
+            amount = quantity_decimal(words[3])
+            if amount is None or amount <= 0:
+                return None
+            quantity = quantity_value(amount)
+        items[0].update(quantity=quantity, after_attempt=words[4])
     return {
         "plan": plan["id"],
         "report_version": plan["report_version"],
