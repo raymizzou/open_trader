@@ -2232,6 +2232,186 @@ def test_capture_qr_handles_vision_setup_and_warmup_errors(
     assert out_retry.is_file()
 
 
+def test_warmup_png_meets_macos_vision_minimum_dimensions(skill_scripts) -> None:
+    import capture_wechat_qr
+    import deliver_qr
+
+    raw = capture_wechat_qr._MINIMAL_WARMUP_PNG
+    assert isinstance(raw, bytes)
+    assert raw.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # Parse PNG chunks strictly (IHDR, IDAT, IEND with valid CRC32).
+    offset = 8
+    chunks: list[tuple[bytes, bytes]] = []
+    while offset < len(raw):
+        assert offset + 12 <= len(raw)
+        length = struct.unpack(">I", raw[offset : offset + 4])[0]
+        ctype = raw[offset + 4 : offset + 8]
+        cdata = raw[offset + 8 : offset + 8 + length]
+        crc_actual = struct.unpack(
+            ">I", raw[offset + 8 + length : offset + 12 + length]
+        )[0]
+        assert len(cdata) == length
+        assert (zlib.crc32(ctype + cdata) & 0xFFFFFFFF) == crc_actual
+        chunks.append((ctype, cdata))
+        offset += 12 + length
+    assert offset == len(raw)
+    assert chunks[0][0] == b"IHDR"
+    assert chunks[-1][0] == b"IEND"
+
+    width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(
+        ">IIBBBBB", chunks[0][1]
+    )
+    # macOS Vision rejects images <= 2px in either dimension with Code=13.
+    assert width >= 32
+    assert height >= 32
+    assert bit_depth == 8
+    assert color_type == 2
+    assert (comp, filt, interlace) == (0, 0, 0)
+
+    idat_bytes = b"".join(data for ctype, data in chunks if ctype == b"IDAT")
+    decompressed = zlib.decompress(idat_bytes)
+    assert len(decompressed) == height * (1 + width * 3)
+
+    # Also accepted by deliver_qr's strict PNG structural validator.
+    deliver_qr._validate_png_bytes(raw)
+
+
+def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
+    tmp_path: Path, skill_scripts,
+) -> None:
+    import capture_wechat_qr
+
+    clock = [0.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    ps = _fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n")
+    login_win = [
+        {
+            "layer": 0,
+            "owner": "WeChat",
+            "pid": 101,
+            "name": "微信",
+            "window_number": 99,
+            "is_onscreen": True,
+            "width": 280,
+            "height": 380,
+        }
+    ]
+
+    # (a) qr_ready: non-dot filename inside a 0700 child dir of target_path.parent;
+    #     final target hardened to 0600 even if screencapture wrote 0644; dir removed.
+    ok_dir = tmp_path / "stage_ok"
+    ok_dir.mkdir(mode=0o700)
+    out_ok = ok_dir / "qr.png"
+    seen_stages: list[tuple[Path, int]] = []
+
+    def capture_inspect_ok(_wid: int, stage: Path) -> None:
+        assert not stage.name.startswith(".")
+        assert stage.parent != ok_dir
+        assert stage.parent.parent == ok_dir
+        dir_mode = stat.S_IMODE(stage.parent.stat().st_mode)
+        assert dir_mode == 0o700
+        seen_stages.append((stage, dir_mode))
+        stage.write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
+        stage.chmod(0o644)
+
+    res_ok = capture_wechat_qr.capture_qr(
+        output_path=out_ok,
+        max_restarts=0,
+        login_window_timeout=0.0,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: login_win,
+        capture_runner=capture_inspect_ok,
+        qr_decoder=lambda _p: ["http://weixin.qq.com/x/ValidStageDir12345"],
+        screen_text_reader=lambda _p: ["扫码登录"],
+        restart_runner=lambda _pids: pytest.fail("must not restart"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_ok.status == "qr_ready"
+    assert len(seen_stages) == 1
+    assert not seen_stages[0][0].parent.exists()
+    assert list(ok_dir.iterdir()) == [out_ok]
+    assert stat.S_IMODE(out_ok.stat().st_mode) == 0o600
+
+    # (b) Failure, quick_relogin_available, security_challenge, and KeyboardInterrupt
+    #     all clean up the private stage dir completely.
+    for label, setup in (
+        ("capture_unavailable", "unavailable"),
+        ("quick_relogin", "quick"),
+        ("security_challenge", "challenge"),
+        ("keyboard_interrupt", "interrupt"),
+    ):
+        case_dir = tmp_path / f"stage_{label}"
+        case_dir.mkdir(mode=0o700)
+        out_case = case_dir / "qr.png"
+        case_stage_dirs: list[Path] = []
+
+        def case_capture(_wid: int, stage: Path, mode: str = setup) -> None:
+            assert not stage.name.startswith(".")
+            assert stage.parent.parent == case_dir
+            assert stat.S_IMODE(stage.parent.stat().st_mode) == 0o700
+            case_stage_dirs.append(stage.parent)
+            if mode == "unavailable":
+                raise capture_wechat_qr.CaptureFrameUnavailable("no frame")
+            if mode == "interrupt":
+                stage.write_bytes(b"\x89PNG\r\n\x1a\npartial")
+                raise KeyboardInterrupt("simulated ctrl-c")
+            stage.write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
+            stage.chmod(0o644)
+
+        ocr_map = {
+            "unavailable": [],
+            "quick": ["进入微信", "切换账号"],
+            "challenge": ["安全验证"],
+            "interrupt": [],
+        }
+
+        if setup == "interrupt":
+            with pytest.raises(KeyboardInterrupt):
+                capture_wechat_qr.capture_qr(
+                    output_path=out_case,
+                    max_restarts=0,
+                    login_window_timeout=0.0,
+                    ps_runner=ps,
+                    screen_capture_preflight=lambda: True,
+                    window_list_provider=lambda: login_win,
+                    capture_runner=case_capture,
+                    qr_decoder=lambda _p: [],
+                    screen_text_reader=lambda _p: [],
+                    restart_runner=lambda _pids: pytest.fail("must not restart"),
+                    monotonic=fake_monotonic,
+                    sleep=fake_sleep,
+                )
+        else:
+            res_case = capture_wechat_qr.capture_qr(
+                output_path=out_case,
+                max_restarts=0,
+                login_window_timeout=0.0,
+                ps_runner=ps,
+                screen_capture_preflight=lambda: True,
+                window_list_provider=lambda: login_win,
+                capture_runner=case_capture,
+                qr_decoder=lambda _p: [],
+                screen_text_reader=lambda _p, lines=ocr_map[setup]: lines,
+                restart_runner=lambda _pids: pytest.fail("must not restart"),
+                monotonic=fake_monotonic,
+                sleep=fake_sleep,
+            )
+            assert res_case.status != "qr_ready"
+
+        assert len(case_stage_dirs) == 1
+        assert not case_stage_dirs[0].exists()
+        assert list(case_dir.iterdir()) == []
+
+
 def test_capture_qr_detects_quick_relogin_without_restart(
     tmp_path: Path,
     skill_scripts,

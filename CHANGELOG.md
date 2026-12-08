@@ -4,6 +4,13 @@
 
 # Changelog
 
+## 2026-12-08 — Trend V3 修复微信抓码预热图尺寸与截屏暂存点文件拒写问题（#627）
+
+- 修复 `services/trend_v3/.agents/skills/wechat-remote-recovery/scripts/capture_wechat_qr.py` 在 Mac mini 实测 #2 中暴露的 2 项真实 macOS 运行时阻塞：
+  - 将 `_MINIMAL_WARMUP_PNG` 从 1×1 像素升级为标准 64×64 RGB PNG（132 字节），避免 macOS Vision 对 `<= 2px` 图片抛出 `Code=13`（`SIGTRAP`）导致 `warmup()` 持续失败与 `vision_analysis_failed`。
+  - 将 `_create_stage_file()` 的前导点临时文件（`.wechat-qr-*.png`）改为 `target_path.parent` 下的 `0700` 私有暂存目录（`_stage_capture_path` + 无前导点 `frame.png`，同文件系统原子 `os.replace` 前收紧 `0600`，`finally` 自动清理目录），同时解决 macOS `/usr/sbin/screencapture` 拒写点文件及落盘瞬间 `0644` 权限暴露问题。
+- 同步在 `services/trend_v3/tests/test_wechat_remote_recovery_skill.py` 新增 PNG 最小尺寸/结构校验与 `0700` 无点暂存目录全退出路径清理回归单测；不触碰 `deliver_qr.py`、`open_trend_pro.swift`、`host/*` 或线上发布版本。
+
 ## 2026-12-08 — Trend V3 修复达标大类采集下钻漏抓温转热与老登资产代表≥80规则（#629）
 
 - 纠偏 `hourly_visual.py` 与 `paper_facts.py` 对绿点的滥用：绿点仅标识大类刚刚被更新，不再作为下钻候选、母榜事实发布或盘前预检门禁；无绿点的已安定行照常参与下钻与发布，仅 `flashing_yellow`（更新中）保留待核。同步将小时下钻空头门槛对齐至 `≤ 20`（含 20 与 0），允许 `market=None` 的跨品种组合大类（如「股指期权」「老登资产代表」）按已核实目标日进入下钻与发布，并支持同版新增、达标跃迁或由闪黄转安定大类触发下钻与完整导出。

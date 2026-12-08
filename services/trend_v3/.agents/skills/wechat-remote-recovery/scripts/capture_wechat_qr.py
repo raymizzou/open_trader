@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
@@ -534,10 +535,17 @@ def _default_analyze_image(
     return _parse_vision_output(proc.stdout)
 
 
+# Valid 64x64 white RGB PNG (macOS Vision rejects images <= 2px with Code=13).
 _MINIMAL_WARMUP_PNG = (
-    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xff\xff?"
-    b"\x00\x05\xfe\x02\xfe\r\xefF\xb8\x00\x00\x00\x00IEND\xaeB`\x82"
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    b"\x00\x00\x00@\x00\x00\x00@\x08\x02\x00\x00\x00%\x0b\xe6"
+    b"\x89\x00\x00\x00KIDATx\xda\xed\xcf1\r\x00"
+    b"\x00\x0c\x03\xa0\xfa7\xddJ\xd8\xbd\x04\x1c\x90>\x17\x01"
+    b"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01"
+    b"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01"
+    b"\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x81\xcb\x00"
+    b"\xcaS\xd2\xc2\x1c5\xb7\x04\x00\x00\x00\x00IEND"
+    b"\xaeB`\x82"
 )
 
 
@@ -823,11 +831,15 @@ def is_valid_qr_payload(payload: str) -> bool:
     return False
 
 
-def _create_stage_file(parent: Path) -> Path:
-    fd, name = tempfile.mkstemp(prefix=".wechat-qr-", suffix=".png", dir=parent)
-    os.fchmod(fd, 0o600)
-    os.close(fd)
-    return Path(name)
+@contextlib.contextmanager
+def _stage_capture_path(parent: Path) -> Iterator[Path]:
+    """Create a private 0700 stage dir on parent's filesystem with a non-dot PNG."""
+    stage_dir = Path(tempfile.mkdtemp(prefix="wechat-qr-stage-", dir=parent))
+    try:
+        os.chmod(stage_dir, 0o700)
+        yield stage_dir / "frame.png"
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _non_login_window_result(
@@ -1029,8 +1041,7 @@ def capture_qr(
                             run_capture = False
                         if run_capture:
                             wid = int(classified_win["window_number"])
-                            stage_path = _create_stage_file(target_path.parent)
-                            try:
+                            with _stage_capture_path(target_path.parent) as stage_path:
                                 frame_available = True
                                 try:
                                     capture(wid, stage_path)
@@ -1186,8 +1197,6 @@ def capture_qr(
                                                 last_non_ready_reason = (
                                                     "unrecognized_login_screen"
                                                 )
-                            finally:
-                                stage_path.unlink(missing_ok=True)
                 now = clock()
                 if now >= deadline:
                     break
