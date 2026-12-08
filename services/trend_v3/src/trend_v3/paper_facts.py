@@ -17,11 +17,13 @@ from .paper_evidence import (
     board_seat_verified,
     board_verified,
     bridge_observations,
+    class_member_strength_threshold,
     day,
     decimal,
     field,
     identity,
     instant,
+    member_page_strength_eligible,
     native_signal,
     observation_signal,
     paper_report_projection,
@@ -79,6 +81,88 @@ def location_value(document, location):
     if not isinstance(document, dict):
         raise FactsMissing("raw_signal_unverified")
     return document
+
+
+def verify_member_page_strength(report, selection, row, root):
+    threshold = class_member_strength_threshold(row.get("group"), row.get("direction"))
+    if threshold is None:
+        return True
+    if not member_page_strength_eligible(row):
+        return False
+    try:
+        proof = row["class_page_evidence"]
+        source, location = proof["evidence_source"].split("#", 1)
+        path = Path(source)
+        report_date, revision = report["date"], selection["revision"]
+        if (
+            path.is_absolute() or ".." in path.parts
+            or len(path.parts) < 3 or path.parts[:2] != (report_date, revision)
+        ):
+            return False
+        sources = [
+            *selection["daily_bridge"].get("display_sources", []), *row["sources"],
+        ]
+
+        def checked_bytes(path):
+            digests = {
+                source["sha256"] for source in sources if source["path"] == str(path)
+            }
+            if len(digests) != 1:
+                raise ValueError("component evidence digest unverified")
+            original = private_bytes(root / path)
+            if digests != {sha256(original).hexdigest()}:
+                raise ValueError("component evidence digest mismatch")
+            return original
+
+        document = strict_json(checked_bytes(path))
+        record = location_value(
+            document, location if location.startswith("$") else "$." + location,
+        )
+        cutoff = instant(selection["cutoff"])
+        if cutoff is None:
+            return False
+        envelope_times(document, cutoff)
+        observation_times(document, ("received_at",), cutoff)
+        observation_times(record, OBSERVATION_CLOCKS, cutoff)
+        observation_times(proof, OBSERVATION_CLOCKS, cutoff)
+        market = record.get("market")
+        row_market = row["market"]
+        owner, target_day = identity(row["identity"]), day(row["target_day"])
+        if not (
+            record.get("state") == "verified" and record.get("verified") is not False
+            and record.get("report_date") == report_date
+            and (record.get("group"), record.get("direction"))
+            == (row["group"], row["direction"])
+            and owner and identity(record.get("identity")) == owner
+            and record.get("code") == row["code"]
+            and BRIDGE_MARKETS.get(market, market)
+            == BRIDGE_MARKETS.get(row_market, row_market)
+            and product_for(record.get("instrument_type") or "", market or "")
+            == product_for(row["instrument_type"], row_market)
+            and target_day is not None and day(record.get("data_date")) == target_day
+            and (not text(report.get("board_version"))
+                 or record.get("board_version", document.get("board_version"))
+                 == report["board_version"])
+            and text(proof.get("class_page_version"))
+            and record.get("class_page_version") == proof["class_page_version"]
+            and decimal(record.get("class_page_strength"))
+            == decimal(proof["class_page_strength"])
+        ):
+            return False
+        if "class_page_source" in proof or "class_page_source" in record:
+            frame_source = record["class_page_source"]
+            if not text(frame_source) or proof["class_page_source"] != frame_source:
+                return False
+            frame = Path(frame_source.split("#", 1)[0])
+            if (
+                frame.parts[:1] != ("frames",)
+                or len(frame.parts) < 2 or ".." in frame.parts
+            ):
+                return False
+            checked_bytes(Path(report_date) / frame)
+        return True
+    except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
+        return False
 
 
 class RawEvidence:
@@ -805,6 +889,14 @@ def bridge_coverage_gap(report, observations):
         report.get("board_date")
     ):
         common_day = None
+    target_proofs = collection.get("target_evidence", {})
+    calendar_targets = {
+        market: target(collection, market, report_day)
+        for market, value in collection.get("targets", {}).items()
+        if value is not None
+        or (target_proofs.get(market) or {}).get("state") == "verified"
+    }
+    verified_days = {when for when in calendar_targets.values() if when is not None}
     seen = set()
     for row in rows:
         if not isinstance(row, dict):
@@ -817,8 +909,16 @@ def bridge_coverage_gap(report, observations):
         expected_day = (
             target(collection, market, report_day) if text(market) else common_day
         )
-        actual_day = day(row.get("row_date", parent.get("data_date")))
-        if expected_day is None or actual_day != expected_day:
+        actual_day = day(row["row_date"]) if "row_date" in row else common_day
+        if market is None and expected_day is None:
+            # A composite parent has no single exchange. Non-threshold parents
+            # do not contribute to coverage of the candidate classes.
+            if 20 < score < 80 and (actual_day is None or actual_day < report_day):
+                continue
+            valid_day = actual_day in verified_days
+        else:
+            valid_day = expected_day is not None and actual_day == expected_day
+        if not valid_day:
             return "daily_target_coverage_unverified"
         if score >= 80:
             expected_classes["long"][name] = (score, actual_day)
@@ -858,7 +958,6 @@ def bridge_coverage_gap(report, observations):
                 or evidence[path]["version"] != edition
             ):
                 return "daily_member_coverage_unverified"
-            markets = set(collection.get("targets", {})) - {"BOARD"}
             members = [
                 asset
                 for section in ("direct", "searchable", "related")
@@ -866,13 +965,12 @@ def bridge_coverage_gap(report, observations):
             ]
             for asset in members:
                 market = asset.get("market")
-                if not text(market) or day(asset.get("data_date")) != target(
-                    collection, market, report_day
-                ):
+                expected_day = calendar_targets.get(market) if text(market) else None
+                if expected_day is None or day(asset.get("data_date")) != expected_day:
                     return "daily_target_coverage_unverified"
-                markets.add(market)
             if any(
-                target(collection, market, report_day) is None for market in markets
+                when is None for market, when in calendar_targets.items()
+                if market != "BOARD"
             ):
                 return "daily_target_coverage_unverified"
     if any(
@@ -885,6 +983,9 @@ def bridge_coverage_gap(report, observations):
 
 
 OBSERVATION_CLOCKS = ("observed_at", "received_at")
+CERTIFIED_FRAME_FIELDS = (
+    "detail_source", "class_page_source", "signal_row_source", "exact_search_source",
+)
 
 
 def observation_times(holder, keys, cutoff, *, start=None):
@@ -914,6 +1015,49 @@ def envelope_times(document, cutoff, *, start=None):
     return times
 
 
+def member_strength_only_paths(row, report_date):
+    """Defer class-page files that do not also prove the historical signal."""
+    if class_member_strength_threshold(row.get("group"), row.get("direction")) is None:
+        return set()
+    proof = row.get("class_page_evidence")
+    if not isinstance(proof, dict):
+        return set()
+    strength_source = proof.get("evidence_source")
+    paths = {Path(strength_source.split("#", 1)[0])} if text(strength_source) else set()
+    raw_sources = {
+        fact["source"] for fact in (row.get("facts") or {}).values()
+        if isinstance(fact, dict) and text(fact.get("source"))
+    }
+    frame_source = proof.get("class_page_source")
+    if text(frame_source):
+        paths.add(Path(report_date) / frame_source.split("#", 1)[0])
+    return paths - {Path(source.split("#", 1)[0]) for source in raw_sources}
+
+
+def certified_signal_frames(row, row_sources, originals, documents):
+    """Read the signal frame references from the authenticated JSON sources."""
+    frames = set()
+    for fact in (row.get("facts") or {}).values():
+        source = fact.get("source") if isinstance(fact, dict) else None
+        if not text(source):
+            continue
+        file, _, locator = source.partition("#")
+        location = locator.split("#", 1)[0].removeprefix("$.")
+        if not location.startswith("certified_intersections["):
+            continue
+        path = Path(file)
+        if path not in row_sources:
+            raise ValueError("own observation source is unavailable")
+        if path not in documents:
+            documents[path] = strict_json(originals[path])
+        record = location_value(documents[path], "$." + location)
+        frames.update(
+            Path(row["report_date"]) / record[key].split("#", 1)[0]
+            for key in CERTIFIED_FRAME_FIELDS
+        )
+    return frames
+
+
 def retained_bridge(report, selection, info, root, *, for_paper=False):
     """Recheck the raw sources before using the frozen decision."""
     try:
@@ -930,8 +1074,20 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
         originals, documents = {}, {}
         for row in rows:
             row_sources = {}
-            for source in row["sources"]:
+            strength_only = member_strength_only_paths(row, report["date"])
+            sources = sorted(
+                row["sources"],
+                key=lambda item: Path(item["path"]).parts[1:2] == ("frames",),
+            )
+            for source in sources:
                 path = Path(source["path"])
+                if path in strength_only and (
+                    path.parts[1:2] != ("frames",)
+                    or path not in certified_signal_frames(
+                        row, row_sources, originals, documents,
+                    )
+                ):
+                    continue
                 if (
                     path.is_absolute()
                     or ".." in path.parts
@@ -1014,12 +1170,7 @@ def read_observation_source(
             or record.get("removed") is True
         ):
             raise ValueError("the visual intersection is outside the report scope")
-        for kind in (
-            "detail_source",
-            "class_page_source",
-            "signal_row_source",
-            "exact_search_source",
-        ):
+        for kind in CERTIFIED_FRAME_FIELDS:
             frame = Path(record[kind].split("#", 1)[0])
             if (
                 frame.parts[:1] != ("frames",)
@@ -1189,7 +1340,7 @@ def previous_close_gap(
         or parent.get("version") != report.get("board_version")
         or observed is None or not window_start <= observed <= cutoff
         or len(classes) != 1 or day(classes[0].get("row_date")) != expected
-        or ("indicator" in classes[0] and classes[0]["indicator"] != "green")
+        or classes[0].get("indicator") == "flashing_yellow"
         or (
             classes[0].get("market") is not None
             and quote_market_for_source(BRIDGE_MARKETS.get(
@@ -1217,7 +1368,7 @@ def previous_close_gap(
             return "observation_time_unverified"
         if not stamps:
             return "observation_time_unverified"
-        if "indicator" in record and record["indicator"] != "green":
+        if record.get("indicator") == "flashing_yellow":
             return "platform_close_unverified"
         # Missing clocks remain compatible with authenticated native dated facts
         # and visual intersections. Explicit platform clocks cannot contradict them.
@@ -1252,6 +1403,9 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
                 "rejected": "verified_no_signal",
             }[row["state"]]
             continue
+        if not verify_member_page_strength(report, selection, row, root):
+            item["reason"] = "observation_unverified"
+            continue
         market = BRIDGE_MARKETS.get(row["market"], row["market"])
         kind = row["instrument_type"]
         asset = {
@@ -1266,6 +1420,9 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
         product = product_for(kind, market)
         if product == "crypto":
             item["reason"] = manual_crypto(item, asset, row)
+            continue
+        if product == "option":
+            item["reason"] = "option_paper_unsupported"
             continue
         route_key = (
             market,

@@ -66,6 +66,7 @@ PAPER_REASONS = {
     "approved_size_exceeds_exposure": "当前剩余敞口不足以覆盖批准数量",
     "short_capacity_unverified": "模拟账户可卖空数量待核",
     "crypto_route_unverified": "加密现货模拟路径待核",
+    "option_paper_unsupported": "模拟盘暂不支持期权下单（日报已保留可开仓）",
     "portfolio_slots_full": "模拟组合已达到 10 个标的",
     "portfolio_currency_unverified": "账户敞口币种待核",
     "raw_signal_unverified": "原始信号记录未核实",

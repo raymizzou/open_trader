@@ -115,6 +115,7 @@ def test_component_observations_keep_exact_scores_and_source_tie_position(tmp_pa
     data = collect(tmp_path, report())
 
     assert data["schema"] == "private-visual-observations/v1"
+    assert data["board_version"] == "board-edition"
     observed = {row["code"]: row for row in data["records"]}
     assert {
         code: (row["direction"], row["class_page_strength"], row["class_page_position"])
