@@ -298,19 +298,20 @@ func executablePathForPID(_ pid: Int32) -> String? {
 
 func parseWindowCandidate(_ entry: [String: Any]) -> WindowCandidate? {
     guard let layer = entry[kCGWindowLayer as String] as? Int,
-          let pidNum = entry[kCGWindowOwnerPID as String] as? Int,
           let wid = entry[kCGWindowNumber as String] as? Int,
-          let owner = entry[kCGWindowOwnerName as String] as? String else {
+          let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary else {
         return nil
     }
+    var rect = CGRect.zero
+    guard CGRectMakeWithDictionaryRepresentation(boundsDict, &rect) else {
+        return nil
+    }
+    let pidNum = (entry[kCGWindowOwnerPID as String] as? Int) ?? 0
+    let owner = (entry[kCGWindowOwnerName as String] as? String) ?? ""
     let pid = Int32(pidNum)
     let name = (entry[kCGWindowName as String] as? String) ?? ""
     let onscreen = (entry[kCGWindowIsOnscreen as String] as? Bool) ?? false
     let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
-    var rect = CGRect.zero
-    if let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary {
-        _ = CGRectMakeWithDictionaryRepresentation(boundsDict, &rect)
-    }
     return WindowCandidate(
         layer: layer,
         owner: owner,
@@ -339,7 +340,9 @@ func liveWeChatWindows() -> [WindowCandidate] {
     var pidCache: [Int32: Bool] = [:]
     var out: [WindowCandidate] = []
     for entry in rawList {
-        guard let candidate = parseWindowCandidate(entry) else {
+        guard let candidate = parseWindowCandidate(entry),
+              candidate.pid > 0,
+              wechatNames.contains(candidate.owner) else {
             continue
         }
         let pid = candidate.pid
@@ -529,6 +532,35 @@ func runSelfTest() throws {
         occlusionRejected = true
     }
     try expect(occlusionRejected, "occluding WeChat modal window was not rejected")
+
+    let unnamedRawDict: [String: Any] = [
+        kCGWindowLayer as String: 0,
+        kCGWindowNumber as String: 95,
+        kCGWindowIsOnscreen as String: true,
+        kCGWindowBounds as String: [
+            "X": 110.0,
+            "Y": 310.0,
+            "Width": 200.0,
+            "Height": 200.0,
+        ],
+    ]
+    guard let unnamedCoveringOverlay = parseWindowCandidate(unnamedRawDict) else {
+        throw OpenerError.invalidWindow("unnamed covering window was dropped by parseWindowCandidate")
+    }
+    try expect(unnamedCoveringOverlay.owner.isEmpty && unnamedCoveringOverlay.pid == 0, "unexpected unnamed metadata")
+    var unnamedOcclusionRejected = false
+    do {
+        _ = try validateClickPreconditions(
+            preflightAccess: true,
+            frontmostBundleID: officialBundleID,
+            mainWindow: validMain,
+            relative: seq.discover,
+            orderedWindows: [unnamedCoveringOverlay, validMain]
+        )
+    } catch OpenerError.windowOccluded {
+        unnamedOcclusionRejected = true
+    }
+    try expect(unnamedOcclusionRejected, "unnamed covering window was not rejected")
 
     let badPoints = [
         RelativePoint(x: -1, y: 10),

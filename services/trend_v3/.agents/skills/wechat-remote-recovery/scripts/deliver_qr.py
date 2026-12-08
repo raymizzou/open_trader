@@ -63,6 +63,21 @@ class DeliveryResult:
     cleanup_error: str | None = None
 
 
+class DeliveryInputError(ValueError):
+    """Input/config validation failure carrying local QR cleanup status."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        local_cleanup_ok: bool = True,
+        cleanup_error: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.local_cleanup_ok = local_cleanup_ok
+        self.cleanup_error = cleanup_error
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -231,7 +246,7 @@ def _validate_png_bytes(data: bytes) -> None:
     raise ValueError("qr_path is not a valid PNG image")
 
 
-def _read_qr_image_bytes(qr_path: Path) -> bytes:
+def _read_qr_image_bytes(qr_path: Path) -> tuple[bytes, tuple[int, int]]:
     if ".." in qr_path.parts:
         raise ValueError("path traversal '..' is forbidden in qr_path")
     if qr_path.is_symlink() or qr_path.parent.is_symlink():
@@ -242,10 +257,11 @@ def _read_qr_image_bytes(qr_path: Path) -> bytes:
         if not stat.S_ISREG(info.st_mode) or info.st_size > QR_IMAGE_LIMIT:
             raise ValueError("qr_path must be a regular bounded PNG file")
         data = stream.read(QR_IMAGE_LIMIT + 1)
+        identity = (info.st_dev, info.st_ino)
     if len(data) > QR_IMAGE_LIMIT or not data:
         raise ValueError("invalid QR image size")
     _validate_png_bytes(data)
-    return data
+    return data, identity
 
 
 def _encode_multipart_image(png_bytes: bytes) -> tuple[bytes, str]:
@@ -307,11 +323,28 @@ def _safe_error_reason(error: Exception) -> str:
     return "delivery error"
 
 
-def _cleanup_local_qr(path: Path, *, delete_after: bool) -> tuple[bool, str | None]:
+def _cleanup_local_qr(
+    path: Path,
+    *,
+    delete_after: bool,
+    expected_identity: tuple[int, int] | None = None,
+) -> tuple[bool, str | None]:
     if not delete_after:
         return True, None
     try:
-        if path.is_symlink():
+        if expected_identity is not None:
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                return True, None
+            except OSError:
+                return False, "local QR cleanup failed"
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or (st.st_dev, st.st_ino) != expected_identity
+            ):
+                return False, "local QR path replaced before cleanup"
+        elif path.is_symlink():
             return False, "local QR cleanup skipped: symlink"
         path.unlink(missing_ok=True)
         return True, None
@@ -357,7 +390,7 @@ def deliver_feishu(
 ) -> DeliveryResult:
     """Upload QR screenshot to Feishu and send it privately to one recipient."""
     path = Path(qr_path)
-    png_bytes = _read_qr_image_bytes(path)
+    png_bytes, qr_identity = _read_qr_image_bytes(path)
     cfg_path = (
         Path(config_path)
         if config_path is not None
@@ -368,8 +401,16 @@ def deliver_feishu(
         cfg = load_feishu_config(cfg_path)
         if timeout < 15.0:
             raise ValueError("timeout must be at least 15.0 seconds for image upload")
-    except (ValueError, OSError):
-        _cleanup_local_qr(path, delete_after=delete_after)
+    except (ValueError, OSError) as error:
+        cleanup_ok, cleanup_err = _cleanup_local_qr(
+            path, delete_after=delete_after, expected_identity=qr_identity
+        )
+        if not cleanup_ok:
+            raise DeliveryInputError(
+                str(error),
+                local_cleanup_ok=False,
+                cleanup_error=cleanup_err,
+            ) from error
         raise
 
     result: DeliveryResult | None = None
@@ -494,7 +535,9 @@ def deliver_feishu(
             reason=_safe_error_reason(error),
         )
     finally:
-        cleanup_ok, cleanup_err = _cleanup_local_qr(path, delete_after=delete_after)
+        cleanup_ok, cleanup_err = _cleanup_local_qr(
+            path, delete_after=delete_after, expected_identity=qr_identity
+        )
     assert result is not None
     if not cleanup_ok:
         return replace(
@@ -642,7 +685,7 @@ def _verify_dir_identity(target_dir: Path, dir_fd: int) -> None:
 
 def _write_atomic_png_fd(
     target_dir: Path, dir_fd: int, filename: str, png_bytes: bytes
-) -> Path:
+) -> tuple[Path, tuple[int, int]]:
     tmp_name = f".wechat-qr-{secrets.token_hex(8)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
@@ -652,6 +695,8 @@ def _write_atomic_png_fd(
             stream.write(png_bytes)
             stream.flush()
             os.fsync(stream.fileno())
+            file_stat = os.fstat(stream.fileno())
+            file_identity = (file_stat.st_dev, file_stat.st_ino)
         _verify_dir_identity(target_dir, dir_fd)
         os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         replaced = True
@@ -661,7 +706,7 @@ def _write_atomic_png_fd(
                 os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
-    return target_dir / filename
+    return target_dir / filename, file_identity
 
 
 def deliver_icloud(
@@ -681,7 +726,7 @@ def deliver_icloud(
 ) -> DeliveryResult:
     """Write timestamped login QR to verified shared iCloud dir and await upload."""
     path = Path(qr_path)
-    png_bytes = _read_qr_image_bytes(path)
+    png_bytes, qr_identity = _read_qr_image_bytes(path)
     clock = monotonic or time.monotonic
     sleeper = sleep or time.sleep
     now_provider = now_fn or (lambda: datetime.now().astimezone())
@@ -716,8 +761,9 @@ def deliver_icloud(
 
         _cleanup_icloud_fd(dir_fd)
         stamp = now_provider().strftime("%Y%m%d-%H%M%S")
-        dest_path = _write_atomic_png_fd(
-            target_dir, dir_fd, f"wechat-login-qr-{stamp}.png", png_bytes
+        dest_name = f"wechat-login-qr-{stamp}.png"
+        dest_path, dest_identity = _write_atomic_png_fd(
+            target_dir, dir_fd, dest_name, png_bytes
         )
 
         deadline = clock() + max(0.0, upload_timeout)
@@ -728,6 +774,18 @@ def deliver_icloud(
                 file_meta.get("uploaded") is True
                 and file_meta.get("upload_error") is not True
             ):
+                _verify_dir_identity(target_dir, dir_fd)
+                try:
+                    dest_stat = os.stat(
+                        dest_name, dir_fd=dir_fd, follow_symlinks=False
+                    )
+                except OSError as error:
+                    raise ValueError("icloud file identity unavailable") from error
+                if (
+                    not stat.S_ISREG(dest_stat.st_mode)
+                    or (dest_stat.st_dev, dest_stat.st_ino) != dest_identity
+                ):
+                    raise ValueError("icloud file identity changed")
                 result = DeliveryResult(
                     status="sent",
                     channel="icloud",
@@ -745,10 +803,24 @@ def deliver_icloud(
                 break
             step = min(max(0.05, poll_interval), deadline - now)
             sleeper(step)
+    except Exception as error:
+        cleanup_ok, cleanup_err = _cleanup_local_qr(
+            path, delete_after=delete_after, expected_identity=qr_identity
+        )
+        if not cleanup_ok:
+            raise DeliveryInputError(
+                str(error),
+                local_cleanup_ok=False,
+                cleanup_error=cleanup_err,
+            ) from error
+        raise
     finally:
         if dir_fd is not None:
             os.close(dir_fd)
-        cleanup_ok, cleanup_err = _cleanup_local_qr(path, delete_after=delete_after)
+
+    cleanup_ok, cleanup_err = _cleanup_local_qr(
+        path, delete_after=delete_after, expected_identity=qr_identity
+    )
     assert result is not None
     if not cleanup_ok:
         return replace(
@@ -795,6 +867,14 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _format_input_error(error: Exception) -> str:
+    payload: dict[str, object] = {"status": "invalid_input", "reason": str(error)}
+    if isinstance(error, DeliveryInputError):
+        payload["local_cleanup_ok"] = error.local_cleanup_ok
+        payload["cleanup_error"] = error.cleanup_error
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -808,7 +888,7 @@ def main(argv: list[str] | None = None) -> int:
                 delete_after=args.delete_after,
             )
         except (ValueError, OSError) as error:
-            print(json.dumps({"status": "invalid_input", "reason": str(error)}))
+            print(_format_input_error(error))
             return 1
         print(json.dumps(asdict(result), ensure_ascii=False))
         return 0 if result.status == "sent" else 1
@@ -825,7 +905,7 @@ def main(argv: list[str] | None = None) -> int:
                 delete_after=args.delete_after,
             )
         except (ValueError, OSError, TimeoutError, ConnectionError) as error:
-            print(json.dumps({"status": "invalid_input", "reason": str(error)}))
+            print(_format_input_error(error))
             return 1
         print(json.dumps(asdict(result), ensure_ascii=False))
         return 0 if result.status == "sent" else 1
@@ -836,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
                 recovery_config_path=args.recovery_config,
             )
         except (ValueError, OSError) as error:
-            print(json.dumps({"status": "invalid_input", "reason": str(error)}))
+            print(_format_input_error(error))
             return 1
         print(json.dumps(summary, ensure_ascii=False))
         return 0

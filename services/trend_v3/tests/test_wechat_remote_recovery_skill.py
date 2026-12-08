@@ -339,7 +339,8 @@ def test_capture_wechat_qr_restart_and_decode_gate(
         monotonic=fake_monotonic,
         sleep=fake_sleep,
     )
-    assert res_sms.status == "qr_not_ready"
+    assert res_sms.status == "security_challenge"
+    assert res_sms.reason == "verification_dialog_ahead_of_login"
     assert res_sms.restarts == 0
     assert restarts == []
 
@@ -446,6 +447,127 @@ def test_capture_wechat_qr_restart_and_decode_gate(
     assert res_spin.restarts == 1
     assert len(restarts) == 1
     assert out_spin.is_file()
+
+    # (e.5) Current-state-only restart gate & verification dialog ahead of login:
+    # - Poll 1 sees routine login text, then login window disappears -> 0 restarts.
+    restarts.clear()
+    disappear_polls = [0]
+
+    def disappearing_windows() -> list[dict]:
+        disappear_polls[0] += 1
+        if disappear_polls[0] == 1:
+            return [
+                {
+                    "layer": 0,
+                    "owner": "WeChat",
+                    "pid": 101,
+                    "name": "微信",
+                    "window_number": 85,
+                    "is_onscreen": True,
+                    "width": 280,
+                    "height": 380,
+                }
+            ]
+        return []
+
+    res_disappear = capture_wechat_qr.capture_qr(
+        output_path=tmp_path / "disappear.png",
+        max_restarts=2,
+        login_window_timeout=1.0,
+        poll_interval=1.0,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=disappearing_windows,
+        capture_runner=capture_png,
+        qr_decoder=lambda _p: [],
+        screen_text_reader=lambda _p: ["为了你的账号安全，请重新登录。"],
+        restart_runner=lambda _pids: pytest.fail("must not restart when disappeared"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_disappear.status == "qr_not_ready"
+    assert res_disappear.restarts == 0
+
+    # - Poll 1 sees routine login text, final poll OCR returns empty -> 0 restarts.
+    ocr_polls = [0]
+
+    def flaky_ocr(_p: Path) -> list[str]:
+        ocr_polls[0] += 1
+        return ["为了你的账号安全，请重新登录。"] if ocr_polls[0] == 1 else []
+
+    res_faded = capture_wechat_qr.capture_qr(
+        output_path=tmp_path / "faded.png",
+        max_restarts=2,
+        login_window_timeout=1.0,
+        poll_interval=1.0,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [
+            {
+                "layer": 0,
+                "owner": "WeChat",
+                "pid": 101,
+                "name": "微信",
+                "window_number": 86,
+                "is_onscreen": True,
+                "width": 280,
+                "height": 380,
+            }
+        ],
+        capture_runner=capture_png,
+        qr_decoder=lambda _p: [],
+        screen_text_reader=flaky_ocr,
+        restart_runner=lambda _pids: pytest.fail(
+            "must not restart when final OCR empty"
+        ),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_faded.status == "unknown_login_state"
+    assert res_faded.restarts == 0
+
+    # - Official WeChat window titled "SMS" ahead of "微信" login -> security_challenge.
+    res_sms_ahead = capture_wechat_qr.capture_qr(
+        output_path=tmp_path / "sms-ahead.png",
+        max_restarts=2,
+        login_window_timeout=1.0,
+        poll_interval=1.0,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [
+            {
+                "layer": 0,
+                "owner": "WeChat",
+                "pid": 101,
+                "name": "SMS",
+                "window_number": 87,
+                "is_onscreen": True,
+                "width": 280,
+                "height": 380,
+            },
+            {
+                "layer": 0,
+                "owner": "WeChat",
+                "pid": 101,
+                "name": "微信",
+                "window_number": 88,
+                "is_onscreen": True,
+                "width": 280,
+                "height": 380,
+            },
+        ],
+        capture_runner=lambda *_a: pytest.fail("must stop before capture"),
+        qr_decoder=lambda _p: pytest.fail("must stop before decode"),
+        screen_text_reader=lambda _p: pytest.fail("must stop before OCR"),
+        restart_runner=lambda _pids: pytest.fail(
+            "must not restart on verification dialog"
+        ),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_sms_ahead.status == "security_challenge"
+    assert res_sms_ahead.reason == "verification_dialog_ahead_of_login"
+    assert res_sms_ahead.restarts == 0
 
 
 def test_capture_qr_polls_confirmed_window_until_deadline(
@@ -702,7 +824,10 @@ def _minimal_png_bytes() -> bytes:
 
 
 def test_deliver_qr_feishu_app_and_security_guards(
-    tmp_path: Path, skill_scripts,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    skill_scripts,
 ) -> None:
     import deliver_qr
 
@@ -965,23 +1090,75 @@ def test_deliver_qr_feishu_app_and_security_guards(
     qr_locked = locked_dir / "qr-locked.png"
     qr_locked.write_bytes(png_bytes)
     qr_locked.chmod(0o600)
-    locked_dir.chmod(0o500)
-    try:
+    real_unlink = Path.unlink
+
+    def deny_unlink(self: Path, *args, **kwargs):
+        if self == qr_locked:
+            raise PermissionError("simulated unlink denial")
+        return real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", deny_unlink)
         res_cleanup_err = deliver_qr.deliver_feishu(
             qr_locked,
             config_path=cfg_valid,
             http_transport=ok_transport,
         )
-        assert res_cleanup_err.status == "sent"
-        assert res_cleanup_err.local_cleanup_ok is False
-        assert res_cleanup_err.cleanup_error is not None
-        assert qr_locked.exists()
-    finally:
-        locked_dir.chmod(0o700)
+    assert res_cleanup_err.status == "sent"
+    assert res_cleanup_err.local_cleanup_ok is False
+    assert res_cleanup_err.cleanup_error is not None
+    assert qr_locked.exists()
+
+    # (e) Replacing qr_path during transport preserves replacement (different inode).
+    qr_race = root / "qr-race.png"
+    qr_race.write_bytes(png_bytes)
+    replacement_bytes = _minimal_png_bytes() + b""
+
+    def replacing_transport(
+        url: str, body: bytes, headers: dict[str, str], timeout: float
+    ):
+        if "/im/v1/images" in url:
+            swapped_tmp = root / "qr-race-swap.png"
+            swapped_tmp.write_bytes(replacement_bytes)
+            swapped_tmp.replace(qr_race)
+        return ok_transport(url, body, headers, timeout)
+
+    res_race = deliver_qr.deliver_feishu(
+        qr_race,
+        config_path=cfg_valid,
+        http_transport=replacing_transport,
+    )
+    assert res_race.status == "sent"
+    assert res_race.local_cleanup_ok is False
+    assert "replaced" in (res_race.cleanup_error or "").lower()
+    assert qr_race.is_file() and qr_race.read_bytes() == replacement_bytes
+
+    # (f) CLI main surfaces local_cleanup_ok=False when unlink fails on invalid_input.
+    qr_cli_fail = root / "qr-cli-fail.png"
+    qr_cli_fail.write_bytes(png_bytes)
+
+    def deny_cli_unlink(self: Path, *args, **kwargs):
+        if self == qr_cli_fail:
+            raise PermissionError("simulated cli unlink denial")
+        return real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", deny_cli_unlink)
+        exit_code = deliver_qr.main(
+            ["feishu", "--qr", str(qr_cli_fail), "--config", str(cfg_0644)]
+        )
+    assert exit_code == 1
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["status"] == "invalid_input"
+    assert cli_out["local_cleanup_ok"] is False
+    assert cli_out["cleanup_error"]
 
 
 def test_deliver_qr_icloud_fallback_and_cleanup(
-    tmp_path: Path, skill_scripts,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    skill_scripts,
 ) -> None:
     import deliver_qr
 
@@ -1185,6 +1362,63 @@ def test_deliver_qr_icloud_fallback_and_cleanup(
         )
     assert list(swap_dir.iterdir()) == []
 
+    # (g) Directory swap during final file metadata poll (when returning uploaded=True)
+    #     must fail closed with ValueError and never return sent.
+    swap2_dir = root / "swap2-target"
+    swap2_dir.mkdir(mode=0o700)
+    attacker2_dir = root / "attacker2-dir"
+    attacker2_dir.mkdir(mode=0o700)
+    qr_swap2 = root / "qr-swap2.png"
+    qr_swap2.write_bytes(png_bytes)
+
+    def swap_on_file_meta(target: Path) -> dict:
+        if target == swap2_dir:
+            return {
+                "safe": True,
+                "icloud": True,
+                "shared": True,
+                "owner": "owner-expected",
+            }
+        old2 = root / "swap2-old"
+        swap2_dir.rename(old2)
+        attacker2_dir.rename(swap2_dir)
+        return {
+            "safe": True,
+            "icloud": True,
+            "shared": True,
+            "uploaded": True,
+            "upload_error": False,
+        }
+
+    with pytest.raises(ValueError, match="identity"):
+        deliver_qr.deliver_icloud(
+            qr_swap2,
+            icloud_dir=swap2_dir,
+            expected_owner="owner-expected",
+            metadata_runner=swap_on_file_meta,
+        )
+
+    # (h) CLI icloud surfaces local_cleanup_ok=False on invalid_input when unlink fails.
+    qr_icli_fail = root / "qr-icli-fail.png"
+    qr_icli_fail.write_bytes(png_bytes)
+    real_unlink = Path.unlink
+
+    def deny_icli_unlink(self: Path, *args, **kwargs):
+        if self == qr_icli_fail:
+            raise PermissionError("simulated icloud cli unlink denial")
+        return real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", deny_icli_unlink)
+        icli_code = deliver_qr.main(
+            ["icloud", "--qr", str(qr_icli_fail), "--icloud-dir", str(icloud_dir)]
+        )
+    assert icli_code == 1
+    icli_out = json.loads(capsys.readouterr().out)
+    assert icli_out["status"] == "invalid_input"
+    assert icli_out["local_cleanup_ok"] is False
+    assert icli_out["cleanup_error"]
+
 
 def test_open_trend_pro_swift_self_test_and_static_audit() -> None:
     swift_path = SCRIPTS_DIR / "open_trend_pro.swift"
@@ -1204,6 +1438,7 @@ def test_open_trend_pro_swift_self_test_and_static_audit() -> None:
     assert "windowOccluded" in source
     assert "optionOnScreenOnly" in source
     assert "openat(" in source
+    assert "unnamedCoveringOverlay" in source
     for override_flag in (
         "--config",
         "--discover",

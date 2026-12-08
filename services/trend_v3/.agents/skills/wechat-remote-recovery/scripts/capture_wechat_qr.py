@@ -324,6 +324,32 @@ def _is_login_window(window: dict, pids: set[int] | None) -> bool:
     return width < MIN_MAIN_WIDTH or height < MIN_MAIN_HEIGHT
 
 
+def _has_verification_dialog(windows: list[dict], pids: set[int] | None) -> bool:
+    for win in windows:
+        layer = win.get("layer")
+        if type(layer) is not int or layer < 0:
+            continue
+        if win.get("is_onscreen") is not True:
+            continue
+        if win.get("owner") not in WECHAT_NAMES:
+            continue
+        if pids is not None:
+            pid = win.get("pid")
+            if type(pid) is not int or pid not in pids:
+                continue
+        name = win.get("name")
+        if (
+            isinstance(name, str)
+            and name.strip()
+            and name not in WECHAT_NAMES
+            and name != "趋势动物Pro"
+        ):
+            width, height = _window_size(win)
+            if layer == 0 or (width >= 100 and height >= 80):
+                return True
+    return False
+
+
 def _validate_output_path(path: Path) -> Path:
     if ".." in path.parts:
         raise ValueError("path traversal '..' is forbidden in output path")
@@ -529,9 +555,12 @@ def capture_qr(
             )
 
         deadline = clock() + max(0.0, login_window_timeout)
-        saw_routine_login = False
-        had_unrecognized_text = False
+        current_routine_login = False
+        last_login_wid: int | None = None
+        last_non_ready_status = "qr_not_ready"
+        last_non_ready_reason = "login_window_not_found"
         while True:
+            current_routine_login = False
             if not family:
                 try:
                     roots, family = wechat_processes(
@@ -555,11 +584,23 @@ def capture_qr(
                             window_id=win.get("window_number"),
                             restarts=restarts,
                         )
+                if _has_verification_dialog(windows, family):
+                    if owns_output:
+                        target_path.unlink(missing_ok=True)
+                    return CaptureResult(
+                        status="security_challenge",
+                        restarts=restarts,
+                        reason="verification_dialog_ahead_of_login",
+                    )
                 login_win = next(
                     (win for win in windows if _is_login_window(win, family)),
                     None,
                 )
-                if login_win is not None:
+                if login_win is None:
+                    last_login_wid = None
+                    last_non_ready_status = "qr_not_ready"
+                    last_non_ready_reason = "login_window_not_found"
+                else:
                     wid = int(login_win["window_number"])
                     stage_path = _create_stage_file(target_path.parent)
                     try:
@@ -591,9 +632,15 @@ def capture_qr(
                                 restarts=restarts,
                             )
                         if _has_routine_login_text(ocr_lines):
-                            saw_routine_login = True
+                            current_routine_login = True
+                            last_login_wid = wid
+                            last_non_ready_status = "qr_not_ready"
+                            last_non_ready_reason = "qr_decode_failed"
                         else:
-                            had_unrecognized_text = True
+                            current_routine_login = False
+                            last_login_wid = None
+                            last_non_ready_status = "unknown_login_state"
+                            last_non_ready_reason = "unrecognized_login_screen"
                     finally:
                         stage_path.unlink(missing_ok=True)
             now = clock()
@@ -602,19 +649,13 @@ def capture_qr(
             step = min(max(0.05, poll_interval), deadline - now)
             sleeper(step)
 
-        if not saw_routine_login:
+        if not (current_routine_login and last_login_wid is not None):
             if owns_output:
                 target_path.unlink(missing_ok=True)
-            if had_unrecognized_text:
-                return CaptureResult(
-                    status="unknown_login_state",
-                    restarts=restarts,
-                    reason="unrecognized_login_screen",
-                )
             return CaptureResult(
-                status="qr_not_ready",
+                status=last_non_ready_status,
                 restarts=restarts,
-                reason="login_window_not_found",
+                reason=last_non_ready_reason,
             )
 
         if restarts < max_restarts:
