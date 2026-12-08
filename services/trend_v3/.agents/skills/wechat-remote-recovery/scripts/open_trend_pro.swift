@@ -71,6 +71,7 @@ enum OpenerError: Error, CustomStringConvertible {
 }
 
 let officialBundleID = "com.tencent.xinWeChat"
+let officialAppBundle = "/Applications/WeChat.app"
 let officialExecutable = "/Applications/WeChat.app/Contents/MacOS/WeChat"
 let officialAppPrefix = "/Applications/WeChat.app/"
 let minMainWidth: CGFloat = 700
@@ -371,23 +372,93 @@ func isOfficialWeChatFrontmost() -> Bool {
     return exe == officialExecutable
 }
 
-func activateOfficialWeChat(timeoutSeconds: Double = 2.0) -> Bool {
+func openOfficialWeChatBundle(deadlineUptime: TimeInterval) {
+    guard deadlineUptime - ProcessInfo.processInfo.systemUptime > 0.0 else {
+        return
+    }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    proc.arguments = ["-a", officialAppBundle]
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    do {
+        try proc.run()
+    } catch {
+        return
+    }
+    while proc.isRunning {
+        let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
+        if remaining <= 0.0 {
+            break
+        }
+        let step = min(0.05, remaining)
+        usleep(useconds_t(max(1.0, step * 1_000_000.0)))
+    }
+    if proc.isRunning {
+        proc.terminate()
+    }
+}
+
+func activateOfficialWeChatWithHooks(
+    isFrontmost: () -> Bool,
+    activateCooperative: () -> Void,
+    openFallback: (TimeInterval) -> Void,
+    now: () -> TimeInterval,
+    sleepStep: (TimeInterval) -> Void,
+    timeoutSeconds: TimeInterval = 4.0,
+    fallbackDelaySeconds: TimeInterval = 0.5,
+    pollIntervalSeconds: TimeInterval = 0.1,
+    maxFallbackTimeoutSeconds: TimeInterval = 2.0
+) -> Bool {
+    if isFrontmost() {
+        return true
+    }
+    let start = now()
+    let deadline = start + max(0.0, timeoutSeconds)
+    let fallbackAt = start + max(0.0, fallbackDelaySeconds)
+    activateCooperative()
+    var fallbackRan = false
+    while true {
+        if isFrontmost() {
+            return true
+        }
+        let current = now()
+        if current >= deadline {
+            return isFrontmost()
+        }
+        if !fallbackRan && current >= fallbackAt {
+            fallbackRan = true
+            let fallbackDeadline = min(deadline, current + max(0.0, maxFallbackTimeoutSeconds))
+            if fallbackDeadline > current {
+                openFallback(fallbackDeadline)
+                if isFrontmost() {
+                    return true
+                }
+            }
+        }
+        let step = min(pollIntervalSeconds, max(0.0, deadline - now()))
+        if step <= 0 {
+            return isFrontmost()
+        }
+        sleepStep(step)
+    }
+}
+
+func activateOfficialWeChat(timeoutSeconds: Double = 4.0) -> Bool {
     let apps = NSRunningApplication.runningApplications(withBundleIdentifier: officialBundleID)
     guard let official = apps.first(where: { $0.executableURL?.path == officialExecutable }) else {
         return false
     }
-    if isOfficialWeChatFrontmost() {
-        return true
-    }
-    _ = official.activate(options: [])
-    let deadline = Date().addingTimeInterval(timeoutSeconds)
-    while Date() < deadline {
-        if isOfficialWeChatFrontmost() {
-            return true
-        }
-        usleep(100_000)
-    }
-    return isOfficialWeChatFrontmost()
+    return activateOfficialWeChatWithHooks(
+        isFrontmost: isOfficialWeChatFrontmost,
+        activateCooperative: { _ = official.activate(options: []) },
+        openFallback: { deadlineUptime in
+            openOfficialWeChatBundle(deadlineUptime: deadlineUptime)
+        },
+        now: { ProcessInfo.processInfo.systemUptime },
+        sleepStep: { step in usleep(useconds_t(max(1.0, step * 1_000_000.0))) },
+        timeoutSeconds: timeoutSeconds
+    )
 }
 
 func postLeftClick(at screenPoint: CGPoint) throws {
@@ -703,6 +774,89 @@ func runSelfTest() throws {
         symRejected = true
     }
     try expect(symRejected, "symlink config file was not rejected")
+
+    // Activation hook tests (0 UI events, monotonic uptime clock):
+    // 1. Already frontmost -> no activate or open fallback called.
+    var actCalls = 0
+    var openCalls = 0
+    var fakeTime: TimeInterval = 1000.0
+    let alreadyFront = activateOfficialWeChatWithHooks(
+        isFrontmost: { true },
+        activateCooperative: { actCalls += 1 },
+        openFallback: { _ in openCalls += 1 },
+        now: { fakeTime },
+        sleepStep: { fakeTime += $0 }
+    )
+    try expect(alreadyFront && actCalls == 0 && openCalls == 0, "already frontmost should not activate")
+
+    // 2. Cooperative activate ignored on macOS 14+ -> LaunchServices open fallback brings WeChat front
+    //    and receives an absolute monotonic deadline capped at current + 2.0s when ample budget remains.
+    actCalls = 0
+    openCalls = 0
+    fakeTime = 1000.0
+    var becameFront = false
+    var capturedDeadline: TimeInterval = -1.0
+    let recoveredFront = activateOfficialWeChatWithHooks(
+        isFrontmost: { becameFront },
+        activateCooperative: { actCalls += 1 },
+        openFallback: { fallbackDeadline in
+            openCalls += 1
+            capturedDeadline = fallbackDeadline
+            becameFront = true
+        },
+        now: { fakeTime },
+        sleepStep: { fakeTime += $0 }
+    )
+    try expect(
+        recoveredFront && actCalls == 1 && openCalls == 1 && abs(capturedDeadline - 1002.5) < 1e-6,
+        "open fallback should recover frontmost focus with absolute deadline 1002.5 (got \(capturedDeadline))"
+    )
+
+    // 3. Persistent inability to focus fails closed after timeout without looping openFallback.
+    actCalls = 0
+    openCalls = 0
+    fakeTime = 1000.0
+    let stuckFront = activateOfficialWeChatWithHooks(
+        isFrontmost: { false },
+        activateCooperative: { actCalls += 1 },
+        openFallback: { _ in openCalls += 1 },
+        now: { fakeTime },
+        sleepStep: { fakeTime += $0 }
+    )
+    try expect(!stuckFront && actCalls == 1 && openCalls == 1, "persistent focus failure must fail closed")
+
+    // 4. Late poll resume at +3.9s of 4.0s deadline passes absolute deadline 1004.0 so
+    //    both process launch latency (0.07s) and remaining polling (0.03s) share one budget.
+    actCalls = 0
+    openCalls = 0
+    fakeTime = 1000.0
+    capturedDeadline = -1.0
+    var lateSleep = true
+    let lateResult = activateOfficialWeChatWithHooks(
+        isFrontmost: { false },
+        activateCooperative: { actCalls += 1 },
+        openFallback: { fallbackDeadline in
+            openCalls += 1
+            capturedDeadline = fallbackDeadline
+            // Simulate 70ms proc.run() launch consuming the same monotonic deadline.
+            fakeTime += 0.07
+            let remainingAfterLaunch = max(0.0, fallbackDeadline - fakeTime)
+            fakeTime += remainingAfterLaunch
+        },
+        now: { fakeTime },
+        sleepStep: { step in
+            if lateSleep {
+                lateSleep = false
+                fakeTime = 1003.9
+            } else {
+                fakeTime += step
+            }
+        }
+    )
+    try expect(
+        !lateResult && actCalls == 1 && openCalls == 1 && abs(capturedDeadline - 1004.0) < 1e-6 && fakeTime <= 1004.0001,
+        "openFallback must cap launch+wait to absolute deadline 1004.0 (got deadline=\(capturedDeadline), t=\(fakeTime))"
+    )
 
     let output: [String: Any] = [
         "status": "PASS",
