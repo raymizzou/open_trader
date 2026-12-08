@@ -791,7 +791,15 @@ def test_autodiscovered_futu_unknown_attempt_does_not_block_crypto_plan(
 
 
 @pytest.mark.parametrize(
-    "case", ["duplicate", "alias-type", "direction-conflict", "stale-parent", "status"]
+    "case",
+    [
+        "duplicate",
+        "alias-type",
+        "alias-code",
+        "direction-conflict",
+        "stale-parent",
+        "status",
+    ],
 )
 def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_disabled(  # noqa: E501
     tmp_path,
@@ -823,6 +831,16 @@ def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_
                 group["direct"][0] | {"instrument_type": "crypto spot"}
             ]
             duplicate.update(instrument_type="crypto spot", version="second-evidence")
+        if case == "alias-code":
+            [asset] = group["direct"]
+            asset.update(code="BTC/USDT", currency="USDT")
+            rows[0].update(code="BTC/USDT", currency="USDT")
+            native["data"][0]["tickerSymbol"] = "BTC/USDT"
+            groups[-1]["direct"] = [asset | {"code": "BTCUSDT"}]
+            duplicate.update(code="BTCUSDT", currency="USDT", version="second-evidence")
+            native["data"].append(native["data"][0] | {"tickerSymbol": "BTCUSDT"})
+            for fact in duplicate["facts"].values():
+                fact["source"] = fact["source"].replace("data[0]", "data[1]")
         if direction == "short":
             native["data"].append(
                 native["data"][0]
@@ -870,9 +888,16 @@ def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_
     [line] = plan["lines"]
     assert (line["code"], line["quantity"]) == ("CC.BTCUSDT", "0.0022")
     assert len(quotes) == 1
-    if case in {"duplicate", "alias-type"}:
+    if case in {"duplicate", "alias-type", "alias-code"}:
         assert line["observation_paths"] == ["/long/0/direct/0", "/long/1/direct/0"]
         assert plan["skipped"] == []
+    if case == "alias-code":
+        first, second = facts["daily_bridge_routes"].values()
+        assert (first["asset"]["code"], second["asset"]["code"]) == (
+            "BTC/USDT",
+            "BTCUSDT",
+        )
+        assert second["route"]["version"] == "second-evidence"
     if case == "alias-type":
         routes = facts["daily_bridge_routes"]
         assert routes["/long/0/direct/0"]["route"]["instrument_type"] == "spot"
@@ -1368,23 +1393,17 @@ def test_contradictory_frozen_account_category_or_market_blocks_crypto_plan(
     assert sdk.calls == sdk.quote_calls == sdk.writes == []
 
 
-def test_weekend_crypto_only_plan_does_not_read_opend_for_historical_futu_positions(
-    tmp_path,
-):
-    sdk, http = PlanningOpenD(), demo_http()
-    broker = composite(sdk, http)
-    database = tmp_path / "paper.sqlite"
-    prior = PaperEntry(database, broker, session(), verify_reply=offline_reply)
+def filled_futu_position(service, sdk):
     day_at = NOW.replace(hour=8)
-    plan = prior.plan(*report("ABC"), now=day_at)
-    assert prior.approve(
+    plan = service.plan(*report("ABC"), now=day_at)
+    assert service.approve(
         plan["id"],
         approval(plan, day_at, delivered_at=day_at.isoformat()),
         now=day_at,
     )
     [line] = plan["lines"]
     opening = datetime.fromisoformat(line["opens_at"])
-    [submitted] = prior.submit(plan["id"], now=opening)
+    [submitted] = service.submit(plan["id"], now=opening)
     assert submitted["state"] == "active"
     [placed] = sdk.writes
     sdk.history = [
@@ -1409,15 +1428,26 @@ def test_weekend_crypto_only_plan_does_not_read_opend_for_historical_futu_positi
         }
     ]
     earlier = opening + timedelta(seconds=1)
-    [filled] = prior.reconcile(plan["id"], now=earlier)
+    [filled] = service.reconcile(plan["id"], now=earlier)
     assert (filled["state"], filled["reconciled"]) == ("filled", True)
+    return plan, earlier
 
-    def frozen_position():
-        with transaction(database) as store:
-            [row] = store.execute("SELECT body FROM positions")
-        return json.loads(row["body"])
 
-    position = frozen_position()
+def frozen_position(database):
+    with transaction(database) as store:
+        [row] = store.execute("SELECT body FROM positions")
+    return json.loads(row["body"])
+
+
+def test_weekend_crypto_only_plan_does_not_read_opend_for_historical_futu_positions(
+    tmp_path,
+):
+    sdk, http = PlanningOpenD(), demo_http()
+    broker = composite(sdk, http)
+    database = tmp_path / "paper.sqlite"
+    prior = PaperEntry(database, broker, session(), verify_reply=offline_reply)
+    filled_futu_position(prior, sdk)
+    position = frozen_position(database)
     assert (
         position["code"],
         position["attribution_verified"],
@@ -1454,7 +1484,46 @@ def test_weekend_crypto_only_plan_does_not_read_opend_for_historical_futu_positi
     plan = weekend.plan(projection, facts, now=saturday)
     assert [row["code"] for row in plan["lines"]] == ["CC.BTCUSDT"]
     assert sdk.calls == sdk.quote_calls == sdk.writes == []
-    assert frozen_position() == position
+    assert frozen_position(database) == position
+
+
+def test_corrupted_historical_account_scope_clears_verified_holding_on_scoped_plan(
+    tmp_path,
+):
+    sdk, http = PlanningOpenD(), demo_http()
+    database = tmp_path / "paper.sqlite"
+    service = PaperEntry(
+        database, composite(sdk, http), session(), verify_reply=offline_reply
+    )
+    previous, earlier = filled_futu_position(service, sdk)
+    with transaction(database) as store:
+        [holding] = service.read_status(store, earlier, verified_holdings=True)[
+            "holdings"
+        ]["positions"]
+        assert (holding["code"], holding["quantity"], holding["unrealized_pnl"]) == (
+            "US.ABC",
+            "100",
+            "13",
+        )
+        del previous["account_scope"]
+        store.execute(
+            "UPDATE plans SET body=? WHERE id=?", (json.dumps(previous), previous["id"])
+        )
+    sdk.positions.clear()
+    http.calls.clear()
+    now = earlier + timedelta(seconds=1)
+    plan = service.plan(*report("XYZ"), now=now)
+    assert [line["code"] for line in plan["lines"]] == ["US.XYZ"]
+    position = frozen_position(database)
+    assert (
+        position["code"],
+        position["attribution_verified"],
+        position["unrealized_pnl"],
+    ) == ("US.ABC", False, None)
+    with transaction(database) as store:
+        status = service.read_status(store, now, verified_holdings=True)
+    assert status["holdings"]["positions"] == []
+    assert http.calls == []
 
 
 def test_pending_only_reconcile_skips_find_order_when_scope_restore_crosses_close(

@@ -1819,7 +1819,10 @@ class PaperEntry:
         if routes is not None:
             groups = {
                 key: group for key, group in groups.items()
-                if self.frozen_route_key(group["plan"], group["line"]) in routes
+                if (
+                    (route := self.frozen_route_key(group["plan"], group["line"]))
+                    is None or route in routes
+                )
             }
         if not groups:
             return

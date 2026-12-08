@@ -1595,10 +1595,8 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
             continue
         try:
             if product == "crypto":
-                query, base = crypto_query_code(asset["code"], asset["currency"])
-                crypto_key = (
-                    market, row["identity"], row["direction"], when, query, base,
-                )
+                _, base = crypto_query_code(asset["code"], asset["currency"])
+                crypto_key = (market, row["identity"], row["direction"], when, base)
                 if crypto_key not in crypto_routes:
                     crypto_routes[crypto_key] = build_crypto_route(
                         broker, asset, row["direction"], report_day, when, now,
