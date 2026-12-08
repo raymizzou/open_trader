@@ -918,6 +918,46 @@ def test_hourly_same_page_detects_class_changes_at_constant_row_count(host, chan
     ))["candidates"] == ["达标"]
 
 
+@pytest.mark.parametrize("version", [None, "class-v1"])
+def test_hourly_class_date_correction_reopens_completed_same_version(host, version):
+    day, page = "2026-12-02", "2026-12-02T07:50+08:00"
+    old_date, corrected_date = "2026-11-30", "2026-12-01"
+    name = "综合类"
+
+    def reading(at, data_date):
+        result = board(at, page, [
+            group(name, market=None, version=version, data_date=data_date),
+        ])
+        for field, values in us_equity_applicability(old_date).items():
+            result["applicability"][field].update(values)
+        return result
+
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board(
+        "2026-12-01T16:01:00", "2026-12-01T15:30+08:00",
+        [group(name, strength=55, market=None, data_date=old_date)],
+    ))
+    host.tick(f"{day}T08:00:00")
+    assert host.skill("board", reading(f"{day}T08:01:00", old_date))[
+        "candidates"
+    ] == [name]
+    assert host.skill("members", membership(
+        name, f"{day}T08:02:00", [member("first-close", data_date=old_date)],
+    ))["complete"] is True
+    host.tick(f"{day}T09:00:00")
+    corrected = host.skill("board", reading(f"{day}T09:01:00", corrected_date))
+    assert corrected["publishable_classes"] == corrected["candidates"] == [name]
+    result = host.skill("members", membership(
+        name, f"{day}T09:02:00", [member("correct-close", data_date=corrected_date)],
+    ))
+    assert result["complete"] is True
+    assert [row["instrument_id"] for row in result["members"]] == ["correct-close"]
+    host.tick(f"{day}T10:00:00")
+    unchanged = reading(f"{day}T10:01:00", corrected_date)
+    assert host.skill("probe", unchanged)["scan_required"] is False
+    assert host.skill("board", unchanged)["candidates"] == []
+
+
 def visual_launch(host, day="2026-12-02"):
     return json.loads((host.state / f"{day}.launch.json").read_bytes())["launch"]
 
@@ -1078,9 +1118,10 @@ OPTION_CLASS = "股指期权"
 OPTION_DATE = "2026-12-08"
 
 
-def option_series_member(name):
+def option_series_member(name, *, instrument_id=None):
     return member(
-        name, name=name, data_date="2026-12-07", instrument_type="option_series",
+        instrument_id or name, name=name, data_date="2026-12-07",
+        instrument_type="option_series",
         temperature="热", signals=["温转热"],
     )
 
@@ -1147,6 +1188,31 @@ def test_visual_export_uses_latest_complete_first_level_series_manifest(host):
     assert projected["observed_at"] == f"{OPTION_DATE}T09:02:00+08:00"
 
 
+@pytest.mark.parametrize("reconfirmed", [False, True])
+def test_hourly_option_series_rejects_out_of_order_first_level_scan(host, reconfirmed):
+    page, rows = open_option_hourly_board(host)
+    host.tick(f"{OPTION_DATE}T09:00:00")
+    assert host.skill("board", board(f"{OPTION_DATE}T09:01:00", page, rows))[
+        "candidates"
+    ] == [OPTION_CLASS]
+    required = [option_series_member(name) for name in ("A", "B", "C")]
+    if reconfirmed:
+        host.skill("members", membership(
+            OPTION_CLASS, f"{OPTION_DATE}T09:02:00", required,
+        ))
+    host.skill("members", membership(OPTION_CLASS, f"{OPTION_DATE}T09:05:00", required))
+    late = host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T09:03:00", [option_series_member("A")],
+    ))
+    assert late == {"status": "unverified", "complete": False}
+    result = host.skill("members", option_contract_scan("A", "09:06"))
+    assert result["complete"] is False
+    assert result["pending_series"] == ["B", "C"]
+    projected = export_option_hourly_class(host)
+    assert projected["complete"] is False
+    assert projected["pending_series"] == ["B", "C"]
+
+
 @pytest.mark.parametrize("continuation", ["same-page", "new-page", "repeat-class"])
 def test_hourly_option_series_progress_survives_next_board_read(host, continuation):
     page, rows = open_option_hourly_board(host)
@@ -1170,6 +1236,63 @@ def test_hourly_option_series_progress_survives_next_board_read(host, continuati
         ))["pending_series"] == ["B"]
     assert host.skill("members", option_contract_scan("B", "09:05"))["complete"] is True
     assert export_option_hourly_class(host)["complete"] is True
+
+
+@pytest.mark.parametrize("advanced_page", [False, True])
+def test_hourly_option_series_requires_observed_class_version_for_continuation(
+    host, advanced_page,
+):
+    page, rows = open_option_hourly_board(host)
+    host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T08:02:00",
+        [option_series_member("A"), option_series_member("B")],
+    ))
+    assert host.skill("members", option_contract_scan("A", "08:03"))[
+        "pending_series"
+    ] == ["B"]
+    if advanced_page:
+        page = f"{OPTION_DATE}T08:50+08:00"
+    host.tick(f"{OPTION_DATE}T09:00:00")
+    unverified = [{key: value for key, value in rows[0].items() if key != "version"}]
+    unreadable_version = host.skill("board", board(
+        f"{OPTION_DATE}T09:01:00", page, unverified,
+    ))
+    assert host.skill("members", option_contract_scan("B", "09:03")) == {
+        "status": "unverified", "complete": False,
+    }
+    assert host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T09:04:00", [option_series_member("A")],
+    )) == {"status": "unverified", "complete": False}
+    assert unreadable_version["candidates"] == []
+    host.tick(f"{OPTION_DATE}T10:00:00")
+    resumed = board(f"{OPTION_DATE}T10:01:00", page, rows)
+    assert host.skill("probe", resumed)["scan_required"] is True
+    assert host.skill("board", resumed)["candidates"] == [OPTION_CLASS]
+    assert host.skill("members", option_contract_scan("B", "10:02"))["complete"] is True
+
+
+def test_hourly_option_series_does_not_reuse_completion_for_a_new_identity(host):
+    page, rows = open_option_hourly_board(host)
+    host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T08:02:00",
+        [option_series_member("A", instrument_id="id-a1"), option_series_member("B")],
+    ))
+    assert host.skill("members", option_contract_scan("A", "08:03"))[
+        "pending_series"
+    ] == ["B"]
+    host.tick(f"{OPTION_DATE}T09:00:00")
+    host.skill("board", board(f"{OPTION_DATE}T09:01:00", page, rows))
+    result = host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T09:02:00",
+        [option_series_member("A", instrument_id="id-a2"), option_series_member("B")],
+    ))
+    assert result["pending_series"] == ["A", "B"]
+    result = host.skill("members", option_contract_scan("B", "09:05"))
+    assert result["complete"] is False
+    assert result["pending_series"] == ["A"]
+    projected = export_option_hourly_class(host)
+    assert projected["complete"] is False
+    assert projected["pending_series"] == ["A"]
 
 
 @pytest.mark.parametrize(

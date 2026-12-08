@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
+from test_component_observations import collect as collect_component_observations
 
 from trend_v3 import (
     manual_trade,
@@ -5042,6 +5043,8 @@ BRIDGE_SELECTION = "trend-v3-paper-evidence/v2"
 PRIVATE_RELEASE = "a" * 64
 DEC8 = "2026-12-08"
 DEC7 = "2026-12-07"
+DEC8_BOARD_VERSION = "12/08 09:10"
+DEC8_COMPONENT_VERSION = "12/08 07:50"
 LAODENG = "老登资产代表"
 DEC8_STOCKS = (
     ("600887.SH", "伊利股份", 99, "热"),
@@ -5068,7 +5071,8 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
     }
     binding = {field: info[field] for field in paper_evidence.BRIDGE_SCOPE}
     projection = {
-        "date": DEC8, "cutoff": cutoff, "board_version": "v1", "board_date": None,
+        "date": DEC8, "cutoff": cutoff, "board_version": DEC8_BOARD_VERSION,
+        "board_date": None,
         "selection_mode": "threshold-v1", "long": [],
     }
     collection = projection["collection"] = {
@@ -5082,7 +5086,8 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
     }
     parents = []
     collection["parent_board"] = {
-        "state": "verified", "complete": True, "observed_at": cutoff, "version": "v1",
+        "state": "verified", "complete": True, "observed_at": cutoff,
+        "version": DEC8_BOARD_VERSION,
         "source": "fixture board", "groups": parents, "row_count": len(groups),
     }
     observations, records, components = [], [], []
@@ -5102,6 +5107,7 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
         })
         collection["evidence"][f"/long/{index}/coverage"] = receipt(
             group, coverage, market="BOARD", kind=None, day=DEC7,
+            version=DEC8_BOARD_VERSION,
         )
         for offset, member in enumerate(members):
             code, name, strength, current, kind, labels, state = member
@@ -5142,12 +5148,14 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
                     "state": "verified", "class_page_strength": strength,
                     "evidence_source": f"{components_path}#records[{len(components)}]",
                     "class_page_source": frame,
+                    "class_page_version": DEC8_COMPONENT_VERSION,
                 }
                 components.append({
                     "group": group, "direction": "long", "report_date": DEC8,
                     "identity": owner, "code": code, "market": "CN",
                     "instrument_type": kind, "data_date": DEC7, "state": "verified",
-                    "class_page_version": "v1", "class_page_source": frame,
+                    "class_page_version": DEC8_COMPONENT_VERSION,
+                    "class_page_source": frame,
                     "class_page_strength": (original_scores or {}).get(code, strength),
                 })
             observations.append(row)
@@ -5160,7 +5168,8 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
     for row in observations:
         row["sources"] = [source]
     component_file = private_input(
-        directory, "component-observations.json", {"records": components},
+        directory, "component-observations.json",
+        {"board_version": DEC8_BOARD_VERSION, "records": components},
     )
     frame_file = root / DEC8 / frame.split("#")[0]
     frame_file.parent.mkdir(mode=0o700)
@@ -5304,6 +5313,176 @@ def test_dec8_evening_handoff_checks_paper_entry_eligibility(
     ) is None
 
 
+def dec8_preflight_plan(root, bundle, now):
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{DEC7} 15:00:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    service = paper_entry.PaperEntry(
+        root / "paper.sqlite", FutuPaperBroker(config, sdk=sdk),
+        session() | {"date": DEC8},
+    )
+    plan = paper_cli.plan_report(service, bundle, root, now)
+    assert sdk.writes == []
+    return plan
+
+
+def retain_dec8_component(root, selection, document):
+    name = "component-observations.json"
+    path = f"{DEC8}/v02/{name}"
+    evidence = private_input(root / DEC8 / "v02", name, document)
+    bridge = selection["daily_bridge"]
+    sources = [source for source in bridge["display_sources"] if source["path"] != path]
+    sources.append({"path": path, "sha256": sha256(evidence.read_bytes()).hexdigest()})
+    bridge["display_sources"] = sources
+    return path
+
+
+@pytest.mark.parametrize(
+    "version_gap", [None, "board", "component", "missing-component"],
+)
+def test_dec8_producer_versions_bind_independently_for_plan_and_handoff(
+    tmp_path, delivery_host, version_gap,
+):
+    root = tmp_path / "reports/_evidence"
+    cutoff = datetime.fromisoformat(f"{DEC7}T20:00:00+08:00")
+    bundle = dec8_bridge(root, [(LAODENG, 80, "green", [
+        ("600887.SH", "伊利股份", 99, "热", "stock", ["温转热"], "qualified"),
+    ])], cutoff=cutoff.isoformat())
+    report, selection, info = bundle
+    component_version = DEC8_COMPONENT_VERSION
+    [row] = selection["daily_bridge"]["observations"]
+    proof = row["class_page_evidence"]
+    proof["class_page_version"] = component_version
+    [asset] = report["long"][0]["direct"]
+    report["signal_search"] = {"component_pages": [{
+        "group": LAODENG, "state": "verified", "version": report["board_version"],
+        "observed_at": cutoff.isoformat(), "source": proof["class_page_source"],
+        "component_page": {
+            "kind": "class_components", "group": LAODENG, "direction": "long",
+            "version": component_version, "report_date": DEC8, "column": "强度",
+        },
+        "members": [asset | {
+            "state": "verified", "removed": False, "class_page_strength": 99,
+            "class_page_position": 1, "class_page_version": component_version,
+            "class_page_source": proof["class_page_source"],
+        }],
+    }]}
+    document = collect_component_observations(tmp_path, report)
+    [component] = document["records"]
+    if version_gap == "board":
+        document["board_version"] = "different board"
+    elif version_gap == "component":
+        proof["class_page_version"] = "different components"
+    elif version_gap == "missing-component":
+        del component["class_page_version"]
+    retain_dec8_component(root, selection, document)
+    expected = version_gap is None
+    eligible = paper_facts.verify_member_page_strength(report, selection, row, root)
+    assert eligible is expected
+    now = cutoff + timedelta(seconds=1)
+    owner = {"day": DEC8, "created_ms": int(cutoff.timestamp() * 1000)}
+    assert delivery_host.handoff_phase(
+        tmp_path, tmp_path, owner, info, now, frozen=bundle,
+    ) == ("planning" if expected else None)
+    plan = dec8_preflight_plan(root, bundle, now)
+    expected_codes = ["SH.600887"] if expected else []
+    assert [line["code"] for line in plan["lines"]] == expected_codes
+    if not expected:
+        assert plan["skipped"] == [
+            {"code": "600887.SH", "reason": "observation_unverified"},
+        ]
+
+
+def dec8_component_isolation_fixture(root):
+    return dec8_bridge(root, [
+        (LAODENG, 80, "green", [
+            ("000651.SZ", "格力电器", 89, "热", "stock", ["温转热"], "qualified"),
+        ]),
+        ("另一大类", 87, None, [
+            ("600887.SH", "伊利股份", None, "热", "stock", ["温转热"], "qualified"),
+        ]),
+    ])
+
+
+@pytest.mark.parametrize(("place", "clock"), [
+    ("envelope", "observed_at"), ("envelope", "received_at"),
+    ("record", "observed_at"), ("proof", "received_at"),
+])
+def test_dec8_component_post_cutoff_proof_skips_only_affected_row(
+    tmp_path, place, clock,
+):
+    bundle = dec8_component_isolation_fixture(tmp_path)
+    _, selection, _ = bundle
+    [row, _] = selection["daily_bridge"]["observations"]
+    proof = row["class_page_evidence"]
+    path = proof["evidence_source"].split("#", 1)[0]
+    document = json.loads((tmp_path / path).read_bytes())
+    holder = {"envelope": document, "record": document["records"][0], "proof": proof}
+    holder[place][clock] = f"{DEC8}T09:30:00+08:00"
+    retain_dec8_component(tmp_path, selection, document)
+    plan = dec8_preflight_plan(
+        tmp_path, bundle, datetime.fromisoformat(f"{DEC8}T08:32:00+08:00"),
+    )
+    assert [line["code"] for line in plan["lines"]] == ["SH.600887"]
+    assert plan["skipped"] == [
+        {"code": "000651.SZ", "reason": "observation_unverified"},
+    ]
+
+
+@pytest.mark.parametrize("corrupt_signal_frame", [False, True])
+def test_dec8_certified_intersection_keeps_strength_frame_isolated(
+    tmp_path, corrupt_signal_frame,
+):
+    bundle = dec8_component_isolation_fixture(tmp_path)
+    _, selection, info = bundle
+    [row, _] = selection["daily_bridge"]["observations"]
+    native = json.loads((tmp_path / row["sources"][0]["path"]).read_bytes())
+    certified = native["data"][0] | {"observed_at": info["cutoff"]}
+    frame_fields = ("detail_source", "class_page_source", "signal_row_source",
+                    "exact_search_source")
+    for field in frame_fields:
+        frame = f"frames/signal-{field}.png"
+        file = tmp_path / DEC8 / frame
+        file.write_bytes(field.encode())
+        file.chmod(0o600)
+        certified[field] = frame
+        row["sources"].append({
+            "path": f"{DEC8}/{frame}", "sha256": sha256(file.read_bytes()).hexdigest(),
+        })
+    strength_frame = row["class_page_evidence"]["class_page_source"]
+    if corrupt_signal_frame:
+        certified["class_page_source"] = strength_frame
+    path = f"{DEC8}/v02/signal-evidence-index.json"
+    index = private_input(
+        tmp_path / DEC8 / "v02", "signal-evidence-index.json",
+        {"certified_intersections": [certified]},
+    )
+    row["sources"].append({
+        "path": path, "sha256": sha256(index.read_bytes()).hexdigest(),
+    })
+    strength = f"{DEC8}/frames/laodeng.png"
+    row["sources"].append({"path": strength, "sha256": sha256(
+        (tmp_path / strength).read_bytes(),
+    ).hexdigest()})
+    row["report_date"] = DEC8
+    for fact in row["facts"].values():
+        native_field = fact["source"].rsplit("#", 1)[-1]
+        fact["source"] = f"{path}#$.certified_intersections[0]#{native_field}"
+    now = datetime.fromisoformat(f"{DEC8}T08:32:00+08:00")
+    if corrupt_signal_frame:
+        (tmp_path / strength).write_bytes(b"tampered shared signal frame")
+        with pytest.raises(ValueError, match="daily observation evidence unverified"):
+            dec8_preflight_plan(tmp_path, bundle, now)
+    else:
+        (tmp_path / strength).write_bytes(b"tampered strength")
+        plan = dec8_preflight_plan(tmp_path, bundle, now)
+        assert [line["code"] for line in plan["lines"]] == ["SH.600887"]
+        assert plan["skipped"] == [
+            {"code": "000651.SZ", "reason": "observation_unverified"},
+        ]
+
+
 def test_dec8_mixed_bridge_skips_option_and_numbers_stock_lines(tmp_path):
     projection, selection, info = dec8_bridge(tmp_path, [
         ("股指期权", 87, None, [
@@ -5370,15 +5549,30 @@ def test_dec8_zero_candidate_coverage_ignores_unrelated_null_target(tmp_path):
     )
 
 
-def test_dec8_composite_coverage_cannot_inherit_unverified_parent_date(tmp_path):
+@pytest.mark.parametrize(("board_proved", "explicit_unknown", "expected"), [
+    (False, False, "daily_target_coverage_unverified"),
+    (True, False, None),
+    (True, True, "daily_target_coverage_unverified"),
+])
+def test_dec8_composite_coverage_inherits_only_verified_parent_date(
+    tmp_path, board_proved, explicit_unknown, expected,
+):
     report, _, _ = dec8_bridge(tmp_path, [("股指期权", 87, None, [])])
-    parent = report["collection"]["parent_board"]
+    collection = report["collection"]
+    parent = collection["parent_board"]
     parent["data_date"] = DEC7
     [row] = parent["groups"]
-    del row["row_date"]
-    assert paper_facts.bridge_coverage_gap(report, []) == (
-        "daily_target_coverage_unverified"
-    )
+    if explicit_unknown:
+        row["row_date"] = None
+    else:
+        del row["row_date"]
+    if board_proved:
+        report["board_date"] = collection["targets"]["BOARD"] = DEC7
+        collection["target_evidence"]["BOARD"] = {
+            "state": "verified", "source": "fixture verified BOARD date",
+            "kind": "continuous", "report_date": DEC8, "basis_date": DEC7,
+        }
+    assert paper_facts.bridge_coverage_gap(report, []) == expected
 
 
 def frozen_bridge(

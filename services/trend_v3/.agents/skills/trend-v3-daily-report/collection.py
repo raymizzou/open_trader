@@ -2374,7 +2374,11 @@ def component_observations(report):
         and (*key[:2], row["class_page_version"], row["class_page_source"])
         not in withdrawals
     ]
-    return {"schema": "private-visual-observations/v1", "records": verified}
+    return {
+        "schema": "private-visual-observations/v1",
+        "board_version": edition,
+        "records": verified,
+    }
 
 
 def member_day(payload, member):

@@ -118,6 +118,13 @@ def verify_member_page_strength(report, selection, row, root):
         record = location_value(
             document, location if location.startswith("$") else "$." + location,
         )
+        cutoff = instant(selection["cutoff"])
+        if cutoff is None:
+            return False
+        envelope_times(document, cutoff)
+        observation_times(document, ("received_at",), cutoff)
+        observation_times(record, OBSERVATION_CLOCKS, cutoff)
+        observation_times(proof, OBSERVATION_CLOCKS, cutoff)
         market = record.get("market")
         row_market = row["market"]
         owner, target_day = identity(row["identity"]), day(row["target_day"])
@@ -134,7 +141,10 @@ def verify_member_page_strength(report, selection, row, root):
             == product_for(row["instrument_type"], row_market)
             and target_day is not None and day(record.get("data_date")) == target_day
             and (not text(report.get("board_version"))
-                 or record.get("class_page_version") == report["board_version"])
+                 or record.get("board_version", document.get("board_version"))
+                 == report["board_version"])
+            and text(proof.get("class_page_version"))
+            and record.get("class_page_version") == proof["class_page_version"]
             and decimal(record.get("class_page_strength"))
             == decimal(proof["class_page_strength"])
         ):
@@ -899,7 +909,7 @@ def bridge_coverage_gap(report, observations):
         expected_day = (
             target(collection, market, report_day) if text(market) else common_day
         )
-        actual_day = day(row.get("row_date", common_day))
+        actual_day = day(row["row_date"]) if "row_date" in row else common_day
         if market is None and expected_day is None:
             # A composite parent has no single exchange. Non-threshold parents
             # do not contribute to coverage of the candidate classes.
@@ -973,6 +983,9 @@ def bridge_coverage_gap(report, observations):
 
 
 OBSERVATION_CLOCKS = ("observed_at", "received_at")
+CERTIFIED_FRAME_FIELDS = (
+    "detail_source", "class_page_source", "signal_row_source", "exact_search_source",
+)
 
 
 def observation_times(holder, keys, cutoff, *, start=None):
@@ -1016,14 +1029,33 @@ def member_strength_only_paths(row, report_date):
         if isinstance(fact, dict) and text(fact.get("source"))
     }
     frame_source = proof.get("class_page_source")
-    if text(frame_source) and not any(
-        source.split("#", 1)[-1].removeprefix("$.").startswith(
-            "certified_intersections[",
-        )
-        for source in raw_sources
-    ):
+    if text(frame_source):
         paths.add(Path(report_date) / frame_source.split("#", 1)[0])
     return paths - {Path(source.split("#", 1)[0]) for source in raw_sources}
+
+
+def certified_signal_frames(row, row_sources, originals, documents):
+    """Read the signal frame references from the authenticated JSON sources."""
+    frames = set()
+    for fact in (row.get("facts") or {}).values():
+        source = fact.get("source") if isinstance(fact, dict) else None
+        if not text(source):
+            continue
+        file, _, locator = source.partition("#")
+        location = locator.split("#", 1)[0].removeprefix("$.")
+        if not location.startswith("certified_intersections["):
+            continue
+        path = Path(file)
+        if path not in row_sources:
+            raise ValueError("own observation source is unavailable")
+        if path not in documents:
+            documents[path] = strict_json(originals[path])
+        record = location_value(documents[path], "$." + location)
+        frames.update(
+            Path(row["report_date"]) / record[key].split("#", 1)[0]
+            for key in CERTIFIED_FRAME_FIELDS
+        )
+    return frames
 
 
 def retained_bridge(report, selection, info, root, *, for_paper=False):
@@ -1043,9 +1075,18 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
         for row in rows:
             row_sources = {}
             strength_only = member_strength_only_paths(row, report["date"])
-            for source in row["sources"]:
+            sources = sorted(
+                row["sources"],
+                key=lambda item: Path(item["path"]).parts[1:2] == ("frames",),
+            )
+            for source in sources:
                 path = Path(source["path"])
-                if path in strength_only:
+                if path in strength_only and (
+                    path.parts[1:2] != ("frames",)
+                    or path not in certified_signal_frames(
+                        row, row_sources, originals, documents,
+                    )
+                ):
                     continue
                 if (
                     path.is_absolute()
@@ -1129,12 +1170,7 @@ def read_observation_source(
             or record.get("removed") is True
         ):
             raise ValueError("the visual intersection is outside the report scope")
-        for kind in (
-            "detail_source",
-            "class_page_source",
-            "signal_row_source",
-            "exact_search_source",
-        ):
+        for kind in CERTIFIED_FRAME_FIELDS:
             frame = Path(record[kind].split("#", 1)[0])
             if (
                 frame.parts[:1] != ("frames",)

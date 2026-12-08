@@ -187,6 +187,13 @@ def threshold_strength(strength):
     )
 
 
+def completed_matches(state, name, key, row_date):
+    return (
+        state.get("completed", {}).get(name) == key
+        and state.get("completed_dates", {}).get(name) in (None, row_date)
+    )
+
+
 def drilldown_candidate(
     state, row, updated, key, row_date, *, applicable, update, changed_on_page=False,
     series_progress=None,
@@ -205,7 +212,8 @@ def drilldown_candidate(
             version is None or version != previous_class
             or changed_on_page or series_progress
         )
-        and completed != key and (version is not None or completed is None)
+        and not completed_matches(state, row["name"], key, row_date)
+        and (version is not None or completed is None or changed_on_page)
         and row_date and row_date <= updated.date().isoformat()
     ):
         candidate = {"version": key, "row_date": row_date}
@@ -230,7 +238,8 @@ def confirmed_ineligible_candidate(
     strength = strength_value(row.get("strength"))
     update = update_status(row.get("indicator"), updated.date() == observed.date())
     return (
-        completed == key or (version is None and completed is not None)
+        completed_matches(state, name, key, valid_date(row.get("row_date")))
+        or (version is None and completed is not None and not changed_on_page)
         or (version is not None and version == previous_class and not changed_on_page)
         or (
             update not in ("stale", "updating") and strength is not None
@@ -427,7 +436,7 @@ def board_observation(state, args, board, observed):
             # any member read for the current version.
             state.update(
                 page_timestamp=previous, advanced=False, class_versions=old_versions,
-                prior_classes={}, completed={},
+                prior_classes={}, completed={}, completed_dates={},
             )
             scope["pending_candidates"] = {}
             scope["complete_roster"] = {
@@ -437,7 +446,8 @@ def board_observation(state, args, board, observed):
     if current != previous:
         state.update(
             page_timestamp=current, advanced=previous is not None,
-            prior_classes=old_versions, class_versions={}, completed={},
+            prior_classes=old_versions, class_versions={},
+            completed={}, completed_dates={},
         )
         scope["pending_candidates"] = {}
     rows_by_name = {row["name"]: row for row in rows}
@@ -495,6 +505,13 @@ def board_observation(state, args, board, observed):
         # An opaque class version and the page clock belong to distinct domains.
         key = class_version_key(row, current)
         version = key[1] if key[0] == "class" else None
+        progress = pending_series.get(name)
+        if progress and (
+            key != progress["version"] or row_date != progress["row_date"]
+        ):
+            # Keep the proven manifest pending until this row's scope is readable.
+            # A fallback-page candidate could otherwise replace it with a new scan.
+            continue
         applicable = applicable_class(board, row, args.day, observed)
         if (
             version is not None and row.get("indicator") != "flashing_yellow"
@@ -503,12 +520,13 @@ def board_observation(state, args, board, observed):
             state["class_versions"][name] = version
         if candidate := drilldown_candidate(
             state, row, updated, key, row_date, applicable=applicable, update=update,
-            changed_on_page=name in changed, series_progress=pending_series.get(name),
+            changed_on_page=name in changed, series_progress=progress,
         ):
             candidates[name] = candidate
     pending = {
         name: item for name, item in scope["pending_candidates"].items()
-        if name not in candidates and state["completed"].get(name) != item["version"]
+        if name not in candidates
+        and not completed_matches(state, name, item["version"], item["row_date"])
         and not confirmed_ineligible_candidate(
             state, board, rows_by_name.get(name), current, updated, observed, args.day,
             changed_on_page=name in changed,
@@ -652,14 +670,24 @@ def verified_members(
     return facts, stale_facts, complete
 
 
-def required_option_series(facts):
-    return [
-        fact.get("name", instrument_id)
-        for (_, kind, instrument_id), fact in facts.items()
-        if not fact["removed"]
-        and (kind == "option_series" or fact.get("requires_series_drilldown") is True)
-        and {"温转热", "凉转寒"}.intersection(fact["signals"])
-    ]
+def required_option_series_identities(facts):
+    identities = {}
+    for identity, fact in facts.items():
+        _, kind, instrument_id = identity
+        if (
+            fact["removed"]
+            or (
+                kind != "option_series"
+                and fact.get("requires_series_drilldown") is not True
+            )
+            or not {"温转热", "凉转寒"}.intersection(fact["signals"])
+        ):
+            continue
+        name = fact.get("name", instrument_id)
+        if name in identities:
+            return None
+        identities[name] = list(identity)
+    return identities
 
 
 def unfinished_series(progress):
@@ -793,9 +821,14 @@ def members_observation(state, args, payload, observed):
     if page == SERIES_COMPONENTS:
         if (
             series not in pending
+            or series not in parent_scan.get("identities", {})
             or observed < instant(parent_scan["observed_at"])
         ):
             return {"status": "unverified", "complete": False}
+    elif parent_scan and observed < instant(
+        parent_scan.get("latest_observed_at", parent_scan["observed_at"]),
+    ):
+        return {"status": "unverified", "complete": False}
     facts, stale_facts, scan_complete = verified_members(
         payload, candidate["row_date"], observed.date().isoformat(),
         page=SERIES_COMPONENTS if page == SERIES_COMPONENTS else CLASS_COMPONENTS,
@@ -809,21 +842,23 @@ def members_observation(state, args, payload, observed):
         series_progress[name] = parent_scan
         changes = []
     else:
-        required = required_option_series(facts) if scan_complete else []
-        if len(required) != len(set(required)):
+        identities = required_option_series_identities(facts) if scan_complete else None
+        if identities is None:
             scan_complete = False
         if scan_complete:
-            if required:
+            if identities:
                 # An identical manifest continues the verified series scan.
                 # A changed roster supersedes that manifest's completion proof.
-                if set(required) != set(parent_scan.get("required", [])):
+                if identities != parent_scan.get("identities"):
                     parent_scan = {
                         "version": candidate["version"],
                         "row_date": candidate["row_date"],
-                        "required": required, "completed": [],
+                        "required": list(identities), "identities": identities,
+                        "completed": [],
                         "observed_at": observed.isoformat(),
                         "page_timestamp": active["page_timestamp"],
                     }
+                parent_scan["latest_observed_at"] = observed.isoformat()
                 pending = unfinished_series(parent_scan)
                 candidate["series"] = series_progress[name] = parent_scan
             else:
@@ -839,6 +874,7 @@ def members_observation(state, args, payload, observed):
     complete = scan_complete and not pending
     if complete:
         state["completed"][name] = candidate["version"]
+        state.setdefault("completed_dates", {})[name] = candidate["row_date"]
         del active["candidates"][name]
         scope["pending_candidates"].pop(name, None)
         series_progress.pop(name, None)
@@ -1075,6 +1111,7 @@ def archive_visual(args, payload, result, observed, candidate, launched_at):
             record.update(select_fields(payload, ("series", "expiry_groups")))
             record["manifest_page_timestamp"] = progress["page_timestamp"]
             record["manifest_observed_at"] = progress["observed_at"]
+            record["series_identity"] = progress["identities"][payload["series"]]
             record["expiry_group_schema"] = 1
         elif (
             status == "series_pending"
@@ -1160,6 +1197,15 @@ def eligible_observations(records, launched, end, cutoff, *, member_page=None):
                     or ("manifest_observed_at" in record and parent_at is None)
                 ):
                     raise ValueError("invalid visual series manifest association")
+            if "series_identity" in record:
+                series_identity = record["series_identity"]
+                if not (
+                    member_page == SERIES_COMPONENTS
+                    and isinstance(series_identity, list)
+                    and len(series_identity) == len(IDENTITY)
+                    and all(board_text(part) for part in series_identity)
+                ):
+                    raise ValueError("invalid visual option series identity")
             legacy_series = (
                 member_page == SERIES_COMPONENTS
                 and record.get("expiry_group_schema") != 1
@@ -1173,6 +1219,10 @@ def eligible_observations(records, launched, end, cutoff, *, member_page=None):
             if (
                 len(facts) + len(stale) != len(members)
                 or record["complete"] and not complete
+                or (
+                    member_page == CLASS_COMPONENTS and record["complete"]
+                    and required_option_series_identities(facts) is None
+                )
             ):
                 raise ValueError("invalid visual member rows or completeness proof")
             if cutoff is not None and at <= cutoff:
@@ -1330,13 +1380,13 @@ def project_visual_classes(scans, board, series_scans):
             "source", "members", "stale_members",
         )) | {"first_observed_at": candidates[0]["observed_at"]}
         if scan["complete"]:
-            series = scan_option_series(scan)
+            series = scan_option_series_identities(scan)
             manifest_at, manifest_page = scan["observed_at"], scan["page_timestamp"]
             if "manifest_observed_at" in scan and any(
                 earlier["complete"]
                 and earlier["observed_at"] == scan["manifest_observed_at"]
                 and earlier["page_timestamp"] == scan["manifest_page_timestamp"]
-                and set(scan_option_series(earlier)) == set(series)
+                and scan_option_series_identities(earlier) == series
                 for earlier in candidates
                 if instant(earlier["observed_at"]) < instant(scan["observed_at"])
             ):
@@ -1344,7 +1394,10 @@ def project_visual_classes(scans, board, series_scans):
                 manifest_page = scan["manifest_page_timestamp"]
             matched = {
                 record["series"] for record in series_scans
-                if record["complete"] and all(
+                if record["complete"] and record["series"] in series
+                and record.get("series_identity", series[record["series"]])
+                == series[record["series"]]
+                and all(
                     record[field] == scan[field]
                     for field in ("group", "version", "row_date")
                 )
@@ -1383,10 +1436,10 @@ def project_visual_classes(scans, board, series_scans):
     return classes, historical
 
 
-def scan_option_series(scan):
-    return required_option_series({
+def scan_option_series_identities(scan):
+    return required_option_series_identities({
         tuple(row[field] for field in IDENTITY): row for row in scan["members"]
-    })
+    }) or {}
 
 
 def matches_board_head(rows, baseline_rows, current):
@@ -1481,7 +1534,6 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         return "board_head_changed"
 
     active = state.get("active", {})
-    completed = state.get("completed", {})
     classes, _ = project_visual_classes(member_scans, projected, series_scans)
     if (
         (
@@ -1489,7 +1541,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             and active.get("page_timestamp") == current and active.get("candidates")
         )
         or any(
-            item["version"] != completed.get(name)
+            not completed_matches(state, name, item["version"], item["row_date"])
             for name, item in scope["pending_candidates"].items()
         )
         or scope.get("pending_series")
