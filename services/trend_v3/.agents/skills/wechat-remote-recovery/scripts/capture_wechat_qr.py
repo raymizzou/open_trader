@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import errno
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -20,6 +22,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 WECHAT_APP = "/Applications/WeChat.app"
+WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 WECHAT_EXECUTABLE = "/Applications/WeChat.app/Contents/MacOS/WeChat"
 PS_CMD = ("/bin/ps", "-eo", "pid=,ppid=,comm=,args=")
 FRAMEWORKS = Path("/System/Library/Frameworks")
@@ -37,6 +40,8 @@ CG_WINDOW_LIST_OPTIONS = (
 DESKTOP_LOGIN_HOSTS = {"login.weixin.qq.com", "login.wechat.com"}
 DESKTOP_LOGIN_PATH_RE = re.compile(r"/(?:l|q)/[A-Za-z0-9_=-]{6,}")
 WEIXIN_SHORT_PATH_RE = re.compile(r"/x/[A-Za-z0-9_=-]{6,}")
+VISION_TIMEOUT_SECONDS = 30.0
+MAX_FRAME_ANALYSIS_AGE = 5.0
 SECURITY_CHALLENGE_MARKERS = (
     "滑块",
     "安全验证",
@@ -56,7 +61,6 @@ ROUTINE_LOGIN_MARKERS = (
     "请重新登录",
     "仅传输文件",
     "扫码登录",
-    "进入微信",
     "重新登录",
 )
 
@@ -89,6 +93,43 @@ if let text = String(data: data, encoding: .utf8) {
     print(text)
 }
 """
+
+TERMINATE_WECHAT_SWIFT = """import AppKit
+import Foundation
+
+guard CommandLine.arguments.count > 2 else {
+    exit(2)
+}
+let mode = CommandLine.arguments[1]
+guard mode == "graceful" || mode == "force" else {
+    exit(2)
+}
+for pidStr in CommandLine.arguments.dropFirst(2) {
+    guard let pid = Int32(pidStr), pid > 0,
+          let app = NSRunningApplication(processIdentifier: pid) else {
+        continue
+    }
+    guard app.bundleIdentifier == "com.tencent.xinWeChat",
+          app.bundleURL?.standardizedFileURL.path == "/Applications/WeChat.app",
+          app.executableURL?.standardizedFileURL.path
+              == "/Applications/WeChat.app/Contents/MacOS/WeChat" else {
+        continue
+    }
+    if mode == "force" {
+        _ = app.forceTerminate()
+    } else {
+        _ = app.terminate()
+    }
+}
+"""
+
+
+class CaptureFrameUnavailable(OSError):
+    """Raised when screencapture completes without a readable regular image frame."""
+
+
+class _ProbeRetryDeadlineExceeded(Exception):
+    """Raised when process probe retries reach the caller login deadline."""
 
 
 @dataclass(frozen=True)
@@ -180,7 +221,9 @@ def wechat_processes(
         parents[pid] = parent
         command = fields[2]
         if native_macos:
-            if command != "WeChat" and not WECHAT_EXECUTABLE.startswith(command):
+            if command != "WeChat" and not (
+                len(command) >= 15 and WECHAT_EXECUTABLE.startswith(command)
+            ):
                 continue
             try:
                 resolved = _macos_executable(pid)
@@ -205,6 +248,39 @@ def wechat_processes(
                 family.add(child)
                 pending.append(child)
     return roots, family
+
+
+def _probe_wechat_processes(
+    run_ps: Callable[..., subprocess.CompletedProcess],
+    *,
+    native_macos: bool,
+    sleeper: Callable[[float], None],
+    max_attempts: int = 3,
+    retry_delay: float = 0.5,
+    monotonic: Callable[[], float] | None = None,
+    deadline: float | None = None,
+) -> tuple[set[int], set[int]]:
+    attempts = max(1, max_attempts)
+    for attempt in range(attempts):
+        try:
+            return wechat_processes(run_ps, native_macos=native_macos)
+        except OSError:
+            if attempt + 1 >= attempts:
+                raise
+            if deadline is not None and monotonic is not None:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise _ProbeRetryDeadlineExceeded(
+                        "process probe retry deadline exceeded"
+                    )
+                sleeper(min(retry_delay, remaining))
+                if monotonic() >= deadline:
+                    raise _ProbeRetryDeadlineExceeded(
+                        "process probe retry deadline exceeded"
+                    )
+            else:
+                sleeper(retry_delay)
+    raise AssertionError("unreachable")
 
 
 def macos_windows() -> list[dict]:
@@ -419,18 +495,22 @@ def _default_capture_window(window_id: int, output_path: Path) -> None:
         capture_output=True,
         timeout=10.0,
     )
+    try:
+        st = os.lstat(output_path)
+    except FileNotFoundError as error:
+        raise CaptureFrameUnavailable("screencapture produced no frame") from error
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError("capture target became a symlink")
+    if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+        raise CaptureFrameUnavailable("screencapture produced empty frame")
 
 
-def _default_analyze_image(image_path: Path) -> tuple[list[str], list[str]]:
-    proc = subprocess.run(
-        ["/usr/bin/swift", "-", str(image_path)],
-        input=VISION_QR_SWIFT,
-        text=True,
-        capture_output=True,
-        check=True,
-        timeout=15.0,
-    )
-    parsed = json.loads(proc.stdout or "{}")
+def _parse_vision_output(
+    stdout: str | bytes | None,
+) -> tuple[list[str], list[str]]:
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8", errors="replace")
+    parsed = json.loads(stdout or "{}")
     if isinstance(parsed, dict):
         qr = [p for p in parsed.get("qr", []) if isinstance(p, str)]
         text = [t for t in parsed.get("text", []) if isinstance(t, str)]
@@ -438,6 +518,118 @@ def _default_analyze_image(image_path: Path) -> tuple[list[str], list[str]]:
     if isinstance(parsed, list):
         return [p for p in parsed if isinstance(p, str)], []
     return [], []
+
+
+def _default_analyze_image(
+    image_path: Path, timeout: float = VISION_TIMEOUT_SECONDS
+) -> tuple[list[str], list[str]]:
+    proc = subprocess.run(
+        ["/usr/bin/swift", "-", str(image_path)],
+        input=VISION_QR_SWIFT,
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=timeout,
+    )
+    return _parse_vision_output(proc.stdout)
+
+
+_MINIMAL_WARMUP_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xff\xff?"
+    b"\x00\x05\xfe\x02\xfe\r\xefF\xb8\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+class _VisionAnalyzer:
+    """Precompile VISION_QR_SWIFT once per capture_qr invocation."""
+
+    def __init__(
+        self,
+        compiler_runner: Callable[..., subprocess.CompletedProcess] | None = None,
+        exec_runner: Callable[..., subprocess.CompletedProcess] | None = None,
+        timeout: float = VISION_TIMEOUT_SECONDS,
+    ) -> None:
+        self._compiler_runner = compiler_runner or subprocess.run
+        self._exec_runner = exec_runner or subprocess.run
+        self._timeout = timeout
+        self._temp_dir: Path | None = None
+        self._binary: Path | None = None
+
+    def __enter__(self) -> _VisionAnalyzer:
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        temp_dir = Path(tempfile.mkdtemp(prefix="wechat-vision-", dir=temp_root))
+        try:
+            os.chmod(temp_dir, 0o700)
+            self._temp_dir = temp_dir
+            src_path = temp_dir / "vision_qr.swift"
+            bin_path = temp_dir / "vision_qr"
+            fd = os.open(src_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, VISION_QR_SWIFT.encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.chmod(src_path, 0o600)
+            try:
+                self._compiler_runner(
+                    ["/usr/bin/swiftc", "-O", "-o", str(bin_path), str(src_path)],
+                    capture_output=True,
+                    check=True,
+                    timeout=self._timeout,
+                )
+            except (OSError, subprocess.SubprocessError):
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                self._temp_dir = None
+                self._binary = None
+            else:
+                self._binary = bin_path
+        except BaseException:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            self._temp_dir = None
+            self._binary = None
+            raise
+        return self
+
+    def analyze(self, image_path: Path) -> tuple[list[str], list[str]]:
+        if self._binary is None:
+            return _default_analyze_image(image_path, timeout=self._timeout)
+        proc = self._exec_runner(
+            [str(self._binary), str(image_path)],
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=self._timeout,
+        )
+        return _parse_vision_output(proc.stdout)
+
+    def warmup(self) -> None:
+        if self._temp_dir is not None:
+            warmup_path = self._temp_dir / "warmup.png"
+            warmup_path.unlink(missing_ok=True)
+            fd = os.open(warmup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        else:
+            fd, name = tempfile.mkstemp(
+                prefix="wechat-vision-warmup-",
+                suffix=".png",
+                dir=Path(tempfile.gettempdir()).resolve(),
+            )
+            warmup_path = Path(name)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, _MINIMAL_WARMUP_PNG)
+            finally:
+                os.close(fd)
+            os.chmod(warmup_path, 0o600)
+            self.analyze(warmup_path)
+        finally:
+            warmup_path.unlink(missing_ok=True)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._temp_dir is not None:
+            shutil.rmtree(self._temp_dir, ignore_errors=True)
+            self._temp_dir = None
+        self._binary = None
 
 
 def _has_security_challenge(lines: list[str]) -> bool:
@@ -450,54 +642,184 @@ def _has_routine_login_text(lines: list[str]) -> bool:
     return any(marker.casefold() in folded for marker in ROUTINE_LOGIN_MARKERS)
 
 
+def _is_quick_relogin_screen(lines: list[str]) -> bool:
+    folded = "\n".join(lines).casefold()
+    return (
+        "进入微信" in folded
+        and ("切换账号" in folded or "switch account" in folded)
+        and "为了你的账号安全" not in folded
+        and "请重新登录" not in folded
+        and "扫码登录" not in folded
+    )
+
+
+def _default_terminate_wechat_app(mode: str, pids: set[int]) -> None:
+    if mode not in {"graceful", "force"}:
+        raise ValueError(f"Unsupported terminate mode: {mode!r}")
+    if not pids:
+        return
+    subprocess.run(
+        ["/usr/bin/swift", "-", mode, *(str(pid) for pid in sorted(pids))],
+        input=TERMINATE_WECHAT_SWIFT,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=VISION_TIMEOUT_SECONDS,
+    )
+
+
+def _verify_official_wechat_pid(pid: int) -> bool:
+    resolved = _macos_executable(pid)
+    if resolved is None:
+        raise ProcessLookupError(pid)
+    return resolved == WECHAT_EXECUTABLE
+
+
+def _filter_verified_pids(
+    pids: set[int],
+    verify_pid_fn: Callable[[int], bool] | None,
+    kill_fn: Callable[[int, int], None],
+) -> set[int]:
+    if verify_pid_fn is None:
+        return set(pids)
+    verified: set[int] = set()
+    for pid in sorted(pids):
+        try:
+            ok = verify_pid_fn(pid)
+        except ProcessLookupError:
+            continue
+        if not ok:
+            try:
+                kill_fn(pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass
+            raise OSError("WeChat process identity changed before restart")
+        verified.add(pid)
+    return verified
+
+
+def _wait_pids_exit(
+    pids: set[int],
+    deadline: float,
+    kill_fn: Callable[[int, int], None],
+    monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> set[int]:
+    remaining = set(pids)
+    while remaining:
+        alive: set[int] = set()
+        for pid in sorted(remaining):
+            try:
+                kill_fn(pid, 0)
+                alive.add(pid)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                alive.add(pid)
+        remaining = alive
+        if not remaining:
+            break
+        now = monotonic()
+        if now >= deadline:
+            break
+        sleep(min(0.2, deadline - now))
+    return remaining
+
+
 def _default_restart_wechat(
     pids: set[int],
     *,
     monotonic: Callable[[], float],
     sleep: Callable[[float], None],
     grace: float = 3.0,
+    term_grace: float = 2.0,
+    force_grace: float = 2.0,
+    terminate_runner: Callable[[str, set[int]], None] | None = None,
+    kill_fn: Callable[[int, int], None] | None = None,
+    open_runner: Callable[[], None] | None = None,
+    verify_pid_fn: Callable[[int], bool] | None = None,
 ) -> None:
-    for pid in sorted(pids):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    deadline = monotonic() + grace
-    while pids and monotonic() < deadline:
-        alive = False
-        for pid in pids:
-            try:
-                os.kill(pid, 0)
-                alive = True
-            except ProcessLookupError:
-                pass
-        if not alive:
-            break
-        sleep(0.2)
-    subprocess.run(
-        ["/usr/bin/open", "-a", WECHAT_APP],
-        check=True,
-        capture_output=True,
-        timeout=10.0,
+    kill = kill_fn or os.kill
+    use_appkit = terminate_runner is not None or sys.platform == "darwin"
+    terminate_app = terminate_runner or _default_terminate_wechat_app
+    if (
+        verify_pid_fn is None
+        and sys.platform == "darwin"
+        and kill_fn is None
+        and terminate_runner is None
+    ):
+        verify_pid_fn = _verify_official_wechat_pid
+    open_app = open_runner or (
+        lambda: subprocess.run(
+            ["/usr/bin/open", "-a", WECHAT_APP],
+            check=True,
+            capture_output=True,
+            timeout=10.0,
+        )
     )
+
+    remaining = set(pids)
+    if remaining and use_appkit:
+        remaining = _filter_verified_pids(remaining, verify_pid_fn, kill)
+        if remaining:
+            try:
+                terminate_app("graceful", remaining)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            remaining = _wait_pids_exit(
+                remaining, monotonic() + max(0.0, grace), kill, monotonic, sleep
+            )
+    if remaining:
+        remaining = _filter_verified_pids(remaining, verify_pid_fn, kill)
+        if remaining:
+            for pid in sorted(remaining):
+                try:
+                    kill(pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            remaining = _wait_pids_exit(
+                remaining, monotonic() + max(0.0, term_grace), kill, monotonic, sleep
+            )
+    if remaining and use_appkit:
+        remaining = _filter_verified_pids(remaining, verify_pid_fn, kill)
+        if remaining:
+            terminate_app("force", remaining)
+            remaining = _wait_pids_exit(
+                remaining, monotonic() + max(0.0, force_grace), kill, monotonic, sleep
+            )
+    if remaining:
+        raise OSError("WeChat did not exit before restart")
+    open_app()
 
 
 def is_valid_qr_payload(payload: str) -> bool:
     text = payload.strip()
-    if not text:
+    if not text or "?" in text or "#" in text or "@" in text:
         return False
-    parsed = urlsplit(text)
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return False
     if (
-        parsed.scheme != "https"
-        or parsed.username is not None
+        parsed.username is not None
         or parsed.password is not None
         or parsed.fragment
+        or parsed.query
+        or port is not None
+        or ":" in parsed.netloc
     ):
         return False
     if parsed.hostname in DESKTOP_LOGIN_HOSTS:
-        return bool(DESKTOP_LOGIN_PATH_RE.fullmatch(parsed.path))
+        return parsed.scheme == "https" and bool(
+            DESKTOP_LOGIN_PATH_RE.fullmatch(parsed.path)
+        )
     if parsed.hostname == "weixin.qq.com":
-        return bool(WEIXIN_SHORT_PATH_RE.fullmatch(parsed.path))
+        return parsed.scheme in {"http", "https"} and bool(
+            WEIXIN_SHORT_PATH_RE.fullmatch(parsed.path)
+        )
     return False
 
 
@@ -506,6 +828,37 @@ def _create_stage_file(parent: Path) -> Path:
     os.fchmod(fd, 0o600)
     os.close(fd)
     return Path(name)
+
+
+def _non_login_window_result(
+    kind: str,
+    classified_win: dict | None,
+    restarts: int,
+    target_path: Path,
+    owns_output: bool,
+) -> CaptureResult | None:
+    if kind == "security_challenge":
+        if owns_output:
+            target_path.unlink(missing_ok=True)
+        return CaptureResult(
+            status="security_challenge",
+            window_id=(
+                classified_win.get("window_number") if classified_win else None
+            ),
+            restarts=restarts,
+            reason="verification_dialog_ahead_of_login",
+        )
+    if kind == "main":
+        if owns_output:
+            target_path.unlink(missing_ok=True)
+        return CaptureResult(
+            status="already_logged_in",
+            window_id=(
+                classified_win.get("window_number") if classified_win else None
+            ),
+            restarts=restarts,
+        )
+    return None
 
 
 def capture_qr(
@@ -559,158 +912,308 @@ def capture_qr(
     use_native_ps = ps_runner is None and sys.platform == "darwin"
     run_ps = ps_runner or subprocess.run
 
-    def analyze_frame(image_path: Path) -> tuple[list[str], list[str]]:
-        if qr_decoder is None and screen_text_reader is None:
-            return _default_analyze_image(image_path)
-        if qr_decoder is None:
-            qr_list, _ = _default_analyze_image(image_path)
-        else:
-            qr_list = qr_decoder(image_path)
-        if screen_text_reader is None:
-            text_list: list[str] = []
-        else:
-            text_list = screen_text_reader(image_path)
-        return qr_list, text_list
+    with contextlib.ExitStack() as stack:
+        vision_analyzer: _VisionAnalyzer | None = None
+        vision_warmed_up = False
+        warmup_compensated = False
 
-    for restarts in range(max_restarts + 1):
-        try:
-            roots, family = wechat_processes(run_ps, native_macos=use_native_ps)
-        except Exception:
-            if owns_output:
-                target_path.unlink(missing_ok=True)
-            return CaptureResult(
-                status="probe_unavailable",
-                restarts=restarts,
-                reason="process_probe_failed",
+        def analyze_frame(image_path: Path) -> tuple[list[str], list[str]]:
+            analyze = (
+                vision_analyzer.analyze
+                if vision_analyzer is not None
+                else _default_analyze_image
             )
+            if qr_decoder is None and screen_text_reader is None:
+                return analyze(image_path)
+            if qr_decoder is None:
+                qr_list, _ = analyze(image_path)
+            else:
+                qr_list = qr_decoder(image_path)
+            if screen_text_reader is None:
+                text_list: list[str] = []
+            else:
+                text_list = screen_text_reader(image_path)
+            return qr_list, text_list
 
-        if not family and ps_runner is None:
-            subprocess.run(
-                ["/usr/bin/open", "-a", WECHAT_APP],
-                check=True,
-                capture_output=True,
-                timeout=10.0,
-            )
-
-        deadline = clock() + max(0.0, login_window_timeout)
-        current_routine_login = False
-        last_login_wid: int | None = None
-        last_non_ready_status = "qr_not_ready"
-        last_non_ready_reason = "login_window_not_found"
-        while True:
-            current_routine_login = False
-            if not family:
-                try:
-                    roots, family = wechat_processes(
-                        run_ps, native_macos=use_native_ps
-                    )
-                except Exception:
-                    family = set()
-            if family:
-                try:
-                    windows = get_windows()
-                except Exception:
-                    if owns_output:
-                        target_path.unlink(missing_ok=True)
-                    return CaptureResult(
-                        status="probe_unavailable",
-                        restarts=restarts,
-                        reason="window_probe_failed",
-                    )
-                kind, classified_win = _classify_frontmost_wechat_window(
-                    windows, family
+        for restarts in range(max_restarts + 1):
+            try:
+                roots, family = _probe_wechat_processes(
+                    run_ps, native_macos=use_native_ps, sleeper=sleeper
                 )
-                if kind == "security_challenge":
-                    if owns_output:
-                        target_path.unlink(missing_ok=True)
-                    return CaptureResult(
-                        status="security_challenge",
-                        window_id=(
-                            classified_win.get("window_number")
-                            if classified_win
-                            else None
-                        ),
-                        restarts=restarts,
-                        reason="verification_dialog_ahead_of_login",
-                    )
-                if kind == "main":
-                    if owns_output:
-                        target_path.unlink(missing_ok=True)
-                    return CaptureResult(
-                        status="already_logged_in",
-                        window_id=(
-                            classified_win.get("window_number")
-                            if classified_win
-                            else None
-                        ),
-                        restarts=restarts,
-                    )
-                if kind == "none" or classified_win is None:
-                    last_login_wid = None
-                    last_non_ready_status = "qr_not_ready"
-                    last_non_ready_reason = "login_window_not_found"
-                else:
-                    wid = int(classified_win["window_number"])
-                    stage_path = _create_stage_file(target_path.parent)
+            except Exception:
+                if owns_output:
+                    target_path.unlink(missing_ok=True)
+                return CaptureResult(
+                    status="probe_unavailable",
+                    restarts=restarts,
+                    reason="process_probe_failed",
+                )
+
+            if not family and ps_runner is None:
+                subprocess.run(
+                    ["/usr/bin/open", "-a", WECHAT_APP],
+                    check=True,
+                    capture_output=True,
+                    timeout=10.0,
+                )
+
+            deadline = clock() + max(0.0, login_window_timeout)
+            current_routine_login = False
+            last_login_wid: int | None = None
+            last_non_ready_status = "qr_not_ready"
+            last_non_ready_reason = "login_window_not_found"
+            while True:
+                current_routine_login = False
+                if not family:
                     try:
-                        capture(wid, stage_path)
-                        if stage_path.is_symlink():
-                            raise ValueError("capture target became a symlink")
-                        os.chmod(stage_path, 0o600)
-                        payloads, ocr_lines = analyze_frame(stage_path)
-                        if _has_security_challenge(ocr_lines):
-                            if owns_output:
-                                target_path.unlink(missing_ok=True)
-                            return CaptureResult(
-                                status="security_challenge",
-                                window_id=wid,
-                                restarts=restarts,
-                                reason="security_challenge_detected",
-                            )
-                        valid = [
-                            p.strip() for p in payloads if is_valid_qr_payload(p)
-                        ]
-                        if valid:
-                            os.chmod(stage_path, 0o600)
-                            os.replace(stage_path, target_path)
-                            qr_host = urlsplit(valid[0]).hostname
-                            return CaptureResult(
-                                status="qr_ready",
-                                output_path=str(target_path),
-                                window_id=wid,
-                                qr_verified=True,
-                                qr_host=qr_host,
-                                restarts=restarts,
-                            )
-                        if _has_routine_login_text(ocr_lines):
-                            current_routine_login = True
-                            last_login_wid = wid
-                            last_non_ready_status = "qr_not_ready"
-                            last_non_ready_reason = "qr_decode_failed"
-                        else:
-                            current_routine_login = False
-                            last_login_wid = None
-                            last_non_ready_status = "unknown_login_state"
-                            last_non_ready_reason = "unrecognized_login_screen"
-                    finally:
-                        stage_path.unlink(missing_ok=True)
-            now = clock()
-            if now >= deadline:
-                break
-            step = min(max(0.05, poll_interval), deadline - now)
-            sleeper(step)
+                        roots, family = wechat_processes(
+                            run_ps, native_macos=use_native_ps
+                        )
+                    except Exception:
+                        family = set()
+                if family:
+                    try:
+                        windows = get_windows()
+                    except Exception:
+                        if owns_output:
+                            target_path.unlink(missing_ok=True)
+                        return CaptureResult(
+                            status="probe_unavailable",
+                            restarts=restarts,
+                            reason="window_probe_failed",
+                        )
+                    kind, classified_win = _classify_frontmost_wechat_window(
+                        windows, family
+                    )
+                    early_result = _non_login_window_result(
+                        kind, classified_win, restarts, target_path, owns_output
+                    )
+                    if early_result is not None:
+                        return early_result
+                    if kind == "none" or classified_win is None:
+                        last_login_wid = None
+                        last_non_ready_status = "qr_not_ready"
+                        last_non_ready_reason = "login_window_not_found"
+                    else:
+                        run_capture = True
+                        if (
+                            qr_decoder is None
+                            and sys.platform == "darwin"
+                            and not vision_warmed_up
+                        ):
+                            t0 = clock()
+                            warmup_ok = False
+                            try:
+                                if vision_analyzer is None:
+                                    vision_analyzer = stack.enter_context(
+                                        _VisionAnalyzer()
+                                    )
+                                vision_analyzer.warmup()
+                                warmup_ok = True
+                            except (
+                                OSError,
+                                subprocess.SubprocessError,
+                                json.JSONDecodeError,
+                            ):
+                                current_routine_login = False
+                                last_login_wid = None
+                                last_non_ready_status = "unknown_login_state"
+                                last_non_ready_reason = "vision_analysis_failed"
+                            finally:
+                                if not warmup_compensated:
+                                    deadline += max(0.0, clock() - t0)
+                                    warmup_compensated = True
+                            if warmup_ok:
+                                vision_warmed_up = True
+                                continue
+                            run_capture = False
+                        if run_capture:
+                            wid = int(classified_win["window_number"])
+                            stage_path = _create_stage_file(target_path.parent)
+                            try:
+                                frame_available = True
+                                try:
+                                    capture(wid, stage_path)
+                                except (
+                                    CaptureFrameUnavailable,
+                                    subprocess.SubprocessError,
+                                    OSError,
+                                ):
+                                    frame_available = False
+                                if frame_available:
+                                    try:
+                                        stage_stat = os.lstat(stage_path)
+                                    except FileNotFoundError:
+                                        frame_available = False
+                                    else:
+                                        if stat.S_ISLNK(stage_stat.st_mode):
+                                            raise ValueError(
+                                                "capture target became a symlink"
+                                            )
+                                        if not stat.S_ISREG(stage_stat.st_mode):
+                                            raise ValueError(
+                                                "capture target is not a regular file"
+                                            )
+                                if not frame_available:
+                                    current_routine_login = False
+                                    last_login_wid = None
+                                    last_non_ready_status = "qr_not_ready"
+                                    last_non_ready_reason = "capture_frame_unavailable"
+                                else:
+                                    os.chmod(stage_path, 0o600)
+                                    analyze_t0 = clock()
+                                    try:
+                                        payloads, ocr_lines = analyze_frame(stage_path)
+                                    except (
+                                        subprocess.SubprocessError,
+                                        OSError,
+                                        json.JSONDecodeError,
+                                    ):
+                                        current_routine_login = False
+                                        last_login_wid = None
+                                        last_non_ready_status = "unknown_login_state"
+                                        last_non_ready_reason = "vision_analysis_failed"
+                                    else:
+                                        analyze_dt = clock() - analyze_t0
+                                        if _has_security_challenge(ocr_lines):
+                                            if owns_output:
+                                                target_path.unlink(missing_ok=True)
+                                            return CaptureResult(
+                                                status="security_challenge",
+                                                window_id=wid,
+                                                restarts=restarts,
+                                                reason="security_challenge_detected",
+                                            )
+                                        stale_frame = False
+                                        is_fallback = (
+                                            vision_analyzer is not None
+                                            and getattr(
+                                                vision_analyzer, "_binary", object()
+                                            )
+                                            is None
+                                        )
+                                        if is_fallback or analyze_dt >= 1.0:
+                                            try:
+                                                fresh_windows = get_windows()
+                                            except Exception:
+                                                if owns_output:
+                                                    target_path.unlink(missing_ok=True)
+                                                return CaptureResult(
+                                                    status="probe_unavailable",
+                                                    restarts=restarts,
+                                                    reason="window_probe_failed",
+                                                )
+                                            fresh_kind, fresh_win = (
+                                                _classify_frontmost_wechat_window(
+                                                    fresh_windows, family
+                                                )
+                                            )
+                                            fresh_early = _non_login_window_result(
+                                                fresh_kind,
+                                                fresh_win,
+                                                restarts,
+                                                target_path,
+                                                owns_output,
+                                            )
+                                            if fresh_early is not None:
+                                                return fresh_early
+                                            if (
+                                                fresh_kind != "login"
+                                                or fresh_win is None
+                                                or int(fresh_win["window_number"])
+                                                != wid
+                                            ):
+                                                stale_frame = True
+                                                current_routine_login = False
+                                                last_login_wid = None
+                                                last_non_ready_status = "qr_not_ready"
+                                                last_non_ready_reason = (
+                                                    "window_changed_during_analysis"
+                                                )
+                                        if (
+                                            not stale_frame
+                                            and analyze_dt > MAX_FRAME_ANALYSIS_AGE
+                                        ):
+                                            stale_frame = True
+                                            current_routine_login = False
+                                            last_login_wid = None
+                                            last_non_ready_status = "qr_not_ready"
+                                            last_non_ready_reason = (
+                                                "analysis_frame_stale"
+                                            )
+                                        if not stale_frame:
+                                            valid = [
+                                                p.strip()
+                                                for p in payloads
+                                                if is_valid_qr_payload(p)
+                                            ]
+                                            if valid:
+                                                os.chmod(stage_path, 0o600)
+                                                os.replace(stage_path, target_path)
+                                                qr_host = urlsplit(valid[0]).hostname
+                                                return CaptureResult(
+                                                    status="qr_ready",
+                                                    output_path=str(target_path),
+                                                    window_id=wid,
+                                                    qr_verified=True,
+                                                    qr_host=qr_host,
+                                                    restarts=restarts,
+                                                )
+                                            if _is_quick_relogin_screen(ocr_lines):
+                                                if owns_output:
+                                                    target_path.unlink(missing_ok=True)
+                                                return CaptureResult(
+                                                    status="quick_relogin_available",
+                                                    window_id=wid,
+                                                    restarts=restarts,
+                                                    reason=(
+                                                        "quick_relogin_prompt_detected"
+                                                    ),
+                                                )
+                                            if _has_routine_login_text(ocr_lines):
+                                                current_routine_login = True
+                                                last_login_wid = wid
+                                                last_non_ready_status = "qr_not_ready"
+                                                last_non_ready_reason = (
+                                                    "qr_decode_failed"
+                                                )
+                                            else:
+                                                current_routine_login = False
+                                                last_login_wid = None
+                                                last_non_ready_status = (
+                                                    "unknown_login_state"
+                                                )
+                                                last_non_ready_reason = (
+                                                    "unrecognized_login_screen"
+                                                )
+                            finally:
+                                stage_path.unlink(missing_ok=True)
+                now = clock()
+                if now >= deadline:
+                    break
+                step = min(max(0.05, poll_interval), deadline - now)
+                sleeper(step)
 
-        if not (current_routine_login and last_login_wid is not None):
-            if owns_output:
-                target_path.unlink(missing_ok=True)
-            return CaptureResult(
-                status=last_non_ready_status,
-                restarts=restarts,
-                reason=last_non_ready_reason,
-            )
+            if not (current_routine_login and last_login_wid is not None):
+                if owns_output:
+                    target_path.unlink(missing_ok=True)
+                return CaptureResult(
+                    status=last_non_ready_status,
+                    restarts=restarts,
+                    reason=last_non_ready_reason,
+                )
 
-        if restarts < max_restarts:
-            restarter(roots or family)
+            if restarts < max_restarts:
+                try:
+                    restarter(roots or family)
+                except (OSError, subprocess.SubprocessError):
+                    if owns_output:
+                        target_path.unlink(missing_ok=True)
+                    return CaptureResult(
+                        status="restart_failed",
+                        restarts=restarts,
+                        reason="wechat_restart_failed",
+                    )
 
     if owns_output:
         target_path.unlink(missing_ok=True)
@@ -755,7 +1258,19 @@ def wait_for_login(
         pids: set[int] | None = None
         if use_ps:
             try:
-                _, pids = wechat_processes(run_ps, native_macos=use_native_ps)
+                _, pids = _probe_wechat_processes(
+                    run_ps,
+                    native_macos=use_native_ps,
+                    sleeper=sleeper,
+                    monotonic=clock,
+                    deadline=deadline,
+                )
+            except _ProbeRetryDeadlineExceeded:
+                return LoginWaitResult(
+                    status="timeout",
+                    elapsed=max(0.0, clock() - start),
+                    reason="login_timeout",
+                )
             except Exception:
                 return LoginWaitResult(
                     status="probe_unavailable",
@@ -784,13 +1299,20 @@ def wait_for_login(
                     reason="verification_dialog_detected",
                 )
             if kind == "main" and classified_win is not None:
+                now = clock()
+                if now > deadline:
+                    return LoginWaitResult(
+                        status="timeout",
+                        elapsed=max(0.0, now - start),
+                        reason="login_timeout",
+                    )
                 width, height = _window_size(classified_win)
                 return LoginWaitResult(
                     status="logged_in",
                     window_id=classified_win.get("window_number"),
                     width=width,
                     height=height,
-                    elapsed=max(0.0, clock() - start),
+                    elapsed=max(0.0, now - start),
                 )
         now = clock()
         if now >= deadline:
