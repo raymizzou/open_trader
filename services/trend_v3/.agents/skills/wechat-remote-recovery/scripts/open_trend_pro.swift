@@ -372,9 +372,8 @@ func isOfficialWeChatFrontmost() -> Bool {
     return exe == officialExecutable
 }
 
-func openOfficialWeChatBundle(timeoutSeconds: TimeInterval = 2.0) {
-    let clampedTimeout = max(0.0, timeoutSeconds)
-    guard clampedTimeout > 0.0 else {
+func openOfficialWeChatBundle(deadlineUptime: TimeInterval) {
+    guard deadlineUptime - ProcessInfo.processInfo.systemUptime > 0.0 else {
         return
     }
     let proc = Process()
@@ -387,9 +386,8 @@ func openOfficialWeChatBundle(timeoutSeconds: TimeInterval = 2.0) {
     } catch {
         return
     }
-    let deadline = Date().addingTimeInterval(clampedTimeout)
     while proc.isRunning {
-        let remaining = deadline.timeIntervalSinceNow
+        let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
         if remaining <= 0.0 {
             break
         }
@@ -430,10 +428,9 @@ func activateOfficialWeChatWithHooks(
         }
         if !fallbackRan && current >= fallbackAt {
             fallbackRan = true
-            let remaining = max(0.0, deadline - current)
-            let fallbackBudget = min(max(0.0, maxFallbackTimeoutSeconds), remaining)
-            if fallbackBudget > 0.0 {
-                openFallback(fallbackBudget)
+            let fallbackDeadline = min(deadline, current + max(0.0, maxFallbackTimeoutSeconds))
+            if fallbackDeadline > current {
+                openFallback(fallbackDeadline)
                 if isFrontmost() {
                     return true
                 }
@@ -455,8 +452,10 @@ func activateOfficialWeChat(timeoutSeconds: Double = 4.0) -> Bool {
     return activateOfficialWeChatWithHooks(
         isFrontmost: isOfficialWeChatFrontmost,
         activateCooperative: { _ = official.activate(options: []) },
-        openFallback: { budget in openOfficialWeChatBundle(timeoutSeconds: budget) },
-        now: { Date().timeIntervalSinceReferenceDate },
+        openFallback: { deadlineUptime in
+            openOfficialWeChatBundle(deadlineUptime: deadlineUptime)
+        },
+        now: { ProcessInfo.processInfo.systemUptime },
         sleepStep: { step in usleep(useconds_t(max(1.0, step * 1_000_000.0))) },
         timeoutSeconds: timeoutSeconds
     )
@@ -776,11 +775,11 @@ func runSelfTest() throws {
     }
     try expect(symRejected, "symlink config file was not rejected")
 
-    // Activation hook tests (0 UI events):
+    // Activation hook tests (0 UI events, monotonic uptime clock):
     // 1. Already frontmost -> no activate or open fallback called.
     var actCalls = 0
     var openCalls = 0
-    var fakeTime: TimeInterval = 0.0
+    var fakeTime: TimeInterval = 1000.0
     let alreadyFront = activateOfficialWeChatWithHooks(
         isFrontmost: { true },
         activateCooperative: { actCalls += 1 },
@@ -791,32 +790,32 @@ func runSelfTest() throws {
     try expect(alreadyFront && actCalls == 0 && openCalls == 0, "already frontmost should not activate")
 
     // 2. Cooperative activate ignored on macOS 14+ -> LaunchServices open fallback brings WeChat front
-    //    and receives at most the 2.0s cap when ample activation budget remains.
+    //    and receives an absolute monotonic deadline capped at current + 2.0s when ample budget remains.
     actCalls = 0
     openCalls = 0
-    fakeTime = 0.0
+    fakeTime = 1000.0
     var becameFront = false
-    var capturedBudget: TimeInterval = -1.0
+    var capturedDeadline: TimeInterval = -1.0
     let recoveredFront = activateOfficialWeChatWithHooks(
         isFrontmost: { becameFront },
         activateCooperative: { actCalls += 1 },
-        openFallback: { budget in
+        openFallback: { fallbackDeadline in
             openCalls += 1
-            capturedBudget = budget
+            capturedDeadline = fallbackDeadline
             becameFront = true
         },
         now: { fakeTime },
         sleepStep: { fakeTime += $0 }
     )
     try expect(
-        recoveredFront && actCalls == 1 && openCalls == 1 && abs(capturedBudget - 2.0) < 1e-6,
-        "open fallback should recover frontmost focus with 2.0s budget cap"
+        recoveredFront && actCalls == 1 && openCalls == 1 && abs(capturedDeadline - 1002.5) < 1e-6,
+        "open fallback should recover frontmost focus with absolute deadline 1002.5 (got \(capturedDeadline))"
     )
 
     // 3. Persistent inability to focus fails closed after timeout without looping openFallback.
     actCalls = 0
     openCalls = 0
-    fakeTime = 0.0
+    fakeTime = 1000.0
     let stuckFront = activateOfficialWeChatWithHooks(
         isFrontmost: { false },
         activateCooperative: { actCalls += 1 },
@@ -826,33 +825,37 @@ func runSelfTest() throws {
     )
     try expect(!stuckFront && actCalls == 1 && openCalls == 1, "persistent focus failure must fail closed")
 
-    // 4. Late poll resume at 3.9s of 4.0s deadline must cap fallback wait to remaining 0.1s.
+    // 4. Late poll resume at +3.9s of 4.0s deadline passes absolute deadline 1004.0 so
+    //    both process launch latency (0.07s) and remaining polling (0.03s) share one budget.
     actCalls = 0
     openCalls = 0
-    fakeTime = 0.0
-    capturedBudget = -1.0
+    fakeTime = 1000.0
+    capturedDeadline = -1.0
     var lateSleep = true
     let lateResult = activateOfficialWeChatWithHooks(
         isFrontmost: { false },
         activateCooperative: { actCalls += 1 },
-        openFallback: { budget in
+        openFallback: { fallbackDeadline in
             openCalls += 1
-            capturedBudget = budget
-            fakeTime += budget
+            capturedDeadline = fallbackDeadline
+            // Simulate 70ms proc.run() launch consuming the same monotonic deadline.
+            fakeTime += 0.07
+            let remainingAfterLaunch = max(0.0, fallbackDeadline - fakeTime)
+            fakeTime += remainingAfterLaunch
         },
         now: { fakeTime },
         sleepStep: { step in
             if lateSleep {
                 lateSleep = false
-                fakeTime = 3.9
+                fakeTime = 1003.9
             } else {
                 fakeTime += step
             }
         }
     )
     try expect(
-        !lateResult && actCalls == 1 && openCalls == 1 && abs(capturedBudget - 0.1) < 1e-6 && fakeTime <= 4.0001,
-        "openFallback must cap budget to remaining activation window (got budget=\(capturedBudget), t=\(fakeTime))"
+        !lateResult && actCalls == 1 && openCalls == 1 && abs(capturedDeadline - 1004.0) < 1e-6 && fakeTime <= 1004.0001,
+        "openFallback must cap launch+wait to absolute deadline 1004.0 (got deadline=\(capturedDeadline), t=\(fakeTime))"
     )
 
     let output: [String: Any] = [

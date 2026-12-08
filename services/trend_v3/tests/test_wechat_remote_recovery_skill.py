@@ -139,11 +139,17 @@ def test_skill_document_contract() -> None:
         assert live_marker in body, f"Missing live-verified marker: {live_marker}"
 
     # Handoff section must require delivery local_cleanup_ok plus exact
-    # output_path absence check, never inferring cleanup from probe alone.
+    # output_path absence check only when QR capture occurred (L2), cover
+    # recaptured paths (e.g. $fresh_qr_path), and NEVER recommend unconditional
+    # rm -f when local_cleanup_ok is false (must surface cleanup_error instead).
     handoff_section = body.split("## Post-Login Reopening and Handoff", 1)[1]
     assert "local_cleanup_ok" in handoff_section
     assert "test ! -e" in handoff_section
     assert "output_path" in handoff_section
+    assert "cleanup_error" in handoff_section
+    assert "rm -f" not in handoff_section
+    assert "L1" in handoff_section
+    assert "$fresh_qr_path" in handoff_section
 
     # Zero hardcoded secrets, personal identifiers, or personal user paths in skill dir.
     forbidden_patterns = (
@@ -3150,24 +3156,59 @@ def test_capture_qr_refresh_forces_bounded_restart_without_bypassing_guards(
     assert delayed_base_caps[0] == 4
     assert out_delayed_base.read_bytes() == fresh_bytes
 
-    # (m) Decoded valid QR alongside quick-relogin OCR ("进入微信" + "切换账号")
-    #     during refresh must NEVER publish the unrefreshed original QR with 0 restarts.
+    # (m) Conflicting quick-relogin OCR ("进入微信" + "切换账号", without L2 markers)
+    #     alongside a decoded QR must NOT publish the QR and must NOT restart;
+    #     it stops fail-closed with unknown_login_state if conflict persists, or
+    #     proceeds cleanly once a later poll resolves unambiguously to L2.
     clock[0] = 0.0
-    mixed_ocr_restarts: list[set[int]] = []
-    mixed_ocr_caps = [0]
-    out_mixed_ocr = tmp_path / "refresh-qr-with-quick-relogin-ocr.png"
+    conflict_restarts: list[set[int]] = []
+    out_conflict = tmp_path / "refresh-conflicting-quick-relogin-and-qr.png"
+    res_conflict = capture_wechat_qr.capture_qr(
+        output_path=out_conflict,
+        max_restarts=2,
+        refresh=True,
+        login_window_timeout=1.0,
+        poll_interval=0.5,
+        ps_runner=ps_running,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: login_win,
+        capture_runner=lambda _wid, p: p.write_bytes(stale_bytes),
+        qr_decoder=lambda _p: ["http://weixin.qq.com/x/OldExpiredToken12345"],
+        screen_text_reader=lambda _p: ["进入微信", "切换账号", "仅传输文件"],
+        restart_runner=lambda pids: conflict_restarts.append(pids),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_conflict.status == "unknown_login_state"
+    assert res_conflict.reason == "conflicting_quick_relogin_and_qr"
+    assert res_conflict.restarts == 0
+    assert res_conflict.output_path is None
+    assert conflict_restarts == []
+    assert not out_conflict.exists()
 
-    def cap_mixed_ocr(_wid: int, p: Path) -> None:
-        mixed_ocr_caps[0] += 1
-        p.write_bytes(stale_bytes if mixed_ocr_caps[0] == 1 else fresh_bytes)
+    # Transient conflict on poll 1 resolving to unambiguous L2 QR on poll 2
+    # triggers the single refresh restart and publishes only the post-restart QR.
+    clock[0] = 0.0
+    resolved_restarts: list[set[int]] = []
+    resolved_caps = [0]
+    out_resolved = tmp_path / "refresh-conflict-then-l2.png"
 
-    def decode_mixed_ocr(_p: Path) -> list[str]:
-        if mixed_ocr_caps[0] == 1:
+    def cap_resolved(_wid: int, p: Path) -> None:
+        resolved_caps[0] += 1
+        p.write_bytes(fresh_bytes if resolved_caps[0] >= 3 else stale_bytes)
+
+    def decode_resolved(_p: Path) -> list[str]:
+        if resolved_caps[0] <= 2:
             return ["http://weixin.qq.com/x/OldExpiredToken12345"]
-        return ["http://weixin.qq.com/x/FreshAfterQuickOcr999"]
+        return ["http://weixin.qq.com/x/FreshAfterL2Resolve88"]
 
-    res_mixed_ocr = capture_wechat_qr.capture_qr(
-        output_path=out_mixed_ocr,
+    def ocr_resolved(_p: Path) -> list[str]:
+        if resolved_caps[0] == 1:
+            return ["进入微信", "切换账号", "仅传输文件"]
+        return ["扫码登录", "仅传输文件"]
+
+    res_resolved = capture_wechat_qr.capture_qr(
+        output_path=out_resolved,
         max_restarts=2,
         refresh=True,
         login_window_timeout=2.0,
@@ -3175,18 +3216,18 @@ def test_capture_qr_refresh_forces_bounded_restart_without_bypassing_guards(
         ps_runner=ps_running,
         screen_capture_preflight=lambda: True,
         window_list_provider=lambda: login_win,
-        capture_runner=cap_mixed_ocr,
-        qr_decoder=decode_mixed_ocr,
-        screen_text_reader=lambda _p: ["进入微信", "切换账号", "仅传输文件"],
-        restart_runner=lambda pids: mixed_ocr_restarts.append(pids),
+        capture_runner=cap_resolved,
+        qr_decoder=decode_resolved,
+        screen_text_reader=ocr_resolved,
+        restart_runner=lambda pids: resolved_restarts.append(pids),
         monotonic=fake_monotonic,
         sleep=fake_sleep,
     )
-    assert res_mixed_ocr.status == "qr_ready"
-    assert res_mixed_ocr.restarts == 1
-    assert mixed_ocr_restarts == [{101}]
-    assert mixed_ocr_caps[0] == 2
-    assert out_mixed_ocr.read_bytes() == fresh_bytes
+    assert res_resolved.status == "qr_ready"
+    assert res_resolved.restarts == 1
+    assert resolved_restarts == [{101}]
+    assert resolved_caps[0] == 3
+    assert out_resolved.read_bytes() == fresh_bytes
 
     # (n) Mixed post-refresh frame containing BOTH the known stale QR and a new QR
     #     must NOT be promoted; keep polling until a clean frame arrives or timeout.
@@ -4614,6 +4655,8 @@ def test_open_trend_pro_swift_self_test_and_static_audit() -> None:
     assert "unnamedCoveringOverlay" in source
     assert "activateOfficialWeChatWithHooks" in source
     assert "openOfficialWeChatBundle" in source
+    assert "deadlineUptime" in source
+    assert "systemUptime" in source
     assert '"/usr/bin/open"' in source
     assert '"/Applications/WeChat.app"' in source
     for override_flag in (

@@ -1278,12 +1278,27 @@ def capture_qr(
                                                         for p in payloads
                                                         if is_valid_qr_payload(p)
                                                     ]
+                                                    is_quick_relogin = (
+                                                        _is_quick_relogin_screen(
+                                                            ocr_lines
+                                                        )
+                                                    )
                                                     has_stale_qr = any(
                                                         _qr_fingerprint(p)
                                                         in stale_qr_fingerprints
                                                         for p in valid
                                                     )
-                                                    if refresh_pending and valid:
+                                                    if valid and is_quick_relogin:
+                                                        current_routine_login = False
+                                                        last_login_wid = None
+                                                        last_non_ready_status = (
+                                                            "unknown_login_state"
+                                                        )
+                                                        last_non_ready_reason = (
+                                                            "conflicting_quick_"
+                                                            "relogin_and_qr"
+                                                        )
+                                                    elif refresh_pending and valid:
                                                         stale_qr_fingerprints.update(
                                                             _qr_fingerprint(p)
                                                             for p in valid
@@ -1325,9 +1340,7 @@ def capture_qr(
                                                             "qr_unchanged_after_"
                                                             "refresh"
                                                         )
-                                                    elif _is_quick_relogin_screen(
-                                                        ocr_lines
-                                                    ):
+                                                    elif is_quick_relogin:
                                                         if owns_output:
                                                             target_path.unlink(
                                                                 missing_ok=True
