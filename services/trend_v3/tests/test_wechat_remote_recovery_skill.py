@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import re
 import shutil
 import stat
@@ -569,6 +570,85 @@ def test_capture_wechat_qr_restart_and_decode_gate(
     assert res_sms_ahead.reason == "verification_dialog_ahead_of_login"
     assert res_sms_ahead.restarts == 0
 
+    # (e.6) Z-order & explicit security dialog precedence over main/login windows:
+    sms_win = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "SMS",
+        "window_number": 93,
+        "is_onscreen": True,
+        "width": 280,
+        "height": 380,
+    }
+    login_win = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "微信",
+        "window_number": 94,
+        "is_onscreen": True,
+        "width": 280,
+        "height": 380,
+    }
+    main_win = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "微信",
+        "window_number": 95,
+        "is_onscreen": True,
+        "width": 900,
+        "height": 680,
+    }
+    settings_win = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "Settings",
+        "window_number": 96,
+        "is_onscreen": True,
+        "width": 500,
+        "height": 420,
+    }
+
+    for order in ([sms_win, login_win, main_win], [main_win, sms_win]):
+        res_z_sec = capture_wechat_qr.capture_qr(
+            output_path=tmp_path / "z-sec.png",
+            max_restarts=2,
+            login_window_timeout=0.0,
+            ps_runner=ps,
+            screen_capture_preflight=lambda: True,
+            window_list_provider=lambda w=order: w,
+            capture_runner=lambda *_a: pytest.fail("must stop on security dialog"),
+            qr_decoder=lambda _p: pytest.fail("must stop on security dialog"),
+            screen_text_reader=lambda _p: pytest.fail("must stop on security dialog"),
+            restart_runner=lambda _pids: pytest.fail("must not restart"),
+            monotonic=fake_monotonic,
+            sleep=fake_sleep,
+        )
+        assert res_z_sec.status == "security_challenge"
+        assert res_z_sec.restarts == 0
+
+    out_behind = tmp_path / "qr-settings-behind.png"
+    res_behind = capture_wechat_qr.capture_qr(
+        output_path=out_behind,
+        max_restarts=2,
+        login_window_timeout=0.0,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [login_win, settings_win],
+        capture_runner=capture_png,
+        qr_decoder=lambda _p: ["https://login.weixin.qq.com/l/ValidSettingsBehind"],
+        screen_text_reader=lambda _p: ["扫码登录"],
+        restart_runner=lambda _pids: pytest.fail("must not restart"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_behind.status == "qr_ready"
+    assert res_behind.restarts == 0
+    assert out_behind.is_file()
+
 
 def test_capture_qr_polls_confirmed_window_until_deadline(
     tmp_path: Path, skill_scripts,
@@ -795,6 +875,58 @@ def test_capture_wait_for_login_transition(skill_scripts) -> None:
     assert res_timeout.status == "timeout"
     assert res_timeout.elapsed == 5.0
     assert sleeps == [2.0, 2.0, 1.0]
+
+    # Wait-for-login treats explicit security dialogs (ahead or behind main) as
+    # security_challenge, while ignoring benign Settings behind main.
+    sms_dialog = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "SMS",
+        "window_number": 101,
+        "is_onscreen": True,
+        "width": 280,
+        "height": 380,
+    }
+    main_window = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "微信",
+        "window_number": 102,
+        "is_onscreen": True,
+        "width": 900,
+        "height": 680,
+    }
+    settings_dialog = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "Settings",
+        "window_number": 103,
+        "is_onscreen": True,
+        "width": 500,
+        "height": 420,
+    }
+    for order in ([sms_dialog, main_window], [main_window, sms_dialog]):
+        res_wait_sec = capture_wechat_qr.wait_for_login(
+            timeout=5.0,
+            poll_interval=1.0,
+            window_list_provider=lambda w=order: w,
+            monotonic=fake_monotonic,
+            sleep=fake_sleep,
+        )
+        assert res_wait_sec.status == "security_challenge"
+
+    res_wait_settings = capture_wechat_qr.wait_for_login(
+        timeout=5.0,
+        poll_interval=1.0,
+        window_list_provider=lambda: [main_window, settings_dialog],
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_wait_settings.status == "logged_in"
+    assert res_wait_settings.window_id == 102
 
 
 def _write_private_json(path: Path, data: dict, mode: int = 0o600) -> Path:
@@ -1093,7 +1225,9 @@ def test_deliver_qr_feishu_app_and_security_guards(
     real_unlink = Path.unlink
 
     def deny_unlink(self: Path, *args, **kwargs):
-        if self == qr_locked:
+        if self == qr_locked or (
+            self.parent == qr_locked.parent and self.name.startswith(".qr-cleanup-")
+        ):
             raise PermissionError("simulated unlink denial")
         return real_unlink(self, *args, **kwargs)
 
@@ -1138,7 +1272,9 @@ def test_deliver_qr_feishu_app_and_security_guards(
     qr_cli_fail.write_bytes(png_bytes)
 
     def deny_cli_unlink(self: Path, *args, **kwargs):
-        if self == qr_cli_fail:
+        if self == qr_cli_fail or (
+            self.parent == qr_cli_fail.parent and self.name.startswith(".qr-cleanup-")
+        ):
             raise PermissionError("simulated cli unlink denial")
         return real_unlink(self, *args, **kwargs)
 
@@ -1152,6 +1288,59 @@ def test_deliver_qr_feishu_app_and_security_guards(
     assert cli_out["status"] == "invalid_input"
     assert cli_out["local_cleanup_ok"] is False
     assert cli_out["cleanup_error"]
+
+    # (g) KeyboardInterrupt (BaseException) inside Feishu transport still cleans up.
+    qr_kb = root / "qr-kb-feishu.png"
+    qr_kb.write_bytes(png_bytes)
+
+    def kb_transport(url: str, *_args):
+        if url.endswith("/auth/v3/tenant_access_token/internal"):
+            raise KeyboardInterrupt("simulated ctrl-c during feishu")
+        pytest.fail("must not reach upload")
+
+    with pytest.raises(KeyboardInterrupt):
+        deliver_qr.deliver_feishu(
+            qr_kb, config_path=cfg_valid, http_transport=kb_transport
+        )
+    assert not qr_kb.exists()
+
+    # (h) Atomic rename-claim TOCTOU race inside os.rename preserves fresh QR.
+    race_dir = root / "rename-race-dir"
+    race_dir.mkdir(mode=0o700)
+    qr_orig = race_dir / "qr-target.png"
+    qr_orig.write_bytes(png_bytes)
+    orig_st = os.lstat(qr_orig)
+    orig_id = (orig_st.st_dev, orig_st.st_ino)
+
+    qr_fresh = race_dir / "qr-fresh.png"
+    fresh_bytes = _minimal_png_bytes() + b""
+    qr_fresh.write_bytes(fresh_bytes)
+
+    real_rename = os.rename
+    raced = [False]
+
+    def racing_rename(src, dst, *args, **kwargs):
+        src_p, dst_p = Path(src), Path(dst)
+        if (
+            not raced[0]
+            and src_p == qr_orig
+            and dst_p.parent == race_dir
+            and dst_p.name.startswith(".qr-cleanup-")
+        ):
+            raced[0] = True
+            real_rename(qr_fresh, qr_orig)
+        return real_rename(src, dst, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "rename", racing_rename)
+        ok, err = deliver_qr._cleanup_local_qr(
+            qr_orig, delete_after=True, expected_identity=orig_id
+        )
+    assert raced[0] is True
+    assert ok is False
+    assert err == "local QR path replaced before cleanup"
+    assert qr_orig.is_file() and qr_orig.read_bytes() == fresh_bytes
+    assert [p.name for p in race_dir.iterdir()] == ["qr-target.png"]
 
 
 def test_deliver_qr_icloud_fallback_and_cleanup(
@@ -1404,7 +1593,9 @@ def test_deliver_qr_icloud_fallback_and_cleanup(
     real_unlink = Path.unlink
 
     def deny_icli_unlink(self: Path, *args, **kwargs):
-        if self == qr_icli_fail:
+        if self == qr_icli_fail or (
+            self.parent == qr_icli_fail.parent and self.name.startswith(".qr-cleanup-")
+        ):
             raise PermissionError("simulated icloud cli unlink denial")
         return real_unlink(self, *args, **kwargs)
 
@@ -1418,6 +1609,29 @@ def test_deliver_qr_icloud_fallback_and_cleanup(
     assert icli_out["status"] == "invalid_input"
     assert icli_out["local_cleanup_ok"] is False
     assert icli_out["cleanup_error"]
+
+    # (i) KeyboardInterrupt in deliver_icloud file poll propagates and deletes QR.
+    qr_ikb = root / "qr-kb-icloud.png"
+    qr_ikb.write_bytes(png_bytes)
+
+    def kb_metadata(target: Path) -> dict:
+        if target == icloud_dir:
+            return {
+                "safe": True,
+                "icloud": True,
+                "shared": True,
+                "owner": "owner-expected",
+            }
+        raise KeyboardInterrupt("simulated ctrl-c during icloud upload poll")
+
+    with pytest.raises(KeyboardInterrupt):
+        deliver_qr.deliver_icloud(
+            qr_ikb,
+            icloud_dir=icloud_dir,
+            expected_owner="owner-expected",
+            metadata_runner=kb_metadata,
+        )
+    assert not qr_ikb.exists()
 
 
 def test_open_trend_pro_swift_self_test_and_static_audit() -> None:

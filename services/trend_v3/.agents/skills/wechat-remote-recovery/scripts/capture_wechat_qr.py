@@ -324,30 +324,60 @@ def _is_login_window(window: dict, pids: set[int] | None) -> bool:
     return width < MIN_MAIN_WIDTH or height < MIN_MAIN_HEIGHT
 
 
-def _has_verification_dialog(windows: list[dict], pids: set[int] | None) -> bool:
+def _is_named_wechat_dialog(window: dict, pids: set[int] | None) -> bool:
+    layer = window.get("layer")
+    if type(layer) is not int or layer < 0:
+        return False
+    if window.get("is_onscreen") is not True:
+        return False
+    if window.get("owner") not in WECHAT_NAMES:
+        return False
+    if pids is not None:
+        pid = window.get("pid")
+        if type(pid) is not int or pid not in pids:
+            return False
+    name = window.get("name")
+    if not (
+        isinstance(name, str)
+        and name.strip()
+        and name not in WECHAT_NAMES
+        and name != "趋势动物Pro"
+    ):
+        return False
+    width, height = _window_size(window)
+    return layer == 0 or (width >= 100 and height >= 80)
+
+
+def _is_explicit_security_dialog_title(name: str) -> bool:
+    return _has_security_challenge([name]) or bool(
+        re.search(r"\bsms\b", name, re.IGNORECASE)
+    )
+
+
+def _classify_frontmost_wechat_window(
+    windows: list[dict], pids: set[int] | None
+) -> tuple[str, dict | None]:
+    # Pass 1: explicit security challenge dialog anywhere on screen takes priority.
     for win in windows:
-        layer = win.get("layer")
-        if type(layer) is not int or layer < 0:
-            continue
-        if win.get("is_onscreen") is not True:
-            continue
-        if win.get("owner") not in WECHAT_NAMES:
-            continue
-        if pids is not None:
-            pid = win.get("pid")
-            if type(pid) is not int or pid not in pids:
-                continue
-        name = win.get("name")
-        if (
-            isinstance(name, str)
-            and name.strip()
-            and name not in WECHAT_NAMES
-            and name != "趋势动物Pro"
+        if _is_named_wechat_dialog(win, pids) and _is_explicit_security_dialog_title(
+            str(win.get("name", ""))
         ):
-            width, height = _window_size(win)
-            if layer == 0 or (width >= 100 and height >= 80):
-                return True
-    return False
+            return "security_challenge", win
+    # Pass 2: front-to-back z-order; unknown dialogs ahead block, behind are ignored.
+    # A residual 280x380 login window ahead of a main window does not block main.
+    first_login: dict | None = None
+    for win in windows:
+        if _is_named_wechat_dialog(win, pids):
+            if first_login is not None:
+                return "login", first_login
+            return "security_challenge", win
+        if _is_main_window(win, pids):
+            return "main", win
+        if _is_login_window(win, pids) and first_login is None:
+            first_login = win
+    if first_login is not None:
+        return "login", first_login
+    return "none", None
 
 
 def _validate_output_path(path: Path) -> Path:
@@ -540,6 +570,8 @@ def capture_qr(
         try:
             roots, family = wechat_processes(run_ps, native_macos=use_native_ps)
         except Exception:
+            if owns_output:
+                target_path.unlink(missing_ok=True)
             return CaptureResult(
                 status="probe_unavailable",
                 restarts=restarts,
@@ -572,36 +604,47 @@ def capture_qr(
                 try:
                     windows = get_windows()
                 except Exception:
+                    if owns_output:
+                        target_path.unlink(missing_ok=True)
                     return CaptureResult(
                         status="probe_unavailable",
                         restarts=restarts,
                         reason="window_probe_failed",
                     )
-                for win in windows:
-                    if _is_main_window(win, family):
-                        return CaptureResult(
-                            status="already_logged_in",
-                            window_id=win.get("window_number"),
-                            restarts=restarts,
-                        )
-                if _has_verification_dialog(windows, family):
+                kind, classified_win = _classify_frontmost_wechat_window(
+                    windows, family
+                )
+                if kind == "security_challenge":
                     if owns_output:
                         target_path.unlink(missing_ok=True)
                     return CaptureResult(
                         status="security_challenge",
+                        window_id=(
+                            classified_win.get("window_number")
+                            if classified_win
+                            else None
+                        ),
                         restarts=restarts,
                         reason="verification_dialog_ahead_of_login",
                     )
-                login_win = next(
-                    (win for win in windows if _is_login_window(win, family)),
-                    None,
-                )
-                if login_win is None:
+                if kind == "main":
+                    if owns_output:
+                        target_path.unlink(missing_ok=True)
+                    return CaptureResult(
+                        status="already_logged_in",
+                        window_id=(
+                            classified_win.get("window_number")
+                            if classified_win
+                            else None
+                        ),
+                        restarts=restarts,
+                    )
+                if kind == "none" or classified_win is None:
                     last_login_wid = None
                     last_non_ready_status = "qr_not_ready"
                     last_non_ready_reason = "login_window_not_found"
                 else:
-                    wid = int(login_win["window_number"])
+                    wid = int(classified_win["window_number"])
                     stage_path = _create_stage_file(target_path.parent)
                     try:
                         capture(wid, stage_path)
@@ -610,6 +653,8 @@ def capture_qr(
                         os.chmod(stage_path, 0o600)
                         payloads, ocr_lines = analyze_frame(stage_path)
                         if _has_security_challenge(ocr_lines):
+                            if owns_output:
+                                target_path.unlink(missing_ok=True)
                             return CaptureResult(
                                 status="security_challenge",
                                 window_id=wid,
@@ -720,16 +765,27 @@ def wait_for_login(
                     elapsed=max(0.0, clock() - start),
                     reason="window_probe_failed",
                 )
-            for win in windows:
-                if _is_main_window(win, pids):
-                    width, height = _window_size(win)
-                    return LoginWaitResult(
-                        status="logged_in",
-                        window_id=win.get("window_number"),
-                        width=width,
-                        height=height,
-                        elapsed=max(0.0, clock() - start),
-                    )
+            kind, classified_win = _classify_frontmost_wechat_window(windows, pids)
+            if kind == "security_challenge":
+                return LoginWaitResult(
+                    status="security_challenge",
+                    window_id=(
+                        classified_win.get("window_number")
+                        if classified_win
+                        else None
+                    ),
+                    elapsed=max(0.0, clock() - start),
+                    reason="verification_dialog_detected",
+                )
+            if kind == "main" and classified_win is not None:
+                width, height = _window_size(classified_win)
+                return LoginWaitResult(
+                    status="logged_in",
+                    window_id=classified_win.get("window_number"),
+                    width=width,
+                    height=height,
+                    elapsed=max(0.0, clock() - start),
+                )
         now = clock()
         if now >= deadline:
             return LoginWaitResult(
