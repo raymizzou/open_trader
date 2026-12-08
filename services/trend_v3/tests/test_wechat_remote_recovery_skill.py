@@ -2523,11 +2523,15 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
     assert stat.S_IMODE(kb_frames[0].parent.stat().st_mode) == 0o700
     shutil.rmtree(kb_frames[0].parent)
 
-    # (e) Directory removal failure after qr_ready promotion revokes target and
-    #     surfaces sanitized cleanup_failed so QR never enters delivery.
+    # (e) Directory removal failure on qr_ready must NOT overwrite or delete a
+    #     pre-existing --output sentinel file, must clean up any promote temp file,
+    #     and must surface sanitized cleanup_failed with output_path=None.
     rm_dir = tmp_path / "deny_on_rmdir"
     rm_dir.mkdir(mode=0o700)
     out_rm = rm_dir / "qr.png"
+    sentinel_bytes = b"existing-caller-output-sentinel-do-not-clobber"
+    out_rm.write_bytes(sentinel_bytes)
+    out_rm.chmod(0o600)
     rm_stage_dirs: list[Path] = []
     real_rmtree = capture_wechat_qr.shutil.rmtree
 
@@ -2561,8 +2565,12 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
     assert res_rm.reason == "stage_cleanup_failed"
     assert res_rm.output_path is None
     assert res_rm.qr_verified is False
-    assert not out_rm.exists()
+    assert out_rm.is_file()
+    assert out_rm.read_bytes() == sentinel_bytes
     assert len(rm_stage_dirs) == 1
+    assert sorted(p.name for p in rm_dir.iterdir()) == sorted(
+        [out_rm.name, rm_stage_dirs[0].name]
+    )
     real_rmtree(rm_stage_dirs[0])
 
 

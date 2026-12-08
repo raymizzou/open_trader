@@ -8,7 +8,7 @@
 
 - 修复 `services/trend_v3/.agents/skills/wechat-remote-recovery/scripts/capture_wechat_qr.py` 在 Mac mini 实测 #2 中暴露的 2 项真实 macOS 运行时阻塞：
   - 将 `_MINIMAL_WARMUP_PNG` 从 1×1 像素升级为标准 64×64 RGB PNG（132 字节），避免 macOS Vision 对 `<= 2px` 图片抛出 `Code=13`（`SIGTRAP`）导致 `warmup()` 持续失败与 `vision_analysis_failed`。
-  - 将 `_create_stage_file()` 的前导点临时文件（`.wechat-qr-*.png`）改为 `target_path.parent` 下的 `0700` 私有暂存目录（`_stage_capture_path` + 无前导点 `frame.png`，同文件系统原子 `os.replace` 前收紧 `0600`），离场时显式删除截图再清目录（仅忽略 `FileNotFoundError`，删除失败保留 `0600`/`0700` 私有权限并立即脱敏回报 `cleanup_failed`、阻止截图进入投递），同时解决 macOS `/usr/sbin/screencapture` 拒写点文件及落盘瞬间 `0644` 权限暴露问题。
+  - 将 `_create_stage_file()` 的前导点临时文件（`.wechat-qr-*.png`）改为 `target_path.parent` 下的 `0700` 私有暂存目录（`_stage_capture_path` + 无前导点 `frame.png`，命中有效二维码后先收紧 `0600` 移至同目录临时晋升文件、待暂存目录清理成功后再原子提交到目标路径，避免清理失败误覆写或误删调用方既有 `--output` 文件），离场时显式删除截图再清目录（仅忽略 `FileNotFoundError`，删除失败保留 `0600`/`0700` 私有权限并立即脱敏回报 `cleanup_failed`、阻止截图进入投递），同时解决 macOS `/usr/sbin/screencapture` 拒写点文件及落盘瞬间 `0644` 权限暴露问题。
 - 同步在 `services/trend_v3/tests/test_wechat_remote_recovery_skill.py` 新增 PNG 最小尺寸/结构校验与 `0700` 无点暂存目录全退出路径（含产生帧后清理失败负例）回归单测；不触碰 `deliver_qr.py`、`open_trend_pro.swift`、`host/*` 或线上发布版本。
 
 ## 2026-12-08 — Trend V3 修复达标大类采集下钻漏抓温转热与老登资产代表≥80规则（#629）
