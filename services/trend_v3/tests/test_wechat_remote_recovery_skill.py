@@ -2958,6 +2958,102 @@ def test_capture_qr_refresh_forces_bounded_restart_without_bypassing_guards(
     assert res_cold.restarts == 0
     assert out_cold.read_bytes() == fresh_bytes
 
+    # (h) Old QR persists unchanged after refresh restart -> fails closed without
+    #     delivering stale QR or doing a second restart (even with max_restarts=2).
+    clock[0] = 0.0
+    unchanged_restarts: list[set[int]] = []
+    out_same = tmp_path / "unchanged-after-refresh.png"
+    res_same = capture_wechat_qr.capture_qr(
+        output_path=out_same,
+        max_restarts=2,
+        refresh=True,
+        login_window_timeout=1.0,
+        poll_interval=0.5,
+        ps_runner=ps_running,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: login_win,
+        capture_runner=lambda _wid, p: p.write_bytes(stale_bytes),
+        qr_decoder=lambda _p: ["http://weixin.qq.com/x/OldExpiredToken12345"],
+        screen_text_reader=lambda _p: ["扫码登录", "仅传输文件"],
+        restart_runner=lambda pids: unchanged_restarts.append(pids),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_same.status == "qr_not_ready"
+    assert res_same.reason == "qr_unchanged_after_refresh"
+    assert res_same.restarts == 1
+    assert res_same.output_path is None
+    assert unchanged_restarts == [{101}]
+    assert not out_same.exists()
+    assert "OldExpiredToken12345" not in json.dumps(asdict(res_same))
+
+    # (i) Post-refresh sees stale QR on first poll then brand-new QR before deadline
+    #     -> skips stale QR and delivers only the new QR (restarts=1).
+    clock[0] = 0.0
+    transition_restarts: list[set[int]] = []
+    transition_caps = [0]
+    out_trans = tmp_path / "stale-then-fresh-after-refresh.png"
+
+    def cap_transition(_wid: int, p: Path) -> None:
+        transition_caps[0] += 1
+        p.write_bytes(fresh_bytes if transition_caps[0] >= 3 else stale_bytes)
+
+    def decode_transition(_p: Path) -> list[str]:
+        if transition_caps[0] < 3:
+            return ["http://weixin.qq.com/x/OldExpiredToken12345"]
+        return ["http://weixin.qq.com/x/BrandNewAfterDelay99"]
+
+    res_trans = capture_wechat_qr.capture_qr(
+        output_path=out_trans,
+        max_restarts=2,
+        refresh=True,
+        login_window_timeout=2.0,
+        poll_interval=0.5,
+        ps_runner=ps_running,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: login_win,
+        capture_runner=cap_transition,
+        qr_decoder=decode_transition,
+        screen_text_reader=lambda _p: ["扫码登录", "仅传输文件"],
+        restart_runner=lambda pids: transition_restarts.append(pids),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_trans.status == "qr_ready"
+    assert res_trans.restarts == 1
+    assert res_trans.qr_host == "weixin.qq.com"
+    assert transition_restarts == [{101}]
+    assert transition_caps[0] == 3
+    assert out_trans.read_bytes() == fresh_bytes
+
+    # (j) After one refresh restart, persistent routine login text without QR must
+    #     stop at deadline with 0 extra restarts (total restarts=1 even if max=2).
+    clock[0] = 0.0
+    text_only_restarts: list[set[int]] = []
+    out_text_only = tmp_path / "text-only-after-refresh.png"
+    res_text_only = capture_wechat_qr.capture_qr(
+        output_path=out_text_only,
+        max_restarts=2,
+        refresh=True,
+        login_window_timeout=1.0,
+        poll_interval=0.5,
+        ps_runner=ps_running,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: login_win,
+        capture_runner=lambda _wid, p: p.write_bytes(stale_bytes),
+        qr_decoder=lambda _p: [],
+        screen_text_reader=lambda _p: ["为了你的账号安全，请重新登录。"],
+        restart_runner=lambda pids: text_only_restarts.append(pids),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_text_only.status == "qr_not_ready"
+    assert res_text_only.reason == "qr_decode_failed"
+    assert res_text_only.restarts == 1
+    assert res_text_only.output_path is None
+    assert text_only_restarts == [{101}]
+    assert not out_text_only.exists()
+
 
 def test_capture_qr_detects_quick_relogin_without_restart(
     tmp_path: Path,

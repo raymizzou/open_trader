@@ -59,7 +59,7 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
      python3 ./scripts/capture_wechat_qr.py capture --refresh --max-restarts 2
      ```
 
-     `--refresh` requires `max_restarts >= 1` and still preserves all safety gates (zero restarts on `already_logged_in`, `security_challenge` dialogs/OCR, `quick_relogin_available`, or unrecognized screens).
+     `--refresh` requires `max_restarts >= 1`, caps total restarts at 1 (polling until deadline without a second restart), keeps only an ephemeral in-memory fingerprint of the prior QR to reject unchanged stale QRs (`qr_unchanged_after_refresh`), and preserves all safety gates (zero restarts on `already_logged_in`, `security_challenge` dialogs/OCR, `quick_relogin_available`, or unrecognized screens).
    - Uses `/usr/sbin/screencapture -x -o -l <wid>` into a private `0700` staging directory with a non-dot filename (`frame.png`), hardens to `0600` before atomic promotion to the canonical non-symlink temporary PNG in the resolved process temp directory (`TMPDIR`, e.g. `/private/var/folders/...` on macOS), and returns it in JSON `output_path`; transient empty or missing frames right after relaunch are retried cleanly until the deadline (`capture_frame_unavailable`, zero restarts).
    - Precompiles a one-time macOS Vision `VNDetectBarcodesRequest` and `VNRecognizeTextRequest` helper (`30s` timeout per analysis) locally:
      - Hard-stops immediately (`security_challenge`, zero restarts) if challenge text (`滑块`, `安全验证`, `短信`, `辅助验证`, `封禁`, `冻结`, etc.) is detected.
