@@ -4704,3 +4704,228 @@ def test_replace_tab_finishes_rollback_after_herdr_recovers(
     assert host.launcher.replace_tab(*args) == "replacement active; terminal=t2"
     assert host.actions.tab_mutations.count("tab.new") == 2
     assert [tab["name"] for tab in host.actions.tabs] == [old_name]
+
+
+@pytest.mark.parametrize(
+    "mode", ["payload", "flag", "invalid_cn", "explicit_cn", "omitted"],
+)
+def test_hourly_board_supports_opt_in_builtin_calendars_while_preserving_legacy_fail_closed(  # noqa: E501
+    host, mode,
+):
+    host.tick("2026-12-08T16:00:00")
+    rows = [
+        group("A股", market="CN", data_date="2026-12-08"),
+        group("港股", market="HK", data_date="2026-12-08"),
+    ]
+    baseline = board(
+        "2026-12-08T16:01:00", "2026-12-08T09:10:00+08:00",
+        [row | {"row_date": "2026-12-07"} for row in rows],
+    )
+    baseline.pop("applicability")
+    host.skill("board", baseline)
+    host.tick("2026-12-08T21:00:00")
+    payload = board("2026-12-08T21:01:00", "2026-12-08T17:40:00+08:00", rows)
+    payload.pop("applicability")
+    expected = ["A股", "港股"]
+    flags = ()
+    if mode == "flag":
+        flags = ("--builtin-calendars",)
+    elif mode == "omitted":
+        expected = []
+    elif mode == "invalid_cn":
+        payload["applicability"] = {
+            "builtin": True, "target_evidence": {"CN": {"state": "unknown"}},
+        }
+        expected = ["港股"]
+    elif mode == "explicit_cn":
+        payload["applicability"] = {
+            "targets": {"CN": "2026-12-08"},
+            "target_evidence": {"CN": {
+                "state": "verified", "kind": "equity", "source": "fixture/CN",
+                "report_date": "2026-12-09", "basis_date": "2026-12-08",
+                "covered_through": "2026-12-08", "sessions": ["2026-12-08"],
+            }},
+        }
+        expected = ["A股"]
+    else:
+        payload["applicability"] = {"builtin": True}
+    result = host.skill("board", payload, extra=flags)
+    assert result["publishable_classes"] == expected
+    assert result["candidates"] == expected
+
+
+def test_hourly_members_decouple_component_timestamp_from_board_and_reject_stale_pages(
+    host,
+):
+    day = "2026-12-09"
+    rows = [
+        group("中国国债期货", market="CFFEX", data_date="2026-12-08", strength=93),
+        group("股指期权", market=None, data_date="2026-12-08"),
+        group("美股", market="US", data_date="2026-12-08", strength=82),
+    ]
+    host.tick("2026-12-08T16:00:00")
+    host.skill("board", board(
+        "2026-12-08T16:01:00", "2026-12-08T09:10+08:00",
+        [row | {"row_date": "2026-12-07", "indicator": None} for row in rows],
+    ) | {"applicability": {"builtin": True}})
+    host.tick("2026-12-08T21:00:00")
+    observed = host.skill("board", board(
+        "2026-12-08T21:01:00", "2026-12-08T17:40+08:00", rows,
+    ) | {"applicability": {"builtin": True}})
+    assert observed["candidates"] == ["中国国债期货", "股指期权", "美股"]
+
+    bonds = membership(
+        "中国国债期货", "2026-12-08T21:02:00",
+        [member("T", market="CFFEX", data_date="2026-12-08")],
+    )
+    for page in ("2026-12-08T07:50", "2026-12-07T17:30", "2026-12-08T21:30"):
+        rejected = host.skill("members", bonds | {"page_timestamp": page + "+08:00"})
+        assert rejected["status"] == "version_unverified"
+        assert rejected["complete"] is False
+    manifest_page = "2026-12-08T16:30:00+08:00"
+    result = host.skill("members", bonds | {"page_timestamp": manifest_page})
+    assert result["complete"] is True
+
+    series_name = "深证100ETF认沽"
+    manifest = membership(
+        "股指期权", "2026-12-08T21:03:00",
+        [member("sz100-put", data_date="2026-12-08", name=series_name,
+                instrument_type="option_series", temperature="热", signals=["温转热"])],
+        page_timestamp=manifest_page,
+    )
+    assert host.skill("members", manifest)["pending_series"] == [series_name]
+    expiry = "2027年03月"
+    result = host.skill("members", membership(
+        "股指期权", "2026-12-08T21:04:00",
+        [member("90007852", data_date="2026-12-08", instrument_type="option",
+                expiry_group=expiry)],
+        page="series_components", page_timestamp="2026-12-08T17:30:00+08:00",
+        series=series_name, series_identity=["US", "option_series", "sz100-put"],
+        expiry_groups=[{"name": expiry, "count": 1}],
+    ))
+    assert result["complete"] is True
+
+    export = host.run_offline(visual_export_command(
+        host, "2026-12-08T21:10+08:00", day=day, launched_at="2026-12-08T16:00+08:00",
+    ), capture_output=True, text=True, timeout=10)
+    assert export.returncode == 0, export.stderr
+    evidence = json.loads(export.stdout)
+    for name in ("中国国债期货", "股指期权"):
+        assert evidence["classes"][name]["complete"] is True
+        assert evidence["classes"][name]["page_timestamp"] == manifest_page
+    [series] = evidence["series_observations"]
+    assert series["page_timestamp"] == "2026-12-08T17:30:00+08:00"
+    assert series["manifest_page_timestamp"] == manifest_page
+
+
+@pytest.mark.parametrize(
+    "day,market,target,baseline,board_page,slot,valid_page,stale",
+    [
+        (
+            "2026-12-09", "US", "2026-12-08", "2026-12-07",
+            "2026-12-09T03:40", "2026-12-09T03:00", "2026-12-09T03:15",
+            ["2026-12-08T09:10", "2026-12-08T07:50"],
+        ),
+        (
+            "2026-12-25", "HK", "2026-12-24", "2026-12-23",
+            "2026-12-24T17:40", "2026-12-24T21:00", "2026-12-24T12:30",
+            ["2026-12-24T11:30"],
+        ),
+        (
+            "2026-12-14", "CN", "2026-12-11", "2026-12-11",
+            "2026-12-14T08:00", "2026-12-14T08:00", "2026-12-11T16:30", [],
+        ),
+    ],
+    ids=["us-23h", "hk-half-day", "monday-friday-session"],
+)
+def test_hourly_members_accept_us_23h_arbitrary_post_baseline_timestamp_and_reject_pre_baseline(  # noqa: E501
+    host, day, market, target, baseline, board_page, slot, valid_page, stale,
+):
+    basis = (datetime.fromisoformat(day).date() - timedelta(days=1)).isoformat()
+    host.tick(f"{basis}T16:00:00")
+    name = {"US": "美股", "HK": "港股", "CN": "A股"}[market]
+    host.skill("board", board(
+        f"{basis}T16:01:00", f"{basis}T09:10+08:00",
+        [group(name, market=market, data_date=baseline, strength=70, indicator=None)],
+    ) | {"applicability": {"builtin": True}})
+    round_start = datetime.fromisoformat(slot)
+    host.tick(round_start.isoformat())
+    assert host.skill("board", board(
+        round_start.replace(minute=41).isoformat(), board_page + "+08:00",
+        [group(name, market=market, data_date=target, strength=82)],
+    ) | {"applicability": {"builtin": True}})["candidates"] == [name]
+
+    scan = membership(
+        name, round_start.replace(minute=42).isoformat(),
+        [member("ABC", market=market, data_date=target)],
+    )
+    for page in stale:
+        result = host.skill("members", scan | {"page_timestamp": page + "+08:00"})
+        assert result["status"] == "version_unverified"
+        assert result["complete"] is False
+    result = host.skill("members", scan | {"page_timestamp": valid_page + "+08:00"})
+    assert result["complete"] is True
+
+
+def test_hourly_4a_lagging_composite_drills_down_and_verifies_members_per_market(host):
+    day = "2026-12-09"
+    old = "2026-12-07"
+    current = "2026-12-08"
+    name = "老登资产代表"
+    builtin = {"applicability": {"builtin": True}}
+    rows = [
+        group(name, market=None, data_date=old, strength=80, indicator=None),
+        group("未上市公司", market=None, data_date=old, strength=83, indicator=None),
+        group("美元", market=None, data_date=old, strength=100, indicator=None),
+    ]
+    host.tick("2026-12-08T16:00:00")
+    host.skill("board", board(
+        "2026-12-08T16:01:00", "2026-12-08T09:10+08:00", rows,
+    ) | builtin)
+    host.tick("2026-12-08T21:00:00")
+    result = host.skill("board", board(
+        "2026-12-08T21:01:00", "2026-12-08T17:40+08:00",
+        [
+            rows[0] | {"strength": 83, "indicator": "green"},
+            rows[1] | {"strength": 87},
+            rows[2],
+            group("旧A股", market="CN", data_date=old, strength=85),
+        ],
+    ) | builtin)
+    assert result["candidates"] == [name]
+    assert result["publishable_classes"] == []
+
+    scan = host.skill("members", membership(
+        name, "2026-12-08T21:02:00",
+        [
+            member("600566.SH", market="CN", data_date=current, strength=90,
+                   temperature="热", signals=["温转热"]),
+            member("AAPL", market="US", data_date=old, strength=85,
+                   temperature="热", signals=["温转热"]),
+            member("UNKNOWN_MKT", market="JP", data_date=current, strength=85,
+                   temperature="热", signals=["温转热"]),
+        ],
+        page_timestamp="2026-12-08T16:40+08:00",
+    ))
+    assert scan["complete"] is True
+    assert [(row["instrument_id"], row["data_date"]) for row in scan["members"]] == [
+        ("600566.SH", current),
+    ]
+    assert [
+        (row["instrument_id"], row["status"], row["applicable"])
+        for row in scan["stale_members"]
+    ] == [("AAPL", "stale_date", False), ("UNKNOWN_MKT", "stale_date", False)]
+
+    export = host.run_offline(visual_export_command(
+        host, "2026-12-08T21:10+08:00", day=day, launched_at="2026-12-08T16:00+08:00",
+    ), capture_output=True, text=True, timeout=10)
+    assert export.returncode == 0, export.stderr
+    evidence = json.loads(export.stdout)
+    parent = next(
+        row for row in evidence["board_acquisition"]["rows"] if row["name"] == name
+    )
+    assert parent["row_date"] == old
+    members = evidence["classes"][name]["members"]
+    assert [(row["instrument_id"], row["data_date"]) for row in members] == [
+        ("600566.SH", current),
+    ]

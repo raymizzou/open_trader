@@ -17,6 +17,13 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+from trend_v3.market_calendars import (  # noqa: E402
+    builtin_applicability,
+    target_dates,
+    valid_date,
+)
+
 
 def load_report(path, *, parse_float=float, raw=None):
     """Reconcile owned recorded events from fixed revision siblings, offline only.
@@ -315,18 +322,6 @@ def recorded_instrument_heat(path, report, *, frame_aliases=None):
         key: str(next(iter(scores))) if len(scores) == 1 else "待核"
         for key, scores in values.items()
     }
-
-
-def valid_date(value):
-    try:
-        return (
-            date.fromisoformat(value).isoformat()
-            if isinstance(value, str)
-            and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value)
-            else None
-        )
-    except ValueError:
-        return None
 
 
 LOOKUP_LABELS = {"miss": "查不到", "pending": "待核"}
@@ -2154,32 +2149,6 @@ def confirm_publication(
         save(path, state)
 
 
-def target_dates(report_day, calendars):
-    """Freeze D-1, or the last verified local closing session on/before D-1."""
-    previous = date.fromisoformat(report_day) - timedelta(days=1)
-    result = {}
-    for market, calendar in calendars.items():
-        target = None
-        if calendar.get("source"):
-            if calendar.get("kind") == "continuous":
-                target = previous.isoformat()
-            elif calendar.get("kind") == "equity":
-                through = valid_date(calendar.get("covered_through"))
-                sessions = calendar.get("sessions", [])
-                if (
-                    through
-                    and through >= previous.isoformat()
-                    and sessions
-                    and all(valid_date(value) for value in sessions)
-                ):
-                    eligible = [
-                        value for value in sessions if value <= previous.isoformat()
-                    ]
-                    target = max(eligible) if eligible else None
-        result[market] = target
-    return result
-
-
 def report_signal_plan(report):
     payload = report.get("signal_search", {})
     parent = payload.get("board", {})
@@ -2869,7 +2838,7 @@ def main():
         choices=(
             "targets", "init", "claim", "assess", "confirm", "search-plan", "closeout",
             "component-observations", "favorite-membership", "favorite-seal",
-            "export-visual-evidence",
+            "export-visual-evidence", "builtin-calendars",
         ),
     )
     parser.add_argument(
@@ -2900,6 +2869,27 @@ def main():
     parser.add_argument("--observation", type=Path)
     args = parser.parse_args()
     try:
+        if args.action == "builtin-calendars":
+            if args.day is None or args.input is not None:
+                parser.error("builtin-calendars requires --day and accepts --input")
+            overrides = None
+            if args.pool_input is not None:
+                payload = json.loads(args.pool_input.read_bytes())
+                overrides = payload.get("calendars", payload)
+                if not isinstance(overrides, dict):
+                    raise ValueError("Calendar overrides must map markets to proofs")
+            value = builtin_applicability(args.day, overrides=overrides)
+            validate_targets(args.day, value, require_proof=value["targets"])
+            for market, proof in (overrides or {}).items():
+                if not isinstance(proof, dict) or (
+                    value["targets"][market] is None and proof.get("state") != "unknown"
+                ):
+                    raise ValueError(f"Invalid calendar override for {market}")
+            if args.output is not None:
+                save(args.output, value)
+            else:
+                print(json.dumps(value, ensure_ascii=False))
+            return
         if args.action == "export-visual-evidence":
             from hourly_visual import export_visual_evidence
 
