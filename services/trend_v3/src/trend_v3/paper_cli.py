@@ -55,14 +55,15 @@ def utc_now():
 
 def settings(home):
     path = home / ".config/trend-v3/paper-entry/settings.json"
-    if not path.exists():
-        return {
-            "host": os.getenv("OPEN_TRADER_FUTU_HOST", "127.0.0.1"),
-            "port": int(os.getenv("OPEN_TRADER_FUTU_PORT", "11111")),
-        }
-    config = read_json(path)
-    if config.get("environment") != "SIMULATE":
-        raise ValueError("paper broker configuration must be explicitly SIMULATE")
+    config = {}
+    if path.exists():
+        config = read_json(path)
+        if config.get("environment") != "SIMULATE":
+            raise ValueError("paper broker configuration must be explicitly SIMULATE")
+    if "host" not in config:
+        config["host"] = os.getenv("OPEN_TRADER_FUTU_HOST", "127.0.0.1")
+    if "port" not in config:
+        config["port"] = int(os.getenv("OPEN_TRADER_FUTU_PORT", "11111"))
     return config
 
 
@@ -89,17 +90,16 @@ class PlanningOnlyBinanceBroker:
 
 
 def build_broker(home, config, *, clock=utc_now):
-    futu = FutuPaperBroker(config, clock=clock)
     binance_cfg = config.get("binance")
     if binance_cfg is None:
-        return futu
+        return FutuPaperBroker(config, clock=clock)
     if not isinstance(binance_cfg, dict):
         raise ValueError("invalid binance paper configuration")
     enabled = binance_cfg.get("enabled", True)
     if type(enabled) is not bool:
         raise ValueError("invalid binance paper configuration")
     if not enabled:
-        return futu
+        return FutuPaperBroker(config, clock=clock)
     if "api_key" in binance_cfg or "api_secret" in binance_cfg:
         raise ValueError(
             "binance credentials must be stored in a separate private file"
@@ -107,10 +107,14 @@ def build_broker(home, config, *, clock=utc_now):
     if binance_cfg.get("environment") != "SIMULATE":
         raise ValueError("paper broker configuration must be explicitly SIMULATE")
     try:
-        if "base_url" in binance_cfg:
-            validate_futures_demo_url(binance_cfg["base_url"])
-        if "proxy_url" in binance_cfg:
-            validate_proxy_url(binance_cfg["proxy_url"])
+        for key, validate in (
+            ("base_url", validate_futures_demo_url), ("proxy_url", validate_proxy_url),
+        ):
+            if key in binance_cfg:
+                url = binance_cfg[key]
+                if not isinstance(url, str) or not url:
+                    raise ValueError("invalid binance paper configuration")
+                validate(url)
     except (ProbeSecurityError, TypeError) as error:
         raise ValueError("invalid binance paper configuration") from error
 
@@ -138,12 +142,21 @@ def build_broker(home, config, *, clock=utc_now):
                 )
             )
         ):
-            return futu
+            return FutuPaperBroker(config, clock=clock)
         raise
-    return CompositePaperBroker([
-        futu_route(futu),
-        binance_route(PlanningOnlyBinanceBroker(binance)),
-    ])
+    try:
+        accounts = {
+            name: account for name, account in config.get("accounts", {}).items()
+            if not isinstance(account, dict) or account.get("category") != "crypto"
+        }
+        futu = FutuPaperBroker(config | {"accounts": accounts}, clock=clock)
+        return CompositePaperBroker([
+            futu_route(futu),
+            binance_route(PlanningOnlyBinanceBroker(binance)),
+        ])
+    except Exception:
+        binance.close()
+        raise
 
 
 def emit(value):

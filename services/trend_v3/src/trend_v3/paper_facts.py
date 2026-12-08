@@ -1536,7 +1536,7 @@ def previous_close_gap(
 
 def preflight_observations(rows, report, selection, root, broker, now, *, allow_late):
     result = {}
-    stock_routes = {}
+    cached_routes = {}
     report_day = day(report["date"])
     for row in rows:
         path = row["projection_path"]
@@ -1589,8 +1589,8 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
             if gap is not None:
                 item["reason"] = gap
                 continue
-        if product == "stock" and route_key in stock_routes:
-            item.update(stock_routes[route_key], observation=row)
+        if route_key in cached_routes:
+            item.update(cached_routes[route_key], observation=row)
             continue
         try:
             raw = ObservationRouteFacts(root, row, info={"cutoff": report["cutoff"]})
@@ -1636,8 +1636,8 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
                 CRYPTO_ROUTE_SOURCE if product == "crypto" else OPEND_ROUTE_SOURCE,
             )
             item["session"] = session
-        if product == "stock":
-            stock_routes[route_key] = item
+        if product == "stock" or (product == "crypto" and "route" in item):
+            cached_routes[route_key] = item
     return result
 
 
@@ -1675,12 +1675,6 @@ def record_facts(
     when = target(collection, market, report_day)
     if when is None or day(asset.get("data_date")) != when:
         raise FactsMissing("data_date_unverified")
-    if (
-        product == "crypto"
-        and has_crypto_perpetual_broker(broker)
-        and continuous_target(collection, market, report_day) != when
-    ):
-        raise FactsMissing("market_calendar_unverified")
     owner = identity(asset["instrument_id"])
     entry = asset["watch_eligible"]
     signal = native_signal(
@@ -1717,6 +1711,8 @@ def record_facts(
     if not entry:
         facts["gaps"][path] = "verified_no_signal"
         return
+    if product == "crypto":
+        raise FactsMissing("crypto_route_unverified")
     route, session = build_route(
         broker,
         raw,
@@ -1749,7 +1745,7 @@ def record_facts(
             when,
             signal["version"],
             route,
-            CRYPTO_ROUTE_SOURCE if product == "crypto" else OPEND_ROUTE_SOURCE,
+            OPEND_ROUTE_SOURCE,
         ),
         "session": session,
     }

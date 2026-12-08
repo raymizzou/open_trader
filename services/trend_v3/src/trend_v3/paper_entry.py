@@ -7,6 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .paper_broker import attempt_route_reader, restore_target_scope, scoped_snapshot
 from .paper_evidence import (
     INTEGER_PRODUCTS,
     TAIPEI,
@@ -29,7 +30,7 @@ from .paper_exit import (
     public_exits,
     same_round_available,
 )
-from .paper_futu import MissedOpening
+from .paper_futu import BrokerUnavailable, MissedOpening
 from .paper_risk import (
     Portfolio,
     PortfolioUnknown,
@@ -301,7 +302,6 @@ class PaperEntry:
                 "skipped": skipped,
                 "owner": self.session["owner"],
                 "session": self.session["id"],
-                "account_scope": getattr(self.broker, "account_scope", dict)(),
                 "display_reason_version": 1,
             }
             if "daily_bridge_routes" in facts:
@@ -324,7 +324,12 @@ class PaperEntry:
                 lines.extend(exit_lines)
                 content["held_exits"] = public_exits(exits, include_position=True)
                 content["report_context"] = facts["report_context"]
-                content["account_scope"] = self.broker.account_scope()
+            scope = getattr(self.broker, "account_scope", dict)()
+            content["account_scope"] = (
+                {line["account"]: scope[line["account"]]
+                 for line in lines if line["account"] in scope}
+                if lines else scope
+            )
             content_hash = fingerprint(content)
             if previous and previous["content_hash"] == content_hash:
                 return previous
@@ -492,15 +497,12 @@ class PaperEntry:
             raise PortfolioUnknown("paper_account_unavailable") from error
         portfolios = {}
         gaps = dict.fromkeys(required - known, "account_or_size_unverified")
-        for aliases in groups.values():
+        for route, aliases in groups.items():
             if aliases.isdisjoint(required):
                 continue
             try:
                 accounts = self.broker.snapshot_for(aliases)
-                portfolio = Portfolio(accounts)
-                existing_reservations(
-                    store, portfolio, now, ignored_accounts=known - aliases,
-                )
+                portfolio = self.portfolio(store, now, accounts, route=route)
             except (OSError, RuntimeError):
                 gaps.update(dict.fromkeys(aliases, "paper_account_unavailable"))
             except PortfolioUnknown as error:
@@ -515,10 +517,46 @@ class PaperEntry:
         except (OSError, RuntimeError) as error:
             raise PortfolioUnknown("paper_account_unavailable") from error
 
-    def portfolio(self, store, now, accounts=None):
+    def portfolio(self, store, now, accounts=None, *, route=None):
         result = Portfolio(self.account_snapshot() if accounts is None else accounts)
-        existing_reservations(store, result, now)
+        name_for_attempt = attempt_route_reader(self.broker)
+        if route is None or name_for_attempt is None:
+            existing_reservations(store, result, now)
+        else:
+            def belongs_to_other_route(plan, line):
+                name = name_for_attempt(plan, line)
+                return name is not None and name != route
+
+            existing_reservations(
+                store, result, now, ignore_attempt=belongs_to_other_route,
+            )
         return result
+
+    def frozen_route_key(self, plan, line):
+        if not hasattr(self.broker, "restore_scope"):
+            return ""
+        scope, alias = plan.get("account_scope"), line.get("account")
+        account = scope.get(alias) if isinstance(scope, dict) and text(alias) else None
+        if (
+            not isinstance(account, dict)
+            or not text(account.get("identity"))
+            or account["identity"] != line.get("account_identity")
+            or account.get("currency") != line.get("currency")
+        ):
+            return None
+        route_name = attempt_route_reader(self.broker)
+        return route_name(plan, line) if route_name is not None else ""
+
+    def frozen_scopes_by_route(self, references):
+        scopes = {}
+        if not hasattr(self.broker, "restore_scope"):
+            return scopes
+        for plan, line in references:
+            route = self.frozen_route_key(plan, line)
+            if route is not None:
+                alias = line["account"]
+                scopes.setdefault(route, {})[alias] = plan["account_scope"][alias]
+        return scopes
 
     def stored_plan(self, store, plan_id):
         row = store.execute(
@@ -792,17 +830,32 @@ class PaperEntry:
             if (item is None or line["item"] == item)
             and (opening is None or instant(line["opens_at"]) == opening)
         ]
-        accounts = None
+        snapshots = {}
+        scopes = self.frozen_scopes_by_route((plan, line) for line in lines)
+        snapshot_for = scoped_snapshot(self.broker)
+        restored_scope = None
 
-        def current_portfolio(store):
-            nonlocal accounts
-            if accounts is None:
-                if hasattr(self.broker, "restore_scope"):
-                    self.broker.restore_scope(plan.get("account_scope") or {})
-                accounts = self.account_snapshot()
+        def current_portfolio(store, line):
+            nonlocal restored_scope
+            route = self.frozen_route_key(plan, line)
+            if route is None:
+                raise PortfolioUnknown("portfolio_account_unverified")
+            scope = scopes.get(route)
+            if scope is not None and (
+                route not in snapshots
+                or (snapshot_for is None and restored_scope != route)
+            ):
+                restore_target_scope(self.broker, scope)
+                restored_scope = route
+            if route not in snapshots:
+                snapshots[route] = (
+                    snapshot_for(scope)
+                    if scope is not None and snapshot_for is not None
+                    else self.account_snapshot()
+                )
             # Use one opening snapshot and overlay newly committed local
             # reservations before each independent market/capacity check.
-            return self.portfolio(store, now, accounts)
+            return self.portfolio(store, now, snapshots[route], route=route)
 
         return [
             self.submit_line(plan_id, line, now, retry, current_portfolio, late_reply)
@@ -1047,7 +1100,7 @@ class PaperEntry:
         if (requested := line_quantity(line, quantity)) is None or requested <= 0:
             return "approved_size_unavailable"
         try:
-            portfolio = current_portfolio(store)
+            portfolio = current_portfolio(store, line)
             allowed, reason = portfolio.quantity(
                 line,
                 previous_fills=previous_fills,
@@ -1252,7 +1305,11 @@ class PaperEntry:
             discipline = line["origin"]["discipline"]
             if discipline_for_release(discipline["release"]) != discipline:
                 return "exit_origin_or_order_unverified"
-            self.broker.restore_scope(plan["account_scope"])
+            scopes = self.frozen_scopes_by_route([(plan, line)])
+            scope = scopes.get(self.frozen_route_key(plan, line))
+            if scope is None:
+                return "execution_conditions_unverified"
+            restore_target_scope(self.broker, scope)
             terms, reason = (
                 self.recheck_late(line, self.clock() if self.clock else now)
                 if self.recheck_late else (None, "execution_conditions_unverified")
@@ -1288,17 +1345,16 @@ class PaperEntry:
             ]
         results = []
         for plan, items in tracked:
-            self.broker.restore_scope(plan["account_scope"])
             results.extend(
                 self.reconcile(
                     plan["id"], now=now, pending_only=True, items=items,
-                    _scope_restored=True,
+                    _strict_scope=True,
                 )
             )
         return results
 
     def reconcile(
-        self, plan_id, *, now, pending_only=False, items=None, _scope_restored=False
+        self, plan_id, *, now, pending_only=False, items=None, _strict_scope=False,
     ):
         # Receipt I/O must never hold the SQLite placement lock. Keep a snapshot
         # and discard a late response if another observer/retry changed it.
@@ -1322,19 +1378,35 @@ class PaperEntry:
                 ):
                     continue
                 pending.append((line, dict(attempt)))
-        if (
-            pending
-            and not _scope_restored
-            and hasattr(self.broker, "restore_scope")
-            and plan.get("account_scope")
-        ):
-            try:
-                self.broker.restore_scope(plan["account_scope"])
-            except Exception:
-                pending = []
+        scopes = self.frozen_scopes_by_route((plan, line) for line, _ in pending)
+        restored = {"": True}
+        latest_scope = None
+        isolate_routes = attempt_route_reader(self.broker) is not None
         for line, snapshot in pending:
             observed = self.clock() if self.clock else now
             if pending_only and observed >= instant(line["closes_at"]):
+                continue
+            route = self.frozen_route_key(plan, line)
+            if route is None:
+                if _strict_scope:
+                    raise BrokerUnavailable(
+                        "persisted simulation account scope is unavailable"
+                    )
+                continue
+            if route not in restored or (
+                route in scopes and not isolate_routes
+                and latest_scope != route and restored[route]
+            ):
+                try:
+                    restore_target_scope(self.broker, scopes[route])
+                except Exception:
+                    if _strict_scope:
+                        raise
+                    restored[route] = False
+                else:
+                    restored[route] = True
+                    latest_scope = route
+            if not restored[route]:
                 continue
             try:
                 response = self.broker.find_order(
@@ -1712,10 +1784,8 @@ class PaperEntry:
                 for row in store.execute("SELECT * FROM positions")
             }
         groups = {}
-        scopes = {}
         for attempt in history:
             plan = json.loads(attempt["body"])
-            scopes.update(plan.get("account_scope") or {})
             line = next(row for row in plan["lines"] if row["item"] == attempt["item"])
             filled = quantity_decimal(attempt["filled"])
             if not filled or filled < 0:
@@ -1730,7 +1800,7 @@ class PaperEntry:
                     line["multiplier"],
                 ]
             )
-            group = groups.setdefault(key, {"line": line, "attempts": []})
+            group = groups.setdefault(key, {"line": line, "plan": plan, "attempts": []})
             group["attempts"].append(
                 dict(attempt)
                 | {
@@ -1741,33 +1811,27 @@ class PaperEntry:
             )
         if not groups:
             return
-        try:
-            if hasattr(self.broker, "restore_scope"):
-                self.broker.restore_scope(scopes)
-            accounts = self.broker.snapshot()
-        except (OSError, RuntimeError, ValueError):
-            # A lost account read cannot prove flat or restore old valuations.
-            with transaction(self.database) as store:
-                for key, old in previous.items():
-                    if old.get("source") == "manual":
-                        continue
-                    old["attribution_verified"] = False
-                    old["unrealized_pnl"] = None
-                    if old.get("quantity") == "0":
-                        old["quantity"] = None
-                    old["as_of"] = now.isoformat()
-                    store.execute(
-                        "INSERT OR REPLACE INTO position_history VALUES (?, ?, ?)",
-                        (key, old["as_of"], encode(old)),
-                    )
-                    store.execute(
-                        "UPDATE positions SET body=? WHERE identity=?",
-                        (encode(old), key),
-                    )
-            return
+        scopes = self.frozen_scopes_by_route(
+            (group["plan"], group["line"]) for group in groups.values()
+        )
+        accounts_by_route = {}
+        snapshot_for = scoped_snapshot(self.broker)
         updates = {}
         for key, group in groups.items():
             line, attempts = group["line"], group["attempts"]
+            route = self.frozen_route_key(group["plan"], line)
+            if route is not None and route not in accounts_by_route:
+                try:
+                    scope = scopes.get(route)
+                    if scope is not None:
+                        restore_target_scope(self.broker, scope)
+                    accounts_by_route[route] = (
+                        snapshot_for(scope)
+                        if scope is not None and snapshot_for is not None
+                        else self.broker.snapshot()
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    accounts_by_route[route] = {}
             old = previous.get(key, {})
             flat = old.get("flat_attempts", {})
             quantity, cost, known_cost = Decimal(0), Decimal(0), True
@@ -1796,7 +1860,7 @@ class PaperEntry:
                 if len(directions) <= 1 and (not reductions or directions == {1})
                 and (not reductions or signed_quantity >= reductions) else None
             )
-            account = accounts.get(line["account"], {})
+            account = accounts_by_route.get(route, {}).get(line["account"], {})
             positions = account.get("positions")
             valid = (
                 account.get("environment") == "SIMULATE"
@@ -2011,8 +2075,15 @@ class PaperEntry:
             "SELECT quantity FROM approvals WHERE plan = ? AND item = ?",
             (plan_id, line["item"]),
         ).fetchone()
-        if approved and quantity_decimal(approved["quantity"]) == 0:
+        amount = quantity_decimal(approved["quantity"]) if approved else None
+        if amount == 0:
             return self.outcome(line, "denied", reason="ray_denied")
+        if (
+            amount is not None and amount > 0
+            and line.get("product") == "crypto"
+            and line.get("contract_type") == "PERPETUAL"
+        ):
+            return self.outcome(line, "skipped", reason="crypto_execution_not_enabled")
         if now < instant(line["opens_at"]):
             reason = "waiting_for_open" if approved else "waiting_for_ray"
             return self.outcome(line, "pending", reason=reason)
