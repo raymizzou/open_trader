@@ -10,6 +10,14 @@
 - 扩展 `hourly_visual.py` 支持期权系列二级下钻（`page: "series_components"`）：一级成分页命中带「温转热」/「凉转寒」的期权系列（如 `股指期权 → 深证100ETF认沽`）后保持待完成，直至全部触发系列扫全到期月合约列表并具备组尾证明（如命中 `深证100ETF沽3月4100 / 90007852`）才判完备并归档导出。
 - 更新 `paper_evidence.py`、`paper_facts.py` 与 `paper_public.py`：做多「温转热」当前温度对称放行 `热` / `沸`（覆盖 held-exit 开仓复核）；新增公开策略函数强制校验「老登资产代表」做多方向已核实成分页内强度 `≥ 80`（不收窄其他大类）；`preflight_observations()` 对 `option` 显式跳过模拟盘下单（提示「模拟盘暂不支持期权下单（日报已保留可开仓）」），不再触发 OpenD 请求或连坐阻断同日支持品种生成编号计划；解除 `bridge_coverage_gap()` 对无关空市场键及无单一市场组合行的整份连坐阻断。继续严格沿用人工确认后提交模拟仓，并同步更新两份 `SKILL.md`（本工单范围解除 2026-11-26 选股冻结）。此为源码候选，Mini 定时发布切换及宿主机私有分组层对齐需另行授权。
 
+## 2026-12-08 — Trend V3 新增微信远程辅助恢复 Skill 与配套脚本（#627）
+
+- 新增独立仓库 Skill `services/trend_v3/.agents/skills/wechat-remote-recovery/`（`SKILL.md` 及配套可执行脚本 `capture_wechat_qr.py`、`deliver_qr.py`、`open_trend_pro.swift`），沉淀 L1/L2/L3 分层恢复流程、真风控（滑块/验证码/短信/封禁）硬停手红线、微信禁止单手机相册扫码的平台约束（需第二块屏配合摄像头或远程桌面），以及与既有 `daily_wechat_probe.py`、`trend-animals-visual` 和 `hourly_visual.py recover` 的衔接。
+- `capture_wechat_qr.py` 仅截标题为官方微信的登录窗（`0600` 非符号链接），本地同时用 macOS Vision 二维码与文字识别核验桌面端登录二维码 URL 格式（不输出原始登录 token）并硬拦截安全挑战（`security_challenge` 零重启）；仅在超时轮询且正向确认为常规重登/转圈页后允许受控优雅重启（默认 `max_restarts=2`），并提供 `wait-login` 轮询 CoreGraphics 在屏主窗（`is_onscreen=True` 且 `>=700×500`，忽略隐藏残留的 `280×380` 登录窗）。
+- `deliver_qr.py` 将飞书 OpenAPI 地址/凭据/接收人、可选 1:1 共享 iCloud 目录/必选 `expected_owner` 与 `cloud-metadata` 路径全部外置到私有 `0600` 非符号链接配置或显式 CLI 参数（仓库零硬编码敏感配置或个人路径）；发送与清理前先做完整 PNG 结构校验，飞书通道支持 `multipart/form-data` 上传发图（超时 ≥15s，默认 20s），硬拦截群聊 `chat_id`，对 `99991672` 脱敏回报 `missing_upload_scope`，并在 `finally` 必删本地临时二维码且独立上报清理失败状态；可选共享 iCloud 通道通过持有 `dir_fd` 绑定同一目录身份校验 `shared=true`、`expected_owner` 与 `uploaded=true`，使用时间戳文件名防缓存并只清理 `wechat-login-qr-*.png`、不触碰 `.html` 日报文件。
+- `open_trend_pro.swift` 按组件防符号链接校验外置 `0600` 配置与 CLI 优先覆盖，每次点击前核验 `CGPreflightPostEventAccess()`、`com.tencent.xinWeChat` 前置、在屏主窗边界及点击点顶层未遮挡（`topmostWindowAt`），以 `CGEvent`（含 `.mouseMoved`）绕过微信 4.x 主窗防截屏白屏与 `AXError.notImplemented` 打开「趋势动物Pro」，并提供零 UI 事件的 `--self-test` 与 `--dry-run`。
+- 本变更仅新增 Skill、脚本与离线单测 `services/trend_v3/tests/test_wechat_remote_recovery_skill.py`，不改动宿主机自动调度脚本、本机全局目录或 Mini 定时发布版本。
+
 ## 2026-12-07 — Trend V3 执行内核兼容小数数量与多券商路由底座（#617）
 
 - 模拟盘执行内核（`paper_evidence.py`、`paper_risk.py`、`paper_entry.py`、`paper_store.py` 及相关读取方）支持精确 `Decimal` 数量与小数步长（`step_size`），覆盖 2% 预算向下取整、敞口预留、部分成交与重试核对，并消除浮点舍入漂移。股票、ETF 与期货路由仍保持既有整数 `lot` 强校验与计划指纹不变。
