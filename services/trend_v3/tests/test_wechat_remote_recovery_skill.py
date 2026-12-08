@@ -1,0 +1,868 @@
+"""Tests for the Trend V3 WeChat remote recovery skill."""
+
+import io
+import json
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import HTTPError
+
+import pytest
+
+SERVICE_ROOT = Path(__file__).resolve().parents[1]
+SKILL_DIR = SERVICE_ROOT / ".agents/skills/wechat-remote-recovery"
+SKILL_MD = SKILL_DIR / "SKILL.md"
+SCRIPTS_DIR = SKILL_DIR / "scripts"
+OFFICIAL_WECHAT = "/Applications/WeChat.app/Contents/MacOS/WeChat"
+
+
+@pytest.fixture
+def skill_scripts(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS_DIR))
+    return SCRIPTS_DIR
+
+
+def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    match = re.match(r"\A---\n(.*?)\n---\n(.*)$", text, flags=re.S)
+    assert match, "SKILL.md must begin with YAML frontmatter delimited by ---"
+    data: dict[str, str] = {}
+    for line in match.group(1).splitlines():
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        key, sep, value = line.partition(":")
+        assert sep == ":", f"Invalid frontmatter line: {line!r}"
+        data[key.strip()] = value.strip().strip("'\"")
+    return data, match.group(2)
+
+
+def test_skill_document_contract() -> None:
+    assert SKILL_MD.is_file(), "SKILL.md must exist"
+    content = SKILL_MD.read_text(encoding="utf-8")
+    frontmatter, body = _parse_frontmatter(content)
+
+    assert frontmatter.get("name") == "wechat-remote-recovery"
+    assert len(frontmatter.get("description", "")) >= 20
+
+    # Relative markdown links to all three bundled scripts.
+    for rel_path in (
+        "./scripts/capture_wechat_qr.py",
+        "./scripts/deliver_qr.py",
+        "./scripts/open_trend_pro.swift",
+    ):
+        assert f"({rel_path})" in body, f"Missing relative link to {rel_path}"
+
+    # Layered recovery paths (L1 / L2 / L3) and key live findings/handoffs.
+    for marker in (
+        "L1",
+        "L2",
+        "L3",
+        "/Applications/WeChat.app",
+        "进入微信",
+        "为了你的账号安全，请重新登录",
+        "max_restarts",
+        "趋势动物Pro",
+        "daily_wechat_probe.py",
+        "trend-animals-visual",
+        "hourly_visual.py recover",
+    ):
+        assert marker in body, f"Missing required workflow marker: {marker}"
+
+    # Platform constraint: mobile blocks album / long-press login QR scan.
+    assert "无法识别" in body
+    assert "second screen" in body.lower() or "另一块屏幕" in body
+    assert "Screen Sharing" in body or "屏幕共享" in body
+
+    # macOS TCC prerequisites.
+    assert "Screen Recording" in body
+    assert "Accessibility" in body
+
+    # External 0600 config rules.
+    assert "0600" in body
+    assert "wechat-alert.json" in body
+    assert "wechat-recovery.json" in body
+    assert "symlink" in body.lower()
+
+    # Hard-stop rules (distinct from routine re-login) and forbidden channels/reads.
+    lower = body.lower()
+    for hard_stop in ("captcha", "slider", "sms", "friend", "freeze", "ban"):
+        assert hard_stop in lower, f"Missing hard-stop rule for {hard_stop}"
+    assert "MMKV" in body
+    assert "Library/Containers" in body
+    assert "chat_id" in body
+
+    # Zero orphaned temp-file shell patterns in SKILL.md.
+    assert "mktemp -t" not in body
+    assert "capture_wechat_qr.py capture --max-restarts 2" in body
+
+    # Zero hardcoded secrets, personal identifiers, or personal user paths in skill dir.
+    forbidden_patterns = (
+        r"/Users/[A-Za-z0-9._-]+",
+        r"Library/Mobile Documents",
+        r"\bcli_[A-Za-z0-9]{10,}",
+        r"\bou_[0-9a-fA-F]{12,}",
+        r"\boc_[0-9a-fA-F]{12,}",
+        r"open\.feishu\.cn/open-apis/bot/v2/hook/[A-Za-z0-9-]{8,}",
+        r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+    )
+    for path in sorted(SKILL_DIR.rglob("*")):
+        if (
+            path.is_file()
+            and "__pycache__" not in path.parts
+            and path.suffix != ".pyc"
+        ):
+            text = path.read_text(encoding="utf-8")
+            for pattern in forbidden_patterns:
+                assert not re.search(pattern, text, flags=re.I), (
+                    f"Forbidden sensitive/personal pattern {pattern!r} in {path}"
+                )
+
+
+def _fake_ps(rows: str):
+    def run(argv, **_kwargs):
+        assert argv == ["/bin/ps", "-eo", "pid=,ppid=,comm=,args="]
+        return subprocess.CompletedProcess(argv, 0, stdout=rows.encode())
+
+    return run
+
+
+def test_capture_wechat_qr_restart_and_decode_gate(
+    tmp_path: Path, skill_scripts,
+) -> None:
+    import capture_wechat_qr
+
+    clock = [0.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    ps = _fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n")
+
+    # (a) Already logged-in main window returns already_logged_in with zero restarts.
+    restarts: list[set[int]] = []
+    captures: list[int] = []
+    out_a = tmp_path / "already.png"
+    res_a = capture_wechat_qr.capture_qr(
+        output_path=out_a,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [
+            {
+                "layer": 0,
+                "owner": "WeChat",
+                "pid": 101,
+                "name": "微信",
+                "window_number": 41,
+                "is_onscreen": True,
+                "width": 280,
+                "height": 380,
+            },
+            {
+                "layer": 0,
+                "owner": "WeChat",
+                "pid": 101,
+                "name": "微信",
+                "window_number": 42,
+                "is_onscreen": True,
+                "width": 920,
+                "height": 680,
+            },
+        ],
+        capture_runner=lambda wid, _p: captures.append(wid),
+        qr_decoder=lambda _p: pytest.fail("should not decode when logged in"),
+        restart_runner=lambda pids: restarts.append(pids),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_a.status == "already_logged_in"
+    assert res_a.restarts == 0
+    assert restarts == []
+    assert captures == []
+    assert not out_a.exists()
+
+    # (b) Attempt 1 blurred QR triggers 1 graceful restart; attempt 2 valid QR succeeds.
+    restarts.clear()
+    captures.clear()
+    decode_calls = [0]
+    out_b = tmp_path / "qr.png"
+
+    def capture_png(wid: int, path: Path) -> None:
+        captures.append(wid)
+        path.write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
+        path.chmod(0o644)  # Ensure capture_qr hardens output to 0600.
+
+    def decode_on_second(_path: Path) -> list[str]:
+        decode_calls[0] += 1
+        if decode_calls[0] == 1:
+            return []
+        return ["https://login.weixin.qq.com/l/AbCdEf123456"]
+
+    res_b = capture_wechat_qr.capture_qr(
+        output_path=out_b,
+        max_restarts=2,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [
+            {
+                "layer": 0,
+                "owner": "WeChat",
+                "pid": 101,
+                "name": "微信",
+                "window_number": 55,
+                "is_onscreen": True,
+                "width": 280,
+                "height": 380,
+            },
+        ],
+        capture_runner=capture_png,
+        qr_decoder=decode_on_second,
+        restart_runner=lambda pids: restarts.append(pids),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_b.status == "qr_ready"
+    assert res_b.restarts == 1
+    assert res_b.qr_verified is True
+    assert res_b.qr_host == "login.weixin.qq.com"
+    assert not hasattr(res_b, "qr_payload")
+    assert "AbCdEf123456" not in json.dumps(asdict(res_b))
+    assert len(restarts) == 1 and restarts[0] == {101}
+    assert captures == [55, 55]
+    assert out_b.is_file()
+    assert stat.S_IMODE(out_b.stat().st_mode) == 0o600
+
+    # (c) Exceeding max_restarts=2 fails closed (qr_not_ready) and removes temp PNG.
+    restarts.clear()
+    out_c_dir = tmp_path / "fail_dir"
+    out_c_dir.mkdir()
+    out_c = out_c_dir / "never-ready.png"
+    res_c = capture_wechat_qr.capture_qr(
+        output_path=out_c,
+        max_restarts=2,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [
+            {
+                "layer": 0,
+                "owner": "WeChat",
+                "pid": 101,
+                "name": "微信",
+                "window_number": 77,
+                "is_onscreen": True,
+                "width": 280,
+                "height": 380,
+            },
+        ],
+        capture_runner=capture_png,
+        qr_decoder=lambda _p: [],
+        restart_runner=lambda pids: restarts.append(pids),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_c.status == "qr_not_ready"
+    assert res_c.restarts == 2
+    assert len(restarts) == 2
+    assert not out_c.exists()
+    assert list(out_c_dir.iterdir()) == []
+
+    # (d) Symlink output paths are rejected without writing target.
+    real_target = tmp_path / "real-target.png"
+    real_target.write_bytes(b"untouched")
+    sym_out = tmp_path / "sym-qr.png"
+    sym_out.symlink_to(real_target)
+    with pytest.raises(ValueError, match="symlink"):
+        capture_wechat_qr.capture_qr(
+            output_path=sym_out,
+            ps_runner=ps,
+            screen_capture_preflight=lambda: True,
+            window_list_provider=lambda: pytest.fail("must fail before window probe"),
+            capture_runner=lambda *_a: pytest.fail("must not capture"),
+            qr_decoder=lambda _p: pytest.fail("must not decode"),
+            restart_runner=lambda _p: pytest.fail("must not restart"),
+        )
+    assert real_target.read_bytes() == b"untouched"
+
+
+def test_capture_wait_for_login_transition(skill_scripts) -> None:
+    import capture_wechat_qr
+
+    clock = [100.0]
+    sleeps: list[float] = []
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    polls = [0]
+
+    def window_transition() -> list[dict]:
+        polls[0] += 1
+        base = [
+            {
+                "layer": 0,
+                "owner": "WeChat",
+                "pid": 101,
+                "name": "微信",
+                "window_number": 10,
+                "is_onscreen": True,
+                "width": 280,
+                "height": 380,
+            },
+            {
+                "layer": 1,
+                "owner": "WeChat",
+                "pid": 101,
+                "name": "微信",
+                "window_number": 11,
+                "is_onscreen": True,
+                "width": 900,
+                "height": 700,
+            },
+            {
+                "layer": 0,
+                "owner": "Chrome",
+                "pid": 202,
+                "name": "微信",
+                "window_number": 12,
+                "is_onscreen": True,
+                "width": 900,
+                "height": 700,
+            },
+            {
+                "layer": 0,
+                "owner": "WeChat",
+                "pid": 101,
+                "name": "微信",
+                "window_number": 13,
+                "is_onscreen": False,
+                "width": 900,
+                "height": 700,
+            },
+            {
+                "layer": 0,
+                "owner": "WeChat",
+                "pid": 101,
+                "name": "微信",
+                "window_number": 14,
+                "width": 900,
+                "height": 700,
+            },
+        ]
+        if polls[0] >= 3:
+            base.append(
+                {
+                    "layer": 0,
+                    "owner": "WeChat",
+                    "pid": 101,
+                    "name": "微信",
+                    "window_number": 99,
+                    "is_onscreen": True,
+                    "width": 700,
+                    "height": 500,
+                }
+            )
+        return base
+
+    res_ok = capture_wechat_qr.wait_for_login(
+        timeout=10.0,
+        poll_interval=2.0,
+        window_list_provider=window_transition,
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_ok.status == "logged_in"
+    assert res_ok.window_id == 99
+    assert res_ok.elapsed == 4.0
+    assert sleeps == [2.0, 2.0]
+
+    # Timeout case with zero real sleep when main window never appears.
+    clock[0] = 0.0
+    sleeps.clear()
+    res_timeout = capture_wechat_qr.wait_for_login(
+        timeout=5.0,
+        poll_interval=2.0,
+        window_list_provider=lambda: [
+            {
+                "layer": 0,
+                "owner": "WeChat",
+                "pid": 101,
+                "name": "微信",
+                "window_number": 10,
+                "is_onscreen": True,
+                "width": 280,
+                "height": 380,
+            }
+        ],
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_timeout.status == "timeout"
+    assert res_timeout.elapsed == 5.0
+    assert sleeps == [2.0, 2.0, 1.0]
+
+
+def _write_private_json(path: Path, data: dict, mode: int = 0o600) -> Path:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def test_deliver_qr_feishu_app_and_security_guards(
+    tmp_path: Path, skill_scripts,
+) -> None:
+    import deliver_qr
+
+    root = tmp_path.resolve()
+    app_id = "cli_fixture_sensitive_id"
+    app_secret = "sec_fixture_secret_value"
+    receive_id = "ou_fixture_sensitive_recipient"
+    token = "t-fixture-secret-token-xyz"
+    custom_base = "https://feishu-custom.example.invalid/open-apis"
+
+    def fail_transport(*_args, **_kwargs):
+        pytest.fail("HTTP transport must not be called for invalid configs")
+
+    # (a) Reject 0644 / symlinked config & env_file, insecure api_base, and chat_id.
+    qr_a = root / "qr-a.png"
+    qr_a.write_bytes(b"png-bytes")
+
+    cfg_0644 = _write_private_json(
+        root / "cfg-0644.json",
+        {
+            "type": "feishu_app",
+            "app_id": app_id,
+            "app_secret": app_secret,
+            "receive_id_type": "open_id",
+            "receive_id": receive_id,
+        },
+        mode=0o644,
+    )
+    with pytest.raises(ValueError):
+        deliver_qr.deliver_feishu(
+            qr_a, config_path=cfg_0644, http_transport=fail_transport
+        )
+
+    qr_a.write_bytes(b"png-bytes")
+    cfg_real = _write_private_json(
+        root / "cfg-real.json",
+        {
+            "type": "feishu_app",
+            "app_id": app_id,
+            "app_secret": app_secret,
+            "receive_id_type": "open_id",
+            "receive_id": receive_id,
+        },
+        mode=0o600,
+    )
+    cfg_sym = root / "cfg-sym.json"
+    cfg_sym.symlink_to(cfg_real)
+    with pytest.raises(ValueError):
+        deliver_qr.deliver_feishu(
+            qr_a, config_path=cfg_sym, http_transport=fail_transport
+        )
+
+    # env_file with 0644 or symlink must also be rejected.
+    env_0644 = root / "bad.env"
+    env_0644.write_text(
+        f"OPEN_TRADER_FEISHU_APP_ID={app_id}\n"
+        f"OPEN_TRADER_FEISHU_APP_SECRET={app_secret}\n"
+        "OPEN_TRADER_FEISHU_RECEIVE_ID_TYPE=open_id\n"
+        f"OPEN_TRADER_FEISHU_RECEIVE_ID={receive_id}\n",
+        encoding="utf-8",
+    )
+    env_0644.chmod(0o644)
+    cfg_env_bad = _write_private_json(
+        root / "cfg-env-bad.json",
+        {"type": "feishu_app", "env_file": str(env_0644)},
+    )
+    qr_a.write_bytes(b"png-bytes")
+    with pytest.raises(ValueError):
+        deliver_qr.deliver_feishu(
+            qr_a, config_path=cfg_env_bad, http_transport=fail_transport
+        )
+
+    env_good = root / "good.env"
+    env_good.write_text(env_0644.read_text(encoding="utf-8"), encoding="utf-8")
+    env_good.chmod(0o600)
+    env_sym = root / "sym.env"
+    env_sym.symlink_to(env_good)
+    cfg_env_sym = _write_private_json(
+        root / "cfg-env-sym.json",
+        {"type": "feishu_app", "env_file": str(env_sym)},
+    )
+    qr_a.write_bytes(b"png-bytes")
+    with pytest.raises(ValueError):
+        deliver_qr.deliver_feishu(
+            qr_a, config_path=cfg_env_sym, http_transport=fail_transport
+        )
+
+    # Reject non-HTTPS and credential-bearing api_base.
+    for bad_base in (
+        "http://open.feishu.cn/open-apis",
+        "https://user:pass@open.feishu.cn/open-apis",
+    ):
+        cfg_bad_base = _write_private_json(
+            root / "cfg-bad-base.json",
+            {
+                "type": "feishu_app",
+                "app_id": app_id,
+                "app_secret": app_secret,
+                "receive_id_type": "open_id",
+                "receive_id": receive_id,
+                "api_base": bad_base,
+            },
+        )
+        qr_a.write_bytes(b"png-bytes")
+        with pytest.raises(ValueError):
+            deliver_qr.deliver_feishu(
+                qr_a, config_path=cfg_bad_base, http_transport=fail_transport
+            )
+
+    # Hard-block chat_id for sensitive login QR delivery.
+    cfg_chat = _write_private_json(
+        root / "cfg-chat.json",
+        {
+            "type": "feishu_app",
+            "app_id": app_id,
+            "app_secret": app_secret,
+            "receive_id_type": "chat_id",
+            "receive_id": "oc_group_forbidden",
+        },
+    )
+    qr_a.write_bytes(b"png-bytes")
+    with pytest.raises(ValueError, match="chat_id"):
+        deliver_qr.deliver_feishu(
+            qr_a, config_path=cfg_chat, http_transport=fail_transport
+        )
+
+    # (b) Upload multipart/form-data PNG + send msg_type=image + optional caption;
+    #     verify env_file + api_base override + delete_after=True in finally.
+    env_full = root / "full.env"
+    env_full.write_text(
+        f'OPEN_TRADER_FEISHU_APP_ID="{app_id}"\n'
+        f"OPEN_TRADER_FEISHU_APP_SECRET='{app_secret}'\n"
+        "OPEN_TRADER_FEISHU_RECEIVE_ID_TYPE=user_id\n"
+        f"OPEN_TRADER_FEISHU_RECEIVE_ID={receive_id}\n"
+        f"OPEN_TRADER_FEISHU_API_BASE={custom_base}/\n",
+        encoding="utf-8",
+    )
+    env_full.chmod(0o600)
+    cfg_valid = _write_private_json(
+        root / "cfg-valid.json",
+        {"type": "feishu_app", "env_file": str(env_full)},
+    )
+    png_bytes = b"\x89PNG\r\n\x1a\nfake-qr-image-bytes"
+    qr_b = root / "qr-b.png"
+    qr_b.write_bytes(png_bytes)
+
+    requests: list[tuple[str, bytes, dict[str, str], float]] = []
+
+    def ok_transport(url: str, body: bytes, headers: dict[str, str], timeout: float):
+        requests.append((url, body, headers, timeout))
+        assert timeout >= 15.0
+        if url.endswith("/auth/v3/tenant_access_token/internal"):
+            return json.dumps({"code": 0, "tenant_access_token": token}).encode()
+        if url.endswith("/im/v1/images"):
+            return json.dumps(
+                {"code": 0, "data": {"image_key": "img_v3_qr_123"}}
+            ).encode()
+        if "/im/v1/messages" in url:
+            return json.dumps(
+                {"code": 0, "data": {"message_id": "om_msg_456"}}
+            ).encode()
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    res_ok = deliver_qr.deliver_feishu(
+        qr_b,
+        config_path=cfg_valid,
+        caption="Please scan with phone camera on a second screen.",
+        http_transport=ok_transport,
+    )
+    assert res_ok.status == "sent"
+    assert res_ok.image_key == "img_v3_qr_123"
+    assert not qr_b.exists()
+    assert len(requests) == 4
+    assert requests[0][0] == f"{custom_base}/auth/v3/tenant_access_token/internal"
+    assert requests[1][0] == f"{custom_base}/im/v1/images"
+    assert requests[1][2]["Authorization"] == f"Bearer {token}"
+    assert requests[1][2]["Content-Type"].startswith("multipart/form-data; boundary=")
+    assert b'name="image_type"' in requests[1][1] and b"message" in requests[1][1]
+    assert b'name="image"' in requests[1][1] and png_bytes in requests[1][1]
+    assert requests[2][0] == f"{custom_base}/im/v1/messages?receive_id_type=user_id"
+    cap_payload = json.loads(requests[2][1].decode("utf-8"))
+    assert cap_payload["msg_type"] == "text"
+    assert "second screen" in json.loads(cap_payload["content"])["text"]
+    assert cap_payload["receive_id"] == receive_id
+    assert requests[3][0] == f"{custom_base}/im/v1/messages?receive_id_type=user_id"
+    msg_payload = json.loads(requests[3][1].decode("utf-8"))
+    assert msg_payload["msg_type"] == "image"
+    assert json.loads(msg_payload["content"]) == {"image_key": "img_v3_qr_123"}
+    assert msg_payload["receive_id"] == receive_id
+
+    # Local QR file is also deleted in finally when delivery fails.
+    qr_fail = root / "qr-fail.png"
+    qr_fail.write_bytes(png_bytes)
+
+    def failing_transport(url: str, _body: bytes, _headers: dict[str, str], _to: float):
+        if url.endswith("/auth/v3/tenant_access_token/internal"):
+            return json.dumps({"code": 0, "tenant_access_token": token}).encode()
+        raise TimeoutError(f"timeout reaching {custom_base} with {token}")
+
+    res_fail = deliver_qr.deliver_feishu(
+        qr_fail, config_path=cfg_valid, http_transport=failing_transport
+    )
+    assert res_fail.status == "failed"
+    assert not qr_fail.exists()
+    serialized_fail = json.dumps(res_fail.__dict__)
+    for secret in (app_id, app_secret, receive_id, token, custom_base):
+        assert secret not in serialized_fail
+
+    # (c) Feishu 99991672 maps to missing_upload_scope with zero secret leakage
+    #     and sends zero caption/message requests when upload fails.
+    qr_scope = root / "qr-scope.png"
+    qr_scope.write_bytes(png_bytes)
+    scope_urls: list[str] = []
+
+    def scope_400_transport(
+        url: str, _body: bytes, _headers: dict[str, str], _to: float
+    ):
+        scope_urls.append(url)
+        if url.endswith("/auth/v3/tenant_access_token/internal"):
+            return json.dumps({"code": 0, "tenant_access_token": token}).encode()
+        err_body = json.dumps(
+            {
+                "code": 99991672,
+                "msg": (
+                    f"Access denied for {app_id} {app_secret} {receive_id} "
+                    f"{token} {custom_base}; need im:resource:upload"
+                ),
+            }
+        ).encode()
+        raise HTTPError(url, 400, "Bad Request", {}, io.BytesIO(err_body))
+
+    res_scope = deliver_qr.deliver_feishu(
+        qr_scope,
+        config_path=cfg_valid,
+        caption="Should not be sent on upload failure.",
+        http_transport=scope_400_transport,
+    )
+    assert res_scope.status == "missing_upload_scope"
+    assert len(scope_urls) == 2
+    assert not any("/im/v1/messages" in u for u in scope_urls)
+    assert not qr_scope.exists()
+    serialized_scope = json.dumps(res_scope.__dict__)
+    assert "im:resource:upload" in serialized_scope
+    for secret in (app_id, app_secret, receive_id, token, custom_base):
+        assert secret not in serialized_scope
+
+
+def test_deliver_qr_icloud_fallback_and_cleanup(
+    tmp_path: Path, skill_scripts,
+) -> None:
+    import deliver_qr
+
+    root = tmp_path.resolve()
+    png_bytes = b"\x89PNG\r\n\x1a\nicloud-qr-bytes"
+
+    # (a) Refuses missing dir, unshared dir (shared: false), or expected_owner mismatch.
+    qr_missing = root / "qr-missing.png"
+    qr_missing.write_bytes(png_bytes)
+    with pytest.raises(ValueError, match="icloud"):
+        deliver_qr.deliver_icloud(
+            qr_missing,
+            icloud_dir=root / "does-not-exist",
+            metadata_runner=lambda _p: pytest.fail("must not probe missing dir"),
+        )
+
+    icloud_dir = root / "shared-qr"
+    icloud_dir.mkdir(mode=0o700)
+    qr_unshared = root / "qr-unshared.png"
+    qr_unshared.write_bytes(png_bytes)
+    with pytest.raises(ValueError, match="shared"):
+        deliver_qr.deliver_icloud(
+            qr_unshared,
+            icloud_dir=icloud_dir,
+            metadata_runner=lambda _p: {
+                "safe": True,
+                "icloud": True,
+                "shared": False,
+                "owner": "owner-alpha",
+            },
+        )
+
+    qr_owner = root / "qr-owner.png"
+    qr_owner.write_bytes(png_bytes)
+    with pytest.raises(ValueError, match="owner"):
+        deliver_qr.deliver_icloud(
+            qr_owner,
+            icloud_dir=icloud_dir,
+            expected_owner="owner-expected",
+            metadata_runner=lambda _p: {
+                "safe": True,
+                "icloud": True,
+                "shared": True,
+                "owner": "owner-other",
+            },
+        )
+
+    # (b) Cleans stale wechat-login-qr-*.png without touching 2026-12-08.html,
+    #     writes timestamped PNG, polls until uploaded: true, deletes local QR.
+    report_html = icloud_dir / "2026-12-08.html"
+    report_html.write_text("<html>report</html>", encoding="utf-8")
+    stale_qr = icloud_dir / "wechat-login-qr-20261207-120000.png"
+    stale_qr.write_bytes(b"stale")
+    other_png = icloud_dir / "unrelated.png"
+    other_png.write_bytes(b"keep-me")
+
+    qr_src = root / "qr-icloud.png"
+    qr_src.write_bytes(png_bytes)
+
+    clock = [0.0]
+    sleeps: list[float] = []
+    file_polls = [0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    def fake_metadata(target: Path) -> dict:
+        if target == icloud_dir:
+            return {
+                "safe": True,
+                "icloud": True,
+                "shared": True,
+                "owner": "owner-expected",
+            }
+        file_polls[0] += 1
+        return {
+            "safe": True,
+            "icloud": True,
+            "shared": True,
+            "uploaded": file_polls[0] >= 3,
+            "uploading": file_polls[0] < 3,
+            "upload_error": False,
+        }
+
+    fixed_now = datetime(2026, 12, 8, 10, 35, 42, tzinfo=timezone.utc)
+    res_ok = deliver_qr.deliver_icloud(
+        qr_src,
+        icloud_dir=icloud_dir,
+        expected_owner="owner-expected",
+        metadata_runner=fake_metadata,
+        upload_timeout=10.0,
+        poll_interval=1.5,
+        delete_after=True,
+        now_fn=lambda: fixed_now,
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    expected_dest = icloud_dir / "wechat-login-qr-20261208-103542.png"
+    assert res_ok.status == "sent"
+    assert res_ok.remote_path == str(expected_dest)
+    assert expected_dest.is_file() and expected_dest.read_bytes() == png_bytes
+    assert not stale_qr.exists()
+    assert report_html.read_text(encoding="utf-8") == "<html>report</html>"
+    assert other_png.read_bytes() == b"keep-me"
+    assert not qr_src.exists()
+    assert sleeps == [1.5, 1.5]
+
+    # (c) cleanup_icloud removes only wechat-login-qr-*.png and preserves .html files.
+    cleanup_res = deliver_qr.cleanup_icloud(icloud_dir=icloud_dir)
+    assert cleanup_res["count"] == 1
+    assert cleanup_res["removed"] == ["wechat-login-qr-20261208-103542.png"]
+    assert not expected_dest.exists()
+    assert report_html.read_text(encoding="utf-8") == "<html>report</html>"
+    assert other_png.read_bytes() == b"keep-me"
+
+    # (d) External 0600 recovery config parses fields and rejects 0644 / symlinks.
+    meta_bin = root / "cloud-metadata"
+    meta_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    rec_cfg = _write_private_json(
+        root / "wechat-recovery.json",
+        {
+            "icloud_dir": str(icloud_dir),
+            "expected_owner": "owner-expected",
+            "cloud_metadata_bin": str(meta_bin),
+        },
+        mode=0o600,
+    )
+    parsed = deliver_qr.load_recovery_config(rec_cfg)
+    assert parsed.icloud_dir == icloud_dir
+    assert parsed.expected_owner == "owner-expected"
+    assert parsed.cloud_metadata_bin == meta_bin
+
+    rec_bad = _write_private_json(
+        root / "wechat-recovery-0644.json",
+        {"icloud_dir": str(icloud_dir)},
+        mode=0o644,
+    )
+    with pytest.raises(ValueError):
+        deliver_qr.load_recovery_config(rec_bad)
+
+    rec_sym = root / "wechat-recovery-sym.json"
+    rec_sym.symlink_to(rec_cfg)
+    with pytest.raises(ValueError):
+        deliver_qr.load_recovery_config(rec_sym)
+
+
+def test_open_trend_pro_swift_self_test_and_static_audit() -> None:
+    swift_path = SCRIPTS_DIR / "open_trend_pro.swift"
+    assert swift_path.is_file(), "open_trend_pro.swift must exist"
+    source = swift_path.read_text(encoding="utf-8")
+
+    # Static security & guard audit.
+    assert "CGPreflightPostEventAccess" in source
+    assert "com.tencent.xinWeChat" in source
+    assert "700" in source and "500" in source
+    assert "isFinite" in source
+    assert "CGEvent.post(tap: .cghidEventTap" in source or ".cghidEventTap" in source
+    assert ".mouseMoved" in source
+    assert "1_000_000" in source and "1_500_000" in source
+    assert "cliDiscover" in source
+    for override_flag in (
+        "--config",
+        "--discover",
+        "--mini-programs",
+        "--pinned",
+        "--recent",
+    ):
+        assert override_flag in source, f"Missing override option {override_flag}"
+    for forbidden in (
+        "Library/Containers",
+        "MMKV",
+        "Group Containers",
+        "/Users/",
+    ):
+        assert forbidden not in source, f"Forbidden reference {forbidden!r} in Swift"
+
+    # Run --self-test on macOS when swift is installed (zero UI events).
+    swift_bin = shutil.which("swift")
+    if sys.platform == "darwin" and swift_bin is not None:
+        proc = subprocess.run(
+            [swift_bin, str(swift_path), "--self-test"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+        assert "PASS" in proc.stdout
+        assert (
+            "ui_events=0" in proc.stdout
+            or '"ui_events": 0' in proc.stdout
+            or '"ui_events":0' in proc.stdout
+        )

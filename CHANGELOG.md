@@ -4,6 +4,14 @@
 
 # Changelog
 
+## 2026-12-08 — Trend V3 新增微信远程辅助恢复 Skill 与配套脚本（#627）
+
+- 新增独立仓库 Skill `services/trend_v3/.agents/skills/wechat-remote-recovery/`（`SKILL.md` 及配套可执行脚本 `capture_wechat_qr.py`、`deliver_qr.py`、`open_trend_pro.swift`），沉淀 L1/L2/L3 分层恢复流程、真风控（滑块/验证码/短信/封禁）硬停手红线、微信禁止单手机相册扫码的平台约束（需第二块屏配合摄像头或远程桌面），以及与既有 `daily_wechat_probe.py`、`trend-animals-visual` 和 `hourly_visual.py recover` 的衔接。
+- `capture_wechat_qr.py` 支持受控优雅重启（默认 `max_restarts=2`，绕过微信 4.x 常规重登弹窗后二维码转圈卡死）、单窗 `screencapture`（`0600` 非符号链接）、本地 macOS Vision 二维码可扫校验（不向输出泄漏原始登录链接 token）以及 CoreGraphics 主窗就绪轮询（要求 `is_onscreen=True` 且 `>=700×500`，忽略隐藏残留的 `280×380` 登录窗）。
+- `deliver_qr.py` 将飞书 OpenAPI 地址/凭据/接收人、可选共享 iCloud 目录/owner 与 `cloud-metadata` 路径全部外置到私有 `0600` 非符号链接配置或显式 CLI 参数（仓库零硬编码敏感配置或个人路径）；飞书通道支持 `multipart/form-data` 上传发图（超时 ≥15s，默认 20s），硬拦截群聊 `chat_id`，对 `99991672` 脱敏回报 `missing_upload_scope`，并在 `finally` 必删本地临时二维码；可选共享 iCloud 通道校验 `shared=true` 与 `uploaded=true`，使用时间戳文件名防缓存并只清理 `wechat-login-qr-*.png`、不触碰 `.html` 日报文件。
+- `open_trend_pro.swift` 校验 `CGPreflightPostEventAccess()`、`com.tencent.xinWeChat` 前置及在屏主窗边界后，以 `CGEvent`（含 `.mouseMoved` 与可外置配置/CLI 覆盖坐标）绕过微信 4.x 主窗防截屏白屏与 `AXError.notImplemented` 打开「趋势动物Pro」，并提供零 UI 事件的 `--self-test` 与 `--dry-run`。
+- 本变更仅新增 Skill、脚本与离线单测 `services/trend_v3/tests/test_wechat_remote_recovery_skill.py`，不改动宿主机自动调度脚本、本机全局目录或 Mini 定时发布版本。
+
 ## 2026-12-07 — Trend V3 新增币安模拟盘独立探针（#616）
 
 - 新增 `python -m trend_v3.binance_demo_probe`，用于核对币安模拟盘现货及 USD-M 合约。默认只读，查询行情、账户、成交和现货杠杆接口支持情况。`order-test` 调用模拟盘的订单测试接口。`roundtrip` 需要双重确认，验证空仓和未挂单状态后才开仓。平仓失败会报告剩余仓位并停止后续操作。探针仅连接币安模拟盘白名单地址，JSON 输出会遮盖凭据与签名。
