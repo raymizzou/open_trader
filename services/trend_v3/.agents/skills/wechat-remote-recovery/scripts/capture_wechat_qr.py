@@ -41,6 +41,7 @@ DESKTOP_LOGIN_HOSTS = {"login.weixin.qq.com", "login.wechat.com"}
 DESKTOP_LOGIN_PATH_RE = re.compile(r"/(?:l|q)/[A-Za-z0-9_=-]{6,}")
 WEIXIN_SHORT_PATH_RE = re.compile(r"/x/[A-Za-z0-9_=-]{6,}")
 VISION_TIMEOUT_SECONDS = 30.0
+MAX_FRAME_ANALYSIS_AGE = 5.0
 SECURITY_CHALLENGE_MARKERS = (
     "滑块",
     "安全验证",
@@ -614,12 +615,12 @@ class _VisionAnalyzer:
             )
             warmup_path = Path(name)
         try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, _MINIMAL_WARMUP_PNG)
-        finally:
-            os.close(fd)
-        os.chmod(warmup_path, 0o600)
-        try:
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, _MINIMAL_WARMUP_PNG)
+            finally:
+                os.close(fd)
+            os.chmod(warmup_path, 0o600)
             self.analyze(warmup_path)
         finally:
             warmup_path.unlink(missing_ok=True)
@@ -1129,6 +1130,17 @@ def capture_qr(
                                                 last_non_ready_reason = (
                                                     "window_changed_during_analysis"
                                                 )
+                                        if (
+                                            not stale_frame
+                                            and analyze_dt > MAX_FRAME_ANALYSIS_AGE
+                                        ):
+                                            stale_frame = True
+                                            current_routine_login = False
+                                            last_login_wid = None
+                                            last_non_ready_status = "qr_not_ready"
+                                            last_non_ready_reason = (
+                                                "analysis_frame_stale"
+                                            )
                                         if not stale_frame:
                                             valid = [
                                                 p.strip()
