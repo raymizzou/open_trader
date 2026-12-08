@@ -20,6 +20,7 @@ from .paper_evidence import (
     native_signal,
     observation_signal,
     paper_report_projection,
+    quantity_decimal,
     target,
 )
 from .paper_public import FLAT_REASON
@@ -841,7 +842,7 @@ def same_round_available(store, line, *, reservation=None):
             not opening
             or opening["order_id"] != fill["order"]
             or opening["state"] not in {"filled", "cancelled"}
-            or opening["filled"] != fill["quantity"]
+            or quantity_decimal(opening["filled"]) != quantity_decimal(fill["quantity"])
             or decimal(opening["filled_notional"]) != decimal(fill["notional"])
             or position["flat_attempts"].get(token, 0)
         ):

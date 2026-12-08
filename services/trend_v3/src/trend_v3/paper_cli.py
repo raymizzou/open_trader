@@ -38,7 +38,7 @@ from .paper_authority import (
     upload_receipt,
 )
 from .paper_entry import LATE_DISPATCH_SLACK, PaperEntry, encode
-from .paper_evidence import TAIPEI, instant
+from .paper_evidence import TAIPEI, instant, quantity_decimal
 from .paper_exit import danger_authorization, matches_frozen_exit, retained_exits
 from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable, FutuPaperBroker
@@ -776,7 +776,8 @@ def public_results(plan_id, outcomes):
             row.get("action") != "exit-long"
             and row["state"] in {"rejected", "cancelled"}
             and row.get("reconciled")
-            and row.get("remaining")
+            and (remaining := quantity_decimal(row.get("remaining"))) is not None
+            and remaining > 0
         ):
             result["retry_reply"] = (
                 f"模拟重试 {plan_id} {row['item']} {row['remaining']} {row['attempt']}"

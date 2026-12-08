@@ -1,0 +1,456 @@
+"""Dispatch simulation operations and receipts to their configured broker."""
+
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
+
+from .paper_evidence import text
+from .paper_futu import SECURITIES_MARKETS, SIMULATE, BrokerUnavailable
+
+FUTU_MARKETS = frozenset(
+    market for markets in SECURITIES_MARKETS.values() for market in markets
+)
+FUTU_PRODUCTS = frozenset({"stock", "etf", "future"})
+FUTU_PAIRS = frozenset(
+    (market, product) for market in FUTU_MARKETS for product in FUTU_PRODUCTS
+)
+FUTU_CRYPTO_PAIRS = frozenset({("CC", "crypto"), ("CRYPTO", "crypto")})
+PRODUCT_CATEGORIES = {
+    "stock": "securities",
+    "etf": "securities",
+    "future": "futures",
+    "crypto": "crypto",
+}
+QUOTE_PRODUCTS = {product.upper(): product for product in PRODUCT_CATEGORIES}
+
+
+@dataclass(frozen=True)
+class BrokerRoute:
+    name: str
+    broker: object
+    markets: frozenset[str] = frozenset()
+    products: frozenset[str] = frozenset()
+    categories: frozenset[str] | None = None
+    pairs: frozenset[tuple[str, str]] | None = None
+    scope_pairs: frozenset[tuple[str, str]] = field(init=False)
+    _declared_categories: frozenset[str] | None = field(
+        init=False, repr=False, compare=False,
+    )
+
+    def __post_init__(self):
+        if self.pairs is None:
+            markets, products = frozenset(self.markets), frozenset(self.products)
+            pairs = frozenset(
+                (market, product) for market in markets for product in products
+            )
+        else:
+            configured = tuple(self.pairs)
+            if not configured or not all(
+                isinstance(pair, tuple) and len(pair) == 2 and all(map(text, pair))
+                for pair in configured
+            ):
+                raise ValueError("invalid simulation market/product pairs")
+            pairs = frozenset(configured)
+            markets = frozenset(market for market, _ in pairs)
+            products = frozenset(product for _, product in pairs)
+        declared = None if self.categories is None else frozenset(self.categories)
+        if declared is None:
+            scope_pairs = frozenset(
+                (market, PRODUCT_CATEGORIES[product]) for market, product in pairs
+                if product in PRODUCT_CATEGORIES
+            )
+            categories = frozenset(category for _, category in scope_pairs)
+        else:
+            categories = declared
+            scope_pairs = frozenset(
+                (market, category) for market in markets for category in categories
+            )
+        object.__setattr__(self, "markets", markets)
+        object.__setattr__(self, "products", products)
+        object.__setattr__(self, "categories", categories)
+        object.__setattr__(self, "pairs", pairs)
+        object.__setattr__(self, "scope_pairs", scope_pairs)
+        object.__setattr__(self, "_declared_categories", declared)
+
+
+def futu_route(broker, name="futu"):
+    read_scope = getattr(broker, "account_scope", None)
+    pairs = FUTU_PAIRS
+    if read_scope is not None and any(
+        account.get("category") == "crypto" for account in read_scope().values()
+    ):
+        pairs |= FUTU_CRYPTO_PAIRS
+    return BrokerRoute(name, broker, pairs=pairs)
+
+
+def _index_accounts(accounts, route, owners, identities):
+    if not isinstance(accounts, dict):
+        raise BrokerUnavailable("simulation accounts are unverified")
+    for alias, account in accounts.items():
+        identity = account.get("identity") if isinstance(account, dict) else None
+        if not text(alias) or not text(identity):
+            raise BrokerUnavailable("simulation account identity is unverified")
+        if alias in owners or identity in identities:
+            raise BrokerUnavailable("simulation account alias or identity is ambiguous")
+        owners[alias] = (route, identity)
+        identities.add(identity)
+
+
+def _scopes(routes):
+    owners, identities, merged = {}, set(), {}
+    for route in routes:
+        accounts = route.broker.account_scope()
+        _index_accounts(accounts, route, owners, identities)
+        merged.update(accounts)
+    return merged, owners
+
+
+def _within_route(values, allowed):
+    return (
+        isinstance(values, (list, tuple, set, frozenset))
+        and bool(values)
+        and all(text(value) and value in allowed for value in values)
+    )
+
+
+def _snapshots(routes):
+    owners, identities, merged = {}, set(), {}
+    for route in routes:
+        accounts = route.broker.snapshot()
+        _index_accounts(accounts, route, owners, identities)
+        for account in accounts.values():
+            if (
+                account.get("environment") != SIMULATE
+                or not _within_route(account.get("markets"), route.markets)
+                or not _within_route(account.get("products"), route.products)
+                or any(
+                    (market, product) not in route.pairs
+                    for market in account["markets"]
+                    for product in account["products"]
+                )
+            ):
+                raise BrokerUnavailable("simulation snapshot exceeds broker route")
+        merged.update(accounts)
+    return merged, owners
+
+
+def _close_all(routes):
+    first_error = None
+    for route in routes:
+        try:
+            route.broker.close()
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+    if first_error is not None:
+        raise first_error
+
+
+def _route_for_pair(routes, market, product):
+    for route in routes:
+        if (market, product) in route.pairs:
+            return route
+    raise BrokerUnavailable("no configured simulation broker for market and product")
+
+
+def _market_choices(market):
+    if market in {"CC", "CRYPTO"}:
+        return {"CC", "CRYPTO"}
+    if market == "CN":
+        return {"CN", "SH", "SZ"}
+    return {market}
+
+
+def _code_market(code):
+    if not text(code):
+        raise BrokerUnavailable("simulation quote code is unverified")
+    market, separator, symbol = code.partition(".")
+    if not separator or not text(market) or not text(symbol):
+        raise BrokerUnavailable("simulation quote code is unverified")
+    return market
+
+
+def _quote_route(routes, method, parameters):
+    market, product = parameters.get("market"), parameters.get("product")
+    if ("market" in parameters and not text(market)) or (
+        "product" in parameters and not text(product)
+    ):
+        raise BrokerUnavailable("simulation quote route is unverified")
+    products = {product} if product else set()
+    if method == "get_future_info":
+        products.add("future")
+    if "stock_type" in parameters:
+        stock_type = parameters["stock_type"]
+        if not isinstance(stock_type, str) or stock_type not in QUOTE_PRODUCTS:
+            raise BrokerUnavailable("simulation quote product is unverified")
+        products.add(QUOTE_PRODUCTS[stock_type])
+    if len(products) > 1:
+        raise BrokerUnavailable("simulation quote products conflict")
+
+    code_market = _code_market(parameters["code"]) if "code" in parameters else None
+    markets = []
+    if "code_list" in parameters:
+        codes = parameters["code_list"]
+        if not isinstance(codes, (list, tuple)) or not codes:
+            raise BrokerUnavailable("simulation quote codes are unavailable")
+        markets.extend(_code_market(code) for code in codes)
+    for constraint in (market, code_market):
+        if constraint is not None:
+            if any(
+                not _market_choices(constraint) & _market_choices(m) for m in markets
+            ):
+                raise BrokerUnavailable("simulation quote markets conflict")
+            markets.append(constraint)
+    if not markets and not (product or "stock_type" in parameters):
+        raise BrokerUnavailable("simulation quote route is unavailable")
+    supported = [route for route in routes if products <= route.products]
+    choices = (
+        [
+            [
+                route for route in supported
+                if any(
+                    (market, product) in route.pairs
+                    for product in products or route.products
+                )
+            ]
+            for market in markets
+        ]
+        if markets
+        else [supported]
+    )
+    if any(len(matches) != 1 for matches in choices):
+        raise BrokerUnavailable("simulation quote route is unavailable or ambiguous")
+    route = choices[0][0]
+    if any(matches[0] is not route for matches in choices):
+        raise BrokerUnavailable("simulation quote codes belong to different brokers")
+    return route
+
+
+def _line_route(routes, line, accounts):
+    if not text(line.get("market")) or not text(line.get("product")):
+        raise BrokerUnavailable("simulation order route is unverified")
+    route = _route_for_pair(routes, line["market"], line["product"])
+    alias, identity = line.get("account"), line.get("account_identity")
+    if not text(alias) or not text(identity) or alias not in accounts:
+        raise BrokerUnavailable("simulation order account is unverified")
+    owner_route, owner_identity = accounts[alias]
+    if owner_route is not route or owner_identity != identity:
+        raise BrokerUnavailable("simulation order account does not match the route")
+    return route
+
+
+def _scope_market(account):
+    market = account["market"]
+    return (
+        market.removeprefix("FUTURES_SIMULATE_")
+        if account["category"] == "futures"
+        else market
+    )
+
+
+def _scope_parts(routes, expected, owners):
+    if not expected:
+        raise BrokerUnavailable("persisted simulation account scope is unavailable")
+    _index_accounts(expected, None, {}, set())
+    parts = {}
+    for alias, account in expected.items():
+        if (
+            not text(account.get("market"))
+            or not text(account.get("category"))
+            or not text(account.get("currency"))
+            or not isinstance(account.get("multipliers"), dict)
+        ):
+            raise BrokerUnavailable("persisted simulation account scope is malformed")
+        market = _scope_market(account)
+        matching = [
+            route
+            for route in routes
+            if (market, account["category"]) in route.scope_pairs
+        ]
+        if len(matching) > 1 and alias in owners:
+            owner_route, identity = owners[alias]
+            matching = [
+                route for route in matching
+                if route is owner_route and account["identity"] == identity
+            ]
+        if len(matching) != 1:
+            raise BrokerUnavailable("persisted simulation account route is unverified")
+        parts.setdefault(matching[0].name, {})[alias] = account
+    return parts
+
+
+def _restore_parts(routes, parts):
+    for route in routes:
+        if route.name in parts:
+            route.broker.restore_scope(parts[route.name])
+
+
+class CompositePaperBroker:
+    environment = SIMULATE
+
+    def __init__(self, routes):
+        self._routes = tuple(routes)
+        names, pairs = set(), set()
+        if not self._routes:
+            raise ValueError("at least one simulation broker route is required")
+        for route in self._routes:
+            configured = route.pairs
+            if (
+                not text(route.name)
+                or route.name in names
+                or getattr(route.broker, "environment", None) != SIMULATE
+                or not configured
+                or not all(text(m) and text(p) for m, p in configured)
+                or pairs & configured
+            ):
+                raise ValueError("invalid or overlapping simulation broker route")
+            names.add(route.name)
+            pairs.update(configured)
+        try:
+            self.account_scope()
+        except BrokerUnavailable as error:
+            raise ValueError(
+                "initial simulation account scope is unverified"
+            ) from error
+
+    def planning_quote(self, method, **parameters):
+        route = _quote_route(self._routes, method, parameters)
+        return route.broker.planning_quote(method, **parameters)
+
+    def planning_account(self, market, product, currency, code, multiplier):
+        if not text(market) or not text(product):
+            raise BrokerUnavailable("simulation account route is unverified")
+        route = _route_for_pair(self._routes, market, product)
+        alias = route.broker.planning_account(
+            market, product, currency, code, multiplier
+        )
+        _, accounts = _scopes(self._routes)
+        if alias is not None and (
+            not text(alias) or alias not in accounts or accounts[alias][0] is not route
+        ):
+            raise BrokerUnavailable("simulation account alias is unverified")
+        return alias
+
+    def account_scope(self):
+        return _scopes(self._routes)[0]
+
+    def snapshot(self):
+        return _snapshots(self._routes)[0]
+
+    def restore_scope(self, expected):
+        _, owners = _scopes(self._routes)
+        parts = _scope_parts(self._routes, expected, owners)
+        _restore_parts(self._routes, parts)
+        merged, accounts = _scopes(self._routes)
+        if any(
+            {
+                alias: merged[alias]
+                for alias, (route, _) in accounts.items()
+                if route.name == name
+            }
+            != expected_accounts
+            for name, expected_accounts in parts.items()
+        ):
+            raise BrokerUnavailable("persisted simulation account scope changed")
+
+    def _line_broker(self, line):
+        _, accounts = _scopes(self._routes)
+        return _line_route(self._routes, line, accounts).broker
+
+    def capacity(self, line):
+        return self._line_broker(line).capacity(line)
+
+    def market_open(self, line, *, after_close=False):
+        broker = self._line_broker(line)
+        return (
+            broker.market_open(line, after_close=True)
+            if after_close
+            else broker.market_open(line)
+        )
+
+    def exit_inventory(self, line):
+        return self._line_broker(line).exit_inventory(line)
+
+    def place_market(self, line, quantity, token, *, deadline=None, on_submit=None):
+        return self._line_broker(line).place_market(
+            line, quantity, token, deadline=deadline, on_submit=on_submit
+        )
+
+    def find_order(self, line, token, known_id, quantity):
+        return self._line_broker(line).find_order(line, token, known_id, quantity)
+
+    def receipt_reader(self):
+        _, accounts = _scopes(self._routes)
+        readers = []
+        try:
+            for route in self._routes:
+                reader = route.broker.receipt_reader()
+                if any(reader is item.broker for item in (*self._routes, *readers)):
+                    raise BrokerUnavailable(
+                        "simulation receipt readers must be independent"
+                    )
+                # Derived categories stay tied to exact pairs on the reader route.
+                readers.append(
+                    replace(route, broker=reader, categories=route._declared_categories)
+                )
+                if getattr(reader, "environment", None) != SIMULATE or hasattr(
+                    reader, "place_market"
+                ):
+                    raise BrokerUnavailable(
+                        "simulation receipt reader must be read-only"
+                    )
+        except BaseException:
+            with suppress(BaseException):
+                _close_all(readers)
+            raise
+        by_name = {route.name: route for route in readers}
+        return CompositeReceiptReader(
+            readers,
+            {
+                alias: (by_name[route.name], identity)
+                for alias, (route, identity) in accounts.items()
+            },
+        )
+
+    def close(self):
+        _close_all(self._routes)
+
+
+class CompositeReceiptReader:
+    """Read receipts through fresh broker adapters without an execution surface."""
+
+    environment = SIMULATE
+
+    def __init__(self, routes, accounts):
+        self._routes = tuple(routes)
+        self._accounts = accounts
+
+    def snapshot(self):
+        snapshot, self._accounts = _snapshots(self._routes)
+        return snapshot
+
+    def restore_scope(self, expected):
+        parts = _scope_parts(self._routes, expected, self._accounts)
+        routes = tuple(route for route in self._routes if route.name in parts)
+        _restore_parts(routes, parts)
+        accounts = {
+            alias: (route, identity)
+            for alias, (route, identity) in self._accounts.items()
+            if route.name not in parts
+        }
+        identities = {identity for _, identity in accounts.values()}
+        for route in routes:
+            scope = parts[route.name]
+            read_scope = getattr(route.broker, "account_scope", None)
+            if read_scope is not None and read_scope() != scope:
+                raise BrokerUnavailable("persisted simulation receipt scope changed")
+            # Minimal readers verify the supplied scope inside restore_scope().
+            _index_accounts(scope, route, accounts, identities)
+        self._accounts = accounts
+
+    def find_order(self, line, token, known_id, quantity):
+        # Receipt verification is independent of the availability of balances.
+        reader = _line_route(self._routes, line, self._accounts).broker
+        return reader.find_order(line, token, known_id, quantity)
+
+    def close(self):
+        _close_all(self._routes)

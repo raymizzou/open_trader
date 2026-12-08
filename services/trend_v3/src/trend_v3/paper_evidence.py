@@ -7,12 +7,15 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .freshness import is_opening_data_fresh
+from .paper_public import format_quantity as format_quantity
+from .paper_public import quantity_decimal as quantity_decimal
 
 SIGNALS = {"long": ("温", "热", "温转热"), "short": ("凉", "寒", "凉转寒")}
 
 BOARD_SEATS = (1, 2)
 TAIPEI = ZoneInfo("Asia/Taipei")
 SOURCE_FIELDS = ("trendTemperaturePrev", "trendTemperatureCurr", "tickerLabels")
+INTEGER_PRODUCTS = {"stock", "etf", "future"}
 REPORT_SCHEMA = "trend-v3-paper-evidence/v1"
 BRIDGE_REPORT_SCHEMA = "trend-v3-paper-evidence/v2"
 BRIDGE_SCHEMA = "trend-v3-daily-observations/v1"
@@ -190,6 +193,40 @@ def decimal(value):
         if result.is_finite() and (not result or abs(result.adjusted()) <= 18)
         else None
     )
+
+
+def quantity_value(value):
+    amount = quantity_decimal(value)
+    if amount is None:
+        raise ValueError("quantity unverified")
+    if amount == amount.to_integral_value():
+        return int(amount)
+    return format_quantity(amount)
+
+
+def step_size_for(row):
+    lot = row.get("lot")
+    if row.get("product") in INTEGER_PRODUCTS:
+        if type(lot) is not int or lot < 1:
+            return None
+        step = quantity_decimal(lot)
+        if "step_size" in row and quantity_decimal(row["step_size"]) != step:
+            return None
+        return step
+    raw_step = row.get("step_size")
+    step = quantity_decimal(lot if raw_step is None else raw_step)
+    if not step or step <= 0:
+        return None
+    if raw_step is not None and lot is not None and quantity_decimal(lot) != step:
+        return None
+    return step
+
+
+def is_integer_step(row):
+    if row.get("product") in INTEGER_PRODUCTS:
+        return True
+    step = step_size_for(row)
+    return step is not None and step == step.to_integral_value()
 
 
 def instant(value):
@@ -688,6 +725,7 @@ def routed_candidate(
         decimal(route.get("multiplier")),
     )
     lot, code, currency = route.get("lot"), route.get("code"), route.get("currency")
+    step = step_size_for({**route, "product": product})
     prefix_code = "CC" if market == "CRYPTO" else market
     if market in {"CN", "SH", "SZ"} and (bridge or market == "CN"):
         if bridge:
@@ -705,8 +743,7 @@ def routed_candidate(
         or not code.startswith(f"{prefix_code}.")
         or not text(currency)
         or currency != asset.get("currency")
-        or type(lot) is not int
-        or lot < 1
+        or step is None
         or not price
         or price <= 0
         or not multiplier
@@ -769,7 +806,12 @@ def routed_candidate(
         "signal_date": expected.isoformat(),
         "reference_price": str(price),
         "multiplier": str(multiplier),
-        "lot": lot,
+        "lot": quantity_value(step) if product == "crypto" else lot,
+        **(
+            {"step_size": format_quantity(step)}
+            if product == "crypto" and "step_size" in route
+            else {}
+        ),
         "account": route["account"],
         "currency": currency,
         "order_type": "MARKET",

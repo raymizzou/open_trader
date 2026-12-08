@@ -7,10 +7,16 @@
 ## 2026-12-08 — Trend V3 新增微信远程辅助恢复 Skill 与配套脚本（#627）
 
 - 新增独立仓库 Skill `services/trend_v3/.agents/skills/wechat-remote-recovery/`（`SKILL.md` 及配套可执行脚本 `capture_wechat_qr.py`、`deliver_qr.py`、`open_trend_pro.swift`），沉淀 L1/L2/L3 分层恢复流程、真风控（滑块/验证码/短信/封禁）硬停手红线、微信禁止单手机相册扫码的平台约束（需第二块屏配合摄像头或远程桌面），以及与既有 `daily_wechat_probe.py`、`trend-animals-visual` 和 `hourly_visual.py recover` 的衔接。
-- `capture_wechat_qr.py` 支持受控优雅重启（默认 `max_restarts=2`，绕过微信 4.x 常规重登弹窗后二维码转圈卡死）、单窗 `screencapture`（`0600` 非符号链接）、本地 macOS Vision 二维码可扫校验（不向输出泄漏原始登录链接 token）以及 CoreGraphics 主窗就绪轮询（要求 `is_onscreen=True` 且 `>=700×500`，忽略隐藏残留的 `280×380` 登录窗）。
-- `deliver_qr.py` 将飞书 OpenAPI 地址/凭据/接收人、可选共享 iCloud 目录/owner 与 `cloud-metadata` 路径全部外置到私有 `0600` 非符号链接配置或显式 CLI 参数（仓库零硬编码敏感配置或个人路径）；飞书通道支持 `multipart/form-data` 上传发图（超时 ≥15s，默认 20s），硬拦截群聊 `chat_id`，对 `99991672` 脱敏回报 `missing_upload_scope`，并在 `finally` 必删本地临时二维码；可选共享 iCloud 通道校验 `shared=true` 与 `uploaded=true`，使用时间戳文件名防缓存并只清理 `wechat-login-qr-*.png`、不触碰 `.html` 日报文件。
-- `open_trend_pro.swift` 校验 `CGPreflightPostEventAccess()`、`com.tencent.xinWeChat` 前置及在屏主窗边界后，以 `CGEvent`（含 `.mouseMoved` 与可外置配置/CLI 覆盖坐标）绕过微信 4.x 主窗防截屏白屏与 `AXError.notImplemented` 打开「趋势动物Pro」，并提供零 UI 事件的 `--self-test` 与 `--dry-run`。
+- `capture_wechat_qr.py` 仅截标题为官方微信的登录窗（`0600` 非符号链接），本地同时用 macOS Vision 二维码与文字识别核验桌面端登录二维码 URL 格式（不输出原始登录 token）并硬拦截安全挑战（`security_challenge` 零重启）；仅在超时轮询且正向确认为常规重登/转圈页后允许受控优雅重启（默认 `max_restarts=2`），并提供 `wait-login` 轮询 CoreGraphics 在屏主窗（`is_onscreen=True` 且 `>=700×500`，忽略隐藏残留的 `280×380` 登录窗）。
+- `deliver_qr.py` 将飞书 OpenAPI 地址/凭据/接收人、可选 1:1 共享 iCloud 目录/必选 `expected_owner` 与 `cloud-metadata` 路径全部外置到私有 `0600` 非符号链接配置或显式 CLI 参数（仓库零硬编码敏感配置或个人路径）；发送与清理前先做完整 PNG 结构校验，飞书通道支持 `multipart/form-data` 上传发图（超时 ≥15s，默认 20s），硬拦截群聊 `chat_id`，对 `99991672` 脱敏回报 `missing_upload_scope`，并在 `finally` 必删本地临时二维码且独立上报清理失败状态；可选共享 iCloud 通道通过持有 `dir_fd` 绑定同一目录身份校验 `shared=true`、`expected_owner` 与 `uploaded=true`，使用时间戳文件名防缓存并只清理 `wechat-login-qr-*.png`、不触碰 `.html` 日报文件。
+- `open_trend_pro.swift` 按组件防符号链接校验外置 `0600` 配置与 CLI 优先覆盖，每次点击前核验 `CGPreflightPostEventAccess()`、`com.tencent.xinWeChat` 前置、在屏主窗边界及点击点顶层未遮挡（`topmostWindowAt`），以 `CGEvent`（含 `.mouseMoved`）绕过微信 4.x 主窗防截屏白屏与 `AXError.notImplemented` 打开「趋势动物Pro」，并提供零 UI 事件的 `--self-test` 与 `--dry-run`。
 - 本变更仅新增 Skill、脚本与离线单测 `services/trend_v3/tests/test_wechat_remote_recovery_skill.py`，不改动宿主机自动调度脚本、本机全局目录或 Mini 定时发布版本。
+
+## 2026-12-07 — Trend V3 执行内核兼容小数数量与多券商路由底座（#617）
+
+- 模拟盘执行内核（`paper_evidence.py`、`paper_risk.py`、`paper_entry.py`、`paper_store.py` 及相关读取方）支持精确 `Decimal` 数量与小数步长（`step_size`），覆盖 2% 预算向下取整、敞口预留、部分成交与重试核对，并消除浮点舍入漂移。股票、ETF 与期货路由仍保持既有整数 `lot` 强校验与计划指纹不变。
+- `paper_store.py` 中 `approvals.quantity`、`attempts.quantity`、`attempts.filled` 与 `retries.quantity` 统一升级为精确 `TEXT` 存储（不再兼容旧 `INTEGER` 表结构，需使用干净新库）；`kelly_paper_source.py`、`paper_store.py` 与 `host/release.py` 同步完成精确 `Decimal` 读写与整数还原适配，保持 `kelly_paper_receipts.py` 零回归。
+- 新增零第三方依赖多券商路由层 `paper_broker.py`（`CompositePaperBroker`、`BrokerRoute`、`futu_route`、`CompositeReceiptReader`）：按市场与品种分发全部模拟券商协议方法，强制所有子券商均为 `SIMULATE`、全局账户别名与 `identity` 唯一及快照路由边界隔离，并支持多券商与单券商 `restore_scope` 一致性核验及只读回执观测。本变更不含币安适配器，尚未接入线上或切换 Mini 发布。
 
 ## 2026-12-07 — Trend V3 新增币安模拟盘独立探针（#616）
 
