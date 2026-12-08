@@ -649,6 +649,48 @@ def test_capture_wechat_qr_restart_and_decode_gate(
     assert res_behind.restarts == 0
     assert out_behind.is_file()
 
+    # Non-security dialog behind residual login window must not hide main_win.
+    res_login_settings_main = capture_wechat_qr.capture_qr(
+        output_path=tmp_path / "z-login-settings-main.png",
+        max_restarts=2,
+        login_window_timeout=0.0,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [login_win, settings_win, main_win],
+        capture_runner=lambda *_a: pytest.fail("must not capture login"),
+        qr_decoder=lambda _p: pytest.fail("must not decode"),
+        screen_text_reader=lambda _p: pytest.fail("must not OCR"),
+        restart_runner=lambda _pids: pytest.fail("must not restart logged-in session"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_login_settings_main.status == "already_logged_in"
+    assert res_login_settings_main.window_id == main_win["window_number"]
+    assert res_login_settings_main.restarts == 0
+
+    # Dialog ahead of login window (with no main window) still fails closed.
+    res_settings_ahead = capture_wechat_qr.capture_qr(
+        output_path=tmp_path / "z-settings-ahead.png",
+        max_restarts=2,
+        login_window_timeout=0.0,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [settings_win, login_win],
+        capture_runner=lambda *_a: pytest.fail("must stop on dialog ahead"),
+        qr_decoder=lambda _p: pytest.fail("must stop on dialog ahead"),
+        screen_text_reader=lambda _p: pytest.fail("must stop on dialog ahead"),
+        restart_runner=lambda _pids: pytest.fail("must not restart"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_settings_ahead.status == "security_challenge"
+    assert res_settings_ahead.restarts == 0
+
+    # Fix 2: CoreGraphics window probe includes kCGWindowListOptionOnScreenOnly.
+    assert capture_wechat_qr.CG_WINDOW_LIST_OPTIONS == ((1 << 0) | (1 << 4))
+    capture_src = Path(capture_wechat_qr.__file__).read_text(encoding="utf-8")
+    assert "CGWindowListCopyWindowInfo(CG_WINDOW_LIST_OPTIONS, 0)" in capture_src
+
 
 def test_capture_qr_polls_confirmed_window_until_deadline(
     tmp_path: Path, skill_scripts,
@@ -928,6 +970,26 @@ def test_capture_wait_for_login_transition(skill_scripts) -> None:
     assert res_wait_settings.status == "logged_in"
     assert res_wait_settings.window_id == 102
 
+    login_dialog = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "微信",
+        "window_number": 100,
+        "is_onscreen": True,
+        "width": 280,
+        "height": 380,
+    }
+    res_wait_login_settings_main = capture_wechat_qr.wait_for_login(
+        timeout=5.0,
+        poll_interval=1.0,
+        window_list_provider=lambda: [login_dialog, settings_dialog, main_window],
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_wait_login_settings_main.status == "logged_in"
+    assert res_wait_login_settings_main.window_id == 102
+
 
 def _write_private_json(path: Path, data: dict, mode: int = 0o600) -> Path:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -936,7 +998,7 @@ def _write_private_json(path: Path, data: dict, mode: int = 0o600) -> Path:
     return path
 
 
-def _minimal_png_bytes() -> bytes:
+def _minimal_png_bytes(width: int = 1) -> bytes:
     def chunk(tag: bytes, payload: bytes) -> bytes:
         body = tag + payload
         return (
@@ -945,8 +1007,8 @@ def _minimal_png_bytes() -> bytes:
             + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
         )
 
-    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    idat = zlib.compress(b"\x00\xff\xff\xff")
+    ihdr = struct.pack(">IIBBBBB", width, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00" + (b"\xff\xff\xff" * width))
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", ihdr)
@@ -1241,6 +1303,7 @@ def test_deliver_qr_feishu_app_and_security_guards(
     assert res_cleanup_err.status == "sent"
     assert res_cleanup_err.local_cleanup_ok is False
     assert res_cleanup_err.cleanup_error is not None
+    assert "preserved at" in res_cleanup_err.cleanup_error
     assert qr_locked.exists()
 
     # (e) Replacing qr_path during transport preserves replacement (different inode).
@@ -1341,6 +1404,92 @@ def test_deliver_qr_feishu_app_and_security_guards(
     assert err == "local QR path replaced before cleanup"
     assert qr_orig.is_file() and qr_orig.read_bytes() == fresh_bytes
     assert [p.name for p in race_dir.iterdir()] == ["qr-target.png"]
+
+    # (i) Unlink failure + concurrent new QR write must not overwrite fresh QR.
+    ul_dir = root / "unlink-race-dir"
+    ul_dir.mkdir(mode=0o700)
+    qr_ul = ul_dir / "qr-target.png"
+    old_png = _minimal_png_bytes(1)
+    fresh_png = _minimal_png_bytes(2)
+    assert old_png != fresh_png
+    qr_ul.write_bytes(old_png)
+    ul_st = os.lstat(qr_ul)
+    ul_id = (ul_st.st_dev, ul_st.st_ino)
+    ul_seen: list[Path] = []
+
+    def racing_unlink(self: Path, *args, **kwargs):
+        if self.parent == ul_dir and self.name.startswith(".qr-cleanup-"):
+            ul_seen.append(self)
+            tmp_new = ul_dir / "qr-new.tmp"
+            tmp_new.write_bytes(fresh_png)
+            real_rename(tmp_new, qr_ul)
+            raise PermissionError("simulated unlink failure after new capture")
+        return real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", racing_unlink)
+        ok_ul, err_ul = deliver_qr._cleanup_local_qr(
+            qr_ul, delete_after=True, expected_identity=ul_id
+        )
+    assert len(ul_seen) == 1
+    claim_ul = ul_seen[0]
+    assert ok_ul is False
+    assert err_ul is not None
+    assert "local QR cleanup failed" in err_ul
+    assert "preserved at" in err_ul
+    assert claim_ul.name in err_ul
+    assert qr_ul.is_file() and qr_ul.read_bytes() == fresh_png
+    assert claim_ul.is_file() and claim_ul.read_bytes() == old_png
+
+    # (j) Mismatch + occupied destination preserves 3rd QR & claimed file on disk.
+    occ_dir = root / "mismatch-occupied-dir"
+    occ_dir.mkdir(mode=0o700)
+    qr_occ = occ_dir / "qr-target.png"
+    second_png = _minimal_png_bytes(2)
+    third_png = _minimal_png_bytes(3)
+    assert len({old_png, second_png, third_png}) == 3
+    qr_occ.write_bytes(old_png)
+    occ_st = os.lstat(qr_occ)
+    occ_orig_id = (occ_st.st_dev, occ_st.st_ino)
+    qr_second = occ_dir / "qr-second.png"
+    qr_second.write_bytes(second_png)
+    qr_third = occ_dir / "qr-third.png"
+    qr_third.write_bytes(third_png)
+    occ_claims: list[Path] = []
+
+    def mismatch_occupied_rename(src, dst, *args, **kwargs):
+        src_p, dst_p = Path(src), Path(dst)
+        if (
+            not occ_claims
+            and src_p == qr_occ
+            and dst_p.parent == occ_dir
+            and dst_p.name.startswith(".qr-cleanup-")
+        ):
+            occ_claims.append(dst_p)
+            real_rename(qr_second, qr_occ)
+            res = real_rename(src, dst, *args, **kwargs)
+            real_rename(qr_third, qr_occ)
+            return res
+        return real_rename(src, dst, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "rename", mismatch_occupied_rename)
+        ok_occ, err_occ = deliver_qr._cleanup_local_qr(
+            qr_occ, delete_after=True, expected_identity=occ_orig_id
+        )
+    assert len(occ_claims) == 1
+    claim_occ = occ_claims[0]
+    assert ok_occ is False
+    assert err_occ is not None
+    assert "local QR path replaced before cleanup" in err_occ
+    assert "preserved at" in err_occ
+    assert claim_occ.name in err_occ
+    assert qr_occ.is_file() and qr_occ.read_bytes() == third_png
+    assert claim_occ.is_file() and claim_occ.read_bytes() == second_png
+
+    # (k) No non-atomic os.path.lexists + rename restoration remains in deliver_qr.py.
+    deliver_src = Path(deliver_qr.__file__).read_text(encoding="utf-8")
+    assert "lexists" not in deliver_src
 
 
 def test_deliver_qr_icloud_fallback_and_cleanup(

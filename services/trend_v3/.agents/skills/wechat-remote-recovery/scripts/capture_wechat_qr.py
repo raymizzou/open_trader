@@ -28,6 +28,12 @@ MIN_MAIN_HEIGHT = 500
 MIN_LOGIN_WIDTH = 150
 MIN_LOGIN_HEIGHT = 150
 WECHAT_NAMES = {"WeChat", "微信"}
+CG_WINDOW_LIST_OPTION_ONSCREEN_ONLY = 1 << 0
+CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS = 1 << 4
+CG_WINDOW_LIST_OPTIONS = (
+    CG_WINDOW_LIST_OPTION_ONSCREEN_ONLY
+    | CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS
+)
 DESKTOP_LOGIN_HOSTS = {"login.weixin.qq.com", "login.wechat.com"}
 DESKTOP_LOGIN_PATH_RE = re.compile(r"/(?:l|q)/[A-Za-z0-9_=-]{6,}")
 WEIXIN_SHORT_PATH_RE = re.compile(r"/x/[A-Za-z0-9_=-]{6,}")
@@ -236,7 +242,7 @@ def macos_windows() -> list[dict]:
     onscreen_key = ptr.in_dll(cg, "kCGWindowIsOnscreen")
     bounds_key = ptr.in_dll(cg, "kCGWindowBounds")
 
-    windows = cg.CGWindowListCopyWindowInfo(1 << 4, 0)
+    windows = cg.CGWindowListCopyWindowInfo(CG_WINDOW_LIST_OPTIONS, 0)
     if not windows:
         raise OSError("window list unavailable")
     result: list[dict] = []
@@ -363,14 +369,14 @@ def _classify_frontmost_wechat_window(
             str(win.get("name", ""))
         ):
             return "security_challenge", win
-    # Pass 2: front-to-back z-order; unknown dialogs ahead block, behind are ignored.
-    # A residual 280x380 login window ahead of a main window does not block main.
+    # Pass 2: front-to-back z-order; unknown dialogs ahead block, behind are
+    # bypassed so remaining windows are still scanned for an active main window.
     first_login: dict | None = None
     for win in windows:
         if _is_named_wechat_dialog(win, pids):
-            if first_login is not None:
-                return "login", first_login
-            return "security_challenge", win
+            if first_login is None:
+                return "security_challenge", win
+            continue
         if _is_main_window(win, pids):
             return "main", win
         if _is_login_window(win, pids) and first_login is None:

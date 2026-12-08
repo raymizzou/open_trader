@@ -323,24 +323,26 @@ def _safe_error_reason(error: Exception) -> str:
     return "delivery error"
 
 
-def _restore_claimed_qr(claim_path: Path, path: Path, *, is_symlink: bool) -> None:
-    if not is_symlink:
-        try:
+def _restore_claimed_qr(claim_path: Path, path: Path) -> bool:
+    """Atomically restore claim_path to path without overwriting an existing path.
+
+    Returns True only when path was restored and claim_path was cleanly unlinked.
+    Returns False if restoration could not complete or claim_path remains on disk.
+    """
+    try:
+        if os.link in os.supports_follow_symlinks:
+            os.link(claim_path, path, follow_symlinks=False)
+        elif not stat.S_ISLNK(os.lstat(claim_path).st_mode):
             os.link(claim_path, path)
-            try:
-                claim_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return
-        except FileExistsError:
-            return
-        except OSError:
-            pass
-    if not os.path.lexists(path):
-        try:
-            os.rename(claim_path, path)
-        except OSError:
-            pass
+        else:
+            return False
+    except OSError:
+        return False
+    try:
+        claim_path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
 
 
 def _cleanup_local_qr(
@@ -381,28 +383,26 @@ def _cleanup_local_qr(
     try:
         claimed = os.lstat(claim_path)
     except OSError:
-        if not os.path.lexists(path):
-            try:
-                os.rename(claim_path, path)
-            except OSError:
-                pass
-        return False, "local QR cleanup failed"
+        if _restore_claimed_qr(claim_path, path):
+            return False, "local QR cleanup failed"
+        return False, f"local QR cleanup failed (preserved at {claim_path})"
 
     is_sym = stat.S_ISLNK(claimed.st_mode)
     if is_sym or (claimed.st_dev, claimed.st_ino) != expected_identity:
-        _restore_claimed_qr(claim_path, path, is_symlink=is_sym)
-        return False, "local QR path replaced before cleanup"
+        if _restore_claimed_qr(claim_path, path):
+            return False, "local QR path replaced before cleanup"
+        return (
+            False,
+            f"local QR path replaced before cleanup (preserved at {claim_path})",
+        )
 
     try:
         claim_path.unlink(missing_ok=True)
         return True, None
     except OSError:
-        if not os.path.lexists(path):
-            try:
-                os.rename(claim_path, path)
-            except OSError:
-                pass
-        return False, "local QR cleanup failed"
+        if _restore_claimed_qr(claim_path, path):
+            return False, "local QR cleanup failed"
+        return False, f"local QR cleanup failed (preserved at {claim_path})"
 
 
 def _send_feishu_message(
