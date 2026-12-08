@@ -128,13 +128,18 @@ class _FuturesDemoTransport:
             if self.delegate is not None:
                 return self.delegate.request(method, url, headers=headers, body=body)
             return self._open(method, url, headers=headers, body=body)
-        except (OSError, ValueError, http.client.HTTPException) as error:
+        except BinanceProbeError:
+            raise
+        except Exception as error:
             reason = error.reason if isinstance(error, urllib.error.URLError) else error
             if isinstance(reason, TimeoutError):
-                raise TimeoutError("Binance Demo HTTPS request timed out") from None
-            if isinstance(reason, ConnectionError):
-                raise ConnectionError("Binance Demo HTTPS connection failed") from None
-            raise BinanceTransportError("Binance Demo HTTPS request failed") from None
+                failure = TimeoutError("Binance Demo HTTPS request timed out")
+            elif isinstance(reason, ConnectionError):
+                failure = ConnectionError("Binance Demo HTTPS connection failed")
+            else:
+                failure = BinanceTransportError("Binance Demo HTTPS request failed")
+        # Raising outside the handler keeps signed request details out of __context__.
+        raise failure from None
 
     def close(self):
         # Injected transports belong to the caller and can be shared by readers.
@@ -307,6 +312,15 @@ def _open_order(row):
     }
 
 
+def _order_size_allowed(quantity, rules):
+    return (
+        quantity is not None
+        and quantity >= rules.min_qty
+        and (rules.max_qty <= 0 or quantity <= rules.max_qty)
+        and is_step_multiple(quantity, rules.step_size)
+    )
+
+
 def _order_state(status, filled, quantity):
     if filled is None or not 0 <= filled <= quantity:
         return None
@@ -321,20 +335,6 @@ def _order_state(status, filled, quantity):
     if status in ("CANCELED", "EXPIRED", "EXPIRED_IN_MATCH") and filled < quantity:
         return "cancelled"
     return None
-
-
-def _filled_notional(row, filled):
-    if not filled:
-        return None
-    cumulative = decimal(row.get("cumQuote"))
-    if cumulative is not None and cumulative > 0:
-        return cumulative
-    average = decimal(row.get("avgPrice"))
-    return (
-        decimal_product(average, filled)
-        if average is not None and average > 0
-        else None
-    )
 
 
 @dataclass(frozen=True)
@@ -367,11 +367,24 @@ class _OrderIntent:
             self.integer_only and filled != filled.to_integral_value()
         ):
             return None
+        cumulative = decimal(row.get("cumQuote", 0))
+        average = decimal(row.get("avgPrice", 0))
+        if (
+            cumulative is None
+            or cumulative < 0
+            or average is None
+            or average < 0
+            or (not filled and (cumulative or average))
+        ):
+            return None
+        notional = cumulative or (
+            decimal_product(average, filled) if filled and average else None
+        )
         return {
             "id": found,
             "state": state,
             "filled": int(filled) if self.integer_only else filled,
-            "filled_notional": _filled_notional(row, filled),
+            "filled_notional": notional,
         }
 
 
@@ -525,10 +538,10 @@ class BinanceDemoBroker:
         ):
             return None
         try:
-            normalize_binance_symbol(code)
+            canonical = canonical_crypto_code(code)
         except ValueError:
             return None
-        return self.account_alias
+        return self.account_alias if code == canonical else None
 
     def planning_quote(self, method="quote", **parameters):
         if (
@@ -561,12 +574,23 @@ class BinanceDemoBroker:
     def _exchange_info(self):
         return self._request("GET", "/fapi/v1/exchangeInfo", signed=False)
 
+    def _mark_price(self, symbol):
+        quote = self._request(
+            "GET", "/fapi/v1/premiumIndex", {"symbol": symbol}, signed=False
+        )
+        return _quote_price(quote, symbol, "markPrice")
+
+    def _meets_min_notional(self, symbol, quantity, minimum):
+        return (
+            minimum == 0
+            or decimal_product(quantity, self._mark_price(symbol)) >= minimum
+        )
+
     def _quote(self, exchange_info, requested, symbol):
         rules = _parse_rules(exchange_info, symbol)
         params = {"symbol": symbol}
-        mark = self._request("GET", "/fapi/v1/premiumIndex", params, signed=False)
+        mark_price = format_decimal(self._mark_price(symbol))
         last = self._request("GET", "/fapi/v1/ticker/price", params, signed=False)
-        mark_price = format_decimal(_quote_price(mark, symbol, "markPrice"))
         last_price = format_decimal(_quote_price(last, symbol, "price"))
         return {
             "code": canonical_crypto_code(symbol),
@@ -746,6 +770,13 @@ class BinanceDemoBroker:
         sized = decimal_product(Decimal(steps), rules.step_size)
         if sized < rules.min_qty or decimal_product(sized, price) < rules.min_notional:
             sized = Decimal(0)
+        if sized and "quantity" in line:
+            requested = quantity_decimal(line["quantity"])
+            if not _order_size_allowed(requested, rules) or (
+                line.get("action") not in ("exit-long", "exit-short")
+                and not self._meets_min_notional(symbol, requested, rules.min_notional)
+            ):
+                sized = Decimal(0)
         return int(sized) if is_integer_step(line) else Decimal(format_quantity(sized))
 
     def market_open(self, line, *, after_close=False) -> bool:
@@ -799,47 +830,50 @@ class BinanceDemoBroker:
             raise MissedOpening("Binance Demo admission deadline expired")
         return now
 
+    def configure_leverage_1x(self, code: str) -> int:
+        """Prepare a Demo perpetual symbol separately from order admission."""
+        try:
+            symbol = normalize_binance_symbol(code)
+        except ValueError:
+            raise BrokerUnavailable("Binance Demo symbol is unverified") from None
+        _parse_rules(self._exchange_info(), symbol)
+        self._one_way()
+        risk = self._position_risk(symbol)
+        if risk is None:
+            raise BrokerUnavailable("Binance Demo symbol leverage is unverified")
+        if integer(risk.get("leverage")) == 1:
+            return 1
+        result = self._request(
+            "POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": "1"}
+        )
+        if (
+            not isinstance(result, dict)
+            or type(result.get("leverage")) is not int
+            or result["leverage"] != 1
+            or result.get("symbol", symbol) != symbol
+        ):
+            raise BrokerUnavailable("Binance Demo 1x leverage update is unverified")
+        return 1
+
     def place_market(
         self, line, quantity, token, *, deadline=None, on_submit=None
     ) -> dict | None:
         intent = self._order_intent(line, token, quantity)
         rules = self._line_rules(line, intent.symbol)
         qty = intent.quantity
-        if (
-            qty < rules.min_qty
-            or (rules.max_qty > 0 and qty > rules.max_qty)
-            or not is_step_multiple(qty, rules.step_size)
-        ):
+        if not _order_size_allowed(qty, rules):
             raise BrokerUnavailable("Binance Demo order size is outside symbol rules")
         if not intent.reduce_only:
             price = decimal(line.get("reference_price"))
-            if (
-                price is None
-                or price <= 0
-                or decimal_product(qty, price) < rules.min_notional
-            ):
-                raise BrokerUnavailable("Binance Demo order notional is unverified")
+            if price is None or price <= 0:
+                raise BrokerUnavailable("Binance Demo reference price is unverified")
+            if not self._meets_min_notional(intent.symbol, qty, rules.min_notional):
+                raise BrokerUnavailable("Binance Demo order is below minimum notional")
 
         self._one_way()
         risk = self._position_risk(intent.symbol)
-        if risk is None:
-            raise BrokerUnavailable("Binance Demo symbol leverage is unverified")
-        if integer(risk.get("leverage")) != 1:
-            if intent.reduce_only:
-                raise BrokerUnavailable(
-                    "Binance Demo reduce-only exit requires 1x leverage"
-                )
-            self._admission_time(deadline)
-            result = self._request(
-                "POST", "/fapi/v1/leverage", {"symbol": intent.symbol, "leverage": "1"}
-            )
-            if (
-                not isinstance(result, dict)
-                or type(result.get("leverage")) is not int
-                or result["leverage"] != 1
-                or result.get("symbol", intent.symbol) != intent.symbol
-            ):
-                raise BrokerUnavailable("Binance Demo 1x leverage update is unverified")
+        if risk is None or integer(risk.get("leverage")) != 1:
+            raise BrokerUnavailable("Binance Demo symbol leverage must be 1x")
 
         params = {
             "symbol": intent.symbol,
@@ -854,6 +888,7 @@ class BinanceDemoBroker:
         now = self._admission_time(deadline)
         if on_submit is not None:
             on_submit(now)
+        self._admission_time(deadline)
         return intent.receipt(self._request("POST", "/fapi/v1/order", params))
 
     def find_order(self, line, token, known_id, quantity) -> dict | None:

@@ -138,13 +138,14 @@ def test_simulation_allowlist_credentials_and_proxy_security(tmp_path, monkeypat
         broker.snapshot()
 
 
-def demo_broker(http):
+def demo_broker(http, *, clock=None):
     from trend_v3.paper_binance import BinanceDemoBroker
 
     return BinanceDemoBroker(
         credentials=DemoCredentials(KEY, SECRET),
         transport=http,
         env={},
+        clock=clock,
         clock_ms=lambda: 1_765_000_000_000,
     )
 
@@ -322,17 +323,19 @@ def test_account_scope_planning_account_and_restore_scope():
     for invalid in (None, {}, {alias: {**expected[alias], "identity": "changed"}}):
         with pytest.raises(BrokerUnavailable):
             broker.restore_scope(invalid)
-    assert broker.planning_account("CC", "crypto", "USDT", "CC.BTC-USD", "1.0") == alias
-    assert broker.planning_account("CRYPTO", "crypto", "USDT", "BTCUSDT", 1) == alias
+    assert broker.planning_account("CC", "crypto", "USDT", "CC.BTCUSDT", "1.0") == alias
+    assert broker.planning_account("CRYPTO", "crypto", "USDT", "CC.BTCUSDT", 1) == alias
     for args in (
-        ("HK", "crypto", "USDT", "BTCUSDT", 1),
-        ("CC", "future", "USDT", "BTCUSDT", 1),
-        ("CC", "crypto", "USDC", "BTCUSDT", 1),
+        ("HK", "crypto", "USDT", "CC.BTCUSDT", 1),
+        ("CC", "future", "USDT", "CC.BTCUSDT", 1),
+        ("CC", "crypto", "USDC", "CC.BTCUSDT", 1),
         ("CC", "crypto", "USDT", "CC.BTCUSD", 1),
-        ("CC", "crypto", "USDT", "BTCUSDT", 2),
-        ("CC", "crypto", "USDT", "BTCUSDT", "NaN"),
+        ("CC", "crypto", "USDT", "CC.BTCUSDT", 2),
+        ("CC", "crypto", "USDT", "CC.BTCUSDT", "NaN"),
     ):
         assert broker.planning_account(*args) is None
+    for code in ("CC.BTC-USD", "CRYPTO.BTC-USD", "CRYPTO.BTCUSDT", "BTCUSDT"):
+        assert broker.planning_account("CRYPTO", "crypto", "USDT", code, 1) is None
     assert http.calls == []
 
 
@@ -374,6 +377,10 @@ def account_http():
                 }
             ],
             ("GET", "/fapi/v1/openOrders"): [],
+            ("GET", "/fapi/v1/premiumIndex"): {
+                "symbol": "BTCUSDT",
+                "markPrice": "46637.00000000",
+            },
             ("GET", "/fapi/v1/exchangeInfo"): {"symbols": [symbol_info()]},
         }
     )
@@ -578,12 +585,11 @@ def test_place_market_long_short_and_reduce_only_exits():
     http = account_http()
     now = datetime(2026, 12, 8, 1, tzinfo=UTC)
     deadline = now + timedelta(seconds=1)
-    current = now
     broker = BinanceDemoBroker(
         credentials=DemoCredentials(KEY, SECRET),
         env={},
         transport=http,
-        clock=lambda: current,
+        clock=lambda: now,
         clock_ms=lambda: 1_765_000_000_000,
     )
     line = order_line(broker)
@@ -621,13 +627,41 @@ def test_place_market_long_short_and_reduce_only_exits():
         )
 
     http.responses["POST", "/fapi/v1/order"] = submit
-    for index, (direction, action, side, reduce_only) in enumerate(
-        (
-            ("long", "entry", "BUY", None),
-            ("short", "entry", "SELL", None),
-            ("long", "exit-long", "SELL", "true"),
-            ("short", "exit-short", "BUY", "true"),
-        )
+    for changes in (
+        {},
+        {"action": "exit-long"},
+        {"action": "exit-short", "direction": "short"},
+    ):
+        with pytest.raises(BrokerUnavailable, match="leverage must be 1x"):
+            broker.place_market({**line, **changes}, qty, TOKEN, on_submit=on_submit)
+    assert all(method == "GET" for method, *_ in http.calls)
+    assert stamped == []
+
+    for invalid in (
+        {"leverage": True},
+        {"leverage": 5},
+        {"leverage": 1, "symbol": "ETHUSDT"},
+    ):
+        http.responses["POST", "/fapi/v1/leverage"] = invalid
+        with pytest.raises(BrokerUnavailable):
+            broker.configure_leverage_1x("CC.BTCUSDT")
+
+    http.responses["POST", "/fapi/v1/leverage"] = set_leverage
+    http.calls.clear()
+    assert broker.configure_leverage_1x("CC.BTCUSDT") == 1
+    assert broker.configure_leverage_1x("CRYPTO.BTC-USD") == 1
+    assert [path for method, path, *_ in http.calls if method == "POST"] == [
+        "/fapi/v1/leverage",
+    ]
+    reader = broker.receipt_reader()
+    assert not hasattr(reader, "configure_leverage_1x")
+    reader.close()
+
+    for direction, action, side, reduce_only in (
+        ("long", "entry", "BUY", None),
+        ("short", "entry", "SELL", None),
+        ("long", "exit-long", "SELL", "true"),
+        ("short", "exit-short", "BUY", "true"),
     ):
         http.calls.clear()
         assert broker.place_market(
@@ -645,21 +679,14 @@ def test_place_market_long_short_and_reduce_only_exits():
         writes = [
             (path, params) for method, path, params, _ in http.calls if method == "POST"
         ]
-        assert [path for path, _ in writes] == (
-            ["/fapi/v1/leverage", "/fapi/v1/order"]
-            if index == 0
-            else ["/fapi/v1/order"]
-        )
+        assert [path for path, _ in writes] == ["/fapi/v1/order"]
         assert writes[-1][1]["side"] == side
         assert writes[-1][1].get("reduceOnly") == reduce_only
     assert stamped == [now] * 4
 
-    risk["leverage"] = "20"
     http.calls.clear()
     with pytest.raises(MissedOpening):
         broker.place_market(line, qty, TOKEN, deadline=now, on_submit=on_submit)
-    with pytest.raises(BrokerUnavailable):
-        broker.place_market({**line, "action": "exit-long"}, qty, TOKEN)
     for invalid_qty in ("0", "0.00115", "0.001", "120.0001"):
         with pytest.raises(BrokerUnavailable):
             broker.place_market(line, invalid_qty, TOKEN)
@@ -669,26 +696,12 @@ def test_place_market_long_short_and_reduce_only_exits():
         broker.place_market({**line, "action": "exit-short"}, qty, TOKEN)
     assert all(method == "GET" for method, *_ in http.calls)
 
-    http.responses["POST", "/fapi/v1/leverage"] = {"leverage": True}
-    with pytest.raises(BrokerUnavailable):
-        broker.place_market(line, qty, TOKEN)
-
-    def leverage_crosses_deadline(params):
-        nonlocal current
-        current = deadline
-        return {"symbol": "BTCUSDT", "leverage": 1}
-
-    http.responses["POST", "/fapi/v1/leverage"] = leverage_crosses_deadline
-    with pytest.raises(MissedOpening):
-        broker.place_market(line, qty, TOKEN, deadline=deadline, on_submit=on_submit)
-
     http.responses["GET", "/fapi/v1/positionSide/dual"] = {"dualSidePosition": True}
     with pytest.raises(BrokerUnavailable):
         broker.place_market(line, qty, TOKEN)
-    assert [path for method, path, *_ in http.calls if method == "POST"] == [
-        "/fapi/v1/leverage",
-        "/fapi/v1/leverage",
-    ]
+    with pytest.raises(BrokerUnavailable):
+        broker.configure_leverage_1x("BTCUSDT")
+    assert all(method == "GET" for method, *_ in http.calls)
     assert stamped == [now] * 4
 
 
@@ -716,7 +729,7 @@ def test_find_order_reconciliation_statuses_and_conflicts():
             status=status,
             executedQty=filled,
             cumQuote="51.362080" if status == "FILLED" else "0",
-            avgPrice="46000",
+            avgPrice="0" if filled == "0" else "46000",
         )
         assert broker.find_order(line, TOKEN, known, quantity) == {
             "id": known,
@@ -839,6 +852,27 @@ def test_error_handling_timeouts_api_errors_and_redaction(monkeypatch):
             broker.find_order(line, TOKEN, None, "0.0011")
         assert str(exc.value) == message
         assert all(value not in repr(exc.value) for value in (KEY, SECRET, signature))
+
+    class FailingDelegate:
+        def request(self, method, url, *, headers=None, body=None):
+            raise RuntimeError(f"boom {KEY} {SECRET} {url} {headers}")
+
+    broker_with_failing_delegate = demo_broker(FailingDelegate())
+    with pytest.raises(BrokerUnavailable, match="^Binance Demo request failed$") as exc:
+        broker_with_failing_delegate.snapshot()
+    pending = [exc.value]
+    seen = set()
+    while pending:
+        error = pending.pop()
+        if error is None or error in seen:
+            continue
+        seen.add(error)
+        assert all(
+            value not in rendering
+            for value in (KEY, SECRET, "signature=")
+            for rendering in (str(error), repr(error))
+        )
+        pending.extend((error.__cause__, error.__context__))
 
     broker.base_url = "https://demo-api.binance.com"
     http.calls.clear()
@@ -1041,6 +1075,7 @@ def test_composite_broker_integration_with_futu_and_paper_entry(tmp_path):
     for rule in row["filters"][:2]:
         rule.update(stepSize="1", minQty="1")
     http.responses["GET", "/fapi/v1/exchangeInfo"] = {"symbols": [row]}
+    http.responses["GET", "/fapi/v1/premiumIndex"]["markPrice"] = "40"
     service, plan = plan_entry(tmp_path / "integer.sqlite3", price="40", step="1")
     assert plan["lines"][0]["quantity"] == 2
 
@@ -1059,3 +1094,310 @@ def test_composite_broker_integration_with_futu_and_paper_entry(tmp_path):
     assert type(filled["filled"]) is int and filled["filled"] == 2
     assert not sdk.writes
     broker.close()
+
+
+def paper_service(database, broker, *, clock=None):
+    from test_paper_entry import offline_reply, session
+
+    from trend_v3.paper_entry import PaperEntry
+
+    return PaperEntry(
+        database,
+        broker,
+        session(),
+        verify_reply=offline_reply,
+        clock=clock,
+    )
+
+
+def plan_btc(service, **route_changes):
+    from test_paper_decimal import crypto_report
+    from test_paper_entry import PREOPEN
+
+    report, facts = crypto_report("BTCUSDT", price="46637", step="0.0001")
+    route = facts["instruments"]["BTCUSDT"]["route"]["value"]
+    route.update(account="paper-binance-usdm", **route_changes)
+    return service.plan(report, facts, now=PREOPEN)
+
+
+def test_execution_rejects_symbol_aliases_against_existing_exposure(tmp_path):
+    from test_paper_entry import OPEN, PREOPEN, approval
+
+    from trend_v3.paper_risk import Portfolio
+
+    http = account_http()
+    broker = demo_broker(http)
+    account = http.responses["GET", "/fapi/v2/account"]
+    account["positions"] = [
+        {
+            "symbol": "BTCUSDT",
+            "positionSide": "BOTH",
+            "positionAmt": "0.0011",
+            "entryPrice": "46637",
+            "unrealizedProfit": "0",
+        }
+    ]
+    (risk,) = http.responses["GET", "/fapi/v2/positionRisk"]
+    risk.update(positionAmt="0.0011", notional="51.3007")
+    canonical = order_line(broker)
+    assert Portfolio(broker.snapshot()).quantity(canonical) == (
+        0,
+        "instrument_position",
+    )
+
+    service = paper_service(tmp_path / "alias.sqlite3", broker)
+    plan = plan_btc(
+        service,
+        code="CC.BTC-USD",
+        ticker_mapping_verified=True,
+        underlying_id="BTCUSDT",
+    )
+    assert plan["lines"] == []
+    assert not service.approve(plan["id"], approval(plan), now=PREOPEN)
+    assert service.submit(plan["id"], now=OPEN) == []
+
+    for code in ("CC.BTC-USD", "CRYPTO.BTC-USD", "CRYPTO.BTCUSDT", "BTCUSDT"):
+        line = {**canonical, "code": code}
+        assert broker.planning_account("CRYPTO", "crypto", "USDT", code, 1) is None
+        with pytest.raises(BrokerUnavailable):
+            broker.capacity(line)
+        with pytest.raises(BrokerUnavailable):
+            broker.market_open(line)
+        with pytest.raises(BrokerUnavailable):
+            broker.place_market(line, "0.0011", TOKEN)
+        with pytest.raises(BrokerUnavailable):
+            broker.find_order(line, TOKEN, None, "0.0011")
+        with pytest.raises(BrokerUnavailable):
+            broker.exit_inventory({**line, "action": "exit-long"})
+    assert all(method == "GET" for method, *_ in http.calls)
+
+
+def test_contradictory_zero_fill_quote_blocks_retry(tmp_path):
+    from datetime import timedelta
+
+    from test_paper_entry import OPEN, PREOPEN, approval, retry_reply
+
+    http = account_http()
+    broker = demo_broker(http)
+    placement = ("POST", "/fapi/v1/order")
+    lookup = ("GET", "/fapi/v1/order")
+    service = paper_service(tmp_path / "conflict.sqlite3", broker)
+    plan = plan_btc(service)
+    assert service.approve(plan["id"], approval(plan), now=PREOPEN)
+
+    def clean_cancellation(params):
+        return order_receipt(
+            clientOrderId=params["newClientOrderId"],
+            origQty=params["quantity"],
+            executedQty="0",
+            status="CANCELED",
+            cumQuote="0",
+            avgPrice="0",
+        )
+
+    http.responses[placement] = clean_cancellation
+    (cancelled,) = service.submit(plan["id"], now=OPEN)
+    assert cancelled["state"] == "cancelled"
+    assert not cancelled["reconciled"]
+
+    def contradictory_lookup(params):
+        return order_receipt(
+            clientOrderId=params["origClientOrderId"],
+            origQty="0.0021",
+            executedQty="0",
+            status="CANCELED",
+            cumQuote="51.362080",
+            avgPrice="0",
+        )
+
+    http.responses[lookup] = contradictory_lookup
+    (unknown,) = service.reconcile(plan["id"], now=OPEN + timedelta(seconds=1))
+    assert unknown["state"] == "unknown"
+    assert unknown["reason"] == "broker_receipt_conflict"
+    assert not unknown["reconciled"]
+    when = OPEN + timedelta(seconds=2)
+    assert not service.approve(
+        plan["id"],
+        retry_reply(plan, unknown, when, "0.0021"),
+        now=when,
+    )
+    service.submit(plan["id"], now=when, retry=True)
+    assert sum(method == "POST" for method, *_ in http.calls) == 1
+
+    line = order_line(broker)
+    for status, filled, evidence in (
+        ("CANCELED", "0", {"cumQuote": "51.362080"}),
+        ("NEW", "0", {"cumQuote": "-1"}),
+        ("EXPIRED", "0", {"cumQuote": "NaN"}),
+        ("EXPIRED", "0", {"avgPrice": "46000"}),
+        ("CANCELED", "0", {"avgPrice": "-1"}),
+        ("NEW", "0", {"avgPrice": "NaN"}),
+        ("FILLED", "0.0011", {"cumQuote": "-1"}),
+        ("FILLED", "0.0011", {"cumQuote": "NaN"}),
+        ("FILLED", "0.0011", {"avgPrice": "-1"}),
+        ("FILLED", "0.0011", {"avgPrice": "NaN"}),
+    ):
+        receipt = order_receipt(
+            status=status,
+            executedQty=filled,
+            **({"cumQuote": "0", "avgPrice": "0"} | evidence),
+        )
+        http.responses[placement] = receipt
+        http.responses[lookup] = receipt
+        assert broker.place_market(line, "0.0011", TOKEN) is None
+        assert broker.find_order(line, TOKEN, None, "0.0011") == {
+            "state": "unknown",
+            "conflict": True,
+        }
+
+
+def test_place_market_rechecks_deadline_after_on_submit(tmp_path):
+    from datetime import timedelta
+
+    from test_paper_entry import OPEN, PREOPEN, approval
+
+    from trend_v3.paper_futu import MissedOpening
+
+    http = account_http()
+
+    def fill(params):
+        return order_receipt(
+            clientOrderId=params["newClientOrderId"],
+            origQty=params["quantity"],
+            executedQty=params["quantity"],
+        )
+
+    http.responses["POST", "/fapi/v1/order"] = fill
+    deadline = OPEN + timedelta(seconds=1)
+    current = OPEN
+    broker = demo_broker(http, clock=lambda: current)
+
+    def on_submit(at):
+        nonlocal current
+        assert at == OPEN
+        current = deadline
+
+    with pytest.raises(MissedOpening):
+        broker.place_market(
+            order_line(broker),
+            "0.0011",
+            TOKEN,
+            deadline=deadline,
+            on_submit=on_submit,
+        )
+    assert all(method == "GET" for method, *_ in http.calls)
+
+    dispatch_times = iter((OPEN, OPEN + timedelta(seconds=30)))
+    broker = demo_broker(http, clock=lambda: next(dispatch_times))
+    service = paper_service(tmp_path / "deadline.sqlite3", broker, clock=lambda: OPEN)
+    plan = plan_btc(service)
+    assert service.approve(plan["id"], approval(plan), now=PREOPEN)
+    (skipped,) = service.submit(plan["id"], now=OPEN)
+    assert (skipped["state"], skipped["reason"]) == (
+        "skipped",
+        "open_dispatch_deadline",
+    )
+    assert all(method == "GET" for method, *_ in http.calls)
+
+
+def test_min_notional_uses_live_mark_price_on_both_sides():
+    http = account_http()
+    broker = demo_broker(http)
+    line = order_line(broker)
+    premium = ("GET", "/fapi/v1/premiumIndex")
+
+    def fill(params):
+        return order_receipt(
+            side=params["side"],
+            reduceOnly=params.get("reduceOnly") == "true",
+        )
+
+    http.responses["POST", "/fapi/v1/order"] = fill
+    http.responses[premium] = {"symbol": "BTCUSDT", "markPrice": "45000"}
+    with pytest.raises(BrokerUnavailable):
+        broker.place_market(line, "0.0011", TOKEN)
+    assert all(method == "GET" for method, *_ in http.calls)
+
+    http.responses[premium]["markPrice"] = "46000"
+    assert (
+        broker.place_market(
+            {**line, "reference_price": "45000"},
+            "0.0011",
+            TOKEN,
+        )["state"]
+        == "filled"
+    )
+    assert any(
+        (method, path) == premium and params == {"symbol": "BTCUSDT"}
+        for method, path, params, _ in http.calls
+    )
+
+    http.calls.clear()
+    for invalid in (
+        {"symbol": "BTCUSDT"},
+        {"symbol": "BTCUSDT", "markPrice": "0"},
+        {"symbol": "BTCUSDT", "markPrice": "Inf"},
+        {"symbol": "ETHUSDT", "markPrice": "46000"},
+    ):
+        http.responses[premium] = invalid
+        with pytest.raises(BrokerUnavailable):
+            broker.place_market(line, "0.0011", TOKEN)
+    assert all(method == "GET" for method, *_ in http.calls)
+
+    http.calls.clear()
+    http.responses[premium] = {"symbol": "BTCUSDT", "markPrice": "45000"}
+    for action, direction in (("exit-long", "long"), ("exit-short", "short")):
+        assert (
+            broker.place_market(
+                {**line, "action": action, "direction": direction},
+                "0.0011",
+                TOKEN,
+            )["state"]
+            == "filled"
+        )
+    assert all((method, path) != premium for method, path, *_ in http.calls)
+
+
+def test_capacity_preflight_blocks_undersized_frozen_order_before_attempt(tmp_path):
+    from decimal import Decimal
+
+    from test_paper_entry import OPEN, PREOPEN, approval
+
+    from trend_v3.paper_store import transaction
+
+    http = account_http()
+    broker = demo_broker(http)
+    account = http.responses["GET", "/fapi/v2/account"]
+    usdt = account["assets"][0]
+    usdt.update(marginBalance="2000", availableBalance="2000")
+    service = paper_service(tmp_path / "minimum.sqlite3", broker)
+    plan = plan_btc(service)
+    (line,) = plan["lines"]
+    assert line["quantity"] == "0.0008"
+    assert service.approve(plan["id"], approval(plan), now=PREOPEN)
+    (skipped,) = service.submit(plan["id"], now=OPEN)
+    assert (skipped["state"], skipped["reason"]) == (
+        "skipped",
+        "approved_size_unavailable",
+    )
+    with transaction(service.database) as store:
+        assert store.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] == 0
+    assert all(method == "GET" for method, *_ in http.calls)
+    assert broker.capacity(line) == Decimal(0)
+
+    usdt.update(marginBalance="5000", availableBalance="5000")
+    unfrozen = {field: value for field, value in line.items() if field != "quantity"}
+    assert broker.capacity(unfrozen) == Decimal("0.1072")
+    for quantity in (None, "0", "0.00115", "120.0001"):
+        assert broker.capacity({**line, "quantity": quantity}) == Decimal(0)
+
+    premium = http.responses["GET", "/fapi/v1/premiumIndex"]
+    premium["markPrice"] = "45000"
+    assert broker.capacity({**line, "quantity": "0.0011"}) == Decimal(0)
+    assert broker.capacity(
+        {
+            **line,
+            "quantity": "0.0011",
+            "action": "exit-long",
+        }
+    ) == Decimal("0.1072")
