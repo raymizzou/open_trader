@@ -7,7 +7,12 @@ from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .paper_broker import attempt_route_reader, restore_target_scope, scoped_snapshot
+from .paper_broker import (
+    attempt_route_reader,
+    restore_target_scope,
+    scoped_snapshot,
+    valid_frozen_account,
+)
 from .paper_evidence import (
     INTEGER_PRODUCTS,
     TAIPEI,
@@ -1821,7 +1826,11 @@ class PaperEntry:
                 key: group for key, group in groups.items()
                 if (
                     (route := self.frozen_route_key(group["plan"], group["line"]))
-                    is None or route in routes
+                    in routes
+                    or (
+                        route is None
+                        and not valid_frozen_account(group["plan"], group["line"])
+                    )
                 )
             }
         if not groups:

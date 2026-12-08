@@ -351,6 +351,43 @@ def _attempt_route_name(routes, plan, line):
     return matches[0] if len(matches) == 1 else None
 
 
+def valid_frozen_account(plan, line) -> bool:
+    """Verify historical account evidence without consulting mounted brokers."""
+    scope, alias = plan.get("account_scope"), line.get("account")
+    frozen = scope.get(alias) if isinstance(scope, dict) and text(alias) else None
+    market, product = line.get("market"), line.get("product")
+    if (
+        not isinstance(frozen, dict)
+        or not all(text(frozen.get(key)) for key in (
+            "market", "category", "currency", "identity",
+        ))
+        or not isinstance(frozen.get("multipliers"), dict)
+        or frozen["identity"] != line.get("account_identity")
+        or frozen["currency"] != line.get("currency")
+        or not text(market)
+        or not text(product)
+    ):
+        return False
+    category, trade_market = frozen["category"], frozen["market"]
+    if category == "securities":
+        return (
+            product in {"stock", "etf"}
+            and market in SECURITIES_MARKETS.get(trade_market, ())
+        )
+    if category == "futures" and product == "future":
+        return market in FUTURES_MARKETS.get(trade_market, ())
+    if product != "crypto" or market not in {"CC", "CRYPTO"}:
+        return False
+    if category == "crypto":
+        return trade_market in {"CC", "CRYPTO"}
+    return (
+        category == "futures"
+        and trade_market == "CRYPTO"
+        and frozen["currency"] == "USDT"
+        and line.get("contract_type") == "PERPETUAL"
+    )
+
+
 class CompositePaperBroker:
     environment = SIMULATE
 

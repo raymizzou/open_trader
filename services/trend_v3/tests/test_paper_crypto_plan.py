@@ -1439,6 +1439,28 @@ def frozen_position(database):
     return json.loads(row["body"])
 
 
+def saturday_btc_facts(tmp_path, broker, saturday):
+    # The planner accepts already-verified route facts. Give the crypto fixture
+    # a Saturday report window while retaining the original broker proof.
+    report_day = saturday.date().isoformat()
+    prior_day = (saturday.date() - timedelta(days=1)).isoformat()
+    projection, facts = produced_bridge(crypto_bridge(tmp_path), broker)
+    projection["date"] = report_day
+    facts["report_context"]["cutoff"] = saturday.isoformat()
+    [btc] = facts["daily_bridge_routes"].values()
+    btc["observation"]["target_day"] = prior_day
+    btc["route"]["data_date"] = prior_day
+    weekend_open = saturday.replace(hour=0, minute=0)
+    btc["session"].update(
+        report_date=report_day,
+        session_date=report_day,
+        data_date=prior_day,
+        opens_at=weekend_open.isoformat(),
+        closes_at=(weekend_open + timedelta(days=1)).isoformat(),
+    )
+    return projection, facts
+
+
 def test_weekend_crypto_only_plan_does_not_read_opend_for_historical_futu_positions(
     tmp_path,
 ):
@@ -1461,26 +1483,9 @@ def test_weekend_crypto_only_plan_does_not_read_opend_for_historical_futu_positi
     sdk.quote_calls.clear()
     sdk.writes.clear()
 
-    # The planner accepts already-verified route facts. Give the crypto fixture
-    # a Saturday report window while retaining the original broker proof.
     saturday = NOW.replace(month=12, day=12)
-    report_day = saturday.date().isoformat()
-    prior_day = (saturday.date() - timedelta(days=1)).isoformat()
-    projection, facts = produced_bridge(crypto_bridge(tmp_path), broker)
-    projection["date"] = report_day
-    facts["report_context"]["cutoff"] = saturday.isoformat()
-    [btc] = facts["daily_bridge_routes"].values()
-    btc["observation"]["target_day"] = prior_day
-    btc["route"]["data_date"] = prior_day
-    weekend_open = saturday.replace(hour=0, minute=0)
-    btc["session"].update(
-        report_date=report_day,
-        session_date=report_day,
-        data_date=prior_day,
-        opens_at=weekend_open.isoformat(),
-        closes_at=(weekend_open + timedelta(days=1)).isoformat(),
-    )
-    weekend = PaperEntry(database, broker, session() | {"date": report_day})
+    projection, facts = saturday_btc_facts(tmp_path, broker, saturday)
+    weekend = PaperEntry(database, broker, session() | {"date": projection["date"]})
     plan = weekend.plan(projection, facts, now=saturday)
     assert [row["code"] for row in plan["lines"]] == ["CC.BTCUSDT"]
     assert sdk.calls == sdk.quote_calls == sdk.writes == []
@@ -1581,3 +1586,98 @@ def test_pending_only_reconcile_skips_find_order_when_scope_restore_crosses_clos
     [filled] = observer.reconcile(plan["id"], now=after, pending_only=False)
     assert (filled["state"], filled["reconciled"]) == ("filled", True)
     assert any(kind == "history" for kind, _ in sdk.calls)
+
+
+@pytest.mark.parametrize("corrupt", [False, "missing", "contradictory"])
+def test_binance_only_weekend_plan_preserves_valid_futu_holding_and_invalidates_corrupt_scope(  # noqa: E501
+    tmp_path,
+    monkeypatch,
+    corrupt,
+):
+    sdk, http = PlanningOpenD(), demo_http()
+    database = tmp_path / "paper.sqlite"
+    prior_broker = composite(sdk, http)
+    prior_service = PaperEntry(
+        database, prior_broker, session(), verify_reply=offline_reply
+    )
+    prior, earlier = filled_futu_position(prior_service, sdk)
+    original = frozen_position(database)
+    assert (
+        original["code"],
+        original["quantity"],
+        original["attribution_verified"],
+        original["unrealized_pnl"],
+        original["as_of"],
+    ) == (
+        "US.ABC",
+        "100",
+        True,
+        "13",
+        earlier.isoformat(),
+    )
+    if corrupt:
+        if corrupt == "missing":
+            del prior["account_scope"]
+        else:
+            prior["account_scope"]["paper-us"].update(
+                category="futures",
+                market="FUTURES_SIMULATE_US",
+            )
+        with transaction(database) as store:
+            store.execute(
+                "UPDATE plans SET body=? WHERE id=?", (json.dumps(prior), prior["id"])
+            )
+    prior_broker.close()
+    sdk.calls.clear()
+    sdk.quote_calls.clear()
+    sdk.writes.clear()
+    http.calls.clear()
+
+    offline_demo_transport(monkeypatch, http)
+    monkeypatch.setattr(
+        paper_cli,
+        "FutuPaperBroker",
+        lambda config, **options: (FutuPaperBroker(config, sdk=sdk, **options)),
+    )
+    config = paper_settings() | {
+        "accounts": {
+            "futu-crypto": {
+                "id": 43,
+                "category": "crypto",
+                "trade_market": "CRYPTO",
+                "currency": "USD",
+            }
+        },
+        "binance": demo_settings(tmp_path),
+    }
+    broker = paper_cli.build_broker(tmp_path, config)
+    try:
+        assert set(broker.account_scope()) == {"paper-binance-usdm"}
+        saturday = NOW.replace(month=12, day=12)
+        projection, facts = saturday_btc_facts(tmp_path, broker, saturday)
+        service = PaperEntry(database, broker, session() | {"date": projection["date"]})
+        plan = service.plan(projection, facts, now=saturday)
+        assert [line["code"] for line in plan["lines"]] == ["CC.BTCUSDT"]
+        assert sdk.calls == sdk.quote_calls == sdk.writes == []
+        assert http.calls and all(method == "GET" for method, *_ in http.calls)
+
+        with transaction(database) as store:
+            holdings = service.read_status(store, saturday, verified_holdings=True)[
+                "holdings"
+            ]["positions"]
+        position = frozen_position(database)
+        if corrupt:
+            assert (position["attribution_verified"], position["unrealized_pnl"]) == (
+                False,
+                None,
+            )
+            assert position["as_of"] == saturday.isoformat()
+            assert holdings == []
+        else:
+            assert position == original
+            assert [
+                (row["code"], row["quantity"], row["unrealized_pnl"])
+                for row in holdings
+            ] == [("US.ABC", "100", "13")]
+    finally:
+        broker.close()
