@@ -167,11 +167,11 @@ def verified_market_targets(board, report_day, observed):
 
 
 def declared_member_targets(board, report_day, observed):
-    verified = verified_market_targets(board, report_day, observed)
-    if not verified:
+    scope = board.get("applicability")
+    if not isinstance(scope, dict):
         return {}
+    verified = verified_market_targets(board, report_day, observed)
     declared = set(verified)
-    scope = board["applicability"]
     for field in ("targets", "target_evidence"):
         entries = scope.get(field)
         if isinstance(entries, dict):
@@ -1469,7 +1469,7 @@ def valid_member_targets(targets, at):
     last_date = at.date().isoformat()
     return (
         isinstance(targets, dict)
-        and any(target is not None for target in targets.values())
+        and bool(targets)
         and all(
             board_text(market)
             and (target is None or (valid_date(target) and target <= last_date))
@@ -1930,9 +1930,12 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     current = updated.isoformat()
     end = report_window_end(args.day)
     start = max(end - timedelta(days=1), launched_at)
-    boards = eligible_observations(pool["board_observations"], start, end, observed)
-    stale_watermarks = pool_stale_class_watermarks(boards)
-    board_markets = pool_board_markets(boards)
+    all_boards = eligible_observations(pool["board_observations"], start, end, end)
+    boards = [
+        record for record in all_boards if instant(record["observed_at"]) <= observed
+    ]
+    stale_watermarks = pool_stale_class_watermarks(all_boards)
+    board_markets = pool_board_markets(all_boards)
     member_scans = eligible_observations(
         pool["member_observations"], start, end, observed,
         member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
@@ -2174,9 +2177,12 @@ def export_visual_evidence(args):
             raise ValueError("visual evidence input and output must differ")
     with visual_pool_lock(args.pool_input):
         pool = read_visual_pool(args.pool_input, day, launch)
-    boards = eligible_observations(pool["board_observations"], launched, end, cutoff)
-    stale_watermarks = pool_stale_class_watermarks(boards)
-    board_markets = pool_board_markets(boards)
+    all_boards = eligible_observations(pool["board_observations"], launched, end, end)
+    boards = [
+        record for record in all_boards if instant(record["observed_at"]) <= cutoff
+    ]
+    stale_watermarks = pool_stale_class_watermarks(all_boards)
+    board_markets = pool_board_markets(all_boards)
     scans = eligible_observations(
         pool["member_observations"], launched, end, cutoff,
         member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
