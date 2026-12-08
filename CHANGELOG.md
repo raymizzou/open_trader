@@ -15,6 +15,11 @@
   - 收紧 `wechat_processes` 命令前缀过滤（避免极短系统命令如 `/` 触发多余 `proc_pidpath` 查询）并在 `capture_qr` / `wait_for_login` 对微信退出瞬态 `OSError` 做最多 3 次 × 0.5s 重试，持久失败仍 fail-closed。
 - 同步更新 `services/trend_v3/.agents/skills/wechat-remote-recovery/SKILL.md`（补充 `http://weixin.qq.com/x/...`、`NSRunningApplication.terminate()`、`quick_relogin_available` 与 macOS `/tmp` 符号链接规范路径提示）及离线单测 `test_wechat_remote_recovery_skill.py`（14 项全绿）；不触碰 `deliver_qr.py`、`open_trend_pro.swift`、`host/*` 或线上发布版本。
 
+## 2026-12-08 — Trend V3 实现币安模拟盘 U 本位永续合约适配器（#618）
+
+- 新增 `paper_binance.py` 的 `BinanceDemoBroker` 和 `binance_route`，支持币安模拟盘 USDT 本位永续合约的 1 倍杠杆做多、做空、只减仓平仓及只读回执核对。所有请求限定在 `https://demo-fapi.binance.com`，且只接受单向持仓和模拟账户。行情、账户及订单数据可供现有多券商组合读取。
+- `paper_facts.py` 和 `paper_cli.py` 的接入以及 Mini 发布切换留待后续工单（#619 起）。
+
 ## 2026-12-08 — Trend V3 新增微信远程辅助恢复 Skill 与配套脚本（#627）
 
 - 新增独立仓库 Skill `services/trend_v3/.agents/skills/wechat-remote-recovery/`（`SKILL.md` 及配套可执行脚本 `capture_wechat_qr.py`、`deliver_qr.py`、`open_trend_pro.swift`），沉淀 L1/L2/L3 分层恢复流程、真风控（滑块/验证码/短信/封禁）硬停手红线、微信禁止单手机相册扫码的平台约束（需第二块屏配合摄像头或远程桌面），以及与既有 `daily_wechat_probe.py`、`trend-animals-visual` 和 `hourly_visual.py recover` 的衔接。
