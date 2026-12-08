@@ -24,6 +24,8 @@ from trend_v3 import (
     paper_authority,
     paper_cli,
     paper_entry,
+    paper_evidence,
+    paper_facts,
     paper_held_window,
 )
 from trend_v3.paper_futu import BrokerUnavailable, FutuPaperBroker
@@ -5038,6 +5040,240 @@ def test_manual_holdings_requires_matching_original_user_snapshot(
 BRIDGE_SCHEMA = "trend-v3-daily-observations/v1"
 BRIDGE_SELECTION = "trend-v3-paper-evidence/v2"
 PRIVATE_RELEASE = "a" * 64
+DEC8 = "2026-12-08"
+DEC7 = "2026-12-07"
+LAODENG = "老登资产代表"
+DEC8_STOCKS = (
+    ("600887.SH", "伊利股份", 99, "热"),
+    ("601838.SH", "成都银行", 95, "热"),
+    ("000538.SZ", "云南白药", 94, "沸"),
+    ("603766.SH", "隆鑫通用", 93, "热"),
+    ("600132.SH", "重庆啤酒", 91, "沸"),
+    ("600018.SH", "上港集团", 89, "热"),
+    ("603345.SH", "安井食品", 88, "热"),
+    ("600642.SH", "申能股份", 85, "热"),
+    ("601766.SH", "中国中车", 83, "热"),
+    ("600926.SH", "杭州银行", 83, "热"),
+    ("000423.SZ", "东阿阿胶", 81, "热"),
+)
+
+
+def dec8_bridge(root, groups):
+    """Freeze a 12/08 synthetic native inventory with its independently dated close."""
+    cutoff = f"{DEC8}T08:30:00+08:00"
+    info = {
+        "report_date": DEC8, "revision": "v02", "cutoff": cutoff,
+        "source": {"commit": RELEASE}, "projection_sha256": "b" * 64,
+        "selection_sha256": "c" * 64,
+    }
+    binding = {field: info[field] for field in paper_evidence.BRIDGE_SCOPE}
+    projection = {
+        "date": DEC8, "cutoff": cutoff, "board_version": "v1", "board_date": None,
+        "selection_mode": "threshold-v1", "long": [],
+    }
+    collection = projection["collection"] = {
+        "targets": {"CN": DEC7, "参考汇率": None},
+        "target_evidence": {"CN": {
+            "state": "verified", "kind": "equity", "report_date": DEC8,
+            "basis_date": DEC7, "covered_through": DEC7, "sessions": [DEC7],
+            "source": "fixture verified CN calendar",
+        }},
+        "evidence": {},
+    }
+    parents = []
+    collection["parent_board"] = {
+        "state": "verified", "complete": True, "observed_at": cutoff, "version": "v1",
+        "source": "fixture board", "groups": parents, "row_count": len(groups),
+    }
+    observations, records = [], []
+    native_path = f"{DEC8}/v02/bridge-native.json"
+    for index, (group, board_strength, indicator, members) in enumerate(groups):
+        parents.append({
+            "name": group, "indicator": indicator, "market": None,
+            "strength": board_strength, "row_date": DEC7,
+        })
+        direct = []
+        coverage = {"state": "complete", "instrument_ids": []}
+        projection["long"].append({
+            "name": group, "board_strength": board_strength, "direct": direct,
+            "coverage": coverage,
+        })
+        collection["evidence"][f"/long/{index}/coverage"] = receipt(
+            group, coverage, market="BOARD", kind=None, day=DEC7,
+        )
+        for offset, member in enumerate(members):
+            code, name, strength, current, kind, labels, state = member
+            owner = f"CN-{code}"
+            coverage["instrument_ids"].append(owner)
+            direct.append({
+                "code": code, "name": name, "market": "CN", "currency": "CNY",
+                "instrument_type": kind, "instrument_id": owner, "data_date": DEC7,
+            })
+            where = f"{native_path}#$.data[{len(records)}]"
+            records.append({
+                "tmId": owner, "tickerSymbol": code, "asset": "CN", "asOfDate": DEC7,
+                "trendTemperaturePrev": "温", "trendTemperatureCurr": current,
+                "tickerLabels": labels, "indicator": None,
+            })
+            row = {
+                "projection_path": f"/long/{index}/direct/{offset}", "identity": owner,
+                "code": code, "name": name, "market": "CN", "instrument_type": kind,
+                "currency": "CNY", "direction": "long", "group": group,
+                "section": "大类直属", "target_day": DEC7, "actual_day": DEC7,
+                "state": state, "removed": False,
+                "report_action": (
+                    "first_observation" if state == "qualified" else "none"
+                ),
+                "missing_fields": [],
+                "facts": {
+                    "previous": {
+                        "value": "温", "source": where + "#trendTemperaturePrev",
+                    },
+                    "current": {
+                        "value": current, "source": where + "#trendTemperatureCurr",
+                    },
+                    "labels": {"value": labels, "source": where + "#tickerLabels"},
+                },
+            }
+            if strength is not None:
+                row["class_page_evidence"] = {
+                    "state": "verified", "class_page_strength": strength,
+                }
+            observations.append(row)
+    directory = root / DEC8 / "v02"
+    directory.mkdir(parents=True, mode=0o700)
+    native = private_input(
+        directory, "bridge-native.json", {"data": records, "observed_at": cutoff},
+    )
+    source = {"path": native_path, "sha256": sha256(native.read_bytes()).hexdigest()}
+    for row in observations:
+        row["sources"] = [source]
+    selection = binding | {
+        "schema": BRIDGE_SELECTION,
+        "daily_bridge": binding | {
+            "schema": BRIDGE_SCHEMA, "private_version": PRIVATE_RELEASE,
+            "observations": observations,
+        },
+    }
+    return projection, selection, info
+
+
+def test_long_observation_signal_includes_boiling():
+    assert paper_evidence.observation_signal("long", "温", "沸", ["温转热"])
+    assert not paper_evidence.observation_signal("long", "平", "沸", ["温转热"])
+    assert not paper_evidence.observation_signal("long", "温", "沸", ["开香槟"])
+
+
+def test_dec8_bridge_qualifies_all_verified_laodeng_hits(tmp_path):
+    stocks = [
+        (code, name, score, current, "stock",
+         ["温转热", "开香槟"] if code == "600887.SH" else ["温转热"], "qualified")
+        for code, name, score, current in DEC8_STOCKS
+    ]
+    stocks.append(("fixture-80", "80边界", 80, "热", "stock", ["温转热"], "qualified"))
+    projection, selection, info = dec8_bridge(tmp_path, [
+        (LAODENG, 80, "green", stocks),
+        ("股指期权", 87, None, [
+            ("90007852", "深证100ETF沽3月4100", 79,
+             "热", "option", ["温转热"], "qualified"),
+        ]),
+    ])
+    rows = paper_evidence.bridge_observations(projection, selection, info)
+    expected_codes = [stock[0] for stock in stocks] + ["90007852"]
+    assert [row["code"] for row in rows] == expected_codes
+
+
+@pytest.mark.parametrize(("member", "state"), [
+    (("000651.SZ", "格力电器", 75, "热", ["温转热"]), "verified"),
+    (("fixture-79", "79边界", 79, "热", ["温转热"]), "verified"),
+    (("fixture-hk", "港股", 79, "热", ["温转热"]), "verified"),
+    (("001872.SZ", "招商港口", 80, "温", []), "verified"),
+    (("fixture-missing", "缺证明", None, "热", ["温转热"]), None),
+    (("fixture-invalid", "强度无效", "NaN", "热", ["温转热"]), "verified"),
+    (("fixture-boolean", "布尔强度", True, "热", ["温转热"]), "verified"),
+    (("fixture-high", "越界强度", 101, "热", ["温转热"]), "verified"),
+    (("fixture-withdrawn", "撤回证明", 99, "热", ["温转热"]), "withdrawn"),
+])
+def test_dec8_bridge_rejects_laodeng_without_own_verified_strength(
+    tmp_path, member, state,
+):
+    code, name, score, current, labels = member
+    projection, selection, info = dec8_bridge(tmp_path, [
+        (LAODENG, 80, "green", [
+            (code, name, score, current, "stock", labels, "qualified"),
+        ]),
+    ])
+    if state is not None:
+        [row] = selection["daily_bridge"]["observations"]
+        row["class_page_evidence"]["state"] = state
+    with pytest.raises(ValueError, match="daily observation evidence unverified"):
+        paper_evidence.bridge_observations(projection, selection, info)
+
+
+def test_dec8_mixed_bridge_skips_option_and_numbers_stock_lines(tmp_path):
+    projection, selection, info = dec8_bridge(tmp_path, [
+        ("股指期权", 87, None, [
+            ("90007852", "深证100ETF沽3月4100", None,
+             "热", "option", ["温转热"], "qualified"),
+        ]),
+        (LAODENG, 80, "green", [
+            ("600887.SH", "伊利股份", 99,
+             "热", "stock", ["温转热", "开香槟"], "qualified"),
+            ("000538.SZ", "云南白药", 94, "沸", "stock", ["温转热"], "qualified"),
+        ]),
+    ])
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{DEC7} 15:00:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    broker = FutuPaperBroker(config, sdk=sdk)
+    service = paper_entry.PaperEntry(
+        tmp_path / "paper.sqlite", broker, session() | {"date": DEC8},
+    )
+    now = datetime.fromisoformat(f"{DEC8}T08:32:00+08:00")
+    report, facts = paper_facts.produce(
+        projection, selection, info, tmp_path, broker, now,
+    )
+    plan = paper_cli.public_plan(service.plan(report, facts, now=now))
+    assert plan["execution"] == "awaiting_scheduled_tab_approval"
+    assert {line["code"] for line in plan["lines"]} == {"SH.600887", "SZ.000538"}
+    assert plan["skipped"] == [
+        {"code": "90007852", "reason": "option_paper_unsupported"},
+    ]
+    assert [
+        row["state"] for row in plan["observations"] if row["code"] != "90007852"
+    ] == ["awaiting_approval", "awaiting_approval"]
+    assert "第1项 | " in plan["display"] and "第2项 | " in plan["display"]
+    assert "模拟盘暂不支持期权下单（日报已保留可开仓）" in plan["display"]
+    assert all("90007852" not in str(params) for _, params in sdk.quote_calls)
+    assert sdk.writes == []
+
+
+def test_dec8_zero_candidate_coverage_ignores_unrelated_null_target(tmp_path):
+    projection, selection, info = dec8_bridge(tmp_path, [
+        ("股指期权", 87, None, []),
+        (LAODENG, 80, "green", [
+            ("001872.SZ", "招商港口", 80, "温", "stock", [], "rejected"),
+        ]),
+    ])
+    collection = projection["collection"]
+    collection["parent_board"]["groups"].append({
+        "name": "未上市公司", "market": None, "strength": 50, "row_date": None,
+    })
+    collection["parent_board"]["row_count"] += 1
+    rows = paper_evidence.bridge_observations(projection, selection, info)
+    assert paper_facts.bridge_coverage_gap(projection, rows) is None
+    assert paper_facts.bridge_coverage_gap(projection, [rows[0] | {
+        "actual_day": "2026-12-04",
+    }]) == "daily_target_coverage_unverified"
+
+    # Keep the parent dates verifiable through another market while the real
+    # rejected member loses its own required calendar.
+    collection["targets"]["HK"] = DEC7
+    collection["target_evidence"]["HK"] = collection["target_evidence"].pop("CN")
+    assert paper_facts.bridge_coverage_gap(projection, rows) == (
+        "daily_target_coverage_unverified"
+    )
 
 
 def frozen_bridge(
@@ -9558,7 +9794,7 @@ def test_futures_only_evening_handoff_defers_dated_broker_close(
         delivery_host.handoff_phase(home, root, owner, info, at)
         for at in (evening, midnight)
     ]
-    eligible = case in {"green", "native-omitted"}
+    eligible = case in {"green", "native-omitted", "parent-null", "observation-null"}
     assert phases == (["planning", "execution"] if eligible else [None, None])
     for at in (evening, midnight):
         assert delivery_host.host_sync_once(

@@ -37,7 +37,7 @@ from test_paper_entry import (
     versioned_edition,
 )
 
-from trend_v3 import kelly_paper, paper_report
+from trend_v3 import kelly_paper, paper_exit, paper_report
 from trend_v3.kelly_paper_source import frozen_report
 from trend_v3.kelly_report import offline_verified_reader, report_kelly
 from trend_v3.paper_calendar import CALENDAR_FILE, acquire_calendar, verified_calendars
@@ -45,6 +45,17 @@ from trend_v3.paper_futu import FutuPaperBroker
 
 RUN_PROCESS = subprocess.run
 delivery_host = test_paper_entry.delivery_host
+
+
+def test_right_side_opening_accepts_verified_warm_to_boiling_bridge(tmp_path):
+    projection, selection, info = test_paper_entry.dec8_bridge(tmp_path, [
+        ("老登资产代表", 80, "green", [
+            ("000538.SZ", "云南白药", 94, "沸", "stock", ["温转热"], "qualified"),
+        ]),
+    ])
+    report = SimpleNamespace(projection=projection, selection=selection, info=info)
+    line = {"signal": "温转热", "observation_paths": ["/long/0/direct/0"]}
+    assert paper_exit.right_side_opening(report, line, "老登资产代表", tmp_path)
 
 
 @pytest.mark.parametrize("cn", [False, True])

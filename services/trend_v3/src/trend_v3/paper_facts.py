@@ -805,6 +805,14 @@ def bridge_coverage_gap(report, observations):
         report.get("board_date")
     ):
         common_day = None
+    target_proofs = collection.get("target_evidence", {})
+    calendar_targets = {
+        market: target(collection, market, report_day)
+        for market, value in collection.get("targets", {}).items()
+        if value is not None
+        or (target_proofs.get(market) or {}).get("state") == "verified"
+    }
+    verified_days = {when for when in calendar_targets.values() if when is not None}
     seen = set()
     for row in rows:
         if not isinstance(row, dict):
@@ -818,7 +826,15 @@ def bridge_coverage_gap(report, observations):
             target(collection, market, report_day) if text(market) else common_day
         )
         actual_day = day(row.get("row_date", parent.get("data_date")))
-        if expected_day is None or actual_day != expected_day:
+        if market is None and expected_day is None:
+            # A composite parent has no single exchange. Non-threshold parents
+            # do not contribute to coverage of the candidate classes.
+            if 20 < score < 80 and (actual_day is None or actual_day < report_day):
+                continue
+            valid_day = actual_day in verified_days
+        else:
+            valid_day = expected_day is not None and actual_day == expected_day
+        if not valid_day:
             return "daily_target_coverage_unverified"
         if score >= 80:
             expected_classes["long"][name] = (score, actual_day)
@@ -858,7 +874,6 @@ def bridge_coverage_gap(report, observations):
                 or evidence[path]["version"] != edition
             ):
                 return "daily_member_coverage_unverified"
-            markets = set(collection.get("targets", {})) - {"BOARD"}
             members = [
                 asset
                 for section in ("direct", "searchable", "related")
@@ -866,13 +881,12 @@ def bridge_coverage_gap(report, observations):
             ]
             for asset in members:
                 market = asset.get("market")
-                if not text(market) or day(asset.get("data_date")) != target(
-                    collection, market, report_day
-                ):
+                expected_day = calendar_targets.get(market) if text(market) else None
+                if expected_day is None or day(asset.get("data_date")) != expected_day:
                     return "daily_target_coverage_unverified"
-                markets.add(market)
             if any(
-                target(collection, market, report_day) is None for market in markets
+                when is None for market, when in calendar_targets.items()
+                if market != "BOARD"
             ):
                 return "daily_target_coverage_unverified"
     if any(
@@ -1189,7 +1203,7 @@ def previous_close_gap(
         or parent.get("version") != report.get("board_version")
         or observed is None or not window_start <= observed <= cutoff
         or len(classes) != 1 or day(classes[0].get("row_date")) != expected
-        or ("indicator" in classes[0] and classes[0]["indicator"] != "green")
+        or classes[0].get("indicator") == "flashing_yellow"
         or (
             classes[0].get("market") is not None
             and quote_market_for_source(BRIDGE_MARKETS.get(
@@ -1217,7 +1231,7 @@ def previous_close_gap(
             return "observation_time_unverified"
         if not stamps:
             return "observation_time_unverified"
-        if "indicator" in record and record["indicator"] != "green":
+        if record.get("indicator") == "flashing_yellow":
             return "platform_close_unverified"
         # Missing clocks remain compatible with authenticated native dated facts
         # and visual intersections. Explicit platform clocks cannot contradict them.
@@ -1266,6 +1280,9 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
         product = product_for(kind, market)
         if product == "crypto":
             item["reason"] = manual_crypto(item, asset, row)
+            continue
+        if product == "option":
+            item["reason"] = "option_paper_unsupported"
             continue
         route_key = (
             market,

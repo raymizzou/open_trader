@@ -621,12 +621,12 @@ def test_hourly_member_collection_respects_class_strength_boundaries(host):
     result = host.skill("board", board(
         "2026-12-02T11:01:00", "2026-12-02T10:30+08:00", rows,
     ))
-    assert result["candidates"] == ["A", "B", "C", "D"]
+    assert result["candidates"] == ["A", "B", "C", "D", "F"]
     for name in result["candidates"]:
         assert host.skill("members", membership(
             name, "2026-12-02T11:02:00", [member(name)],
         ))["complete"] is True
-    for name in ("E", "F", "G", "H"):
+    for name in ("E", "G", "H"):
         assert host.skill("members", membership(
             name, "2026-12-02T11:02:00", [member(name)],
         ))["complete"] is False
@@ -791,28 +791,106 @@ def test_hourly_indicators_distinguish_page_update_class_update_and_row_date(hos
         {"name": "黄金", "update": "updating", "data_date": "2026-12-01"},
         {"name": "油", "update": "unknown", "data_date": "2026-12-01"},
     ]
-    assert observed["candidates"] == ["美元"]
+    assert observed["candidates"] == ["美元", "油"]
 
 
-def visual_launch(host):
-    return json.loads((host.state / "2026-12-02.launch.json").read_bytes())["launch"]
+@pytest.mark.parametrize("observed_prior_page", [True, False])
+def test_hourly_board_exports_new_composite_class_under_updating_header(
+    host, observed_prior_page,
+):
+    day = "2026-12-08"
+    target = "2026-12-07"
+
+    def row(name, **kwargs):
+        return group(name, data_date=target, **kwargs)
+
+    def observation(at, page, rows, **kwargs):
+        result = board(at, page, rows, **kwargs)
+        applicability = result["applicability"]
+        for market in ("CFFEX", "HK", "加密币"):
+            applicability["targets"][market] = target
+            applicability["target_evidence"][market] = (
+                applicability["target_evidence"]["BOARD"] | {
+                    "kind": "equity", "sessions": [target], "covered_through": target,
+                }
+            )
+        return result
+
+    host.tick("2026-12-07T16:00:00")
+    if observed_prior_page:
+        host.skill("board", observation(
+            "2026-12-07T16:01:00", "2026-12-07T15:30:00+08:00",
+            [row("中间档", strength=55)],
+        ))
+    rows = [
+        row("股指期权", strength=87, market=None, indicator=None),
+        row("中国国债期货", strength=93, market="CFFEX"),
+        row("香港ETF", strength=17, market="HK", indicator=None),
+        row("港股", strength=13, market="HK", indicator=None),
+        row("BTC", strength=0, market="加密币", indicator=None),
+        row("韩国KOSPI200", strength=60, indicator="flashing_yellow"),
+        group("美国国债", strength=73, data_date="2026-12-04", market=None),
+        row("20边界", strength=20, indicator=None),
+        *[row(f"中间档 {index}", strength=55) for index in range(14)],
+    ]
+    page = f"{day}T07:50:00+08:00"
+    host.tick(f"{day}T08:00:00")
+    first = host.skill("board", observation(f"{day}T08:01:00", page, rows))
+    candidates = ["股指期权", "中国国债期货", "香港ETF", "港股", "BTC", "20边界"]
+    assert first["candidates"] == (candidates if observed_prior_page else [])
+    assert set(first["publishable_classes"]) == set(candidates) | {
+        f"中间档 {index}" for index in range(14)
+    }
+
+    host.tick(f"{day}T09:00:00")
+    rows.append(row("老登资产代表", market=None))
+    added = observation(f"{day}T09:01:00", page, rows, indicator="flashing_yellow")
+    probe = host.skill("probe", added)
+    assert probe["scan_required"] is True
+    assert probe["reason"] == "board_count_changed"
+    result = host.skill("board", added | {"observed_at": f"{day}T09:02:00+08:00"})
+    assert result["candidates"] == [*first["candidates"], "老登资产代表"]
+    assert result["publishable_classes"] == [
+        *first["publishable_classes"], "老登资产代表",
+    ]
+    assert result["page_update"] == "updating"
+
+    launch = json.loads((host.state / f"{day}.launch.json").read_bytes())["launch"]
+    pool = host.root / "reports/_evidence" / day / f"visual-evidence-pool-{launch}.json"
+    skill = SERVICE / ".agents/skills/trend-v3-daily-report"
+    export = host.run_offline([
+        sys.executable, str(skill / "collection.py"), "export-visual-evidence",
+        "--day", day, "--launch", launch, "--launched-at", "2026-12-07T16:00+08:00",
+        "--cutoff", f"{day}T09:05+08:00", "--input", str(pool),
+    ], capture_output=True, text=True, timeout=10)
+    assert export.returncode == 0, export.stderr
+    acquisition = json.loads(export.stdout)["board_acquisition"]
+    assert acquisition["coverage"] == "complete"
+    assert acquisition["header_count"] == len(acquisition["rows"]) == 23
+    assert acquisition["rows"][-1]["name"] == "老登资产代表"
 
 
-def visual_pool(host, launch):
+def visual_launch(host, day="2026-12-02"):
+    return json.loads((host.state / f"{day}.launch.json").read_bytes())["launch"]
+
+
+def visual_pool(host, launch, day="2026-12-02"):
     return (
-        host.root / "reports/_evidence/2026-12-02"
+        host.root / "reports/_evidence" / day
         / f"visual-evidence-pool-{launch}.json"
     )
 
 
-def visual_export_command(host, cutoff, *, launched_at="2026-12-01T16:00+08:00"):
-    launch = visual_launch(host)
+def visual_export_command(
+    host, cutoff, *, launched_at="2026-12-01T16:00+08:00", day="2026-12-02",
+):
+    launch = visual_launch(host, day)
     skill = SERVICE / ".agents/skills/trend-v3-daily-report"
     return [
         sys.executable, str(skill / "collection.py"),
-        "export-visual-evidence", "--day", "2026-12-02", "--launch", launch,
+        "export-visual-evidence", "--day", day, "--launch", launch,
         "--launched-at", launched_at, "--cutoff", cutoff,
-        "--input", str(visual_pool(host, launch)),
+        "--input", str(visual_pool(host, launch, day)),
     ]
 
 
@@ -839,6 +917,107 @@ def evening_visual_scans(host):
     assert host.skill("members", membership(
         "B", "2026-12-01T22:02:00", [member("B-current")],
     ))["complete"] is True
+
+
+def test_hourly_option_series_requires_contract_scan_before_completion(host):
+    host.tick("2026-12-07T16:00:00")
+    group_name = "股指期权"
+    series = "深证100ETF认沽"
+    rows = [group(
+        group_name, strength=87, market=None, indicator=None, data_date="2026-12-07",
+    )]
+    host.skill("board", board(
+        "2026-12-07T16:01:00", "2026-12-07T15:30+08:00", rows,
+    ))
+    host.tick("2026-12-08T08:00:00")
+    page = "2026-12-08T07:50+08:00"
+    assert host.skill("board", board("2026-12-08T08:01:00", page, rows))[
+        "candidates"
+    ] == [group_name]
+    first_level = [
+        member(
+            "sz100-put", data_date="2026-12-07", name=series, strength=100,
+            instrument_type="option_series", temperature="热",
+            signals=["右侧开始", "温转热"],
+        ),
+        member(
+            "hs300-put", data_date="2026-12-07", name="沪深300ETF认沽", strength=95,
+            instrument_type="option_series", temperature="温", signals=["右侧开始"],
+        ),
+    ]
+    first = host.skill("members", membership(
+        group_name, "2026-12-08T08:02:00", first_level,
+    ))
+    assert first["complete"] is False
+    assert first["pending_series"] == [series]
+
+    host.tick("2026-12-08T09:00:00")
+    current = board("2026-12-08T09:01:00", page, rows)
+    assert host.skill("probe", current)["reason"] == "pending_candidates"
+    assert host.skill("board", current)["candidates"] == [group_name]
+    assert host.skill("members", membership(
+        group_name, "2026-12-08T09:02:00", first_level,
+    ))["pending_series"] == [series]
+    contracts = [
+        member(
+            code, name=name, data_date="2026-12-07", instrument_type="option",
+            strength=99, temperature="热", signals=[label],
+        )
+        for code, name, label in (
+            ("90007852", "深证100ETF沽3月4100", "温转热"),
+            ("90007846", "深证100ETF沽3月3500", "波动率放大"),
+            ("fixture-dec", "深证100ETF沽12月4100", "波动率放大"),
+            ("fixture-jun", "深证100ETF沽6月4100", "波动率放大"),
+            ("fixture-jan", "深证100ETF沽1月4100", "波动率放大"),
+        )
+    ]
+    complete = membership(
+        group_name, "2026-12-08T09:08:00", contracts, page="series_components",
+        series=series,
+        expiry_groups=["2026年12月", "2027年03月", "2027年06月", "2027年01月"],
+    )
+    for minute, damage in enumerate((
+        {"tail_seen": False},
+        {"tail_evidence": None},
+        {"member_count": len(contracts) + 1},
+        {"members": [contracts[1], *contracts[1:]]},
+        {"members": [contracts[0] | {"data_date": "2026-12-09"}, *contracts[1:]]},
+    ), start=3):
+        partial = host.skill("members", complete | damage | {
+            "observed_at": f"2026-12-08T09:{minute:02}:00+08:00",
+        })
+        assert partial["status"] == "partial"
+        assert partial["complete"] is False
+        assert partial["pending_series"] == [series]
+    assert host.skill("members", complete)["complete"] is True
+
+    host.tick("2026-12-08T10:00:00")
+    assert host.skill("probe", board("2026-12-08T10:01:00", page, rows))[
+        "scan_required"
+    ] is False
+    for cutoff, expected_complete in (
+        ("2026-12-08T09:07+08:00", False),
+        ("2026-12-08T10:05+08:00", True),
+    ):
+        export = host.run_offline(
+            visual_export_command(
+                host, cutoff, day="2026-12-08", launched_at="2026-12-07T16:00+08:00",
+            ),
+            capture_output=True, text=True, timeout=10,
+        )
+        assert export.returncode == 0, export.stderr
+        result = json.loads(export.stdout)
+        assert result["schema_version"] == 1
+        assert result["classes"][group_name]["complete"] is expected_complete
+        verified = [scan for scan in result["series_observations"] if scan["complete"]]
+        assert bool(verified) is expected_complete
+    scan, = verified
+    assert scan["group"] == group_name and scan["series"] == series
+    assert scan["expiry_groups"] == complete["expiry_groups"]
+    members = {row["instrument_id"]: row for row in scan["members"]}
+    assert members["90007852"]["name"] == "深证100ETF沽3月4100"
+    assert members["90007852"]["signals"] == ["温转热"]
+    assert members["90007846"]["signals"] == ["波动率放大"]
 
 
 def test_hourly_visual_probe_skips_full_scan_only_when_settled_baseline_matches(host):
@@ -2641,7 +2820,7 @@ def test_evening_formal_pass_selects_only_newly_ready_classes(host):
         group("旧父类", version="b1", market="CN", data_date="2026-11-27",
               member_data_date="2026-12-03"),
         group("假日", version="h1", market="HK", data_date="2026-11-27"),
-        group("未知归属", version="u1", market=None, data_date="2026-12-03"),
+        group("未知归属", version="u1", market="UNKNOWN", data_date="2026-12-03"),
         group("美股", version="us1", market="US", data_date="2026-12-03"),
     ]
     observed = board("2026-12-03T19:01:00", "2026-12-03T17:30:00+08:00", rows)

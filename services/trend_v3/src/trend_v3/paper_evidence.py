@@ -11,6 +11,7 @@ from .paper_public import format_quantity as format_quantity
 from .paper_public import quantity_decimal as quantity_decimal
 
 SIGNALS = {"long": ("温", "热", "温转热"), "short": ("凉", "寒", "凉转寒")}
+EXTREME_TEMPERATURE = {"long": "沸", "short": "冻"}
 
 BOARD_SEATS = (1, 2)
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -62,6 +63,24 @@ def bridge_projection(report):
                         label,
                         asset,
                     )
+
+
+def class_member_strength_threshold(group_name, direction):
+    """Return the required verified class-page strength for this entry group."""
+    if (group_name, direction) == ("老登资产代表", "long"):
+        return Decimal("80")
+    return None
+
+
+def member_page_strength_eligible(row):
+    threshold = class_member_strength_threshold(row.get("group"), row.get("direction"))
+    if threshold is None:
+        return True
+    proof = row.get("class_page_evidence")
+    if not isinstance(proof, dict) or proof.get("state", "verified") != "verified":
+        return False
+    score = decimal(proof.get("class_page_strength"))
+    return score is not None and threshold <= score <= 100
 
 
 def bridge_observations(report, selection, info):
@@ -143,11 +162,12 @@ def bridge_observations(report, selection, info):
             or day(row.get("actual_day")) != date
             or (asset.get("data_date") is not None and day(asset["data_date"]) != date)
             or asset.get("lookup") in {"pending", "miss"}
-            or current not in ((after, "冻") if direction == "short" else (after,))
+            or current not in (after, EXTREME_TEMPERATURE[direction])
             or (previous != before and not (previous is None and direction == "long"))
             or not isinstance(labels, list)
             or event not in labels
             or not row["sources"]
+            or not member_page_strength_eligible(row)
         ):
             raise ValueError("daily observation evidence unverified")
     if projected:
@@ -177,7 +197,7 @@ def observation_signal(direction, previous, current, labels):
     before, after, event = SIGNALS[direction]
     return (
         previous == before
-        and current in ((after, "冻") if direction == "short" else (after,))
+        and current in (after, EXTREME_TEMPERATURE[direction])
         and isinstance(labels, list)
         and event in labels
     )
