@@ -18,6 +18,7 @@ from .paper_evidence import (
     board_verified,
     bridge_observations,
     class_member_strength_threshold,
+    continuous_target,
     day,
     decimal,
     field,
@@ -28,6 +29,8 @@ from .paper_evidence import (
     observation_signal,
     paper_report_projection,
     product_for,
+    quantity_decimal,
+    quantity_value,
     receipt,
     same_raw_identity,
     target,
@@ -53,8 +56,12 @@ ASSETS = {
     ("CN", "etf"): {"A股ETF", "中国ETF"},
     ("US", "future"): {"美国期货", "美国股指期货", "美国商品期货"},
     ("HK", "future"): {"香港期货", "香港股指期货"},
-    ("CRYPTO", "crypto"): {"加密现货", "加密货币"},
+    ("CRYPTO", "crypto"): {"加密现货", "加密货币", "加密币"},
 }
+CRYPTO_ROUTE_SOURCE = (
+    "Binance Demo USDS-M route, quote, precision rules and simulation account readback"
+)
+OPEND_ROUTE_SOURCE = "OpenD route, product, quote, lot and simulation account readback"
 LOCATION = re.compile(r"\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[[0-9]+\])*")
 PATH_PARTS = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)|\[([0-9]+)\]")
 SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9.-]{0,30}", re.IGNORECASE | re.ASCII)
@@ -425,6 +432,8 @@ def quotes(
 
 def late_execution_terms(broker, line, now):
     """Recheck the frozen instrument and price the full approved quantity today."""
+    if line.get("product") == "crypto" and line.get("contract_type") == "PERPETUAL":
+        return None, "crypto_execution_not_enabled"
     code, product = line["code"], line["product"]
     market = code.split(".", 1)[0]
     trade_date = day(line["session_date"])
@@ -627,6 +636,129 @@ def actual_future(broker, raw, selected, asset, report_day):
     }
 
 
+def has_crypto_perpetual_broker(broker):
+    try:
+        read_scope = getattr(broker, "account_scope", None)
+        if not callable(read_scope):
+            return False
+        return any(
+            isinstance(account, dict)
+            and account.get("category") == "futures"
+            and account.get("market") in ("CRYPTO", "CC")
+            and account.get("currency") == "USDT"
+            for account in read_scope().values()
+        )
+    except Exception:
+        return False
+
+
+def crypto_query_code(raw_code, currency):
+    if currency not in (None, "USD", "USDT"):
+        raise FactsMissing("currency_unverified")
+    if not isinstance(raw_code, str):
+        raise FactsMissing("crypto_route_unverified")
+    prefix, dot, symbol = raw_code.rpartition(".")
+    if dot and prefix not in {"CRYPTO", "CC"}:
+        raise FactsMissing("crypto_route_unverified")
+    if pair := re.fullmatch(r"([A-Z0-9]{1,16})[-/]([A-Z0-9]{1,16})", symbol):
+        base, quote = pair.groups()
+        if quote not in {"USD", "USDT"} or currency not in (None, quote):
+            raise FactsMissing("currency_unverified")
+        return f"CRYPTO.{base}-{quote}", base
+    if contract := re.fullmatch(r"([A-Z0-9]{1,16})USDT", symbol):
+        if currency not in (None, "USDT"):
+            raise FactsMissing("currency_unverified")
+        return f"CRYPTO.{symbol}", contract[1]
+    if (
+        re.fullmatch(r"[A-Z0-9]{1,16}", symbol)
+        and symbol != "USDT"
+        and not symbol.endswith(("USD", "USDC", "EUR", "FDUSD", "BUSD"))
+    ):
+        return f"CRYPTO.{symbol}-USDT", symbol
+    raise FactsMissing("crypto_route_unverified")
+
+
+def build_crypto_route(broker, asset, direction, report_day, when, now):
+    if (
+        not has_crypto_perpetual_broker(broker)
+        or asset["market"] not in {"CRYPTO", "CC"}
+        or direction not in {"long", "short"}
+    ):
+        raise FactsMissing("crypto_route_unverified")
+    if when != report_day - timedelta(days=1):
+        raise FactsMissing("data_date_unverified")
+    query_code, expected_base = crypto_query_code(asset["code"], asset.get("currency"))
+    opening = datetime.combine(report_day, time(0), TAIPEI)
+    closing = datetime.combine(report_day + timedelta(days=1), time(0), TAIPEI)
+    if now >= closing:
+        raise FactsMissing("missed_open")
+    quote = broker.planning_quote(
+        "quote", code=query_code, market="CRYPTO", product="crypto",
+    )
+    code = f"CC.{expected_base}USDT"
+    if not isinstance(quote, dict) or (
+        quote.get("contract_type") != "PERPETUAL"
+        or quote.get("status") != "TRADING"
+        or quote.get("currency") != "USDT"
+        or quote.get("quote_asset") != "USDT"
+        or quote.get("base_asset") != expected_base
+        or quote.get("code") != code
+        or type(quote.get("leverage")) is not int
+        or quote["leverage"] != 1
+        or decimal(quote.get("multiplier")) != 1
+    ):
+        raise FactsMissing("crypto_route_unverified")
+    price = decimal(quote.get("reference_price"))
+    mark = decimal(quote.get("mark_price"))
+    if price is None or price <= 0 or mark is None or mark <= 0:
+        raise FactsMissing("reference_price_unverified")
+    step = quantity_decimal(quote.get("step_size"))
+    minimum = quantity_decimal(quote.get("min_qty"))
+    maximum = quantity_decimal(quote.get("max_qty"))
+    notional = decimal(quote.get("min_notional"))
+    if (
+        step is None or step <= 0
+        or minimum is None or minimum <= 0
+        or maximum is None or maximum < 0 or (0 < maximum < minimum)
+        or notional is None or notional < 0
+    ):
+        raise FactsMissing("crypto_route_unverified")
+    account = broker.planning_account("CRYPTO", "crypto", "USDT", code, "1")
+    if not account:
+        raise FactsMissing("simulate_account_unavailable")
+    return {
+        "code": code,
+        "currency": "USDT",
+        "account": account,
+        "step_size": quantity_value(step),
+        "lot": quantity_value(step),
+        "min_qty": quantity_value(minimum),
+        "max_qty": quantity_value(maximum),
+        "min_notional": str(notional),
+        "mark_price": str(mark),
+        "multiplier": "1",
+        "leverage": 1,
+        "contract_type": "PERPETUAL",
+        "perpetual_verified": True,
+        "ticker_mapping_verified": True,
+        "underlying_id": asset["instrument_id"],
+        "reference_price": str(price),
+        "order_type": "MARKET",
+        "environment": "SIMULATE",
+    }, {
+        "state": "verified",
+        "source": "Binance Demo USDS-M 7x24 perpetual session",
+        "market": "CRYPTO",
+        "report_date": report_day.isoformat(),
+        "session_date": report_day.isoformat(),
+        "data_date": when.isoformat(),
+        "opens_at": opening.isoformat(),
+        "closes_at": closing.isoformat(),
+        "timezone": "Asia/Taipei",
+        "session": "continuous",
+    }
+
+
 def build_route(
     broker,
     raw,
@@ -646,7 +778,7 @@ def build_route(
     symbol = asset["code"]
     extra = {}
     if product == "crypto":
-        raise FactsMissing("crypto_route_unverified")
+        return build_crypto_route(broker, asset, direction, report_day, when, now)
     if product not in {"stock", "etf", "future"} or not SYMBOL.fullmatch(symbol):
         raise FactsMissing("route_unverified")
     if product == "future":
@@ -1265,6 +1397,9 @@ def closing_update_gap(
     """Compare an explicit platform update with the verified market session."""
     market = BRIDGE_MARKETS.get(row["market"], row["market"])
     product = product_for(row.get("instrument_type") or "", market)
+    if product == "crypto":
+        closed = datetime.combine(expected + timedelta(days=1), time(0), TAIPEI)
+        return "platform_close_unverified" if updated < closed else None
     if product == "future":
         if broker is None and defer_broker_close:
             return None
@@ -1325,8 +1460,12 @@ def previous_close_gap(
         return None
     collection = report.get("collection") or {}
     market = quote_market_for_source(BRIDGE_MARKETS.get(row["market"], row["market"]))
-    expected = target(collection, market, report_day)
-    if expected is None or expected != day(row["target_day"]):
+    crypto = product_for(row.get("instrument_type") or "", market) == "crypto"
+    expected = (continuous_target if crypto else target)(collection, market, report_day)
+    if (
+        expected is None or expected != day(row["target_day"])
+        or (crypto and "actual_day" in row and day(row["actual_day"]) != expected)
+    ):
         return "market_calendar_unverified"
     parent = collection.get("parent_board") or {}
     window_start = datetime.combine(
@@ -1350,7 +1489,10 @@ def previous_close_gap(
     ):
         return "parent_market_data_unverified"
     checked = set()
-    for name in ("current", "labels"):
+    fields = ("current", "labels", "previous") if (
+        crypto and "previous" in row["facts"]
+    ) else ("current", "labels")
+    for name in fields:
         source, locator = row["facts"][name]["source"].split("#", 1)
         if (source, locator.split("#", 1)[0]) in checked:
             continue
@@ -1374,6 +1516,10 @@ def previous_close_gap(
         # and visual intersections. Explicit platform clocks cannot contradict them.
         holders = (record, document) if isinstance(document, dict) else (record,)
         earliest = min(stamps)
+        if crypto and earliest < datetime.combine(
+            expected + timedelta(days=1), time(0), TAIPEI,
+        ):
+            return "platform_close_unverified"
         for holder in holders:
             if "updated_at" not in holder:
                 continue
@@ -1418,7 +1564,7 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
         when = day(row["target_day"])
         item["asset"] = asset
         product = product_for(kind, market)
-        if product == "crypto":
+        if product == "crypto" and not has_crypto_perpetual_broker(broker):
             item["reason"] = manual_crypto(item, asset, row)
             continue
         if product == "option":
@@ -1487,7 +1633,7 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
                 when,
                 row.get("version") or selection["revision"],
                 route,
-                "OpenD route, product, quote, lot and simulation account readback",
+                CRYPTO_ROUTE_SOURCE if product == "crypto" else OPEND_ROUTE_SOURCE,
             )
             item["session"] = session
         if product == "stock":
@@ -1523,12 +1669,18 @@ def record_facts(
     selected = direct_selection(facts["selection"], asset, group)
     market, kind = asset["market"], asset["instrument_type"]
     product = product_for(kind, market)
-    source_market = quote_market_for_source(market)
+    source_market = "CRYPTO" if product == "crypto" else quote_market_for_source(market)
     if selected.get("market") not in ASSETS.get((source_market, product), set()):
         raise FactsMissing("identity_market_unverified")
     when = target(collection, market, report_day)
     if when is None or day(asset.get("data_date")) != when:
         raise FactsMissing("data_date_unverified")
+    if (
+        product == "crypto"
+        and has_crypto_perpetual_broker(broker)
+        and continuous_target(collection, market, report_day) != when
+    ):
+        raise FactsMissing("market_calendar_unverified")
     owner = identity(asset["instrument_id"])
     entry = asset["watch_eligible"]
     signal = native_signal(
@@ -1597,7 +1749,7 @@ def record_facts(
             when,
             signal["version"],
             route,
-            "OpenD route, product, quote, lot and simulation account readback",
+            CRYPTO_ROUTE_SOURCE if product == "crypto" else OPEND_ROUTE_SOURCE,
         ),
         "session": session,
     }

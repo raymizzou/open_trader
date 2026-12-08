@@ -141,6 +141,12 @@ def plan_identity_matches(plan, plan_id, report_day):
 
 
 def late_trade_date(line, at):
+    if line["product"] == "crypto":
+        return (
+            instant(line["opens_at"]) <= at < instant(line["closes_at"])
+            and at.astimezone(ZoneInfo(line["timezone"])).date().isoformat()
+            == line["session_date"]
+        )
     return (
         line["product"] in {"stock", "etf", "future"}
         and at >= instant(line["opens_at"])
@@ -157,6 +163,37 @@ def late_deadline(line, at):
     if line.get("action") == "exit-long":
         deadline = min(deadline, instant(line["closes_at"]))
     return deadline
+
+
+def size_with_exchange_limits(row, quantity, step):
+    if "max_qty" in row:
+        maximum = quantity_decimal(row["max_qty"])
+        if maximum is None or maximum < 0:
+            return 0, "account_or_size_unverified"
+        if maximum > 0:
+            maximum_steps = Decimal(step_count(maximum, step))
+            quantity = min(quantity, decimal_product(maximum_steps, step))
+    if "min_qty" in row:
+        minimum = quantity_decimal(row["min_qty"])
+        if minimum is None or minimum <= 0:
+            return 0, "account_or_size_unverified"
+        if quantity < minimum:
+            return 0, "order_below_minimum_size"
+    if "min_notional" in row:
+        minimum = decimal(row["min_notional"])
+        if minimum is None or minimum < 0:
+            return 0, "account_or_size_unverified"
+        if minimum > 0:
+            notional = decimal_product(unit_notional(row), Decimal(quantity))
+            if "mark_price" in row:
+                mark = decimal(row["mark_price"])
+                if mark is None or mark <= 0:
+                    return 0, "account_or_size_unverified"
+                mark_unit = decimal_product(mark, Decimal(row["multiplier"]))
+                notional = min(notional, decimal_product(mark_unit, Decimal(quantity)))
+            if notional < minimum:
+                return 0, "order_below_minimum_notional"
+    return quantity, None
 
 
 def observation_status(related, lines, skipped, manual):
@@ -387,7 +424,12 @@ class PaperEntry:
         if not rows:
             return []
         try:
-            portfolio = self.portfolio(store, now)
+            if hasattr(self.broker, "snapshot_for"):
+                portfolios, gaps = self.route_portfolios(store, rows, now)
+            else:
+                portfolio = self.portfolio(store, now)
+                portfolios = {row["account"]: portfolio for row in rows}
+                gaps = {}
         except PortfolioUnknown as error:
             skipped.extend(candidate_gap(row, str(error)) for row in rows)
             return []
@@ -395,6 +437,10 @@ class PaperEntry:
         closed = placed_exit_codes(store, self.session["date"])
         lines = []
         for row in rows:
+            if reason := gaps.get(row["account"]):
+                skipped.append(candidate_gap(row, reason))
+                continue
+            portfolio = portfolios[row["account"]]
             if row["code"] in closed:
                 skipped.append(candidate_gap(row, "exit_same_session"))
                 continue
@@ -419,6 +465,7 @@ class PaperEntry:
                 else:
                     capacity_steps = Decimal(step_count(capacity, step))
                     quantity = min(quantity, decimal_product(capacity_steps, step))
+                    quantity, reason = size_with_exchange_limits(row, quantity, step)
             if not quantity:
                 skipped.append(candidate_gap(row, reason))
                 continue
@@ -435,6 +482,32 @@ class PaperEntry:
             )
             portfolio.reserve(row, quantity)
         return lines
+
+    def route_portfolios(self, store, rows, now):
+        required = {row["account"] for row in rows}
+        try:
+            known = set(self.broker.account_scope())
+            groups = self.broker.route_groups(known)
+        except (OSError, RuntimeError) as error:
+            raise PortfolioUnknown("paper_account_unavailable") from error
+        portfolios = {}
+        gaps = dict.fromkeys(required - known, "account_or_size_unverified")
+        for aliases in groups.values():
+            if aliases.isdisjoint(required):
+                continue
+            try:
+                accounts = self.broker.snapshot_for(aliases)
+                portfolio = Portfolio(accounts)
+                existing_reservations(
+                    store, portfolio, now, ignored_accounts=known - aliases,
+                )
+            except (OSError, RuntimeError):
+                gaps.update(dict.fromkeys(aliases, "paper_account_unavailable"))
+            except PortfolioUnknown as error:
+                gaps.update(dict.fromkeys(aliases, str(error)))
+            else:
+                portfolios.update(dict.fromkeys(aliases, portfolio))
+        return portfolios, gaps
 
     def account_snapshot(self):
         try:
@@ -745,6 +818,13 @@ class PaperEntry:
                 return self.outcome(
                     line, "skipped", reason="report_revised_or_unverified"
                 )
+            if (
+                line.get("product") == "crypto"
+                and line.get("contract_type") == "PERPETUAL"
+            ):
+                return self.outcome(
+                    line, "skipped", reason="crypto_execution_not_enabled",
+                )
             attempt = self.attempt(store, line)
             unsent = None
             if late_reply is not None and self.first_not_submitted(attempt):
@@ -1030,6 +1110,14 @@ class PaperEntry:
         with transaction(self.database) as store:
             current, _ = self.current(store, plan_id)
             attempt = self.attempt(store, line)
+            crypto_perpetual = (
+                line.get("product") == "crypto"
+                and line.get("contract_type") == "PERPETUAL"
+            )
+            if crypto_perpetual and attempt is None:
+                return self.outcome(
+                    line, "skipped", reason="crypto_execution_not_enabled",
+                )
             if (
                 attempt["token"] != token
                 or attempt["reason"] != "awaiting_broker_receipt"
@@ -1049,7 +1137,9 @@ class PaperEntry:
                     "SELECT quantity, at FROM approvals WHERE plan = ? AND item = ?",
                     (plan_id, line["item"]),
                 ).fetchone()
-            if current is None:
+            if crypto_perpetual:
+                result = ("skipped", None, 0, "crypto_execution_not_enabled")
+            elif current is None:
                 result = ("skipped", None, 0, "plan_superseded")
             elif verify_policy is not None and not self.current_danger(
                 store, current, line, token, now, verify_policy

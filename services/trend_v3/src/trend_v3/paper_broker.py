@@ -336,6 +336,21 @@ class CompositePaperBroker:
     def snapshot(self):
         return _snapshots(self._routes)[0]
 
+    def route_groups(self, account_names):
+        _, owners = _scopes(self._routes)
+        groups = {}
+        for alias in account_names:
+            if alias not in owners:
+                raise BrokerUnavailable("simulation account route is unverified")
+            route, _ = owners[alias]
+            groups.setdefault(route.name, set()).add(alias)
+        return groups
+
+    def snapshot_for(self, account_names):
+        groups = self.route_groups(account_names)
+        routes = [route for route in self._routes if route.name in groups]
+        return _snapshots(routes)[0]
+
     def restore_scope(self, expected):
         _, owners = _scopes(self._routes)
         parts = _scope_parts(self._routes, expected, owners)
