@@ -52,7 +52,7 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
    python3 ./scripts/capture_wechat_qr.py capture --max-restarts 2
    ```
 
-   - Uses `/usr/sbin/screencapture -x -o -l <wid>` into its built-in canonical `0600` non-symlink temporary PNG file (under `/private/tmp/...`) and returns its path in JSON `output_path`; transient empty or missing frames right after relaunch are retried cleanly until the deadline (`capture_frame_unavailable`, zero restarts).
+   - Uses `/usr/sbin/screencapture -x -o -l <wid>` into its built-in canonical `0600` non-symlink temporary PNG file in the resolved process temp directory (canonical path from `TMPDIR`, e.g. `/private/var/folders/...` on macOS) and returns it in JSON `output_path`; transient empty or missing frames right after relaunch are retried cleanly until the deadline (`capture_frame_unavailable`, zero restarts).
    - Precompiles a one-time macOS Vision `VNDetectBarcodesRequest` and `VNRecognizeTextRequest` helper (`30s` timeout per analysis) locally:
      - Hard-stops immediately (`security_challenge`, zero restarts) if challenge text (`滑块`, `安全验证`, `短信`, `辅助验证`, `封禁`, `冻结`, etc.) is detected.
      - Polls the confirmed `"微信"` login window up to the deadline for a verified `http://weixin.qq.com/x/...` or `https://...` (`login.weixin.qq.com`, `login.wechat.com`, `weixin.qq.com/x/...`) QR payload (reporting redacted `qr_verified: true` and `qr_host`, never exposing the live login token URL). Never delivers a blurred spinner.
@@ -68,7 +68,7 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
      python3 ./scripts/deliver_qr.py feishu --qr "$qr_path" --config ~/.config/trend-animals/wechat-alert.json
      ```
 
-     (where `"$qr_path"` is the canonical `output_path` returned by `capture_wechat_qr.py capture --max-restarts 2`; on macOS `/tmp` is a symlink to `/private/tmp`, so callers passing `--qr` to `deliver_qr.py` must always pass the canonical `output_path` or `/private/tmp/...`).
+     (where `"$qr_path"` is the canonical `output_path` returned by `capture_wechat_qr.py capture --max-restarts 2`, passed verbatim to `deliver_qr.py --qr`; any custom `--output` or `--qr` path on macOS must be a canonical non-symlink path, avoiding the `/tmp` symlink in favor of `/private/tmp/...`).
 
      - Validates real PNG structure (`IHDR` through `IEND`) before calling HTTP transport or touching cleanup.
      - Uploads via `POST <api_base>/im/v1/images` (`multipart/form-data`, default timeout `20.0`s), sends optional `--caption` right above the image, and sends `msg_type="image"` via `POST <api_base>/im/v1/messages`.

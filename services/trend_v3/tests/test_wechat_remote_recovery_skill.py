@@ -118,6 +118,7 @@ def test_skill_document_contract() -> None:
     )
 
     # Live-verified capture/restart/quick-relogin/Vision/canonical-tmp contract.
+    assert "under `/private/tmp/...`" not in body
     for live_marker in (
         "http://weixin.qq.com/x/",
         "NSRunningApplication.terminate()",
@@ -125,6 +126,8 @@ def test_skill_document_contract() -> None:
         "quick_relogin_available",
         "切换账号",
         "30s",
+        "TMPDIR",
+        "/private/var/folders",
         "/private/tmp",
     ):
         assert live_marker in body, f"Missing live-verified marker: {live_marker}"
@@ -775,6 +778,10 @@ def test_capture_qr_validates_desktop_login_url_forms(
         "https://login.weixin.qq.com/l/AbCdEf123456#frag",
         "http://weixin.qq.com/x/ValidToken1234?foo=bar",
         "http://weixin.qq.com/x/AbCdEf123456?a=1",
+        "http://weixin.qq.com/x/AbCdEf1234567890abcd?",
+        "http://weixin.qq.com/x/AbCdEf1234567890abcd#",
+        "http://weixin.qq.com:/x/AbCdEf1234567890abcd",
+        "https://login.weixin.qq.com/l/AbCdEf123456?",
         "http://weixin.qq.com:8080/x/AbCdEf123456",
         "http://weixin.qq.com:invalid/x/AbCdEf123456",
         "https://login.weixin.qq.com/l/short",
@@ -855,7 +862,7 @@ def test_default_restart_wechat_prefers_appkit_terminate_and_escalates(
     # (a) Clean AppKit terminate(): zero SIGTERM, zero force, calls open_runner.
     clock = [0.0]
     sleeps: list[float] = []
-    terminate_calls: list[str] = []
+    terminate_calls: list[tuple[str, set[int]]] = []
     kill_calls: list[tuple[int, int]] = []
     open_calls = [0]
     alive_pids = {101}
@@ -867,8 +874,8 @@ def test_default_restart_wechat_prefers_appkit_terminate_and_escalates(
         sleeps.append(seconds)
         clock[0] += seconds
 
-    def fake_terminate_clean(mode: str) -> None:
-        terminate_calls.append(mode)
+    def fake_terminate_clean(mode: str, target_pids: set[int]) -> None:
+        terminate_calls.append((mode, set(target_pids)))
         if mode == "graceful":
             alive_pids.clear()
 
@@ -885,7 +892,7 @@ def test_default_restart_wechat_prefers_appkit_terminate_and_escalates(
         kill_fn=fake_kill,
         open_runner=lambda: open_calls.__setitem__(0, open_calls[0] + 1),
     )
-    assert terminate_calls == ["graceful"]
+    assert terminate_calls == [("graceful", {101})]
     assert [(pid, sig) for pid, sig in kill_calls if sig != 0] == []
     assert open_calls[0] == 1
     assert sleeps == []
@@ -898,8 +905,8 @@ def test_default_restart_wechat_prefers_appkit_terminate_and_escalates(
     open_calls[0] = 0
     alive_pids = {201, 202}
 
-    def fake_terminate_force_only(mode: str) -> None:
-        terminate_calls.append(mode)
+    def fake_terminate_force_only(mode: str, target_pids: set[int]) -> None:
+        terminate_calls.append((mode, set(target_pids)))
         if mode == "force":
             alive_pids.clear()
 
@@ -920,7 +927,7 @@ def test_default_restart_wechat_prefers_appkit_terminate_and_escalates(
         kill_fn=fake_kill_ignore_term,
         open_runner=lambda: open_calls.__setitem__(0, open_calls[0] + 1),
     )
-    assert terminate_calls == ["graceful", "force"]
+    assert terminate_calls == [("graceful", {201, 202}), ("force", {201, 202})]
     assert [(pid, sig) for pid, sig in kill_calls if sig != 0] == [
         (201, signal.SIGTERM),
         (202, signal.SIGTERM),
@@ -945,11 +952,13 @@ def test_default_restart_wechat_prefers_appkit_terminate_and_escalates(
             grace=0.2,
             term_grace=0.2,
             force_grace=0.2,
-            terminate_runner=lambda mode: terminate_calls.append(mode),
+            terminate_runner=lambda mode, pids: terminate_calls.append(
+                (mode, set(pids))
+            ),
             kill_fn=fake_kill_perm_error,
             open_runner=lambda: open_calls.__setitem__(0, open_calls[0] + 1),
         )
-    assert terminate_calls == ["graceful", "force"]
+    assert terminate_calls == [("graceful", {301}), ("force", {301})]
     assert open_calls[0] == 0
 
     # (d) capture_qr returns restart_failed cleanly when restarter raises OSError.
@@ -986,14 +995,19 @@ def test_default_restart_wechat_prefers_appkit_terminate_and_escalates(
     assert res_restart_err.reason == "wechat_restart_failed"
     assert res_restart_err.output_path is None
 
-    # (e) TERMINATE_WECHAT_SWIFT parses cleanly and _default_terminate_wechat_app
-    #     invokes swift.
+    # (e) TERMINATE_WECHAT_SWIFT parses cleanly, binds strictly to verified PID +
+    #     bundleURL + executableURL, and _default_terminate_wechat_app passes PIDs.
     assert capture_wechat_qr.WECHAT_BUNDLE_ID == "com.tencent.xinWeChat"
+    swift_src = capture_wechat_qr.TERMINATE_WECHAT_SWIFT
+    assert "NSRunningApplication(processIdentifier:" in swift_src
+    assert "runningApplications(withBundleIdentifier:" not in swift_src
+    assert "bundleURL" in swift_src and "/Applications/WeChat.app" in swift_src
+    assert "executableURL" in swift_src and OFFICIAL_WECHAT in swift_src
     swiftc_bin = shutil.which("swiftc")
     if sys.platform == "darwin" and swiftc_bin is not None:
         parsed = subprocess.run(
             [swiftc_bin, "-parse", "-"],
-            input=capture_wechat_qr.TERMINATE_WECHAT_SWIFT,
+            input=swift_src,
             text=True,
             capture_output=True,
             timeout=30,
@@ -1010,9 +1024,9 @@ def test_default_restart_wechat_prefers_appkit_terminate_and_escalates(
             or subprocess.CompletedProcess(argv, 0)
         ),
     )
-    capture_wechat_qr._default_terminate_wechat_app("graceful")
+    capture_wechat_qr._default_terminate_wechat_app("graceful", {101})
     assert len(seen_swift_calls) == 1
-    assert seen_swift_calls[0][0] == ["/usr/bin/swift", "-", "graceful"]
+    assert seen_swift_calls[0][0] == ["/usr/bin/swift", "-", "graceful", "101"]
     assert seen_swift_calls[0][1]["input"] == capture_wechat_qr.TERMINATE_WECHAT_SWIFT
     assert seen_swift_calls[0][1]["check"] is False
     assert (
@@ -1027,8 +1041,8 @@ def test_default_restart_wechat_prefers_appkit_terminate_and_escalates(
     open_calls[0] = 0
     alive_pids = {401}
 
-    def timeout_on_graceful(mode: str) -> None:
-        terminate_calls.append(mode)
+    def timeout_on_graceful(mode: str, target_pids: set[int]) -> None:
+        terminate_calls.append((mode, set(target_pids)))
         if mode == "graceful":
             raise subprocess.TimeoutExpired(["/usr/bin/swift", "-", "graceful"], 30.0)
 
@@ -1050,7 +1064,7 @@ def test_default_restart_wechat_prefers_appkit_terminate_and_escalates(
         kill_fn=kill_succeeds_on_term,
         open_runner=lambda: open_calls.__setitem__(0, open_calls[0] + 1),
     )
-    assert terminate_calls == ["graceful"]
+    assert terminate_calls == [("graceful", {401})]
     assert [(pid, sig) for pid, sig in kill_calls if sig != 0] == [
         (401, signal.SIGTERM)
     ]
@@ -1067,7 +1081,7 @@ def test_default_restart_wechat_prefers_appkit_terminate_and_escalates(
             grace=0.1,
             term_grace=0.1,
             force_grace=0.1,
-            terminate_runner=lambda mode: (_ for _ in ()).throw(
+            terminate_runner=lambda mode, _pids: (_ for _ in ()).throw(
                 subprocess.TimeoutExpired(["/usr/bin/swift", "-", mode], 30.0)
             )
             if mode == "force"
@@ -1075,6 +1089,83 @@ def test_default_restart_wechat_prefers_appkit_terminate_and_escalates(
             kill_fn=lambda _pid, _sig: None,
             open_runner=lambda: open_calls.__setitem__(0, open_calls[0] + 1),
         )
+    assert open_calls[0] == 0
+
+    # (h) Two same-bundle-ID copies in ps: selects ONLY official PID 101, never 202.
+    fake_copy = "/tmp/WeChatCopy.app/Contents/MacOS/WeChat"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            capture_wechat_qr,
+            "_macos_executable",
+            lambda pid: OFFICIAL_WECHAT if pid == 101 else fake_copy,
+        )
+        ps_two = _fake_ps(
+            f"101 1 WeChat {OFFICIAL_WECHAT}\n"
+            f"202 1 WeChat {fake_copy}\n"
+        )
+        roots_two, family_two = capture_wechat_qr.wechat_processes(
+            ps_two, native_macos=True
+        )
+    assert roots_two == {101}
+    assert family_two == {101}
+    clock[0] = 0.0
+    terminate_calls.clear()
+    kill_calls.clear()
+    open_calls[0] = 0
+    alive_two = {101, 202}
+
+    def kill_only_official(pid: int, sig: int) -> None:
+        kill_calls.append((pid, sig))
+        assert pid == 101, f"must never signal unofficial PID {pid}"
+        if pid not in alive_two:
+            raise ProcessLookupError(pid)
+        if sig == signal.SIGTERM:
+            alive_two.discard(pid)
+
+    capture_wechat_qr._default_restart_wechat(
+        roots_two,
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+        grace=0.2,
+        term_grace=0.2,
+        terminate_runner=lambda mode, pids: terminate_calls.append(
+            (mode, set(pids))
+        ),
+        kill_fn=kill_only_official,
+        open_runner=lambda: open_calls.__setitem__(0, open_calls[0] + 1),
+    )
+    assert terminate_calls == [("graceful", {101})]
+    assert 202 in alive_two
+    assert open_calls[0] == 1
+
+    # (i) Instance replaced during graceful wait (verify_pid_fn returns False after
+    #     graceful) fails closed with ZERO SIGTERM, ZERO force, ZERO open_runner.
+    clock[0] = 0.0
+    terminate_calls.clear()
+    kill_calls.clear()
+    open_calls[0] = 0
+    exe_map = {101: OFFICIAL_WECHAT}
+
+    def replace_on_graceful(mode: str, pids: set[int]) -> None:
+        terminate_calls.append((mode, set(pids)))
+        if mode == "graceful":
+            exe_map[101] = fake_copy
+
+    with pytest.raises(OSError, match="WeChat process identity changed before restart"):
+        capture_wechat_qr._default_restart_wechat(
+            {101},
+            monotonic=fake_monotonic,
+            sleep=fake_sleep,
+            grace=0.2,
+            term_grace=0.2,
+            force_grace=0.2,
+            terminate_runner=replace_on_graceful,
+            kill_fn=lambda pid, sig: kill_calls.append((pid, sig)),
+            open_runner=lambda: open_calls.__setitem__(0, open_calls[0] + 1),
+            verify_pid_fn=lambda pid: exe_map.get(pid) == OFFICIAL_WECHAT,
+        )
+    assert terminate_calls == [("graceful", {101})]
+    assert [(pid, sig) for pid, sig in kill_calls if sig != 0] == []
     assert open_calls[0] == 0
 
 
@@ -1229,6 +1320,9 @@ def test_vision_analyzer_precompiles_once_and_recovers_on_timeout(
         with capture_wechat_qr._VisionAnalyzer(
             compiler_runner=fake_compile, exec_runner=fake_exec
         ) as analyzer:
+            analyzer.warmup()
+            assert analyzer._temp_dir is not None
+            assert not (analyzer._temp_dir / "warmup.png").exists()
             qr1, text1 = analyzer.analyze(img)
             qr2, text2 = analyzer.analyze(img)
             assert qr1 == ["http://weixin.qq.com/x/CompiledOnce1234"]
@@ -1241,7 +1335,8 @@ def test_vision_analyzer_precompiles_once_and_recovers_on_timeout(
     assert compile_calls[0][0][:3] == ["/usr/bin/swiftc", "-O", "-o"]
     assert compile_calls[0][1]["timeout"] == 30.0
     assert compile_calls[0][1]["check"] is True
-    assert len(exec_calls) == 2
+    assert len(exec_calls) == 3
+    assert Path(exec_calls[0][0][1]).name == "warmup.png"
     assert exec_calls[0][1]["timeout"] == 30.0
     assert exec_calls[0][1]["check"] is True
     assert seen_dir_modes == [0o700]
@@ -1365,6 +1460,9 @@ def test_vision_analyzer_precompiles_once_and_recovers_on_timeout(
             analyzer_runs.append("enter")
             return self
 
+        def warmup(self) -> None:
+            analyzer_runs.append("warmup")
+
         def analyze(self, _path: Path):
             self.calls += 1
             analyzer_runs.append(f"analyze-{self.calls}")
@@ -1394,7 +1492,7 @@ def test_vision_analyzer_precompiles_once_and_recovers_on_timeout(
     )
     assert res_flow.status == "qr_ready"
     assert res_flow.restarts == 0
-    assert analyzer_runs == ["enter", "analyze-1", "analyze-2", "exit"]
+    assert analyzer_runs == ["enter", "warmup", "analyze-1", "analyze-2", "exit"]
 
 
 def test_capture_qr_compensates_one_time_vision_warmup_deadline(
@@ -1404,21 +1502,30 @@ def test_capture_qr_compensates_one_time_vision_warmup_deadline(
 
     monkeypatch.setattr(capture_wechat_qr.sys, "platform", "darwin")
     ps = _fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n")
-    login_win = [
-        {
-            "layer": 0,
-            "owner": "WeChat",
-            "pid": 101,
-            "name": "微信",
-            "window_number": 97,
-            "is_onscreen": True,
-            "width": 280,
-            "height": 380,
-        }
-    ]
+    login_win = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "微信",
+        "window_number": 97,
+        "is_onscreen": True,
+        "width": 280,
+        "height": 380,
+    }
+    sms_win = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "SMS",
+        "window_number": 98,
+        "is_onscreen": True,
+        "width": 280,
+        "height": 380,
+    }
 
-    # (a) Cold compile + AMFI warmup (18.0s > login_window_timeout=15.0s) on call 1
-    #     is compensated once so poll 2 still runs and yields qr_ready with 0 restarts.
+    # (a) Dots r4836164887: 18s warmup occurs BEFORE capturing any frame; if a
+    #     security challenge appears during warmup, capture_qr never captures
+    #     the pre-warmup frame and returns security_challenge cleanly.
     clock = [0.0]
 
     def fake_monotonic() -> float:
@@ -1427,23 +1534,83 @@ def test_capture_qr_compensates_one_time_vision_warmup_deadline(
     def fake_sleep(seconds: float) -> None:
         clock[0] += seconds
 
+    warmed_up = [False]
+    warmup_calls = [0]
+
+    class SecurityDuringWarmupAnalyzer:
+        def __enter__(self):
+            clock[0] += 1.0
+            return self
+
+        def warmup(self) -> None:
+            warmup_calls[0] += 1
+            clock[0] += 17.0
+            warmed_up[0] = True
+
+        def analyze(self, _path: Path):
+            pytest.fail("must not analyze pre-warmup frame when SMS appeared")
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+    monkeypatch.setattr(
+        capture_wechat_qr, "_VisionAnalyzer", SecurityDuringWarmupAnalyzer
+    )
+    out_sec = tmp_path / "warmup-sec.png"
+    res_sec = capture_wechat_qr.capture_qr(
+        output_path=out_sec,
+        max_restarts=2,
+        login_window_timeout=15.0,
+        poll_interval=0.5,
+        ps_runner=ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: (
+            [sms_win, login_win] if warmed_up[0] else [login_win]
+        ),
+        capture_runner=lambda *_a: pytest.fail(
+            "must not capture pre-warmup frame"
+        ),
+        qr_decoder=None,
+        screen_text_reader=None,
+        restart_runner=lambda _pids: pytest.fail("must not restart on challenge"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_sec.status == "security_challenge"
+    assert res_sec.output_path is None
+    assert res_sec.restarts == 0
+    assert warmup_calls[0] == 1
+    assert not out_sec.exists()
+
+    # (b) 18s warmup before first capture preserves full login_window_timeout;
+    #     poll 1 captures fresh post-warmup frame (blurred) and poll 2 succeeds.
+    clock[0] = 0.0
+    warmup_calls[0] = 0
     analyze_calls = [0]
+    capture_times: list[float] = []
 
     class WarmupRoutineAnalyzer:
         def __enter__(self):
             clock[0] += 1.0
             return self
 
+        def warmup(self) -> None:
+            warmup_calls[0] += 1
+            clock[0] += 17.0
+
         def analyze(self, _path: Path):
             analyze_calls[0] += 1
-            if analyze_calls[0] == 1:
-                clock[0] += 17.0
-                return [], ["为了你的账号安全，请重新登录。"]
             clock[0] += 0.15
+            if analyze_calls[0] == 1:
+                return [], ["为了你的账号安全，请重新登录。"]
             return ["http://weixin.qq.com/x/WarmupBudgetQr1"], ["扫码登录"]
 
         def __exit__(self, *_args) -> None:
             return None
+
+    def record_capture(_wid: int, p: Path) -> None:
+        capture_times.append(clock[0])
+        p.write_bytes(b"\x89PNG\r\n\x1a\nfake")
 
     monkeypatch.setattr(capture_wechat_qr, "_VisionAnalyzer", WarmupRoutineAnalyzer)
     out_a = tmp_path / "warmup-a.png"
@@ -1454,8 +1621,8 @@ def test_capture_qr_compensates_one_time_vision_warmup_deadline(
         poll_interval=0.5,
         ps_runner=ps,
         screen_capture_preflight=lambda: True,
-        window_list_provider=lambda: login_win,
-        capture_runner=lambda _wid, p: p.write_bytes(b"\x89PNG\r\n\x1a\nfake"),
+        window_list_provider=lambda: [login_win],
+        capture_runner=record_capture,
         qr_decoder=None,
         screen_text_reader=None,
         restart_runner=lambda _pids: pytest.fail(
@@ -1467,11 +1634,14 @@ def test_capture_qr_compensates_one_time_vision_warmup_deadline(
     assert res_a.status == "qr_ready"
     assert res_a.qr_host == "weixin.qq.com"
     assert res_a.restarts == 0
+    assert warmup_calls[0] == 1
     assert analyze_calls[0] == 2
+    assert len(capture_times) == 2 and capture_times[0] == 18.0
     assert out_a.is_file()
 
-    # (b) Warmup compensation still applies when call 1 raises TimeoutExpired.
+    # (c) Post-warmup TimeoutExpired on call 1 still recovers on call 2 within budget.
     clock[0] = 0.0
+    warmup_calls[0] = 0
     analyze_calls[0] = 0
 
     class WarmupTimeoutAnalyzer:
@@ -1479,12 +1649,15 @@ def test_capture_qr_compensates_one_time_vision_warmup_deadline(
             clock[0] += 1.0
             return self
 
+        def warmup(self) -> None:
+            warmup_calls[0] += 1
+            clock[0] += 17.0
+
         def analyze(self, _path: Path):
             analyze_calls[0] += 1
-            if analyze_calls[0] == 1:
-                clock[0] += 17.0
-                raise subprocess.TimeoutExpired(["vision_qr"], 30.0)
             clock[0] += 0.15
+            if analyze_calls[0] == 1:
+                raise subprocess.TimeoutExpired(["vision_qr"], 30.0)
             return ["http://weixin.qq.com/x/TimeoutWarmupQr2"], ["扫码登录"]
 
         def __exit__(self, *_args) -> None:
@@ -1499,7 +1672,7 @@ def test_capture_qr_compensates_one_time_vision_warmup_deadline(
         poll_interval=0.5,
         ps_runner=ps,
         screen_capture_preflight=lambda: True,
-        window_list_provider=lambda: login_win,
+        window_list_provider=lambda: [login_win],
         capture_runner=lambda _wid, p: p.write_bytes(b"\x89PNG\r\n\x1a\nfake"),
         qr_decoder=None,
         screen_text_reader=None,
@@ -1511,11 +1684,14 @@ def test_capture_qr_compensates_one_time_vision_warmup_deadline(
     )
     assert res_b.status == "qr_ready"
     assert res_b.restarts == 0
+    assert warmup_calls[0] == 1
     assert analyze_calls[0] == 2
     assert out_b.is_file()
 
-    # (c) Compensation happens only once: subsequent polls respect login_window_timeout.
+    # (d) Warmup runs only once across polls and restarts; subsequent polls honor
+    #     exact login_window_timeout.
     clock[0] = 0.0
+    warmup_calls[0] = 0
     analyze_calls[0] = 0
 
     class PersistentBlurAnalyzer:
@@ -1523,12 +1699,13 @@ def test_capture_qr_compensates_one_time_vision_warmup_deadline(
             clock[0] += 1.0
             return self
 
+        def warmup(self) -> None:
+            warmup_calls[0] += 1
+            clock[0] += 17.0
+
         def analyze(self, _path: Path):
             analyze_calls[0] += 1
-            if analyze_calls[0] == 1:
-                clock[0] += 17.0
-            else:
-                clock[0] += 0.25
+            clock[0] += 0.25
             return [], ["为了你的账号安全，请重新登录。"]
 
         def __exit__(self, *_args) -> None:
@@ -1543,7 +1720,7 @@ def test_capture_qr_compensates_one_time_vision_warmup_deadline(
         poll_interval=0.5,
         ps_runner=ps,
         screen_capture_preflight=lambda: True,
-        window_list_provider=lambda: login_win,
+        window_list_provider=lambda: [login_win],
         capture_runner=lambda _wid, p: p.write_bytes(b"\x89PNG\r\n\x1a\nfake"),
         qr_decoder=None,
         screen_text_reader=None,
@@ -1554,8 +1731,9 @@ def test_capture_qr_compensates_one_time_vision_warmup_deadline(
     assert res_c.status == "qr_not_ready"
     assert res_c.restarts == 1
     assert len(restarts) == 1
-    assert analyze_calls[0] == 5
-    assert clock[0] == 20.25
+    assert warmup_calls[0] == 1
+    assert analyze_calls[0] == 4
+    assert clock[0] == 20.0
 
 
 def test_capture_qr_detects_quick_relogin_without_restart(
@@ -1775,6 +1953,7 @@ def test_wechat_processes_prefix_guard_and_transient_retry(
         sleep=fake_sleep,
     )
     assert res_wait_ok.status == "logged_in"
+    assert res_wait_ok.elapsed == pytest.approx(0.5)
     assert attempts[0] == 2
     assert sleeps == [0.5]
 
@@ -1815,6 +1994,46 @@ def test_wechat_processes_prefix_guard_and_transient_retry(
     assert res_wait_fail.reason == "process_probe_failed"
     assert fail_attempts[0] == 3
     assert sleeps == [0.5, 0.5]
+
+    # (d) Short wait_for_login(timeout=0.1) clamps retry sleep to remaining budget
+    #     and returns timeout at 0.1s instead of sleeping 0.5s or returning late login.
+    clock[0] = 0.0
+    attempts[0] = 0
+    sleeps.clear()
+    res_wait_short = capture_wechat_qr.wait_for_login(
+        timeout=0.1,
+        poll_interval=0.05,
+        ps_runner=transient_ps,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: main_win,
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_wait_short.status == "timeout"
+    assert res_wait_short.reason == "login_timeout"
+    assert res_wait_short.elapsed == pytest.approx(0.1)
+    assert sleeps == [pytest.approx(0.1)]
+    assert attempts[0] == 1
+
+    # (e) Window probe pushing clock past deadline returns timeout, not logged_in.
+    clock[0] = 0.0
+    sleeps.clear()
+
+    def slow_windows():
+        clock[0] += 0.25
+        return main_win
+
+    res_late_win = capture_wechat_qr.wait_for_login(
+        timeout=0.1,
+        poll_interval=0.05,
+        ps_runner=_fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n"),
+        screen_capture_preflight=lambda: True,
+        window_list_provider=slow_windows,
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_late_win.status == "timeout"
+    assert res_late_win.reason == "login_timeout"
 
 
 def test_capture_wait_for_login_transition(skill_scripts) -> None:

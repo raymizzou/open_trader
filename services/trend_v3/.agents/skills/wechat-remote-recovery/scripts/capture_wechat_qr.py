@@ -96,16 +96,24 @@ if let text = String(data: data, encoding: .utf8) {
 TERMINATE_WECHAT_SWIFT = """import AppKit
 import Foundation
 
-guard CommandLine.arguments.count > 1 else {
+guard CommandLine.arguments.count > 2 else {
     exit(2)
 }
 let mode = CommandLine.arguments[1]
 guard mode == "graceful" || mode == "force" else {
     exit(2)
 }
-for app in NSRunningApplication.runningApplications(
-    withBundleIdentifier: "com.tencent.xinWeChat"
-) {
+for pidStr in CommandLine.arguments.dropFirst(2) {
+    guard let pid = Int32(pidStr), pid > 0,
+          let app = NSRunningApplication(processIdentifier: pid) else {
+        continue
+    }
+    guard app.bundleIdentifier == "com.tencent.xinWeChat",
+          app.bundleURL?.standardizedFileURL.path == "/Applications/WeChat.app",
+          app.executableURL?.standardizedFileURL.path
+              == "/Applications/WeChat.app/Contents/MacOS/WeChat" else {
+        continue
+    }
     if mode == "force" {
         _ = app.forceTerminate()
     } else {
@@ -244,6 +252,8 @@ def _probe_wechat_processes(
     sleeper: Callable[[float], None],
     max_attempts: int = 3,
     retry_delay: float = 0.5,
+    monotonic: Callable[[], float] | None = None,
+    deadline: float | None = None,
 ) -> tuple[set[int], set[int]]:
     attempts = max(1, max_attempts)
     for attempt in range(attempts):
@@ -252,7 +262,15 @@ def _probe_wechat_processes(
         except OSError:
             if attempt + 1 >= attempts:
                 raise
-            sleeper(retry_delay)
+            if deadline is not None and monotonic is not None:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("process probe retry deadline exceeded")
+                sleeper(min(retry_delay, remaining))
+                if monotonic() >= deadline:
+                    raise TimeoutError("process probe retry deadline exceeded")
+            else:
+                sleeper(retry_delay)
     raise AssertionError("unreachable")
 
 
@@ -507,6 +525,13 @@ def _default_analyze_image(
     return _parse_vision_output(proc.stdout)
 
 
+_MINIMAL_WARMUP_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xff\xff?"
+    b"\x00\x05\xfe\x02\xfe\r\xefF\xb8\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
 class _VisionAnalyzer:
     """Precompile VISION_QR_SWIFT once per capture_qr invocation."""
 
@@ -568,6 +593,24 @@ class _VisionAnalyzer:
         )
         return _parse_vision_output(proc.stdout)
 
+    def warmup(self) -> None:
+        if self._binary is None or self._temp_dir is None:
+            return
+        warmup_path = self._temp_dir / "warmup.png"
+        warmup_path.unlink(missing_ok=True)
+        fd = os.open(warmup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, _MINIMAL_WARMUP_PNG)
+        finally:
+            os.close(fd)
+        os.chmod(warmup_path, 0o600)
+        try:
+            self.analyze(warmup_path)
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            pass
+        finally:
+            warmup_path.unlink(missing_ok=True)
+
     def __exit__(self, exc_type, exc, tb) -> None:
         if self._temp_dir is not None:
             shutil.rmtree(self._temp_dir, ignore_errors=True)
@@ -596,17 +639,51 @@ def _is_quick_relogin_screen(lines: list[str]) -> bool:
     )
 
 
-def _default_terminate_wechat_app(mode: str) -> None:
+def _default_terminate_wechat_app(mode: str, pids: set[int]) -> None:
     if mode not in {"graceful", "force"}:
         raise ValueError(f"Unsupported terminate mode: {mode!r}")
+    if not pids:
+        return
     subprocess.run(
-        ["/usr/bin/swift", "-", mode],
+        ["/usr/bin/swift", "-", mode, *(str(pid) for pid in sorted(pids))],
         input=TERMINATE_WECHAT_SWIFT,
         text=True,
         capture_output=True,
         check=False,
         timeout=VISION_TIMEOUT_SECONDS,
     )
+
+
+def _verify_official_wechat_pid(pid: int) -> bool:
+    resolved = _macos_executable(pid)
+    if resolved is None:
+        raise ProcessLookupError(pid)
+    return resolved == WECHAT_EXECUTABLE
+
+
+def _filter_verified_pids(
+    pids: set[int],
+    verify_pid_fn: Callable[[int], bool] | None,
+    kill_fn: Callable[[int, int], None],
+) -> set[int]:
+    if verify_pid_fn is None:
+        return set(pids)
+    verified: set[int] = set()
+    for pid in sorted(pids):
+        try:
+            ok = verify_pid_fn(pid)
+        except ProcessLookupError:
+            continue
+        if not ok:
+            try:
+                kill_fn(pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass
+            raise OSError("WeChat process identity changed before restart")
+        verified.add(pid)
+    return verified
 
 
 def _wait_pids_exit(
@@ -645,13 +722,21 @@ def _default_restart_wechat(
     grace: float = 3.0,
     term_grace: float = 2.0,
     force_grace: float = 2.0,
-    terminate_runner: Callable[[str], None] | None = None,
+    terminate_runner: Callable[[str, set[int]], None] | None = None,
     kill_fn: Callable[[int, int], None] | None = None,
     open_runner: Callable[[], None] | None = None,
+    verify_pid_fn: Callable[[int], bool] | None = None,
 ) -> None:
     kill = kill_fn or os.kill
     use_appkit = terminate_runner is not None or sys.platform == "darwin"
     terminate_app = terminate_runner or _default_terminate_wechat_app
+    if (
+        verify_pid_fn is None
+        and sys.platform == "darwin"
+        and kill_fn is None
+        and terminate_runner is None
+    ):
+        verify_pid_fn = _verify_official_wechat_pid
     open_app = open_runner or (
         lambda: subprocess.run(
             ["/usr/bin/open", "-a", WECHAT_APP],
@@ -662,28 +747,34 @@ def _default_restart_wechat(
     )
 
     remaining = set(pids)
-    if use_appkit:
-        try:
-            terminate_app("graceful")
-        except (OSError, subprocess.SubprocessError):
-            pass
-        remaining = _wait_pids_exit(
-            remaining, monotonic() + max(0.0, grace), kill, monotonic, sleep
-        )
-    if remaining:
-        for pid in sorted(remaining):
-            try:
-                kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
-        remaining = _wait_pids_exit(
-            remaining, monotonic() + max(0.0, term_grace), kill, monotonic, sleep
-        )
     if remaining and use_appkit:
-        terminate_app("force")
-        remaining = _wait_pids_exit(
-            remaining, monotonic() + max(0.0, force_grace), kill, monotonic, sleep
-        )
+        remaining = _filter_verified_pids(remaining, verify_pid_fn, kill)
+        if remaining:
+            try:
+                terminate_app("graceful", remaining)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            remaining = _wait_pids_exit(
+                remaining, monotonic() + max(0.0, grace), kill, monotonic, sleep
+            )
+    if remaining:
+        remaining = _filter_verified_pids(remaining, verify_pid_fn, kill)
+        if remaining:
+            for pid in sorted(remaining):
+                try:
+                    kill(pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            remaining = _wait_pids_exit(
+                remaining, monotonic() + max(0.0, term_grace), kill, monotonic, sleep
+            )
+    if remaining and use_appkit:
+        remaining = _filter_verified_pids(remaining, verify_pid_fn, kill)
+        if remaining:
+            terminate_app("force", remaining)
+            remaining = _wait_pids_exit(
+                remaining, monotonic() + max(0.0, force_grace), kill, monotonic, sleep
+            )
     if remaining:
         raise OSError("WeChat did not exit before restart")
     open_app()
@@ -691,7 +782,7 @@ def _default_restart_wechat(
 
 def is_valid_qr_payload(payload: str) -> bool:
     text = payload.strip()
-    if not text:
+    if not text or "?" in text or "#" in text or "@" in text:
         return False
     try:
         parsed = urlsplit(text)
@@ -704,6 +795,7 @@ def is_valid_qr_payload(payload: str) -> bool:
         or parsed.fragment
         or parsed.query
         or port is not None
+        or ":" in parsed.netloc
     ):
         return False
     if parsed.hostname in DESKTOP_LOGIN_HOSTS:
@@ -777,44 +869,25 @@ def capture_qr(
 
     with contextlib.ExitStack() as stack:
         vision_analyzer: _VisionAnalyzer | None = None
-        vision_warmup_compensated = False
-        deadline = 0.0
+        vision_warmed_up = False
 
         def analyze_frame(image_path: Path) -> tuple[list[str], list[str]]:
-            nonlocal vision_analyzer, vision_warmup_compensated, deadline
-            compensate = (
-                not vision_warmup_compensated
-                and qr_decoder is None
-                and sys.platform == "darwin"
+            analyze = (
+                vision_analyzer.analyze
+                if vision_analyzer is not None
+                else _default_analyze_image
             )
-            t0 = clock() if compensate else 0.0
-            try:
-                if (
-                    vision_analyzer is None
-                    and qr_decoder is None
-                    and sys.platform == "darwin"
-                ):
-                    vision_analyzer = stack.enter_context(_VisionAnalyzer())
-                analyze = (
-                    vision_analyzer.analyze
-                    if vision_analyzer is not None
-                    else _default_analyze_image
-                )
-                if qr_decoder is None and screen_text_reader is None:
-                    return analyze(image_path)
-                if qr_decoder is None:
-                    qr_list, _ = analyze(image_path)
-                else:
-                    qr_list = qr_decoder(image_path)
-                if screen_text_reader is None:
-                    text_list: list[str] = []
-                else:
-                    text_list = screen_text_reader(image_path)
-                return qr_list, text_list
-            finally:
-                if compensate and not vision_warmup_compensated:
-                    deadline += max(0.0, clock() - t0)
-                    vision_warmup_compensated = True
+            if qr_decoder is None and screen_text_reader is None:
+                return analyze(image_path)
+            if qr_decoder is None:
+                qr_list, _ = analyze(image_path)
+            else:
+                qr_list = qr_decoder(image_path)
+            if screen_text_reader is None:
+                text_list: list[str] = []
+            else:
+                text_list = screen_text_reader(image_path)
+            return qr_list, text_list
 
         for restarts in range(max_restarts + 1):
             try:
@@ -896,6 +969,19 @@ def capture_qr(
                         last_non_ready_status = "qr_not_ready"
                         last_non_ready_reason = "login_window_not_found"
                     else:
+                        if (
+                            qr_decoder is None
+                            and sys.platform == "darwin"
+                            and not vision_warmed_up
+                        ):
+                            t0 = clock()
+                            try:
+                                vision_analyzer = stack.enter_context(_VisionAnalyzer())
+                                vision_analyzer.warmup()
+                            finally:
+                                deadline += max(0.0, clock() - t0)
+                                vision_warmed_up = True
+                            continue
                         wid = int(classified_win["window_number"])
                         stage_path = _create_stage_file(target_path.parent)
                         try:
@@ -1061,7 +1147,17 @@ def wait_for_login(
         if use_ps:
             try:
                 _, pids = _probe_wechat_processes(
-                    run_ps, native_macos=use_native_ps, sleeper=sleeper
+                    run_ps,
+                    native_macos=use_native_ps,
+                    sleeper=sleeper,
+                    monotonic=clock,
+                    deadline=deadline,
+                )
+            except TimeoutError:
+                return LoginWaitResult(
+                    status="timeout",
+                    elapsed=max(0.0, clock() - start),
+                    reason="login_timeout",
                 )
             except Exception:
                 return LoginWaitResult(
@@ -1091,13 +1187,20 @@ def wait_for_login(
                     reason="verification_dialog_detected",
                 )
             if kind == "main" and classified_win is not None:
+                now = clock()
+                if now > deadline:
+                    return LoginWaitResult(
+                        status="timeout",
+                        elapsed=max(0.0, now - start),
+                        reason="login_timeout",
+                    )
                 width, height = _window_size(classified_win)
                 return LoginWaitResult(
                     status="logged_in",
                     window_id=classified_win.get("window_number"),
                     width=width,
                     height=height,
-                    elapsed=max(0.0, clock() - start),
+                    elapsed=max(0.0, now - start),
                 )
         now = clock()
         if now >= deadline:
