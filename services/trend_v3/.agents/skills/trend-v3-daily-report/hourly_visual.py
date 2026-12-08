@@ -166,6 +166,19 @@ def verified_market_targets(board, report_day, observed):
     }
 
 
+def declared_member_targets(board, report_day, observed):
+    verified = verified_market_targets(board, report_day, observed)
+    if not verified:
+        return {}
+    declared = set(verified)
+    scope = board["applicability"]
+    for field in ("targets", "target_evidence"):
+        entries = scope.get(field)
+        if isinstance(entries, dict):
+            declared.update(market for market in entries if board_text(market))
+    return {market: verified.get(market) for market in sorted(declared)}
+
+
 def class_target_dates(board, row, report_day, observed):
     market = row.get("market")
     if market is not None:
@@ -648,7 +661,7 @@ def board_observation(state, args, board, observed):
             prior_version=prior_versions.get(name),
         ))
     }
-    composite_targets = verified_market_targets(board, args.day, observed)
+    composite_targets = declared_member_targets(board, args.day, observed)
     member_targets_by_class = {
         name: composite_targets for name, row in rows_by_name.items()
         if row.get("market") is None and composite_targets
@@ -722,7 +735,9 @@ def board_observation(state, args, board, observed):
             state, board, rows_by_name.get(name), current, updated, observed, args.day,
             changed_on_page=name in changed or name in lagging_changed,
             lagging_targets=lagging.get(name),
-            member_targets=member_targets_by_class.get(name),
+            member_targets=(
+                member_targets_by_class.get(name) or item.get("member_targets")
+            ),
         )
     }
     pending.update(candidates)
@@ -1024,7 +1039,8 @@ def component_page_version_valid(
         return False
     member_targets = candidate.get("member_targets")
     expected_dates = (
-        set(member_targets.values()) if member_targets is not None
+        {target for target in member_targets.values() if target is not None}
+        if member_targets is not None
         else {candidate["row_date"]}
     )
     if not expected_dates:
@@ -1366,7 +1382,7 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
             "rows": list(board_roster(payload.get("rows")).values()),
             "complete": status != "partial",
         }
-        if targets := verified_market_targets(payload, args.day, observed):
+        if targets := declared_member_targets(payload, args.day, observed):
             record["member_targets"] = targets
     elif (
         args.action == "members" and status in {"complete", "partial", "series_pending"}
@@ -1385,8 +1401,8 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         record = select_fields(payload, ("group", "page", "member_count", *COUNT_PROOF))
         progress = candidate.get("series")
         market = candidate.get("market")
+        record["market"] = market
         if market is not None:
-            record["market"] = market
             scope = read_probe_scope(state, args)
             name = record["group"]
             stale_watermark = scope.get("stale_class_watermarks", {}).get(name)
@@ -1435,21 +1451,30 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         start = max(end - timedelta(days=1), launched_at)
         boards = eligible_observations(pool["board_observations"], start, end, end)
         stale_watermarks = pool_stale_class_watermarks(boards)
+        board_markets = pool_board_markets(boards)
         eligible_observations(
             pool["member_observations"], start, end, cutoff=None,
             member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
+            board_markets=board_markets,
         )
         eligible_observations(
             pool.get("series_observations", []), start, end, cutoff=None,
             member_page=SERIES_COMPONENTS, stale_watermarks=stale_watermarks,
+            board_markets=board_markets,
         )
         save(path, pool)
 
 
 def valid_member_targets(targets, at):
-    return isinstance(targets, dict) and bool(targets) and all(
-        board_text(market) and valid_date(target) and target <= at.date().isoformat()
-        for market, target in targets.items()
+    last_date = at.date().isoformat()
+    return (
+        isinstance(targets, dict)
+        and any(target is not None for target in targets.values())
+        and all(
+            board_text(market)
+            and (target is None or (valid_date(target) and target <= last_date))
+            for market, target in targets.items()
+        )
     )
 
 
@@ -1475,8 +1500,19 @@ def pool_stale_class_watermarks(boards):
     return watermarks
 
 
+def pool_board_markets(boards):
+    markets = {}
+    for board in boards:
+        observed = instant(board["observed_at"])
+        for row in board["rows"]:
+            if "market" in row:
+                markets.setdefault(row["name"], []).append((observed, row["market"]))
+    return markets
+
+
 def eligible_observations(
-    records, launched, end, cutoff, *, member_page=None, stale_watermarks=None,
+    records, launched, end, cutoff, *,
+    member_page=None, stale_watermarks=None, board_markets=None,
 ):
     eligible = []
     report_day = end.date().isoformat()
@@ -1515,11 +1551,21 @@ def eligible_observations(
                 member_targets, at,
             ):
                 raise ValueError("invalid visual member market targets")
+            effective_market = record.get("market")
+            if "market" not in record and board_markets:
+                readings = board_markets.get(record["group"], ())
+                effective_market = next(
+                    (market for observed, market in reversed(readings)
+                     if observed <= at),
+                    None,
+                )
+            if effective_market is not None and not board_text(effective_market):
+                raise ValueError("invalid visual member scan scope")
             stale_watermark = record.get("stale_watermark")
             stored = instant(stale_watermark)
             if "stale_watermark" in record and stored is None:
                 raise ValueError("invalid visual member scan scope")
-            if stale_watermarks and record.get("market") is not None:
+            if stale_watermarks and effective_market is not None:
                 readings = stale_watermarks.get(record["group"], ())
                 latest_board = max(
                     (stamp for observed, stamp in readings if observed <= at),
@@ -1529,8 +1575,12 @@ def eligible_observations(
                     stored is None or stored < latest_board
                 ):
                     stale_watermark = latest_board.isoformat()
+            scan_scope = (
+                record if "market" in record else record | {"market": effective_market}
+            )
             if not component_page_version_valid(
-                record, page, at, report_day, stale_watermark, group=record["group"],
+                scan_scope, page, at, report_day, stale_watermark,
+                group=record["group"],
             ):
                 raise ValueError("invalid visual member scan scope")
             if "manifest_page_timestamp" in record:
@@ -1697,11 +1747,18 @@ def project_visual_board(boards):
                         "observed_at": at,
                         "first_observed_at": first_rows[name, *version, row_date],
                     }
-        # A same-page subset can carry new calendar proof for an already read roster.
-        if "member_targets" in record:
-            for row in rows.values():
-                if row.get("market") is None:
-                    row["member_targets"] = record["member_targets"]
+    # Calendar proof follows observation order independently of the visual roster.
+    latest_calendar = max(
+        (record for record in boards if "member_targets" in record),
+        key=lambda record: (
+            instant(record["observed_at"]), instant(record["page_timestamp"]),
+        ),
+        default=None,
+    )
+    if latest_calendar is not None:
+        for row in rows.values():
+            if row.get("market") is None:
+                row["member_targets"] = latest_calendar["member_targets"]
     complete = latest is baseline
     return select_fields(latest, (
         "app", "page", "group", "header_count", "source", "head_evidence",
@@ -1875,13 +1932,16 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     start = max(end - timedelta(days=1), launched_at)
     boards = eligible_observations(pool["board_observations"], start, end, observed)
     stale_watermarks = pool_stale_class_watermarks(boards)
+    board_markets = pool_board_markets(boards)
     member_scans = eligible_observations(
         pool["member_observations"], start, end, observed,
         member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
+        board_markets=board_markets,
     )
     series_scans = eligible_observations(
         pool.get("series_observations", []), start, end, observed,
         member_page=SERIES_COMPONENTS, stale_watermarks=stale_watermarks,
+        board_markets=board_markets,
     )
     projected, baseline = project_visual_board(boards)
     if baseline is None or projected["complete"] is not True:
@@ -1955,7 +2015,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     prior_versions = (
         state.get("prior_classes", {}) | scope.get("prior_roster_versions", {})
     )
-    composite_targets = verified_market_targets(board, args.day, observed) or None
+    composite_targets = declared_member_targets(board, args.day, observed) or None
     for row in baseline["rows"]:
         name = row["name"]
         applicable = applicable_class(board, row, args.day, observed)
@@ -2116,13 +2176,16 @@ def export_visual_evidence(args):
         pool = read_visual_pool(args.pool_input, day, launch)
     boards = eligible_observations(pool["board_observations"], launched, end, cutoff)
     stale_watermarks = pool_stale_class_watermarks(boards)
+    board_markets = pool_board_markets(boards)
     scans = eligible_observations(
         pool["member_observations"], launched, end, cutoff,
         member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
+        board_markets=board_markets,
     )
     series_scans = eligible_observations(
         pool.get("series_observations", []), launched, end, cutoff,
         member_page=SERIES_COMPONENTS, stale_watermarks=stale_watermarks,
+        board_markets=board_markets,
     )
     board, baseline = project_visual_board(boards)
     classes, historical = project_visual_classes(scans, board, series_scans)
