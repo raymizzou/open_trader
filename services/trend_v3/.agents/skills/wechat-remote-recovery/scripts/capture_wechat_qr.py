@@ -839,18 +839,32 @@ def is_valid_qr_payload(payload: str) -> bool:
     return False
 
 
+def _remove_promote_file(promote_path: Path, *, unwinding: bool = False) -> None:
+    try:
+        promote_path.unlink(missing_ok=True)
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            st = os.lstat(promote_path)
+            if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                os.chmod(promote_path, 0o600)
+        raise _StageCleanupError(
+            "stage_cleanup_failed", unwinding=unwinding
+        ) from error
+
+
 def _create_promote_file(parent: Path) -> Path:
     fd, name = tempfile.mkstemp(
         prefix="wechat-qr-promote-", suffix=".png", dir=parent
     )
+    promote_path = Path(name)
     try:
         os.fchmod(fd, 0o600)
     except BaseException:
         os.close(fd)
-        Path(name).unlink(missing_ok=True)
+        _remove_promote_file(promote_path, unwinding=True)
         raise
     os.close(fd)
-    return Path(name)
+    return promote_path
 
 
 @contextlib.contextmanager
@@ -1303,8 +1317,13 @@ def capture_qr(
                                                         )
                                 except _StageCleanupError as cleanup_err:
                                     if promote_path is not None:
-                                        with contextlib.suppress(OSError):
-                                            promote_path.unlink(missing_ok=True)
+                                        try:
+                                            _remove_promote_file(
+                                                promote_path,
+                                                unwinding=cleanup_err.unwinding,
+                                            )
+                                        except _StageCleanupError:
+                                            pass
                                         promote_path = None
                                     if owns_output:
                                         with contextlib.suppress(OSError):
@@ -1321,8 +1340,24 @@ def capture_qr(
                                     ready_qr_host is not None
                                     and promote_path is not None
                                 ):
-                                    os.replace(promote_path, target_path)
-                                    promote_path = None
+                                    try:
+                                        os.replace(promote_path, target_path)
+                                        promote_path = None
+                                    except OSError:
+                                        try:
+                                            _remove_promote_file(
+                                                promote_path, unwinding=False
+                                            )
+                                        except _StageCleanupError:
+                                            promote_path = None
+                                            return CaptureResult(
+                                                status="cleanup_failed",
+                                                window_id=wid,
+                                                restarts=restarts,
+                                                reason="stage_cleanup_failed",
+                                            )
+                                        promote_path = None
+                                        raise
                                     return CaptureResult(
                                         status="qr_ready",
                                         output_path=str(target_path),
@@ -1333,8 +1368,9 @@ def capture_qr(
                                     )
                             finally:
                                 if promote_path is not None:
-                                    with contextlib.suppress(OSError):
-                                        promote_path.unlink(missing_ok=True)
+                                    _remove_promote_file(
+                                        promote_path, unwinding=True
+                                    )
                 now = clock()
                 if now >= deadline:
                     break
