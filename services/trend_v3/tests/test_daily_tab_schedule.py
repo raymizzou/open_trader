@@ -5730,3 +5730,92 @@ def test_probe_requests_board_scan_on_explicit_calendar_withdrawal(host):
     scan = json.loads(export.stdout)["classes"][name]
     assert scan["status"] == "pending_rescan"
     assert scan["complete"] is False and scan["pending_rescan"] is True
+
+
+@pytest.mark.parametrize("change", ["withdraw", "override"])
+def test_probe_and_board_handle_calendar_change_after_class_version_page_advance(
+    host, change,
+):
+    old, day, report_day = "2026-12-07", "2026-12-08", "2026-12-09"
+    name, page = "综合类", f"{day}T19:40+08:00"
+
+    def applicability(cn_target):
+        targets = {"CN": cn_target}
+        if change == "override":
+            targets["HK"] = day
+        evidence = {
+            market: {
+                "state": "verified", "kind": "equity", "report_date": report_day,
+                "basis_date": day, "covered_through": day, "sessions": [target],
+                "source": f"fixture/{market}-equity-calendar",
+            } if target is not None else {"state": "unknown"}
+            for market, target in targets.items()
+        }
+        return {"applicability": {"targets": targets, "target_evidence": evidence}}
+
+    def exported_scan(clock):
+        result = host.run_offline(visual_export_command(
+            host, f"{day}T{clock}+08:00", day=report_day,
+            launched_at=f"{day}T16:00+08:00",
+        ), capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["classes"][name]
+
+    known = applicability(day)
+    rows = [group(name, market=None, data_date=day, version="v2")]
+    host.tick(f"{day}T16:00:00")
+    host.skill("board", board(
+        f"{day}T16:01:00", f"{day}T09:10+08:00",
+        [group(name, market=None, data_date=old, version="v1", indicator=None)],
+    ) | known)
+    host.tick(f"{day}T18:00:00")
+    assert host.skill("board", board(
+        f"{day}T18:01:00", f"{day}T17:40+08:00", rows,
+    ) | known)["candidates"] == [name]
+    assert host.skill("members", membership(
+        name, f"{day}T18:02:00", [member("old-CN", market="CN", data_date=day)],
+        page_timestamp=f"{day}T16:30+08:00",
+    ))["complete"] is True
+
+    host.tick(f"{day}T19:00:00")
+    advance = host.skill("board", board(f"{day}T19:41:00", page, rows) | known)
+    assert advance["candidates"] == []
+    assert exported_scan("19:42")["complete"] is True
+
+    host.tick(f"{day}T20:00:00")
+    identical = host.skill("probe", board(f"{day}T20:01:00", page, rows) | known)
+    assert identical["status"] == "unchanged" and identical["scan_required"] is False
+
+    host.tick(f"{day}T21:00:00")
+    observation_only = board(f"{day}T21:01:00", page, rows)
+    del observation_only["applicability"]
+    omitted = host.skill("probe", observation_only)
+    assert omitted["status"] == "unchanged" and omitted["scan_required"] is False
+
+    corrected = applicability(None if change == "withdraw" else old)
+    host.tick(f"{day}T22:00:00")
+    probe = host.skill("probe", board(f"{day}T22:01:00", page, rows) | corrected)
+    assert probe["scan_required"] is True and probe["reason"] == "pending_candidates"
+    corrected_board = host.skill(
+        "board", board(f"{day}T22:02:00", page, rows) | corrected,
+    )
+    if change == "withdraw":
+        assert corrected_board["candidates"] == []
+        scan = exported_scan("22:03")
+        assert scan["status"] == "pending_rescan"
+        assert scan["complete"] is False and scan["pending_rescan"] is True
+    else:
+        assert corrected_board["candidates"] == [name]
+        replacement = host.skill("members", membership(
+            name, f"{day}T22:03:00",
+            [member("new-CN", market="CN", data_date=old),
+             member("new-HK", market="HK", data_date=day)],
+            page_timestamp=f"{day}T19:50+08:00",
+        ))
+        assert replacement["complete"] is True
+        scan = exported_scan("22:04")
+        assert scan["complete"] is True
+        members = scan["members"]
+        assert [(row["instrument_id"], row["data_date"]) for row in members] == [
+            ("new-CN", old), ("new-HK", day),
+        ]

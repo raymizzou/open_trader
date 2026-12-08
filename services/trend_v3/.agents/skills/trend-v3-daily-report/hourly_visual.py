@@ -267,23 +267,33 @@ def completed_date_corrected(state, name, row_date):
     return completed_date is not None and completed_date != row_date
 
 
-def completed_targets_changed(state, name, member_targets):
-    return (
-        member_targets is not None and name in state.get("completed", {})
-        and state.get("completed_member_targets", {}).get(name) != member_targets
-    )
+def completed_targets_changed(
+    state, name, member_targets, *, version=None, class_targets=None,
+):
+    if member_targets is None:
+        return False
+    if name in state.get("completed", {}):
+        return state.get("completed_member_targets", {}).get(name) != member_targets
+    if version is not None and isinstance(class_targets, dict):
+        prior = class_targets.get(name)
+        if isinstance(prior, list) and len(prior) == 2 and prior[0] == version:
+            return prior[1] != member_targets
+    return False
 
 
 def drilldown_candidate(
     state, row, updated, key, row_date, *, applicable, update, changed_on_page=False,
     series_progress=None, member_targets=None, lagging_composite=False,
+    class_targets=None,
 ):
     version = key[1] if key[0] == "class" else None
     name = row["name"]
     previous_class = state.get("prior_classes", {}).get(name)
     completed = state.get("completed", {}).get(name)
     date_corrected = completed_date_corrected(state, name, row_date)
-    targets_changed = completed_targets_changed(state, name, member_targets)
+    targets_changed = completed_targets_changed(
+        state, name, member_targets, version=version, class_targets=class_targets,
+    )
     strength = strength_value(row.get("strength"))
     if (
         (
@@ -320,6 +330,7 @@ def drilldown_candidate(
 def confirmed_ineligible_candidate(
     state, board, row, current, updated, observed, report_day, *,
     changed_on_page=False, lagging_targets=None, member_targets=None,
+    class_targets=None,
 ):
     if row is None:
         return True
@@ -332,7 +343,9 @@ def confirmed_ineligible_candidate(
     completed = state.get("completed", {}).get(name)
     row_date = valid_date(row.get("row_date"))
     date_corrected = completed_date_corrected(state, name, row_date)
-    targets_changed = completed_targets_changed(state, name, member_targets)
+    targets_changed = completed_targets_changed(
+        state, name, member_targets, version=version, class_targets=class_targets,
+    )
     strength = strength_value(row.get("strength"))
     update = update_status(row.get("indicator"), updated.date() == observed.date())
     return (
@@ -535,6 +548,7 @@ def board_observation(state, args, board, observed):
         return empty | {"status": "older_version"}
     record_verified_visual(state, observed)
     scope = write_probe_scope(state, args)
+    class_targets = scope.get("class_member_targets")
     settled_header = board.get("page_indicator") in (None, "green")
     if not settled_header:
         record_unsettled_header(scope, observed)
@@ -723,6 +737,7 @@ def board_observation(state, args, board, observed):
             series_progress=progress,
             member_targets=member_targets_by_class.get(name),
             lagging_composite=name in lagging,
+            class_targets=class_targets,
         ):
             candidates[name] = candidate
     pending = {
@@ -738,6 +753,7 @@ def board_observation(state, args, board, observed):
             member_targets=(
                 member_targets_by_class.get(name) or item.get("member_targets")
             ),
+            class_targets=class_targets,
         )
     }
     pending.update(candidates)
@@ -1166,6 +1182,12 @@ def members_observation(state, args, payload, observed):
             completed_member_targets[name] = member_targets
         else:
             completed_member_targets.pop(name, None)
+        if candidate["version"][0] == "class":
+            class_targets = scope.setdefault("class_member_targets", {})
+            if member_targets is not None:
+                class_targets[name] = [candidate["version"][1], member_targets]
+            else:
+                class_targets.pop(name, None)
         del active["candidates"][name]
         scope["pending_candidates"].pop(name, None)
         series_progress.pop(name, None)
@@ -2019,11 +2041,27 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         state.get("prior_classes", {}) | scope.get("prior_roster_versions", {})
     )
     composite_targets = declared_member_targets(board, args.day, observed) or None
+    class_targets = scope.get("class_member_targets")
+    projected_targets = {
+        row["name"]: row.get("member_targets") for row in projected["rows"]
+    }
     for row in baseline["rows"]:
         name = row["name"]
+        key = class_version_key(row, current)
+        version = key[1] if key[0] == "class" else None
         if (
             row.get("market") is None
-            and completed_targets_changed(state, name, composite_targets)
+            and composite_targets is not None
+            and (
+                completed_targets_changed(
+                    state, name, composite_targets,
+                    version=version, class_targets=class_targets,
+                )
+                or (
+                    classes.get(name, {}).get("complete") is True
+                    and projected_targets.get(name) != composite_targets
+                )
+            )
         ):
             return "pending_candidates"
         applicable = applicable_class(board, row, args.day, observed)
@@ -2034,11 +2072,12 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             prior_version=prior_versions.get(name),
         )
         if drilldown_candidate(
-            state, row, updated, class_version_key(row, current),
+            state, row, updated, key,
             valid_date(row.get("row_date")), applicable=applicable, update=update,
             changed_on_page=name in changed or name in lagging_changed,
             member_targets=composite_targets if row.get("market") is None else None,
             lagging_composite=bool(lagging_targets),
+            class_targets=class_targets,
         ):
             return "pending_candidates"
     prior_facts = read_publishable_facts(scope["publishable_by_page"], current)
