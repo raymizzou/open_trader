@@ -4,6 +4,8 @@ import json
 import subprocess
 import sys
 
+from test_daily_tab_schedule import board, group, member, membership
+from test_daily_tab_schedule import host as host
 from test_hourly_collection import SKILL, control
 
 
@@ -71,3 +73,46 @@ def test_collection_builtin_calendars_cli_and_override_precedence(tmp_path):
     invalid = run("--input", str(overrides), check=False)
     assert invalid.returncode != 0
     assert "Verified original-day calendar proof required" in invalid.stderr
+
+
+def test_cffex_treasury_close_floor_is_1515_and_index_futures_is_1500(host):  # noqa: F811
+    from trend_v3.market_calendars import market_component_floor
+
+    day = "2026-12-08"
+    treasury, index = "中国国债期货", "股指期货"
+    assert market_component_floor("CFFEX", day).isoformat() == f"{day}T15:15:00+08:00"
+    assert (
+        market_component_floor("CFFEX", day, group=treasury).isoformat()
+        == f"{day}T15:15:00+08:00"
+    )
+    assert (
+        market_component_floor("CFFEX", day, group=index).isoformat()
+        == f"{day}T15:00:00+08:00"
+    )
+
+    rows = [group(name, market="CFFEX", data_date=day) for name in (treasury, index)]
+    applicability = {"applicability": {"builtin": True}}
+    host.tick(f"{day}T16:00:00")
+    host.skill("board", board(
+        f"{day}T16:01:00", f"{day}T09:10+08:00",
+        [row | {"row_date": "2026-12-07"} for row in rows],
+    ) | applicability)
+    host.tick(f"{day}T21:00:00")
+    result = host.skill("board", board(
+        f"{day}T21:01:00", f"{day}T17:40+08:00", rows,
+    ) | applicability)
+    assert result["candidates"] == [treasury, index]
+
+    boundaries = [(treasury, "15:05", "15:15"), (index, "14:55", "15:00")]
+    for name, invalid, valid in boundaries:
+        scan = membership(
+            name, f"{day}T21:02:00", [member("future", market="CFFEX", data_date=day)],
+        )
+        denied = host.skill(
+            "members", scan | {"page_timestamp": f"{day}T{invalid}+08:00"},
+        )
+        assert denied["status"] == "version_unverified" and denied["complete"] is False
+        accepted = host.skill(
+            "members", scan | {"page_timestamp": f"{day}T{valid}+08:00"},
+        )
+        assert accepted["complete"] is True

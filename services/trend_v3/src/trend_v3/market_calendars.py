@@ -130,10 +130,14 @@ def builtin_applicability(report_day: str, *, overrides: dict | None = None) -> 
     }
 
 
-def market_component_floor(market: str | None, target_day: str) -> datetime | None:
+def market_component_floor(
+    market: str | None, target_day: str, *, group: str | None = None,
+) -> datetime | None:
     """Earliest component page for a daytime exchange's target session."""
-    if market in ("CN", "CFFEX", "SHFE"):
+    if market in ("CN", "SHFE"):
         close = "15:00"
+    elif market == "CFFEX":
+        close = "15:00" if group == "股指期货" else "15:15"
     elif market == "HK":
         close = "12:00" if target_day in (
             "2026-02-16", "2026-12-24", "2026-12-31",
