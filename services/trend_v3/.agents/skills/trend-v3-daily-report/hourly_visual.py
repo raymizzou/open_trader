@@ -937,17 +937,54 @@ def board_observation(state, args, board, observed):
     )
     empty["publishable_classes"] = list(publishable_facts)
     rows = full_board_rows(board)
+    observed_rows = rows or board_roster(raw_rows).values()
+    pending_subpools = scope.setdefault("pending_subpools", {})
+    changed = set()
+    for row in observed_rows:
+        if (
+            not board_text(row.get("source"))
+            or row.get("indicator") == "flashing_yellow"
+            or valid_date(row.get("row_date")) is None
+            or strength_value(row.get("strength")) is None
+        ):
+            continue
+        name = row["name"]
+        direction = verified_parent_direction(row)
+        pending = pending_subpools.get(name)
+        binding = scope.get("class_completed_directions", {}).get(name)
+        completed_direction = state.get("completed_directions", {}).get(
+            name, binding[2] if binding else None,
+        )
+        completed_invalidated = (
+            completed_direction is not None and direction != completed_direction
+        )
+        pending_invalidated = (
+            pending is not None and direction != pending.get("direction")
+        )
+        if completed_invalidated:
+            clear_completion(state, scope, name)
+        if pending_invalidated:
+            pending_subpools.pop(name)
+            active = state.get("active", {}).get("candidates", {}).get(name)
+            if isinstance(active, dict):
+                active.pop("subpools", None)
+        if completed_invalidated or pending_invalidated:
+            changed.add(name)
     record_stale_class_watermarks(
-        scope, board, rows or board_roster(raw_rows).values(),
-        args.day, updated, observed,
+        scope, board, observed_rows, args.day, updated, observed,
     )
     if not rows:
+        if changed:
+            scope["reopened_direction_classes"] = sorted(
+                changed.union(scope.get("reopened_direction_classes", ())),
+            )
         merged = merge_publishable_facts(
             prior_publishable, board, raw_rows, publishable_facts,
             args.day, updated, observed,
         )
         by_page[current] = merged
         return empty | {"status": "partial"}
+    changed.update(scope.pop("reopened_direction_classes", ()))
     old_versions = state.get("class_versions", {})
     baseline_page, baseline_rows = None, None
     for value in daily_boards(args.state, args.day, observed):
@@ -1007,7 +1044,6 @@ def board_observation(state, args, board, observed):
         name for name, row in rows_by_name.items()
         if composite_lags_target(row, latest_target)
     }
-    changed = set()
     lagging_changed = set()
     if previous_roster.get("page_timestamp") == current:
         changed.update(previous_roster.get(
@@ -1108,7 +1144,6 @@ def board_observation(state, args, board, observed):
         state, rows, current, scope, args.day, observed, calendar_proofs,
     )
     pending_series = scope.setdefault("pending_series", {})
-    pending_subpools = scope.setdefault("pending_subpools", {})
     reopen_manifests = set()
     for tracker, name, progress in (
         (tracker, name, progress)
@@ -2683,13 +2718,31 @@ def project_visual_board(boards, report_day):
     def page_order(record):
         return instant(record["page_timestamp"]), instant(record["observed_at"])
 
-    first_pages, first_rows = {}, {}
-    for record in boards:
+    observed_boards = sorted(
+        boards, key=lambda record: (
+            instant(record["observed_at"]), instant(record["page_timestamp"]),
+        ),
+    )
+    first_pages, first_rows, direction_epochs = {}, {}, {}
+    for record in observed_boards:
         page, at = record["page_timestamp"], record["observed_at"]
         first_pages.setdefault(page, at)
         for row in record["rows"]:
-            key = (row["name"], *class_version_key(row, page), row.get("row_date"))
-            first_rows.setdefault(key, at)
+            name, row_date = row["name"], row.get("row_date")
+            scope_key = (name, *class_version_key(row, page), row_date)
+            first_rows.setdefault(scope_key, at)
+            if (
+                board_text(row.get("source"))
+                and row.get("indicator") != "flashing_yellow"
+                and row_date is not None
+                and strength_value(row.get("strength")) is not None
+            ):
+                direction = verified_parent_direction(row)
+                prior_direction, _ = direction_epochs.get(scope_key, (None, None))
+                if direction != prior_direction:
+                    direction_epochs[scope_key] = (
+                        direction, at if direction is not None else None,
+                    )
 
     ordered = sorted(boards, key=page_order)
     baseline = next((board for board in reversed(ordered) if board["complete"]), None)
@@ -2730,13 +2783,15 @@ def project_visual_board(boards, report_day):
                         "observed_at": at,
                         "first_observed_at": first_rows[name, *version, row_date],
                     }
+    for name, row in rows.items():
+        scope_key = (name, *row["version_key"], row.get("row_date"))
+        direction, since = direction_epochs.get(scope_key, (None, None))
+        if since is not None and direction == verified_parent_direction(row):
+            row["direction_since"] = since
     # Calendar proof follows observation order independently of the visual roster.
-    calendar_boards = sorted(
-        (record for record in boards if "member_targets" in record),
-        key=lambda record: (
-            instant(record["observed_at"]), instant(record["page_timestamp"]),
-        ),
-    )
+    calendar_boards = [
+        record for record in observed_boards if "member_targets" in record
+    ]
     calendar_context = {}
     if calendar_boards:
         latest_targets = calendar_boards[-1]["member_targets"]
@@ -2836,11 +2891,15 @@ def subpool_scan_specs(scan, parent):
     }, direction)
 
 
-def subpool_manifest_binding(scan, candidates, parent, specs, floor_valid):
+def subpool_manifest_binding(
+    scan, candidates, parent, specs, floor_valid, *, min_observed_at,
+):
     manifest_at = scan["observed_at"]
     manifest_page = scan["page_timestamp"]
     anchor_at = scan.get("manifest_observed_at", manifest_at)
     anchor_page = scan.get("manifest_page_timestamp", manifest_page)
+    if min_observed_at is not None and instant(anchor_at) < min_observed_at:
+        return None
     if anchor_at == manifest_at and anchor_page != manifest_page:
         return None
     if anchor_at != manifest_at and not any(
@@ -2863,11 +2922,14 @@ def subpool_manifest_binding(scan, candidates, parent, specs, floor_valid):
 
 
 def project_subpool_coverage(
-    scan, candidates, parent, subpool_scans, *, manifest_current, floor_valid,
+    scan, candidates, parent, subpool_scans, *,
+    manifest_current, floor_valid, min_observed_at,
 ):
     specs = subpool_scan_specs(scan, parent) if scan["complete"] else {}
     matched = {}
-    binding = subpool_manifest_binding(scan, candidates, parent, specs, floor_valid)
+    binding = subpool_manifest_binding(
+        scan, candidates, parent, specs, floor_valid, min_observed_at=min_observed_at,
+    )
     if manifest_current and binding is not None:
         manifest_at, manifest_page = binding
         for record in subpool_scans:
@@ -2927,6 +2989,7 @@ def project_visual_classes(
     for name, readings in by_class.items():
         parent = parents.get(name)
         parent_direction = verified_parent_direction(parent) if parent else None
+        direction_since = instant(parent.get("direction_since")) if parent else None
         bound = [
             scan for scan in readings
             if parent and scan["version"] == parent["version_key"]
@@ -2940,8 +3003,12 @@ def project_visual_classes(
             scan for scan in bound
             if (
                 not scan.get("subpool_directory")
-                or (parent_direction is not None
-                    and scan.get("direction", parent_direction) == parent_direction)
+                or (
+                    parent_direction is not None
+                    and scan.get("direction", parent_direction) == parent_direction
+                    and (direction_since is None
+                         or instant(scan["observed_at"]) >= direction_since)
+                )
             ) and named_market_target_matches(
                 scan.get("market", parent.get("market")), scan["row_date"],
                 days_by_family, effective_withdrawn,
@@ -2978,6 +3045,7 @@ def project_visual_classes(
             result.update(project_subpool_coverage(
                 scan, candidates, parent, subpool_scans,
                 manifest_current=scan in matching, floor_valid=floor_valid,
+                min_observed_at=direction_since,
             ))
         elif scan["complete"]:
             series = scan_option_series_identities(scan)
@@ -3272,9 +3340,10 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         return "pending_candidates"
     today = updated.date() == observed.date()
     roster = scope.get("complete_roster", {})
-    changed, lagging_changed = [], []
+    changed = set(scope.get("reopened_direction_classes", ()))
+    lagging_changed = []
     if roster.get("page_timestamp") == current:
-        changed = roster.get("changed_classes", roster.get("added_classes", []))
+        changed.update(roster.get("changed_classes", roster.get("added_classes", [])))
         lagging_changed = roster.get("changed_lagging_classes", [])
     prior_versions = (
         state.get("prior_classes", {}) | scope.get("prior_roster_versions", {})
