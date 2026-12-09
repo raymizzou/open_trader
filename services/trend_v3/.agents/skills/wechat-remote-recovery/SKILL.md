@@ -142,12 +142,17 @@ If a QR scan is required and the operator only has a single phone with no second
 3. **If any QR was captured/delivered (L2)**, verify cleanup explicitly before reporting QR cleanup complete or handing off to `trend-animals-visual` / `hourly_visual.py recover` (never infer QR cleanup from `daily_wechat_probe.py` alone, which checks process and window visibility only):
 
    - Confirm **no** `deliver_qr.py` attempt reported `"local_cleanup_ok": false` and the successful delivery returned `"local_cleanup_ok": true` (note: input/config validation errors omit `local_cleanup_ok` when cleanup succeeded and emit `"local_cleanup_ok": false` only when cleanup failed; if the iCloud fallback was used, also confirm `deliver_qr.py cleanup` succeeded).
-   - Confirm each applicable recorded `output_path` variable is populated and absent on disk (both `"$qr_path"` from Feishu delivery and `"$fresh_qr_path"` if recaptured for the iCloud fallback):
+   - Confirm each applicable recorded `output_path` variable is populated and absent on disk:
+     - Primary Feishu delivery only:
 
-     ```sh
-     [ -n "$qr_path" ] && test ! -e "$qr_path"
-     # If recaptured for the iCloud fallback, also verify:
-     [ -n "$fresh_qr_path" ] && test ! -e "$fresh_qr_path"
-     ```
+       ```sh
+       [ -n "$qr_path" ] && test ! -e "$qr_path"
+       ```
+
+     - If recaptured for the iCloud fallback (single fail-fast chain so an uncleaned primary file cannot be masked):
+
+       ```sh
+       [ -n "$qr_path" ] && test ! -e "$qr_path" && [ -n "$fresh_qr_path" ] && test ! -e "$fresh_qr_path"
+       ```
 
    - If `"local_cleanup_ok"` is `false` (for example when `deliver_qr.py` preserved a path whose inode/identity changed) or any captured `output_path` still exists on disk, do **not** run unconditional deletion on that path; surface `cleanup_error` to the operator and leave QR cleanup reported as unresolved.

@@ -872,13 +872,25 @@ func runSelfTest() throws {
         "openFallback must cap launch+wait to absolute deadline 1004.0 (got deadline=\(capturedDeadline), t=\(fakeTime))"
     )
 
-    // 5. pumpRunLoop returns immediately on non-positive durations without error.
+    // 5. pumpRunLoop returns immediately on non-positive durations and actually
+    //    pumps RunLoop.current callbacks on a positive polling duration (0 UI events).
     let pumpStart = ProcessInfo.processInfo.systemUptime
     pumpRunLoop(for: 0.0)
     pumpRunLoop(for: -1.0)
     try expect(
         ProcessInfo.processInfo.systemUptime - pumpStart < 0.5,
         "non-positive pumpRunLoop duration must return promptly"
+    )
+    var runLoopCallbackFired = false
+    let testTimer = Timer(timeInterval: 0.01, repeats: false) { _ in
+        runLoopCallbackFired = true
+    }
+    RunLoop.current.add(testTimer, forMode: .default)
+    pumpRunLoop(for: 0.05)
+    testTimer.invalidate()
+    try expect(
+        runLoopCallbackFired,
+        "positive-duration pumpRunLoop must service queued RunLoop callbacks"
     )
 
     let output: [String: Any] = [

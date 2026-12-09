@@ -8,6 +8,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -416,6 +417,33 @@ def _is_login_window(window: dict, pids: set[int] | None) -> bool:
     return width < MIN_MAIN_WIDTH or height < MIN_MAIN_HEIGHT
 
 
+def _positive_window_size(window: dict) -> tuple[float, float] | None:
+    bounds = window.get("bounds")
+    src = bounds if isinstance(bounds, dict) else window
+    raw_w = src.get("width", src.get("Width"))
+    raw_h = src.get("height", src.get("Height"))
+    if (
+        raw_w is None
+        or raw_h is None
+        or isinstance(raw_w, bool)
+        or isinstance(raw_h, bool)
+    ):
+        return None
+    try:
+        width = float(raw_w)
+        height = float(raw_h)
+    except (TypeError, ValueError):
+        return None
+    if not (
+        math.isfinite(width)
+        and math.isfinite(height)
+        and width > 0.0
+        and height > 0.0
+    ):
+        return None
+    return width, height
+
+
 def _is_named_wechat_dialog(
     window: dict,
     pids: set[int] | None,
@@ -441,9 +469,12 @@ def _is_named_wechat_dialog(
         and name != "趋势动物Pro"
     ):
         return False
-    width, height = _window_size(window)
     if allow_small_layer0 and layer == 0:
         return True
+    size = _positive_window_size(window)
+    if size is None:
+        return layer == 0
+    width, height = size
     return width >= 100 and height >= 80
 
 
@@ -1393,8 +1424,13 @@ def capture_qr(
                                                                 "refresh_baseline_"
                                                                 "qr_not_found"
                                                             )
-                                                        elif _is_routine_relogin_popup(
-                                                            ocr_lines
+                                                        elif (
+                                                            not refresh
+                                                            and (
+                                                                _is_routine_relogin_popup(
+                                                                    ocr_lines
+                                                                )
+                                                            )
                                                         ):
                                                             current_routine_login = (
                                                                 True

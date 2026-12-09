@@ -151,7 +151,11 @@ def test_skill_document_contract() -> None:
     assert "rm -f" not in handoff_section
     assert "<captured_output_path>" not in handoff_section
     assert '[ -n "$qr_path" ] && test ! -e "$qr_path"' in handoff_section
-    assert '[ -n "$fresh_qr_path" ] && test ! -e "$fresh_qr_path"' in handoff_section
+    assert (
+        '[ -n "$qr_path" ] && test ! -e "$qr_path"'
+        ' && [ -n "$fresh_qr_path" ] && test ! -e "$fresh_qr_path"'
+        in handoff_section
+    )
     assert "L1" in handoff_section
     assert "$fresh_qr_path" in handoff_section
 
@@ -3622,6 +3626,132 @@ def test_capture_qr_ignores_small_system_overlay_and_recovers_routine_relogin_po
     assert res_real_sec.reason == "security_challenge_detected"
     assert res_real_sec.restarts == 0
 
+    # (g) Named layer-0 foreground dialog with missing/unreadable/zero bounds
+    #     must FAIL CLOSED as security_challenge in both capture_qr and
+    #     wait_for_login (never exempted as a tiny overlay).
+    main_win = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "微信",
+        "window_number": 4544,
+        "is_onscreen": True,
+        "width": 900,
+        "height": 680,
+    }
+    for bad_dialog in (
+        {
+            "layer": 0,
+            "owner": "WeChat",
+            "pid": 101,
+            "name": "Window",
+            "window_number": 4602,
+            "is_onscreen": True,
+        },
+        {
+            "layer": 0,
+            "owner": "WeChat",
+            "pid": 101,
+            "name": "Window",
+            "window_number": 4603,
+            "is_onscreen": True,
+            "width": 0,
+            "height": 0,
+        },
+        {
+            "layer": 0,
+            "owner": "WeChat",
+            "pid": 101,
+            "name": "Window",
+            "window_number": 4604,
+            "is_onscreen": True,
+            "width": "bad",
+            "height": None,
+        },
+    ):
+        out_bad = tmp_path / f"bad-bounds-{bad_dialog['window_number']}.png"
+        res_bad_cap = capture_wechat_qr.capture_qr(
+            output_path=out_bad,
+            max_restarts=2,
+            login_window_timeout=1.0,
+            ps_runner=ps_running,
+            screen_capture_preflight=lambda: True,
+            window_list_provider=lambda d=bad_dialog: [d, login_win],
+            capture_runner=lambda *_a: pytest.fail("must stop on unknown-size dialog"),
+            qr_decoder=lambda _p: pytest.fail("must stop before decode"),
+            restart_runner=lambda _pids: pytest.fail("must not restart"),
+            monotonic=fake_monotonic,
+            sleep=fake_sleep,
+        )
+        assert res_bad_cap.status == "security_challenge"
+        assert res_bad_cap.reason == "verification_dialog_ahead_of_login"
+        assert res_bad_cap.restarts == 0
+
+        res_bad_wait = capture_wechat_qr.wait_for_login(
+            timeout=1.0,
+            poll_interval=0.5,
+            ps_runner=ps_running,
+            screen_capture_preflight=lambda: True,
+            window_list_provider=lambda d=bad_dialog: [d, main_win],
+            monotonic=fake_monotonic,
+            sleep=fake_sleep,
+        )
+        assert res_bad_wait.status == "security_challenge"
+        assert res_bad_wait.window_id == bad_dialog["window_number"]
+
+    # (h) Cold-start --refresh seeing a transient routine popup at 0s then a QR
+    #     at 0.5s must capture the cold-start QR directly with 0 restarts (no
+    #     immediate fast-restart in refresh mode).
+    clock[0] = 0.0
+    cold_ps_calls = [0]
+
+    def ps_cold_popup(argv, **_kwargs):
+        cold_ps_calls[0] += 1
+        rows = (
+            ""
+            if cold_ps_calls[0] == 1
+            else f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n"
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout=rows.encode())
+
+    cold_caps = [0]
+    out_cold_popup = tmp_path / "cold-refresh-popup-then-qr.png"
+
+    def cap_cold_popup(_wid: int, p: Path) -> None:
+        cold_caps[0] += 1
+        p.write_bytes(fresh_bytes)
+
+    res_cold_popup = capture_wechat_qr.capture_qr(
+        output_path=out_cold_popup,
+        max_restarts=2,
+        refresh=True,
+        login_window_timeout=2.0,
+        poll_interval=0.5,
+        ps_runner=ps_cold_popup,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [popup_sheet, login_win],
+        capture_runner=cap_cold_popup,
+        qr_decoder=lambda _p: (
+            []
+            if cold_caps[0] == 1
+            else ["http://weixin.qq.com/x/ColdRefreshQrAfterPopup"]
+        ),
+        screen_text_reader=lambda _p: (
+            ["提示", "为了你的账号安全，请重新登录。", "我知道了"]
+            if cold_caps[0] == 1
+            else ["扫码登录", "仅传输文件"]
+        ),
+        restart_runner=lambda _pids: pytest.fail(
+            "cold-start refresh must not fast-restart before deadline"
+        ),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_cold_popup.status == "qr_ready"
+    assert res_cold_popup.restarts == 0
+    assert cold_caps[0] == 2
+    assert out_cold_popup.read_bytes() == fresh_bytes
+
 
 def test_capture_qr_detects_quick_relogin_without_restart(
     tmp_path: Path,
@@ -4961,6 +5091,8 @@ def test_open_trend_pro_swift_self_test_and_static_audit() -> None:
     assert "openOfficialWeChatBundle" in source
     assert "pumpRunLoop" in source
     assert "RunLoop.current.run" in source
+    assert "sleepStep: { step in pumpRunLoop(for: step) }" in source
+    assert "pumpRunLoop(for: step)" in source
     assert "deadlineUptime" in source
     assert "systemUptime" in source
     assert '"/usr/bin/open"' in source
