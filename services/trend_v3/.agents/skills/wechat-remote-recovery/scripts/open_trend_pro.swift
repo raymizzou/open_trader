@@ -363,7 +363,21 @@ func liveWeChatWindows() -> [WindowCandidate] {
     return out
 }
 
+func pumpRunLoop(for duration: TimeInterval) {
+    let clamped = max(0.0, duration)
+    guard clamped > 0.0 else {
+        return
+    }
+    let target = ProcessInfo.processInfo.systemUptime + clamped
+    _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: clamped))
+    let leftover = target - ProcessInfo.processInfo.systemUptime
+    if leftover > 0.0 {
+        usleep(useconds_t(max(1.0, leftover * 1_000_000.0)))
+    }
+}
+
 func isOfficialWeChatFrontmost() -> Bool {
+    _ = RunLoop.current.run(mode: .default, before: Date())
     guard let front = NSWorkspace.shared.frontmostApplication,
           front.bundleIdentifier == officialBundleID,
           let exe = front.executableURL?.path else {
@@ -392,7 +406,7 @@ func openOfficialWeChatBundle(deadlineUptime: TimeInterval) {
             break
         }
         let step = min(0.05, remaining)
-        usleep(useconds_t(max(1.0, step * 1_000_000.0)))
+        pumpRunLoop(for: step)
     }
     if proc.isRunning {
         proc.terminate()
@@ -456,7 +470,7 @@ func activateOfficialWeChat(timeoutSeconds: Double = 4.0) -> Bool {
             openOfficialWeChatBundle(deadlineUptime: deadlineUptime)
         },
         now: { ProcessInfo.processInfo.systemUptime },
-        sleepStep: { step in usleep(useconds_t(max(1.0, step * 1_000_000.0))) },
+        sleepStep: { step in pumpRunLoop(for: step) },
         timeoutSeconds: timeoutSeconds
     )
 }
@@ -856,6 +870,15 @@ func runSelfTest() throws {
     try expect(
         !lateResult && actCalls == 1 && openCalls == 1 && abs(capturedDeadline - 1004.0) < 1e-6 && fakeTime <= 1004.0001,
         "openFallback must cap launch+wait to absolute deadline 1004.0 (got deadline=\(capturedDeadline), t=\(fakeTime))"
+    )
+
+    // 5. pumpRunLoop returns immediately on non-positive durations without error.
+    let pumpStart = ProcessInfo.processInfo.systemUptime
+    pumpRunLoop(for: 0.0)
+    pumpRunLoop(for: -1.0)
+    try expect(
+        ProcessInfo.processInfo.systemUptime - pumpStart < 0.5,
+        "non-positive pumpRunLoop duration must return promptly"
     )
 
     let output: [String: Any] = [

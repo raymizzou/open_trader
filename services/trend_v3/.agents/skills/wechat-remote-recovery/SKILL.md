@@ -43,7 +43,7 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
 
 ### L2: Routine Re-Login or QR Required (Second Screen Available)
 
-**Live finding**: Clicking 「我知道了 → 进入微信」 on WeChat 4.x's routine popup (`为了你的账号安全，请重新登录。`) frequently stalls the QR screen on an infinite blurred spinner for more than 40 seconds, and WeChat 4.x ignores plain `SIGTERM` in that state. A bounded graceful restart (`NSRunningApplication.terminate()` for `com.tencent.xinWeChat`, escalating through `SIGTERM` and `forceTerminate()` only if needed, followed by `open -a /Applications/WeChat.app`, default `max_restarts=2`) produces a crisp, scannable QR code in 4–5 seconds.
+**Live finding**: Forced desktop logout pops up WeChat 4.x's routine sheet (`为了你的账号安全，请重新登录。` + `我知道了`) over the login window, and clicking 「我知道了 → 进入微信」 frequently stalls the QR screen on an infinite blurred spinner for more than 40 seconds while WeChat 4.x ignores plain `SIGTERM`. Also, macOS Screen Sharing / Screen Recording may attach a tiny `< 100×80` `"Window"` indicator pill at `layer=0` over the login window. `capture_wechat_qr.py capture --max-restarts 2` ignores tiny non-security overlay pills (`< 100×80`), recognizes the routine forced-logout popup and blurred spinner click-free, and performs bounded graceful AppKit restarts (`NSRunningApplication.terminate()` for `com.tencent.xinWeChat`, escalating through `SIGTERM` and `forceTerminate()` only if needed, followed by `open -a /Applications/WeChat.app`) to produce a crisp, scannable QR code in seconds.
 
 **Verified platform constraint**: WeChat mobile blocks album and long-press QR recognition for desktop logins (`无法识别 · 可直接使用微信的扫一扫摄像头进行扫码`). The operator must display the delivered QR image on a second screen (such as a laptop or tablet) and scan it with the phone camera. As an alternative when a second screen is available, the operator can also connect via macOS Screen Sharing / remote desktop.
 
@@ -141,11 +141,13 @@ If a QR scan is required and the operator only has a single phone with no second
 
 3. **If any QR was captured/delivered (L2)**, verify cleanup explicitly before reporting QR cleanup complete or handing off to `trend-animals-visual` / `hourly_visual.py recover` (never infer QR cleanup from `daily_wechat_probe.py` alone, which checks process and window visibility only):
 
-   - Confirm `deliver_qr.py` reported `"local_cleanup_ok": true` for every delivery attempt (and if the iCloud fallback was used, confirm `deliver_qr.py cleanup` succeeded).
-   - Confirm the exact `output_path` from **every** capture created during the recovery is absent on disk (for example both `"$qr_path"` from Feishu delivery and `"$fresh_qr_path"` if recaptured for the iCloud fallback):
+   - Confirm **no** `deliver_qr.py` attempt reported `"local_cleanup_ok": false` and the successful delivery returned `"local_cleanup_ok": true` (note: input/config validation errors omit `local_cleanup_ok` when cleanup succeeded and emit `"local_cleanup_ok": false` only when cleanup failed; if the iCloud fallback was used, also confirm `deliver_qr.py cleanup` succeeded).
+   - Confirm each applicable recorded `output_path` variable is populated and absent on disk (both `"$qr_path"` from Feishu delivery and `"$fresh_qr_path"` if recaptured for the iCloud fallback):
 
      ```sh
-     test ! -e "<captured_output_path>"
+     [ -n "$qr_path" ] && test ! -e "$qr_path"
+     # If recaptured for the iCloud fallback, also verify:
+     [ -n "$fresh_qr_path" ] && test ! -e "$fresh_qr_path"
      ```
 
    - If `"local_cleanup_ok"` is `false` (for example when `deliver_qr.py` preserved a path whose inode/identity changed) or any captured `output_path` still exists on disk, do **not** run unconditional deletion on that path; surface `cleanup_error` to the operator and leave QR cleanup reported as unresolved.

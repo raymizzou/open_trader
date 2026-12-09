@@ -416,7 +416,12 @@ def _is_login_window(window: dict, pids: set[int] | None) -> bool:
     return width < MIN_MAIN_WIDTH or height < MIN_MAIN_HEIGHT
 
 
-def _is_named_wechat_dialog(window: dict, pids: set[int] | None) -> bool:
+def _is_named_wechat_dialog(
+    window: dict,
+    pids: set[int] | None,
+    *,
+    allow_small_layer0: bool = False,
+) -> bool:
     layer = window.get("layer")
     if type(layer) is not int or layer < 0:
         return False
@@ -437,7 +442,9 @@ def _is_named_wechat_dialog(window: dict, pids: set[int] | None) -> bool:
     ):
         return False
     width, height = _window_size(window)
-    return layer == 0 or (width >= 100 and height >= 80)
+    if allow_small_layer0 and layer == 0:
+        return True
+    return width >= 100 and height >= 80
 
 
 def _is_explicit_security_dialog_title(name: str) -> bool:
@@ -449,14 +456,16 @@ def _is_explicit_security_dialog_title(name: str) -> bool:
 def _classify_frontmost_wechat_window(
     windows: list[dict], pids: set[int] | None
 ) -> tuple[str, dict | None]:
-    # Pass 1: explicit security challenge dialog anywhere on screen takes priority.
+    # Pass 1: explicit security challenge dialog anywhere on screen takes priority,
+    # including small layer-0 windows with an explicit challenge title.
     for win in windows:
-        if _is_named_wechat_dialog(win, pids) and _is_explicit_security_dialog_title(
-            str(win.get("name", ""))
-        ):
+        if _is_named_wechat_dialog(
+            win, pids, allow_small_layer0=True
+        ) and _is_explicit_security_dialog_title(str(win.get("name", ""))):
             return "security_challenge", win
-    # Pass 2: front-to-back z-order; unknown dialogs ahead block, behind are
-    # bypassed so remaining windows are still scanned for an active main window.
+    # Pass 2: front-to-back z-order; unknown dialogs (>=100x80 on any layer,
+    # ignoring tiny macOS overlay pills like 66x20 "Window") ahead block, while
+    # behind are bypassed so remaining windows are still scanned for main.
     first_login: dict | None = None
     for win in windows:
         if _is_named_wechat_dialog(win, pids):
@@ -657,6 +666,13 @@ def _has_security_challenge(lines: list[str]) -> bool:
 def _has_routine_login_text(lines: list[str]) -> bool:
     folded = "\n".join(lines).casefold()
     return any(marker.casefold() in folded for marker in ROUTINE_LOGIN_MARKERS)
+
+
+def _is_routine_relogin_popup(lines: list[str]) -> bool:
+    folded = "\n".join(lines).casefold()
+    return ("为了你的账号安全" in folded or "请重新登录" in folded) and (
+        "我知道了" in folded or bool(re.search(r"\bgot it\b", folded))
+    )
 
 
 def _is_quick_relogin_screen(lines: list[str]) -> bool:
@@ -1123,7 +1139,7 @@ def capture_qr(
                             wid = int(classified_win["window_number"])
                             promote_path: Path | None = None
                             ready_qr_host: str | None = None
-                            refresh_triggered = False
+                            fast_restart = False
                             try:
                                 try:
                                     with _stage_capture_path(
@@ -1289,6 +1305,11 @@ def capture_qr(
                                                         for p in valid
                                                     )
                                                     if valid and is_quick_relogin:
+                                                        if refresh_pending:
+                                                            stale_qr_fingerprints.update(
+                                                                _qr_fingerprint(p)
+                                                                for p in valid
+                                                            )
                                                         current_routine_login = False
                                                         last_login_wid = None
                                                         last_non_ready_status = (
@@ -1312,7 +1333,7 @@ def capture_qr(
                                                             "qr_refresh_required"
                                                         )
                                                         refresh_pending = False
-                                                        refresh_triggered = True
+                                                        fast_restart = True
                                                     elif (
                                                         not refresh_pending
                                                         and valid
@@ -1372,6 +1393,22 @@ def capture_qr(
                                                                 "refresh_baseline_"
                                                                 "qr_not_found"
                                                             )
+                                                        elif _is_routine_relogin_popup(
+                                                            ocr_lines
+                                                        ):
+                                                            current_routine_login = (
+                                                                True
+                                                            )
+                                                            last_login_wid = wid
+                                                            last_non_ready_status = (
+                                                                "qr_not_ready"
+                                                            )
+                                                            last_non_ready_reason = (
+                                                                "routine_relogin_"
+                                                                "popup_detected"
+                                                            )
+                                                            if restarts < restart_limit:
+                                                                fast_restart = True
                                                         else:
                                                             current_routine_login = (
                                                                 True
@@ -1449,7 +1486,7 @@ def capture_qr(
                                     _remove_promote_file(
                                         promote_path, unwinding=True
                                     )
-                            if refresh_triggered:
+                            if fast_restart:
                                 break
                 now = clock()
                 if now >= deadline:
