@@ -40,7 +40,13 @@ from .paper_authority import (
 )
 from .paper_binance import BinanceDemoBroker, binance_route, validate_futures_demo_url
 from .paper_broker import CompositePaperBroker, futu_route
-from .paper_entry import CRYPTO_DISPATCH_SLACK, LATE_DISPATCH_SLACK, PaperEntry, encode
+from .paper_entry import (
+    CRYPTO_DISPATCH_SLACK,
+    LATE_DISPATCH_SLACK,
+    PaperEntry,
+    encode,
+    late_deadline,
+)
 from .paper_evidence import TAIPEI, instant, quantity_decimal
 from .paper_exit import danger_authorization, matches_frozen_exit, retained_exits
 from .paper_facts import late_execution_terms, produce, retained_bridge
@@ -936,19 +942,29 @@ def run_action(args, service, plan, replies, record, refresh=lambda: None):
 
 def submit_late(service, plan, reply, decision, *, opening=None):
     items = decision.get("late_items", ())
-    crypto_items = {
-        line["item"] for line in plan["lines"] if line.get("product") == "crypto"
-    }
+    by_item = {line["item"]: line for line in plan["lines"]}
     outcomes = []
     deferred = []
     for item in items:
         now = utc_now()
-        slack = CRYPTO_DISPATCH_SLACK if item in crypto_items else LATE_DISPATCH_SLACK
-        if opening is not None and opening - now <= slack:
-            deferred.append(item)
-            continue
+        line = by_item.get(item)
+        deadline_cap = None
+        if opening is not None:
+            remaining = opening - now
+            if remaining <= LATE_DISPATCH_SLACK:
+                deferred.append(item)
+                continue
+            if line and line.get("product") == "crypto":
+                item_deadline = late_deadline(line, instant(reply["at"]))
+                if remaining <= CRYPTO_DISPATCH_SLACK and opening < item_deadline:
+                    deferred.append(item)
+                    continue
+                deadline_cap = opening - LATE_DISPATCH_SLACK
         outcomes.extend(
-            service.submit(plan["id"], now=now, item=item, late_reply=reply)
+            service.submit(
+                plan["id"], now=now, item=item, late_reply=reply,
+                deadline_cap=deadline_cap,
+            )
         )
     if len(deferred) < len(items):
         emit(public_results(plan["id"], outcomes))
@@ -996,10 +1012,17 @@ def wait_for_open(
     seen = set()
     queued_late = [initial_late] if initial_late else []
 
-    def dispatch_late(opening=None):
+    def dispatch_late():
+        if not queued_late:
+            return
+        approved_openings = service.approved_openings(plan_id)
+        now = utc_now()
+        next_opening = next(
+            (opening for opening in approved_openings if opening > now), None
+        )
         deferred = []
         for reply, decision in queued_late:
-            items = submit_late(service, plan, reply, decision, opening=opening)
+            items = submit_late(service, plan, reply, decision, opening=next_opening)
             if items:
                 deferred.append((reply, decision | {"late_items": items}))
         queued_late[:] = deferred
@@ -1033,7 +1056,7 @@ def wait_for_open(
                 observe_replies()
                 # Prioritize the scheduled group when its dispatch window is
                 # imminent. Recheck the fresh reply's deadline after the group.
-                dispatch_late(opening)
+                dispatch_late()
                 observer.poll()
                 remaining = (opening - utc_now()).total_seconds()
                 if remaining > 0:

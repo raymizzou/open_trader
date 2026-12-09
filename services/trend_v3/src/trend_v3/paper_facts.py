@@ -40,7 +40,7 @@ from .paper_evidence import (
     target,
     text,
 )
-from .paper_futu import BrokerUnavailable, integer
+from .paper_futu import BrokerUnavailable, MissedOpening, integer
 from .paper_report import normalize_field_sources
 
 # Futu reports the session date and day type. Regular exchange hours apply
@@ -495,6 +495,8 @@ def _late_crypto_terms(broker, line, now):
         account = broker.planning_account("CRYPTO", "crypto", "USDT", line["code"], "1")
         if account != line.get("account"):
             return None, "simulate_account_unavailable"
+    except MissedOpening:
+        raise
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         return None, "execution_conditions_unverified"
     return (

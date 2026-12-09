@@ -428,7 +428,9 @@ def test_crypto_leverage_preparation_rechecks_deadline_before_writing(
         assert store.execute("SELECT 1 FROM attempts").fetchall() == []
 
 
-@pytest.mark.parametrize("failure", ["changed-step", "order-timeout"])
+@pytest.mark.parametrize(
+    "failure", ["changed-step", "halt", "hedge-mode", "order-timeout"]
+)
 def test_crypto_order_admission_distinguishes_step_change_from_post_timeout(
     tmp_path, monkeypatch, capsys, failure
 ):
@@ -439,15 +441,23 @@ def test_crypto_order_admission_distinguishes_step_change_from_post_timeout(
     prepare_path = ("POST", "/fapi/v1/leverage")
     prepare = http.responses[prepare_path]
 
-    def prepare_before_step_change(params):
+    def prepare_before_rule_change(params):
         result = prepare(params)
-        http.responses["GET", "/fapi/v1/exchangeInfo"] = {
-            "symbols": [market_rules("BTC", "0.0002", "0.0002", "50")],
-        }
+        if failure == "hedge-mode":
+            http.responses["GET", "/fapi/v1/positionSide/dual"] = {
+                "dualSidePosition": True,
+            }
+        else:
+            rules = (
+                market_rules("BTC", "0.0002", "0.0002", "50")
+                if failure == "changed-step"
+                else market_rules("BTC", "0.0001", "0.0001", "50") | {"status": "BREAK"}
+            )
+            http.responses["GET", "/fapi/v1/exchangeInfo"] = {"symbols": [rules]}
         return result
 
-    if failure == "changed-step":
-        http.responses[prepare_path] = prepare_before_step_change
+    if failure != "order-timeout":
+        http.responses[prepare_path] = prepare_before_rule_change
     http.responses["POST", "/fapi/v1/order"] = TimeoutError()
     tab_record(tmp_path, "user", "确认全部", clock.at)
     assert tab_command("approve", plan["id"]) == 0
@@ -457,11 +467,13 @@ def test_crypto_order_admission_distinguishes_step_change_from_post_timeout(
         attempts = store.execute(
             "SELECT state, reason, reconciled FROM attempts"
         ).fetchall()
-    if failure == "changed-step":
-        assert (outcome["state"], outcome["reason"]) == (
-            "skipped",
-            "approved_size_unavailable",
-        )
+    if failure != "order-timeout":
+        reason = {
+            "changed-step": "approved_size_unavailable",
+            "halt": "market_not_open",
+            "hedge-mode": "execution_conditions_unverified",
+        }[failure]
+        assert (outcome["state"], outcome["reason"]) == ("skipped", reason)
         assert writes == ["/fapi/v1/leverage"]
         assert attempts == []
     else:
@@ -661,7 +673,15 @@ def test_crypto_late_recheck_blocks_budget_funds_step_or_halt_before_writes(
 
 
 @pytest.mark.parametrize(
-    "case", ["below-minimum", "mark-race", "valid", "order-timeout", "price-rise"]
+    "case",
+    [
+        "below-minimum",
+        "mark-race",
+        "valid",
+        "order-timeout",
+        "price-rise",
+        "budget-drop",
+    ],
 )
 def test_partial_fill_retry_preflights_remaining_quantity_and_separates_preflight_from_unknown(  # noqa: E501
     tmp_path, monkeypatch, capsys, case
@@ -673,7 +693,8 @@ def test_partial_fill_retry_preflights_remaining_quantity_and_separates_prefligh
         else ("0.0010", "0.0012", "90")
     )
     known = {}
-    retry_price = "100000" if case == "price-rise" else "90000"
+    retry_price = {"price-rise": "100000", "budget-drop": "88000"}.get(case, "90000")
+    retry_cost = {"price-rise": "120", "budget-drop": "105.60"}.get(case, "108")
 
     def order(params):
         token = params["newClientOrderId"]
@@ -698,7 +719,7 @@ def test_partial_fill_retry_preflights_remaining_quantity_and_separates_prefligh
                 clientOrderId=token,
                 origQty="0.0012",
                 executedQty="0.0012",
-                cumQuote="120" if case == "price-rise" else "108",
+                cumQuote=retry_cost,
                 avgPrice=retry_price,
             )
             if case == "order-timeout":
@@ -727,7 +748,9 @@ def test_partial_fill_retry_preflights_remaining_quantity_and_separates_prefligh
     assert reconciled["retry_reply"] == retry_message
     clock.at += timedelta(seconds=1)
     tab_record(tmp_path, "user", retry_message, clock.at)
-    if case == "price-rise":
+    if case == "budget-drop":
+        http.responses["GET", "/fapi/v2/account"]["assets"][0]["marginBalance"] = "9700"
+    if case in {"price-rise", "budget-drop"}:
         http.responses["GET", "/fapi/v1/ticker/price"] = {
             "symbol": "BTCUSDT",
             "price": retry_price,
@@ -746,7 +769,7 @@ def test_partial_fill_retry_preflights_remaining_quantity_and_separates_prefligh
     first_retry_call = len(http.calls)
     assert tab_command("submit", plan["id"], "--retry-item", line["item"]) == 0
     [retry] = tab_results(capsys)
-    if case == "price-rise":
+    if case in {"price-rise", "budget-drop"}:
         assert (retry["state"], retry["reason"]) == (
             "skipped",
             "approved_size_exceeds_entry_budget",
@@ -796,7 +819,7 @@ def test_partial_fill_retry_preflights_remaining_quantity_and_separates_prefligh
         first, *rest = attempts
         assert tuple(first)[:3] == (1, original_token, "cancelled")
         assert Decimal(first["filled"]) == Decimal(partial)
-        if case in {"below-minimum", "mark-race", "price-rise"}:
+        if case in {"below-minimum", "mark-race", "price-rise", "budget-drop"}:
             assert rest == []
         else:
             [second] = rest
@@ -923,9 +946,13 @@ def test_mixed_plan_dispatches_crypto_immediately_without_waiting_for_us_open_an
     )
 
 
-@pytest.mark.parametrize("lead_seconds", [40, 180], ids=["imminent", "later"])
+@pytest.mark.parametrize(
+    ("lead_seconds", "http_latency"),
+    [(40, 3), (180, 3), (121, 7)],
+    ids=["imminent", "later", "slow-before-cap"],
+)
 def test_slow_crypto_dispatch_preserves_the_scheduled_stock_open(
-    tmp_path, monkeypatch, capsys, lead_seconds
+    tmp_path, monkeypatch, capsys, lead_seconds, http_latency
 ):
     opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
     start = opens - timedelta(seconds=lead_seconds + 2)
@@ -947,7 +974,7 @@ def test_slow_crypto_dispatch_preserves_the_scheduled_stock_open(
 
     def slow_request(*args, **kwargs):
         if get_ident() == placement_thread:
-            clock.at += timedelta(seconds=3)
+            clock.at += timedelta(seconds=http_latency)
         return request(*args, **kwargs)
 
     http.request = slow_request
@@ -967,6 +994,15 @@ def test_slow_crypto_dispatch_preserves_the_scheduled_stock_open(
         row["code"] == "US.ABC" and row["reason"] == "missed_open" for row in outcomes
     )
     assert writes["US.ABC"] == opens
+    if lead_seconds == 121:
+        assert writes == {"US.ABC": opens}
+        assert binance_writes(http) == []
+        assert any(
+            (row["code"], row["state"], row["reason"])
+            == ("CC.BTCUSDT", "skipped", "late_dispatch_deadline")
+            for row in outcomes
+        )
+        return
     crypto_at = writes["CC.BTCUSDT"]
     assert any(
         row["code"] == "CC.BTCUSDT" and row["state"] == "filled" for row in outcomes
@@ -975,6 +1011,46 @@ def test_slow_crypto_dispatch_preserves_the_scheduled_stock_open(
         assert opens < crypto_at < reply_at + timedelta(seconds=120)
     else:
         assert reply_at < crypto_at < opens
+
+
+def test_unapproved_stock_opening_does_not_delay_crypto(tmp_path, monkeypatch, capsys):
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    start = opens - timedelta(seconds=132)
+    http = demo_execution_http()
+    fill_orders(http, {"BTCUSDT": (62001, "0.0022", "198")})
+    sdk = PlanningOpenD()
+    plan, _, clock = configure_tab(
+        tmp_path,
+        crypto_bridge(tmp_path, stock=True, cutoff=start),
+        http,
+        monkeypatch,
+        capsys,
+        sdk=sdk,
+        now=start,
+    )
+    btc_number = next(
+        number
+        for number, line in enumerate(plan["lines"], start=1)
+        if line["code"] == "CC.BTCUSDT"
+    )
+    writes = []
+    submit = http.responses["POST", "/fapi/v1/order"]
+
+    def timed_crypto_order(params):
+        writes.append(clock.at)
+        return submit(params)
+
+    http.responses["POST", "/fapi/v1/order"] = timed_crypto_order
+    tab_record(tmp_path, "user", f"只确认第{btc_number}项", clock.at)
+    clock.at += timedelta(seconds=30)
+    advance_to_us_open(monkeypatch, clock)
+    assert tab_command("cycle", plan["id"]) == 0
+    assert writes == [opens - timedelta(seconds=100)]
+    assert sdk.writes == []
+    assert any(
+        row["code"] == "CC.BTCUSDT" and row["state"] == "filled"
+        for row in tab_results(capsys)
+    )
 
 
 @pytest.mark.parametrize("btc_entry", ["90000.15454545", "80000"])

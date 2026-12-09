@@ -10,6 +10,8 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -223,6 +225,16 @@ def _trading_perpetual(row):
 
 def _parse_rules(exchange_info, symbol):
     row = _symbol_row(exchange_info, symbol)
+    if (
+        row is not None
+        and (row.get("contractType"), row.get("marginAsset"), row.get("quoteAsset"))
+        == ("PERPETUAL", "USDT", "USDT")
+        and isinstance(row.get("status"), str)
+        and row["status"] != "TRADING"
+    ):
+        raise OrderPreflightRejected(
+            "Binance Demo symbol is not trading", reason="market_not_open"
+        )
     if not _trading_perpetual(row):
         raise BrokerUnavailable("Binance Demo symbol is not a trading USDT perpetual")
     # The probe parser floors missing minimums to zero. Check supplied filters
@@ -443,6 +455,7 @@ class BinanceDemoBroker:
 
         self._closed = False
         self.clock = clock
+        self._active_deadline = ContextVar("binance_request_deadline", default=None)
         self._transport = _FuturesDemoTransport(
             timeout=self._timeout, proxy_url=self._proxy_url, transport=transport
         )
@@ -490,9 +503,23 @@ class BinanceDemoBroker:
             clock_ms=clock_ms,
         )
 
+    @contextmanager
+    def request_deadline(self, deadline):
+        current = self._active_deadline.get()
+        if current is not None:
+            deadline = min(current, deadline)
+        token = self._active_deadline.set(deadline)
+        try:
+            yield
+        finally:
+            self._active_deadline.reset(token)
+
     def _request(self, method, path, params=None, *, signed=True, order_lookup=False):
         if self._closed:
             raise BrokerUnavailable("Binance Demo broker is closed")
+        deadline = self._active_deadline.get()
+        if deadline is not None and (method, path) != ("POST", "/fapi/v1/order"):
+            self._admission_time(deadline)
         request = self._client.signed_request if signed else self._client.public_request
         try:
             data, _ = request(method, self.base_url, path, params)
@@ -626,6 +653,11 @@ class BinanceDemoBroker:
 
     def _one_way(self):
         mode = self._request("GET", "/fapi/v1/positionSide/dual")
+        if isinstance(mode, dict) and mode.get("dualSidePosition") is True:
+            raise OrderPreflightRejected(
+                "Binance Demo account must be in one-way mode",
+                reason="execution_conditions_unverified",
+            )
         if not isinstance(mode, dict) or mode.get("dualSidePosition") is not False:
             raise BrokerUnavailable("Binance Demo one-way mode is unverified")
 
@@ -839,6 +871,11 @@ class BinanceDemoBroker:
         )
 
     def _admission_time(self, deadline):
+        active_deadline = self._active_deadline.get()
+        if active_deadline is not None and (
+            deadline is None or active_deadline < deadline
+        ):
+            deadline = active_deadline
         now = self.clock() if self.clock is not None else datetime.now(UTC)
         if deadline is not None and now >= deadline:
             raise MissedOpening("Binance Demo admission deadline expired")

@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from .paper_broker import (
     attempt_route_reader,
+    broker_deadline,
     restore_target_scope,
     scoped_snapshot,
     valid_frozen_account,
@@ -843,7 +844,8 @@ class PaperEntry:
         return True
 
     def submit(
-        self, plan_id, *, now, retry=False, item=None, opening=None, late_reply=None
+        self, plan_id, *, now, retry=False, item=None, opening=None, late_reply=None,
+        deadline_cap=None,
     ):
         with transaction(self.database) as store:
             plan, _ = self.stored_plan(store, plan_id)
@@ -884,11 +886,17 @@ class PaperEntry:
             return self.portfolio(store, now, snapshots[route], route=route)
 
         return [
-            self.submit_line(plan_id, line, now, retry, current_portfolio, late_reply)
+            self.submit_line(
+                plan_id, line, now, retry, current_portfolio, late_reply,
+                deadline_cap=deadline_cap,
+            )
             for line in lines
         ]
 
-    def submit_line(self, plan_id, line, now, retry, current_portfolio, late_reply):
+    def submit_line(
+        self, plan_id, line, now, retry, current_portfolio, late_reply, *,
+        deadline_cap=None,
+    ):
         with transaction(self.database) as store:
             plan, created = self.current(store, plan_id)
             if plan is None:
@@ -993,49 +1001,65 @@ class PaperEntry:
             expires = instant(self.session.get("expires_at"))
             if expires is not None:
                 deadline = min(deadline, expires)
+            if deadline_cap is not None:
+                deadline = min(deadline, deadline_cap)
+            expired_reason = {
+                "opening": "open_dispatch_deadline",
+                "late": "late_dispatch_deadline",
+                "retry": "retry_deadline",
+            }[mode]
             if self.clock is not None and self.clock() >= deadline:
                 if retry:
-                    return self.outcome(line, "skipped", reason="retry_deadline")
-                return self.finalize(
-                    store,
-                    plan_id,
-                    line,
-                    "late_dispatch_deadline"
-                    if late_reply
-                    else "open_dispatch_deadline",
-                )
+                    return self.outcome(line, "skipped", reason=expired_reason)
+                return self.finalize(store, plan_id, line, expired_reason)
             previous_fills = self.previous_fills(store, line) if attempt else 0
             execution_line = line
-            crypto_retry = (
-                retry
-                and line.get("product") == "crypto"
+            crypto_entry = (
+                line.get("product") == "crypto"
                 and line.get("contract_type") == "PERPETUAL"
                 and line.get("action") in (None, "entry")
             )
-            if crypto_retry or (
-                late_reply is not None and line.get("action") != "exit-long"
-            ):
-                execution_line, reason = (
-                    self.recheck_late(line, self.clock() if self.clock else now)
-                    if self.recheck_late is not None
-                    else (None, "execution_conditions_unverified")
-                )
-                if reason:
-                    if crypto_retry:
-                        return self.outcome(line, "skipped", reason=reason)
-                    return self.finalize(store, plan_id, line, reason)
+            crypto_retry = retry and crypto_entry
+            request_deadline = (
+                deadline if crypto_entry and self.clock is not None else None
+            )
+            previous_notional = None
+            if crypto_retry:
+                previous_notional = self.previous_fill_notional(store, line)
+                if quantity_decimal(previous_fills) > 0 and previous_notional is None:
+                    return self.outcome(
+                        line, "skipped", reason="execution_conditions_unverified"
+                    )
             reason = None
-            if line.get("action") != "exit-long":
-                reason = self.execution_blocker(
-                    store,
-                    execution_line,
-                    quantity,
-                    previous_fills,
-                    current_portfolio,
-                    late=late_reply is not None or crypto_retry,
-                    after_close=late_reply is not None
-                    and now >= instant(line["closes_at"]),
-                )
+            try:
+                with broker_deadline(self.broker, request_deadline):
+                    if crypto_retry or (
+                        late_reply is not None and line.get("action") != "exit-long"
+                    ):
+                        execution_line, reason = (
+                            self.recheck_late(line, self.clock() if self.clock else now)
+                            if self.recheck_late is not None
+                            else (None, "execution_conditions_unverified")
+                        )
+                    if not reason and line.get("action") != "exit-long":
+                        reason = self.execution_blocker(
+                            store,
+                            execution_line,
+                            quantity,
+                            previous_fills,
+                            current_portfolio,
+                            previous_notional=previous_notional,
+                            late=late_reply is not None or crypto_retry,
+                            after_close=late_reply is not None
+                            and now >= instant(line["closes_at"]),
+                        )
+                    if (
+                        request_deadline is not None
+                        and self.clock() >= request_deadline
+                    ):
+                        reason = expired_reason
+            except MissedOpening:
+                reason = expired_reason
             if reason:
                 if retry:
                     return self.outcome(line, "skipped", reason=reason)
@@ -1057,16 +1081,17 @@ class PaperEntry:
                 "INSERT INTO attempt_dispatches VALUES (?, ?, ?, NULL, ?)",
                 (token, mode, event_id, execution_line["reference_price"]),
             )
-        return self.send(
-            plan_id,
-            execution_line,
-            token,
-            quantity,
-            deadline,
-            now=now,
-            mode=mode,
-            late_reply=late_reply,
-        )
+        with broker_deadline(self.broker, request_deadline):
+            return self.send(
+                plan_id,
+                execution_line,
+                token,
+                quantity,
+                deadline,
+                now=now,
+                mode=mode,
+                late_reply=late_reply,
+            )
 
     def submit_danger(self, plan_id, item, verify_policy, *, now):
         with transaction(self.database) as store:
@@ -1123,6 +1148,7 @@ class PaperEntry:
         previous_fills,
         current_portfolio,
         *,
+        previous_notional=None,
         late,
         after_close,
     ):
@@ -1133,6 +1159,7 @@ class PaperEntry:
             allowed, reason = portfolio.quantity(
                 line,
                 previous_fills=previous_fills,
+                previous_notional=previous_notional,
                 approved_quantity=requested if late else None,
             )
             if allowed < requested:
@@ -1148,6 +1175,8 @@ class PaperEntry:
             )
             if not market_open:
                 return "market_not_open"
+        except MissedOpening:
+            raise
         except (PortfolioUnknown, OSError, RuntimeError):
             return "execution_conditions_unverified"
         return None
@@ -1672,6 +1701,22 @@ class PaperEntry:
         total = decimal_sum(quantity_decimal(row["filled"]) for row in fills)
         return quantity_value(total)
 
+    def previous_fill_notional(self, store, line, *, before=None):
+        fills = store.execute(
+            """SELECT filled, filled_notional FROM attempts WHERE economic_key = ?
+               AND (? IS NULL OR number < ?) AND filled IS NOT NULL""",
+            (self.economic_key(line), before, before),
+        )
+        costs = []
+        for row in fills:
+            filled = quantity_decimal(row["filled"])
+            if filled is not None and filled > 0:
+                cost = decimal(row["filled_notional"])
+                if cost is None or cost < 0:
+                    return None
+                costs.append(cost)
+        return decimal_sum(costs)
+
     def has_approval(self, plan_id):
         with transaction(self.database) as store:
             plan, _ = self.current(store, plan_id)
@@ -1688,6 +1733,30 @@ class PaperEntry:
             if plan is None:
                 return []
         return sorted({instant(line["opens_at"]) for line in plan["lines"]})
+
+    def approved_openings(self, plan_id):
+        with transaction(self.database) as store:
+            plan, _ = self.current(store, plan_id)
+            if plan is None:
+                return []
+            approvals = self.approvals(store, plan_id)
+            openings = set()
+            for line in plan["lines"]:
+                approval = approvals.get(line["item"])
+                if (
+                    approval is None
+                    or (quantity_decimal(approval["quantity"]) or 0) <= 0
+                ):
+                    continue
+                opening = instant(line["opens_at"])
+                at = instant(approval["at"])
+                if (
+                    at is not None and opening is not None and at < opening
+                    and self.attempt(store, line) is None
+                    and self.decision(store, plan_id, line) is None
+                ):
+                    openings.add(opening)
+        return sorted(openings)
 
     def status(self, *, now):
         """Read the current and prior-order summaries for the scheduled report."""
@@ -1920,7 +1989,15 @@ class PaperEntry:
                     accounts_by_route[route] = {}
             old = previous.get(key, {})
             flat = old.get("flat_attempts", {})
-            observed = old.get("observed_attempts", {})
+            observed = dict(old.get("observed_attempts") or {})
+            observed_quantity = decimal(old.get("observed_quantity"))
+            if (
+                "observed_quantity" not in old
+                and "observed_attempts" not in old
+                and old.get("attribution_verified") is True
+                and old.get("quantity") not in (None, "0")
+            ):
+                observed_quantity = decimal(old["quantity"])
             all_open_attempts_observed = True
             quantity, cost, known_cost = Decimal(0), Decimal(0), True
             signed_quantity, reductions, directions = Decimal(0), Decimal(0), set()
@@ -1989,19 +2066,20 @@ class PaperEntry:
                 "attribution_verified": False,
                 "as_of": now.isoformat(),
             }
+            if observed_quantity is not None:
+                body["observed_quantity"] = str(observed_quantity)
             if actual == 0:
-                legacy_open = (
-                    "observed_attempts" not in old
-                    and old.get("attribution_verified") is True
-                    and old.get("quantity") not in (None, "0")
-                )
                 # An empty snapshot can precede a new fill reaching account balances.
-                if expected == 0 or all_open_attempts_observed or legacy_open:
+                if (
+                    expected == 0 or all_open_attempts_observed
+                    or (observed_quantity is not None and observed_quantity == expected)
+                ):
                     body["attribution_verified"] = True
                     body["quantity"] = "0"
                     body["flat_attempts"] = {
                         a["token"]: quantity_value(a["filled"]) for a in attempts
                     }
+                    body.pop("observed_quantity", None)
             elif actual is not None and actual == expected:
                 body["attribution_verified"] = True
                 body["quantity"] = (
@@ -2037,6 +2115,7 @@ class PaperEntry:
                 body["observed_attempts"] = {
                     a["token"]: quantity_value(a["filled"]) for a in attempts
                 }
+                body.pop("observed_quantity", None)
             elif actual is None and old:
                 body.update(
                     quantity=old.get("quantity")

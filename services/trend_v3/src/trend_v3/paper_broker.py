@@ -1,6 +1,6 @@
 """Dispatch simulation operations and receipts to their configured broker."""
 
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 
 from .paper_evidence import decimal, text
@@ -300,6 +300,13 @@ def attempt_route_reader(broker):
     )
 
 
+def broker_deadline(broker, deadline):
+    guard = getattr(broker, "request_deadline", None)
+    if deadline is not None and guard is not None:
+        return guard(deadline)
+    return nullcontext()
+
+
 def _restore_parts(routes, parts, *, partial=False):
     for route in routes:
         if route.name in parts:
@@ -541,6 +548,13 @@ class CompositePaperBroker:
         ):
             return broker.configure_leverage_1x(line["code"], **options)
         return None
+
+    @contextmanager
+    def request_deadline(self, deadline):
+        with ExitStack() as guards:
+            for route in self._routes:
+                guards.enter_context(broker_deadline(route.broker, deadline))
+            yield
 
     def place_market(self, line, quantity, token, *, deadline=None, on_submit=None):
         return self._line_broker(line).place_market(
