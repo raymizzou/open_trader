@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 from trend_v3.market_calendars import (  # noqa: E402
     builtin_applicability,
+    cash_calendar_market,
     target_dates,
     valid_date,
 )
@@ -89,11 +90,10 @@ def load_report(path, *, parse_float=float, raw=None):
             for section in ("direct", "searchable", "related"):
                 for ai, asset in enumerate(group.get(section, [])):
                     prefix = f"/{direction}/{gi}/{section}/{ai}/"
-                    target = valid_date(
-                        report.get("collection", {})
-                        .get("targets", {})
-                        .get(asset.get("market"))
-                    )
+                    target = valid_date(resolve_market_target(
+                        report.get("collection", {}).get("targets", {}),
+                        asset.get("market"),
+                    ))
                     trend_proof = evidence.get(prefix + "trend", {})
                     for item in draft.get("instruments", []):
                         ref = item.get("field_refs", {}).get("labels")
@@ -753,6 +753,76 @@ def coverage_members_match(group):
     )
 
 
+def family_calendar_entries(mapping, market):
+    if not isinstance(mapping, dict) or not board_text(market):
+        return {}
+    family = cash_calendar_market(market)
+    if family == "BOARD":
+        return {market: mapping[market]} if market in mapping else {}
+    return {
+        label: value for label, value in mapping.items()
+        if board_text(label) and cash_calendar_market(label) == family
+    }
+
+
+def resolve_market_target(targets, market, *, default=None):
+    matches = family_calendar_entries(targets, market)
+    if not matches:
+        return default
+    first, *rest = matches.values()
+    return first if all(value == first for value in rest) else None
+
+
+def coherent_undercovered_calendar(report_day, basis, market, proof):
+    if not isinstance(proof, dict):
+        return False
+    through = valid_date(proof.get("covered_through"))
+    sessions = proof.get("sessions", [])
+    return (
+        proof.get("state") == "verified"
+        and proof.get("kind") == "equity"
+        and proof.get("report_date") == report_day
+        and proof.get("basis_date") == basis
+        and board_text(proof.get("source"))
+        and through is not None and through < basis
+        and isinstance(sessions, list)
+        and all(valid_date(value) == value and isinstance(value, str)
+                and value <= through for value in sessions)
+        and target_dates(report_day, {market: proof}).get(market) is None
+    )
+
+
+def resolve_card_target(report_day, basis, targets, target_proofs, market):
+    matches = family_calendar_entries(targets, market)
+    proofs = {
+        label: proof for label, proof in family_calendar_entries(
+            target_proofs, market,
+        ).items() if proof is not None
+    }
+    raw_target = next(iter(matches.values()), None)
+    target = valid_date(raw_target)
+    if (
+        any(value != raw_target for value in matches.values())
+        or (raw_target is not None and (target is None or target > basis))
+    ):
+        return None, None, True
+    if target is None:
+        contradictory = not all(
+            coherent_undercovered_calendar(report_day, basis, label, proof)
+            for label, proof in proofs.items()
+        )
+        return None, None, contradictory
+    if not proofs:
+        return target, None, False
+    try:
+        validate_targets(report_day, {
+            "targets": dict.fromkeys(proofs, target), "target_evidence": proofs,
+        }, require_proof=proofs)
+    except ValueError:
+        return None, None, True
+    return target, target, False
+
+
 def dated_projection(report):
     result = deepcopy(report)
     collection = report.get("collection") or {}
@@ -767,7 +837,7 @@ def dated_projection(report):
         item.get("path"): item for item in collection.get("worklist", [])
         if isinstance(item, dict)
     }
-    board_target = valid_date(targets.get("BOARD"))
+    board_target = valid_date(resolve_market_target(targets, "BOARD"))
     try:
         validate_targets(report["date"], {
             "targets": {"BOARD": board_target},
@@ -800,62 +870,9 @@ def dated_projection(report):
                     asset.pop("_card_current", None)
                     actual = valid_date(asset.get("data_date"))
                     market = asset.get("market")
-                    raw_target = targets.get(market)
-                    target = valid_date(raw_target)
-                    target_contradictory = raw_target is not None and target is None
-                    if not target_contradictory:
-                        try:
-                            validate_targets(
-                                report["date"],
-                                {
-                                    "targets": {market: target},
-                                    "target_evidence": {
-                                        market: target_proofs[market]
-                                    }
-                                    if market in target_proofs
-                                    else {},
-                                },
-                            )
-                        except ValueError:
-                            target = None
-                            target_contradictory = True
-                    if not target_contradictory and target is None:
-                        proof = target_proofs.get(market)
-                        if proof is not None:
-                            through = (
-                                valid_date(proof.get("covered_through"))
-                                if isinstance(proof, dict)
-                                else None
-                            )
-                            sessions = (
-                                proof.get("sessions", [])
-                                if isinstance(proof, dict)
-                                else None
-                            )
-                            coherent_undercovered = (
-                                isinstance(proof, dict)
-                                and proof.get("state") == "verified"
-                                and proof.get("kind") == "equity"
-                                and proof.get("report_date") == report["date"]
-                                and proof.get("basis_date") == basis
-                                and isinstance(proof.get("source"), str)
-                                and bool(proof["source"].strip())
-                                and isinstance(through, str)
-                                and through < basis
-                                and isinstance(sessions, list)
-                                and all(
-                                    isinstance(value, str)
-                                    and valid_date(value) == value
-                                    and value <= through
-                                    for value in sessions
-                                )
-                                and target_dates(report["date"], {market: proof}).get(
-                                    market
-                                )
-                                is None
-                            )
-                            if not coherent_undercovered:
-                                target_contradictory = True
+                    target, display_target, target_contradictory = resolve_card_target(
+                        report["date"], basis, targets, target_proofs, market,
+                    )
                     card_current = bool(actual and target and actual == target)
                     asset["_card_current"] = card_current
                     card_retainable = bool(
@@ -866,15 +883,6 @@ def dated_projection(report):
                         and actual <= basis
                         and (target is None or actual < target)
                     )
-                    # Display freshness is separate from publication/watch eligibility.
-                    display_target = target
-                    try:
-                        validate_targets(report["date"], {
-                            "targets": {market: target},
-                            "target_evidence": target_proofs,
-                        }, require_proof=(market,))
-                    except ValueError:
-                        display_target = None
                     asset["_freshness"] = (
                         "fresh" if actual and display_target == actual else "waiting"
                     )
@@ -1062,7 +1070,7 @@ def dated_projection(report):
                     identity = search_identity(asset)
                     if asset.get("direct_verified") is not True or identity not in safe:
                         continue
-                    expected = targets.get(asset.get("market"))
+                    expected = resolve_market_target(targets, asset.get("market"))
                     if (
                         expected is None
                         and not evidence_bearing
@@ -1129,7 +1137,9 @@ def verified_final_miss(report, asset, prefix):
     if asset.get("lookup") != "miss":
         return False
     collection = report.get("collection") or {}
-    target = valid_date(collection.get("targets", {}).get(asset.get("market")))
+    target = valid_date(resolve_market_target(
+        collection.get("targets", {}), asset.get("market"),
+    ))
     for source in asset["_source_paths"]:
         proof = evidence_for(collection.get("evidence"), prefix + source + "/lookup")
         if proof.get("full_lookup") is True and field_proof_matches(
@@ -1308,18 +1318,18 @@ def reader_class_date_note(report, row, actual):
         return "行情日待核"
     collection = report["collection"]
     market = row.get("market")
-    target = collection.get("targets", {}).get(market) if board_text(market) else None
-    if target is not None:
-        try:
-            proofs = collection.get("target_evidence", {})
-            validate_targets(report["date"], {
-                "targets": {market: target}, "target_evidence": proofs,
-            }, require_proof=(market,))
-            acquired = proofs[market].get("acquired_at", report["cutoff"])
-            if not observed_by(acquired, report["cutoff"]):
-                target = None
-        except (TypeError, ValueError):
-            target = None
+    report_day = report["date"]
+    basis = (report_date(report_day) - timedelta(days=1)).isoformat()
+    proofs = collection.get("target_evidence", {})
+    _, target, _ = resolve_card_target(
+        report_day, basis, collection.get("targets", {}), proofs, market,
+    )
+    if target is not None and not all(
+        observed_by(proof.get("acquired_at", report["cutoff"]), report["cutoff"])
+        for proof in family_calendar_entries(proofs, market).values()
+        if isinstance(proof, dict) and proof.get("state") == "verified"
+    ):
+        target = None
     note = "更新日期 " + actual
     return note + " · 待更新" if target and actual < target else note
 
@@ -1409,7 +1419,7 @@ def assess(report):
             subject = subject[int(part)] if isinstance(subject, list) else subject[part]
         item = obligations.get(path, {})
         proof = evidence_for(evidence, path)
-        target = valid_date(targets.get(market))
+        target = valid_date(resolve_market_target(targets, market))
         evidence_day = valid_date(proof.get("data_date"))
         # A proof's metadata cannot replace the actual date cited in the report.
         # Board edition remains independent of the board's data day.
@@ -2202,10 +2212,11 @@ def report_signal_plan(report):
             frozen = report["collection"].get("targets", {})
             declared = payload.get("targets", {})
             divergent = any(
-                value != frozen.get(market) for market, value in declared.items()
+                value != resolve_market_target(frozen, market)
+                for market, value in declared.items()
             )
             payload["targets"] = {
-                market: frozen.get(market)
+                market: resolve_market_target(frozen, market)
                 for mapping in payload.get("group_markets", [])
                 for market in (m.get("market") for m in mapping.get("markets", []))
             }
@@ -2281,7 +2292,7 @@ def component_observations(report):
         for card in group.get(section, [])
         if card.get("lookup") not in ("pending", "miss")
         and valid_date(card.get("data_date"))
-        and card["data_date"] == targets.get(card.get("market"))
+        and card["data_date"] == resolve_market_target(targets, card.get("market"))
     }
     records, versions, positions = {}, {}, {}
     conflicts, withdrawals = set(), set()
@@ -2383,8 +2394,9 @@ def component_observations(report):
 
 
 def member_day(payload, member):
-    return payload.get("targets", {}).get(
-        member.get("market"), payload["board"]["data_date"]
+    return resolve_market_target(
+        payload.get("targets", {}), member.get("market"),
+        default=payload["board"]["data_date"],
     )
 
 

@@ -238,6 +238,31 @@ def calendar_days_by_family(targets):
     return days
 
 
+def conflicting_calendar_families(board, report_day, observed):
+    scope = board.get("applicability")
+    if not isinstance(scope, dict):
+        return set()
+    targets, proofs = scope.get("targets"), scope.get("target_evidence")
+    if not isinstance(targets, dict) or not isinstance(proofs, dict):
+        return set()
+    verified = {
+        label: target for label, target in targets.items()
+        if board_text(label) and label != "BOARD"
+        and valid_market_calendar(
+            label, target, proofs.get(label), report_day, observed,
+        )
+    }
+    return {family for family, days in calendar_days_by_family(verified).items()
+            if len(days) > 1}
+
+
+def invalidated_calendar_families(board):
+    board = board or {}
+    return set(board.get("withdrawn_calendar_families", ())) | set(
+        board.get("conflicting_calendar_families", ())
+    )
+
+
 def close_floor_proof(
     proofs, market, target, report_day, observed, *, proof_times=None,
 ):
@@ -995,7 +1020,7 @@ def board_observation(state, args, board, observed):
     calendar_proofs = calendar_evidence_for_targets(board, composite_targets)
     withdrawn_families = set(
         map(cash_calendar_market, explicit_calendar_withdrawals(board))
-    )
+    ) | conflicting_calendar_families(board, args.day, observed)
     withdrawn_classes = {
         name for name, row in rows_by_name.items()
         if row.get("market") is not None
@@ -1835,6 +1860,8 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
                 record["target_evidence"] = proofs
         if withdrawn := explicit_calendar_withdrawals(payload):
             record["withdrawn_markets"] = sorted(withdrawn)
+        if conflicting := conflicting_calendar_families(payload, args.day, observed):
+            record["conflicting_calendar_families"] = sorted(conflicting)
     elif (
         args.action == "members" and status in {"complete", "partial", "series_pending"}
         and payload.get("page") in (CLASS_COMPONENTS, SERIES_COMPONENTS)
@@ -1948,7 +1975,7 @@ def pool_stale_class_watermarks(boards, report_day):
         page = instant(board["page_timestamp"])
         for row in board["rows"]:
             market = row.get("market")
-            target = targets.get(market)
+            target = member_target_for_market(targets, market)
             row_date = row.get("row_date")
             name = row["name"]
             calendar = close_floor_proof(
@@ -2135,6 +2162,18 @@ def eligible_observations(
                     and withdrawn == sorted(set(withdrawn))
                 ):
                     raise ValueError("invalid visual board calendar withdrawals")
+            if "conflicting_calendar_families" in record:
+                conflicts = record["conflicting_calendar_families"]
+                if not (
+                    isinstance(conflicts, list) and conflicts
+                    and all(
+                        board_text(family) and family != "BOARD"
+                        and family == cash_calendar_market(family)
+                        for family in conflicts
+                    )
+                    and conflicts == sorted(set(conflicts))
+                ):
+                    raise ValueError("invalid visual board calendar conflicts")
             observed_date = at.date().isoformat()
             if any(
                 row_date is not None
@@ -2249,6 +2288,7 @@ def project_visual_board(boards, report_day):
             if row.get("market") is None:
                 row["member_targets"] = latest_targets
         proofs, proof_times, targets, withdrawn_families = {}, {}, {}, set()
+        conflicting_families = set()
         for record in calendar_boards:
             readings = record.get("target_evidence", {})
             observed_at = record["observed_at"]
@@ -2259,19 +2299,24 @@ def project_visual_board(boards, report_day):
                     report_day, instant(observed_at),
                 )
             }
-            withdrawn_families.difference_update(map(cash_calendar_market, updates))
             withdrawn = set(
                 map(cash_calendar_market, record.get("withdrawn_markets", ()))
             )
-            proofs = merge_calendar_families(proofs, updates, withdrawn)
+            conflicting = set(record.get("conflicting_calendar_families", ()))
+            revoked = withdrawn | conflicting
+            updated_families = set(map(cash_calendar_market, updates))
+            withdrawn_families.difference_update(updated_families | revoked)
+            conflicting_families.difference_update(updated_families | revoked)
+            proofs = merge_calendar_families(proofs, updates, revoked)
             proof_times = merge_calendar_families(
-                proof_times, dict.fromkeys(updates, observed_at), withdrawn,
+                proof_times, dict.fromkeys(updates, observed_at), revoked,
             )
             new_targets = {
                 market: record["member_targets"][market] for market in updates
             }
-            targets = merge_calendar_families(targets, new_targets, withdrawn)
+            targets = merge_calendar_families(targets, new_targets, revoked)
             withdrawn_families.update(withdrawn)
+            conflicting_families.update(conflicting - withdrawn)
         if proofs:
             calendar_context = {
                 "calendar_proofs": proofs, "calendar_observed_by_market": proof_times,
@@ -2279,6 +2324,10 @@ def project_visual_board(boards, report_day):
             }
         if withdrawn_families:
             calendar_context["withdrawn_calendar_families"] = sorted(withdrawn_families)
+        if conflicting_families:
+            calendar_context["conflicting_calendar_families"] = sorted(
+                conflicting_families
+            )
     complete = latest is baseline
     return select_fields(latest, (
         "app", "page", "group", "header_count", "source", "head_evidence",
@@ -2322,7 +2371,7 @@ def project_visual_classes(
         effective_proofs = board.get("calendar_proofs")
         proof_times = board.get("calendar_observed_by_market")
     if effective_withdrawn is None:
-        effective_withdrawn = (board or {}).get("withdrawn_calendar_families", ())
+        effective_withdrawn = invalidated_calendar_families(board)
     if effective_targets is None:
         effective_targets = (board or {}).get("calendar_targets", {})
     days_by_family = calendar_days_by_family(effective_targets)
@@ -2566,7 +2615,8 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     proof_times = projected.get("calendar_observed_by_market", {})
     archived_targets = projected.get("calendar_targets", {})
     effective_targets = archived_targets
-    effective_withdrawn = set(projected.get("withdrawn_calendar_families", ()))
+    archived_invalidated = invalidated_calendar_families(projected)
+    effective_withdrawn = set(archived_invalidated)
     withdrawn_now = set()
     if "applicability" in payload:
         board = baseline | {"applicability": payload["applicability"]}
@@ -2574,7 +2624,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         calendar_updates = calendar_evidence_for_targets(board, targets)
         withdrawn_now = set(
             map(cash_calendar_market, explicit_calendar_withdrawals(board))
-        )
+        ) | conflicting_calendar_families(board, args.day, observed)
         effective_withdrawn.difference_update(
             map(cash_calendar_market, calendar_updates)
         )
@@ -2616,7 +2666,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             name in state.get("completed", {}) or family in archived_proof_families
         ))
         or (
-            family in projected.get("withdrawn_calendar_families", ())
+            family in archived_invalidated
             and family not in effective_withdrawn
         )
         or (

@@ -6402,3 +6402,82 @@ def test_dated_projection_blocks_watch_eligible_when_parent_not_updated_or_flat(
         if path.startswith("/long/0/direct/0/"):
             field["market"] = "US"
     assert projected_asset()["watch_eligible"] is True
+
+
+def test_daily_reader_uses_cash_alias_for_calendar_only(tmp_path):
+    from test_hourly_collection import control
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, basis, earlier = "2026-12-09", "2026-12-08", "2026-12-07"
+    proof = alias_equity_calendar(report_day, basis, basis)
+    calendars = run_calendar_override_cli(tmp_path, report_day, {"cn_equity": proof})
+    report = complete_report()
+    report.update(
+        date=report_day, board_date=basis, cutoff=f"{report_day}T08:30:00+08:00",
+    )
+    collection = report["collection"]
+    collection.update(calendars)
+    collection["targets"]["BOARD"] = basis
+    collection["verified_at"] = f"{report_day}T08:20:00+08:00"
+    for direction in ("short", "long"):
+        for group in report[direction]:
+            group["data_date"] = basis
+            for asset in group.get("searchable", []):
+                asset["data_date"] = basis
+    group = report["long"][1]
+    [asset] = group["searchable"]
+    asset.update(market="CN", watch_eligible=True, signal_events=["温转热"])
+    for item in collection["worklist"]:
+        item["target_date"] = basis
+        field = collection["evidence"][item["path"]]
+        field["data_date"] = basis
+        if item["path"].startswith("/long/1/searchable/0/"):
+            item["market"] = field["market"] = "CN"
+            if item["path"].endswith("/signal_events"):
+                field["value"] = asset["signal_events"]
+        if item["path"] == "/board_date":
+            field["value"] = basis
+    # Finish the original reader's two-seat report with the alias-keyed calendar.
+    api = control()
+    assert api.assess(report)["pending"] == []
+
+    report["selection_mode"] = "threshold-v1"
+    parent = {"name": group["name"], "market": "CN", "row_date": basis,
+              "strength": 83, "temperature": "温"}
+    collection["parent_board"] = {
+        "state": "verified", "source": "fixture parent board",
+        "version": report["board_version"], "temperature_schema": 1,
+        "observed_at": f"{report_day}T08:00:00+08:00", "groups": [parent],
+    }
+
+    def project():
+        projected, _ = api.dated_projection(report)
+        return projected["long"][1]["searchable"][0]
+
+    card = project()
+    assert card["_freshness"] == "fresh" and card["watch_eligible"] is True
+    trend = collection["evidence"]["/long/1/searchable/0/trend"]
+    trend["market"] = "cn_equity"
+    card = project()
+    assert card["_freshness"] == "fresh"
+    assert card["trend"] is None and card["watch_eligible"] is False
+    trend["market"] = "CN"
+
+    note = api.reader_class_date_note(report, parent, earlier)
+    assert note == "更新日期 2026-12-07 · 待更新"
+    proof_entry = collection["target_evidence"]["cn_equity"]
+    proof_entry["acquired_at"] = f"{report_day}T08:31:00+08:00"
+    assert api.reader_class_date_note(report, parent, earlier) == "更新日期 2026-12-07"
+    proof_entry.pop("acquired_at")
+
+    targets, proofs = collection["targets"], collection["target_evidence"]
+    for target, alias_proof in (
+        (earlier, alias_equity_calendar(report_day, basis, earlier)),
+        (None, {"state": "unknown"}),
+    ):
+        targets["CN"], proofs["CN"] = basis, proof
+        targets["cn_equity"], proofs["cn_equity"] = target, alias_proof
+        card = project()
+        assert card["_freshness"] == "waiting" and card["watch_eligible"] is False
+        assert card["trend"] is None and card["strength"] is None
+        assert card["signal_events"] == []

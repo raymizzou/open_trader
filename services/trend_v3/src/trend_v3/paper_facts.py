@@ -974,7 +974,9 @@ def bridge_coverage_gap(report, observations):
             ]
             for asset in members:
                 market = asset.get("market")
-                expected_day = calendar_targets.get(market) if text(market) else None
+                expected_day = (
+                    target(collection, market, report_day) if text(market) else None
+                )
                 if expected_day is None or day(asset.get("data_date")) != expected_day:
                     return "daily_target_coverage_unverified"
             if any(

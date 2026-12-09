@@ -6846,6 +6846,94 @@ def completed_named_market_scan(
     return SimpleNamespace(submit=submit, scan=scan, snapshot=snapshot)
 
 
+def test_conflicting_named_calendars_invalidate_scan_until_resolved(host):
+    from test_market_calendars import alias_equity_calendar
+
+    report_day, day, earlier = "2026-12-09", "2026-12-08", "2026-12-07"
+    name = "中国A股"
+    parent = group(name, market="CN", version="v1", data_date=day, temperature="温")
+    flow = completed_named_market_scan(
+        host, day, report_day, parent, {"builtin": True}, "15:05",
+    )
+    current_proof = alias_equity_calendar(report_day, day, day)
+    conflicting = {
+        "targets": {"CN": day, "cn_equity": earlier},
+        "target_evidence": {
+            "CN": current_proof,
+            "cn_equity": alias_equity_calendar(report_day, day, earlier),
+        },
+    }
+    host.tick(f"{day}T20:00:00")
+    probe = flow.submit("probe", "20:01:00", conflicting)
+    assert probe["scan_required"] is True and probe["reason"] == "pending_candidates"
+    result = flow.submit("board", "20:02:00", conflicting)
+    assert result["publishable_classes"] == result["candidates"] == []
+    saved = flow.snapshot("20:05")
+    assert saved["board"]["conflicting_calendar_families"] == ["CN"]
+    scan = saved["classes"][name]
+    assert scan["status"] == "pending_rescan"
+    assert scan["complete"] is False and scan["pending_rescan"] is True
+    assert flow.snapshot("19:10")["classes"][name]["complete"] is True
+
+    host.tick(f"{day}T21:00:00")
+    identical = flow.submit("probe", "21:01:00", conflicting)
+    assert identical["status"] == "unchanged" and identical["scan_required"] is False
+    host.tick(f"{day}T22:00:00")
+    resolved = {
+        "targets": {"cn_equity": day},
+        "target_evidence": {"cn_equity": current_proof},
+    }
+    assert flow.submit("probe", "22:01:00", resolved)["scan_required"] is True
+    assert flow.submit("board", "22:02:00", resolved)["publishable_classes"] == [name]
+    saved = flow.snapshot("22:05")
+    assert "conflicting_calendar_families" not in saved["board"]
+    assert saved["classes"][name]["complete"] is True
+
+
+def test_replay_uses_us_alias_to_recover_watermark_from_board(host):
+    from test_market_calendars import alias_equity_calendar
+
+    report_day, day, earlier = "2026-12-09", "2026-12-08", "2026-12-07"
+    name = "美股"
+    applicability = {"applicability": {
+        "targets": {"us_equity": day},
+        "target_evidence": {"us_equity": alias_equity_calendar(report_day, day, day)},
+    }}
+    host.tick(f"{day}T16:00:00")
+    stale = group(name, market="US", data_date=earlier, indicator=None)
+    host.skill("board", board(
+        f"{day}T16:01:00", f"{day}T09:10+08:00", [stale],
+    ) | applicability)
+    host.tick(f"{day}T17:00:00")
+    host.skill("board", board(
+        f"{day}T17:01:00", f"{day}T16:40+08:00", [stale], complete=False,
+    ) | applicability)
+    host.tick(f"{day}T19:00:00")
+    assert host.skill("board", board(
+        f"{day}T19:01:00", f"{day}T17:40+08:00",
+        [group(name, market="US", data_date=day)],
+    ) | applicability)["candidates"] == [name]
+    assert host.skill("members", membership(
+        name, f"{day}T19:02:00", [member("ABC", market="US", data_date=day)],
+        page_timestamp=f"{day}T18:00+08:00",
+    ))["complete"] is True
+    command = visual_export_command(
+        host, f"{day}T19:10+08:00", day=report_day, launched_at=f"{day}T16:00+08:00",
+    )
+    valid = host.run_offline(command, capture_output=True, text=True, timeout=10)
+    assert valid.returncode == 0, valid.stderr
+    assert json.loads(valid.stdout)["classes"][name]["complete"] is True
+    path = visual_pool(host, visual_launch(host, report_day), report_day)
+    pool = json.loads(path.read_bytes())
+    [archived] = pool["member_observations"]
+    archived.pop("stale_watermark", None)
+    archived["page_timestamp"] = f"{day}T16:39+08:00"
+    host.write_private(path, pool)
+    rejected = host.run_offline(command, capture_output=True, text=True, timeout=10)
+    assert rejected.returncode != 0
+    assert "invalid visual member scan scope" in rejected.stderr
+
+
 @pytest.mark.parametrize(
     "withdraw", [True, False], ids=["explicit-null", "builtin-null"],
 )

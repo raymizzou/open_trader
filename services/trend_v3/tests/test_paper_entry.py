@@ -14129,6 +14129,48 @@ def test_paper_operator_calendar_alias_veto_blocks_preflight(tmp_path, withdraw)
     assert sdk.calls == sdk.quote_calls == []
 
 
+def test_rejected_paper_coverage_resolves_cn_calendar_alias(tmp_path):
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, basis, earlier = "2026-12-09", "2026-12-08", "2026-12-07"
+    projection, selection, info = dec8_bridge(
+        tmp_path,
+        [("中国A股", 83, "green", [
+            ("001872.SZ", "招商港口", 80, "温", "stock", [], "rejected"),
+        ])],
+        report_day=report_day,
+    )
+    collection = projection["collection"]
+    [parent] = collection["parent_board"]["groups"]
+    parent["market"] = "CN"
+    rows = paper_evidence.bridge_observations(projection, selection, info)
+    assert [row["state"] for row in rows] == ["rejected"]
+    assert paper_facts.bridge_coverage_gap(projection, rows) is None
+    proof = alias_equity_calendar(report_day, basis, basis)
+    collection.update(run_calendar_override_cli(
+        tmp_path, report_day, {"cn_equity": proof},
+    ))
+    assert paper_facts.bridge_coverage_gap(projection, rows) is None
+
+    # Prove that the rejected member still needs a calendar even if the composite
+    # parent can independently establish that date through an unrelated market.
+    parent["market"] = None
+    targets, proofs = collection["targets"], collection["target_evidence"]
+    proofs.pop("cn_equity")
+    assert paper_facts.bridge_coverage_gap(projection, rows) == (
+        "daily_target_coverage_unverified"
+    )
+    targets["CN"], proofs["CN"] = basis, proof
+    for alias_target, alias_proof in (
+        (None, {"state": "unknown"}),
+        (earlier, alias_equity_calendar(report_day, basis, earlier)),
+    ):
+        targets["cn_equity"], proofs["cn_equity"] = alias_target, alias_proof
+        assert paper_facts.bridge_coverage_gap(projection, rows) == (
+            "daily_target_coverage_unverified"
+        )
+
+
 def test_post_open_cash_alias_withdrawal_blocks_preflight_before_sdk_calls(tmp_path):
     report_day = "2026-12-09"
     cutoff = f"{report_day}T09:35:00+08:00"
