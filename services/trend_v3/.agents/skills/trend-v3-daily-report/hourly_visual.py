@@ -437,6 +437,13 @@ def parent_temperature_eligible(strength, row, *, require_temperature=False):
     return row.get("temperature") in PARENT_DIRECTION_TEMPERATURES[direction]
 
 
+def verified_parent_direction(row):
+    strength = strength_value(row.get("strength"))
+    if parent_temperature_eligible(strength, row, require_temperature=True):
+        return strength_direction(strength)
+    return None
+
+
 def latest_close_floor(
     pairs, group, report_day, observed, proofs, prior_proofs=None, *, proof_times=None,
 ):
@@ -540,6 +547,7 @@ def completion_close_checks(
 def clear_completion(state, scope, name, *, retain_class_completion=False):
     for index in (
         "completed", "completed_dates", "completed_member_targets",
+        "completed_directions",
         "completed_page_records", "completed_page_stamps", "completed_member_dates",
     ):
         state.get(index, {}).pop(name, None)
@@ -547,21 +555,31 @@ def clear_completion(state, scope, name, *, retain_class_completion=False):
     if not retain_class_completion:
         scope.get("class_completed_records", {}).pop(name, None)
         scope.get("class_completed_stamps", {}).pop(name, None)
+        scope.get("class_completed_directions", {}).pop(name, None)
 
 
 def completed_matches(
-    state, name, key, row_date, member_targets=None, *, close_valid=True,
+    state, name, key, row_date, member_targets=None, *,
+    direction=None, close_valid=True,
 ):
     return (
         close_valid and state.get("completed", {}).get(name) == key
         and state.get("completed_dates", {}).get(name) in (None, row_date)
         and state.get("completed_member_targets", {}).get(name) == member_targets
+        and state.get("completed_directions", {}).get(name) in (None, direction)
     )
 
 
 def completed_date_corrected(state, name, row_date):
     completed_date = state.get("completed_dates", {}).get(name)
     return completed_date is not None and completed_date != row_date
+
+
+def prior_completion_direction(scope, name, key, row_date):
+    binding = scope.get("class_completed_directions", {}).get(name)
+    if binding and binding[:2] == [key, row_date]:
+        return binding[2]
+    return None
 
 
 def completed_targets_changed(
@@ -582,6 +600,7 @@ def drilldown_candidate(
     state, row, updated, key, row_date, *, applicable, update, changed_on_page=False,
     drilldown_progress=None, member_targets=None, lagging_composite=False,
     class_targets=None, require_temperature=False, close_checks=(True, True),
+    prior_direction=None,
 ):
     version = key[1] if key[0] == "class" else None
     name = row["name"]
@@ -592,7 +611,16 @@ def drilldown_candidate(
         state, name, member_targets, version=version, class_targets=class_targets,
     )
     close_valid, prior_close_valid = close_checks
-    matches = completed_matches(state, name, key, row_date, member_targets)
+    direction = verified_parent_direction(row)
+    completed_direction = state.get("completed_directions", {}).get(
+        name, prior_direction,
+    )
+    direction_changed = (
+        direction is not None and completed_direction not in (None, direction)
+    )
+    matches = completed_matches(
+        state, name, key, row_date, member_targets, direction=direction,
+    )
     completed_on_time = matches and close_valid
     close_corrected = (matches and not close_valid) or not prior_close_valid
     strength = strength_value(row.get("strength"))
@@ -600,6 +628,7 @@ def drilldown_candidate(
         (
             state.get("advanced") or changed_on_page or drilldown_progress
             or lagging_composite or targets_changed or close_corrected
+            or direction_changed
         )
         and (
             applicable or lagging_composite
@@ -613,19 +642,20 @@ def drilldown_candidate(
         and (
             version is None or version != previous_class
             or changed_on_page or drilldown_progress or lagging_composite
-            or targets_changed or close_corrected
+            or targets_changed or close_corrected or direction_changed
         )
         and not completed_on_time
         and (
             version is not None or completed is None
             or (changed_on_page and date_corrected)
-            or targets_changed or close_corrected
+            or targets_changed or close_corrected or direction_changed
         )
         and row_date and row_date <= updated.date().isoformat()
     ):
         candidate = {
             "version": key, "row_date": row_date, "market": row.get("market"),
             "direction": strength_direction(strength),
+            "parent_temperature_verified": direction is not None,
         }
         if lagging_composite:
             candidate["lagging_composite"] = True
@@ -655,17 +685,22 @@ def confirmed_ineligible_candidate(
         state, name, member_targets, version=version, class_targets=class_targets,
     )
     strength = strength_value(row.get("strength"))
+    direction = verified_parent_direction(row)
+    completed_direction = state.get("completed_directions", {}).get(name)
     update = update_status(row.get("indicator"), updated.date() == observed.date())
     return (
         completed_matches(
-            state, name, key, row_date, member_targets, close_valid=close_valid,
+            state, name, key, row_date, member_targets,
+            direction=direction, close_valid=close_valid,
         )
         or (
             version is None and completed is not None
+            and completed_direction in (None, direction)
             and not (targets_changed or (changed_on_page and date_corrected))
         )
         or (
             version is not None and version == previous_class
+            and completed_direction in (None, direction)
             and not changed_on_page and not targets_changed
         )
         or (
@@ -814,13 +849,22 @@ def class_changed_on_page(
     current, previous, *, strength_crossing=True, require_temperature=False,
 ):
     temperature_changed = current.get("temperature") != previous.get("temperature")
+    current_direction = verified_parent_direction(current)
+    previous_direction = verified_parent_direction(previous)
+    reversed_direction = (
+        current_direction is not None and previous_direction is not None
+        and current_direction != previous_direction
+    )
     crossed = (
         (strength_crossing or temperature_changed)
         and parent_temperature_eligible(
             current["strength"], current, require_temperature=require_temperature,
         )
-        and not parent_temperature_eligible(
-            previous["strength"], previous, require_temperature=require_temperature,
+        and (
+            not parent_temperature_eligible(
+                previous["strength"], previous, require_temperature=require_temperature,
+            )
+            or reversed_direction
         )
     )
     return (
@@ -929,6 +973,7 @@ def board_observation(state, args, board, observed):
         state.update(
             page_timestamp=previous, advanced=False, class_versions=old_versions,
             prior_classes={}, completed={}, completed_dates={},
+            completed_directions={},
             completed_member_targets={}, completed_page_stamps={},
             completed_member_dates={}, completed_page_records={},
         )
@@ -947,6 +992,7 @@ def board_observation(state, args, board, observed):
             page_timestamp=current, advanced=previous is not None,
             prior_classes=old_versions, class_versions={},
             completed={}, completed_dates={}, completed_member_targets={},
+            completed_directions={},
             completed_page_stamps={}, completed_member_dates={},
             completed_page_records={},
         )
@@ -1147,6 +1193,7 @@ def board_observation(state, args, board, observed):
             lagging_composite=name in lagging,
             class_targets=class_targets, require_temperature=require_temperature,
             close_checks=completion_checks[name],
+            prior_direction=prior_completion_direction(scope, name, key, row_date),
         ):
             market = candidate["market"]
             proofs = (
@@ -1165,6 +1212,7 @@ def board_observation(state, args, board, observed):
         if name not in candidates
         and not completed_matches(
             state, name, item["version"], item["row_date"], item.get("member_targets"),
+            direction=item.get("direction"),
             close_valid=completion_checks.get(name, (True, True))[0],
         )
         and not confirmed_ineligible_candidate(
@@ -1223,7 +1271,7 @@ def expiry_group_counts(proof):
 
 
 def group_counts(groups):
-    if not isinstance(groups, list):
+    if not isinstance(groups, list) or not groups:
         return None
     counts = {}
     for group in groups:
@@ -1262,9 +1310,13 @@ def is_subpool_type(kind):
 
 def is_subpool_directory(proof):
     members = proof.get("members")
-    return proof.get("page") == CLASS_COMPONENTS and isinstance(members, list) and any(
-        isinstance(row, dict) and is_subpool_type(row.get("instrument_type"))
-        for row in members
+    return (
+        proof.get("page") == CLASS_COMPONENTS and isinstance(members, list)
+        and (
+            "section_groups" in proof or proof.get("subpool_directory") is True
+            or any(isinstance(row, dict) and is_subpool_type(row.get("instrument_type"))
+                   for row in members)
+        )
     )
 
 
@@ -1302,7 +1354,7 @@ def subpool_row_fact(row, *, directory, spec):
                     signals=sorted(set(signals)))
     for flag in ("inverse_proxy", "leveraged"):
         if flag in row:
-            if directory and type(row[flag]) is not bool:
+            if type(row[flag]) is not bool:
                 return None
             fact[flag] = row[flag]
     if board_text(row.get("name")):
@@ -1377,6 +1429,8 @@ def verified_subpool_rows(
         if floor is not None and page_stamp < floor:
             continue
         if data_date is None and not directory:
+            if floor is None:
+                continue
             fact["date_verified_by"] = "page_close_floor"
         facts[identity] = fact
     scanned_count = len(facts) + len(stale_facts)
@@ -1701,10 +1755,20 @@ def component_page_version_valid(
     return floor is None or page_stamp >= floor
 
 
-def complete_member_scan(state, scope, name, candidate, page_records):
+def complete_member_scan(
+    state, scope, name, candidate, page_records, *, direction=None,
+):
     version, row_date = candidate["version"], candidate["row_date"]
     targets = candidate.get("member_targets")
     state["completed"][name] = version
+    directions = state.setdefault("completed_directions", {})
+    class_directions = scope.setdefault("class_completed_directions", {})
+    if direction is None:
+        directions.pop(name, None)
+        class_directions.pop(name, None)
+    else:
+        directions[name] = direction
+        class_directions[name] = [version, row_date, direction]
     state.setdefault("completed_dates", {})[name] = row_date
     state.setdefault("completed_page_records", {})[name] = page_records
     completed_targets = state.setdefault("completed_member_targets", {})
@@ -1738,6 +1802,8 @@ def subpool_close_pairs(candidate, facts):
 
 
 def subpool_observation(state, scope, args, payload, candidate, page_stamp, observed):
+    if candidate.get("parent_temperature_verified") is not True:
+        return {"status": "unverified", "complete": False}
     name, page = payload["group"], payload["page"]
     tracker = scope.setdefault("pending_subpools", {})
     progress = candidate.get("subpools") or {}
@@ -1750,10 +1816,19 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         progress = {}
     subpool = payload.get("subpool")
     directory = page == CLASS_COMPONENTS
-    latest_manifest = instant(progress.get("latest_observed_at"))
+    latest_manifest = instant(
+        progress.get("latest_observed_at") or progress.get("observed_at"),
+    )
     spec = None
     if directory:
-        if latest_manifest is not None and observed < latest_manifest:
+        series = candidate.get("series") or {}
+        series_at = instant(
+            series.get("latest_observed_at") or series.get("observed_at"),
+        )
+        if (
+            (latest_manifest is not None and observed < latest_manifest)
+            or (series_at is not None and observed <= series_at)
+        ):
             return {"status": "unverified", "complete": False}
     else:
         if (
@@ -1801,7 +1876,9 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
     if complete:
         pages = [manifest_page_record(progress, None),
                  *progress["subpool_records"].values()]
-        complete_member_scan(state, scope, name, candidate, pages)
+        complete_member_scan(
+            state, scope, name, candidate, pages, direction=candidate["direction"],
+        )
     status = "partial"
     if scan_complete:
         status = "complete" if complete else "subpools_pending"
@@ -1853,7 +1930,7 @@ def members_observation(state, args, payload, observed):
     series = payload.get("series")
     subpools = candidate.get("subpools")
     if page == CLASS_COMPONENTS and subpools and observed <= instant(
-        subpools.get("latest_observed_at"),
+        subpools.get("latest_observed_at") or subpools.get("observed_at"),
     ):
         return {"status": "unverified", "complete": False}
     series_progress = scope.setdefault("pending_series", {})
@@ -2446,7 +2523,7 @@ def eligible_observations(
                 ):
                     raise ValueError("invalid visual option series identity")
             subpool_spec = None
-            directory = is_subpool_directory(record) or (
+            directory = (
                 member_page == CLASS_COMPONENTS
                 and record.get("subpool_directory") is True
             )
@@ -2849,6 +2926,7 @@ def project_visual_classes(
     classes, historical = {}, {}
     for name, readings in by_class.items():
         parent = parents.get(name)
+        parent_direction = verified_parent_direction(parent) if parent else None
         bound = [
             scan for scan in readings
             if parent and scan["version"] == parent["version_key"]
@@ -2860,7 +2938,11 @@ def project_visual_classes(
         ]
         matching = [
             scan for scan in bound
-            if named_market_target_matches(
+            if (
+                not scan.get("subpool_directory")
+                or (parent_direction is not None
+                    and scan.get("direction", parent_direction) == parent_direction)
+            ) and named_market_target_matches(
                 scan.get("market", parent.get("market")), scan["row_date"],
                 days_by_family, effective_withdrawn,
             ) and scan_meets_close_floor(
@@ -3173,6 +3255,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             not completed_matches(
                 state, name, item["version"], item["row_date"],
                 item.get("member_targets"),
+                direction=item.get("direction"),
                 close_valid=completion_checks.get(name, (True, True))[0],
             )
             for name, item in scope["pending_candidates"].items()
@@ -3209,6 +3292,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         if name in incompatible_named_classes:
             continue
         key = class_version_key(row, current)
+        row_date = valid_date(row.get("row_date"))
         version = key[1] if key[0] == "class" else None
         if row.get("market") is None and composite_targets is not None:
             completion_changed = completed_targets_changed(
@@ -3236,13 +3320,13 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             require_temperature=require_temperature,
         ) if lagging else None
         if drilldown_candidate(
-            state, row, updated, key,
-            valid_date(row.get("row_date")), applicable=applicable, update=update,
+            state, row, updated, key, row_date, applicable=applicable, update=update,
             changed_on_page=name in changed or name in lagging_changed,
             member_targets=composite_targets if row.get("market") is None else None,
             lagging_composite=bool(lagging_targets),
             class_targets=class_targets, require_temperature=require_temperature,
             close_checks=completion_checks[name],
+            prior_direction=prior_completion_direction(scope, name, key, row_date),
         ):
             return "pending_candidates"
     prior_facts = read_publishable_facts(scope["publishable_by_page"], current)
