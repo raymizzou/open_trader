@@ -1068,7 +1068,8 @@ def completed_held_exits(root, selection, as_of, *, execution=None):
                 if row.get("state") not in {"due", "pending"}:
                     continue
                 if row.get("product") == "crypto":
-                    crypto_rows[row["position"]].append(row)
+                    if row.get("exit_kind") != "trim-third":
+                        crypto_rows[row["position"]].append(row)
                     continue
                 matches = []
                 for trade in rounds:
@@ -1203,12 +1204,34 @@ def _matches_frozen_crypto_close(row, line, token, cutoff, history, latest):
     opened_at = instant(origin["opened_at"])
     opening = origin["open_fills"]
     reductions = origin.get("prior_exits", {})
+    observed = before.get("observed_attempts", {})
+    if not isinstance(observed, dict):
+        return False
+    close_filled = quantity_decimal(observed.get(token, 0))
+    close_quantity = quantity_decimal(line["quantity"])
+    if (
+        close_filled is None
+        or close_quantity is None
+        or not 0 <= close_filled < close_quantity
+    ):
+        return False
+    cutoff_reductions = [close_filled]
+    for key, exit_ in reductions.items():
+        reconciled = instant(exit_["reconciled"])
+        quantity = quantity_decimal(exit_["quantity"])
+        if reconciled is None or quantity is None:
+            return False
+        filled = (
+            quantity
+            if reconciled <= held_at
+            else quantity_decimal(observed.get(key, 0))
+        )
+        if filled is None or not 0 <= filled <= quantity:
+            return False
+        cutoff_reductions.append(filled)
     remaining = decimal_difference(
         decimal_sum(quantity_decimal(fill["quantity"]) for fill in opening.values()),
-        decimal_sum(
-            quantity_decimal(exit_["quantity"]) for exit_ in reductions.values()
-            if instant(exit_["reconciled"]) <= held_at
-        ),
+        decimal_sum(cutoff_reductions),
     )
     if remaining <= 0:
         return False
@@ -1242,7 +1265,7 @@ def _verified_crypto_flat(body):
 def _crypto_closure_candidates(db, report_day, as_of, positions, cutoff):
     history = defaultdict(list)
     latest = {}
-    possible = defaultdict(set)
+    earliest_flat = {}
     if positions is None:
         observations = db.execute("SELECT identity, as_of, body FROM position_history")
     elif positions:
@@ -1272,20 +1295,29 @@ def _crypto_closure_candidates(db, report_day, as_of, positions, cutoff):
         flat = _verified_crypto_flat(body)
         if positions is not None or flat:
             history[identity].append((at, body))
-        if (
-            flat
-            and (
-                report_day is None
-                or at.astimezone(TAIPEI).date().isoformat() == report_day
-            )
-            and (cutoff is None or cutoff < at)
-        ):
-            possible[identity].update(body["flat_attempts"])
+        if flat:
+            for token, amount in body["flat_attempts"].items():
+                if (quantity_decimal(amount) or 0) > 0:
+                    key = (identity, token)
+                    earliest_flat[key] = min(earliest_flat.get(key, at), at)
     eligible = {}
-    for identity, tokens in possible.items():
-        _, body = latest[identity]
-        if _verified_crypto_flat(body):
-            eligible[identity] = tokens.intersection(body["flat_attempts"])
+    for identity, (_, body) in latest.items():
+        if not _verified_crypto_flat(body):
+            continue
+        tokens = set()
+        for token in body["flat_attempts"]:
+            first_at = earliest_flat.get((identity, token))
+            if (
+                first_at is not None
+                and (
+                    report_day is None
+                    or first_at.astimezone(TAIPEI).date().isoformat() == report_day
+                )
+                and (cutoff is None or cutoff < first_at)
+            ):
+                tokens.add(token)
+        if tokens:
+            eligible[identity] = tokens
     return history, latest, eligible
 
 

@@ -930,12 +930,13 @@ def test_short_one_third_take_profit_and_risk_reservation_isolation(
     assert "−0.044 ETH" in verified_display(opened.root, info).decode()
 
 
-def next_day_tab(home, opened, monkeypatch):
+def next_day_tab(
+    home, opened, monkeypatch, *, session="00000000-0000-0000-0000-000000000002"
+):
     date = opened.clock.at.date().isoformat()
     state = home / ".config/trend-animals/daily-state"
     previous_day = NOW.date().isoformat()
     previous = json.loads((state / f"{previous_day}.launch.json").read_bytes())
-    session = "00000000-0000-0000-0000-000000000002"
     prompt = (
         f"Initialize the scheduled daily session for {date} (Asia/Taipei). "
         f"Original immutable host launch ID: {NATIVE_LAUNCH}."
@@ -1268,6 +1269,59 @@ def test_filled_crypto_trim_shows_remaining_position(tmp_path, monkeypatch, caps
     assert "已成交 0.0002 BTC · 剩余 0.0004 BTC" in row
 
 
+def test_historical_crypto_trim_keeps_its_verified_receipt_after_full_close(
+    tmp_path, monkeypatch, capsys
+):
+    opened = open_crypto(tmp_path, monkeypatch, capsys, eth=False)
+    opened.clock.at = NOW + timedelta(days=1, minutes=3)
+    trim_session = next_day_tab(tmp_path, opened, monkeypatch)
+    trim, trim_info, trim_cli = plan_exit_edition(
+        tmp_path,
+        opened,
+        capsys,
+        "v01",
+        [btc_exit_observation(opened)],
+        session=trim_session,
+    )
+    approve_exit_edition(
+        tmp_path, opened, capsys, trim, trim_cli, order_id=62501, remaining="0.0013"
+    )
+    before = verified_display(opened.root, trim_info).decode()
+    [trim_row] = re.findall(r"<li>CC\.BTCUSDT · 已止盈 1/3[^<]+</li>", before)
+    assert "已止盈 1/3 · 开香槟 · 已成交 0.0006 BTC · 在仓 0.0013 BTC" in trim_row
+
+    opened.clock.at += timedelta(days=1)
+    close_session = next_day_tab(
+        tmp_path,
+        opened,
+        monkeypatch,
+        session="00000000-0000-0000-0000-000000000003",
+    )
+    close, close_info, close_cli = plan_exit_edition(
+        tmp_path,
+        opened,
+        capsys,
+        "v01",
+        [btc_exit_observation(opened, "危险信号")],
+        session=close_session,
+    )
+    approve_exit_edition(
+        tmp_path, opened, capsys, close, close_cli, order_id=62502, remaining="0"
+    )
+    closed = verified_display(opened.root, close_info).decode()
+    [close_row] = re.findall(r"<li>CC\.BTCUSDT · 已平仓[^<]+</li>", closed)
+    assert "已平仓 · 危险信号 · 卖出 0.0013 BTC" in close_row
+
+    selection = frozen_report(opened.root, trim_cli[-1], "v01", RELEASE).selection
+    [frozen] = selection["held_exits"]["rows"]
+    assert (frozen["state"], frozen["exit_kind"]) == ("due", "trim-third")
+    matches = completed_held_exits(opened.root, selection, opened.clock.at)
+    refresh_report(opened.root, trim_cli[-1], RELEASE, opened.clock.at)
+    refreshed = verified_display(opened.root, trim_info).decode()
+    rows = re.findall(r"<li>CC\.BTCUSDT · (?:已止盈|已平仓)[^<]+</li>", refreshed)
+    assert (matches, rows) == ({}, [trim_row])
+
+
 def test_pending_crypto_exit_upgrades_to_verified_closure(
     tmp_path, monkeypatch, capsys
 ):
@@ -1337,6 +1391,102 @@ def test_pending_crypto_exit_upgrades_to_verified_closure(
     assert "卖出 0.0013 BTC" in summary
     assert f"平仓日期 {cli[-1]}" in summary
     assert "退出待核" not in html and "缺市场日历" not in html
+
+
+@pytest.mark.parametrize(
+    "direction, code, closing_qty, balance, display",
+    [
+        ("long", "CC.BTCUSDT", "0.0013", "0.0011", "卖出 0.0013 BTC"),
+        ("short", "CC.ETHUSDT", "0.066", "-0.0658", "买入 0.066 ETH"),
+    ],
+)
+def test_pending_crypto_exit_during_partial_fill_upgrades_to_verified_closure(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    direction,
+    code,
+    closing_qty,
+    balance,
+    display,
+):
+    short = direction == "short"
+    opened = open_crypto(tmp_path, monkeypatch, capsys, btc=not short, eth=short)
+    opened.clock.at = NOW + timedelta(minutes=3)
+    if not short:
+        trim, _, cli = plan_exit_edition(
+            tmp_path, opened, capsys, "v03", [btc_exit_observation(opened)]
+        )
+        approve_exit_edition(
+            tmp_path, opened, capsys, trim, cli, order_id=62503, remaining="0.0013"
+        )
+        opened.clock.at += timedelta(minutes=1)
+    observation = (
+        {
+            "code": code,
+            "instrument_id": opened.instruments["ETH"],
+            "temperature": "寒",
+            "labels": ["反抽警报"],
+        }
+        if short
+        else btc_exit_observation(opened, "危险信号")
+    )
+    close, _, cli = plan_exit_edition(tmp_path, opened, capsys, "v04", [observation])
+    [line] = close["lines"]
+    assert (line["exit_kind"], line["direction"], line["quantity"]) == (
+        "full-close",
+        direction,
+        closing_qty,
+    )
+    fill_reduction(
+        opened.http,
+        order_id=62504,
+        remaining=balance,
+        status="PARTIALLY_FILLED",
+        filled="0.0002",
+    )
+    confirm_exit(tmp_path, opened, close)
+    opened.http.calls.clear()
+    assert paper_cli.main([*cli, "approve", close["id"]]) == 0
+    [partial] = tab_results(capsys)
+    assert (partial["state"], partial["filled"]) == ("active", "0.0002")
+    [(_, order)] = binance_writes(opened.http)
+    token = order["newClientOrderId"]
+    opened.clock.at += timedelta(seconds=1)
+    assert paper_cli.main([*cli, "reconcile", close["id"]]) == 0
+    [partial] = tab_results(capsys)
+    assert (partial["state"], partial["filled"]) == ("active", "0.0002")
+    position = position_bodies(opened.database)[code]
+    assert position["attribution_verified"] is True
+    assert position["quantity"] == balance
+    assert position["observed_attempts"][token] == "0.0002"
+
+    opened.clock.at += timedelta(minutes=1)
+    pending = prepare_exits(opened.root, opened.clock.at, "v05", [], continuous=False)
+    [row] = pending[1]["held_exits"]["rows"]
+    assert row["state"] == "pending"
+    info = publish_fixture(tmp_path, pending)
+    refresh_report(opened.root, cli[-1], RELEASE, opened.clock.at)
+    assert "退出待核" in verified_display(opened.root, info).decode()
+    assert completed_held_exits(opened.root, pending[1], opened.clock.at) == {}
+
+    fill_reduction(opened.http, order_id=62504, remaining="0")
+    opened.http.responses["POST", "/fapi/v1/order"](order)
+    opened.clock.at += timedelta(minutes=1)
+    assert paper_cli.main([*cli, "reconcile", close["id"]]) == 0
+    [completed] = tab_results(capsys)
+    assert (completed["state"], completed["filled"]) == ("filled", closing_qty)
+    position = position_bodies(opened.database)[code]
+    assert (position["quantity"], position["attribution_verified"]) == ("0", True)
+
+    matches = list(
+        completed_held_exits(opened.root, pending[1], opened.clock.at).values()
+    )
+    html = verified_display(opened.root, info).decode()
+    assert [
+        (match["state"], match["direction"], match["filled"]) for match in matches
+    ] == [("filled", direction, closing_qty)]
+    assert "已平仓" in html and display in html and "退出待核" not in html
 
 
 def test_closure_display_does_not_revalidate_historical_crypto_exits(
@@ -1452,7 +1602,23 @@ def test_closure_display_does_not_revalidate_historical_crypto_exits(
                 ),
             )
     many = query_count()
-    assert single <= 10 and many == single, (single, many)
+    with transaction(opened.database) as db:
+        snapshots = db.execute(
+            "SELECT identity, body FROM position_history WHERE as_of=?",
+            (historical.isoformat(),),
+        ).fetchall()
+        assert len(snapshots) == 20
+        for identity, body in snapshots:
+            carried = json.loads(body) | {"as_of": as_of.isoformat()}
+            assert (
+                carried["quantity"] == "0" and carried["attribution_verified"] is True
+            )
+            db.execute(
+                "INSERT INTO position_history VALUES (?, ?, ?)",
+                (identity, as_of.isoformat(), json.dumps(carried)),
+            )
+    refreshed = query_count()
+    assert single <= 10 and many == refreshed == single, (single, many, refreshed)
 
 
 def test_confirmation_time_crypto_dust_skip_remains_visible(
