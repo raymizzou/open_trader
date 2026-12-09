@@ -743,7 +743,7 @@ class BinanceDemoBroker:
     def _line_rules(self, line, symbol):
         rules = _parse_rules(self._exchange_info(), symbol)
         if step_size_for(line) != rules.step_size:
-            raise BrokerUnavailable("Binance Demo quantity step changed")
+            raise OrderPreflightRejected("Binance Demo quantity step changed")
         return rules
 
     def capacity(self, line) -> Decimal | int:
@@ -844,8 +844,9 @@ class BinanceDemoBroker:
             raise MissedOpening("Binance Demo admission deadline expired")
         return now
 
-    def configure_leverage_1x(self, code: str) -> int:
+    def configure_leverage_1x(self, code: str, *, deadline=None) -> int:
         """Prepare a Demo perpetual symbol separately from order admission."""
+        self._admission_time(deadline)
         try:
             symbol = normalize_binance_symbol(code)
         except ValueError:
@@ -857,6 +858,7 @@ class BinanceDemoBroker:
             raise BrokerUnavailable("Binance Demo symbol leverage is unverified")
         if integer(risk.get("leverage")) == 1:
             return 1
+        self._admission_time(deadline)
         result = self._request(
             "POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": "1"}
         )
@@ -882,7 +884,10 @@ class BinanceDemoBroker:
         if not intent.reduce_only:
             price = decimal(line.get("reference_price"))
             if price is None or price <= 0:
-                raise BrokerUnavailable("Binance Demo reference price is unverified")
+                raise OrderPreflightRejected(
+                    "Binance Demo reference price is unverified",
+                    reason="execution_conditions_unverified",
+                )
             if not self._meets_min_notional(intent.symbol, qty, rules.min_notional):
                 raise OrderPreflightRejected(
                     "Binance Demo order is below minimum notional"

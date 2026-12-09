@@ -526,17 +526,20 @@ class CompositePaperBroker:
     def exit_inventory(self, line):
         return self._line_broker(line).exit_inventory(line)
 
-    def prepare_order(self, line):
+    def prepare_order(self, line, *, deadline=None):
         broker = self._line_broker(line)
+        if line.get("action") not in (None, "entry"):
+            return None
+        options = {"deadline": deadline} if deadline is not None else {}
         prepare = getattr(broker, "prepare_order", None)
         if callable(prepare):
-            return prepare(line)
+            return prepare(line, **options)
         if (
             line.get("product") == "crypto"
             and line.get("contract_type") == "PERPETUAL"
             and hasattr(broker, "configure_leverage_1x")
         ):
-            return broker.configure_leverage_1x(line["code"])
+            return broker.configure_leverage_1x(line["code"], **options)
         return None
 
     def place_market(self, line, quantity, token, *, deadline=None, on_submit=None):

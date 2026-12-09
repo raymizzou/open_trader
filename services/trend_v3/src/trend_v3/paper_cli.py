@@ -40,7 +40,7 @@ from .paper_authority import (
 )
 from .paper_binance import BinanceDemoBroker, binance_route, validate_futures_demo_url
 from .paper_broker import CompositePaperBroker, futu_route
-from .paper_entry import LATE_DISPATCH_SLACK, PaperEntry, encode
+from .paper_entry import CRYPTO_DISPATCH_SLACK, LATE_DISPATCH_SLACK, PaperEntry, encode
 from .paper_evidence import TAIPEI, instant, quantity_decimal
 from .paper_exit import danger_authorization, matches_frozen_exit, retained_exits
 from .paper_facts import late_execution_terms, produce, retained_bridge
@@ -934,21 +934,25 @@ def run_action(args, service, plan, replies, record, refresh=lambda: None):
     return 0
 
 
-def submit_late(service, plan, reply, decision):
+def submit_late(service, plan, reply, decision, *, opening=None):
     items = decision.get("late_items", ())
-    if items:
-        emit(
-            public_results(
-                plan["id"],
-                [
-                    row
-                    for item in items
-                    for row in service.submit(
-                        plan["id"], now=utc_now(), item=item, late_reply=reply
-                    )
-                ],
-            )
+    crypto_items = {
+        line["item"] for line in plan["lines"] if line.get("product") == "crypto"
+    }
+    outcomes = []
+    deferred = []
+    for item in items:
+        now = utc_now()
+        slack = CRYPTO_DISPATCH_SLACK if item in crypto_items else LATE_DISPATCH_SLACK
+        if opening is not None and opening - now <= slack:
+            deferred.append(item)
+            continue
+        outcomes.extend(
+            service.submit(plan["id"], now=now, item=item, late_reply=reply)
         )
+    if len(deferred) < len(items):
+        emit(public_results(plan["id"], outcomes))
+    return deferred
 
 
 class ReceiptObserver:
@@ -992,10 +996,13 @@ def wait_for_open(
     seen = set()
     queued_late = [initial_late] if initial_late else []
 
-    def dispatch_late():
+    def dispatch_late(opening=None):
+        deferred = []
         for reply, decision in queued_late:
-            submit_late(service, plan, reply, decision)
-        queued_late.clear()
+            items = submit_late(service, plan, reply, decision, opening=opening)
+            if items:
+                deferred.append((reply, decision | {"late_items": items}))
+        queued_late[:] = deferred
 
     def observe_replies():
         observed = replies()
@@ -1026,8 +1033,7 @@ def wait_for_open(
                 observe_replies()
                 # Prioritize the scheduled group when its dispatch window is
                 # imminent. Recheck the fresh reply's deadline after the group.
-                if opening - utc_now() > LATE_DISPATCH_SLACK:
-                    dispatch_late()
+                dispatch_late(opening)
                 observer.poll()
                 remaining = (opening - utc_now()).total_seconds()
                 if remaining > 0:
@@ -1063,19 +1069,25 @@ def wait_for_open(
 
 def follow_receipts(service, plan, refresh):
     """A supervised command follows existing orders only, never resubmits them."""
-    closes = max((instant(line["closes_at"]) for line in plan["lines"]), default=None)
+    by_item = {line["item"]: instant(line["closes_at"]) for line in plan["lines"]}
     while True:
         now = utc_now()
         outcomes = service.reconcile(plan["id"], now=now, pending_only=True)
         refresh()
         emit(public_results(plan["id"], outcomes))
-        if (
-            not closes
-            or now >= closes
-            or not any(row["state"] in {"active", "unknown"} for row in outcomes)
-        ):
+        now = utc_now()
+        remaining_closes = [
+            closes for row in outcomes
+            if (closes := by_item.get(row["item"])) is not None
+            and now < closes
+            and (
+                row["state"] in {"active", "unknown"}
+                or row["state"] == "filled" and not row.get("reconciled")
+            )
+        ]
+        if not remaining_closes:
             return
-        sleep_open(min(30, (closes - now).total_seconds()))
+        sleep_open(min(30, (max(remaining_closes) - now).total_seconds()))
 
 
 if __name__ == "__main__":

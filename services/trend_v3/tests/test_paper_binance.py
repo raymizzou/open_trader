@@ -12,7 +12,7 @@ from trend_v3.binance_demo_probe import (
     HttpResponse,
     ProbeSecurityError,
 )
-from trend_v3.paper_futu import BrokerUnavailable
+from trend_v3.paper_futu import BrokerUnavailable, OrderPreflightRejected
 
 KEY = "offline-demo-api-key"
 SECRET = "offline-demo-api-secret"
@@ -573,6 +573,16 @@ def order_receipt(**changes):
         "avgPrice": "46692.8",
         **changes,
     }
+
+
+def test_place_market_rejects_unusable_reference_price_before_order():
+    http = account_http()
+    broker = demo_broker(http)
+    line = order_line(broker, reference_price="0")
+    with pytest.raises(OrderPreflightRejected) as rejected:
+        broker.place_market(line, "0.0022", TOKEN)
+    assert rejected.value.reason == "execution_conditions_unverified"
+    assert all(method == "GET" for method, *_ in http.calls)
 
 
 def test_place_market_long_short_and_reduce_only_exits():

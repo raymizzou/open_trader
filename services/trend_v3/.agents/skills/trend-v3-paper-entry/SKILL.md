@@ -1,6 +1,6 @@
 ---
 name: trend-v3-paper-entry
-description: Plan first paper entries and verified held-stock long exits from the verified Trend V3 daily report in its original scheduled tab, submit approved Futu SIMULATE orders for supported markets, and guide Ray's manual crypto paper orders in Futu App.
+description: Plan and submit approved Trend V3 paper entries from the original scheduled tab using Futu SIMULATE or configured Binance Demo USDT perpetuals, manage verified held-stock long exits, and guide manual crypto fallback in Futu App.
 ---
 
 # Trend V3 模拟盘开仓与持仓退出
@@ -11,7 +11,7 @@ T 日正式日报的原定时交互 tab 在每次修订交付核验后使用此�
 
 开仓以原定时 tab 中实际收到的明确用户回复为授权。全部记录在案且可归属的 V3 模拟股票多头（含普通回调开仓），以当期标的自身的「危险信号」、原始温度「平」或明确「右侧结束」任一条件按独立策略授权退出。会话记录证明回复来自该 tab；本期采用 tab 级信任。交付计划后，需确认的项目等用户本人回复。禁止代发授权、用引述代替授权或从其他 tab 接收授权。
 
-加密模拟盘走下文「加密模拟盘手工开仓」，由 Ray 在 Futu App 操作并回原 tab 说明结果。以下自动计划、编号、批准、开盘提交与回执命令继续用于其他受支持市场，不用于加密手工项目。
+配置 Binance Demo USDT 本位永续路由后，符合条件的 `CC.*` 永续项目进入自动计划和确认卡。原 tab 在 7×24 计划窗口内收到明确确认后，即时复核，报单前核实或设置 1x 杠杆，再提交模拟市价单。确认的报单时限为回复后 120 秒，最迟至项目的 `closes_at`。临近其他市场开盘时，先处理其已批准的定时报单，再在有效时限内提交永续项目。成交回执按原委托对账，已核实持仓在日报「加密货币」分区展示。下文的 30 秒报单时限适用于其他受支持市场。未配置该路由，或加密现货候选被列入手工开仓时，由 Ray 按下文「加密模拟盘手工开仓」在 Futu App 操作并回原 tab 说明结果。
 
 做空首次观察信号为前温度「凉」、当前「寒」或「冻」，并带当期精确「凉转寒」标签；两种初始仓位均为 2%。新版开仓资格由已认证的正式日报裁定。规划和报单前均核验实际借券、合约、模拟账户及资金条件。
 
