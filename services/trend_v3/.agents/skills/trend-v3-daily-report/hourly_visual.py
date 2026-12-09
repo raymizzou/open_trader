@@ -40,6 +40,10 @@ from trend_v3.paper_authority import (  # noqa: E402
     scheduled_launch,
     strict_json,
 )
+from trend_v3.paper_evidence import (  # noqa: E402
+    PARENT_DIRECTION_TEMPERATURES,
+    TEMPERATURES,
+)
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 PROBE_LOCK_ATTEMPTS = 50
@@ -190,10 +194,14 @@ def class_target_dates(board, row, report_day, observed):
 def lagging_composite_targets(
     board, row, report_day, updated, observed, *,
     update, changed_on_page, advanced=False, prior_version=None,
+    require_temperature=False,
 ) -> dict[str, str] | None:
     if (
         row.get("market") is not None or not board_text(row.get("source"))
-        or not threshold_strength(strength_value(row.get("strength")))
+        or not parent_temperature_eligible(
+            strength_value(row.get("strength")), row,
+            require_temperature=require_temperature,
+        )
     ):
         return None
     version = row.get("version")
@@ -254,6 +262,19 @@ def threshold_strength(strength):
     )
 
 
+def board_temperature(value):
+    return value if value in TEMPERATURES else None
+
+
+def parent_temperature_eligible(strength, row, *, require_temperature=False):
+    if not threshold_strength(strength):
+        return False
+    if "temperature" not in row and not require_temperature:
+        return True
+    direction = "long" if Decimal(strength) >= 80 else "short"
+    return row.get("temperature") in PARENT_DIRECTION_TEMPERATURES[direction]
+
+
 def completed_matches(state, name, key, row_date, member_targets=None):
     return (
         state.get("completed", {}).get(name) == key
@@ -284,7 +305,7 @@ def completed_targets_changed(
 def drilldown_candidate(
     state, row, updated, key, row_date, *, applicable, update, changed_on_page=False,
     series_progress=None, member_targets=None, lagging_composite=False,
-    class_targets=None,
+    class_targets=None, require_temperature=False,
 ):
     version = key[1] if key[0] == "class" else None
     name = row["name"]
@@ -301,7 +322,9 @@ def drilldown_candidate(
             or lagging_composite or targets_changed
         )
         and (applicable or lagging_composite)
-        and threshold_strength(strength)
+        and parent_temperature_eligible(
+            strength, row, require_temperature=require_temperature,
+        )
         and update not in ("stale", "updating")
         and board_text(row.get("source"))
         and (
@@ -330,7 +353,7 @@ def drilldown_candidate(
 def confirmed_ineligible_candidate(
     state, board, row, current, updated, observed, report_day, *,
     changed_on_page=False, lagging_targets=None, member_targets=None,
-    class_targets=None,
+    class_targets=None, require_temperature=False,
 ):
     if row is None:
         return True
@@ -359,8 +382,11 @@ def confirmed_ineligible_candidate(
             and not changed_on_page and not targets_changed
         )
         or (
-            update not in ("stale", "updating") and strength is not None
-            and Decimal(20) < Decimal(strength) < Decimal(80)
+            row.get("indicator") != "flashing_yellow"
+            and update not in ("stale", "updating") and strength is not None
+            and not parent_temperature_eligible(
+                strength, row, require_temperature=require_temperature,
+            )
         )
         or (
             not lagging_targets
@@ -370,16 +396,21 @@ def confirmed_ineligible_candidate(
 
 
 def publishable_fact_signature(row, current):
-    return [
+    facts = [
         strength_value(row["strength"]),
         valid_date(row.get("row_date")),
         row.get("market"),
         class_version_key(row, current),
     ]
+    if "temperature" in row:
+        facts.append(row["temperature"])
+    return facts
 
 
 def publishable_fact_matches(prior, current):
-    if not (isinstance(prior, list) and len(prior) == 4):
+    if not (
+        isinstance(prior, list) and len(prior) == len(current) and len(prior) in (4, 5)
+    ):
         return False
     old_strength = strength_value(prior[0])
     return (
@@ -483,12 +514,27 @@ def class_roster_facts(rows):
             "strength": strength_value(row.get("strength")),
             "version": row.get("version"), "indicator": row.get("indicator"),
             "row_date": valid_date(row.get("row_date")),
-        }
+        } | (
+            {"temperature": board_temperature(row["temperature"])}
+            if "temperature" in row else {}
+        )
         for row in rows
     }
 
 
-def class_changed_on_page(current, previous, *, strength_crossing=True):
+def class_changed_on_page(
+    current, previous, *, strength_crossing=True, require_temperature=False,
+):
+    temperature_changed = current.get("temperature") != previous.get("temperature")
+    crossed = (
+        (strength_crossing or temperature_changed)
+        and parent_temperature_eligible(
+            current["strength"], current, require_temperature=require_temperature,
+        )
+        and not parent_temperature_eligible(
+            previous["strength"], previous, require_temperature=require_temperature,
+        )
+    )
     return (
         (
             board_text(current["version"])
@@ -497,10 +543,7 @@ def class_changed_on_page(current, previous, *, strength_crossing=True):
         or current["row_date"] != previous["row_date"]
         or (current["indicator"] != "flashing_yellow"
             and previous["indicator"] == "flashing_yellow")
-        or (
-            strength_crossing and threshold_strength(current["strength"])
-            and not threshold_strength(previous["strength"])
-        )
+        or crossed
     )
 
 
@@ -618,6 +661,7 @@ def board_observation(state, args, board, observed):
         scope["pending_candidates"] = {}
     rows_by_name = {row["name"]: row for row in rows}
     roster_facts = class_roster_facts(rows)
+    require_temperature = any("temperature" in row for row in rows)
     changed = set()
     lagging_changed = set()
     if previous_roster.get("page_timestamp") == current:
@@ -632,7 +676,9 @@ def board_observation(state, args, board, observed):
         changed.update(
             name for name, facts in roster_facts.items()
             if name in publishable_facts and name in previous_facts
-            and class_changed_on_page(facts, previous_facts[name])
+            and class_changed_on_page(
+                facts, previous_facts[name], require_temperature=require_temperature,
+            )
         )
         lagging_changed.update(previous_roster.get("changed_lagging_classes", []))
         lagging_changed.update(
@@ -644,6 +690,7 @@ def board_observation(state, args, board, observed):
                     name in previous_facts and class_changed_on_page(
                         roster_facts[name], previous_facts[name],
                         strength_crossing=False,
+                        require_temperature=require_temperature,
                     )
                 )
             )
@@ -673,6 +720,7 @@ def board_observation(state, args, board, observed):
             board, row, args.day, updated, observed, update=updates[name],
             changed_on_page=name in lagging_changed, advanced=state.get("advanced"),
             prior_version=prior_versions.get(name),
+            require_temperature=require_temperature,
         ))
     }
     composite_targets = declared_member_targets(board, args.day, observed)
@@ -705,7 +753,9 @@ def board_observation(state, args, board, observed):
             or (
                 row.get("indicator") != "flashing_yellow"
                 and (score := strength_value(row.get("strength"))) is not None
-                and Decimal(20) < Decimal(score) < Decimal(80)
+                and not parent_temperature_eligible(
+                    score, row, require_temperature=require_temperature,
+                )
             )
         ):
             del pending_series[name]
@@ -737,7 +787,7 @@ def board_observation(state, args, board, observed):
             series_progress=progress,
             member_targets=member_targets_by_class.get(name),
             lagging_composite=name in lagging,
-            class_targets=class_targets,
+            class_targets=class_targets, require_temperature=require_temperature,
         ):
             candidates[name] = candidate
     pending = {
@@ -753,7 +803,7 @@ def board_observation(state, args, board, observed):
             member_targets=(
                 member_targets_by_class.get(name) or item.get("member_targets")
             ),
-            class_targets=class_targets,
+            class_targets=class_targets, require_temperature=require_temperature,
         )
     }
     pending.update(candidates)
@@ -1347,7 +1397,10 @@ COUNT_PROOF = (
     "removed_count", "removed_evidence", "tail_reconciled", "reconciliation_evidence",
 )
 BOARD_PROOF = ("app", "page", "group", "header_count", *COUNT_PROOF)
-BOARD_ROW = ("name", "strength", "row_date", "version", "source", "market", "indicator")
+BOARD_ROW = (
+    "name", "strength", "row_date", "version", "source", "market", "indicator",
+    "temperature",
+)
 
 
 def select_fields(value, fields):
@@ -1670,6 +1723,7 @@ def eligible_observations(
             if not (
                 visual_scope(record) and isinstance(rows, list)
                 and list(roster.values()) == rows
+                and all(row.get("temperature") in (None, *TEMPERATURES) for row in rows)
                 and (not record["complete"] or full_board_rows(record))
             ):
                 raise ValueError("invalid visual board scope, rows or completeness")
@@ -1704,6 +1758,7 @@ def same_page_board_subset(record, baseline):
             or row.get("row_date") not in (None, old.get("row_date"))
             or (board_text(row.get("market")) and row["market"] != old.get("market"))
             or ("indicator" in row and row["indicator"] != old.get("indicator"))
+            or row.get("temperature") != old.get("temperature")
         ):
             return False
         strength = strength_value(row.get("strength"))
@@ -1926,6 +1981,7 @@ def matches_board_head(rows, baseline_rows, current):
             and row_date and row_date == valid_date(old.get("row_date"))
             and Decimal(strength) == Decimal(old_strength)
             and indicator in (None, "green") and indicator == old.get("indicator")
+            and row.get("temperature") == old.get("temperature")
             and class_version_key(row, current) == class_version_key(old, current)
             and (
                 not board_text(row.get("market")) or row["market"] == old.get("market")
@@ -2045,6 +2101,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     projected_targets = {
         row["name"]: row.get("member_targets") for row in projected["rows"]
     }
+    require_temperature = any("temperature" in row for row in baseline["rows"])
     for row in baseline["rows"]:
         name = row["name"]
         key = class_version_key(row, current)
@@ -2070,6 +2127,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             board, row, args.day, updated, observed, update=update,
             changed_on_page=name in lagging_changed, advanced=state.get("advanced"),
             prior_version=prior_versions.get(name),
+            require_temperature=require_temperature,
         )
         if drilldown_candidate(
             state, row, updated, key,
@@ -2077,7 +2135,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             changed_on_page=name in changed or name in lagging_changed,
             member_targets=composite_targets if row.get("market") is None else None,
             lagging_composite=bool(lagging_targets),
-            class_targets=class_targets,
+            class_targets=class_targets, require_temperature=require_temperature,
         ):
             return "pending_candidates"
     prior_facts = read_publishable_facts(scope["publishable_by_page"], current)
@@ -2186,6 +2244,8 @@ def projected_board_acquisition(board, baseline, day, launch, cutoff):
             if board_text(proof.get(key))
         ),
     )
+    if complete and rows and all("temperature" in row for row in rows.values()):
+        acquisition["temperature_schema"] = 1
     if not complete:
         included_times = (
             row["observed_at"] for row in board["rows"] if row["name"] in rows

@@ -6316,3 +6316,67 @@ def test_yellow_cards_retain_verified_metrics_without_watch_or_open_eligibility(
             {"gaps": {}, "instruments": {}, "board_version": report["board_version"]},
         )
         assert candidate is None and reason == "data_date_unverified"
+
+
+def test_dated_projection_blocks_watch_eligible_when_parent_not_updated_or_flat():
+    from test_hourly_collection import control
+
+    api = control()
+    day, target = "2026-12-09", "2026-12-08"
+    report, _ = test_paper_entry.report("600566.SH")
+    report.update(
+        date=day,
+        cutoff=f"{day}T08:30:00+08:00",
+        selection_mode="threshold-v1",
+    )
+    [group] = report["long"]
+    group["name"] = "老登资产代表"
+    [asset] = group["direct"]
+    asset.update(name="济川药业", market="CN", currency="CNY", data_date=target)
+    parent = {
+        "name": group["name"],
+        "strength": 83,
+        "row_date": "2026-12-07",
+        "temperature": "温",
+    }
+    collection = report["collection"]
+    collection["targets"] = {"CN": target}
+    collection["target_evidence"] = {
+        "CN": {
+            "state": "verified",
+            "kind": "equity",
+            "report_date": day,
+            "basis_date": target,
+            "sessions": [target],
+            "covered_through": target,
+            "source": "fixture CN calendar",
+        }
+    }
+    collection["parent_board"] = {
+        "state": "verified",
+        "source": "fixture parent board",
+        "version": report["board_version"],
+        "temperature_schema": 1,
+        "groups": [parent],
+    }
+    for path, proof in collection["evidence"].items():
+        if path.startswith("/long/0/direct/0/"):
+            proof.update(market="CN", data_date=target)
+
+    def projected_asset():
+        projected, _ = api.dated_projection(report)
+        [card] = projected["long"][0]["direct"]
+        assert card["_card_current"] is True
+        assert card["trend"] == "热" and card["signal_events"] == ["温转热"]
+        return card
+
+    lagging = projected_asset()
+    assert lagging["watch_eligible"] is False
+    assert lagging["reason"] == "父类行情日期或观察证据待核"
+    parent.update(row_date=target, temperature="平")
+    flat = projected_asset()
+    assert flat["watch_eligible"] is False
+    assert flat["reason"] == "大类当前温度不符合该方向开仓纪律（大类为平或反向）"
+    parent["temperature"] = "温"
+    assert projected_asset()["watch_eligible"] is True
+    assert asset["watch_eligible"] is True

@@ -5061,25 +5061,27 @@ DEC8_STOCKS = (
 )
 
 
-def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
-    """Freeze a 12/08 synthetic native inventory with its independently dated close."""
-    cutoff = cutoff or f"{DEC8}T08:30:00+08:00"
+def dec8_bridge(root, groups, *, original_scores=None, cutoff=None, report_day=DEC8):
+    """Freeze synthetic native observations and their prior-day close."""
+    report_date = datetime.fromisoformat(report_day).date()
+    data_day = (report_date - timedelta(days=1)).isoformat()
+    cutoff = cutoff or f"{report_day}T08:30:00+08:00"
     info = {
-        "report_date": DEC8, "revision": "v02", "cutoff": cutoff,
+        "report_date": report_day, "revision": "v02", "cutoff": cutoff,
         "source": {"commit": RELEASE}, "projection_sha256": "b" * 64,
         "selection_sha256": "c" * 64,
     }
     binding = {field: info[field] for field in paper_evidence.BRIDGE_SCOPE}
     projection = {
-        "date": DEC8, "cutoff": cutoff, "board_version": DEC8_BOARD_VERSION,
+        "date": report_day, "cutoff": cutoff, "board_version": DEC8_BOARD_VERSION,
         "board_date": None,
         "selection_mode": "threshold-v1", "long": [],
     }
     collection = projection["collection"] = {
-        "targets": {"CN": DEC7, "参考汇率": None},
+        "targets": {"CN": data_day, "参考汇率": None},
         "target_evidence": {"CN": {
-            "state": "verified", "kind": "equity", "report_date": DEC8,
-            "basis_date": DEC7, "covered_through": DEC7, "sessions": [DEC7],
+            "state": "verified", "kind": "equity", "report_date": report_day,
+            "basis_date": data_day, "covered_through": data_day, "sessions": [data_day],
             "source": "fixture verified CN calendar",
         }},
         "evidence": {},
@@ -5091,13 +5093,13 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
         "source": "fixture board", "groups": parents, "row_count": len(groups),
     }
     observations, records, components = [], [], []
-    native_path = f"{DEC8}/v02/bridge-native.json"
-    components_path = f"{DEC8}/v02/component-observations.json"
+    native_path = f"{report_day}/v02/bridge-native.json"
+    components_path = f"{report_day}/v02/component-observations.json"
     frame = "frames/laodeng.png#row"
     for index, (group, board_strength, indicator, members) in enumerate(groups):
         parents.append({
             "name": group, "indicator": indicator, "market": None,
-            "strength": board_strength, "row_date": DEC7,
+            "strength": board_strength, "row_date": data_day,
         })
         direct = []
         coverage = {"state": "complete", "instrument_ids": []}
@@ -5106,7 +5108,7 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
             "coverage": coverage,
         })
         collection["evidence"][f"/long/{index}/coverage"] = receipt(
-            group, coverage, market="BOARD", kind=None, day=DEC7,
+            group, coverage, market="BOARD", kind=None, day=data_day,
             version=DEC8_BOARD_VERSION,
         )
         for offset, member in enumerate(members):
@@ -5115,11 +5117,12 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
             coverage["instrument_ids"].append(owner)
             direct.append({
                 "code": code, "name": name, "market": "CN", "currency": "CNY",
-                "instrument_type": kind, "instrument_id": owner, "data_date": DEC7,
+                "instrument_type": kind, "instrument_id": owner, "data_date": data_day,
             })
             where = f"{native_path}#$.data[{len(records)}]"
             records.append({
-                "tmId": owner, "tickerSymbol": code, "asset": "CN", "asOfDate": DEC7,
+                "tmId": owner, "tickerSymbol": code, "asset": "CN",
+                "asOfDate": data_day,
                 "trendTemperaturePrev": "温", "trendTemperatureCurr": current,
                 "tickerLabels": labels, "indicator": None,
             })
@@ -5127,7 +5130,7 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
                 "projection_path": f"/long/{index}/direct/{offset}", "identity": owner,
                 "code": code, "name": name, "market": "CN", "instrument_type": kind,
                 "currency": "CNY", "direction": "long", "group": group,
-                "section": "大类直属", "target_day": DEC7, "actual_day": DEC7,
+                "section": "大类直属", "target_day": data_day, "actual_day": data_day,
                 "state": state, "removed": False,
                 "report_action": (
                     "first_observation" if state == "qualified" else "none"
@@ -5151,15 +5154,15 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
                     "class_page_version": DEC8_COMPONENT_VERSION,
                 }
                 components.append({
-                    "group": group, "direction": "long", "report_date": DEC8,
+                    "group": group, "direction": "long", "report_date": report_day,
                     "identity": owner, "code": code, "market": "CN",
-                    "instrument_type": kind, "data_date": DEC7, "state": "verified",
+                    "instrument_type": kind, "data_date": data_day, "state": "verified",
                     "class_page_version": DEC8_COMPONENT_VERSION,
                     "class_page_source": frame,
                     "class_page_strength": (original_scores or {}).get(code, strength),
                 })
             observations.append(row)
-    directory = root / DEC8 / "v02"
+    directory = root / report_day / "v02"
     directory.mkdir(parents=True, mode=0o700)
     native = private_input(
         directory, "bridge-native.json", {"data": records, "observed_at": cutoff},
@@ -5171,7 +5174,7 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
         directory, "component-observations.json",
         {"board_version": DEC8_BOARD_VERSION, "records": components},
     )
-    frame_file = root / DEC8 / frame.split("#")[0]
+    frame_file = root / report_day / frame.split("#")[0]
     frame_file.parent.mkdir(mode=0o700)
     frame_file.write_bytes(b"synthetic component-page frame")
     frame_file.chmod(0o600)
@@ -5188,6 +5191,272 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
         },
     }
     return projection, selection, info
+
+
+@pytest.mark.parametrize(
+    "cutoff", ["2026-12-08T21:05:00+08:00", "2026-12-09T09:35:00+08:00"]
+)
+def test_lagging_composite_parent_excluded_from_plan_and_handoff_until_updated(
+    tmp_path,
+    delivery_host,
+    cutoff,
+):
+    report_day = "2026-12-09"
+    evidence = tmp_path / "reports/_evidence"
+    bundle = dec8_bridge(
+        evidence,
+        [
+            (
+                LAODENG,
+                83,
+                "green",
+                [
+                    (
+                        "600566.SH",
+                        "济川药业",
+                        85,
+                        "热",
+                        "stock",
+                        ["温转热"],
+                        "qualified",
+                    ),
+                ],
+            ),
+        ],
+        cutoff=cutoff,
+        report_day=report_day,
+    )
+    projection, selection, info = bundle
+    collection = projection["collection"]
+    add_mixed_parent_targets(collection, report_day, DEC8, DEC8)
+    [parent] = collection["parent_board"]["groups"]
+    parent.update(row_date=DEC7, temperature="温")
+    [row] = paper_facts.retained_bridge(
+        projection, selection, info, evidence, for_paper=True
+    )
+    assert row["state"] == "qualified"
+    now = datetime.fromisoformat(cutoff) + timedelta(minutes=5)
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{DEC8} 15:00:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    broker = FutuPaperBroker(config, sdk=sdk)
+
+    def preflight():
+        [item] = paper_facts.preflight_observations(
+            [row],
+            projection,
+            selection,
+            evidence,
+            broker,
+            now,
+            allow_late=True,
+        ).values()
+        return item
+
+    def plan(db):
+        service = paper_entry.PaperEntry(
+            tmp_path / db, broker, session() | {"date": report_day}
+        )
+        return paper_cli.plan_report(service, bundle, evidence, now)
+
+    def phase():
+        created = datetime.fromisoformat(f"{DEC8}T20:00:00+08:00")
+        owner = {"day": report_day, "created_ms": int(created.timestamp() * 1000)}
+        return delivery_host.handoff_phase(
+            tmp_path, tmp_path, owner, info, now, frozen=bundle
+        )
+
+    assert preflight().get("reason") == "parent_market_data_unverified"
+    blocked = plan("blocked.sqlite")
+    assert blocked["lines"] == []
+    assert blocked["skipped"] == [
+        {"code": "600566.SH", "reason": "parent_market_data_unverified"}
+    ]
+    assert "父类行情日期或观察证据待核" in str(blocked["display"])
+    assert sdk.quote_calls == []
+    if cutoff.startswith(DEC8):
+        assert phase() is None
+
+    parent["row_date"] = DEC8
+    if not cutoff.startswith(DEC8):
+        sdk.snapshot_time = f"{report_day} 09:40:00"
+    assert "route" in preflight()
+    assert [line["code"] for line in plan("updated.sqlite")["lines"]] == ["SH.600566"]
+    if cutoff.startswith(DEC8):
+        assert phase() == "planning"
+
+    mixed = deepcopy(projection)
+    mixed["date"] = "2026-11-27"
+    add_mixed_parent_targets(
+        mixed["collection"], mixed["date"], "2026-11-26", "2026-11-25"
+    )
+    [mixed_parent] = mixed["collection"]["parent_board"]["groups"]
+    members = [
+        row | {"market": market, "target_day": day}
+        for market, day in (("CN", "2026-11-26"), ("US", "2026-11-25"))
+    ]
+    mixed_parent["row_date"] = "2026-11-25"
+    for member in members:
+        assert (
+            paper_evidence.parent_class_entry_gap(mixed, member)
+            == "parent_market_data_unverified"
+        )
+    mixed_parent["row_date"] = "2026-11-26"
+    for member in members:
+        assert paper_evidence.parent_class_entry_gap(mixed, member) is None
+
+
+def add_mixed_parent_targets(collection, report_day, basis, us_day):
+    for market, expected in (("CN", basis), ("HK", basis), ("US", us_day)):
+        collection["targets"][market] = expected
+        collection["target_evidence"][market] = {
+            "state": "verified",
+            "kind": "equity",
+            "report_date": report_day,
+            "basis_date": basis,
+            "covered_through": basis,
+            "sessions": [expected],
+            "source": f"fixture verified {market} calendar",
+        }
+
+
+def test_parent_class_temperature_and_strength_gate_blocks_flat_or_mismatched_entries(
+    tmp_path,
+    delivery_host,
+):
+    cutoff = f"{DEC7}T21:05:00+08:00"
+    evidence = tmp_path / "reports/_evidence"
+    bundle = dec8_bridge(
+        evidence,
+        [
+            (
+                LAODENG,
+                83,
+                "green",
+                [
+                    (
+                        "600566.SH",
+                        "济川药业",
+                        85,
+                        "热",
+                        "stock",
+                        ["温转热"],
+                        "qualified",
+                    ),
+                ],
+            ),
+            (
+                "股指期权",
+                83,
+                "green",
+                [
+                    (
+                        "90007852",
+                        "深证100ETF沽3月4100",
+                        83,
+                        "热",
+                        "option",
+                        ["温转热"],
+                        "qualified",
+                    ),
+                ],
+            ),
+        ],
+        cutoff=cutoff,
+    )
+    projection, selection, info = bundle
+    board = projection["collection"]["parent_board"]
+    parent, option = board["groups"]
+    parent.update(strength=77, temperature="平")
+    option["temperature"] = "平"
+    rows = paper_facts.retained_bridge(
+        projection, selection, info, evidence, for_paper=True
+    )
+    now = datetime.fromisoformat(cutoff) + timedelta(minutes=5)
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{DEC7} 15:00:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    broker = FutuPaperBroker(config, sdk=sdk)
+
+    def reasons():
+        facts = paper_facts.preflight_observations(
+            rows,
+            projection,
+            selection,
+            evidence,
+            broker,
+            now,
+            allow_late=True,
+        )
+        return {
+            item["observation"]["group"]: item.get("reason") for item in facts.values()
+        }
+
+    assert reasons() == {
+        LAODENG: "parent_class_strength_ineligible",
+        "股指期权": "parent_class_temperature_ineligible",
+    }
+    parent["strength"] = 83
+    assert reasons() == dict.fromkeys(
+        (LAODENG, "股指期权"),
+        "parent_class_temperature_ineligible",
+    )
+    service = paper_entry.PaperEntry(
+        tmp_path / "flat.sqlite",
+        broker,
+        session() | {"date": DEC8},
+    )
+    plan = paper_cli.plan_report(service, bundle, evidence, now)
+    assert plan["lines"] == []
+    assert "大类当前温度不符合该方向开仓纪律（大类为平或反向）" in str(plan["display"])
+    owner = {
+        "day": DEC8,
+        "created_ms": int(datetime.fromisoformat(cutoff).timestamp() * 1000),
+    }
+    assert (
+        delivery_host.handoff_phase(tmp_path, tmp_path, owner, info, now, frozen=bundle)
+        is None
+    )
+    assert sdk.quote_calls == []
+
+    short = {"group": "港股", "direction": "short", "target_day": DEC7}
+    short_parent = {"name": "港股", "market": "HK", "row_date": DEC7, "strength": 20}
+    board["groups"].append(short_parent)
+    for value in ("平", "温"):
+        short_parent["temperature"] = value
+        assert (
+            paper_evidence.parent_class_entry_gap(
+                projection,
+                short,
+            )
+            == "parent_class_temperature_ineligible"
+        )
+    short_parent["temperature"] = "凉"
+    assert paper_evidence.parent_class_entry_gap(projection, short) is None
+
+    del short_parent["temperature"]
+    assert (
+        paper_evidence.parent_class_entry_gap(
+            projection,
+            short,
+        )
+        == "parent_class_temperature_unverified"
+    )
+    del parent["temperature"]
+    del option["temperature"]
+    assert paper_evidence.parent_class_entry_gap(projection, short) is None
+    board["temperature_schema"] = 1
+    for value in (None, "不可辨认"):
+        short_parent["temperature"] = value
+        assert (
+            paper_evidence.parent_class_entry_gap(
+                projection,
+                short,
+            )
+            == "parent_class_temperature_unverified"
+        )
 
 
 def test_long_observation_signal_includes_boiling():

@@ -5819,3 +5819,85 @@ def test_probe_and_board_handle_calendar_change_after_class_version_page_advance
         assert [(row["instrument_id"], row["data_date"]) for row in members] == [
             ("new-CN", old), ("new-HK", day),
         ]
+
+
+@pytest.mark.parametrize("scenario", ["roster", "same-page"])
+def test_hourly_visual_gates_drilldown_by_parent_temperature_and_preserves_early_lagging_warm(  # noqa: E501
+    host,
+    scenario,
+):
+    day, report_day, prior = "2026-12-08", "2026-12-09", "2026-12-07"
+    name = "老登资产代表"
+    page = f"{day}T17:40+08:00"
+    applicability = {"applicability": {"builtin": True}}
+
+    def read(action, clock, rows, *, stamp=page):
+        return host.skill(action, board(f"{day}T{clock}", stamp, rows) | applicability)
+
+    def acquisition(clock):
+        exported = host.run_offline(
+            visual_export_command(
+                host,
+                f"{day}T{clock}+08:00",
+                day=report_day,
+                launched_at=f"{day}T16:00+08:00",
+            ),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert exported.returncode == 0, exported.stderr
+        return json.loads(exported.stdout)["board_acquisition"]
+
+    warm = group(name, market=None, data_date=prior, strength=83, temperature="温")
+    host.tick(f"{day}T16:00:00")
+    read(
+        "board",
+        "16:01:00",
+        [warm | {"indicator": None, "version": "v1"}],
+        stamp=f"{day}T09:10+08:00",
+    )
+    host.tick(f"{day}T19:00:00")
+    if scenario == "roster":
+        rows = [
+            warm,
+            group(
+                "股指期权", market="CN", strength=83, data_date=day, temperature="平"
+            ),
+            group("港股", market="HK", strength=20, data_date=day, temperature="平"),
+            group("香港ETF", market="HK", strength=17, data_date=day, temperature="凉"),
+        ]
+        result = read("board", "19:01:00", rows)
+        assert result["candidates"] == [name, "香港ETF"]
+        assert result["publishable_classes"] == ["股指期权", "港股", "香港ETF"]
+        snapshot = acquisition("19:10")
+        assert snapshot["temperature_schema"] == 1
+        assert {row["name"]: row["temperature"] for row in snapshot["rows"]} == {
+            name: "温",
+            "股指期权": "平",
+            "港股": "平",
+            "香港ETF": "凉",
+        }
+
+        host.tick(f"{day}T20:00:00")
+        missing = group("缺温度大类", market="CN", strength=89, data_date=day)
+        result = read("board", "20:01:00", [*rows, missing])
+        assert "缺温度大类" not in result["candidates"]
+        assert "缺温度大类" in result["publishable_classes"]
+        assert "temperature_schema" not in acquisition("20:05")
+        return
+
+    warm.update(indicator=None, version="v2")
+    assert read("board", "19:01:00", [warm])["candidates"] == [name]
+    host.tick(f"{day}T20:00:00")
+    flat = warm | {"temperature": "平"}
+    assert read("probe", "20:01:00", [flat])["scan_required"] is True
+    assert read("board", "20:02:00", [flat])["candidates"] == []
+    [parent] = acquisition("20:05")["rows"]
+    assert parent["temperature"] == "平"
+
+    host.tick(f"{day}T21:00:00")
+    same_page_warm = flat | {"temperature": "温"}
+    result = read("probe", "21:01:00", [same_page_warm])
+    assert result["scan_required"] is True and result["reason"] == "board_head_changed"
+    assert read("board", "21:02:00", [same_page_warm])["candidates"] == [name]

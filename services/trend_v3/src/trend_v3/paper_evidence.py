@@ -11,6 +11,11 @@ from .paper_public import format_quantity as format_quantity
 from .paper_public import quantity_decimal as quantity_decimal
 
 SIGNALS = {"long": ("温", "热", "温转热"), "short": ("凉", "寒", "凉转寒")}
+TEMPERATURES = ("冻", "寒", "凉", "平", "温", "热", "沸")
+PARENT_DIRECTION_TEMPERATURES = {
+    "long": ("温", "热", "沸"),
+    "short": ("凉", "寒", "冻"),
+}
 EXTREME_TEMPERATURE = {"long": "沸", "short": "冻"}
 
 BOARD_SEATS = (1, 2)
@@ -313,6 +318,115 @@ def target(collection, market, report_day):
     if any(value is None or value > basis for value in sessions):
         return None
     return expected if max(sessions) == expected else None
+
+
+def parent_class_entry_gap(report, row):
+    """Return the first missing or ineligible parent fact for a threshold entry."""
+    collection = report.get("collection") or {}
+    parent = collection.get("parent_board")
+    if report.get("selection_mode") != "threshold-v1" or not isinstance(parent, dict):
+        return None
+    groups = parent.get("groups")
+    if (
+        parent.get("state") != "verified" or not text(parent.get("source"))
+        or parent.get("version") != report.get("board_version")
+        or not isinstance(groups, list)
+    ):
+        return "parent_market_data_unverified"
+    matches = [group for group in groups
+               if isinstance(group, dict) and group.get("name") == row.get("group")]
+    direction = row.get("direction")
+    if len(matches) != 1 or direction not in PARENT_DIRECTION_TEMPERATURES:
+        return "parent_market_data_unverified"
+    [parent_row] = matches
+    if gap := _parent_class_date_gap(
+        collection, parent, parent_row, day(report.get("date")), row,
+    ):
+        return gap
+    if "strength" in parent_row:
+        strength = decimal(parent_row["strength"])
+        if strength is None or not 0 <= strength <= 100:
+            return "parent_class_strength_ineligible"
+    else:
+        strength = next((
+            decimal(group["board_strength"]) for group in report.get(direction, [])
+            if isinstance(group, dict) and group.get("name") == row.get("group")
+            and group.get("board_strength") is not None
+        ), None)
+    if strength is not None and (
+        (direction == "long" and strength < 80)
+        or (direction == "short" and strength > 20)
+    ):
+        return "parent_class_strength_ineligible"
+
+    if parent.get("temperature_schema") == 1 or any(
+        isinstance(group, dict) and "temperature" in group for group in groups
+    ):
+        temperature = parent_row.get("temperature")
+        if temperature not in TEMPERATURES:
+            return "parent_class_temperature_unverified"
+        if temperature not in PARENT_DIRECTION_TEMPERATURES[direction]:
+            return "parent_class_temperature_ineligible"
+    return None
+
+
+def _entry_market(market):
+    market = BRIDGE_MARKETS.get(market, market)
+    return "CN" if market in ("SH", "SZ") else market
+
+
+def _parent_class_date_gap(collection, parent, parent_row, report_day, row):
+    member_market = row.get("market")
+    if report_day is not None and text(member_market) and not (
+        target(collection, _entry_market(member_market), report_day)
+        or target(collection, member_market, report_day)
+    ):
+        return "market_calendar_unverified"
+    if parent_row.get("indicator") == "flashing_yellow":
+        return "parent_market_data_unverified"
+    if "row_date" in parent_row:
+        parent_day = day(parent_row["row_date"])
+    elif "data_date" in parent:
+        parent_day = day(parent["data_date"])
+    else:
+        parent_day = target(collection, "BOARD", report_day) if report_day else None
+    if parent_day is None:
+        return "parent_market_data_unverified"
+    if report_day and parent_day >= report_day:
+        return "parent_market_data_unverified"
+
+    member_day = day(row.get("target_day"))
+    market = parent_row.get("market")
+    targets = collection.get("targets") or {}
+    proofs = collection.get("target_evidence") or {}
+    if text(market):
+        normalized = _entry_market(market)
+        expected = (
+            target(collection, market, report_day)
+            or target(collection, normalized, report_day)
+        ) if report_day else None
+        if expected is not None:
+            return "parent_market_data_unverified" if parent_day != expected else None
+        if (
+            (member_day and parent_day < member_day)
+            or market in targets or normalized in targets
+            or market in proofs or normalized in proofs
+        ):
+            return "parent_market_data_unverified"
+    elif market is None:
+        verified_days = {
+            when for name in targets if name != "BOARD" and report_day
+            and (when := target(collection, name, report_day)) is not None
+        }
+        latest = max(verified_days) if verified_days else (
+            target(collection, "BOARD", report_day) if report_day else None
+        )
+        if (
+            (member_day and parent_day < member_day)
+            or (latest and parent_day != latest)
+        ):
+            return "parent_market_data_unverified"
+    return None
 
 
 def opening(facts, market, report_day, expected):

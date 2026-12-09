@@ -27,6 +27,11 @@ PAPER_REASONS = {
     "board_unverified": "榜单日期或版本证据待核",
     "platform_close_unverified": "平台收盘批更新待核或仍为盘中版本",
     "market_calendar_unverified": "市场适用交易日日历待核",
+    "parent_class_temperature_ineligible": (
+        "大类当前温度不符合该方向开仓纪律（大类为平或反向）"
+    ),
+    "parent_class_temperature_unverified": "大类母榜温度证据待核",
+    "parent_class_strength_ineligible": "大类母榜强度未达该方向开仓门槛",
     "parent_market_data_unverified": "父类行情日期或观察证据待核",
     "observation_time_unverified": "标的实际观察时间待核或晚于截至",
     "verified_no_signal": "已核实无开仓信号",

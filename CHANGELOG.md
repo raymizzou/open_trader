@@ -4,6 +4,14 @@
 
 # Changelog
 
+## 2026-12-09 — Trend V3 修复小时视觉刷新滞留、内置分市场日历、解耦成分页时间、跨市场滞后组合下钻及母榜大类温度/更新开仓门禁
+
+- 更新 `trend-animals-visual/SKILL.md`、`trend-v3-daily-report/SKILL.md`、`trend-v3-paper-entry/SKILL.md` 与 `host/run-daily.py`：每轮小时 `probe` / `board` 截屏前必须先点一次趋势动物Pro 底栏中央「刷新」并等待页头与可见行加载稳定，解决常驻小程序持续读取早盘缓存页的问题；同步在定时指令中说明可选 `--builtin-calendars` 内置市场日历入口，并要求逐行记录母榜大类自身温度 `temperature`。
+- 新增 `src/trend_v3/market_calendars.py` 与 `collection.py builtin-calendars` CLI，并在 `hourly_visual.py` 支持显式 `--builtin-calendars` / `applicability.builtin: true`：内置 2026 年官方交易所休市表（覆盖 `CN`、`CFFEX`、`SHFE`、`HK`（含半日市）、`US` 与 7×24 `加密币`），自动按报告日计算各市场最近适用交易日并允许显式覆盖；超出已覆盖年份或显式非法证明仍失败关闭，未启用内置日历的旧版纯观察输入保持原有失败关闭行为。
+- 解除 `hourly_visual.py` 中成分页时间戳必须字面等于母榜时间戳的强耦合（修复 `12/08 16:30` 国债期货/股指期权页被 `12/08 17:40` 母榜拒收为 `version_unverified` 的问题）：改按目标交易日、亚太日间市场收盘门槛（`CN/SHFE` 与 `CFFEX` 股指期货 15:00、`CFFEX` 国债期货及默认 15:15、`HK` 16:00/半日市 12:00）与离线导出下界校验新鲜度；无固定收盘钟点的 `US`（23 小时交易）与 `加密币` 结合完整榜、部分榜及启动基线旧水位核验（亚太有收盘门槛的市场不再受母榜旧行时钟阻拦），同时保留显式 `class_version`、期权系列身份/到期组与历史成员对比校验。
+- 在 `hourly_visual.py` 新增跨市场滞后组合大类下钻（4a 规则）与母榜大类温度采集/下钻门禁：当 `market=None` 的组合大类（如「老登资产代表」）母榜强度达标（≥80/≤20）、显式母榜温度在同侧（做多∈`温/热/沸`、做空∈`凉/寒/冻`）且本轮有明确更新信号（当日绿点、基于既有前版的显式类版次推进或同页变化；被动相对排名浮动不触发）时，即使组合行副标日期仍滞后前一日（如 `12-07`），也允许提前下钻抓取成分页证据而不伪造父类日期；综合类（含混合节假日）成分页核验及离线导出按各标的所属市场 `target_day`、成分页日期上界与收盘门槛严格区分当期最新与陈旧标的；若母榜大类显式温度为 `平`、反向或在带温度母榜中缺失，则跳过下钻并清理未完成候选，同页 `平→温` / `温→平` 变化可被 `probe` 与 `board` 实时感知，完整带温母榜导出自动标记 `temperature_schema: 1`。
+- 在 `src/trend_v3/paper_evidence.py` 新增共享权威开仓/计划门禁 `parent_class_entry_gap`，并接入 `paper_facts.py::preflight_observations`、`host/daily_host.py::handoff_phase`、`collection.py::dated_projection` 及 `paper_public.py::PAPER_REASONS`：对 `threshold-v1` 报告无条件校验（不区分盘前/盘后，且位于期权/加密/OpenD 路由之前），当父类母榜闪黄或 `row_date` 未更新至最新已核实目标日（如滞后 `12-07` 的老登资产代表）时返回 `parent_market_data_unverified`（缺失成员市场日历时优先返回 `market_calendar_unverified`），当带温母榜大类温度为 `平`/反向/缺失或母榜强度未达门槛时返回 `parent_class_temperature_ineligible` / `parent_class_temperature_unverified` / `parent_class_strength_ineligible`，将其排除出 `watch_eligible`、模拟盘开仓计划与 T−1 晚间规划交接；待母榜更新至目标日且同时满足强度与同侧温度后自动放行转正。历史无温度旧报告保持兼容，既有持仓退出（`paper_exit.py`）与常规交易时段（`paper_facts.py` 盘前收盘校验）契约不变；此为源码候选，Mini 定时发布切换及宿主机仓外私有分组阅读器（`private-entry-releases`）对齐需另行授权。
+
 ## 2026-12-09 — Trend V3 修复微信强制下线弹窗角标误拦截与登录后首次切前台刷新（#627）
 
 - 针对 Mac mini 零上下文干净 tab 盲测暴露的 2 项真实 macOS 运行时缺陷加固 `services/trend_v3/.agents/skills/wechat-remote-recovery/`：
@@ -11,13 +19,6 @@
   - `capture_wechat_qr.py` 新增 `_is_routine_relogin_popup`：在常规模式（非 `--refresh`）识别强制下线后的「为了你的账号安全，请重新登录。 / 我知道了」静态弹窗且未超重启预算时不再空等 15s，立即执行受控 AppKit 优雅重启进入抓码流程（实测 1–2 次重启即可免点击直出清晰 L2 二维码），冷启动 `--refresh` 仍保持直接轮询抓码不提前重启，并在 `--refresh` 冲突帧保留已见旧码指纹。
   - `open_trend_pro.swift` 新增 `pumpRunLoop(for:)` 替换激活轮询与 `openOfficialWeChatBundle` 中的原生 `usleep`（补充正时长 RunLoop 回调自测），并在 `isOfficialWeChatFrontmost()` 读取前非阻塞驱动 `RunLoop.current`，解决 `NSWorkspace.shared.frontmostApplication` 进程内缓存不刷新导致登录后首次运行误报 `focus_lost` 的问题。
   - 同步更新 `SKILL.md`（补充强制下线弹窗与 `< 100×80` 系统角标说明，并将 L2 删图核验对齐 `deliver_qr.py` 入参校验报错格式及互不掩盖退出码的单行 `[ -n "$qr_path" ] && test ! -e "$qr_path"` / iCloud 串联核验）与 `test_wechat_remote_recovery_skill.py` 回归单测；不触碰 `host/*`、数据库或线上发布版本。
-
-## 2026-12-08 — Trend V3 修复小时视觉刷新滞留、内置分市场日历、解耦成分页时间与跨市场滞后组合下钻
-
-- 更新 `trend-animals-visual/SKILL.md`、`trend-v3-daily-report/SKILL.md` 与 `host/run-daily.py`：每轮小时 `probe` / `board` 截屏前必须先点一次趋势动物Pro 底栏中央「刷新」并等待页头与可见行加载稳定，解决常驻小程序持续读取早盘缓存页的问题；同步在定时指令中说明可选 `--builtin-calendars` 内置市场日历入口。
-- 新增 `src/trend_v3/market_calendars.py` 与 `collection.py builtin-calendars` CLI，并在 `hourly_visual.py` 支持显式 `--builtin-calendars` / `applicability.builtin: true`：内置 2026 年官方交易所休市表（覆盖 `CN`、`CFFEX`、`SHFE`、`HK`（含半日市）、`US` 与 7×24 `加密币`），自动按报告日计算各市场最近适用交易日并允许显式覆盖；超出已覆盖年份或显式非法证明仍失败关闭，未启用内置日历的旧版纯观察输入保持原有失败关闭行为。
-- 解除 `hourly_visual.py` 中成分页时间戳必须字面等于母榜时间戳的强耦合（修复 `12/08 16:30` 国债期货/股指期权页被 `12/08 17:40` 母榜拒收为 `version_unverified` 的问题）：改按目标交易日、亚太日间市场收盘门槛（`CN/SHFE` 与 `CFFEX` 股指期货 15:00、`CFFEX` 国债期货及默认 15:15、`HK` 16:00/半日市 12:00）与离线导出下界校验新鲜度；无固定收盘钟点的 `US`（23 小时交易）与 `加密币` 结合完整榜、部分榜及启动基线旧水位核验（亚太有收盘门槛的市场不再受母榜旧行时钟阻拦），同时保留显式 `class_version`、期权系列身份/到期组与历史成员对比校验。
-- 在 `hourly_visual.py` 新增跨市场滞后组合大类下钻（4a 规则）：当 `market=None` 的组合大类（如「老登资产代表」）母榜强度达标（≥80/≤20）且本轮有明确更新信号（当日绿点、基于既有前版的显式类版次推进或同页变化；被动相对排名浮动不触发）时，即使组合行副标日期仍滞后前一日（如 `12-07`），也纳入下钻候选而不伪造父类日期；综合类（含混合节假日）成分页核验及离线导出按各标的所属市场 `target_day`、成分页日期上界与收盘门槛严格区分当期最新与陈旧标的，且日历覆盖或同页日期修正可正确重开已完成扫描。未改动 `paper_facts.py` 模拟盘常规交易时段；此为源码候选，Mini 定时发布切换需另行授权。
 
 ## 2026-12-08 — Trend V3 补强微信远程恢复飞书超时、过期刷码与登录后切前台稳定性（#627）
 

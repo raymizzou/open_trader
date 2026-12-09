@@ -27,6 +27,7 @@ from .paper_evidence import (
     native_signal,
     observation_signal,
     paper_report_projection,
+    parent_class_entry_gap,
     product_for,
     receipt,
     same_raw_identity,
@@ -1405,6 +1406,9 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
             continue
         if not verify_member_page_strength(report, selection, row, root):
             item["reason"] = "observation_unverified"
+            continue
+        if gap := parent_class_entry_gap(report, row):
+            item["reason"] = gap
             continue
         market = BRIDGE_MARKETS.get(row["market"], row["market"])
         kind = row["instrument_type"]

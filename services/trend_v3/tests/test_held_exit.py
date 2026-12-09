@@ -463,6 +463,13 @@ def publish_exit_edition(
             selection_mode=other_projection["selection_mode"],
             long=other_projection["long"],
         )
+        opening_strengths = {
+            group["name"]: group["board_strength"]
+            for group in other_projection.get("long", [])
+        }
+        for group in projection["collection"]["parent_board"]["groups"]:
+            if group["name"] in opening_strengths:
+                group["strength"] = opening_strengths[group["name"]]
     private_input(edition, "reader-projection.json", projection)
     private_input(
         edition,

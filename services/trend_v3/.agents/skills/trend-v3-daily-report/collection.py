@@ -23,6 +23,8 @@ from trend_v3.market_calendars import (  # noqa: E402
     target_dates,
     valid_date,
 )
+from trend_v3.paper_evidence import TEMPERATURES, parent_class_entry_gap  # noqa: E402
+from trend_v3.paper_public import PAPER_REASONS  # noqa: E402
 
 
 def load_report(path, *, parse_float=float, raw=None):
@@ -755,6 +757,10 @@ def dated_projection(report):
     result = deepcopy(report)
     collection = report.get("collection") or {}
     evidence_bearing = "collection" in report
+    gate_parent = (
+        evidence_bearing and report.get("selection_mode") == "threshold-v1"
+        and isinstance(collection.get("parent_board"), dict)
+    )
     basis = (report_date(report["date"]) - timedelta(days=1)).isoformat()
     targets = collection.get("targets", {})
     obligations = {
@@ -1009,6 +1015,12 @@ def dated_projection(report):
                             f"{asset['code']}：目标 {target or '待核'}，"
                             f"实际 {actual or '待核'}"
                         )
+                    if gate_parent and (gap := parent_class_entry_gap(report, {
+                        "group": group.get("name"), "direction": direction,
+                        "market": market, "target_day": target or actual,
+                    })):
+                        asset["watch_eligible"] = False
+                        asset.setdefault("reason", PAPER_REASONS[gap])
     # Annotate only the final identity/date/lookup-safe direct projection.
     planned = report_signal_plan(report) if "signal_search" in report else None
     for direction in ("long", "short"):
@@ -1594,9 +1606,10 @@ def board_rows(values):
                 and valid_date(row.get("row_date"))
                 and strength_value(row.get("strength")) is not None
             ):
-                rows.setdefault(row["name"].strip(), {
-                    key: row[key] for key in ("name", "strength", "row_date")
-                })
+                evidence = {key: row[key] for key in ("name", "strength", "row_date")}
+                if row.get("temperature") in TEMPERATURES:
+                    evidence["temperature"] = row["temperature"]
+                rows.setdefault(row["name"].strip(), evidence)
     return rows
 
 
