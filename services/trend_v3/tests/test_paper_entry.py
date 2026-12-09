@@ -14023,6 +14023,40 @@ def test_malformed_parent_market_cannot_bypass_post_open_date_gate(
     assert sdk.calls == sdk.quote_calls == []
 
 
+def test_post_open_cash_alias_withdrawal_blocks_preflight_before_sdk_calls(tmp_path):
+    report_day = "2026-12-09"
+    cutoff = f"{report_day}T09:35:00+08:00"
+    projection, selection, info = dec8_bridge(
+        tmp_path,
+        [(LAODENG, 83, "green", [
+            ("600566.SH", "济川药业", 85, "热", "stock", ["温转热"], "qualified"),
+        ])],
+        cutoff=cutoff,
+        report_day=report_day,
+    )
+    collection = projection["collection"]
+    [parent] = collection["parent_board"]["groups"]
+    parent.update(market="CN", temperature="温")
+    [row] = paper_facts.retained_bridge(
+        projection, selection, info, tmp_path, for_paper=True,
+    )
+    assert paper_evidence.parent_class_entry_gap(projection, row) is None
+    collection["targets"]["cn_equity"] = None
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{report_day} 09:36:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    broker = FutuPaperBroker(config, sdk=sdk)
+    [result] = paper_facts.preflight_observations(
+        [row], projection, selection, tmp_path, broker,
+        datetime.fromisoformat(f"{report_day}T09:36:00+08:00"),
+        allow_late=True,
+    ).values()
+    assert result.get("reason") == "market_calendar_unverified"
+    assert paper_evidence.parent_class_entry_gap(projection, row) == result["reason"]
+    assert sdk.calls == sdk.quote_calls == []
+
+
 def test_preopen_hk_future_uses_its_own_verified_calendar(tmp_path):
     market, underlying, contract = "香港期货", "HSImain", "HK.HSI2611"
     cutoff = f"{DAY}T09:00:00+08:00"

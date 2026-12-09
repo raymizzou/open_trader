@@ -143,6 +143,12 @@ def verified_market_calendar(board, market, report_day, observed):
     scope = board.get("applicability")
     if not board_text(market) or not isinstance(scope, dict):
         return None, None
+    family = cash_calendar_market(market)
+    if any(
+        cash_calendar_market(label) == family
+        for label in explicit_calendar_withdrawals(board)
+    ):
+        return None, None
     targets, proofs = scope.get("targets"), scope.get("target_evidence")
     if not isinstance(targets, dict) or not isinstance(proofs, dict):
         return None, None
@@ -179,16 +185,10 @@ def close_market_proofs(proofs, market):
     }
 
 
-def merge_calendar_families(proofs, proof_times, updates, observed_at):
-    families = {cash_calendar_market(market) for market in updates}
-    retained = {
-        market: proof for market, proof in proofs.items()
-        if cash_calendar_market(market) not in families
-    }
-    return (
-        retained | updates,
-        {market: proof_times[market] for market in retained}
-        | dict.fromkeys(updates, observed_at),
+def merge_calendar_families(values, updates, withdrawn):
+    replaced = withdrawn | set(map(cash_calendar_market, updates))
+    return without_calendar_families(values, replaced) | without_calendar_families(
+        updates, withdrawn,
     )
 
 
@@ -196,11 +196,16 @@ def explicit_calendar_withdrawals(board):
     scope = board.get("applicability")
     if not isinstance(scope, dict) or not isinstance(scope.get("targets"), dict):
         return set()
+    targets = scope["targets"]
+    markets = scope.get("explicit_withdrawals", list(targets))
+    if not isinstance(markets, list):
+        return set()
     proofs = scope.get("target_evidence")
     proofs = proofs if isinstance(proofs, dict) else {}
     return {
-        market for market, target in scope["targets"].items()
-        if board_text(market) and market != "BOARD" and target is None
+        market for market in markets
+        if board_text(market) and market != "BOARD"
+        and market in targets and targets[market] is None
         and (
             (proof := proofs.get(market)) is None
             or isinstance(proof, dict) and proof.get("state") in (None, "unknown")
@@ -211,6 +216,13 @@ def explicit_calendar_withdrawals(board):
 def without_calendar_families(values, families):
     return {market: value for market, value in values.items()
             if cash_calendar_market(market) not in families}
+
+
+def calendar_days_by_family(targets):
+    days = {}
+    for market, target_day in targets.items():
+        days.setdefault(cash_calendar_market(market), set()).add(target_day)
+    return days
 
 
 def close_floor_proof(
@@ -234,11 +246,18 @@ def with_builtin_applicability(payload, day, *, enabled):
         return payload
     if not enabled and explicit.get("builtin") is not True:
         return payload
+    operator_withdrawals = explicit_calendar_withdrawals(payload)
     base = builtin_applicability(day)
-    resolved = {}
+    resolved = {"explicit_withdrawals": sorted(operator_withdrawals)}
     for key in ("targets", "target_evidence"):
         override = explicit.get(key, {})
         resolved[key] = base[key] | override if isinstance(override, dict) else override
+    if operator_withdrawals:
+        proofs = resolved["target_evidence"]
+        resolved["target_evidence"] = (
+            (proofs if isinstance(proofs, dict) else {})
+            | {market: {"state": "unknown"} for market in operator_withdrawals}
+        )
     return payload | {"applicability": resolved}
 
 
@@ -420,14 +439,12 @@ def revalidate_pending_series(progress, name, market, report_day, observed, proo
 
 
 def class_completion_pages(scope, name, key, row_date, market):
-    if key[0] != "class":
-        return ()
     record = scope.get("class_completed_records", {}).get(name)
     if isinstance(record, list) and len(record) == 3 and record[:2] == [key, row_date]:
         return record[2]
     legacy = scope.get("class_completed_stamps", {}).get(name)
     if (
-        isinstance(legacy, list) and len(legacy) == 4
+        key[0] == "class" and isinstance(legacy, list) and len(legacy) == 4
         and legacy[0] == key[1] and legacy[2] == row_date
     ):
         pairs = [[market, row_date]] if market is not None else legacy[3]
@@ -467,16 +484,16 @@ def completion_close_checks(
     return checks
 
 
-def clear_completion(state, scope, name):
+def clear_completion(state, scope, name, *, retain_class_completion=False):
     for index in (
         "completed", "completed_dates", "completed_member_targets",
         "completed_page_records", "completed_page_stamps", "completed_member_dates",
     ):
         state.get(index, {}).pop(name, None)
-    for index in (
-        "class_member_targets", "class_completed_records", "class_completed_stamps",
-    ):
-        scope.get(index, {}).pop(name, None)
+    scope.get("class_member_targets", {}).pop(name, None)
+    if not retain_class_completion:
+        scope.get("class_completed_records", {}).pop(name, None)
+        scope.get("class_completed_stamps", {}).pop(name, None)
 
 
 def completed_matches(
@@ -967,7 +984,7 @@ def board_observation(state, args, board, observed):
         if row.get("market") is None and composite_targets
     }
     for name in withdrawn_classes:
-        clear_completion(state, scope, name)
+        clear_completion(state, scope, name, retain_class_completion=True)
         scope["pending_candidates"].pop(name, None)
         scope.get("pending_series", {}).pop(name, None)
     for name, targets in member_targets_by_class.items():
@@ -1550,11 +1567,11 @@ def members_observation(state, args, payload, observed):
             completed_member_targets[name] = member_targets
         else:
             completed_member_targets.pop(name, None)
+        scope.get("class_completed_stamps", {}).pop(name, None)
+        scope.setdefault("class_completed_records", {})[name] = [
+            candidate["version"], candidate["row_date"], page_records,
+        ]
         if candidate["version"][0] == "class":
-            scope.get("class_completed_stamps", {}).pop(name, None)
-            scope.setdefault("class_completed_records", {})[name] = [
-                candidate["version"], candidate["row_date"], page_records,
-            ]
             class_targets = scope.setdefault("class_member_targets", {})
             if member_targets is not None:
                 class_targets[name] = [candidate["version"][1], member_targets]
@@ -2198,7 +2215,7 @@ def project_visual_board(boards, report_day):
         for row in rows.values():
             if row.get("market") is None:
                 row["member_targets"] = latest_targets
-        proofs, proof_times, withdrawn_families = {}, {}, set()
+        proofs, proof_times, targets, withdrawn_families = {}, {}, {}, set()
         for record in calendar_boards:
             readings = record.get("target_evidence", {})
             observed_at = record["observed_at"]
@@ -2209,19 +2226,23 @@ def project_visual_board(boards, report_day):
                     report_day, instant(observed_at),
                 )
             }
-            proofs, proof_times = merge_calendar_families(
-                proofs, proof_times, updates, observed_at,
-            )
             withdrawn_families.difference_update(map(cash_calendar_market, updates))
             withdrawn = set(
                 map(cash_calendar_market, record.get("withdrawn_markets", ()))
             )
-            proofs = without_calendar_families(proofs, withdrawn)
-            proof_times = without_calendar_families(proof_times, withdrawn)
+            proofs = merge_calendar_families(proofs, updates, withdrawn)
+            proof_times = merge_calendar_families(
+                proof_times, dict.fromkeys(updates, observed_at), withdrawn,
+            )
+            new_targets = {
+                market: record["member_targets"][market] for market in updates
+            }
+            targets = merge_calendar_families(targets, new_targets, withdrawn)
             withdrawn_families.update(withdrawn)
         if proofs:
             calendar_context = {
                 "calendar_proofs": proofs, "calendar_observed_by_market": proof_times,
+                "calendar_targets": targets,
             }
         if withdrawn_families:
             calendar_context["withdrawn_calendar_families"] = sorted(withdrawn_families)
@@ -2252,15 +2273,26 @@ def scan_meets_close_floor(scan, market, report_day, proofs, proof_times):
     return floor is None or instant(scan["page_timestamp"]) >= floor
 
 
+def named_market_target_matches(market, row_date, days_by_family, withdrawn):
+    if market is None:
+        return True
+    family = cash_calendar_market(market)
+    days = days_by_family.get(family)
+    return family not in withdrawn and (days is None or days == {row_date})
+
+
 def project_visual_classes(
     scans, board, series_scans, *, report_day=None, effective_proofs=None,
-    proof_times=None, effective_withdrawn=None,
+    proof_times=None, effective_withdrawn=None, effective_targets=None,
 ):
     if effective_proofs is None and board:
         effective_proofs = board.get("calendar_proofs")
         proof_times = board.get("calendar_observed_by_market")
     if effective_withdrawn is None:
         effective_withdrawn = (board or {}).get("withdrawn_calendar_families", ())
+    if effective_targets is None:
+        effective_targets = (board or {}).get("calendar_targets", {})
+    days_by_family = calendar_days_by_family(effective_targets)
     parents = {row["name"]: row for row in board["rows"]} if board else {}
     by_class = {}
     for scan in scans:
@@ -2279,8 +2311,10 @@ def project_visual_classes(
         ]
         matching = [
             scan for scan in bound
-            if cash_calendar_market(scan.get("market", parent.get("market")))
-            not in effective_withdrawn and scan_meets_close_floor(
+            if named_market_target_matches(
+                scan.get("market", parent.get("market")), scan["row_date"],
+                days_by_family, effective_withdrawn,
+            ) and scan_meets_close_floor(
                 scan, scan.get("market", parent.get("market")), report_day,
                 effective_proofs, proof_times,
             )
@@ -2497,15 +2531,14 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     board = baseline
     effective_proofs = projected.get("calendar_proofs", {})
     proof_times = projected.get("calendar_observed_by_market", {})
+    archived_targets = projected.get("calendar_targets", {})
+    effective_targets = archived_targets
     effective_withdrawn = set(projected.get("withdrawn_calendar_families", ()))
     withdrawn_now = set()
     if "applicability" in payload:
         board = baseline | {"applicability": payload["applicability"]}
         targets = declared_member_targets(board, args.day, observed)
         calendar_updates = calendar_evidence_for_targets(board, targets)
-        effective_proofs, proof_times = merge_calendar_families(
-            effective_proofs, proof_times, calendar_updates, observed.isoformat(),
-        )
         withdrawn_now = set(
             map(cash_calendar_market, explicit_calendar_withdrawals(board))
         )
@@ -2513,12 +2546,21 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             map(cash_calendar_market, calendar_updates)
         )
         effective_withdrawn.update(withdrawn_now)
-        effective_proofs = without_calendar_families(effective_proofs, withdrawn_now)
-        proof_times = without_calendar_families(proof_times, withdrawn_now)
+        effective_proofs = merge_calendar_families(
+            effective_proofs, calendar_updates, withdrawn_now,
+        )
+        proof_times = merge_calendar_families(
+            proof_times, dict.fromkeys(calendar_updates, observed.isoformat()),
+            withdrawn_now,
+        )
+        effective_targets = merge_calendar_families(
+            archived_targets, {market: targets[market] for market in calendar_updates},
+            withdrawn_now,
+        )
     classes, _ = project_visual_classes(
         member_scans, projected, series_scans, report_day=args.day,
         effective_proofs=effective_proofs, proof_times=proof_times,
-        effective_withdrawn=effective_withdrawn,
+        effective_withdrawn=effective_withdrawn, effective_targets=effective_targets,
     )
     named_families = {
         row["name"]: cash_calendar_market(row["market"]) for row in baseline["rows"]
@@ -2527,6 +2569,15 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     archived_proof_families = {
         cash_calendar_market(market) for market in projected.get("calendar_proofs", {})
     }
+    archived_days = calendar_days_by_family(archived_targets)
+    effective_days = calendar_days_by_family(effective_targets)
+    incompatible_named_classes = {
+        row["name"] for row in baseline["rows"]
+        if row["name"] in named_families
+        and not named_market_target_matches(
+            row["market"], row.get("row_date"), effective_days, effective_withdrawn,
+        )
+    }
     if any(
         (family in withdrawn_now and (
             name in state.get("completed", {}) or family in archived_proof_families
@@ -2534,6 +2585,10 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         or (
             family in projected.get("withdrawn_calendar_families", ())
             and family not in effective_withdrawn
+        )
+        or (
+            name in classes and family in effective_days
+            and effective_days[family] != archived_days.get(family)
         )
         for name, family in named_families.items()
     ):
@@ -2558,7 +2613,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         or scope.get("pending_series")
         or any(
             name in eligible_classes
-            and named_families.get(name) not in effective_withdrawn
+            and name not in incompatible_named_classes
             and (scan.get("pending_rescan") is True or scan.get("complete") is False)
             for name, scan in classes.items()
         )
@@ -2583,7 +2638,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     )
     for row in baseline["rows"]:
         name = row["name"]
-        if named_families.get(name) in effective_withdrawn:
+        if name in incompatible_named_classes:
             continue
         key = class_version_key(row, current)
         version = key[1] if key[0] == "class" else None

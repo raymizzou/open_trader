@@ -6802,6 +6802,186 @@ def hk_correction_calendar(day, report_day, *, half_day=False):
     return proof
 
 
+def completed_named_market_scan(
+    host, day, report_day, parent, calendars, page_clock, *, scan_hour="19",
+):
+    stamp = f"{day}T17:40+08:00"
+    name, market = parent["name"], parent["market"]
+
+    def submit(action, clock, scope, *, page=stamp, row=parent):
+        return host.skill(
+            action,
+            board(f"{day}T{clock}", page, [row]) | {"applicability": scope},
+        )
+
+    def scan(clock, page_clock):
+        return host.skill(
+            "members",
+            membership(
+                name, f"{day}T{clock}",
+                [member("fixture-member", market=market, data_date=day)],
+                page_timestamp=f"{day}T{page_clock}+08:00",
+            ),
+        )
+
+    def snapshot(clock):
+        result = host.run_offline(
+            visual_export_command(
+                host, f"{day}T{clock}+08:00", day=report_day,
+                launched_at=f"{day}T16:00+08:00",
+            ),
+            capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    host.tick(f"{day}T16:00:00")
+    submit(
+        "board", "16:01:00", calendars, page=f"{day}T09:10+08:00",
+        row=parent | {"version": "v0"},
+    )
+    host.tick(f"{day}T{scan_hour}:00:00")
+    assert submit("board", f"{scan_hour}:01:00", calendars)["candidates"] == [name]
+    assert scan(f"{scan_hour}:02:00", page_clock)["complete"] is True
+    return SimpleNamespace(submit=submit, scan=scan, snapshot=snapshot)
+
+
+@pytest.mark.parametrize(
+    "withdraw", [True, False], ids=["explicit-null", "builtin-null"],
+)
+def test_builtin_calendars_archive_only_operator_withdrawals(host, withdraw):
+    day, report_day = (
+        ("2026-12-08", "2026-12-09") if withdraw else ("2027-02-05", "2027-02-06")
+    )
+    name = "港股"
+    parent = group(name, market="HK", version="v1", data_date=day, temperature="温")
+    calendars = {"builtin": True}
+    if not withdraw:
+        half = hk_correction_calendar(day, report_day, half_day=True)
+        calendars.update(targets={"HK": day}, target_evidence={"HK": half})
+    flow = completed_named_market_scan(
+        host, day, report_day, parent, calendars, "16:10" if withdraw else "12:10",
+    )
+    host.tick(f"{day}T20:00:00")
+    if withdraw:
+        update = {"builtin": True, "targets": {"HK": None}}
+        assert flow.submit("probe", "20:01:00", update)["scan_required"] is True
+    else:
+        cn = hk_correction_calendar(day, report_day)
+        update = {
+            "builtin": True, "targets": {"CN": day}, "target_evidence": {"CN": cn},
+        }
+    assert flow.submit("board", "20:02:00", update)["candidates"] == []
+    host.tick(f"{day}T21:00:00")
+    assert flow.submit("probe", "21:01:00", update)["status"] == "unchanged"
+    saved = flow.snapshot("21:05")
+    assert saved["classes"][name]["complete"] is (not withdraw)
+    assert saved["classes"][name]["pending_rescan"] is withdraw
+    if withdraw:
+        assert saved["board"]["withdrawn_calendar_families"] == ["HK"]
+    else:
+        assert "withdrawn_calendar_families" not in saved["board"]
+        assert saved["board"]["calendar_proofs"]["HK"] == half
+
+
+def test_visual_named_market_alias_withdrawal_blocks_cn_class(host):
+    day, report_day, name = "2026-12-08", "2026-12-09", "中国A股"
+    parent = group(name, market="CN", version="v1", data_date=day, temperature="温")
+    flow = completed_named_market_scan(
+        host, day, report_day, parent, {"builtin": True}, "15:05",
+    )
+    withdrawn = {"builtin": True, "targets": {"cn_equity": None}}
+    host.tick(f"{day}T20:00:00")
+    assert flow.submit("probe", "20:01:00", withdrawn)["scan_required"] is True
+    result = flow.submit("board", "20:02:00", withdrawn)
+    assert result["publishable_classes"] == result["candidates"] == []
+    saved = flow.snapshot("20:05")
+    assert saved["classes"][name]["status"] == "pending_rescan"
+    assert saved["classes"][name]["complete"] is False
+    assert "CN" not in saved["board"].get("calendar_proofs", {})
+
+
+@pytest.mark.parametrize("withdraw_first", [True, False])
+def test_named_market_target_day_change_invalidates_old_scan_without_probe_loop(
+    host, withdraw_first,
+):
+    day, report_day, corrected_day = "2027-02-05", "2027-02-06", "2027-02-04"
+    name = "港股"
+    parent = group(name, market="HK", version="v1", data_date=day, temperature="温")
+    calendar = hk_correction_calendar(day, report_day)
+    flow = completed_named_market_scan(
+        host, day, report_day, parent,
+        {"targets": {"HK": day}, "target_evidence": {"HK": calendar}},
+        "16:10",
+    )
+    if withdraw_first:
+        host.tick(f"{day}T20:00:00")
+        withdrawn = {"targets": {"HK": None}}
+        assert flow.submit("probe", "20:01:00", withdrawn)["scan_required"] is True
+        assert flow.submit("board", "20:02:00", withdrawn)["candidates"] == []
+    host.tick(f"{day}T21:00:00")
+    corrected = {
+        "targets": {"HK": corrected_day},
+        "target_evidence": {"HK": calendar | {"sessions": [corrected_day]}},
+    }
+    assert flow.submit("probe", "21:01:00", corrected)["scan_required"] is True
+    result = flow.submit("board", "21:02:00", corrected)
+    assert result["publishable_classes"] == result["candidates"] == []
+    later = flow.snapshot("21:05")
+    assert later["classes"][name]["status"] == "pending_rescan"
+    assert later["classes"][name]["complete"] is False
+    assert later["board"]["calendar_targets"]["HK"] == corrected_day
+    host.tick(f"{day}T22:00:00")
+    assert flow.submit("probe", "22:01:00", corrected)["status"] == "unchanged"
+    earlier = flow.snapshot("19:10")
+    assert earlier["classes"][name]["complete"] is True
+    assert earlier["board"]["calendar_targets"]["HK"] == day
+
+
+@pytest.mark.parametrize(
+    "stricter_close", [True, False], ids=["later-close", "same-close"],
+)
+def test_named_calendar_restore_uses_completion_after_page_advance(
+    host, stricter_close,
+):
+    day, report_day, name = "2027-02-05", "2027-02-06", "港股"
+    parent = group(name, market="HK", version="v1", data_date=day, temperature="温")
+    half = hk_correction_calendar(day, report_day, half_day=True)
+    original = {"targets": {"HK": day}, "target_evidence": {"HK": half}}
+    flow = completed_named_market_scan(
+        host, day, report_day, parent, original, "12:10", scan_hour="18",
+    )
+    advanced = f"{day}T18:40+08:00"
+    host.tick(f"{day}T19:00:00")
+    assert flow.submit("board", "19:01:00", original, page=advanced)["candidates"] == []
+    host.tick(f"{day}T20:00:00")
+    withdrawn = {"targets": {"HK": None}}
+    assert flow.submit("probe", "20:01:00", withdrawn, page=advanced)["scan_required"]
+    result = flow.submit("board", "20:02:00", withdrawn, page=advanced)
+    assert result["publishable_classes"] == result["candidates"] == []
+    host.tick(f"{day}T21:00:00")
+    same = flow.submit("probe", "21:01:00", withdrawn, page=advanced)
+    assert same["status"] == "unchanged"
+
+    proof = hk_correction_calendar(day, report_day) if stricter_close else half
+    restored = {"targets": {"HK": day}, "target_evidence": {"HK": proof}}
+    host.tick(f"{day}T22:00:00")
+    assert flow.submit("probe", "22:01:00", restored, page=advanced)["scan_required"]
+    result = flow.submit("board", "22:02:00", restored, page=advanced)
+    assert result["publishable_classes"] == [name]
+    if stricter_close:
+        assert result["candidates"] == [name]
+        assert flow.snapshot("22:02:30")["classes"][name]["status"] == "pending_rescan"
+        assert flow.scan("22:03:00", "16:10")["complete"] is True
+    else:
+        assert result["candidates"] == []
+    assert flow.snapshot("22:05")["classes"][name]["complete"] is True
+    host.tick(f"{day}T23:00:00")
+    probe = flow.submit("probe", "23:01:00", restored, page=advanced)
+    assert probe["status"] == "unchanged" and probe["scan_required"] is False
+    assert flow.submit("board", "23:02:00", restored, page=advanced)["candidates"] == []
+
+
 def test_unrelated_calendar_keeps_hk_close_correction_at_later_cutoff(host):
     day, report_day, name = "2027-02-05", "2027-02-06", "港股"
     stamp = f"{day}T17:40+08:00"

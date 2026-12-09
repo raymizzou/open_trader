@@ -313,13 +313,19 @@ def target(collection, market, report_day):
     if not (isinstance(dates, dict) and isinstance(proofs, dict) and report_day):
         return None
     basis = report_day - timedelta(days=1)
-    market = _entry_market(market)
-    verified = {
-        expected for label, value in dates.items()
-        if _entry_market(label) == market
-        and (expected := _verified_target(value, proofs.get(label), report_day, basis))
-        is not None
-    }
+    canonical = _entry_market(market)
+    verified = set()
+    for label, value in dates.items():
+        if _entry_market(label) != canonical:
+            continue
+        proof = proofs.get(label)
+        if value is None and (
+            proof is None
+            or isinstance(proof, dict) and proof.get("state") in (None, "unknown")
+        ):
+            return None
+        if expected := _verified_target(value, proof, report_day, basis):
+            verified.add(expected)
     return verified.pop() if len(verified) == 1 else None
 
 
