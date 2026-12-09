@@ -553,12 +553,17 @@ def render_exits(rows, *, modern=True):
                 ("remaining", "剩余"),
             )
         if crypto and state == "filled" and trim:
-            quantities = (("filled", "已成交"), ("remaining", "剩余"))
+            quantities = (("filled", "已成交"),)
         unit = _crypto_unit(code, row.get("currency")) if crypto else "股"
         for field, caption in quantities:
             number = holding_number(row.get(field))
             if number is not None and number >= 0 and (crypto or number == int(number)):
                 details.append(f"{caption} {_quantity_text(number)} {unit}")
+        if trim and state == "filled":
+            position = holding_number(row.get("position_quantity"))
+            filled = holding_number(row.get("filled"))
+            if position is not None and filled is not None and 0 <= filled < position:
+                details.append(f"剩余 {_quantity_text(position - filled)} {unit}")
         if closed:
             details.append(f"平仓日期 {closed_at.isoformat()}")
         if state == "filled" and not trim:

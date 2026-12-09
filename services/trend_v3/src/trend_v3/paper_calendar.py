@@ -5,18 +5,29 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
 from .paper_authority import private_bytes, strict_json
+from .paper_binance import canonical_crypto_code
 from .paper_evidence import TAIPEI, day, instant
 from .paper_futu import BrokerUnavailable
 
 CALENDAR_FILE = "held-market-calendar.json"
 CALENDAR_SCHEMA = "trend-v3-held-market-calendar/v1"
 SOURCE = "OpenD request_trading_days"
+CRYPTO_SOURCE = "builtin:crypto-continuous-d-1"
 LOOKBACK_DAYS = 31
 
 
 def market_for_code(code):
     exchange = code.split(".", 1)[0]
-    return "CN" if exchange in {"SH", "SZ"} else exchange
+    if exchange in {"SH", "SZ"}:
+        return "CN"
+    return "CRYPTO" if exchange == "CC" else exchange
+
+
+def _canonical_perpetual(code):
+    try:
+        return canonical_crypto_code(code) == code
+    except ValueError:
+        return False
 
 
 def acquire_calendar(broker, report_day, revision, release, holdings, *, clock=None):
@@ -26,6 +37,7 @@ def acquire_calendar(broker, report_day, revision, release, holdings, *, clock=N
     basis = day(report_day) - timedelta(days=1)
     start = basis - timedelta(days=LOOKBACK_DAYS - 1)
     codes = {}
+    crypto = []
     for holding in holdings:
         code = holding["code"]
         exchange = code.split(".", 1)[0]
@@ -34,6 +46,9 @@ def acquire_calendar(broker, report_day, revision, release, holdings, *, clock=N
             holding_market = "CN"
         if exchange in EQUITIES and market_for_code(code) == holding_market:
             codes.setdefault(exchange, code)
+        elif exchange == "CC" and holding_market in {"CRYPTO", "CC"}:
+            if _canonical_perpetual(code):
+                crypto.append(code)
     receipts = []
     for code in sorted(codes.values()):
         requested_at = clock()
@@ -60,6 +75,14 @@ def acquire_calendar(broker, report_day, revision, release, holdings, *, clock=N
                 "rows": days,
             }
         )
+    if crypto:
+        requested_at = clock()
+        end = min(basis, requested_at.astimezone(TAIPEI).date())
+        receipts.append({
+            "code": min(crypto), "kind": "continuous", "start": start.isoformat(),
+            "end": end.isoformat(), "requested_at": requested_at.isoformat(),
+            "acquired_at": clock().isoformat(), "rows": None,
+        })
     return {
         "schema": CALENDAR_SCHEMA,
         "source": SOURCE,
@@ -102,6 +125,38 @@ def verified_calendars(
     for receipt in document["receipts"]:
         code = receipt["code"]
         exchange, _, symbol = code.partition(".")
+        if exchange == "CC":
+            observed = instant(receipt.get("acquired_at"))
+            requested = instant(receipt.get("requested_at"))
+            valid = (
+                exchange not in exchanges
+                and _canonical_perpetual(code)
+                and receipt.get("kind") == "continuous"
+                and receipt.get("rows") is None
+                and observed is not None
+                and observed <= cutoff
+                and (window_start is None or window_start <= observed)
+                and (
+                    "requested_at" not in receipt
+                    or requested is not None
+                    and requested <= observed
+                )
+                and (
+                    observed.astimezone(TAIPEI).date() == stamp
+                    or (
+                        window_start is not None
+                        and observed.astimezone(TAIPEI).date()
+                        == stamp - timedelta(days=1)
+                    )
+                )
+                and day(receipt.get("start")) == start
+                and day(receipt.get("end")) == basis
+            )
+            markets.setdefault("CRYPTO", []).append(
+                (observed, "continuous") if valid else None
+            )
+            exchanges.add(exchange)
+            continue
         if exchange not in EQUITIES or not re.fullmatch(r"[A-Z0-9.\-]+", symbol):
             continue
         market = market_for_code(code)
@@ -153,6 +208,15 @@ def verified_calendars(
     return {
         market: None
         if None in candidates or len({row[1] for row in candidates}) != 1
+        else {
+            "state": "verified",
+            "kind": "continuous",
+            "source": CRYPTO_SOURCE,
+            "report_date": report_day,
+            "basis_date": basis.isoformat(),
+            "acquired_at": max(row[0] for row in candidates).isoformat(),
+        }
+        if market == "CRYPTO"
         else {
             "state": "verified",
             "kind": "equity",

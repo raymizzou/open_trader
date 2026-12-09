@@ -149,13 +149,13 @@ def _observations(
                 or not isinstance(market, str)
             ):
                 raise ValueError("held exit instrument identity is unverified")
-            instrument_type = row["instrument_type"]
             crypto_market = market in {"CRYPTO", "CC"}
+            key = (code, "CRYPTO" if crypto_market else market, owner)
+            instrument_type = row["instrument_type"]
             crypto = (
                 crypto_market and isinstance(instrument_type, str)
                 and product_for(instrument_type, market) == "crypto"
             )
-            key = (code, "CRYPTO" if crypto_market else market, owner)
             image, digest_image = frame_reference(row)
             if sha256(private_bytes(directory / image)).hexdigest() != digest_image:
                 raise ValueError("held exit frame digest mismatch")
@@ -285,20 +285,26 @@ def _plan_report(root, evidence, plan):
     return frozen_report(root, date, revision, info["source"]["commit"])
 
 
-def _verified_trim(token, snapshot, report, row, opening_token, cutoff):
+def _verified_prior_exit(token, snapshot, report, row, opening_token, cutoff):
     from .kelly_paper_source import authorized_attempt
 
     attempt, line, scope, earliest = authorized_attempt(token, snapshot)
     filled = quantity_decimal(attempt["filled"])
+    requested = quantity_decimal(attempt["quantity"])
     notional = decimal(attempt["filled_notional"])
     settled = instant(attempt["reconciled"])
+    kind = line.get("exit_kind")
+    valid_reduction = (
+        kind == "trim-third" and attempt["state"] in {"filled", "cancelled"}
+        or kind == "full-close" and attempt["state"] == "cancelled"
+        and filled is not None and requested is not None and filled < requested
+    )
     if (
         line.get("action") != f"exit-{row['direction']}"
-        or line.get("exit_kind") != "trim-third"
+        or not valid_reduction
         or line["position_key"] != row["position"]
         or line["origin"]["attempt"] != opening_token
         or scope != line["origin"]["account_scope"]
-        or attempt["state"] not in {"filled", "cancelled"}
         or settled is None or not earliest <= settled <= cutoff
         or filled is None or filled <= 0 or notional is None or notional <= 0
         or not any(
@@ -306,7 +312,7 @@ def _verified_trim(token, snapshot, report, row, opening_token, cutoff):
             for frozen in report.selection.get("held_exits", {}).get("rows", ())
         )
     ):
-        raise ValueError("prior trim attribution is unverified")
+        raise ValueError("prior exit attribution is unverified")
     return {
         "plan": attempt["plan"], "order": attempt["order_id"],
         "quantity": quantity_value(filled), "notional": str(notional),
@@ -336,7 +342,10 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
         if not has_position_history(schema):
             return []
         positions = _open_positions(db, cutoff, include_unvalued=True)
-        for key, attempts in _position_attempts(db, positions, cutoff).items():
+        attempts_by_position = _position_attempts(
+            db, positions, cutoff, include_unreconciled_crypto=True,
+        )
+        for key, attempts in attempts_by_position.items():
             position_at, position = positions[key]
             quantity = decimal(position["quantity"])
             crypto = position["product"] == "crypto"
@@ -359,15 +368,16 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
             if crypto and position.get("attribution_verified") is not True:
                 continue
             try:
-                opening_attempts, trim_attempts = attempts, []
+                opening_attempts, exit_attempts = attempts, []
                 if crypto:
                     opening_attempts = []
                     for token, plan in attempts:
                         attempt = db.execute(
-                            "SELECT item, state FROM attempts WHERE token=?",
+                            "SELECT item, state, reconciled FROM attempts "
+                            "WHERE token=?",
                             (token,),
                         ).fetchone()
-                        if attempt["state"] in {"active", "unknown"}:
+                        if _unresolved_crypto_attempt(attempt):
                             raise ValueError("position has an unresolved attempt")
                         (terms,) = [
                             line
@@ -375,7 +385,7 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                             if line["item"] == attempt["item"]
                         ]
                         group = (
-                            trim_attempts
+                            exit_attempts
                             if terms.get("action") in EXIT_ACTIONS
                             else opening_attempts
                         )
@@ -440,10 +450,10 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                 average = decimal(position["average_entry"])
                 prior_exits = {}
                 if crypto:
-                    for token, exit_plan in trim_attempts:
+                    for token, exit_plan in exit_attempts:
                         prior_report = _plan_report(root, evidence, exit_plan)
                         prior_snapshot = report_execution(db, schema, prior_report)
-                        prior_exits[token] = _verified_trim(
+                        prior_exits[token] = _verified_prior_exit(
                             token,
                             prior_snapshot,
                             prior_report,
@@ -512,7 +522,11 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                     **(
                         {
                             "prior_exits": prior_exits,
-                            "take_profit_triggered": True,
+                            **(
+                                {"take_profit_triggered": True}
+                                if _has_trim(prior_exits)
+                                else {}
+                            ),
                             "last_activity_at": max(
                                 *opening_times,
                                 *(
@@ -640,7 +654,7 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
                     ).fetchone()
                     prior_report = _plan_report(root, evidence, strict_json(raw))
                     prior_snapshot = report_execution(db, schema, prior_report)
-                    if trim != _verified_trim(
+                    if trim != _verified_prior_exit(
                         token,
                         prior_snapshot,
                         prior_report,
@@ -703,7 +717,7 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
             trims = origin.get("prior_exits", {})
             if (
                 instant(origin["opened_at"]) != max(opening_times)
-                or bool(trims) != (origin.get("take_profit_triggered") is True)
+                or _has_trim(trims) != (origin.get("take_profit_triggered") is True)
                 or (
                     trims
                     and instant(origin.get("last_activity_at"))
@@ -767,11 +781,14 @@ def _crypto_exit_state(row):
     temp_exit = proof.get("temperature") in exit_temperatures
     if temp_exit or any(tag in proof["labels"] for tag in full):
         return {
-            "state": "due", "action": action, "exit_kind": "full-close",
+            "state": "due",
+            "action": action,
+            "exit_kind": "full-close",
             **({"flat_exit": True} if temp_exit else {}),
         }
     if trim in proof["labels"] and not any(
-        previous["signal_date"] == proof["data_date"]
+        previous["exit_kind"] == "trim-third"
+        and previous["signal_date"] == proof["data_date"]
         for previous in row["origin"].get("prior_exits", {}).values()
     ):
         return {"state": "due", "action": action, "exit_kind": "trim-third"}
@@ -872,7 +889,8 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
         if (
             len(values) == 1
             and values[0] is not None
-            and (not crypto or (complete and key not in unverified))
+            and key not in unverified
+            and (not crypto or complete)
             and "origin" in row
             and "reason" not in row
             and instant(values[0]["observed_at"]) >= instant(
@@ -1116,9 +1134,11 @@ def exit_line(broker, row, report_day, now):
     return plan_exit_line(broker, row, report_day, now)[0]
 
 
-def plan_exit_line(broker, row, report_day, now):
+def plan_exit_line(broker, row, report_day, now, *, report_version=None):
     if row.get("product") == "crypto":
-        return _crypto_exit_line(broker, row, report_day, now)
+        return _crypto_exit_line(
+            broker, row, report_day, now, report_version=report_version
+        )
     return _stock_exit_line(broker, row, report_day, now), None
 
 
@@ -1138,7 +1158,7 @@ def trim_below_minimum(kind, position, quantity, minimum):
     )
 
 
-def _crypto_exit_line(broker, row, report_day, now):
+def _crypto_exit_line(broker, row, report_day, now, *, report_version=None):
     from .paper_entry import fingerprint
     from .paper_futu import BrokerUnavailable
     from .paper_risk import decimal_product, is_step_multiple
@@ -1250,6 +1270,9 @@ def _crypto_exit_line(broker, row, report_day, now):
             "timezone": "Asia/Taipei",
             "origin": origin,
             "position_key": row["position"],
+            **(
+                {"report_version": report_version} if report_version is not None else {}
+            ),
             **({"flat_exit": True} if row.get("flat_exit") else {}),
         }
         available, reason = broker.exit_inventory(line)
@@ -1359,6 +1382,16 @@ def _stock_exit_line(broker, row, report_day, now):
         return None
 
 
+def _has_trim(exits):
+    return any(exit_["exit_kind"] == "trim-third" for exit_ in exits.values())
+
+
+def _unresolved_crypto_attempt(attempt):
+    return attempt["state"] in {"active", "unknown"} or (
+        attempt["state"] in {"cancelled", "rejected"} and attempt["reconciled"] is None
+    )
+
+
 def same_round_available(store, line, *, reservation=None):
     """Check the durable opening, quantity and other unresolved local orders."""
     from .paper_entry import fingerprint
@@ -1412,8 +1445,12 @@ def same_round_available(store, line, *, reservation=None):
     for attempt in store.execute(
         """SELECT attempts.*, plans.body FROM attempts
            JOIN plans ON plans.id=attempts.plan
-           WHERE token<>? AND (attempts.state IN ('active', 'unknown')
-                                OR (? AND filled IS NOT NULL))""",
+           WHERE token<>? AND (
+               attempts.state IN ('active', 'unknown')
+               OR (? AND (filled IS NOT NULL
+                          OR (state IN ('cancelled', 'rejected')
+                              AND reconciled IS NULL)))
+           )""",
         (reservation or "", crypto),
     ):
         plan = strict_json(attempt["body"])
@@ -1430,7 +1467,9 @@ def same_round_available(store, line, *, reservation=None):
         )
         if key != line["position_key"]:
             continue
-        if attempt["state"] in {"active", "unknown"}:
+        if attempt["state"] in {"active", "unknown"} or (
+            crypto and _unresolved_crypto_attempt(attempt)
+        ):
             return False
         token = attempt["token"]
         watermarked = quantity_decimal(position["flat_attempts"].get(token, 0))

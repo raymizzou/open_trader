@@ -340,7 +340,8 @@ class PaperEntry:
                 for row in facts["held_exits"]:
                     if row["state"] == "due":
                         line, skip_reason = plan_exit_line(
-                            self.broker, row, report["date"], now
+                            self.broker, row, report["date"], now,
+                            report_version=facts.get("report_version"),
                         )
                         if skip_reason == TRIM_BELOW_MINIMUM:
                             row = row | {"state": "skipped", "reason": skip_reason}
@@ -1673,6 +1674,10 @@ class PaperEntry:
             if line.get("exit_kind") == "trim-third":
                 key.insert(1, "trim")
                 key.append(line["signal_date"])
+            if line.get("product") == "crypto" and line.get("report_version"):
+                if line.get("exit_kind") == "full-close":
+                    key.append(line["session_date"])
+                key.append(line["report_version"])
             return encode(key)
         return encode(
             [
@@ -1856,7 +1861,10 @@ class PaperEntry:
                 result = self.outcome(
                     line, "skipped", reason="report_revised_or_unverified"
                 )
-            elif result is None or late_trade_date(line, now):
+            elif result is None or (
+                late_trade_date(line, now)
+                and result.get("reason") != TRIM_BELOW_MINIMUM
+            ):
                 result = self.unsubmitted_status(store, plan["id"], line, now)
             approval = store.execute(
                 "SELECT quantity FROM approvals WHERE plan=? AND item=?",
@@ -1945,6 +1953,12 @@ class PaperEntry:
                     detail["closed_at"] = flat_at.astimezone(TAIPEI).date().isoformat()
             elif attempt is not None and attempt["state"] == "unknown":
                 detail["state"] = "unknown"
+            elif (
+                verified and decision is not None and line.get("product") == "crypto"
+                and decision.get("state") == "skipped"
+                and decision.get("reason") == TRIM_BELOW_MINIMUM
+            ):
+                detail.update(state="skipped", reason=TRIM_BELOW_MINIMUM)
             elif decision is not None or not verified:
                 detail["state"] = "pending"
             else:

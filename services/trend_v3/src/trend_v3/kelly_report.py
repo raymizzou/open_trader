@@ -41,6 +41,7 @@ from .paper_evidence import (
     paper_report_projection,
     product_for,
     quantity_decimal,
+    quantity_value,
     text,
 )
 from .paper_facts import crypto_query_code, retained_bridge
@@ -676,14 +677,23 @@ def _open_positions(db, as_of, *, include_unvalued=False):
     }
 
 
-def _position_attempts(db, positions, as_of):
+def _position_attempts(db, positions, as_of, *, include_unreconciled_crypto=False):
     candidates = defaultdict(list)
     for row in db.execute(
         "SELECT attempts.*, plans.body, plans.created FROM attempts "
         "JOIN plans ON attempts.plan = plans.id"
     ):
         filled = quantity_decimal(row["filled"]) or Decimal(0)
-        if not filled and row["state"] not in {"active", "unknown"}:
+        unreconciled_terminal = (
+            include_unreconciled_crypto
+            and row["state"] in {"cancelled", "rejected"}
+            and row["reconciled"] is None
+        )
+        if (
+            not filled
+            and row["state"] not in {"active", "unknown"}
+            and not unreconciled_terminal
+        ):
             continue
         created = instant(row["created"])
         if created is None:
@@ -692,6 +702,8 @@ def _position_attempts(db, positions, as_of):
             continue
         plan = strict_json(row["body"])
         (line,) = [line for line in plan["lines"] if line["item"] == row["item"]]
+        if not filled and unreconciled_terminal and line["product"] != "crypto":
+            continue
         key = fingerprint([line["account_identity"]] + [
             line[field] for field in (*_POSITION_FIELDS, "multiplier")
         ])
@@ -1124,6 +1136,119 @@ def completed_held_exits(root, selection, as_of, *, execution=None):
         return {}
 
 
+def _completed_crypto_exits(root, db, schema, report_day, as_of):
+    """Project completed perpetual closes for display without a Kelly settlement."""
+    from .paper_exit import EXIT_ACTIONS
+    from .paper_store import exit_receipt
+
+    if not has_position_history(schema):
+        return
+    evidence = root / "reports/_evidence"
+    openings = {}
+    rows = db.execute(
+        """SELECT attempts.token, attempts.item, plans.body FROM attempts
+           JOIN plans ON plans.id=attempts.plan
+           WHERE attempts.state='filled' AND plans.report_day<=?""",
+        (report_day,),
+    )
+    for row in rows:
+        try:
+            plan = strict_json(row["body"])
+            (line,) = [line for line in plan["lines"] if line["item"] == row["item"]]
+            if (
+                line.get("product") != "crypto"
+                or line.get("action") not in EXIT_ACTIONS
+                or line.get("exit_kind") != "full-close"
+            ):
+                continue
+            token = row["token"]
+            filled = quantity_decimal(line["quantity"])
+            receipt = exit_receipt(db, token, as_of)
+            if (
+                filled is None or filled <= 0 or receipt is None
+                or receipt["state"] != "filled"
+                or quantity_decimal(receipt["quantity"]) != filled
+                or quantity_decimal(receipt["filled"]) != filled
+            ):
+                continue
+            origin = line["origin"]
+            reference = origin["report"]
+            if reference not in openings:
+                date, revision, digest = reference.split("/")
+                if (
+                    day(date) is None
+                    or not REVISION.fullmatch(revision)
+                    or not HEX_DIGEST.fullmatch(digest)
+                ):
+                    continue
+                info = read_json(
+                    evidence / date / revision / "report-verification.json"
+                )
+                openings[reference] = frozen_report(
+                    root, date, revision, info["source"]["commit"]
+                )
+            exits = held_exit_attempts(db, schema, root, openings[reference], {token})
+            if token not in exits:
+                continue
+            # held_exit_attempts checks the frozen proof and its retained opening.
+            attempt, _, _, _, flat_at, _ = exits[token]
+            if (
+                flat_at is None or flat_at > as_of
+                or flat_at.astimezone(TAIPEI).date().isoformat() != report_day
+                or attempt["order_id"] != receipt["order_id"]
+                or quantity_decimal(attempt["filled"]) != filled
+            ):
+                continue
+            positions = []
+            for observation in db.execute(
+                "SELECT as_of, body FROM position_history WHERE identity=?",
+                (line["position_key"],),
+            ):
+                at = instant(observation["as_of"])
+                if at is not None and at <= as_of:
+                    positions.append((at, observation["body"]))
+            latest_at = max((at for at, _ in positions), default=None)
+            (latest,) = [strict_json(body) for at, body in positions if at == latest_at]
+            watermarks = latest["flat_attempts"]
+            fills = origin["open_fills"] | origin.get("prior_exits", {})
+            if (
+                latest_at < flat_at
+                or instant(latest["as_of"]) != latest_at
+                or latest["quantity"] != "0"
+                or latest["attribution_verified"] is not True
+                or any(latest.get(field) != line[field] for field in _POSITION_FIELDS)
+                or quantity_decimal(watermarks.get(token)) != filled
+                or any(
+                    quantity_decimal(watermarks.get(key))
+                    != quantity_decimal(fill["quantity"])
+                    for key, fill in fills.items()
+                )
+            ):
+                continue
+            yield (
+                line["position_key"],
+                {
+                    **{
+                        field: line[field]
+                        for field in (
+                            *_POSITION_FIELDS,
+                            "direction",
+                            "action",
+                            "exit_kind",
+                        )
+                    },
+                    "quantity": quantity_value(filled),
+                    "state": "filled",
+                    "closed_at": report_day,
+                    "filled": quantity_value(filled),
+                    "remaining": 0,
+                    "labels": line["signal"].split("、"),
+                },
+            )
+        except _UNVERIFIED:
+            continue
+
+
 def standalone_completed_exits(root, report_day, as_of, *, execution=None):
     """Read verified flat exits closed on report_day independently of selection."""
     if day(report_day) is None:
@@ -1138,6 +1263,10 @@ def standalone_completed_exits(root, report_day, as_of, *, execution=None):
         with reader as (db, schema):
             rounds = _gross_held_exits(root, as_of, execution=(db, schema)) or []
             by_position = defaultdict(list)
+            for position, exit_row in _completed_crypto_exits(
+                root, db, schema, report_day, as_of
+            ):
+                by_position[position].append(exit_row)
             for trade in rounds:
                 if trade.get("closed_at") != report_day:
                     continue

@@ -30,6 +30,7 @@ from .paper_evidence import (
     target,
     text,
 )
+from .paper_exit import EXIT_ACTIONS
 from .paper_facts import verify_membership
 from .paper_risk import decimal_difference
 from .paper_store import DANGER_AUTHORIZATIONS, EXIT_RECEIPTS, SCHEMA
@@ -455,6 +456,12 @@ def authorized_attempt(token, snapshot):
     (attempt,) = matching
     plan = snapshot.plans[attempt["plan"]]
     (line,) = [row for row in plan["lines"] if row["item"] == attempt["item"]]
+    if (
+        line.get("product") == "crypto" and line.get("action") in EXIT_ACTIONS
+        and line.get("report_version") is not None
+        and line["report_version"] != plan["report_version"]
+    ):
+        raise ValueError("crypto exit report revision is unverified")
     economic_key = PaperEntry.economic_key(line)
     number = attempt["number"]
     if (
