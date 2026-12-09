@@ -124,6 +124,24 @@ def class_version_key(row, page):
     return ["page", page]
 
 
+def direction_epoch_state(entries):
+    """Return the latest board order, scope, and start of the current epoch."""
+    ordered = sorted(entries, key=lambda entry: (instant(entry[0]), instant(entry[1])))
+    latest_order = (None, None)
+    latest_scope = (None, None, None)
+    since = None
+    for observed_at, page, complete, direction, row_key, row_date in ordered:
+        version = tuple(row_key)
+        if version[0] == "page" and not complete:
+            version = latest_scope[1] or version
+        scope_key = (direction, version, row_date)
+        if scope_key != latest_scope:
+            latest_scope = scope_key
+            since = observed_at if direction is not None else None
+        latest_order = (observed_at, page)
+    return latest_order, latest_scope, since
+
+
 def valid_market_calendar(market, target, proof, report_day, observed):
     if target is None or report_day is None or not isinstance(proof, dict):
         return False
@@ -547,7 +565,7 @@ def completion_close_checks(
 def clear_completion(state, scope, name, *, retain_class_completion=False):
     for index in (
         "completed", "completed_dates", "completed_member_targets",
-        "completed_directions",
+        "completed_directions", "completed_manifest_at",
         "completed_page_records", "completed_page_stamps", "completed_member_dates",
     ):
         state.get(index, {}).pop(name, None)
@@ -939,7 +957,8 @@ def board_observation(state, args, board, observed):
     rows = full_board_rows(board)
     observed_rows = rows or board_roster(raw_rows).values()
     pending_subpools = scope.setdefault("pending_subpools", {})
-    observed_scopes = scope.setdefault("class_observed_scopes", {})
+    histories = scope.setdefault("class_observation_history", {})
+    epochs = {}
     stale_observed_classes = set()
     changed = set()
     for row in observed_rows:
@@ -953,10 +972,36 @@ def board_observation(state, args, board, observed):
             continue
         name = row["name"]
         direction = verified_parent_direction(row)
-        row_key = (
-            class_version_key(row, current)
-            if rows or board_text(row.get("version")) else None
-        )
+        version_key = class_version_key(row, current)
+        history = histories.setdefault(name, [])
+        entry = [
+            observed.isoformat(), current, bool(rows), direction, version_key, row_date,
+        ]
+        if entry not in history:
+            history.append(entry)
+        latest_order, latest_scope, epoch_since = direction_epoch_state(history)
+        latest_at, latest_page = map(instant, latest_order)
+        latest_direction, latest_key, latest_date = latest_scope
+        latest_version = list(latest_key) if latest_key is not None else None
+        epoch_scope = [latest_direction, latest_version, latest_date]
+        epochs[name] = (epoch_scope, epoch_since)
+        epoch_start = instant(epoch_since)
+        row_key = version_key if rows or board_text(row.get("version")) else None
+        if (observed, updated) < (latest_at, latest_page) and (
+            direction != latest_direction
+            or (row_key is not None and row_key != latest_version)
+            or row_date != latest_date
+            or epoch_start is None
+            or observed < epoch_start
+        ):
+            stale_observed_classes.add(name)
+            changed.add(name)
+
+        active_candidate = state.get("active", {}).get("candidates", {}).get(name)
+        if active_candidate is not None:
+            active_candidate.update(
+                epoch_scope=epoch_scope, direction_since=epoch_since,
+            )
         pending = pending_subpools.get(name)
         binding = scope.get("class_completed_directions", {}).get(name)
         completed_direction = state.get("completed_directions", {}).get(
@@ -968,72 +1013,42 @@ def board_observation(state, args, board, observed):
         completed_date = state.get("completed_dates", {}).get(name) or (
             binding[1] if binding else None
         )
+        completed_manifest_at = state.get("completed_manifest_at", {}).get(name) or (
+            binding[3] if binding and len(binding) >= 4 else None
+        )
         completed_invalidated = (
             completed_direction is not None
             and (
-                direction != completed_direction
+                latest_direction != completed_direction
+                or completed_version not in (None, latest_version)
+                or completed_date not in (None, latest_date)
                 or (
-                    row_key is not None
-                    and completed_version not in (None, row_key)
+                    completed_manifest_at is not None
+                    and (
+                        epoch_start is None
+                        or instant(completed_manifest_at) < epoch_start
+                    )
                 )
-                or completed_date not in (None, row_date)
             )
         )
         pending_invalidated = (
             pending is not None
             and (
-                direction != pending.get("direction")
-                or (
-                    row_key is not None
-                    and pending.get("version") not in (None, row_key)
-                )
-                or pending.get("row_date") not in (None, row_date)
+                latest_direction != pending.get("direction")
+                or pending.get("version") not in (None, latest_version)
+                or pending.get("row_date") not in (None, latest_date)
+                or epoch_start is None
+                or instant(pending["observed_at"]) < epoch_start
             )
         )
         if completed_invalidated:
             clear_completion(state, scope, name)
         if pending_invalidated:
             pending_subpools.pop(name)
-            active = state.get("active", {}).get("candidates", {}).get(name)
-            if isinstance(active, dict):
-                active.pop("subpools", None)
+            if active_candidate is not None:
+                active_candidate.pop("subpools", None)
         if completed_invalidated or pending_invalidated:
             changed.add(name)
-        prior_observation = observed_scopes.get(name)
-        if prior_observation and len(prior_observation) == 4:
-            prior_at, prior_direction, prior_key, prior_date = prior_observation
-            # Older scopes only stored a page clock for page-keyed classes.
-            prior_page = (
-                prior_key[1] if prior_key and prior_key[0] == "page" else current
-            )
-            prior_observation = [
-                prior_at, prior_page, prior_direction, prior_key, prior_date, None,
-            ]
-        prior_at, prior_page, prior_direction, prior_key, prior_date, prior_since = (
-            prior_observation or [None] * 6
-        )
-        if prior_at and (observed, updated) < (instant(prior_at), instant(prior_page)):
-            if (
-                direction != prior_direction
-                or (row_key is not None and prior_key not in (None, row_key))
-                or row_date != prior_date
-                or (prior_since is not None and observed < instant(prior_since))
-            ):
-                stale_observed_classes.add(name)
-                changed.add(name)
-        else:
-            effective_key = row_key if row_key is not None else prior_key
-            epoch_since = None
-            if direction is not None:
-                epoch_since = observed.isoformat()
-                if prior_since is not None and (direction, effective_key, row_date) == (
-                    prior_direction, prior_key, prior_date,
-                ):
-                    epoch_since = prior_since
-            observed_scopes[name] = [
-                observed.isoformat(), current, direction, effective_key, row_date,
-                epoch_since,
-            ]
     if changed:
         scope["reopened_direction_classes"] = sorted(
             changed.union(scope.get("reopened_direction_classes", ())),
@@ -1074,7 +1089,7 @@ def board_observation(state, args, board, observed):
         state.update(
             page_timestamp=previous, advanced=False, class_versions=old_versions,
             prior_classes={}, completed={}, completed_dates={},
-            completed_directions={},
+            completed_directions={}, completed_manifest_at={},
             completed_member_targets={}, completed_page_stamps={},
             completed_member_dates={}, completed_page_records={},
         )
@@ -1093,7 +1108,7 @@ def board_observation(state, args, board, observed):
             page_timestamp=current, advanced=previous is not None,
             prior_classes=old_versions, class_versions={},
             completed={}, completed_dates={}, completed_member_targets={},
-            completed_directions={},
+            completed_directions={}, completed_manifest_at={},
             completed_page_stamps={}, completed_member_dates={},
             completed_page_records={},
         )
@@ -1295,9 +1310,8 @@ def board_observation(state, args, board, observed):
             close_checks=completion_checks[name],
             prior_direction=prior_completion_direction(scope, name, key, row_date),
         ):
-            observation = observed_scopes.get(name)
-            if observation and len(observation) == 6 and observation[5] is not None:
-                candidate["direction_since"] = observation[5]
+            if name in epochs:
+                candidate["epoch_scope"], candidate["direction_since"] = epochs[name]
             market = candidate["market"]
             proofs = (
                 calendar_proofs if market is None
@@ -1860,18 +1874,24 @@ def component_page_version_valid(
 
 def complete_member_scan(
     state, scope, name, candidate, page_records, *, direction=None,
+    manifest_observed_at=None,
 ):
     version, row_date = candidate["version"], candidate["row_date"]
     targets = candidate.get("member_targets")
     state["completed"][name] = version
     directions = state.setdefault("completed_directions", {})
     class_directions = scope.setdefault("class_completed_directions", {})
+    manifest_times = state.setdefault("completed_manifest_at", {})
+    if manifest_observed_at is not None:
+        manifest_times[name] = manifest_observed_at
+    else:
+        manifest_times.pop(name, None)
     if direction is None:
         directions.pop(name, None)
         class_directions.pop(name, None)
     else:
         directions[name] = direction
-        class_directions[name] = [version, row_date, direction]
+        class_directions[name] = [version, row_date, direction, manifest_observed_at]
     state.setdefault("completed_dates", {})[name] = row_date
     state.setdefault("completed_page_records", {})[name] = page_records
     completed_targets = state.setdefault("completed_member_targets", {})
@@ -1912,6 +1932,11 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         return {"status": "unverified", "complete": False}
     direction_since = instant(candidate.get("direction_since"))
     if direction_since is not None and observed < direction_since:
+        return {"status": "unverified", "complete": False}
+    epoch_scope = candidate.get("epoch_scope")
+    if epoch_scope is not None and epoch_scope != [
+        candidate["direction"], candidate["version"], candidate["row_date"],
+    ]:
         return {"status": "unverified", "complete": False}
     name, page = payload["group"], payload["page"]
     tracker = scope.setdefault("pending_subpools", {})
@@ -1987,6 +2012,7 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
                  *progress["subpool_records"].values()]
         complete_member_scan(
             state, scope, name, candidate, pages, direction=candidate["direction"],
+            manifest_observed_at=progress["observed_at"],
         )
     status = "partial"
     if scan_complete:
@@ -2797,7 +2823,7 @@ def project_visual_board(boards, report_day):
             instant(record["observed_at"]), instant(record["page_timestamp"]),
         ),
     )
-    first_pages, first_rows, direction_epochs = {}, {}, {}
+    first_pages, first_rows, direction_history = {}, {}, {}
     for record in observed_boards:
         page, at = record["page_timestamp"], record["observed_at"]
         first_pages.setdefault(page, at)
@@ -2811,16 +2837,10 @@ def project_visual_board(boards, report_day):
                 and row_date is not None
                 and strength_value(row.get("strength")) is not None
             ):
-                direction = verified_parent_direction(row)
-                prior_scope, _ = direction_epochs.get(name, ((None, None, None), None))
-                version = row_key
-                if row_key[0] == "page" and not record["complete"]:
-                    version = prior_scope[1] or row_key
-                direction_scope = (direction, version, row_date)
-                if direction_scope != prior_scope:
-                    direction_epochs[name] = (
-                        direction_scope, at if direction is not None else None,
-                    )
+                direction_history.setdefault(name, []).append((
+                    at, page, record["complete"], verified_parent_direction(row),
+                    row_key, row_date,
+                ))
 
     ordered = sorted(boards, key=page_order)
     baseline = next((board for board in reversed(ordered) if board["complete"]), None)
@@ -2862,8 +2882,8 @@ def project_visual_board(boards, report_day):
                         "first_observed_at": first_rows[name, *version, row_date],
                     }
     for name, row in rows.items():
-        (direction, version, row_date), since = direction_epochs.get(
-            name, ((None, None, None), None),
+        _, (direction, version, row_date), since = direction_epoch_state(
+            direction_history.get(name, ()),
         )
         if (
             since is not None and direction == verified_parent_direction(row)

@@ -8466,14 +8466,38 @@ def test_subpool_equal_observation_time_prefers_newer_page(host):
     assert probe["status"] == "unchanged" and probe["scan_required"] is False
 
 
-@pytest.mark.parametrize("authorization", ["late", "confirmed"])
-def test_subpool_scan_must_start_in_current_version_epoch(host, authorization):
+@pytest.mark.parametrize(
+    ("authorization", "arrival_order", "prior_completion"),
+    [
+        ("late", "v3_first", False),
+        ("confirmed", "v3_first", False),
+        ("late", "v2_first", False),
+        ("late", "v2_first", True),
+    ],
+    ids=["late", "confirmed", "v2-first", "v2-first-after-completion"],
+)
+def test_subpool_scan_must_start_in_current_version_epoch(
+    host, authorization, arrival_order, prior_completion,
+):
     v2 = open_subpool_board(host, "港股")
     rows = [subpool_row("S1", 10, "凉")]
     stock = member("0700.HK", market="HK", instrument_type="stock", data_date=None)
+    if prior_completion:
+        complete_short_subpool(host, v2)
+        completed = export_subpools(host, "20:04")["classes"]["港股"]
+        assert completed["complete"] is True
     host.tick(f"{SUBPOOL_DAY}T21:00")
-    submit_partial_subpool_board(host, v2 | {"version": "v3"}, "21:05")
-    submit_partial_subpool_board(host, v2, "21:08")
+    v3 = v2 | {"version": "v3"}
+    partials = (
+        [(v3, "21:05"), (v2, "21:08")] if arrival_order == "v3_first"
+        else [(v2, "21:08"), (v3, "21:05")]
+    )
+    for parent, observed_at in partials:
+        submit_partial_subpool_board(host, parent, observed_at)
+    if prior_completion:
+        pending = export_subpools(host, "21:09")["classes"]["港股"]
+        assert pending["complete"] is False and pending["pending_rescan"] is True
+        assert pending["subpool_coverage"]["direct_hits"] == []
 
     board_at = "21:02" if authorization == "late" else "21:08"
     result = subpool_board(host, "board", v2, board_at)
