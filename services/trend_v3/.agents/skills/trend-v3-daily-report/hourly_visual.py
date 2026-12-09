@@ -941,25 +941,50 @@ def board_observation(state, args, board, observed):
     pending_subpools = scope.setdefault("pending_subpools", {})
     changed = set()
     for row in observed_rows:
+        row_date = valid_date(row.get("row_date"))
         if (
             not board_text(row.get("source"))
             or row.get("indicator") == "flashing_yellow"
-            or valid_date(row.get("row_date")) is None
+            or row_date is None
             or strength_value(row.get("strength")) is None
         ):
             continue
         name = row["name"]
         direction = verified_parent_direction(row)
+        row_version = row.get("version")
+        explicit_key = ["class", row_version] if board_text(row_version) else None
         pending = pending_subpools.get(name)
         binding = scope.get("class_completed_directions", {}).get(name)
         completed_direction = state.get("completed_directions", {}).get(
             name, binding[2] if binding else None,
         )
+        completed_version = state.get("completed", {}).get(name) or (
+            binding[0] if binding else None
+        )
+        completed_date = state.get("completed_dates", {}).get(name) or (
+            binding[1] if binding else None
+        )
         completed_invalidated = (
-            completed_direction is not None and direction != completed_direction
+            completed_direction is not None
+            and (
+                direction != completed_direction
+                or (
+                    explicit_key is not None
+                    and completed_version not in (None, explicit_key)
+                )
+                or completed_date not in (None, row_date)
+            )
         )
         pending_invalidated = (
-            pending is not None and direction != pending.get("direction")
+            pending is not None
+            and (
+                direction != pending.get("direction")
+                or (
+                    explicit_key is not None
+                    and pending.get("version") not in (None, explicit_key)
+                )
+                or pending.get("row_date") not in (None, row_date)
+            )
         )
         if completed_invalidated:
             clear_completion(state, scope, name)
@@ -2742,10 +2767,13 @@ def project_visual_board(boards, report_day):
                 and strength_value(row.get("strength")) is not None
             ):
                 direction = verified_parent_direction(row)
-                prior_direction, _ = direction_epochs.get(name, (None, None))
-                if direction != prior_direction:
+                row_version = row.get("version")
+                prior_scope, _ = direction_epochs.get(name, ((None, None, None), None))
+                version = row_version if board_text(row_version) else prior_scope[1]
+                direction_scope = (direction, version, row_date)
+                if direction_scope != prior_scope:
                     direction_epochs[name] = (
-                        direction, at if direction is not None else None,
+                        direction_scope, at if direction is not None else None,
                     )
 
     ordered = sorted(boards, key=page_order)
@@ -2788,8 +2816,15 @@ def project_visual_board(boards, report_day):
                         "first_observed_at": first_rows[name, *version, row_date],
                     }
     for name, row in rows.items():
-        direction, since = direction_epochs.get(name, (None, None))
-        if since is not None and direction == verified_parent_direction(row):
+        (direction, version, row_date), since = direction_epochs.get(
+            name, ((None, None, None), None),
+        )
+        kind, row_version = row["version_key"]
+        if (
+            since is not None and direction == verified_parent_direction(row)
+            and (kind != "class" or version == row_version)
+            and row_date == row.get("row_date")
+        ):
             row["direction_since"] = since
     # Calendar proof follows observation order independently of the visual roster.
     calendar_boards = [
