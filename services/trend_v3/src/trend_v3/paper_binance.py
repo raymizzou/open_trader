@@ -48,6 +48,7 @@ from trend_v3.paper_futu import (
     SIMULATE,
     BrokerUnavailable,
     MissedOpening,
+    OrderPreflightRejected,
     integer,
     order_id,
 )
@@ -875,18 +876,25 @@ class BinanceDemoBroker:
         rules = self._line_rules(line, intent.symbol)
         qty = intent.quantity
         if not _order_size_allowed(qty, rules):
-            raise BrokerUnavailable("Binance Demo order size is outside symbol rules")
+            raise OrderPreflightRejected(
+                "Binance Demo order size is outside symbol rules"
+            )
         if not intent.reduce_only:
             price = decimal(line.get("reference_price"))
             if price is None or price <= 0:
                 raise BrokerUnavailable("Binance Demo reference price is unverified")
             if not self._meets_min_notional(intent.symbol, qty, rules.min_notional):
-                raise BrokerUnavailable("Binance Demo order is below minimum notional")
+                raise OrderPreflightRejected(
+                    "Binance Demo order is below minimum notional"
+                )
 
         self._one_way()
         risk = self._position_risk(intent.symbol)
         if risk is None or integer(risk.get("leverage")) != 1:
-            raise BrokerUnavailable("Binance Demo symbol leverage must be 1x")
+            raise OrderPreflightRejected(
+                "Binance Demo symbol leverage must be 1x",
+                reason="execution_conditions_unverified",
+            )
 
         params = {
             "symbol": intent.symbol,

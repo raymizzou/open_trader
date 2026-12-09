@@ -526,6 +526,19 @@ class CompositePaperBroker:
     def exit_inventory(self, line):
         return self._line_broker(line).exit_inventory(line)
 
+    def prepare_order(self, line):
+        broker = self._line_broker(line)
+        prepare = getattr(broker, "prepare_order", None)
+        if callable(prepare):
+            return prepare(line)
+        if (
+            line.get("product") == "crypto"
+            and line.get("contract_type") == "PERPETUAL"
+            and hasattr(broker, "configure_leverage_1x")
+        ):
+            return broker.configure_leverage_1x(line["code"])
+        return None
+
     def place_market(self, line, quantity, token, *, deadline=None, on_submit=None):
         return self._line_broker(line).place_market(
             line, quantity, token, deadline=deadline, on_submit=on_submit
@@ -548,8 +561,11 @@ class CompositePaperBroker:
                 readers.append(
                     replace(route, broker=reader, categories=route._declared_categories)
                 )
-                if getattr(reader, "environment", None) != SIMULATE or hasattr(
-                    reader, "place_market"
+                if (
+                    getattr(reader, "environment", None) != SIMULATE
+                    or hasattr(reader, "place_market")
+                    or hasattr(reader, "configure_leverage_1x")
+                    or hasattr(reader, "prepare_order")
                 ):
                     raise BrokerUnavailable(
                         "simulation receipt reader must be read-only"

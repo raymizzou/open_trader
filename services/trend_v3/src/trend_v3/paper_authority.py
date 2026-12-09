@@ -334,8 +334,8 @@ def delivery_card(plan, *, historical=False, include_observations=False):
             rows.append("开仓：" + opening_terms if has_exits else opening_terms)
         if any(line.get("contract_type") == "PERPETUAL" for line in plan["lines"]):
             rows.append(
-                "加密永续：7×24 计划窗口内有效；当前版本仅生成计划卡片，"
-                "暂未启用自动下单（#620 接入后开放）。"
+                "加密永续：7×24 计划窗口内确认后即时复核并提交 U 本位 1x 模拟市价单；"
+                "窗口截止后原确认失效。"
             )
     if has_exits and not historical:
         rows.append(

@@ -67,28 +67,6 @@ def settings(home):
     return config
 
 
-class PlanningOnlyBinanceBroker:
-    _READ_METHODS = frozenset({
-        "environment", "account_identity", "account_scope", "restore_scope",
-        "planning_account", "planning_quote", "snapshot", "capacity", "market_open",
-        "exit_inventory", "find_order", "receipt_reader", "close",
-    })
-
-    def __init__(self, broker):
-        self._broker = broker
-
-    def __getattr__(self, name):
-        if name in self._READ_METHODS:
-            return getattr(self._broker, name)
-        raise AttributeError(name)
-
-    def place_market(self, *args, **kwargs):
-        raise BrokerUnavailable("crypto_execution_not_enabled")
-
-    def configure_leverage_1x(self, *args, **kwargs):
-        raise BrokerUnavailable("crypto_execution_not_enabled")
-
-
 def build_broker(home, config, *, clock=utc_now):
     binance_cfg = config.get("binance")
     if binance_cfg is None:
@@ -152,7 +130,7 @@ def build_broker(home, config, *, clock=utc_now):
             name: account for name, account in raw_accounts.items()
             if not isinstance(account, dict) or account.get("category") != "crypto"
         }
-        routes = [binance_route(PlanningOnlyBinanceBroker(binance))]
+        routes = [binance_route(binance)]
         if not raw_accounts or accounts:
             futu_config = config | {"accounts": accounts} if raw_accounts else config
             routes.insert(0, futu_route(FutuPaperBroker(futu_config, clock=clock)))

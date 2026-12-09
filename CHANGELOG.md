@@ -4,6 +4,13 @@
 
 # Changelog
 
+## 2026-12-09 — Trend V3 接入币安模拟盘 Tab 确认后 7×24 即时开仓执行与持仓回读（#620）
+
+- 解除 #619 双层零下单临时护栏（移除 `paper_cli.py` 的 `PlanningOnlyBinanceBroker` 包装并移除 `paper_entry.py` / `paper_facts.py` 的 `crypto_execution_not_enabled` 拦截），在原定时 Tab 收到 Ray 明确回复确认后，7×24 计划窗口内即时复核行情/规则/2% 预算与可用资金（加密确认宽限 120 秒且不越过 `closes_at`）并提交 U 本位 1x 永续合约模拟市价单（做多/做空）；未确认、撤回、过期与风控阻断均保持零杠杆写入与零下单，`newClientOrderId = TV3<25hex>` 幂等防重单与 `UNKNOWN` 不重放保护不变。
+- 新增 `CompositePaperBroker.prepare_order` 并在 `PaperEntry.send` 全部授权与截止复核通过之后、发单之前显式调用 `BinanceDemoBroker.configure_leverage_1x(code)`；杠杆准备失败时清理未发单预占尝试并返回 `skipped`（`execution_conditions_unverified`），不误记为 `unknown`。
+- 落地 PR #631 转交 P2（`r4835838018`）：`execution_blocker` 向 `capacity()` 传入本次批准余量的浅拷贝（不改写持久化计划），新增 `OrderPreflightRejected(BrokerUnavailable)` 将发单前确定性规则/名义额/杠杆拒绝与发单中 `UNKNOWN` 异常严格分离，避免余量不足被误记为在途未知单。
+- 同步成交回执经 `reconcile(..., pending_only=True)` 与 `follow_receipts` 独立核对并落库 `reconciled` 与精确 `TEXT` 小数数量/USDT 名义额；`reconcile` 按路由隔离 `freeze_positions`（周末纯加密执行零 OpenD 访问且保留既有富途持仓），对永续多档市价成交均价提供 8 位相对/绝对舍入容差（`1e-8`）并保留混仓拒收；修复 `render_holdings` 在无手工记录（`DECOUPLED_PRESENTATION`）下过滤 `USDT` 的缺陷，以基础币单位（如 `0.0022 BTC` / `−0.066 ETH`）独立分区展示于「加密货币」持仓表；同步更新 Tab 卡片加密永续提示文案与离线端到端回归测试。加密持仓退出（#621）、币安 Kelly 统计（#622）及 Mini 线上发布切换保持独立边界。
+
 ## 2026-12-09 — Trend V3 修复小时视觉刷新滞留、内置分市场日历、解耦成分页时间、跨市场滞后组合下钻及母榜大类温度/更新开仓门禁
 
 - 更新 `trend-animals-visual/SKILL.md`、`trend-v3-daily-report/SKILL.md`、`trend-v3-paper-entry/SKILL.md` 与 `host/run-daily.py`：每轮小时 `probe` / `board` 截屏前必须先点一次趋势动物Pro 底栏中央「刷新」并等待页头与可见行加载稳定，解决常驻小程序持续读取早盘缓存页的问题；同步在定时指令中说明可选 `--builtin-calendars` 内置市场日历入口，并要求逐行记录母榜大类自身温度 `temperature`（无法读清时显式记为 `null` 并在导出/收尾链路中保留）。

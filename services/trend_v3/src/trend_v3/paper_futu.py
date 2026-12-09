@@ -58,6 +58,14 @@ class BrokerUnavailable(RuntimeError):
     """A simulation account, market or broker result could not be verified."""
 
 
+class OrderPreflightRejected(BrokerUnavailable):
+    """Deterministic local preflight rejection before any broker order write."""
+
+    def __init__(self, message="", *, reason="approved_size_unavailable"):
+        super().__init__(message)
+        self.reason = reason
+
+
 class MissedOpening(RuntimeError):
     """The admission deadline expired before any broker write."""
 
