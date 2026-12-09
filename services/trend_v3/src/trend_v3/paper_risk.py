@@ -232,7 +232,9 @@ def unit_notional(row):
     return decimal_product(Decimal(row["reference_price"]), Decimal(row["multiplier"]))
 
 
-def existing_reservations(store, portfolio, now):
+def existing_reservations(
+    store, portfolio, now, *, ignored_accounts=(), ignore_attempt=None,
+):
     rows = store.execute(
         """SELECT attempts.*, plans.body, attempt_dispatches.reference_price
            FROM attempts
@@ -246,15 +248,24 @@ def existing_reservations(store, portfolio, now):
         raw_filled = attempt["filled"]
         filled = Decimal(0) if raw_filled is None else quantity_decimal(raw_filled)
         quantity = quantity_decimal(attempt["quantity"])
-        if (
+        invalid_size = (
             quantity is None or quantity <= 0
             or filled is None or not 0 <= filled <= quantity
-        ):
-            raise PortfolioUnknown("portfolio_exposure_unverified")
-        if not pending and filled == 0:
+        )
+        if not invalid_size and not pending and filled == 0:
             continue
+        if invalid_size and not ignored_accounts and ignore_attempt is None:
+            raise PortfolioUnknown("portfolio_exposure_unverified")
         plan = json.loads(attempt["body"])
         row = next(line for line in plan["lines"] if line["item"] == attempt["item"])
+        if row["account"] in ignored_accounts or (
+            ignore_attempt is not None
+            and row["account"] not in portfolio.accounts
+            and ignore_attempt(plan, row)
+        ):
+            continue
+        if invalid_size:
+            raise PortfolioUnknown("portfolio_exposure_unverified")
         if attempt["reference_price"] is not None:
             row["reference_price"] = attempt["reference_price"]
         positions = portfolio.footprints.get(row["code"], [])

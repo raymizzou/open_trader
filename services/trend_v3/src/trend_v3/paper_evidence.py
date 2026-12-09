@@ -317,6 +317,31 @@ def target(collection, market, report_day):
     return verified.pop() if len(verified) == 1 else None
 
 
+def _crypto_target_keys(collection):
+    targets = collection.get("targets") or {}
+    evidence = collection.get("target_evidence") or {}
+    return {
+        key for key in targets.keys() | evidence.keys()
+        if cash_calendar_market(key) == "CRYPTO"
+    }
+
+
+def continuous_target(collection, market, report_day):
+    expected = target(collection, market, report_day)
+    basis = report_day - timedelta(days=1) if report_day else None
+    proofs = collection.get("target_evidence") or {}
+    dates = collection.get("targets") or {}
+    keys = _crypto_target_keys(collection)
+    if expected == basis and keys and all(
+        isinstance(proofs.get(key), dict)
+        and proofs[key].get("kind") == "continuous"
+        and _verified_target(dates.get(key), proofs[key], report_day, basis) == expected
+        for key in keys
+    ):
+        return expected
+    return None
+
+
 def _verified_target(value, proof, report_day, basis):
     expected = day(value)
     if (
@@ -475,6 +500,10 @@ def _parent_class_date_gap(collection, parent, parent_row, report_day, row):
 def opening(facts, market, report_day, expected):
     session = facts.get("sessions", {}).get(market, {})
     opens, closes = instant(session.get("opens_at")), instant(session.get("closes_at"))
+    continuous = (
+        market in {"CRYPTO", "CC"} and session.get("session") == "continuous"
+    )
+    session_markets = (market, "CRYPTO") if continuous else (market,)
     try:
         zone = ZoneInfo(session.get("timezone", ""))
     except (ValueError, ZoneInfoNotFoundError):
@@ -482,8 +511,8 @@ def opening(facts, market, report_day, expected):
     if (
         session.get("state") != "verified"
         or not text(session.get("source"))
-        or session.get("market") != market
-        or session.get("session") != "regular"
+        or session.get("market") not in session_markets
+        or (not continuous and session.get("session") != "regular")
         or day(session.get("report_date")) != report_day
         or day(session.get("data_date")) != expected
         or opens is None
@@ -772,7 +801,9 @@ def same_raw_identity(actual, expected):
 
 def product_for(kind, market):
     product = kind.strip().lower()
-    if product == "spot" and market in {"CRYPTO", "CC"}:
+    if product in {"spot", "crypto spot"} and BRIDGE_MARKETS.get(
+        market, market,
+    ) in {"CRYPTO", "CC"}:
         return "crypto"
     return product
 
@@ -932,12 +963,16 @@ def routed_candidate(
         type(route.get("leverage")) is not int or route["leverage"] != 1
     ):
         return None, "etf_exposure_unverified"
-    if product == "crypto" and (
-        market not in {"CC", "CRYPTO"}
-        or direction != "long"
-        or (route.get("spot_verified") is not True)
-    ):
-        return None, "crypto_route_unverified"
+    perpetual_terms = {}
+    if product == "crypto":
+        if market not in {"CC", "CRYPTO"} or multiplier != 1:
+            return None, "crypto_route_unverified"
+        if route.get("perpetual_verified") is True:
+            perpetual_terms = _perpetual_terms(route, currency, direction)
+            if not perpetual_terms:
+                return None, "crypto_route_unverified"
+        elif route.get("spot_verified") is not True or direction != "long":
+            return None, "crypto_route_unverified"
     if market in {"CN", "SH", "SZ"}:
         if direction == "short":
             return None, "short_route_unsupported"
@@ -948,13 +983,10 @@ def routed_candidate(
     ):
         return None, "route_unverified"
     if product == "crypto" and (
-        multiplier != 1
-        or (
-            code != f"{prefix_code}.{raw_code}"
-            and (
-                route.get("ticker_mapping_verified") is not True
-                or (identity(route.get("underlying_id")) != owner)
-            )
+        code != f"{prefix_code}.{raw_code}"
+        and (
+            route.get("ticker_mapping_verified") is not True
+            or identity(route.get("underlying_id")) != owner
         )
     ):
         return None, "crypto_route_unverified"
@@ -996,12 +1028,40 @@ def routed_candidate(
         "timezone": session["timezone"],
         "session_date": session["session_date"],
         "strength": strength,
+        **perpetual_terms,
         **(
             {"contract_owner": route["contract_owner"]}
             if product == "future" and text(route.get("contract_owner"))
             else {}
         ),
     }, None
+
+
+def _perpetual_terms(route, currency, direction):
+    min_qty = quantity_decimal(route.get("min_qty"))
+    max_qty = quantity_decimal(route.get("max_qty"))
+    min_notional = decimal(route.get("min_notional"))
+    mark_price = decimal(route.get("mark_price"))
+    if (
+        route.get("contract_type") != "PERPETUAL"
+        or type(route.get("leverage")) is not int
+        or route["leverage"] != 1
+        or currency != "USDT"
+        or direction not in {"long", "short"}
+        or min_qty is None or min_qty <= 0
+        or max_qty is None or max_qty < 0 or (0 < max_qty < min_qty)
+        or min_notional is None or min_notional < 0
+        or mark_price is None or mark_price <= 0
+    ):
+        return {}
+    return {
+        "contract_type": "PERPETUAL",
+        "leverage": 1,
+        "min_qty": format_quantity(min_qty),
+        "max_qty": format_quantity(max_qty),
+        "min_notional": str(min_notional),
+        "mark_price": str(mark_price),
+    }
 
 
 def bridge_candidates(report, facts):
