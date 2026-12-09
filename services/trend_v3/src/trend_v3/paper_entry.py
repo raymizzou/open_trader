@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from .paper_broker import (
     attempt_route_reader,
+    broker_deadline,
     restore_target_scope,
     scoped_snapshot,
     valid_frozen_account,
@@ -35,7 +36,7 @@ from .paper_exit import (
     public_exits,
     same_round_available,
 )
-from .paper_futu import BrokerUnavailable, MissedOpening
+from .paper_futu import BrokerUnavailable, MissedOpening, OrderPreflightRejected
 from .paper_risk import (
     Portfolio,
     PortfolioUnknown,
@@ -62,6 +63,7 @@ from .paper_store import (
 OPEN_WAKE_SLACK = timedelta(seconds=2)
 OPEN_DISPATCH_SLACK = timedelta(seconds=30)
 LATE_DISPATCH_SLACK = timedelta(seconds=30)
+CRYPTO_DISPATCH_SLACK = timedelta(seconds=120)
 RETRY_EXPIRY = timedelta(minutes=1)
 RETRYABLE = {"rejected", "cancelled"}
 
@@ -165,10 +167,23 @@ def late_trade_date(line, at):
 def late_deadline(line, at):
     zone = ZoneInfo(line["timezone"])
     tomorrow = at.astimezone(zone).date() + timedelta(days=1)
-    deadline = min(at + LATE_DISPATCH_SLACK, datetime.combine(tomorrow, time(), zone))
-    if line.get("action") == "exit-long":
+    slack = (
+        CRYPTO_DISPATCH_SLACK if line["product"] == "crypto" else LATE_DISPATCH_SLACK
+    )
+    deadline = min(at + slack, datetime.combine(tomorrow, time(), zone))
+    if line.get("action") == "exit-long" or line["product"] == "crypto":
         deadline = min(deadline, instant(line["closes_at"]))
     return deadline
+
+
+def _average_entry_matches(average, broker_average, line):
+    if broker_average == average:
+        return True
+    if line.get("product") == "crypto" and line.get("contract_type") == "PERPETUAL":
+        return abs(average - broker_average) <= max(
+            Decimal("1e-8"), abs(average) * Decimal("1e-8")
+        )
+    return False
 
 
 def size_with_exchange_limits(row, quantity, step):
@@ -829,7 +844,8 @@ class PaperEntry:
         return True
 
     def submit(
-        self, plan_id, *, now, retry=False, item=None, opening=None, late_reply=None
+        self, plan_id, *, now, retry=False, item=None, opening=None, late_reply=None,
+        deadline_cap=None,
     ):
         with transaction(self.database) as store:
             plan, _ = self.stored_plan(store, plan_id)
@@ -870,11 +886,17 @@ class PaperEntry:
             return self.portfolio(store, now, snapshots[route], route=route)
 
         return [
-            self.submit_line(plan_id, line, now, retry, current_portfolio, late_reply)
+            self.submit_line(
+                plan_id, line, now, retry, current_portfolio, late_reply,
+                deadline_cap=deadline_cap,
+            )
             for line in lines
         ]
 
-    def submit_line(self, plan_id, line, now, retry, current_portfolio, late_reply):
+    def submit_line(
+        self, plan_id, line, now, retry, current_portfolio, late_reply, *,
+        deadline_cap=None,
+    ):
         with transaction(self.database) as store:
             plan, created = self.current(store, plan_id)
             if plan is None:
@@ -882,13 +904,6 @@ class PaperEntry:
             if self.check_plan is not None and not self.check_plan(plan):
                 return self.outcome(
                     line, "skipped", reason="report_revised_or_unverified"
-                )
-            if (
-                line.get("product") == "crypto"
-                and line.get("contract_type") == "PERPETUAL"
-            ):
-                return self.outcome(
-                    line, "skipped", reason="crypto_execution_not_enabled",
                 )
             attempt = self.attempt(store, line)
             unsent = None
@@ -919,6 +934,13 @@ class PaperEntry:
                 ).fetchone()
                 if late_reply is not None:
                     authorization = (plan_id, line["item"], late_reply.get("event_id"))
+                    if (
+                        authorization in self.late_authorizations
+                        and approved is not None
+                        and quantity_decimal(approved["quantity"]) == 0
+                    ):
+                        self.late_authorizations.remove(authorization)
+                        return self.outcome(line, "denied", reason="ray_denied")
                     reply_at = instant(late_reply.get("at"))
                     by_item = {planned["item"]: planned for planned in plan["lines"]}
                     event = store.execute(
@@ -943,7 +965,7 @@ class PaperEntry:
                             item["item"] == line["item"] for item in late_reply["items"]
                         )
                         and event["body"] == encode(canonical_reply(late_reply))
-                        and reply_at <= now < reply_at + LATE_DISPATCH_SLACK
+                        and reply_at <= now < late_deadline(line, reply_at)
                         and late_trade_date(line, reply_at)
                         and late_trade_date(line, now)
                     ):
@@ -986,39 +1008,65 @@ class PaperEntry:
             expires = instant(self.session.get("expires_at"))
             if expires is not None:
                 deadline = min(deadline, expires)
+            if deadline_cap is not None:
+                deadline = min(deadline, deadline_cap)
+            expired_reason = {
+                "opening": "open_dispatch_deadline",
+                "late": "late_dispatch_deadline",
+                "retry": "retry_deadline",
+            }[mode]
             if self.clock is not None and self.clock() >= deadline:
                 if retry:
-                    return self.outcome(line, "skipped", reason="retry_deadline")
-                return self.finalize(
-                    store,
-                    plan_id,
-                    line,
-                    "late_dispatch_deadline"
-                    if late_reply
-                    else "open_dispatch_deadline",
-                )
+                    return self.outcome(line, "skipped", reason=expired_reason)
+                return self.finalize(store, plan_id, line, expired_reason)
             previous_fills = self.previous_fills(store, line) if attempt else 0
             execution_line = line
-            if late_reply is not None and line.get("action") != "exit-long":
-                execution_line, reason = (
-                    self.recheck_late(line, self.clock() if self.clock else now)
-                    if self.recheck_late is not None
-                    else (None, "execution_conditions_unverified")
-                )
-                if reason:
-                    return self.finalize(store, plan_id, line, reason)
+            crypto_entry = (
+                line.get("product") == "crypto"
+                and line.get("contract_type") == "PERPETUAL"
+                and line.get("action") in (None, "entry")
+            )
+            crypto_retry = retry and crypto_entry
+            request_deadline = (
+                deadline if crypto_entry and self.clock is not None else None
+            )
+            previous_notional = None
+            if crypto_retry:
+                previous_notional = self.previous_fill_notional(store, line)
+                if quantity_decimal(previous_fills) > 0 and previous_notional is None:
+                    return self.outcome(
+                        line, "skipped", reason="execution_conditions_unverified"
+                    )
             reason = None
-            if line.get("action") != "exit-long":
-                reason = self.execution_blocker(
-                    store,
-                    execution_line,
-                    quantity,
-                    previous_fills,
-                    current_portfolio,
-                    late=late_reply is not None,
-                    after_close=late_reply is not None
-                    and now >= instant(line["closes_at"]),
-                )
+            try:
+                with broker_deadline(self.broker, request_deadline):
+                    if crypto_retry or (
+                        late_reply is not None and line.get("action") != "exit-long"
+                    ):
+                        execution_line, reason = (
+                            self.recheck_late(line, self.clock() if self.clock else now)
+                            if self.recheck_late is not None
+                            else (None, "execution_conditions_unverified")
+                        )
+                    if not reason and line.get("action") != "exit-long":
+                        reason = self.execution_blocker(
+                            store,
+                            execution_line,
+                            quantity,
+                            previous_fills,
+                            current_portfolio,
+                            previous_notional=previous_notional,
+                            late=late_reply is not None or crypto_retry,
+                            after_close=late_reply is not None
+                            and now >= instant(line["closes_at"]),
+                        )
+                    if (
+                        request_deadline is not None
+                        and self.clock() >= request_deadline
+                    ):
+                        reason = expired_reason
+            except MissedOpening:
+                reason = expired_reason
             if reason:
                 if retry:
                     return self.outcome(line, "skipped", reason=reason)
@@ -1040,16 +1088,17 @@ class PaperEntry:
                 "INSERT INTO attempt_dispatches VALUES (?, ?, ?, NULL, ?)",
                 (token, mode, event_id, execution_line["reference_price"]),
             )
-        return self.send(
-            plan_id,
-            line,
-            token,
-            quantity,
-            deadline,
-            now=now,
-            mode=mode,
-            late_reply=late_reply,
-        )
+        with broker_deadline(self.broker, request_deadline):
+            return self.send(
+                plan_id,
+                execution_line,
+                token,
+                quantity,
+                deadline,
+                now=now,
+                mode=mode,
+                late_reply=late_reply,
+            )
 
     def submit_danger(self, plan_id, item, verify_policy, *, now):
         with transaction(self.database) as store:
@@ -1106,6 +1155,7 @@ class PaperEntry:
         previous_fills,
         current_portfolio,
         *,
+        previous_notional=None,
         late,
         after_close,
     ):
@@ -1116,11 +1166,13 @@ class PaperEntry:
             allowed, reason = portfolio.quantity(
                 line,
                 previous_fills=previous_fills,
+                previous_notional=previous_notional,
                 approved_quantity=requested if late else None,
             )
             if allowed < requested:
                 return reason or "approved_size_unavailable"
-            capacity = line_quantity(line, self.broker.capacity(line))
+            capacity_line = line | {"quantity": quantity_value(requested)}
+            capacity = line_quantity(line, self.broker.capacity(capacity_line))
             if capacity is None or capacity < requested:
                 return "approved_size_unavailable"
             market_open = (
@@ -1130,6 +1182,8 @@ class PaperEntry:
             )
             if not market_open:
                 return "market_not_open"
+        except MissedOpening:
+            raise
         except (PortfolioUnknown, OSError, RuntimeError):
             return "execution_conditions_unverified"
         return None
@@ -1166,6 +1220,20 @@ class PaperEntry:
                 return approved
         return None
 
+    def prepare_order(self, line, *, deadline=None):
+        if not (
+            line.get("product") == "crypto"
+            and line.get("contract_type") == "PERPETUAL"
+            and line.get("action") in (None, "entry")
+        ):
+            return
+        options = {"deadline": deadline} if deadline is not None else {}
+        prepare = getattr(self.broker, "prepare_order", None)
+        if prepare is not None:
+            prepare(line, **options)
+        elif hasattr(self.broker, "configure_leverage_1x"):
+            self.broker.configure_leverage_1x(line["code"], **options)
+
     def send(
         self, plan_id, line, token, quantity, deadline, *, now, mode, late_reply,
         verify_policy=None,
@@ -1175,20 +1243,13 @@ class PaperEntry:
         with transaction(self.database) as store:
             current, _ = self.current(store, plan_id)
             attempt = self.attempt(store, line)
-            crypto_perpetual = (
-                line.get("product") == "crypto"
-                and line.get("contract_type") == "PERPETUAL"
-            )
-            if crypto_perpetual and attempt is None:
-                return self.outcome(
-                    line, "skipped", reason="crypto_execution_not_enabled",
-                )
             if (
                 attempt["token"] != token
                 or attempt["reason"] != "awaiting_broker_receipt"
             ):
                 return self.attempt_outcome(store, line, attempt)
             response = None
+            unsent_before_order = False
             expired = {
                 "opening": "open_dispatch_deadline",
                 "late": "late_dispatch_deadline",
@@ -1202,9 +1263,7 @@ class PaperEntry:
                     "SELECT quantity, at FROM approvals WHERE plan = ? AND item = ?",
                     (plan_id, line["item"]),
                 ).fetchone()
-            if crypto_perpetual:
-                result = ("skipped", None, 0, "crypto_execution_not_enabled")
-            elif current is None:
+            if current is None:
                 result = ("skipped", None, 0, "plan_superseded")
             elif verify_policy is not None and not self.current_danger(
                 store, current, line, token, now, verify_policy
@@ -1254,30 +1313,55 @@ class PaperEntry:
                         )
 
                 try:
-                    response = self.broker.place_market(
-                        line,
-                        quantity,
-                        token,
-                        deadline=deadline if self.clock else None,
-                        on_submit=mark_submission,
-                    )
-                    result = self.broker_result(
-                        response, quantity, integer_only=is_integer_step(line)
-                    )
-                except DangerAuthorizationExpired:
-                    result = ("skipped", None, 0, "exit_policy_unverified")
+                    self.prepare_order(line, deadline=deadline if self.clock else None)
                 except MissedOpening:
                     result = ("skipped", None, 0, expired)
-                except TimeoutError:
-                    result = ("unknown", None, None, "broker_timeout")
-                except ConnectionError:
-                    result = ("unknown", None, None, "broker_disconnected")
+                    unsent_before_order = True
                 except Exception:
-                    result = ("unknown", None, None, "broker_receipt_unverified")
-            if not retry and result[0] in {"skipped", "denied"}:
+                    result = ("skipped", None, 0, "execution_conditions_unverified")
+                    unsent_before_order = True
+                if (
+                    not unsent_before_order
+                    and self.clock is not None
+                    and self.clock() >= deadline
+                ):
+                    result = ("skipped", None, 0, expired)
+                    unsent_before_order = True
+                if not unsent_before_order:
+                    try:
+                        response = self.broker.place_market(
+                            line,
+                            quantity,
+                            token,
+                            deadline=deadline if self.clock else None,
+                            on_submit=mark_submission,
+                        )
+                        result = self.broker_result(
+                            response, quantity, integer_only=is_integer_step(line)
+                        )
+                    except DangerAuthorizationExpired:
+                        result = ("skipped", None, 0, "exit_policy_unverified")
+                        unsent_before_order = True
+                    except MissedOpening:
+                        result = ("skipped", None, 0, expired)
+                        unsent_before_order = True
+                    except OrderPreflightRejected as error:
+                        result = ("skipped", None, 0, error.reason)
+                        unsent_before_order = True
+                    except TimeoutError:
+                        result = ("unknown", None, None, "broker_timeout")
+                    except ConnectionError:
+                        result = ("unknown", None, None, "broker_disconnected")
+                    except Exception:
+                        result = ("unknown", None, None, "broker_receipt_unverified")
+            if result[0] in {"skipped", "denied"} and (
+                not retry or unsent_before_order
+            ):
                 # Reservation ended before the broker call. Preserve the reason
                 # as a decision without claiming that an order was attempted.
                 store.execute("DELETE FROM attempts WHERE token=?", (token,))
+                if retry:
+                    return self.outcome(line, "skipped", reason=result[3])
                 return self.finalize(store, plan_id, line, result[3], state=result[0])
             state, order_id, filled, reason = result
             store.execute(
@@ -1370,30 +1454,32 @@ class PaperEntry:
     ):
         # Receipt I/O must never hold the SQLite placement lock. Keep a snapshot
         # and discard a late response if another observer/retry changed it.
+        isolate_routes = attempt_route_reader(self.broker) is not None
         with transaction(self.database) as store:
             plan, _ = self.stored_plan(store, plan_id)
             if plan is None:
                 return []
             pending = []
+            attempted_lines = []
             for line in plan["lines"]:
                 if items is not None and line["item"] not in items:
                     continue
                 attempt = self.attempt(store, line)
                 if attempt is None or attempt["plan"] != plan_id:
                     continue
+                attempted_lines.append(line)
+                follow = attempt["state"] in {"active", "unknown"} or (
+                    attempt["state"] == "filled" and attempt["reconciled"] is None
+                )
                 if attempt["state"] == "skipped" or (
                     pending_only
-                    and (
-                        attempt["state"] not in {"active", "unknown"}
-                        or now >= instant(line["closes_at"])
-                    )
+                    and (not follow or now >= instant(line["closes_at"]))
                 ):
                     continue
                 pending.append((line, dict(attempt)))
         scopes = self.frozen_scopes_by_route((plan, line) for line, _ in pending)
         restored = {"": True}
         latest_scope = None
-        isolate_routes = attempt_route_reader(self.broker) is not None
         for line, snapshot in pending:
             route = self.frozen_route_key(plan, line)
             if route is None:
@@ -1431,7 +1517,19 @@ class PaperEntry:
                 current = self.attempt(store, line)
                 if current is not None and dict(current) == snapshot:
                     self.reconcile_attempt(store, line, current, now, response)
-        self.freeze_positions(self.clock() if self.clock else now)
+        if isolate_routes and (plan["lines"] or items is not None):
+            route_lines = attempted_lines or [
+                line for line in plan["lines"]
+                if items is None or line["item"] in items
+            ]
+            active_routes = {
+                self.frozen_route_key(plan, line) for line in route_lines
+            } - {None}
+            self.freeze_positions(
+                self.clock() if self.clock else now, routes=active_routes
+            )
+        else:
+            self.freeze_positions(self.clock() if self.clock else now)
         with transaction(self.database) as store:
             return [
                 self.attempt_outcome(store, line, attempt)
@@ -1610,6 +1708,22 @@ class PaperEntry:
         total = decimal_sum(quantity_decimal(row["filled"]) for row in fills)
         return quantity_value(total)
 
+    def previous_fill_notional(self, store, line, *, before=None):
+        fills = store.execute(
+            """SELECT filled, filled_notional FROM attempts WHERE economic_key = ?
+               AND (? IS NULL OR number < ?) AND filled IS NOT NULL""",
+            (self.economic_key(line), before, before),
+        )
+        costs = []
+        for row in fills:
+            filled = quantity_decimal(row["filled"])
+            if filled is not None and filled > 0:
+                cost = decimal(row["filled_notional"])
+                if cost is None or cost < 0:
+                    return None
+                costs.append(cost)
+        return decimal_sum(costs)
+
     def has_approval(self, plan_id):
         with transaction(self.database) as store:
             plan, _ = self.current(store, plan_id)
@@ -1626,6 +1740,38 @@ class PaperEntry:
             if plan is None:
                 return []
         return sorted({instant(line["opens_at"]) for line in plan["lines"]})
+
+    def approved_openings(self, plan_id, *, now=None):
+        with transaction(self.database) as store:
+            plan, _ = self.current(store, plan_id)
+            if plan is None:
+                return []
+            approvals = self.approvals(store, plan_id)
+            openings = set()
+            for line in plan["lines"]:
+                approval = approvals.get(line["item"])
+                if (
+                    approval is None
+                    or (quantity_decimal(approval["quantity"]) or 0) <= 0
+                ):
+                    continue
+                opening = instant(line["opens_at"])
+                at = instant(approval["at"])
+                if (
+                    at is None or opening is None or at >= opening
+                    or self.decision(store, plan_id, line) is not None
+                ):
+                    continue
+                attempt = self.attempt(store, line)
+                if attempt is None:
+                    if now is None or now <= opening + OPEN_WAKE_SLACK:
+                        openings.add(opening)
+                elif (
+                    attempt["reason"] == "awaiting_broker_receipt"
+                    and (now is None or now < opening + OPEN_DISPATCH_SLACK)
+                ):
+                    openings.add(opening)
+        return sorted(openings)
 
     def status(self, *, now):
         """Read the current and prior-order summaries for the scheduled report."""
@@ -1858,6 +2004,16 @@ class PaperEntry:
                     accounts_by_route[route] = {}
             old = previous.get(key, {})
             flat = old.get("flat_attempts", {})
+            observed = dict(old.get("observed_attempts") or {})
+            observed_quantity = decimal(old.get("observed_quantity"))
+            if (
+                "observed_quantity" not in old
+                and "observed_attempts" not in old
+                and old.get("attribution_verified") is True
+                and old.get("quantity") not in (None, "0")
+            ):
+                observed_quantity = decimal(old["quantity"])
+            all_open_attempts_observed = True
             quantity, cost, known_cost = Decimal(0), Decimal(0), True
             signed_quantity, reductions, directions = Decimal(0), Decimal(0), set()
             for attempt in attempts:
@@ -1869,6 +2025,11 @@ class PaperEntry:
                     continue
                 quantity = decimal_sum((quantity, amount))
                 if amount:
+                    seen = quantity_decimal(
+                        observed.get(attempt["token"], 0)
+                    ) or Decimal(0)
+                    if seen < attempt["filled"]:
+                        all_open_attempts_observed = False
                     direction = -1 if attempt["direction"] == "short" else 1
                     signed_amount = amount.copy_negate() if direction < 0 else amount
                     signed_quantity = decimal_sum((signed_quantity, signed_amount))
@@ -1916,15 +2077,24 @@ class PaperEntry:
                 "average_entry": None,
                 "unrealized_pnl": None,
                 "flat_attempts": flat,
+                "observed_attempts": observed,
                 "attribution_verified": False,
                 "as_of": now.isoformat(),
             }
+            if observed_quantity is not None:
+                body["observed_quantity"] = str(observed_quantity)
             if actual == 0:
-                body["attribution_verified"] = True
-                body["quantity"] = "0"
-                body["flat_attempts"] = {
-                    a["token"]: quantity_value(a["filled"]) for a in attempts
-                }
+                # An empty snapshot can precede a new fill reaching account balances.
+                if (
+                    expected == 0 or all_open_attempts_observed
+                    or (observed_quantity is not None and observed_quantity == expected)
+                ):
+                    body["attribution_verified"] = True
+                    body["quantity"] = "0"
+                    body["flat_attempts"] = {
+                        a["token"]: quantity_value(a["filled"]) for a in attempts
+                    }
+                    body.pop("observed_quantity", None)
             elif actual is not None and actual == expected:
                 body["attribution_verified"] = True
                 body["quantity"] = (
@@ -1935,26 +2105,19 @@ class PaperEntry:
                     cost / quantity / multiplier if known_cost and quantity else None
                 )
                 body["average_entry"] = str(average) if average is not None else None
-                pnl = (
-                    decimal(position.get("unrealized_pnl"))
-                    if average is not None
-                    and decimal(position.get("average_entry")) == average
-                    else None
-                )
                 broker_average = decimal(position.get("average_entry"))
-                if (
-                    average is not None
-                    and broker_average is not None
-                    and broker_average != average
-                ):
-                    # Equal net quantity alone cannot attribute an account position
-                    # whose verified cost contradicts the V3 fill ledger.
-                    body.update(
-                        quantity=None, average_entry=None, unrealized_pnl=None,
-                        attribution_verified=False,
-                    )
-                    updates[key] = body
-                    continue
+                pnl = None
+                if average is not None and broker_average is not None:
+                    if not _average_entry_matches(average, broker_average, line):
+                        # Equal quantity cannot establish attribution when the
+                        # verified cost contradicts the V3 fill ledger.
+                        body.update(
+                            quantity=None, average_entry=None, unrealized_pnl=None,
+                            attribution_verified=False,
+                        )
+                        updates[key] = body
+                        continue
+                    pnl = decimal(position.get("unrealized_pnl"))
                 mark = decimal(position.get("mark"))
                 if (
                     pnl is None
@@ -1964,6 +2127,10 @@ class PaperEntry:
                 ):
                     pnl = (mark - average) * actual * multiplier
                 body["unrealized_pnl"] = str(pnl) if pnl is not None else None
+                body["observed_attempts"] = {
+                    a["token"]: quantity_value(a["filled"]) for a in attempts
+                }
+                body.pop("observed_quantity", None)
             elif actual is None and old:
                 body.update(
                     quantity=old.get("quantity")
@@ -2102,12 +2269,6 @@ class PaperEntry:
         amount = quantity_decimal(approved["quantity"]) if approved else None
         if amount == 0:
             return self.outcome(line, "denied", reason="ray_denied")
-        if (
-            amount is not None and amount > 0
-            and line.get("product") == "crypto"
-            and line.get("contract_type") == "PERPETUAL"
-        ):
-            return self.outcome(line, "skipped", reason="crypto_execution_not_enabled")
         if now < instant(line["opens_at"]):
             reason = "waiting_for_open" if approved else "waiting_for_ray"
             return self.outcome(line, "pending", reason=reason)

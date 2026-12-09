@@ -833,9 +833,11 @@ def render_holdings(
             or (market not in names and not (universal and MARKET.fullmatch(market)))
             or product not in products
             or not isinstance(currency, str)
-            or (currency not in _MONEY_PREFIX and not (
-                universal and CURRENCY.fullmatch(currency)
-            ))
+            or (
+                currency not in _MONEY_PREFIX
+                and not (product == "crypto" and currency == "USDT")
+                and not (universal and CURRENCY.fullmatch(currency))
+            )
         ):
             continue
         qty = holding_number(row.get("quantity"))
@@ -845,15 +847,18 @@ def render_holdings(
             holding_number(row.get("average_entry")),
             holding_number(row.get("unrealized_pnl")),
         )
-        unit = (
-            code.split(".")[-1]
-            if product == "crypto"
-            else "手"
-            if product == "future" and row.get("source") == "manual"
-            else "张"
-            if product == "future"
-            else "股"
-        )
+        if product == "crypto":
+            symbol_unit = code.split(".")[-1]
+            unit = (
+                symbol_unit[:-4]
+                if currency == "USDT" and symbol_unit.endswith("USDT")
+                and len(symbol_unit) > 4
+                else symbol_unit
+            )
+        elif product == "future":
+            unit = "手" if is_manual else "张"
+        else:
+            unit = "股"
         if universal and is_manual and isinstance(row.get("unit"), str) and row["unit"]:
             unit = row["unit"]
         quantity = "—" if qty is None else _quantity_text(qty)

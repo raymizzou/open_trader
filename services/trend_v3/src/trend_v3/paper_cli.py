@@ -40,7 +40,15 @@ from .paper_authority import (
 )
 from .paper_binance import BinanceDemoBroker, binance_route, validate_futures_demo_url
 from .paper_broker import CompositePaperBroker, futu_route
-from .paper_entry import LATE_DISPATCH_SLACK, PaperEntry, encode
+from .paper_entry import (
+    CRYPTO_DISPATCH_SLACK,
+    LATE_DISPATCH_SLACK,
+    OPEN_DISPATCH_SLACK,
+    OPEN_WAKE_SLACK,
+    PaperEntry,
+    encode,
+    late_deadline,
+)
 from .paper_evidence import TAIPEI, instant, quantity_decimal
 from .paper_exit import danger_authorization, matches_frozen_exit, retained_exits
 from .paper_facts import late_execution_terms, produce, retained_bridge
@@ -65,28 +73,6 @@ def settings(home):
     if "port" not in config:
         config["port"] = int(os.getenv("OPEN_TRADER_FUTU_PORT", "11111"))
     return config
-
-
-class PlanningOnlyBinanceBroker:
-    _READ_METHODS = frozenset({
-        "environment", "account_identity", "account_scope", "restore_scope",
-        "planning_account", "planning_quote", "snapshot", "capacity", "market_open",
-        "exit_inventory", "find_order", "receipt_reader", "close",
-    })
-
-    def __init__(self, broker):
-        self._broker = broker
-
-    def __getattr__(self, name):
-        if name in self._READ_METHODS:
-            return getattr(self._broker, name)
-        raise AttributeError(name)
-
-    def place_market(self, *args, **kwargs):
-        raise BrokerUnavailable("crypto_execution_not_enabled")
-
-    def configure_leverage_1x(self, *args, **kwargs):
-        raise BrokerUnavailable("crypto_execution_not_enabled")
 
 
 def build_broker(home, config, *, clock=utc_now):
@@ -152,7 +138,7 @@ def build_broker(home, config, *, clock=utc_now):
             name: account for name, account in raw_accounts.items()
             if not isinstance(account, dict) or account.get("category") != "crypto"
         }
-        routes = [binance_route(PlanningOnlyBinanceBroker(binance))]
+        routes = [binance_route(binance)]
         if not raw_accounts or accounts:
             futu_config = config | {"accounts": accounts} if raw_accounts else config
             routes.insert(0, futu_route(FutuPaperBroker(futu_config, clock=clock)))
@@ -918,7 +904,9 @@ def run_action(args, service, plan, replies, record, refresh=lambda: None):
                     )
                     follow_receipts(service, plan, refresh)
                 else:
-                    submit_late(service, plan, latest, decision)
+                    dispatch_approved_late(
+                        service, plan, latest, decision, replies, record
+                    )
                 return 0
             if args.command == "cycle" and service.has_approval(plan["id"]):
                 wait_for_open(service, plan, replies, record, refresh)
@@ -956,21 +944,145 @@ def run_action(args, service, plan, replies, record, refresh=lambda: None):
     return 0
 
 
-def submit_late(service, plan, reply, decision):
+def observe_withdrawals(plan_id, replies, record, seen):
+    try:
+        observed = replies()
+    except (OSError, ValueError):
+        return False
+    for withdrawal in observed:
+        if not withdrawal or withdrawal["decision"] != "deny":
+            continue
+        event_id = withdrawal["event_id"]
+        if event_id not in seen:
+            denied = record(withdrawal)
+            seen.add(event_id)
+            if denied is not None and denied["recorded"]:
+                emit({"plan": plan_id, **denied})
+    return True
+
+
+def submit_late(service, plan, reply, decision, *, replies, record, seen, opening=None):
     items = decision.get("late_items", ())
-    if items:
-        emit(
-            public_results(
-                plan["id"],
-                [
-                    row
-                    for item in items
-                    for row in service.submit(
-                        plan["id"], now=utc_now(), item=item, late_reply=reply
+    plan_id = plan["id"]
+    reply_at = instant(reply["at"])
+    by_item = {line["item"]: line for line in plan["lines"]}
+    outcomes = []
+    deferred = []
+    ledger_unverified = False
+    for index, item in enumerate(items):
+        now = utc_now()
+        line = by_item[item]
+        item_deadline = late_deadline(line, reply_at)
+        expired = now >= item_deadline
+        deadline_cap = None
+        if opening is not None:
+            remaining = opening - now
+            if remaining <= LATE_DISPATCH_SLACK:
+                deferred.append(item)
+                continue
+            if line.get("product") == "crypto":
+                if remaining <= CRYPTO_DISPATCH_SLACK and opening < item_deadline:
+                    deferred.append(item)
+                    continue
+                deadline_cap = opening - LATE_DISPATCH_SLACK
+        authorization = (plan_id, item, reply["event_id"])
+        was_authorized = authorization in service.late_authorizations
+        try:
+            if observe_withdrawals(plan_id, replies, record, seen):
+                now = utc_now()
+                expired = now >= item_deadline
+                outcomes.extend(
+                    service.submit(
+                        plan_id, now=now, item=item, late_reply=reply,
+                        deadline_cap=deadline_cap,
                     )
-                ],
+                )
+            else:
+                outcomes.append(
+                    service.outcome(
+                        line, "skipped", reason="approval_evidence_unavailable"
+                    )
+                )
+        except sqlite3.OperationalError:
+            if expired:
+                outcome = service.outcome(
+                    line, "skipped", reason="late_dispatch_deadline"
+                )
+            elif was_authorized and authorization not in service.late_authorizations:
+                # Submission began and may have reached the broker.
+                outcome = service.outcome(
+                    line, "unknown", reason="broker_receipt_unverified"
+                )
+            else:
+                deferred.extend(items[index:])
+                break
+            ledger_unverified = True
+            outcomes.append(outcome)
+        if expired:
+            service.late_authorizations.discard(authorization)
+    if len(deferred) < len(items):
+        result = public_results(plan_id, outcomes)
+        if ledger_unverified:
+            result["ledger_unverified"] = True
+        emit(result)
+    return deferred
+
+
+def next_approved_opening(service, plan_id, now):
+    return next(iter(service.approved_openings(plan_id, now=now)), None)
+
+
+def dispatch_approved_late(
+    service, plan, reply, decision, replies, record, *, seen=None
+):
+    deferred = decision.get("late_items", ())
+    if not deferred:
+        return
+    plan_id = plan["id"]
+    by_item = {line["item"]: line for line in plan["lines"]}
+    if seen is None:
+        seen = {reply["event_id"]}
+    reply_at = instant(reply["at"])
+    deadlines = {
+        item: late_deadline(by_item[item], reply_at)
+        for item in deferred
+        if item in by_item
+    }
+    deferred = list(deadlines)
+    while deferred:
+        now = utc_now()
+        next_deadline = min(deadlines[item] for item in deferred)
+        opening = None
+        if now < next_deadline:
+            try:
+                opening = next_approved_opening(service, plan_id, now)
+            except sqlite3.OperationalError:
+                # The supervised cycle may be committing its scheduled dispatch.
+                remaining = (next_deadline - utc_now()).total_seconds()
+                if remaining > 0:
+                    sleep_open(min(1, remaining))
+                continue
+        now = utc_now()
+        expired = [item for item in deferred if now >= deadlines[item]]
+        if expired:
+            submit_late(
+                service, plan, reply, decision | {"late_items": expired},
+                replies=replies, record=record, seen=seen,
             )
+            deferred = [item for item in deferred if item not in expired]
+            continue
+        deferred = submit_late(
+            service, plan, reply, decision | {"late_items": deferred},
+            replies=replies, record=record, seen=seen, opening=opening,
         )
+        if not deferred:
+            return
+        wait_until = min(deadlines[item] for item in deferred)
+        if opening is not None:
+            wait_until = min(opening + OPEN_DISPATCH_SLACK, wait_until)
+        remaining = (wait_until - utc_now()).total_seconds()
+        if remaining > 0:
+            sleep_open(min(1, remaining))
 
 
 class ReceiptObserver:
@@ -1015,9 +1127,18 @@ def wait_for_open(
     queued_late = [initial_late] if initial_late else []
 
     def dispatch_late():
+        if not queued_late:
+            return
+        next_opening = next_approved_opening(service, plan_id, utc_now())
+        deferred = []
         for reply, decision in queued_late:
-            submit_late(service, plan, reply, decision)
-        queued_late.clear()
+            items = submit_late(
+                service, plan, reply, decision, replies=replies, record=record,
+                seen=seen, opening=next_opening,
+            )
+            if items:
+                deferred.append((reply, decision | {"late_items": items}))
+        queued_late[:] = deferred
 
     def observe_replies():
         observed = replies()
@@ -1029,32 +1150,39 @@ def wait_for_open(
                 reply is not latest or reply["decision"] != "approve"
             ):
                 continue
-            seen.add(reply["event_id"])
             decision = record(reply)
+            seen.add(reply["event_id"])
             if decision is not None and decision["recorded"]:
                 emit({"plan": plan_id, **decision})
                 if decision.get("late_items"):
                     queued_late.append((reply, decision))
 
-    openings = [opening for opening in service.openings(plan_id) if opening > started]
+    openings = [
+        opening for opening in service.openings(plan_id)
+        if opening + OPEN_WAKE_SLACK >= started
+    ]
     if not openings:
         observe_replies()
         dispatch_late()
     for opening in openings:
+        observed_at_open = False
         try:
             while (observed := utc_now()) < opening:
                 if not service.openings(plan_id):
                     break
                 observe_replies()
+                if (observed := utc_now()) >= opening:
+                    observed_at_open = True
+                    break
                 # Prioritize the scheduled group when its dispatch window is
                 # imminent. Recheck the fresh reply's deadline after the group.
-                if opening - utc_now() > LATE_DISPATCH_SLACK:
-                    dispatch_late()
+                dispatch_late()
                 observer.poll()
                 remaining = (opening - utc_now()).total_seconds()
                 if remaining > 0:
                     sleep_open(min(15, remaining))
-            observe_replies()
+            if not observed_at_open:
+                observe_replies()
         except (OSError, ValueError):
             emit(
                 public_results(
@@ -1080,24 +1208,34 @@ def wait_for_open(
         else:
             service.reconcile(plan_id, now=utc_now(), pending_only=True)
         refresh()
+    for reply, decision in queued_late:
+        dispatch_approved_late(
+            service, plan, reply, decision, replies, record, seen=seen
+        )
     emit({"plan": plan_id, "status": service.status(now=utc_now())})
 
 
 def follow_receipts(service, plan, refresh):
     """A supervised command follows existing orders only, never resubmits them."""
-    closes = max((instant(line["closes_at"]) for line in plan["lines"]), default=None)
+    by_item = {line["item"]: instant(line["closes_at"]) for line in plan["lines"]}
     while True:
         now = utc_now()
         outcomes = service.reconcile(plan["id"], now=now, pending_only=True)
         refresh()
         emit(public_results(plan["id"], outcomes))
-        if (
-            not closes
-            or now >= closes
-            or not any(row["state"] in {"active", "unknown"} for row in outcomes)
-        ):
+        now = utc_now()
+        remaining_closes = [
+            closes for row in outcomes
+            if (closes := by_item.get(row["item"])) is not None
+            and now < closes
+            and (
+                row["state"] in {"active", "unknown"}
+                or row["state"] == "filled" and not row.get("reconciled")
+            )
+        ]
+        if not remaining_closes:
             return
-        sleep_open(min(30, (closes - now).total_seconds()))
+        sleep_open(min(30, (max(remaining_closes) - now).total_seconds()))
 
 
 if __name__ == "__main__":

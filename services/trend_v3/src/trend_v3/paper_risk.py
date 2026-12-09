@@ -113,12 +113,15 @@ class Portfolio:
         self.gross[name] = decimal_sum((self.gross[name], value))
         self.footprints[code].append((name, quantity, kind))
 
-    def quantity(self, row, *, previous_fills=0, approved_quantity=None):
+    def quantity(
+        self, row, *, previous_fills=0, previous_notional=None, approved_quantity=None
+    ):
         name, code = row["account"], row["code"]
         account = self.accounts.get(name, {})
         previous = quantity_decimal(previous_fills)
         step = step_size_for(row)
         approved = quantity_decimal(approved_quantity)
+        spent = decimal(previous_notional) if previous_notional is not None else None
         if (
             row["market"] not in account.get("markets", [])
             or row["product"] not in account.get("products", [])
@@ -127,6 +130,10 @@ class Portfolio:
             or previous is None
             or previous < 0
             or step is None
+            or (
+                previous_notional is not None
+                and (isinstance(previous_notional, bool) or spent is None or spent < 0)
+            )
             or (
                 approved_quantity is not None
                 and (
@@ -157,10 +164,11 @@ class Portfolio:
             )
             return 0, reason
         unit = unit_notional(row)
+        spent_notional = spent if spent is not None else decimal_product(previous, unit)
         limits = (
             decimal_difference(
                 decimal_product(self.net[name], ENTRY_FRACTION),
-                decimal_product(previous, unit),
+                spent_notional,
             ),
             self.cash[name],
             decimal_difference(self.net[name], self.gross[name]),

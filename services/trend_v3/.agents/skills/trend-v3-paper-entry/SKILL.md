@@ -1,6 +1,6 @@
 ---
 name: trend-v3-paper-entry
-description: Plan first paper entries and verified held-stock long exits from the verified Trend V3 daily report in its original scheduled tab, submit approved Futu SIMULATE orders for supported markets, and guide Ray's manual crypto paper orders in Futu App.
+description: Plan and submit approved Trend V3 paper entries from the original scheduled tab using Futu SIMULATE or configured Binance Demo USDT perpetuals, manage verified held-stock long exits, and guide manual crypto fallback in Futu App.
 ---
 
 # Trend V3 模拟盘开仓与持仓退出
@@ -11,7 +11,7 @@ T 日正式日报的原定时交互 tab 在每次修订交付核验后使用此�
 
 开仓以原定时 tab 中实际收到的明确用户回复为授权。全部记录在案且可归属的 V3 模拟股票多头（含普通回调开仓），以当期标的自身的「危险信号」、原始温度「平」或明确「右侧结束」任一条件按独立策略授权退出。会话记录证明回复来自该 tab；本期采用 tab 级信任。交付计划后，需确认的项目等用户本人回复。禁止代发授权、用引述代替授权或从其他 tab 接收授权。
 
-加密模拟盘走下文「加密模拟盘手工开仓」，由 Ray 在 Futu App 操作并回原 tab 说明结果。以下自动计划、编号、批准、开盘提交与回执命令继续用于其他受支持市场，不用于加密手工项目。
+配置 Binance Demo USDT 本位永续路由后，符合条件的 `CC.*` 永续项目进入自动计划和确认卡。原 tab 在 7×24 计划窗口内收到明确确认后，即时复核，报单前核实或设置 1x 杠杆，再提交模拟市价单。确认的报单时限为回复后 120 秒，最迟至项目的 `closes_at`。临近其他市场开盘时，先处理其已批准的定时报单，再在有效时限内提交永续项目。成交回执按原委托对账，已核实持仓在日报「加密货币」分区展示。下文的 30 秒报单时限适用于其他受支持市场。未配置该路由，或加密现货候选被列入手工开仓时，由 Ray 按下文「加密模拟盘手工开仓」在 Futu App 操作并回原 tab 说明结果。
 
 做空首次观察信号为前温度「凉」、当前「寒」或「冻」，并带当期精确「凉转寒」标签；两种初始仓位均为 2%。新版开仓资格由已认证的正式日报裁定。规划和报单前均核验实际借券、合约、模拟账户及资金条件。
 
@@ -73,7 +73,7 @@ PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli rehearse "$d
 
 - 盘前入口使用 `~/.config/trend-animals/daily-state/YYYY-MM-DD.launch.json` 与同日上传回执、Codex 原会话消息、最新日报目录内的原始文件。核对当前 native 前台和进程归属。出错时保留当前证据，待原 tab 或上传回执恢复。计划数据库在原日报工作区内的 `reports/_evidence/.paper-entry/state.sqlite3`。
 - 精确确认标的类型、市场、代码和日期。日历没有交易日则标明休市。保留当前报告的 `field_records` 原始路径、版本、摘要和记录位置。缺少对应原件或证据更正后不发券商读取。路由或份额规格缺失时保持待核；不能从简称、相似代码或截图推断。
-- 普通股的参考价与整手从精确 OpenD 代码取得。ETF 另须有引用原件中的 1 倍证明。期间无法核实的 A 股 ETF 保持待核；加密不走自动模拟市价线路，按上文手工现货限价流程处理。期货需有标的对应的可交易合约映射，再以 OpenD 合约规格核对有效期限、交易时间和乘数。两种互相冲突的时段不择一猜测。
+- 普通股的参考价与整手从精确 OpenD 代码取得。ETF 另须有引用原件中的 1 倍证明。期间无法核实的 A 股 ETF 保持待核。配置 Binance Demo USDT 本位永续路由后，符合条件的 `CC.*` 永续项目通过 Binance Demo 适配器核验交易所数量步长、最小数量和名义金额，再按原 tab 确认提交流程执行。未配置该路由时，或加密现货候选被列入手工开仓时，按上文手工现货限价流程处理。期货需有标的对应的可交易合约映射，再以 OpenD 合约规格核对有效期限、交易时间和乘数。两种互相冲突的时段不择一猜测。
 - OpenD 默认本机回环。已有私有模拟配置时沿用。无既有配置时只发现能唯一确认的活跃 SIMULATE 市场账户。账户识别、风险及委托只允许在明确的模拟路线内，行情和账户清单端点本身没有交易环境参数。重复账号、缺账户和借券能力不足均有独立待核状态。
 
 - 证券使用 OpenD 快照确认正常且未停牌。单市场模拟证券账户若省略资金币种，由已核实的账户市场确定，可用现金按已验证有限的现金减冻结额计算，最低为零；不读取或受账户级通用 `power` 限制。显式 `available_funds` / `net_cash_power` 及逐证券 `max_cash_buy` 约束保持独立，提交前仍须重新核验。A 股接口使用券商的 `CNH` 参数，A 股账本仍按原计划人民币口径列示。账户资金或敞口的币种与该账户已核实本币冲突时，暂停该账户的新单。

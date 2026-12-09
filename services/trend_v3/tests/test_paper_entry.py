@@ -4872,6 +4872,111 @@ def test_open_positions_survive_report_revision_and_clear_on_verified_flat(tmp_p
     )
 
 
+@pytest.mark.parametrize("case", ["unavailable-snapshot", "additional-fill"])
+def test_reconcile_legacy_open_evidence_only_retires_observed_fills(tmp_path, case):
+    from trend_v3.paper_store import transaction
+
+    service = make_service(tmp_path)
+    broker = service.broker
+    plan = prepare(service, "ABC")
+    assert service.approve(plan["id"], approval(plan), now=PREOPEN)
+    partial = case == "additional-fill"
+    initial = 50 if partial else 100
+    broker.reply = {
+        "state": "cancelled" if partial else "filled",
+        "id": "first",
+        "filled": initial,
+        "filled_notional": str(initial * 20),
+    }
+    [submitted] = service.submit(plan["id"], now=OPEN)
+    assert submitted["filled"] == initial
+    account = broker.accounts["paper-us"]
+    position = {
+        "code": "US.ABC",
+        "currency": "USD",
+        "quantity": str(initial),
+        "average_entry": "20",
+        "notional": str(initial * 20),
+    }
+    account["positions"] = [position]
+    broker.reconciled = broker.reply
+    at = OPEN + timedelta(seconds=1)
+    [reconciled] = service.reconcile(plan["id"], now=at)
+
+    def current_position():
+        with transaction(service.database) as store:
+            [row] = store.execute("SELECT body FROM positions")
+        return json.loads(row["body"])
+
+    # Retain the old persisted schema across the simulated upgrade.
+    legacy = current_position()
+    assert (legacy["quantity"], legacy["attribution_verified"]) == (str(initial), True)
+    legacy.pop("observed_attempts", None)
+    with transaction(service.database) as store:
+        body = json.dumps(legacy)
+        store.execute("UPDATE positions SET body=?", (body,))
+        store.execute(
+            "UPDATE position_history SET body=? WHERE as_of=?",
+            (body, legacy["as_of"]),
+        )
+
+    at += timedelta(seconds=1)
+    if partial:
+        assert service.approve(
+            plan["id"], retry_reply(plan, reconciled, at, 50), now=at
+        )
+        broker.reply = {
+            "state": "filled",
+            "id": "second",
+            "filled": 50,
+            "filled_notional": "1000",
+        }
+        [retried] = service.submit(plan["id"], now=at, retry=True)
+        assert retried["state"] == "filled"
+        broker.reconciled = broker.reply
+    else:
+        account["positions"] = None
+        service.reconcile(plan["id"], now=at)
+        unavailable = current_position()
+        assert (unavailable["quantity"], unavailable["attribution_verified"]) == (
+            "100",
+            False,
+        )
+
+    at += timedelta(seconds=1)
+    account["positions"] = []
+    service.reconcile(plan["id"], now=at)
+    flat = current_position()
+    if partial:
+        assert (
+            flat["quantity"],
+            flat["attribution_verified"],
+            flat["flat_attempts"],
+        ) == (
+            None,
+            False,
+            {},
+        )
+    else:
+        assert (
+            flat["quantity"],
+            flat["attribution_verified"],
+            flat["flat_attempts"],
+        ) == (
+            "0",
+            True,
+            {submitted["attempt"]: 100},
+        )
+
+    at += timedelta(seconds=1)
+    account["positions"] = [position | {"quantity": "100", "notional": "2000"}]
+    service.reconcile(plan["id"], now=at)
+    later = current_position()
+    assert (later["quantity"], later["attribution_verified"]) == (
+        ("100", True) if partial else (None, False)
+    )
+
+
 def test_unknown_or_mixed_account_valuation_is_not_attributed(tmp_path):
     service = make_service(tmp_path)
     plan = prepare(service, "ABC")

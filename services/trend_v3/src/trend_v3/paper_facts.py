@@ -22,6 +22,7 @@ from .paper_evidence import (
     day,
     decimal,
     field,
+    format_quantity,
     identity,
     instant,
     member_page_strength_eligible,
@@ -35,10 +36,11 @@ from .paper_evidence import (
     quantity_value,
     receipt,
     same_raw_identity,
+    step_size_for,
     target,
     text,
 )
-from .paper_futu import BrokerUnavailable, integer
+from .paper_futu import BrokerUnavailable, MissedOpening, integer
 from .paper_report import normalize_field_sources
 
 # Futu reports the session date and day type. Regular exchange hours apply
@@ -432,10 +434,87 @@ def quotes(
     return price, lot, expiry
 
 
+def _late_crypto_terms(broker, line, now):
+    try:
+        opens, closes = instant(line.get("opens_at")), instant(line.get("closes_at"))
+        zone = ZoneInfo(line["timezone"])
+        if (
+            opens is None or closes is None or not opens <= now < closes
+            or now.astimezone(zone).date().isoformat() != line.get("session_date")
+        ):
+            return None, "opening_unverified"
+        expected_step = step_size_for(line)
+        if (
+            line.get("currency") != "USDT"
+            or line.get("direction") not in {"long", "short"}
+            or type(line.get("leverage")) is not int
+            or line["leverage"] != 1
+            or decimal(line.get("multiplier")) != 1
+            or expected_step is None
+        ):
+            return None, "crypto_route_unverified"
+        try:
+            quote = broker.planning_quote(
+                "quote", code=line["code"], market="CRYPTO", product="crypto"
+            )
+        except BrokerUnavailable:
+            market_open = getattr(broker, "market_open", None)
+            if callable(market_open) and market_open(line) is False:
+                return None, "market_not_open"
+            return None, "execution_conditions_unverified"
+        if not isinstance(quote, dict):
+            return None, "crypto_route_unverified"
+        if quote.get("status") != "TRADING":
+            return None, "market_not_open"
+        if (
+            quote.get("contract_type") != "PERPETUAL"
+            or quote.get("code") != line["code"]
+            or quote.get("currency") != "USDT"
+            or quote.get("quote_asset") != "USDT"
+            or type(quote.get("leverage")) is not int
+            or quote["leverage"] != 1
+            or decimal(quote.get("multiplier")) != 1
+        ):
+            return None, "crypto_route_unverified"
+        price = decimal(quote.get("reference_price"))
+        mark = decimal(quote.get("mark_price"))
+        if price is None or price <= 0 or mark is None or mark <= 0:
+            return None, "reference_price_unverified"
+        step = quantity_decimal(quote.get("step_size"))
+        if step is None or step != expected_step:
+            return None, "reference_price_or_lot_unverified"
+        minimum = quantity_decimal(quote.get("min_qty"))
+        maximum = quantity_decimal(quote.get("max_qty"))
+        min_notional = decimal(quote.get("min_notional"))
+        if (
+            minimum is None or minimum <= 0
+            or maximum is None or maximum < 0 or (0 < maximum < minimum)
+            or min_notional is None or min_notional < 0
+        ):
+            return None, "crypto_route_unverified"
+        account = broker.planning_account("CRYPTO", "crypto", "USDT", line["code"], "1")
+        if account != line.get("account"):
+            return None, "simulate_account_unavailable"
+    except MissedOpening:
+        raise
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None, "execution_conditions_unverified"
+    return (
+        line | {
+            "reference_price": str(price),
+            "mark_price": str(mark),
+            "min_qty": format_quantity(minimum),
+            "max_qty": format_quantity(maximum),
+            "min_notional": str(min_notional),
+        },
+        None,
+    )
+
+
 def late_execution_terms(broker, line, now):
     """Recheck the frozen instrument and price the full approved quantity today."""
     if line.get("product") == "crypto" and line.get("contract_type") == "PERPETUAL":
-        return None, "crypto_execution_not_enabled"
+        return _late_crypto_terms(broker, line, now)
     code, product = line["code"], line["product"]
     market = code.split(".", 1)[0]
     trade_date = day(line["session_date"])

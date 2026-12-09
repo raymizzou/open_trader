@@ -6,7 +6,7 @@ from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
-from test_paper_binance import account_http, demo_broker, symbol_info
+from test_paper_binance import account_http, demo_broker, order_receipt, symbol_info
 from test_paper_entry import (
     DATA_DAY,
     DAY,
@@ -41,8 +41,8 @@ NOW = datetime.fromisoformat(f"{DAY}T01:30:00+08:00")
 OPENS = f"{DAY}T00:00:00+08:00"
 CLOSES = (datetime.fromisoformat(OPENS) + timedelta(days=1)).isoformat()
 FOOTER = (
-    "加密永续：7×24 计划窗口内有效；当前版本仅生成计划卡片，"
-    "暂未启用自动下单（#620 接入后开放）。"
+    "加密永续：7×24 计划窗口内确认后即时复核并提交 U 本位 1x 模拟市价单；"
+    "窗口截止后原确认失效。"
 )
 
 
@@ -495,8 +495,29 @@ def test_paper_cli_settings_assembly_security_and_unconfigured_fallback(
         assert http.calls == []
 
 
+def accept_btc_entry(http):
+    receipts = {}
+
+    def place(params):
+        assert (params["symbol"], params["side"], params["quantity"]) == (
+            "BTCUSDT", "BUY", "0.0022",
+        )
+        token = params["newClientOrderId"]
+        receipt = order_receipt(
+            clientOrderId=token, origQty="0.0022", executedQty="0.0022",
+            cumQuote="198.0000", avgPrice="90000",
+        )
+        receipts[token] = receipt
+        return receipt
+
+    http.responses["POST", "/fapi/v1/order"] = place
+    http.responses["GET", "/fapi/v1/order"] = lambda params: receipts[
+        params["origClientOrderId"]
+    ]
+
+
 @pytest.mark.parametrize("command", ["direct", "approve", "cycle", "submit"])
-def test_zero_order_execution_guard_blocks_crypto_submit_and_cycle_in_619(
+def test_crypto_execution_requires_approval_across_submit_and_cycle(
     tmp_path,
     monkeypatch,
     capsys,
@@ -506,12 +527,7 @@ def test_zero_order_execution_guard_blocks_crypto_submit_and_cycle_in_619(
     fixture = crypto_bridge(tmp_path, stock=True, cutoff=now)
     root, live, _, _, _, _ = fixture
     sdk, http = PlanningOpenD(), demo_http()
-    expected = "crypto_execution_not_enabled"
-    sim_only = paper_cli.PlanningOnlyBinanceBroker(demo_broker(http))
-    with pytest.raises(BrokerUnavailable, match=expected):
-        sim_only.place_market({}, "synthetic", "1")
-    with pytest.raises(BrokerUnavailable, match=expected):
-        sim_only.configure_leverage_1x("CC.BTCUSDT")
+    accept_btc_entry(http)
 
     if command == "direct":
         broker = composite(sdk, http)
@@ -528,6 +544,9 @@ def test_zero_order_execution_guard_blocks_crypto_submit_and_cycle_in_619(
         by_code = {line["code"]: line for line in plan["lines"]}
         crypto, stock = by_code["CC.BTCUSDT"], by_code["US.ABC"]
         reply_at = now + timedelta(seconds=2)
+        [unapproved] = service.submit(plan["id"], now=reply_at, item=crypto["item"])
+        assert unapproved["state"] == "skipped"
+        assert all(method == "GET" for method, *_ in http.calls)
         reply = approval(
             plan, reply_at, delivered_at=now.isoformat(), late_timing_disclosed=True
         )
@@ -535,21 +554,9 @@ def test_zero_order_execution_guard_blocks_crypto_submit_and_cycle_in_619(
         [outcome] = service.submit(
             plan["id"], now=reply_at, item=crypto["item"], late_reply=reply
         )
-        assert (outcome["state"], outcome["reason"]) == ("skipped", expected)
+        assert (outcome["state"], outcome["filled"]) == ("filled", "0.0022")
         [ordinary] = service.submit(plan["id"], now=reply_at, item=crypto["item"])
-        assert (ordinary["state"], ordinary["reason"]) == ("skipped", expected)
-        assert late_execution_terms(broker, crypto, reply_at) == (None, expected)
-        denied = service.send(
-            plan["id"],
-            crypto,
-            "synthetic",
-            crypto["quantity"],
-            reply_at + timedelta(seconds=10),
-            now=reply_at,
-            mode="late",
-            late_reply=reply,
-        )
-        assert (denied["state"], denied["reason"]) == ("skipped", expected)
+        assert ordinary == outcome
         stock_open = datetime.fromisoformat(stock["opens_at"])
         [stock_outcome] = service.submit(plan["id"], now=stock_open, item=stock["item"])
         assert stock_outcome["state"] == "active"
@@ -569,9 +576,17 @@ def test_zero_order_execution_guard_blocks_crypto_submit_and_cycle_in_619(
         )
         show_plan(tmp_path, plan, now + timedelta(seconds=1))
         clock = SimpleNamespace(at=now + timedelta(seconds=2))
-        tab_record(tmp_path, "user", f"只确认第{number}项", clock.at)
         stock = next(line for line in plan["lines"] if line["code"] == "US.ABC")
         monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
+        assert paper_cli.main(["--session", NATIVE_SESSION, "cycle", plan["id"]]) == 2
+        assert json.loads(capsys.readouterr().out)["recorded"] is False
+        tab_record(tmp_path, "user", f"模拟撤回 {plan['id']} {stock['item']}", clock.at)
+        assert paper_cli.main(["--session", NATIVE_SESSION, "approve", plan["id"]]) == 0
+        assert json.loads(capsys.readouterr().out)["decision"] == "deny"
+        assert sdk.writes == []
+        assert all(method == "GET" for method, *_ in http.calls)
+        clock.at += timedelta(seconds=1)
+        tab_record(tmp_path, "user", f"只确认第{number}项", clock.at)
         monkeypatch.setattr(
             paper_cli,
             "sleep_open",
@@ -589,18 +604,21 @@ def test_zero_order_execution_guard_blocks_crypto_submit_and_cycle_in_619(
             for row in output.get("results", ())
             if row["code"] == "CC.BTCUSDT"
         ]
-        assert [(row["state"], row["reason"]) for row in outcomes] == [
-            ("skipped", expected)
-        ]
+        assert outcomes
+        assert {(row["state"], row["filled"]) for row in outcomes} == {
+            ("filled", "0.0022")
+        }
+        assert sdk.writes == []
         database = root / "reports/_evidence/.paper-entry/state.sqlite3"
     with transaction(database) as store:
-        assert (
-            store.execute(
-                "SELECT 1 FROM attempts WHERE item = ?", (crypto["item"],)
-            ).fetchall()
-            == []
-        )
-    assert all(method == "GET" for method, *_ in http.calls)
+        [attempt] = store.execute(
+            "SELECT number, state, quantity, filled FROM attempts WHERE item = ?",
+            (crypto["item"],),
+        ).fetchall()
+        assert tuple(attempt) == (1, "filled", "0.0022", "0.0022")
+    assert [path for method, path, *_ in http.calls if method == "POST"] == [
+        "/fapi/v1/order"
+    ]
 
 
 def test_legacy_non_bridge_v1_report_never_routes_crypto_to_binance(tmp_path):
@@ -814,7 +832,7 @@ def test_autodiscovered_futu_unknown_attempt_does_not_block_crypto_plan(
         "status",
     ],
 )
-def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_disabled(  # noqa: E501
+def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_fill(
     tmp_path,
     case,
 ):
@@ -893,7 +911,8 @@ def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_
     }
     broker = composite(PlanningOpenD(), http)
     service = PaperEntry(
-        tmp_path / "paper.sqlite", broker, session(), verify_reply=offline_reply
+        tmp_path / "paper.sqlite", broker, session(), verify_reply=offline_reply,
+        recheck_late=lambda line, at: late_execution_terms(broker, line, at),
     )
     data, facts = produced_bridge(fixture, broker)
     plan = service.plan(data, facts, now=NOW)
@@ -936,6 +955,7 @@ def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_
             "parent_market_data_unverified"
         ]
     if case == "status":
+        accept_btc_entry(http)
         [unapproved] = service.status(now=NOW)["results"]
         assert unapproved["state"] == "pending"
         assert unapproved["approved"] is None
@@ -944,20 +964,23 @@ def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_
             plan, at, delivered_at=NOW.isoformat(), late_timing_disclosed=True
         )
         assert service.approve(plan["id"], reply, now=at)
+        [pending] = service.status(now=at)["results"]
+        assert (pending["state"], pending["approved"]) == ("pending", "0.0022")
+        assert all(method == "GET" for method, *_ in http.calls)
         [submitted] = service.submit(plan["id"], now=at, late_reply=reply)
-        assert (submitted["state"], submitted["reason"]) == (
-            "skipped",
-            "crypto_execution_not_enabled",
-        )
+        assert (submitted["state"], submitted["filled"]) == ("filled", "0.0022")
         [status] = service.status(now=at)["results"]
-        assert (status["state"], status["reason"], status["approved"]) == (
-            "skipped",
-            "crypto_execution_not_enabled",
-            "0.0022",
+        assert (status["state"], status["approved"], status["filled"]) == (
+            "filled", "0.0022", "0.0022",
         )
         with transaction(service.database) as store:
-            assert store.execute("SELECT 1 FROM attempts").fetchall() == []
-    assert all(method == "GET" for method, *_ in http.calls)
+            [attempt] = store.execute("SELECT state, filled FROM attempts").fetchall()
+            assert tuple(attempt) == ("filled", "0.0022")
+        assert [path for method, path, *_ in http.calls if method == "POST"] == [
+            "/fapi/v1/order"
+        ]
+    else:
+        assert all(method == "GET" for method, *_ in http.calls)
 
 
 @pytest.mark.parametrize(
