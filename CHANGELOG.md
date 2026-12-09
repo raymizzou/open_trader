@@ -4,6 +4,10 @@
 
 # Changelog
 
+## 2026-12-09 — Trend V3 `host/release.py` 放行已被更新已上传修订取代的历史 `pending` 投递记录
+
+- 修复 `services/trend_v3/host/release.py::inflight()` 将已被更新修订（如 `v04` 已确认 `uploaded`）取代的同日历史 `pending` 修订（如 `v02`/`v03`）永久视为在途阻断的问题：新增 `delivery_revision()` 与 `deliveries_pending()`，仅在无活跃 `staging`、无任何 `reserved` 占位、且全部 `pending` 条目均具合法正修订号并严格早于已确认 `uploaded` 的最新修订时放行切换；最新修订为 `pending`、同修订号冲突、缺失/非法修订号、`reserved`、存在活跃 `staging` 或任意未知状态仍严格失败关闭。补充 `tests/test_host_release.py` 回归测试；此为源码候选，Mini 切换另行授权执行。
+
 ## 2026-12-09 — Trend V3 修复小时视觉刷新滞留、内置分市场日历、解耦成分页时间、跨市场滞后组合下钻及母榜大类温度/更新开仓门禁
 
 - 更新 `trend-animals-visual/SKILL.md`、`trend-v3-daily-report/SKILL.md`、`trend-v3-paper-entry/SKILL.md` 与 `host/run-daily.py`：每轮小时 `probe` / `board` 截屏前必须先点一次趋势动物Pro 底栏中央「刷新」并等待页头与可见行加载稳定，解决常驻小程序持续读取早盘缓存页的问题；同步在定时指令中说明可选 `--builtin-calendars` 内置市场日历入口，并要求逐行记录母榜大类自身温度 `temperature`（无法读清时显式记为 `null` 并在导出/收尾链路中保留）。
