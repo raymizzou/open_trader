@@ -1621,6 +1621,8 @@ def board_rows(values):
                         None, "green", "flashing_yellow",
                     ):
                         evidence["indicator"] = row["indicator"]
+                elif row.get("indicator") == "flashing_yellow":
+                    evidence["indicator"] = row["indicator"]
                 rows.setdefault(row["name"].strip(), evidence)
     return rows
 
