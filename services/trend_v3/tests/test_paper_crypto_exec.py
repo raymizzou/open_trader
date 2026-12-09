@@ -2,6 +2,8 @@
 
 import json
 import re
+import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from multiprocessing import get_context
@@ -1051,6 +1053,167 @@ def test_unapproved_stock_opening_does_not_delay_crypto(tmp_path, monkeypatch, c
         row["code"] == "CC.BTCUSDT" and row["state"] == "filled"
         for row in tab_results(capsys)
     )
+
+
+def slow_foreground_crypto(http, clock, writes):
+    http_request = http.request
+    order_path = ("POST", "/fapi/v1/order")
+    place_order = http.responses[order_path]
+    foreground = get_ident()
+    requests = []
+
+    def request(*args, **kwargs):
+        if get_ident() == foreground:
+            requests.append(clock.at)
+            clock.at += timedelta(seconds=3)
+        return http_request(*args, **kwargs)
+
+    def order(params):
+        writes.append(("CC.BTCUSDT", clock.at))
+        return place_order(params)
+
+    http.request = request
+    http.responses[order_path] = order
+    return requests
+
+
+def open_scheduled_entry(home, root, database, clock, *, verify_reply=None):
+    scope = scheduled_scope(home, root, DAY, NATIVE_SESSION)
+    broker = paper_cli.build_broker(
+        home, paper_cli.settings(home), clock=lambda: clock.at
+    )
+    return PaperEntry(
+        database,
+        broker,
+        scope,
+        clock=lambda: clock.at,
+        verify_reply=verify_reply,
+        recheck_late=lambda line, at: late_execution_terms(broker, line, at),
+    )
+
+
+def test_cycle_dispatches_stock_that_becomes_due_while_reading_late_reply(
+    tmp_path, monkeypatch, capsys
+):
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    started = opens - timedelta(seconds=3)
+    fixture = crypto_bridge(tmp_path, stock=True, cutoff=started)
+    root, *_ = fixture
+    http = demo_execution_http()
+    fill_orders(http, {"BTCUSDT": (62001, "0.0022", "198")})
+    writes = []
+    sdk = FilledOpenD(lambda params: writes.append((params["code"], clock.at)))
+    public, database, clock = configure_tab(
+        tmp_path,
+        fixture,
+        http,
+        monkeypatch,
+        capsys,
+        sdk=sdk,
+        now=started,
+    )
+    service = open_scheduled_entry(
+        tmp_path,
+        root,
+        database,
+        clock,
+        verify_reply=offline_reply,
+    )
+    plan, created = service.current_plan(public["id"])
+    reply_at = opens - timedelta(seconds=1)
+    assert clock.at == reply_at
+    reply = approval(
+        plan,
+        reply_at,
+        owner=plan["owner"],
+        session=plan["session"],
+        author=service.session["author"],
+        delivered_at=(created + timedelta(seconds=1)).isoformat(),
+        late_timing_disclosed=True,
+    )
+    requests = slow_foreground_crypto(http, clock, writes)
+
+    def replies():
+        if clock.at <= opens:
+            clock.at += timedelta(seconds=1)
+        return [reply]
+
+    paper_cli.wait_for_open(
+        service,
+        plan,
+        replies,
+        lambda proof: service.record_reply(plan["id"], proof, now=clock.at),
+    )
+    outcomes = tab_results(capsys)
+    assert not any(row["reason"] == "missed_open" for row in outcomes)
+    [stock, crypto] = writes
+    assert stock == ("US.ABC", opens)
+    assert crypto[0] == "CC.BTCUSDT" and opens < crypto[1] < reply_at + timedelta(
+        seconds=120
+    )
+    assert requests[0] == opens
+    assert {row["code"] for row in outcomes if row["state"] == "filled"} == {
+        "US.ABC",
+        "CC.BTCUSDT",
+    }
+
+
+def test_standalone_approve_yields_to_stock_open_and_keeps_crypto_authorization(
+    tmp_path, monkeypatch, capsys
+):
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    started = opens - timedelta(seconds=12)
+    fixture = crypto_bridge(tmp_path, stock=True, cutoff=started)
+    root, *_ = fixture
+    http = demo_execution_http()
+    fill_orders(http, {"BTCUSDT": (62001, "0.0022", "198")})
+    writes = []
+    sdk = FilledOpenD(lambda params: writes.append((params["code"], clock.at)))
+    plan, database, clock = configure_tab(
+        tmp_path,
+        fixture,
+        http,
+        monkeypatch,
+        capsys,
+        sdk=sdk,
+        now=started,
+    )
+    item_numbers = {
+        line["code"]: number for number, line in enumerate(plan["lines"], start=1)
+    }
+    stock_number, crypto_number = item_numbers["US.ABC"], item_numbers["CC.BTCUSDT"]
+    tab_record(tmp_path, "user", f"只确认第{stock_number}项", clock.at)
+    assert tab_command("approve", plan["id"]) == 0
+    assert tab_results(capsys) == []
+    assert writes == []
+
+    cycle = open_scheduled_entry(tmp_path, root, database, clock)
+    requests = slow_foreground_crypto(http, clock, writes)
+    clock.at = opens - timedelta(seconds=6)
+    reply_at = clock.at
+    tab_record(tmp_path, "user", f"只确认第{crypto_number}项", reply_at)
+
+    def wait_for_cycle(seconds):
+        assert requests == []
+        with closing(sqlite3.connect(database, timeout=0)) as probe:
+            probe.execute("BEGIN IMMEDIATE")
+            [approvals] = probe.execute("SELECT count(*) FROM approvals").fetchone()
+            assert approvals == 2
+        clock.at += timedelta(seconds=seconds)
+        if clock.at == opens:
+            [outcome] = cycle.submit(plan["id"], now=clock.at, opening=opens)
+            assert (outcome["code"], outcome["state"]) == ("US.ABC", "filled")
+
+    monkeypatch.setattr(paper_cli, "sleep_open", wait_for_cycle)
+    assert tab_command("approve", plan["id"]) == 0
+    assert requests[0] == opens
+    [stock, crypto] = writes
+    assert stock == ("US.ABC", opens)
+    assert crypto[0] == "CC.BTCUSDT" and opens < crypto[1] < reply_at + timedelta(
+        seconds=120
+    )
+    [outcome] = tab_results(capsys)
+    assert (outcome["code"], outcome["state"]) == ("CC.BTCUSDT", "filled")
 
 
 @pytest.mark.parametrize("btc_entry", ["90000.15454545", "80000"])

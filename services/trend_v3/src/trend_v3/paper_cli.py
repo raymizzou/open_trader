@@ -43,6 +43,7 @@ from .paper_broker import CompositePaperBroker, futu_route
 from .paper_entry import (
     CRYPTO_DISPATCH_SLACK,
     LATE_DISPATCH_SLACK,
+    OPEN_DISPATCH_SLACK,
     PaperEntry,
     encode,
     late_deadline,
@@ -902,7 +903,7 @@ def run_action(args, service, plan, replies, record, refresh=lambda: None):
                     )
                     follow_receipts(service, plan, refresh)
                 else:
-                    submit_late(service, plan, latest, decision)
+                    dispatch_approved_late(service, plan, latest, decision)
                 return 0
             if args.command == "cycle" and service.has_approval(plan["id"]):
                 wait_for_open(service, plan, replies, record, refresh)
@@ -971,6 +972,51 @@ def submit_late(service, plan, reply, decision, *, opening=None):
     return deferred
 
 
+def next_approved_opening(service, plan_id, now):
+    return next(
+        (
+            opening for opening in service.approved_openings(plan_id)
+            if opening + OPEN_DISPATCH_SLACK > now
+        ),
+        None,
+    )
+
+
+def dispatch_approved_late(service, plan, reply, decision):
+    deferred = decision.get("late_items", ())
+    if not deferred:
+        return
+    reply_at = instant(reply["at"])
+    deadlines = {
+        line["item"]: late_deadline(line, reply_at)
+        for line in plan["lines"]
+        if line["item"] in deferred
+    }
+    while deferred:
+        now = utc_now()
+        latest_deadline = max(
+            (deadlines[item] for item in deferred if item in deadlines),
+            default=now,
+        )
+        try:
+            opening = next_approved_opening(service, plan["id"], now)
+        except sqlite3.OperationalError:
+            # The supervised cycle may be committing its scheduled dispatch.
+            wait_until = latest_deadline
+        else:
+            deferred = submit_late(
+                service, plan, reply, decision | {"late_items": deferred},
+                opening=opening,
+            )
+            if not deferred or opening is None:
+                return
+            wait_until = min(opening + OPEN_DISPATCH_SLACK, latest_deadline)
+        remaining = (wait_until - utc_now()).total_seconds()
+        if remaining <= 0:
+            return
+        sleep_open(min(1, remaining))
+
+
 class ReceiptObserver:
     """One read-only I/O round in flight; never join it on an opening deadline."""
 
@@ -1015,11 +1061,7 @@ def wait_for_open(
     def dispatch_late():
         if not queued_late:
             return
-        approved_openings = service.approved_openings(plan_id)
-        now = utc_now()
-        next_opening = next(
-            (opening for opening in approved_openings if opening > now), None
-        )
+        next_opening = next_approved_opening(service, plan_id, utc_now())
         deferred = []
         for reply, decision in queued_late:
             items = submit_late(service, plan, reply, decision, opening=next_opening)
@@ -1049,11 +1091,15 @@ def wait_for_open(
         observe_replies()
         dispatch_late()
     for opening in openings:
+        observed_at_open = False
         try:
             while (observed := utc_now()) < opening:
                 if not service.openings(plan_id):
                     break
                 observe_replies()
+                if (observed := utc_now()) >= opening:
+                    observed_at_open = True
+                    break
                 # Prioritize the scheduled group when its dispatch window is
                 # imminent. Recheck the fresh reply's deadline after the group.
                 dispatch_late()
@@ -1061,7 +1107,8 @@ def wait_for_open(
                 remaining = (opening - utc_now()).total_seconds()
                 if remaining > 0:
                     sleep_open(min(15, remaining))
-            observe_replies()
+            if not observed_at_open:
+                observe_replies()
         except (OSError, ValueError):
             emit(
                 public_results(
