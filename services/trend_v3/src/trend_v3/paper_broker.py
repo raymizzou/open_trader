@@ -3,8 +3,8 @@
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 
-from .paper_evidence import text
-from .paper_futu import SECURITIES_MARKETS, SIMULATE, BrokerUnavailable
+from .paper_evidence import decimal, text
+from .paper_futu import FUTURES_MARKETS, SECURITIES_MARKETS, SIMULATE, BrokerUnavailable
 
 FUTU_MARKETS = frozenset(
     market for markets in SECURITIES_MARKETS.values() for market in markets
@@ -278,10 +278,137 @@ def _scope_parts(routes, expected, owners):
     return parts
 
 
-def _restore_parts(routes, parts):
+def restore_target_scope(broker, expected):
+    restore = (
+        getattr(broker, "restore_scope_for", None)
+        or getattr(broker, "_restore_scope_for", None)
+        or broker.restore_scope
+    )
+    restore(expected)
+
+
+def scoped_snapshot(broker):
+    return (
+        getattr(broker, "snapshot_for", None) or getattr(broker, "_snapshot_for", None)
+    )
+
+
+def attempt_route_reader(broker):
+    return (
+        getattr(broker, "attempt_route_name", None)
+        or getattr(broker, "_attempt_route_name", None)
+    )
+
+
+def _restore_parts(routes, parts, *, partial=False):
     for route in routes:
         if route.name in parts:
-            route.broker.restore_scope(parts[route.name])
+            if partial:
+                restore_target_scope(route.broker, parts[route.name])
+            else:
+                route.broker.restore_scope(parts[route.name])
+
+
+def _valid_futures_multiplier(frozen, line) -> bool:
+    code = line.get("code")
+    if not text(code):
+        return False
+    frozen_multiplier = decimal(frozen["multipliers"].get(code))
+    line_multiplier = decimal(line.get("multiplier"))
+    return (
+        frozen_multiplier is not None
+        and line_multiplier is not None
+        and frozen_multiplier > 0
+        and frozen_multiplier == line_multiplier
+    )
+
+
+def _compatible_frozen_account(route, plan, line, frozen):
+    classify = attempt_route_reader(route.broker)
+    if classify is not None:
+        return classify(plan, line) is not None
+    category, trade_market = frozen["category"], frozen["market"]
+    if (
+        category == "futures" and line["product"] == "future"
+        and not _valid_futures_multiplier(frozen, line)
+    ):
+        return False
+    if route._declared_categories is not None:
+        return category in route._declared_categories
+    if PRODUCT_CATEGORIES.get(line["product"]) != category:
+        return False
+    market = line["market"]
+    if category == "securities":
+        return market in SECURITIES_MARKETS.get(trade_market, ())
+    if category == "futures":
+        return market in FUTURES_MARKETS.get(trade_market, ())
+    return trade_market in {"CC", "CRYPTO"} and market in {"CC", "CRYPTO"}
+
+
+def _attempt_route_name(routes, plan, line):
+    market, product, alias = (line.get(key) for key in ("market", "product", "account"))
+    scope = plan.get("account_scope")
+    frozen = scope.get(alias) if isinstance(scope, dict) and text(alias) else None
+    if (
+        not isinstance(frozen, dict)
+        or not all(text(frozen.get(key)) for key in ("market", "category", "currency"))
+        or not isinstance(frozen.get("multipliers"), dict)
+        or not text(frozen.get("identity"))
+        or frozen["identity"] != line.get("account_identity")
+        or frozen["currency"] != line.get("currency")
+        or not text(market)
+        or not text(product)
+    ):
+        return None
+    matches = [
+        route.name for route in routes if (
+            (market, product) in route.pairs
+            and (_scope_market(frozen), frozen["category"]) in route.scope_pairs
+            and _compatible_frozen_account(route, plan, line, frozen)
+        )
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def valid_frozen_account(plan, line) -> bool:
+    """Verify historical account evidence without consulting mounted brokers."""
+    scope, alias = plan.get("account_scope"), line.get("account")
+    frozen = scope.get(alias) if isinstance(scope, dict) and text(alias) else None
+    market, product = line.get("market"), line.get("product")
+    if (
+        not isinstance(frozen, dict)
+        or not all(text(frozen.get(key)) for key in (
+            "market", "category", "currency", "identity",
+        ))
+        or not isinstance(frozen.get("multipliers"), dict)
+        or frozen["identity"] != line.get("account_identity")
+        or frozen["currency"] != line.get("currency")
+        or not text(market)
+        or not text(product)
+    ):
+        return False
+    category, trade_market = frozen["category"], frozen["market"]
+    if category == "securities":
+        return (
+            product in {"stock", "etf"}
+            and market in SECURITIES_MARKETS.get(trade_market, ())
+        )
+    if category == "futures" and product == "future":
+        return (
+            market in FUTURES_MARKETS.get(trade_market, ())
+            and _valid_futures_multiplier(frozen, line)
+        )
+    if product != "crypto" or market not in {"CC", "CRYPTO"}:
+        return False
+    if category == "crypto":
+        return trade_market in {"CC", "CRYPTO"}
+    return (
+        category == "futures"
+        and trade_market == "CRYPTO"
+        and frozen["currency"] == "USDT"
+        and line.get("contract_type") == "PERPETUAL"
+        and frozen["multipliers"] == {}
+    )
 
 
 class CompositePaperBroker:
@@ -335,6 +462,35 @@ class CompositePaperBroker:
 
     def snapshot(self):
         return _snapshots(self._routes)[0]
+
+    def route_groups(self, account_names):
+        _, owners = _scopes(self._routes)
+        groups = {}
+        for alias in account_names:
+            if alias not in owners:
+                raise BrokerUnavailable("simulation account route is unverified")
+            route, _ = owners[alias]
+            groups.setdefault(route.name, set()).add(alias)
+        return groups
+
+    def snapshot_for(self, account_names):
+        groups = self.route_groups(account_names)
+        routes = [route for route in self._routes if route.name in groups]
+        return _snapshots(routes)[0]
+
+    def attempt_route_name(self, plan, line):
+        return _attempt_route_name(self._routes, plan, line)
+
+    def restore_scope_for(self, expected):
+        _, owners = _scopes(self._routes)
+        parts = _scope_parts(self._routes, expected, owners)
+        _restore_parts(self._routes, parts, partial=True)
+        actual, owners = _scopes(self._routes)
+        if any(
+            actual.get(alias) != frozen or owners[alias][0].name != route
+            for route, scope in parts.items() for alias, frozen in scope.items()
+        ):
+            raise BrokerUnavailable("persisted simulation account scope changed")
 
     def restore_scope(self, expected):
         _, owners = _scopes(self._routes)
@@ -428,10 +584,26 @@ class CompositeReceiptReader:
         snapshot, self._accounts = _snapshots(self._routes)
         return snapshot
 
+    def _attempt_route_name(self, plan, line):
+        return _attempt_route_name(self._routes, plan, line)
+
+    def _snapshot_for(self, account_names):
+        try:
+            names = {self._accounts[alias][0].name for alias in account_names}
+        except KeyError as error:
+            raise BrokerUnavailable("simulation account route is unverified") from error
+        return _snapshots(route for route in self._routes if route.name in names)[0]
+
+    def _restore_scope_for(self, expected):
+        self._restore_scope(expected, partial=True)
+
     def restore_scope(self, expected):
+        self._restore_scope(expected, partial=False)
+
+    def _restore_scope(self, expected, *, partial):
         parts = _scope_parts(self._routes, expected, self._accounts)
         routes = tuple(route for route in self._routes if route.name in parts)
-        _restore_parts(routes, parts)
+        _restore_parts(routes, parts, partial=partial)
         accounts = {
             alias: (route, identity)
             for alias, (route, identity) in self._accounts.items()
@@ -441,10 +613,19 @@ class CompositeReceiptReader:
         for route in routes:
             scope = parts[route.name]
             read_scope = getattr(route.broker, "account_scope", None)
-            if read_scope is not None and read_scope() != scope:
-                raise BrokerUnavailable("persisted simulation receipt scope changed")
+            restored = scope
+            if read_scope is not None:
+                restored = read_scope()
+                actual = (
+                    {alias: restored.get(alias) for alias in scope}
+                    if partial else restored
+                )
+                if actual != scope:
+                    raise BrokerUnavailable(
+                        "persisted simulation receipt scope changed"
+                    )
             # Minimal readers verify the supplied scope inside restore_scope().
-            _index_accounts(scope, route, accounts, identities)
+            _index_accounts(restored, route, accounts, identities)
         self._accounts = accounts
 
     def find_order(self, line, token, known_id, quantity):

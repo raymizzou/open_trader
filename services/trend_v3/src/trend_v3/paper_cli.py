@@ -18,6 +18,7 @@ from time import monotonic
 from time import sleep as sleep_lock
 from time import sleep as sleep_open
 
+from .binance_demo_probe import CredentialError, ProbeSecurityError, validate_proxy_url
 from .paper_authority import (
     PAPER_INPUT_SIZE_ERROR,
     TRANSCRIPT_LINE_SIZE_ERROR,
@@ -37,6 +38,8 @@ from .paper_authority import (
     transcript_replies,
     upload_receipt,
 )
+from .paper_binance import BinanceDemoBroker, binance_route, validate_futures_demo_url
+from .paper_broker import CompositePaperBroker, futu_route
 from .paper_entry import LATE_DISPATCH_SLACK, PaperEntry, encode
 from .paper_evidence import TAIPEI, instant, quantity_decimal
 from .paper_exit import danger_authorization, matches_frozen_exit, retained_exits
@@ -52,15 +55,111 @@ def utc_now():
 
 def settings(home):
     path = home / ".config/trend-v3/paper-entry/settings.json"
-    if not path.exists():
-        return {
-            "host": os.getenv("OPEN_TRADER_FUTU_HOST", "127.0.0.1"),
-            "port": int(os.getenv("OPEN_TRADER_FUTU_PORT", "11111")),
-        }
-    config = read_json(path)
-    if config.get("environment") != "SIMULATE":
-        raise ValueError("paper broker configuration must be explicitly SIMULATE")
+    config = {}
+    if path.exists():
+        config = read_json(path)
+        if config.get("environment") != "SIMULATE":
+            raise ValueError("paper broker configuration must be explicitly SIMULATE")
+    if "host" not in config:
+        config["host"] = os.getenv("OPEN_TRADER_FUTU_HOST", "127.0.0.1")
+    if "port" not in config:
+        config["port"] = int(os.getenv("OPEN_TRADER_FUTU_PORT", "11111"))
     return config
+
+
+class PlanningOnlyBinanceBroker:
+    _READ_METHODS = frozenset({
+        "environment", "account_identity", "account_scope", "restore_scope",
+        "planning_account", "planning_quote", "snapshot", "capacity", "market_open",
+        "exit_inventory", "find_order", "receipt_reader", "close",
+    })
+
+    def __init__(self, broker):
+        self._broker = broker
+
+    def __getattr__(self, name):
+        if name in self._READ_METHODS:
+            return getattr(self._broker, name)
+        raise AttributeError(name)
+
+    def place_market(self, *args, **kwargs):
+        raise BrokerUnavailable("crypto_execution_not_enabled")
+
+    def configure_leverage_1x(self, *args, **kwargs):
+        raise BrokerUnavailable("crypto_execution_not_enabled")
+
+
+def build_broker(home, config, *, clock=utc_now):
+    binance_cfg = config.get("binance")
+    if binance_cfg is None:
+        return FutuPaperBroker(config, clock=clock)
+    if not isinstance(binance_cfg, dict):
+        raise ValueError("invalid binance paper configuration")
+    enabled = binance_cfg.get("enabled", True)
+    if type(enabled) is not bool:
+        raise ValueError("invalid binance paper configuration")
+    if not enabled:
+        return FutuPaperBroker(config, clock=clock)
+    if "api_key" in binance_cfg or "api_secret" in binance_cfg:
+        raise ValueError(
+            "binance credentials must be stored in a separate private file"
+        )
+    if binance_cfg.get("environment") != "SIMULATE":
+        raise ValueError("paper broker configuration must be explicitly SIMULATE")
+    raw_accounts = config.get("accounts", {})
+    if not isinstance(raw_accounts, dict):
+        raise ValueError("invalid futu paper configuration")
+    try:
+        for key, validate in (
+            ("base_url", validate_futures_demo_url), ("proxy_url", validate_proxy_url),
+        ):
+            if key in binance_cfg:
+                url = binance_cfg[key]
+                if not isinstance(url, str) or not url:
+                    raise ValueError("invalid binance paper configuration")
+                validate(url)
+    except (ProbeSecurityError, TypeError) as error:
+        raise ValueError("invalid binance paper configuration") from error
+
+    options = dict(binance_cfg)
+    if options.get("credentials_path") is None and options.get("use_env") is not True:
+        options["credentials_path"] = (
+            home / ".config/trend-v3/paper-entry/binance-demo.json"
+        )
+    path = options.get("credentials_path")
+    if isinstance(path, str) and path.startswith("~"):
+        options["credentials_path"] = Path(path).expanduser()
+    try:
+        binance = BinanceDemoBroker(options, clock=clock)
+    except ValueError as error:
+        # The broker redacts constructor errors. Its suppressed context still
+        # distinguishes file access and permissions from unsafe configuration.
+        failure = error.__context__
+        if (
+            options.get("credentials_path") is not None
+            and isinstance(failure, CredentialError)
+            and (
+                isinstance(failure.__context__, OSError)
+                or str(failure) == (
+                    "Credentials require an owned, private 0600 regular file"
+                )
+            )
+        ):
+            return FutuPaperBroker(config, clock=clock)
+        raise
+    try:
+        accounts = {
+            name: account for name, account in raw_accounts.items()
+            if not isinstance(account, dict) or account.get("category") != "crypto"
+        }
+        routes = [binance_route(PlanningOnlyBinanceBroker(binance))]
+        if not raw_accounts or accounts:
+            futu_config = config | {"accounts": accounts} if raw_accounts else config
+            routes.insert(0, futu_route(FutuPaperBroker(futu_config, clock=clock)))
+        return CompositePaperBroker(routes)
+    except Exception:
+        binance.close()
+        raise
 
 
 def emit(value):
@@ -82,6 +181,9 @@ def public_plan(plan):
         "timezone",
         "session_date",
     )
+    perpetual_fields = (
+        "product", "contract_type", "leverage", "closes_at", "step_size",
+    )
     result = {
         "id": plan["id"],
         "date": plan["date"],
@@ -89,6 +191,10 @@ def public_plan(plan):
         "lines": [
             {field: row[field] for field in public_fields}
             | {field: row[field] for field in ("action", "sellable") if field in row}
+            | (
+                {field: row[field] for field in perpetual_fields}
+                if row.get("contract_type") == "PERPETUAL" else {}
+            )
             for row in plan["lines"]
         ],
         "skipped": [
@@ -631,7 +737,7 @@ def run_daily_once(args):
             refresh_report(root, report_day, pin, now)
         emit({"recorded": recorded})
         return 0 if recorded else 2
-    broker = FutuPaperBroker(settings(home), clock=utc_now)
+    broker = build_broker(home, settings(home), clock=utc_now)
     authorized = None
     refresh_needed = args.command != "plan"
 

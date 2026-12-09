@@ -12,6 +12,11 @@
   - `open_trend_pro.swift` 新增 `pumpRunLoop(for:)` 替换激活轮询与 `openOfficialWeChatBundle` 中的原生 `usleep`（补充正时长 RunLoop 回调自测），并在 `isOfficialWeChatFrontmost()` 读取前非阻塞驱动 `RunLoop.current`，解决 `NSWorkspace.shared.frontmostApplication` 进程内缓存不刷新导致登录后首次运行误报 `focus_lost` 的问题。
   - 同步更新 `SKILL.md`（补充强制下线弹窗与 `< 100×80` 系统角标说明，并将 L2 删图核验对齐 `deliver_qr.py` 入参校验报错格式及互不掩盖退出码的单行 `[ -n "$qr_path" ] && test ! -e "$qr_path"` / iCloud 串联核验）与 `test_wechat_remote_recovery_skill.py` 回归单测；不触碰 `host/*`、数据库或线上发布版本。
 
+## 2026-12-08 — Trend V3 加密永续模拟计划（#619）
+
+- 显式配置币安模拟盘后，核对台北报告日前一日的加密信号与收盘数据，支持在报告日 7×24 窗口内生成 U 本位 1 倍永续做多和做空计划。计划按模拟账户净值的 2% 及交易所数量步长计算，并核对最小下单量和名义额。富途与币安分别核对账户和预算。
+- Tab 卡片展示永续合约计划、参考价和有效窗口。币安模拟下单和杠杆修改仍禁用，执行接入由 #620 跟进。
+
 ## 2026-12-08 — Trend V3 补强微信远程恢复飞书超时、过期刷码与登录后切前台稳定性（#627）
 
 - 针对 Mac mini 原样实测 #3 暴露的 3 项零上下文易错点加固 `services/trend_v3/.agents/skills/wechat-remote-recovery/`：

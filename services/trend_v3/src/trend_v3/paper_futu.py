@@ -118,6 +118,8 @@ class FutuPaperBroker:
             account_scope = broker.account_scope
             snapshot = broker.snapshot
             restore_scope = broker.restore_scope
+            _restore_scope_for = broker._restore_scope_for
+            _attempt_route_name = broker._attempt_route_name
             find_order = broker.find_order
             close = broker.close
 
@@ -280,6 +282,55 @@ class FutuPaperBroker:
         }
 
     def restore_scope(self, expected):
+        self._restore_scope(expected, partial=False)
+
+    def _restore_scope_for(self, expected):
+        self._restore_scope(expected, partial=True)
+
+    def _attempt_route_name(self, plan, line):
+        scope, alias = plan.get("account_scope"), line.get("account")
+        frozen = scope.get(alias) if isinstance(scope, dict) and text(alias) else None
+        market, product = line.get("market"), line.get("product")
+        if (
+            not isinstance(frozen, dict)
+            or not all(text(frozen.get(key)) for key in (
+                "market", "category", "currency", "identity",
+            ))
+            or not isinstance(frozen.get("multipliers"), dict)
+            or frozen["identity"] != line.get("account_identity")
+            or frozen["currency"] != line.get("currency")
+            or not text(market)
+            or not text(product)
+        ):
+            return None
+        category, trade_market = frozen["category"], frozen["market"]
+        if category == "securities":
+            matches = (
+                product in {"stock", "etf"}
+                and market in SECURITIES_MARKETS.get(trade_market, ())
+            )
+        elif category == "futures":
+            code = line.get("code")
+            frozen_multiplier = (
+                decimal(frozen["multipliers"].get(code)) if text(code) else None
+            )
+            line_multiplier = decimal(line.get("multiplier"))
+            matches = (
+                product == "future"
+                and market in FUTURES_MARKETS.get(trade_market, ())
+                and frozen_multiplier is not None
+                and line_multiplier is not None
+                and frozen_multiplier > 0
+                and frozen_multiplier == line_multiplier
+            )
+        else:
+            matches = (
+                category == "crypto" and product == "crypto"
+                and trade_market in {"CC", "CRYPTO"} and market in {"CC", "CRYPTO"}
+            )
+        return "futu" if matches else None
+
+    def _restore_scope(self, expected, *, partial):
         if not expected:
             raise BrokerUnavailable("persisted simulation account scope is unavailable")
         if not self.explicit_accounts:
@@ -295,7 +346,10 @@ class FutuPaperBroker:
                     )
             elif not self.explicit_accounts:
                 self.planning_account(market, "stock", account["currency"], "", "1")
-        if self.account_scope() != expected:
+        actual = self.account_scope()
+        if partial:
+            actual = {alias: actual.get(alias) for alias in expected}
+        if actual != expected:
             raise BrokerUnavailable("persisted simulation account scope changed")
 
     def route(self, line):

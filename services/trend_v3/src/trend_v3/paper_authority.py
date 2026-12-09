@@ -274,6 +274,16 @@ def delivery_card(plan, *, historical=False, include_observations=False):
             )
             continue
         direction = "做多" if line["direction"] == "long" else "开空"
+        if line.get("contract_type") == "PERPETUAL":
+            approvals[line["item"]] = (
+                f"第{number}项 | {line['item']} | {line['code']} | U本位1x永续合约 | "
+                f"{line['signal']} {direction} | "
+                f"数量 {line['quantity']} | 参考价 {line['reference_price']} | "
+                f"估算 {line['notional']} {line['currency']} | "
+                f"市价 7×24 窗口 {line['opens_at']} 至 {line['closes_at']} "
+                f"{line['timezone']}"
+            )
+            continue
         approvals[line["item"]] = (
             f"第{number}项 | {line['item']} | {line['code']} | "
             f"{line['signal']} {direction} | "
@@ -312,14 +322,21 @@ def delivery_card(plan, *, historical=False, include_observations=False):
             rows.append("回复「确认全部」「只确认第1项」或「确认第1、3项」。")
             if len(plan["lines"]) == 1:
                 rows.append("若紧接此卡且期间没有其他对话，也可回复「同意」。")
-        if not has_exits or any(
-            line.get("action") != "exit-long" for line in plan["lines"]
+        if any(
+            line.get("action") != "exit-long"
+            and line.get("contract_type") != "PERPETUAL"
+            for line in plan["lines"]
         ):
             opening_terms = (
                 "开盘前确认，等开盘提交。开盘后在同一市场交易日内确认，通过即时复核后提交。"
                 "收盘后提交可能挂单或被拒。"
             )
             rows.append("开仓：" + opening_terms if has_exits else opening_terms)
+        if any(line.get("contract_type") == "PERPETUAL" for line in plan["lines"]):
+            rows.append(
+                "加密永续：7×24 计划窗口内有效；当前版本仅生成计划卡片，"
+                "暂未启用自动下单（#620 接入后开放）。"
+            )
     if has_exits and not historical:
         rows.append(
             "平多仅在已核实的正常交易时段提交。盘前确认等开盘，盘中确认即时复核。"
