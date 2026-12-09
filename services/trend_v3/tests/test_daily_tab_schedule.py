@@ -7684,7 +7684,7 @@ def subpool_board(host, action, parent, clock, *, calendar=None, page="17:40"):
 
 
 def open_subpool_board(host, name, *, market="HK", strength=17, temperature="凉",
-                       calendar=None):
+                       calendar=None, hour="20"):
     row = group(
         name, market=market, strength=strength, temperature=temperature,
         version="v2", data_date=SUBPOOL_DAY,
@@ -7692,8 +7692,8 @@ def open_subpool_board(host, name, *, market="HK", strength=17, temperature="凉
     host.tick(f"{SUBPOOL_DAY}T16:00")
     subpool_board(host, "board", row | {"version": "v1"}, "16:01", page="09:10",
                   calendar=calendar)
-    host.tick(f"{SUBPOOL_DAY}T20:00")
-    current = subpool_board(host, "board", row, "20:01", calendar=calendar)
+    host.tick(f"{SUBPOOL_DAY}T{hour}:00")
+    current = subpool_board(host, "board", row, f"{hour}:01", calendar=calendar)
     assert current["candidates"] == [name]
     return row
 
@@ -8204,14 +8204,16 @@ def test_hourly_subpool_aba_reversal_invalidates_stale_hits_and_live_state(
         assert probe["reason"] == "pending_candidates"
 
 
-def complete_short_subpool(host, parent):
-    directory = subpool_directory(host, parent, "20:02", [subpool_row("S1", 10, "凉")])
+def complete_short_subpool(host, parent, *, hour="20"):
+    directory = subpool_directory(
+        host, parent, f"{hour}:02", [subpool_row("S1", 10, "凉")],
+    )
     assert directory["pending_subpools"] == ["S1"]
     hit = member(
         "0700.HK", market="HK", instrument_type="stock", data_date=SUBPOOL_DAY,
         signals=["凉转寒"], detail_source="frames/0700-detail.png",
     )
-    assert subpool_leaves(host, parent, "20:03", "S1", [hit])["complete"] is True
+    assert subpool_leaves(host, parent, f"{hour}:03", "S1", [hit])["complete"] is True
 
 
 def submit_partial_subpool_board(host, parent, clock, *, page="17:40"):
@@ -8303,3 +8305,96 @@ def test_subpool_unusable_partial_board_preserves_live_completion(host, unusable
     host.tick(f"{SUBPOOL_DAY}T22:00")
     probe = subpool_board(host, "probe", short, "22:01")
     assert probe["status"] == "unchanged" and probe["scan_required"] is False
+
+
+def test_subpool_cross_page_direction_reopen_persists_until_completion(host):
+    short = open_subpool_board(host, "港股", hour="19")
+    complete_short_subpool(host, short, hour="19")
+    flat = short | {"temperature": "平"}
+    host.tick(f"{SUBPOOL_DAY}T20:00")
+    assert subpool_board(host, "board", flat, "20:01", page="18:00")["candidates"] == []
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    probe = subpool_board(host, "probe", flat, "21:01", page="18:00")
+    assert probe["status"] == "unchanged" and probe["scan_required"] is False
+
+    host.tick(f"{SUBPOOL_DAY}T22:00")
+    assert subpool_board(host, "probe", short, "22:01", page="19:00")["scan_required"]
+    reread = subpool_board(host, "board", short, "22:02", page="19:00")
+    assert reread["candidates"] == ["港股"]
+    pending = export_subpools(host, "22:03")["classes"]["港股"]
+    assert pending["complete"] is False and pending["pending_rescan"] is True
+    assert subpool_directory(
+        host, short, "22:04", [subpool_row("S1", 10, "凉")],
+    )["pending_subpools"] == ["S1"]
+    stock = member("0700.HK", market="HK", instrument_type="stock", data_date=None)
+    assert subpool_leaves(host, short, "22:05", "S1", [stock], page="19:00")["complete"]
+    host.tick(f"{SUBPOOL_DAY}T23:00")
+    later = subpool_board(host, "board", short, "23:01", page="20:00")
+    assert later["candidates"] == []
+
+
+@pytest.mark.parametrize("reading", ["flashing_yellow", "out_of_order"])
+def test_subpool_export_rejects_direction_without_confirmed_start(host, reading):
+    short = open_subpool_board(host, "港股")
+    complete_short_subpool(host, short)
+    long = short | {"strength": 85, "temperature": "热"}
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    if reading == "flashing_yellow":
+        assert subpool_board(host, "board", long, "21:01")["candidates"] == ["港股"]
+        host.tick(f"{SUBPOOL_DAY}T22:00")
+        partial = short | {"indicator": "flashing_yellow"}
+        submit_partial_subpool_board(host, partial, "22:01")
+        cutoff = "22:02"
+    else:
+        submit_partial_subpool_board(host, short, "21:01", page="17:50")
+        submit_partial_subpool_board(host, long, "21:05", page="17:40")
+        cutoff = "21:06"
+    export = export_subpools(host, cutoff)
+    [parent] = export["board"]["rows"]
+    assert parent["temperature"] == "凉" and "direction_since" not in parent
+    pending = export["classes"]["港股"]
+    assert pending["complete"] is False and pending["pending_rescan"] is True
+    assert pending["subpool_coverage"]["direct_hits"] == []
+
+
+@pytest.mark.parametrize("alternative_version", [None, "v3"], ids=["unreadable", "v3"])
+def test_subpool_export_direction_reversal_crosses_class_versions(
+    host, alternative_version,
+):
+    short = open_subpool_board(host, "港股")
+    complete_short_subpool(host, short)
+    long = short | {"strength": 85, "temperature": "热"}
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    if alternative_version is None:
+        del long["version"]
+        submit_partial_subpool_board(host, long, "21:01")
+    else:
+        long["version"] = alternative_version
+        assert subpool_board(host, "board", long, "21:01")["candidates"] == ["港股"]
+    host.tick(f"{SUBPOOL_DAY}T22:00")
+    assert subpool_board(host, "board", short, "22:01")["candidates"] == ["港股"]
+    pending = export_subpools(host, "22:02")["classes"]["港股"]
+    assert pending["complete"] is False and pending["pending_rescan"] is True
+    assert pending["subpool_coverage"]["direct_hits"] == []
+
+
+def test_subpool_full_flashing_opposite_score_preserves_pending_directory(host):
+    short = open_subpool_board(host, "港股")
+    rows = [subpool_row(name, 10, "凉") for name in ("S1", "S2")]
+    directory = subpool_directory(host, short, "20:02", rows)
+    assert directory["pending_subpools"] == ["S1", "S2"]
+    stock = member("0700.HK", market="HK", instrument_type="stock", data_date=None)
+    first = subpool_leaves(host, short, "20:03", "S1", [stock])
+    assert first["pending_subpools"] == ["S2"]
+
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    flashing = short | {
+        "strength": 85, "temperature": "热", "indicator": "flashing_yellow",
+    }
+    assert subpool_board(host, "board", flashing, "21:01")["candidates"] == []
+    host.tick(f"{SUBPOOL_DAY}T22:00")
+    assert subpool_board(host, "board", short, "22:01")["candidates"] == ["港股"]
+    resumed = subpool_directory(host, short, "22:02", rows)
+    assert resumed["pending_subpools"] == ["S2"]
+    assert subpool_leaves(host, short, "22:03", "S2", [stock])["complete"] is True
+    assert export_subpools(host, "22:04")["classes"]["港股"]["complete"] is True

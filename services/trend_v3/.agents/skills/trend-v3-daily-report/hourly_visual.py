@@ -970,21 +970,21 @@ def board_observation(state, args, board, observed):
                 active.pop("subpools", None)
         if completed_invalidated or pending_invalidated:
             changed.add(name)
+    if changed:
+        scope["reopened_direction_classes"] = sorted(
+            changed.union(scope.get("reopened_direction_classes", ())),
+        )
     record_stale_class_watermarks(
         scope, board, observed_rows, args.day, updated, observed,
     )
     if not rows:
-        if changed:
-            scope["reopened_direction_classes"] = sorted(
-                changed.union(scope.get("reopened_direction_classes", ())),
-            )
         merged = merge_publishable_facts(
             prior_publishable, board, raw_rows, publishable_facts,
             args.day, updated, observed,
         )
         by_page[current] = merged
         return empty | {"status": "partial"}
-    changed.update(scope.pop("reopened_direction_classes", ()))
+    changed.update(scope.get("reopened_direction_classes", ()))
     old_versions = state.get("class_versions", {})
     baseline_page, baseline_rows = None, None
     for value in daily_boards(args.state, args.day, observed):
@@ -1168,6 +1168,7 @@ def board_observation(state, args, board, observed):
             )
             or (
                 tracker is pending_subpools
+                and row.get("indicator") != "flashing_yellow"
                 and (score := strength_value(row.get("strength"))) is not None
                 and threshold_strength(score)
                 and progress["direction"] != strength_direction(score)
@@ -1824,6 +1825,9 @@ def complete_member_scan(
     del state["active"]["candidates"][name]
     for key in ("pending_candidates", "pending_series", "pending_subpools"):
         scope.get(key, {}).pop(name, None)
+    reopened = scope.get("reopened_direction_classes")
+    if reopened and name in reopened:
+        reopened.remove(name)
 
 
 def subpool_close_pairs(candidate, facts):
@@ -2738,9 +2742,9 @@ def project_visual_board(boards, report_day):
                 and strength_value(row.get("strength")) is not None
             ):
                 direction = verified_parent_direction(row)
-                prior_direction, _ = direction_epochs.get(scope_key, (None, None))
+                prior_direction, _ = direction_epochs.get(name, (None, None))
                 if direction != prior_direction:
-                    direction_epochs[scope_key] = (
+                    direction_epochs[name] = (
                         direction, at if direction is not None else None,
                     )
 
@@ -2784,8 +2788,7 @@ def project_visual_board(boards, report_day):
                         "first_observed_at": first_rows[name, *version, row_date],
                     }
     for name, row in rows.items():
-        scope_key = (name, *row["version_key"], row.get("row_date"))
-        direction, since = direction_epochs.get(scope_key, (None, None))
+        direction, since = direction_epochs.get(name, (None, None))
         if since is not None and direction == verified_parent_direction(row):
             row["direction_since"] = since
     # Calendar proof follows observation order independently of the visual roster.
@@ -2898,7 +2901,7 @@ def subpool_manifest_binding(
     manifest_page = scan["page_timestamp"]
     anchor_at = scan.get("manifest_observed_at", manifest_at)
     anchor_page = scan.get("manifest_page_timestamp", manifest_page)
-    if min_observed_at is not None and instant(anchor_at) < min_observed_at:
+    if min_observed_at is None or instant(anchor_at) < min_observed_at:
         return None
     if anchor_at == manifest_at and anchor_page != manifest_page:
         return None
@@ -3005,9 +3008,9 @@ def project_visual_classes(
                 not scan.get("subpool_directory")
                 or (
                     parent_direction is not None
+                    and direction_since is not None
                     and scan.get("direction", parent_direction) == parent_direction
-                    and (direction_since is None
-                         or instant(scan["observed_at"]) >= direction_since)
+                    and instant(scan["observed_at"]) >= direction_since
                 )
             ) and named_market_target_matches(
                 scan.get("market", parent.get("market")), scan["row_date"],
