@@ -1135,7 +1135,8 @@ def test_cycle_dispatches_stock_that_becomes_due_while_reading_late_reply(
     requests = slow_foreground_crypto(http, clock, writes)
 
     def replies():
-        if clock.at <= opens:
+        # Only the pre-opening read crosses the scheduled boundary.
+        if clock.at < opens:
             clock.at += timedelta(seconds=1)
         return [reply]
 
@@ -1421,6 +1422,135 @@ def test_standalone_approve_reports_crypto_expiry_while_stock_opening_is_protect
     [outcome] = tab_results(capsys)
     assert (outcome["code"], outcome["state"]) == ("CC.BTCUSDT", "skipped")
     assert outcome["reason"] in {"late_not_authorized", "late_dispatch_deadline"}
+
+
+def test_cycle_records_late_withdrawal_during_stock_execution(
+    tmp_path, monkeypatch, capsys
+):
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    started = opens - timedelta(seconds=12)
+    http = demo_execution_http()
+    fill_orders(http, {"BTCUSDT": (62001, "0.0022", "198")})
+    fixture = crypto_bridge(tmp_path, stock=True, cutoff=started)
+
+    def withdraw_during_stock_order(params):
+        assert params["code"] == "US.ABC"
+        assert clock.at == opens
+        tab_record(tmp_path, "user", f"模拟撤回 {plan_id} {btc}", clock.at)
+
+    sdk = FilledOpenD(withdraw_during_stock_order)
+    plan, _, clock = configure_tab(
+        tmp_path, fixture, http, monkeypatch, capsys, sdk=sdk, now=started
+    )
+    plan_id = plan["id"]
+    btc = next(line["item"] for line in plan["lines"] if line["code"] == "CC.BTCUSDT")
+    clock.at = opens - timedelta(seconds=6)
+    tab_record(tmp_path, "user", "确认全部", clock.at)
+    advance_to_us_open(monkeypatch, clock)
+
+    assert tab_command("cycle", plan_id) == 0
+    assert [order["code"] for order in sdk.writes] == ["US.ABC"]
+    assert binance_writes(http) == []
+    results = tab_results(capsys)
+    assert any(row["code"] == "US.ABC" and row["state"] == "filled" for row in results)
+    assert any(
+        (row["code"], row["state"], row["reason"])
+        == ("CC.BTCUSDT", "denied", "ray_denied")
+        for row in results
+    )
+
+
+def test_standalone_approve_records_eth_withdrawal_during_btc_execution(
+    tmp_path, monkeypatch, capsys
+):
+    http = demo_execution_http(eth=True)
+    fill_orders(
+        http,
+        {"BTCUSDT": (62001, "0.0022", "198"), "ETHUSDT": (62002, "0.066", "198")},
+    )
+    fixture = crypto_bridge(tmp_path, eth=True)
+    plan, _, clock = configure_tab(tmp_path, fixture, http, monkeypatch, capsys)
+    plan_id = plan["id"]
+    eth = next(line["item"] for line in plan["lines"] if line["code"] == "CC.ETHUSDT")
+    tab_record(tmp_path, "user", "确认全部", clock.at)
+    place_order = http.responses["POST", "/fapi/v1/order"]
+
+    def withdraw_during_btc_order(params):
+        if params["symbol"] == "BTCUSDT":
+            clock.at += timedelta(seconds=20)
+            tab_record(tmp_path, "user", f"模拟撤回 {plan_id} {eth}", clock.at)
+            clock.at += timedelta(seconds=20)
+        return place_order(params)
+
+    http.responses["POST", "/fapi/v1/order"] = withdraw_during_btc_order
+
+    assert tab_command("approve", plan_id) == 0
+    assert [(path, params["symbol"]) for path, params in binance_writes(http)] == [
+        ("/fapi/v1/leverage", "BTCUSDT"),
+        ("/fapi/v1/order", "BTCUSDT"),
+    ]
+    results = {row["code"]: row for row in tab_results(capsys)}
+    assert results["CC.BTCUSDT"]["state"] == "filled"
+    assert (results["CC.ETHUSDT"]["state"], results["CC.ETHUSDT"]["reason"]) == (
+        "denied",
+        "ray_denied",
+    )
+
+
+def test_standalone_approve_reports_expiry_with_sqlite_writer_lock(
+    tmp_path, monkeypatch, capsys
+):
+    tab = scheduled_mixed_tab(tmp_path, monkeypatch, capsys, setup_lead=132)
+    reply_at = tab.opens - timedelta(seconds=125)
+    expires = tab.opens - timedelta(seconds=5)
+    tab_record(tmp_path, "user", f"只确认第{tab.crypto_number}项", reply_at)
+    tab.clock.at = tab.opens - timedelta(seconds=10)
+    tab.http.calls.clear()
+
+    services = []
+
+    class TrackingEntry(PaperEntry):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            services.append(self)
+
+    connect = sqlite3.connect
+
+    def connect_without_busy_wait(*args, **kwargs):
+        return connect(*args, **(kwargs | {"timeout": 0}))
+
+    monkeypatch.setattr(paper_cli, "PaperEntry", TrackingEntry)
+    monkeypatch.setattr(sqlite3, "connect", connect_without_busy_wait)
+
+    with closing(connect(tab.database, timeout=0)) as writer:
+
+        def wait(seconds):
+            if not writer.in_transaction:
+                assert services[0].late_authorizations
+                writer.execute("BEGIN IMMEDIATE")
+            tab.clock.at += timedelta(seconds=seconds)
+            assert tab.clock.at <= expires
+
+        monkeypatch.setattr(paper_cli, "sleep_open", wait)
+
+        assert tab_command("approve", tab.plan["id"]) == 0
+        assert writer.in_transaction
+        with closing(connect(tab.database, timeout=0)) as probe:
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                probe.execute("BEGIN IMMEDIATE")
+
+    assert tab.clock.at == expires
+    assert tab.http.calls == []
+    assert not services[0].late_authorizations
+    outputs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    [result] = [output for output in outputs if output.get("results")]
+    assert result["ledger_unverified"] is True
+    [outcome] = result["results"]
+    assert (outcome["code"], outcome["state"], outcome["reason"]) == (
+        "CC.BTCUSDT",
+        "skipped",
+        "late_dispatch_deadline",
+    )
 
 
 @pytest.mark.parametrize("btc_entry", ["90000.15454545", "80000"])

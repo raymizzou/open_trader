@@ -944,34 +944,87 @@ def run_action(args, service, plan, replies, record, refresh=lambda: None):
     return 0
 
 
-def submit_late(service, plan, reply, decision, *, opening=None):
+def observe_withdrawals(plan_id, replies, record, seen):
+    try:
+        observed = replies()
+    except (OSError, ValueError):
+        return False
+    for withdrawal in observed:
+        if not withdrawal or withdrawal["decision"] != "deny":
+            continue
+        event_id = withdrawal["event_id"]
+        if event_id not in seen:
+            denied = record(withdrawal)
+            seen.add(event_id)
+            if denied is not None and denied["recorded"]:
+                emit({"plan": plan_id, **denied})
+    return True
+
+
+def submit_late(service, plan, reply, decision, *, replies, record, seen, opening=None):
     items = decision.get("late_items", ())
+    plan_id = plan["id"]
+    reply_at = instant(reply["at"])
     by_item = {line["item"]: line for line in plan["lines"]}
     outcomes = []
     deferred = []
-    for item in items:
+    ledger_unverified = False
+    for index, item in enumerate(items):
         now = utc_now()
-        line = by_item.get(item)
+        line = by_item[item]
+        item_deadline = late_deadline(line, reply_at)
+        expired = now >= item_deadline
         deadline_cap = None
         if opening is not None:
             remaining = opening - now
             if remaining <= LATE_DISPATCH_SLACK:
                 deferred.append(item)
                 continue
-            if line and line.get("product") == "crypto":
-                item_deadline = late_deadline(line, instant(reply["at"]))
+            if line.get("product") == "crypto":
                 if remaining <= CRYPTO_DISPATCH_SLACK and opening < item_deadline:
                     deferred.append(item)
                     continue
                 deadline_cap = opening - LATE_DISPATCH_SLACK
-        outcomes.extend(
-            service.submit(
-                plan["id"], now=now, item=item, late_reply=reply,
-                deadline_cap=deadline_cap,
-            )
-        )
+        authorization = (plan_id, item, reply["event_id"])
+        was_authorized = authorization in service.late_authorizations
+        try:
+            if observe_withdrawals(plan_id, replies, record, seen):
+                now = utc_now()
+                expired = now >= item_deadline
+                outcomes.extend(
+                    service.submit(
+                        plan_id, now=now, item=item, late_reply=reply,
+                        deadline_cap=deadline_cap,
+                    )
+                )
+            else:
+                outcomes.append(
+                    service.outcome(
+                        line, "skipped", reason="approval_evidence_unavailable"
+                    )
+                )
+        except sqlite3.OperationalError:
+            if expired:
+                outcome = service.outcome(
+                    line, "skipped", reason="late_dispatch_deadline"
+                )
+            elif was_authorized and authorization not in service.late_authorizations:
+                # Submission began and may have reached the broker.
+                outcome = service.outcome(
+                    line, "unknown", reason="broker_receipt_unverified"
+                )
+            else:
+                deferred.extend(items[index:])
+                break
+            ledger_unverified = True
+            outcomes.append(outcome)
+        if expired:
+            service.late_authorizations.discard(authorization)
     if len(deferred) < len(items):
-        emit(public_results(plan["id"], outcomes))
+        result = public_results(plan_id, outcomes)
+        if ledger_unverified:
+            result["ledger_unverified"] = True
+        emit(result)
     return deferred
 
 
@@ -979,13 +1032,16 @@ def next_approved_opening(service, plan_id, now):
     return next(iter(service.approved_openings(plan_id, now=now)), None)
 
 
-def dispatch_approved_late(service, plan, reply, decision, replies, record):
+def dispatch_approved_late(
+    service, plan, reply, decision, replies, record, *, seen=None
+):
     deferred = decision.get("late_items", ())
     if not deferred:
         return
     plan_id = plan["id"]
     by_item = {line["item"]: line for line in plan["lines"]}
-    seen = {reply["event_id"]}
+    if seen is None:
+        seen = {reply["event_id"]}
     reply_at = instant(reply["at"])
     deadlines = {
         item: late_deadline(by_item[item], reply_at)
@@ -1006,40 +1062,24 @@ def dispatch_approved_late(service, plan, reply, decision, replies, record):
                 if remaining > 0:
                     sleep_open(min(1, remaining))
                 continue
-        try:
-            observed = replies()
-        except (OSError, ValueError):
-            outcomes = [
-                service.outcome(
-                    by_item[item], "skipped", reason="approval_evidence_unavailable"
-                )
-                for item in deferred
-            ]
-            emit(public_results(plan_id, outcomes))
-            return
-        for withdrawal in observed:
-            if not withdrawal or withdrawal["decision"] != "deny":
-                continue
-            event_id = withdrawal["event_id"]
-            if event_id not in seen:
-                seen.add(event_id)
-                denied = record(withdrawal)
-                if denied is not None and denied["recorded"]:
-                    emit({"plan": plan_id, **denied})
         now = utc_now()
         expired = [item for item in deferred if now >= deadlines[item]]
         if expired:
-            submit_late(service, plan, reply, decision | {"late_items": expired})
+            submit_late(
+                service, plan, reply, decision | {"late_items": expired},
+                replies=replies, record=record, seen=seen,
+            )
             deferred = [item for item in deferred if item not in expired]
             continue
         deferred = submit_late(
             service, plan, reply, decision | {"late_items": deferred},
-            opening=opening,
+            replies=replies, record=record, seen=seen, opening=opening,
         )
-        if not deferred or opening is None:
+        if not deferred:
             return
-        next_deadline = min(deadlines[item] for item in deferred)
-        wait_until = min(opening + OPEN_DISPATCH_SLACK, next_deadline)
+        wait_until = min(deadlines[item] for item in deferred)
+        if opening is not None:
+            wait_until = min(opening + OPEN_DISPATCH_SLACK, wait_until)
         remaining = (wait_until - utc_now()).total_seconds()
         if remaining > 0:
             sleep_open(min(1, remaining))
@@ -1092,7 +1132,10 @@ def wait_for_open(
         next_opening = next_approved_opening(service, plan_id, utc_now())
         deferred = []
         for reply, decision in queued_late:
-            items = submit_late(service, plan, reply, decision, opening=next_opening)
+            items = submit_late(
+                service, plan, reply, decision, replies=replies, record=record,
+                seen=seen, opening=next_opening,
+            )
             if items:
                 deferred.append((reply, decision | {"late_items": items}))
         queued_late[:] = deferred
@@ -1107,8 +1150,8 @@ def wait_for_open(
                 reply is not latest or reply["decision"] != "approve"
             ):
                 continue
-            seen.add(reply["event_id"])
             decision = record(reply)
+            seen.add(reply["event_id"])
             if decision is not None and decision["recorded"]:
                 emit({"plan": plan_id, **decision})
                 if decision.get("late_items"):
@@ -1166,7 +1209,9 @@ def wait_for_open(
             service.reconcile(plan_id, now=utc_now(), pending_only=True)
         refresh()
     for reply, decision in queued_late:
-        dispatch_approved_late(service, plan, reply, decision, replies, record)
+        dispatch_approved_late(
+            service, plan, reply, decision, replies, record, seen=seen
+        )
     emit({"plan": plan_id, "status": service.status(now=utc_now())})
 
 
