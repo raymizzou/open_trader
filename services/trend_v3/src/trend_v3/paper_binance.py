@@ -844,6 +844,23 @@ class BinanceDemoBroker:
         available = position if direction == "long" else position.copy_negate()
         if available < requested:
             return None, "exit_inventory_unverified"
+        if "origin" in line:
+            from .paper_entry import _average_entry_matches
+
+            expected = quantity_decimal(line.get("position_quantity", line["quantity"]))
+            entry = decimal(risk.get("entryPrice"))
+            average = decimal(line["origin"].get("average_entry"))
+            if (
+                expected is None
+                or available != expected
+                or integer(risk.get("leverage")) != 1
+                or entry is None
+                or entry <= 0
+                or average is None
+                or average <= 0
+                or not _average_entry_matches(average, entry, line)
+            ):
+                return None, "exit_inventory_unverified"
         if self._open_orders({"symbol": symbol}):
             return None, "exit_order_pending"
         return (int(available) if is_integer_step(line) else available), None

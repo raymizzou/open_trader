@@ -1,0 +1,1289 @@
+"""Offline report-to-execution contracts for Binance Demo perpetual exits."""
+
+import json
+import os
+import re
+from datetime import timedelta
+from decimal import Decimal
+from hashlib import sha256
+from multiprocessing import get_context
+from types import SimpleNamespace
+
+import pytest
+from test_held_exit import use_calendar_response
+from test_paper_binance import order_receipt
+from test_paper_crypto_exec import (
+    FilledOpenD,
+    advance_to_us_open,
+    binance_writes,
+    configure_tab,
+    demo_execution_http,
+    fill_orders,
+    position_bodies,
+    tab_command,
+    tab_results,
+)
+from test_paper_crypto_plan import NOW, crypto_bridge, market_rules
+from test_paper_entry import (
+    NATIVE_LAUNCH,
+    NATIVE_SESSION,
+    RELEASE,
+    PlanningOpenD,
+    private_input,
+    run_daily_plan,
+    show_plan,
+    tab_record,
+)
+
+from trend_v3 import paper_authority, paper_cli
+from trend_v3.kelly_paper_source import (
+    frozen_report,
+    held_exit_attempts,
+    read_execution,
+)
+from trend_v3.paper_calendar import CALENDAR_FILE, acquire_calendar, verified_calendars
+from trend_v3.paper_entry import PaperEntry
+from trend_v3.paper_evidence import BRIDGE_SCHEMA, BRIDGE_SCOPE
+from trend_v3.paper_exit import (
+    OBSERVATION_SCHEMA,
+    OBSERVATIONS,
+    exit_reasons,
+    placed_exit_codes,
+    retained_exits,
+    scheduled_policy,
+)
+from trend_v3.paper_futu import FutuPaperBroker
+from trend_v3.paper_report import prepare_report_evidence, verified_display
+from trend_v3.paper_risk import Portfolio, existing_reservations
+from trend_v3.paper_store import transaction
+
+
+def open_crypto(
+    home, monkeypatch, capsys, *, btc=True, eth=True, partial=None, sdk=None
+):
+    http = demo_execution_http(eth=eth)
+    start = NOW if sdk is None else NOW.replace(hour=8, minute=29, second=58)
+    fixture = crypto_bridge(home, btc=btc, eth=eth, stock=sdk is not None, cutoff=start)
+    root, _, _, _, selection, _ = fixture
+    fills = {}
+    if btc:
+        for path, field in (
+            ("/fapi/v1/ticker/price", "price"),
+            ("/fapi/v1/premiumIndex", "markPrice"),
+        ):
+            response = http.responses["GET", path]
+            http.responses["GET", path] = (
+                lambda params, response=response, field=field: (
+                    response(params) | {field: "102000"}
+                    if params["symbol"] == "BTCUSDT"
+                    else response(params)
+                )
+            )
+        fills["BTCUSDT"] = (62101, "0.0019", "193.8")
+    if eth:
+        fills["ETHUSDT"] = (62102, "0.066", "198")
+    if partial is not None:
+        symbol, quantity, cost = partial
+        fills[symbol] = (fills[symbol][0], quantity, cost)
+        if symbol == "ETHUSDT":
+            http.responses["GET", "/fapi/v1/exchangeInfo"]["symbols"][1] = market_rules(
+                "ETH",
+                "0.0001",
+                "0.001",
+                "20",
+            )
+    fill_orders(http, fills)
+    submit = http.responses["POST", "/fapi/v1/order"]
+    position_risk = http.responses["GET", "/fapi/v2/positionRisk"]
+    account = http.responses["GET", "/fapi/v2/account"]
+
+    def fill_and_update_inventory(params):
+        receipt = submit(params)
+        symbol = params["symbol"]
+        quantity = receipt["executedQty"]
+        if quantity != params["quantity"]:
+            receipt["status"] = "CANCELED"
+        if params["side"] == "SELL":
+            quantity = "-" + quantity
+        [risk] = position_risk({"symbol": symbol})
+        position = {
+            "symbol": symbol,
+            "positionSide": "BOTH",
+            "positionAmt": quantity,
+            "entryPrice": receipt["avgPrice"],
+            "unrealizedProfit": "1.25",
+        }
+        risk.update(position)
+        account["positions"].append(position)
+        return receipt
+
+    http.responses["POST", "/fapi/v1/order"] = fill_and_update_inventory
+    plan, database, clock = configure_tab(
+        home, fixture, http, monkeypatch, capsys, sdk=sdk, now=start
+    )
+    if partial is None:
+        assert {
+            line["code"]: line["quantity"]
+            for line in plan["lines"]
+            if line["code"].startswith("CC.")
+        } == {f"CC.{symbol}": fill[1] for symbol, fill in fills.items()}
+    tab_record(home, "user", "确认全部", clock.at)
+    if sdk is not None:
+        advance_to_us_open(monkeypatch, clock)
+    assert tab_command("cycle", plan["id"]) == 0
+    if partial is not None:
+        assert tab_command("reconcile", plan["id"]) == 0
+    capsys.readouterr()
+    positions = position_bodies(database)
+    assert all(p["attribution_verified"] is True for p in positions.values())
+    assert set(positions) == {f"CC.{symbol}" for symbol in fills} | (
+        {"US.ABC"} if sdk else set()
+    )
+    discipline = home / ".config/trend-animals/skill-releases" / RELEASE / "纪律.md"
+    discipline.parent.mkdir(parents=True, exist_ok=True)
+    discipline.write_text("# 趋势交易纪律 v3.3（测试）\n")
+    discipline.chmod(0o600)
+    orders = {
+        params["symbol"]: params["newClientOrderId"]
+        for path, params in binance_writes(http)
+        if path == "/fapi/v1/order"
+    }
+    instruments = {
+        row["code"]: row["identity"]
+        for row in selection["daily_bridge"]["observations"]
+    }
+    return SimpleNamespace(
+        root=root,
+        instruments=instruments,
+        orders=orders,
+        positions=positions,
+        http=http,
+        database=database,
+        clock=clock,
+        live=fixture[1],
+    )
+
+
+def prepare_exits(
+    root, now, revision, observations, *, continuous=True, calendar_sdk=None
+):
+    report_day = now.date().isoformat()
+    data_day = (now.date() - timedelta(days=1)).isoformat()
+    directory = root / "reports/_evidence" / report_day / revision
+    directory.parent.mkdir(mode=0o700, exist_ok=True)
+    directory.mkdir(mode=0o700)
+    target = {
+        "state": "verified",
+        "source": "continuous calendar",
+        "kind": "continuous",
+        "report_date": report_day,
+        "basis_date": data_day,
+    }
+    projection = {
+        "date": report_day,
+        "cutoff": now.isoformat(),
+        "long": [],
+        "short": [],
+        "selection_mode": "threshold-v1",
+        "board_date": data_day,
+        "board_version": "fixture-board",
+        "collection": {
+            "targets": {"BOARD": data_day}
+            | ({"CRYPTO": data_day} if continuous else {}),
+            "target_evidence": {"BOARD": target}
+            | ({"CRYPTO": target} if continuous else {}),
+            "parent_board": {
+                "state": "verified",
+                "complete": True,
+                "source": "offline board fixture",
+                "data_date": data_day,
+                "version": "fixture-board",
+                "row_count": 1,
+                "observed_at": now.isoformat(),
+                "groups": [{"name": "Neutral asset class", "strength": 50}],
+            },
+        },
+    }
+    info = {
+        "report_date": report_day,
+        "revision": revision,
+        "cutoff": now.isoformat(),
+        "source": {"commit": RELEASE},
+    }
+    if calendar_sdk is not None:
+        broker = FutuPaperBroker({"port": 11111}, sdk=calendar_sdk)
+        try:
+            calendar = acquire_calendar(
+                broker,
+                report_day,
+                revision,
+                RELEASE,
+                [{"code": "US.ABC", "market": "US"}],
+                clock=lambda: now - timedelta(seconds=2),
+            )
+        finally:
+            broker.close()
+        path = private_input(directory, CALENDAR_FILE, calendar)
+        collection = projection["collection"]
+        collection["held_market_calendar"] = {
+            "sha256": sha256(path.read_bytes()).hexdigest(),
+            "source_revision": revision,
+            "source_release": RELEASE,
+        }
+        calendars = verified_calendars(calendar, report_day, revision, RELEASE, now)
+        collection["target_evidence"].update(calendars)
+        collection["targets"].update(
+            {market: max(proof["sessions"]) for market, proof in calendars.items()}
+        )
+    private_input(directory, "reader-projection.json", projection)
+    private_input(directory, "selection-draft.json", info)
+    records = []
+    for number, fields in enumerate(observations):
+        image = directory / f"held-exit-{number}.png"
+        image.write_bytes(b"offline official surface fixture")
+        image.chmod(0o600)
+        row = {
+            "market": "CRYPTO",
+            "instrument_type": "spot",
+            "data_date": data_day,
+            "observed_at": (now - timedelta(seconds=1)).isoformat(),
+            "updated_at": now.replace(hour=0, minute=0, second=0).isoformat(),
+            "surface": "official-detail",
+            "labels": [],
+            "frame": {
+                "path": image.name,
+                "sha256": sha256(image.read_bytes()).hexdigest(),
+            },
+        } | fields
+        record = private_input(directory, f"held-exit-{number}.json", row)
+        records.append(
+            {"path": record.name, "sha256": sha256(record.read_bytes()).hexdigest()}
+        )
+    private_input(
+        directory,
+        OBSERVATIONS,
+        info
+        | {
+            "schema": OBSERVATION_SCHEMA,
+            "source_release": RELEASE,
+            "records": records,
+        },
+    )
+
+    def empty_bridge(_directory, _report, selection):
+        return {
+            **{key: selection[key] for key in BRIDGE_SCOPE},
+            "schema": BRIDGE_SCHEMA,
+            "private_version": "f" * 64,
+            "observations": [],
+        }
+
+    prepare_report_evidence(
+        root, report_day, revision, RELEASE, observation_builder=empty_bridge
+    )
+    selection = json.loads((directory / "selection-evidence.json").read_bytes())
+    return projection, selection, info, directory
+
+
+def test_crypto_origin_discovery_and_observations_for_long_and_short(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    opened = open_crypto(tmp_path, monkeypatch, capsys)
+    root, instruments, orders, positions = (
+        opened.root,
+        opened.instruments,
+        opened.orders,
+        opened.positions,
+    )
+    now = NOW + timedelta(minutes=3)
+    btc = {
+        "code": "CC.BTCUSDT",
+        "instrument_id": instruments["BTC-USD"],
+        "temperature": "热",
+    }
+    eth = {
+        "code": "CC.ETHUSDT",
+        "instrument_id": instruments["ETH"],
+        "market": "CC",
+        "temperature": "寒",
+    }
+    frozen = prepare_exits(root, now, "v03", [btc, eth])
+    origins = {row["code"]: row for row in retained_exits(*frozen)}
+    assert set(origins) == {"CC.BTCUSDT", "CC.ETHUSDT"}
+    for symbol, direction, quantity, step in (
+        ("BTCUSDT", "long", "0.0019", "0.0001"),
+        ("ETHUSDT", "short", "0.066", "0.001"),
+    ):
+        code = f"CC.{symbol}"
+        row = origins[code]
+        assert row == next(
+            r for r in frozen[1]["held_exits"]["rows"] if r["code"] == code
+        )
+        assert (row["product"], row["direction"], row["quantity"], row["state"]) == (
+            "crypto",
+            direction,
+            quantity,
+            "clear",
+        )
+        origin = row["origin"]
+        assert (origin["product"], origin["direction"], origin["contract_type"]) == (
+            "crypto",
+            direction,
+            "PERPETUAL",
+        )
+        assert (origin["currency"], origin["leverage"], origin["step_size"]) == (
+            "USDT",
+            1,
+            step,
+        )
+        assert origin["attempt"] == orders[symbol]
+        assert set(origin["open_fills"]) == {orders[symbol]}
+        assert origin["average_entry"] == positions[code]["average_entry"]
+        assert row["proof"]["data_date"] == (now.date() - timedelta(days=1)).isoformat()
+
+    midnight = now.replace(hour=0, minute=0, second=0)
+    invalid = (
+        ([btc | {"data_date": (now.date() - timedelta(days=2)).isoformat()}], True),
+        ([btc | {"observed_at": (now + timedelta(seconds=1)).isoformat()}], True),
+        ([btc | {"updated_at": (midnight - timedelta(seconds=1)).isoformat()}], True),
+        ([btc | {"updated_at": None}], True),
+        ([btc | {"instrument_type": "stock"}], True),
+        ([btc | {"observed_at": (NOW - timedelta(seconds=1)).isoformat()}], True),
+        ([btc, btc | {"temperature": "温"}], True),
+        ([btc | {"frame": {"path": "held-exit-0.png", "sha256": "0" * 64}}], True),
+        ([btc], False),
+    )
+    for index, (records, continuous) in enumerate(invalid, start=4):
+        frozen = prepare_exits(
+            root, now, f"v{index:02}", records, continuous=continuous
+        )
+        for rows in (frozen[1]["held_exits"]["rows"], retained_exits(*frozen)):
+            row = next(row for row in rows if row["code"] == btc["code"])
+            assert row["state"] == "pending"
+            assert "proof" not in row
+            if not continuous:
+                assert row["reason"] == "exit_market_calendar_unverified"
+
+
+def publish_fixture(home, evidence):
+    _, _, info, directory = evidence
+    date, revision = info["report_date"], info["revision"]
+    reader = directory.parents[2] / f"{date}.html"
+    body = (
+        '<html><title>Offline reader</title><section id="simulation">'
+        "<h2>模拟盘持仓情况</h2><p>未接入</p></section></html>"
+    ).encode()
+    reader.write_bytes(body)
+    reader.chmod(0o600)
+    archive = directory / "reader-original.html"
+    archive.write_bytes(body)
+    archive.chmod(0o600)
+    private_input(directory, "fees.json", {})
+    info = info | {
+        "status": "reader_verified",
+        "report_sha256": sha256(body).hexdigest(),
+        "checks": dict.fromkeys(
+            ("template", "privacy", "allowlist", "evidence_consistency"), True
+        ),
+        **{
+            f"{key}_sha256": sha256((directory / name).read_bytes()).hexdigest()
+            for key, name in (
+                ("projection", "reader-projection.json"),
+                ("selection", "selection-evidence.json"),
+                ("fees", "fees.json"),
+            )
+        },
+    }
+    private_input(directory, "report-verification.json", info)
+    private_input(
+        directory.parent,
+        "latest-revision.json",
+        {"report_date": date, "revision": revision},
+    )
+    basename = (
+        f"{date}.html" if revision == "v01" else f"{date}-v{int(revision[1:])}.html"
+    )
+    private_input(
+        home / ".config/trend-animals/daily-state",
+        f"{date}.upload.json",
+        {
+            "day": date,
+            "launch": NATIVE_LAUNCH,
+            "revision": revision,
+            "uploaded": True,
+            "basename": basename,
+            "sha256": info["report_sha256"],
+            "path": str(
+                home
+                / "Library/Mobile Documents/com~apple~CloudDocs/trend_v3"
+                / basename
+            ),
+        },
+    )
+    return info
+
+
+def fill_reduction(http, *, order_id, remaining):
+    account = http.responses["GET", "/fapi/v2/account"]
+    risk_at = http.responses["GET", "/fapi/v2/positionRisk"]
+    prior_lookup = http.responses["GET", "/fapi/v1/order"]
+    receipts = {}
+
+    def submit(params):
+        symbol, quantity, token = (
+            params[key] for key in ("symbol", "quantity", "newClientOrderId")
+        )
+        [risk] = risk_at({"symbol": symbol})
+        average = risk["entryPrice"]
+        receipt = order_receipt(
+            symbol=symbol,
+            side=params["side"],
+            reduceOnly=True,
+            orderId=order_id,
+            clientOrderId=token,
+            origQty=quantity,
+            executedQty=quantity,
+            cumQuote=str(Decimal(average) * Decimal(quantity)),
+            avgPrice=average,
+        )
+        receipts[token] = receipt
+        risk["positionAmt"] = remaining
+        for position in account["positions"]:
+            if position["symbol"] == symbol:
+                position["positionAmt"] = remaining
+        return receipt
+
+    def lookup(params):
+        token = params["origClientOrderId"]
+        return receipts[token] if token in receipts else prior_lookup(params)
+
+    http.responses["POST", "/fapi/v1/order"] = submit
+    http.responses["GET", "/fapi/v1/order"] = lookup
+
+
+def test_long_one_third_take_profit_executes_reduce_only_and_keeps_round_open(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    opened = open_crypto(tmp_path, monkeypatch, capsys, eth=False)
+    code = "CC.BTCUSDT"
+    opened.http.calls.clear()
+    opened.http.responses["GET", "/fapi/v1/ticker/price"] = {
+        "symbol": "BTCUSDT",
+        "price": "80000",
+    }
+    opened.http.responses["GET", "/fapi/v1/premiumIndex"] = {
+        "symbol": "BTCUSDT",
+        "markPrice": "80000",
+    }
+    opened.clock.at = NOW + timedelta(minutes=3)
+    frozen = prepare_exits(
+        opened.root,
+        opened.clock.at,
+        "v03",
+        [
+            {
+                "code": code,
+                "instrument_id": opened.instruments["BTC-USD"],
+                "labels": ["开香槟"],
+                "temperature": "热",
+            }
+        ],
+    )
+    info = publish_fixture(tmp_path, frozen)
+    assert (
+        paper_cli.main(
+            [
+                "--session",
+                NATIVE_SESSION,
+                "--report-date",
+                info["report_date"],
+                "plan",
+            ]
+        )
+        == 0
+    )
+    plan = json.loads(capsys.readouterr().out)
+    [line] = plan["lines"]
+    assert (
+        line["action"],
+        line["exit_kind"],
+        line["quantity"],
+        line["position_quantity"],
+    ) == (
+        "exit-long",
+        "trim-third",
+        "0.0006",
+        "0.0019",
+    )
+    assert Decimal(line["notional"]) == Decimal("48") < Decimal("50")
+    assert (
+        "开香槟 止盈1/3（平多） | 数量 0.0006 | 在仓 0.0019 | "
+        "市价 reduceOnly 7×24 窗口 "
+        f"{line['opens_at']} 至 {line['closes_at']} Asia/Taipei"
+    ) in plan["delivery"]
+    assert "平多仅在已核实的正常交易时段提交" not in plan["delivery"]
+    fill_reduction(opened.http, order_id=62103, remaining="0.0013")
+    show_plan(tmp_path, plan, opened.clock.at + timedelta(seconds=1))
+    opened.clock.at += timedelta(seconds=2)
+    tab_record(tmp_path, "user", "确认全部", opened.clock.at)
+    assert tab_command("cycle", plan["id"]) == 0
+    [(path, order)] = binance_writes(opened.http)
+    assert (path, order["side"], order["reduceOnly"], order["quantity"]) == (
+        "/fapi/v1/order",
+        "SELL",
+        "true",
+        "0.0006",
+    )
+    token = order["newClientOrderId"]
+    assert re.fullmatch(r"TV3[0-9a-f]{25}", token)
+    position = position_bodies(opened.database)[code]
+    assert (
+        position["quantity"],
+        position["average_entry"],
+        position["attribution_verified"],
+    ) == (
+        "0.0013",
+        opened.positions[code]["average_entry"],
+        True,
+    )
+    assert position["take_profit_triggered"] is True
+    assert position["take_profit_attempts"] == [token]
+    assert position["flat_attempts"] == {}
+    html = verified_display(opened.root, info).decode()
+    assert "0.0013 BTC" in html
+    assert "已止盈 1/3" in html
+    assert "已平仓" not in html
+
+
+def test_short_one_third_take_profit_and_risk_reservation_isolation(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    opened = open_crypto(tmp_path, monkeypatch, capsys, btc=False)
+    code = "CC.ETHUSDT"
+    opened.http.calls.clear()
+    opened.clock.at = NOW + timedelta(minutes=3)
+    evidence = prepare_exits(
+        opened.root,
+        opened.clock.at,
+        "v03",
+        [
+            {
+                "code": code,
+                "instrument_id": opened.instruments["ETH"],
+                "labels": ["上天台"],
+                "temperature": "寒",
+            }
+        ],
+    )
+    info = publish_fixture(tmp_path, evidence)
+    assert (
+        paper_cli.main(
+            ["--session", NATIVE_SESSION, "--report-date", info["report_date"], "plan"]
+        )
+        == 0
+    )
+    plan = json.loads(capsys.readouterr().out)
+    assert "上天台 止盈1/3（平空） | 数量 0.022 | 在仓 0.066" in plan["delivery"]
+    assert "平多仅在已核实的正常交易时段提交" not in plan["delivery"]
+    show_plan(tmp_path, plan, opened.clock.at + timedelta(seconds=1))
+    opened.clock.at += timedelta(seconds=2)
+    tab_record(tmp_path, "user", "确认全部", opened.clock.at)
+    fill_reduction(opened.http, order_id=62104, remaining="-0.044")
+    fill = opened.http.responses["POST", "/fapi/v1/order"]
+    lookup = opened.http.responses["GET", "/fapi/v1/order"]
+    order_params = []
+
+    def acknowledge(params):
+        order_params.append(params)
+        return order_receipt(
+            symbol="ETHUSDT",
+            side="BUY",
+            orderId=62104,
+            reduceOnly=True,
+            status="NEW",
+            clientOrderId=params["newClientOrderId"],
+            origQty="0.022",
+            executedQty="0",
+            avgPrice="0",
+            cumQuote="0",
+        )
+
+    opened.http.responses["POST", "/fapi/v1/order"] = acknowledge
+    assert tab_command("approve", plan["id"]) == 0
+    [params] = order_params
+    token = params["newClientOrderId"]
+    cfg = paper_cli.settings(tmp_path)
+    broker = paper_cli.build_broker(tmp_path, cfg)
+    try:
+        portfolio = Portfolio(broker.snapshot())
+    finally:
+        broker.close()
+    cash, exposure = portfolio.cash.copy(), dict(portfolio.gross)
+    with transaction(opened.database) as store:
+        assert (
+            store.execute(
+                "SELECT state FROM attempts WHERE token=?", (token,)
+            ).fetchone()[0]
+            == "active"
+        )
+        existing_reservations(store, portfolio, opened.clock.at)
+    assert portfolio.cash == cash
+    assert portfolio.gross == exposure
+    assert any(
+        qty == Decimal("0.022") and kind == "orders"
+        for _, qty, kind in portfolio.footprints[code]
+    )
+
+    settled = fill(params)
+    opened.http.responses["GET", "/fapi/v1/order"] = lambda args: (
+        settled if args["origClientOrderId"] == token else lookup(args)
+    )
+    opened.clock.at += timedelta(seconds=1)
+    assert tab_command("cycle", plan["id"]) == 0
+    [(path, order)] = binance_writes(opened.http)
+    assert (path, order["side"], order["reduceOnly"], order["quantity"]) == (
+        "/fapi/v1/order",
+        "BUY",
+        "true",
+        "0.022",
+    )
+    position = position_bodies(opened.database)[code]
+    assert (
+        position["quantity"],
+        position["attribution_verified"],
+        position["take_profit_triggered"],
+    ) == (
+        "-0.044",
+        True,
+        True,
+    )
+    assert "−0.044 ETH" in verified_display(opened.root, info).decode()
+
+
+def next_day_tab(home, opened, monkeypatch):
+    date = opened.clock.at.date().isoformat()
+    state = home / ".config/trend-animals/daily-state"
+    previous_day = NOW.date().isoformat()
+    previous = json.loads((state / f"{previous_day}.launch.json").read_bytes())
+    session = "00000000-0000-0000-0000-000000000002"
+    prompt = (
+        f"Initialize the scheduled daily session for {date} (Asia/Taipei). "
+        f"Original immutable host launch ID: {NATIVE_LAUNCH}."
+    )
+    argv = [*previous["argv"][:-1], prompt]
+    launch = previous | {
+        "day": date,
+        "name": f"trend507-{date}",
+        "session": session,
+        "argv": argv,
+        "created_ms": int(opened.clock.at.timestamp() * 1000),
+    }
+    private_input(state, f"{date}.launch.json", launch)
+    transcript = home / ".codex/sessions" / f"rollout-{session}.jsonl"
+    lines = [
+        {"type": "session_meta", "payload": {"id": session, "cwd": str(opened.root)}},
+        {
+            "type": "response_item",
+            "payload": {"role": "user", "content": [{"text": prompt}]},
+        },
+    ]
+    transcript.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    transcript.chmod(0o600)
+    live = {
+        "state": "live",
+        "cwd": launch["root"],
+        "created_ms": launch["created_ms"],
+        "argv": argv,
+        "labels": {"herdr.tab": launch["tab"], "herdr.space": launch["space"]},
+        "status": {"app": "codex"},
+        "foreground": {"name": "codex", "pid": os.getpid(), "cwd": launch["root"]},
+    }
+    monkeypatch.setattr(paper_authority, "native_terminal", lambda *_: live)
+    return session
+
+
+def plan_exit_edition(
+    home, opened, capsys, revision, observations, *, session=NATIVE_SESSION
+):
+    evidence = prepare_exits(opened.root, opened.clock.at, revision, observations)
+    info = publish_fixture(home, evidence)
+    cli = ["--session", session, "--report-date", info["report_date"]]
+    assert paper_cli.main([*cli, "plan"]) == 0
+    return json.loads(capsys.readouterr().out), info, cli
+
+
+def approve_exit_edition(home, opened, capsys, plan, cli, *, order_id, remaining):
+    fill_reduction(opened.http, order_id=order_id, remaining=remaining)
+    transcript = home / ".codex/sessions" / f"rollout-{cli[1]}.jsonl"
+    with transcript.open("a", encoding="utf-8") as stream:
+        for role, body, delay in (
+            ("assistant", plan["delivery"], 1),
+            ("user", "确认全部", 2),
+        ):
+            stream.write(
+                json.dumps(
+                    {
+                        "type": "response_item",
+                        "timestamp": (
+                            opened.clock.at + timedelta(seconds=delay)
+                        ).isoformat(),
+                        "payload": {
+                            "type": "message",
+                            "role": role,
+                            **(
+                                {"phase": "final_answer"} if role == "assistant" else {}
+                            ),
+                            "content": [
+                                {
+                                    "type": "output_text"
+                                    if role == "assistant"
+                                    else "input_text",
+                                    "text": body,
+                                }
+                            ],
+                        },
+                    }
+                )
+                + "\n"
+            )
+    opened.clock.at += timedelta(seconds=2)
+    opened.http.calls.clear()
+    assert paper_cli.main([*cli, "cycle", plan["id"]]) == 0
+    capsys.readouterr()
+    [(path, order)] = binance_writes(opened.http)
+    assert path == "/fapi/v1/order" and order["reduceOnly"] == "true"
+    return order
+
+
+def test_sequential_trim_then_same_day_dedup_then_next_day_trim_and_full_close_to_zero(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    for index, short_trigger in enumerate((None, "反抽警报", "左侧结束", "平", "温")):
+        home = tmp_path / str(index)
+        home.mkdir()
+        short = short_trigger is not None
+        opened = open_crypto(home, monkeypatch, capsys, btc=not short, eth=short)
+        symbol = "ETHUSDT" if short else "BTCUSDT"
+        code = f"CC.{symbol}"
+        observation = {
+            "code": code,
+            "instrument_id": opened.instruments["ETH" if short else "BTC-USD"],
+            "temperature": "寒" if short else "热",
+            "labels": ["上天台" if short else "开香槟"],
+        }
+        opened.clock.at = NOW + timedelta(minutes=3)
+        trim, _, cli = plan_exit_edition(home, opened, capsys, "v03", [observation])
+        first = approve_exit_edition(
+            home,
+            opened,
+            capsys,
+            trim,
+            cli,
+            order_id=62105,
+            remaining="-0.044" if short else "0.0013",
+        )
+        trim_tokens = {first["newClientOrderId"]: "0.022" if short else "0.0006"}
+        if not short:
+            opened.clock.at += timedelta(minutes=1)
+            duplicate, _, _ = plan_exit_edition(
+                home, opened, capsys, "v04", [observation]
+            )
+            assert duplicate["lines"] == [] and duplicate["held_exits"] == []
+            assert len(binance_writes(opened.http)) == 1
+
+        opened.clock.at = NOW + timedelta(days=1, minutes=3)
+        session = next_day_tab(home, opened, monkeypatch)
+        if not short:
+            trim, _, cli = plan_exit_edition(
+                home, opened, capsys, "v01", [observation], session=session
+            )
+            second = approve_exit_edition(
+                home, opened, capsys, trim, cli, order_id=62106, remaining="0.0009"
+            )
+            assert second["quantity"] == "0.0004"
+            trim_tokens[second["newClientOrderId"]] = "0.0004"
+            opened.clock.at += timedelta(minutes=1)
+
+        full = observation | {"labels": [short_trigger or "危险信号"]}
+        if short_trigger in {"平", "温"}:
+            full.update(labels=[], temperature=short_trigger)
+        closing, info, cli = plan_exit_edition(
+            home, opened, capsys, "v02", [full], session=session
+        )
+        [line] = closing["lines"]
+        assert line["exit_kind"] == "full-close"
+        assert (
+            line["quantity"]
+            == line["position_quantity"]
+            == ("0.044" if short else "0.0009")
+        )
+        final = approve_exit_edition(
+            home, opened, capsys, closing, cli, order_id=62107,
+            remaining="0" if short else "0.0009",
+        )
+        assert final["side"] == ("BUY" if short else "SELL")
+        assert final["quantity"] == ("0.044" if short else "0.0009")
+        close_token = final["newClientOrderId"]
+        if not short:
+            assert paper_cli.main([*cli, "status"]) == 0
+            [row] = json.loads(capsys.readouterr().out)["held_exits"]
+            assert row["state"] == "filled" and "closed_at" not in row
+            assert "已平仓" not in verified_display(opened.root, info).decode()
+            [risk] = opened.http.responses["GET", "/fapi/v2/positionRisk"](
+                {"symbol": symbol}
+            )
+            risk["positionAmt"] = "0"
+            opened.http.responses["GET", "/fapi/v2/account"]["positions"].clear()
+            opened.clock.at += timedelta(seconds=1)
+            assert paper_cli.main([*cli, "reconcile", closing["id"]]) == 0
+            capsys.readouterr()
+        position = position_bodies(opened.database)[code]
+        assert (position["quantity"], position["attribution_verified"]) == ("0", True)
+        assert position["flat_attempts"] == trim_tokens | {
+            opened.orders[symbol]: "0.066" if short else "0.0019",
+            close_token: final["quantity"],
+        }
+        assert "take_profit_triggered" not in position
+        assert paper_cli.main([*cli, "status"]) == 0
+        status = json.loads(capsys.readouterr().out)
+        assert status["holdings"]["verified_flat"] is True
+        assert status["holdings"]["positions"] == []
+        html = verified_display(opened.root, info).decode()
+        assert "已平仓" in html
+        assert (f"买入 {final['quantity']} ETH" if short else "卖出 0.0009 BTC") in html
+        opening = frozen_report(opened.root, NOW.date().isoformat(), "v02", RELEASE)
+        with read_execution(opened.database) as (store, schema):
+            exits = held_exit_attempts(
+                store, schema, opened.root, opening, {*trim_tokens, close_token}
+            )
+        assert set(exits) == {*trim_tokens, close_token}
+        assert all(exits[token][4] is None for token in trim_tokens)
+        assert exits[close_token][4] == opened.clock.at
+
+
+def test_exit_precedence_temperature_boundaries_and_non_triggering_pullbacks(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    opened = open_crypto(tmp_path, monkeypatch, capsys)
+    opened.http.calls.clear()
+    now = NOW + timedelta(minutes=3)
+    cases = (
+        (
+            "BTC-USD",
+            "CC.BTCUSDT",
+            "long",
+            (
+                (("开香槟", "危险信号"), "热", ["危险信号"]),
+                (("开香槟",), "平", ["当期温度为平"]),
+                ((), "平", ["当期温度为平"]),
+                ((), "凉", ["当期温度离开右侧"]),
+                ((), "寒", ["当期温度离开右侧"]),
+                ((), "冻", ["当期温度离开右侧"]),
+                ((), "温", []),
+                ((), "热", []),
+                ((), "沸", []),
+                (("反抽警报", "上天台"), "温", []),
+            ),
+        ),
+        (
+            "ETH",
+            "CC.ETHUSDT",
+            "short",
+            (
+                (("上天台", "反抽警报"), "寒", ["反抽警报"]),
+                (("上天台",), "平", ["当期温度为平"]),
+                ((), "平", ["当期温度为平"]),
+                ((), "温", ["当期温度离开左侧"]),
+                ((), "热", ["当期温度离开左侧"]),
+                ((), "沸", ["当期温度离开左侧"]),
+                ((), "凉", []),
+                ((), "寒", []),
+                ((), "冻", []),
+                (("危险信号", "开香槟"), "凉", []),
+            ),
+        ),
+    )
+    revision = 3
+    for symbol, code, direction, matrix in cases:
+        for labels, temperature, expected in matrix:
+            evidence = prepare_exits(
+                opened.root,
+                now,
+                f"v{revision:02}",
+                [
+                    {
+                        "code": code,
+                        "instrument_id": opened.instruments[symbol],
+                        "labels": list(labels),
+                        "temperature": temperature,
+                    }
+                ],
+            )
+            revision += 1
+            row = next(row for row in retained_exits(*evidence) if row["code"] == code)
+            assert row["state"] == ("due" if expected else "clear"), (
+                labels,
+                temperature,
+            )
+            if expected:
+                assert row["action"] == f"exit-{direction}"
+                assert row["exit_kind"] == "full-close", (labels, temperature)
+                assert exit_reasons(row) == expected
+            else:
+                assert "action" not in row
+                assert "exit_kind" not in row
+    assert binance_writes(opened.http) == []
+
+
+def test_dust_guard_skips_one_third_trim_below_min_qty_without_closing_round(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    for short, symbol, raw, quantity, cost, trim, full, temp in (
+        (False, "BTCUSDT", "BTC-USD", "0.0002", "20.4", "开香槟", "危险信号", "热"),
+        (True, "ETHUSDT", "ETH", "0.002", "6", "上天台", "反抽警报", "寒"),
+    ):
+        home = tmp_path / symbol
+        home.mkdir()
+        opened = open_crypto(
+            home,
+            monkeypatch,
+            capsys,
+            btc=not short,
+            eth=short,
+            partial=(symbol, quantity, cost),
+        )
+        code = f"CC.{symbol}"
+        opened.clock.at = NOW + timedelta(minutes=3)
+        opened.http.calls.clear()
+        observation = {
+            "code": code,
+            "instrument_id": opened.instruments[raw],
+            "labels": [trim],
+            "temperature": temp,
+        }
+        skipped, info, _ = plan_exit_edition(home, opened, capsys, "v03", [observation])
+        assert skipped["lines"] == []
+        assert binance_writes(opened.http) == []
+        [row] = skipped["held_exits"]
+        assert (row["state"], row["reason"], row["position_quantity"]) == (
+            "skipped",
+            "exit_trim_below_minimum_size",
+            quantity,
+        )
+        assert {"code": code, "reason": "exit_trim_below_minimum_size"} in skipped[
+            "skipped"
+        ]
+        assert skipped["execution"] == "no_actionable_candidates"
+        assert f"{code} | 已跳过（碎单保护） | {trim}" in skipped["display"]
+        html = verified_display(opened.root, info).decode()
+        assert "已跳过（碎单保护）" in html
+        assert "已平仓" not in html
+        position = position_bodies(opened.database)[code]
+        assert position["quantity"] == ("-" if short else "") + quantity
+        assert position["flat_attempts"] == {}
+
+        opened.clock.at += timedelta(minutes=1)
+        closing, _, cli = plan_exit_edition(
+            home, opened, capsys, "v04", [observation | {"labels": [full]}]
+        )
+        order = approve_exit_edition(
+            home, opened, capsys, closing, cli, order_id=62108, remaining="0"
+        )
+        assert order["quantity"] == quantity
+        position = position_bodies(opened.database)[code]
+        assert (position["quantity"], position["attribution_verified"]) == ("0", True)
+
+
+def btc_exit_observation(opened, label="开香槟"):
+    return {
+        "code": "CC.BTCUSDT",
+        "instrument_id": opened.instruments["BTC-USD"],
+        "labels": [label],
+        "temperature": "热",
+    }
+
+
+def confirm_exit(home, opened, plan):
+    show_plan(home, plan, opened.clock.at + timedelta(seconds=1))
+    opened.clock.at += timedelta(seconds=2)
+    tab_record(home, "user", "确认全部", opened.clock.at)
+
+
+def restart_cycle(home, live, now, plan, result):
+    from test_paper_crypto_plan import offline_demo_transport
+
+    with result, pytest.MonkeyPatch.context() as monkeypatch:
+        http = demo_execution_http()
+        offline_demo_transport(monkeypatch, http)
+        code = run_daily_plan(
+            home, PlanningOpenD(), now, live, monkeypatch, command=("cycle", plan)
+        )
+        result.send((code, binance_writes(http)))
+
+
+def test_safety_guards_tab_only_policy_unknown_no_replay_inventory_mismatch_and_same_session_reentry(  # noqa: E501
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    for name, changes, expected in (
+        ("quantity", {"positionAmt": "0.0050"}, "exit_inventory_unverified"),
+        ("price", {"entryPrice": "103000"}, "exit_inventory_unverified"),
+        ("leverage", {"leverage": "2"}, "exit_inventory_unverified"),
+        ("order", {}, "exit_order_pending"),
+    ):
+        home = tmp_path / name
+        home.mkdir()
+        opened = open_crypto(home, monkeypatch, capsys, eth=False)
+        opened.clock.at = NOW + timedelta(minutes=3)
+        plan, _, cli = plan_exit_edition(
+            home, opened, capsys, "v03", [btc_exit_observation(opened)]
+        )
+        confirm_exit(home, opened, plan)
+        [risk] = opened.http.responses["GET", "/fapi/v2/positionRisk"](
+            {"symbol": "BTCUSDT"}
+        )
+        risk.update(changes)
+        if name == "order":
+            opened.http.responses["GET", "/fapi/v1/openOrders"] = lambda params: [
+                {"symbol": params["symbol"], "orderId": 9}
+            ]
+        opened.http.calls.clear()
+        assert paper_cli.main([*cli, "approve", plan["id"]]) == 0
+        [result] = tab_results(capsys)
+        assert (result["state"], result["reason"]) == ("skipped", expected)
+        assert binance_writes(opened.http) == []
+
+    for mode in ("unapproved", "withdrawn", "expired"):
+        home = tmp_path / mode
+        home.mkdir()
+        opened = open_crypto(home, monkeypatch, capsys, eth=False)
+        opened.clock.at = NOW + timedelta(minutes=3)
+        plan, _, cli = plan_exit_edition(
+            home, opened, capsys, "v03", [btc_exit_observation(opened, "危险信号")]
+        )
+        if mode != "unapproved":
+            confirm_exit(home, opened, plan)
+        if mode == "withdrawn":
+            opened.clock.at += timedelta(seconds=1)
+            tab_record(home, "user", plan["withdraw_all"], opened.clock.at)
+        if mode == "expired":
+            opened.clock.at = opened.clock.at.replace(
+                hour=0, minute=0, second=0
+            ) + timedelta(days=1)
+        opened.http.calls.clear()
+        result = paper_cli.main([*cli, "approve", plan["id"]])
+        assert result in (0, 2)
+        capsys.readouterr()
+        assert binance_writes(opened.http) == []
+
+    home = tmp_path / "unknown"
+    home.mkdir()
+    opened = open_crypto(home, monkeypatch, capsys, eth=False)
+    opened.clock.at = NOW + timedelta(minutes=3)
+    plan, _, cli = plan_exit_edition(
+        home, opened, capsys, "v03", [btc_exit_observation(opened)]
+    )
+    confirm_exit(home, opened, plan)
+    opened.http.calls.clear()
+    fill_reduction(opened.http, order_id=62109, remaining="0.0013")
+    settle = opened.http.responses["POST", "/fapi/v1/order"]
+
+    def timeout(_params):
+        raise TimeoutError("offline timeout after transmission")
+
+    opened.http.responses["POST", "/fapi/v1/order"] = timeout
+    assert paper_cli.main([*cli, "approve", plan["id"]]) == 0
+    [result] = tab_results(capsys)
+    assert result["state"] == "unknown"
+    [(_, order)] = binance_writes(opened.http)
+    assert paper_cli.main([*cli, "approve", plan["id"]]) == 2
+    capsys.readouterr()
+    assert binance_writes(opened.http) == [("/fapi/v1/order", order)]
+
+    opened.clock.at += timedelta(minutes=1)
+    blocked, _, _ = plan_exit_edition(
+        home, opened, capsys, "v04", [btc_exit_observation(opened, "危险信号")]
+    )
+    assert blocked["lines"] == []
+    assert [row["state"] for row in blocked["held_exits"]] == ["pending"]
+    context = get_context("spawn")
+    read, write = context.Pipe(duplex=False)
+    with read, write:
+        process = context.Process(
+            target=restart_cycle,
+            args=(home, opened.live, opened.clock.at, blocked["id"], write),
+        )
+        process.start()
+        write.close()
+        try:
+            assert read.poll(10), "restart cycle did not return within the watchdog"
+            assert read.recv() == (2, [])
+            process.join(10)
+            assert process.exitcode == 0
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join()
+            process.close()
+
+    lookup = opened.http.responses["GET", "/fapi/v1/order"]
+    opened.http.responses["GET", "/fapi/v1/order"] = lambda _params: order_receipt(
+        symbol="BTCUSDT",
+        side="SELL",
+        orderId=62109,
+        reduceOnly=True,
+        status="NEW",
+        clientOrderId=order["newClientOrderId"],
+        origQty="0.0006",
+        executedQty="0",
+        avgPrice="0",
+        cumQuote="0",
+    )
+    assert paper_cli.main([*cli, "reconcile", plan["id"]]) == 0
+    [result] = tab_results(capsys)
+    assert result["state"] == "active"
+    opened.clock.at += timedelta(minutes=1)
+    blocked, _, _ = plan_exit_edition(
+        home, opened, capsys, "v05", [btc_exit_observation(opened)]
+    )
+    assert blocked["lines"] == []
+    assert [row["state"] for row in blocked["held_exits"]] == ["pending"]
+    opened.http.responses["GET", "/fapi/v1/order"] = lookup
+    settle(order)
+    assert paper_cli.main([*cli, "reconcile", plan["id"]]) == 0
+    [result] = tab_results(capsys)
+    assert (result["state"], result["filled"]) == ("filled", "0.0006")
+    assert binance_writes(opened.http) == [("/fapi/v1/order", order)]
+    with transaction(opened.database) as store:
+        assert placed_exit_codes(store, cli[-1]) == {"CC.BTCUSDT"}
+
+    home = tmp_path / "short-reentry"
+    home.mkdir()
+    opened = open_crypto(home, monkeypatch, capsys, btc=False)
+    opened.clock.at = NOW + timedelta(minutes=3)
+    plan, _, cli = plan_exit_edition(
+        home,
+        opened,
+        capsys,
+        "v03",
+        [
+            {
+                "code": "CC.ETHUSDT",
+                "instrument_id": opened.instruments["ETH"],
+                "labels": ["反抽警报"],
+                "temperature": "寒",
+            }
+        ],
+    )
+    approve_exit_edition(home, opened, capsys, plan, cli, order_id=62110, remaining="0")
+    with transaction(opened.database) as store:
+        assert placed_exit_codes(store, cli[-1]) == {"CC.ETHUSDT"}
+
+    home = tmp_path / "mixed"
+    home.mkdir()
+    sdk = FilledOpenD()
+    opened = open_crypto(home, monkeypatch, capsys, sdk=sdk)
+    opened.clock.at += timedelta(minutes=1)
+    sdk.snapshot_time = f"{opened.clock.at.date()} 09:30:00"
+    sdk.positions[0]["can_sell_qty"] = sdk.positions[0]["qty"]
+    use_calendar_response(sdk, monkeypatch)
+    observations = [
+        btc_exit_observation(opened),
+        {
+            "code": "CC.ETHUSDT",
+            "instrument_id": opened.instruments["ETH"],
+            "labels": ["反抽警报"],
+            "temperature": "寒",
+        },
+        {
+            "code": "US.ABC",
+            "market": "US",
+            "instrument_type": "stock",
+            "instrument_id": opened.instruments["ABC"],
+            "labels": ["危险信号"],
+        },
+    ]
+    evidence = prepare_exits(
+        opened.root, opened.clock.at, "v03", observations, calendar_sdk=sdk
+    )
+    frozen = {row["code"]: row for row in retained_exits(*evidence)}
+    assert scheduled_policy(frozen["CC.BTCUSDT"]) is None
+    assert scheduled_policy(frozen["CC.ETHUSDT"]) is None
+    assert scheduled_policy(frozen["US.ABC"]) is not None
+    info = publish_fixture(home, evidence)
+    opened.clock.at += timedelta(seconds=1)
+    cli = ["--session", NATIVE_SESSION, "--report-date", info["report_date"]]
+    assert paper_cli.main([*cli, "plan"]) == 0
+    mixed = json.loads(capsys.readouterr().out)
+    assert {line["code"] for line in mixed["lines"]} == {
+        "CC.BTCUSDT",
+        "CC.ETHUSDT",
+        "US.ABC",
+    }
+    state = home / ".config/trend-animals/daily-state"
+    upload_path = state / f"{cli[-1]}.upload.json"
+    upload = json.loads(upload_path.read_bytes())
+    private_input(
+        state,
+        upload_path.name,
+        upload
+        | {"source": "host Foundation", "timestamp": opened.clock.at.timestamp()},
+    )
+    handoff = paper_authority.handoff_identity(cli[-1], NATIVE_LAUNCH, info)
+    private_input(
+        state,
+        f"{cli[-1]}.paper-handoff.json",
+        handoff
+        | {
+            "session": NATIVE_SESSION,
+            "phase": "execution",
+            "status": "requested",
+        },
+    )
+    place_stock = sdk.place_order
+
+    def exit_stock(**params):
+        status, [receipt] = place_stock(**params)
+        assert params["trd_side"] == "SELL"
+        receipt["order_id"] = "paper-sell"
+        sdk.positions.clear()
+        return status, [receipt]
+
+    monkeypatch.setattr(sdk, "place_order", exit_stock)
+    opened.http.calls.clear()
+    assert (
+        paper_cli.main([*cli, "scheduled-danger", "--handoff", handoff["token"]]) == 0
+    )
+    [result] = tab_results(capsys)
+    assert (result["code"], result["state"]) == ("US.ABC", "filled")
+    assert binance_writes(opened.http) == []
+    assert [(order["code"], order["trd_side"]) for order in sdk.writes] == [
+        ("US.ABC", "BUY"),
+        ("US.ABC", "SELL"),
+    ]
+
+    scope = paper_authority.scheduled_scope(home, opened.root, cli[-1], NATIVE_SESSION)
+    broker = paper_cli.build_broker(home, paper_cli.settings(home))
+    try:
+        service = PaperEntry(opened.database, broker, scope)
+        items = {
+            line["item"] for line in mixed["lines"] if line["code"].startswith("CC.")
+        }
+        before = (list(sdk.calls), list(sdk.quote_calls))
+        assert service.reconcile(mixed["id"], now=opened.clock.at, items=items) == []
+        assert (sdk.calls, sdk.quote_calls) == before
+    finally:
+        broker.close()

@@ -50,7 +50,12 @@ from .paper_entry import (
     late_deadline,
 )
 from .paper_evidence import TAIPEI, instant, quantity_decimal
-from .paper_exit import danger_authorization, matches_frozen_exit, retained_exits
+from .paper_exit import (
+    EXIT_ACTIONS,
+    danger_authorization,
+    matches_frozen_exit,
+    retained_exits,
+)
 from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable, FutuPaperBroker
 from .paper_report import prepare_report_evidence, refresh_report
@@ -176,7 +181,11 @@ def public_plan(plan):
         "report_version": plan["report_version"],
         "lines": [
             {field: row[field] for field in public_fields}
-            | {field: row[field] for field in ("action", "sellable") if field in row}
+            | {
+                field: row[field]
+                for field in ("action", "sellable", "exit_kind", "position_quantity")
+                if field in row
+            }
             | (
                 {field: row[field] for field in perpetual_fields}
                 if row.get("contract_type") == "PERPETUAL" else {}
@@ -623,7 +632,7 @@ def run_daily_once(args):
             ):
                 return False
             exits = [
-                line for line in plan["lines"] if line.get("action") == "exit-long"
+                line for line in plan["lines"] if line.get("action") in EXIT_ACTIONS
             ]
             if not exits:
                 return True
@@ -821,7 +830,7 @@ def run_daily_once(args):
 def run_scheduled_danger(service, plan, verify_policy):
     eligible = [
         line for line in plan["lines"]
-        if line.get("action") == "exit-long" and verify_policy(plan, line) is not None
+        if line.get("action") in EXIT_ACTIONS and verify_policy(plan, line) is not None
     ]
     results = []
     pending = eligible
@@ -865,7 +874,7 @@ def public_results(plan_id, outcomes):
     for row in outcomes:
         result = PaperEntry.public_outcome(row) | {"item": row["item"]}
         if (
-            row.get("action") != "exit-long"
+            row.get("action") not in EXIT_ACTIONS
             and row["state"] in {"rejected", "cancelled"}
             and row.get("reconciled")
             and (remaining := quantity_decimal(row.get("remaining"))) is not None

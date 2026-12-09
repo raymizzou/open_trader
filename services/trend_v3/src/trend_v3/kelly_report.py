@@ -43,7 +43,7 @@ from .paper_evidence import (
     quantity_decimal,
     text,
 )
-from .paper_facts import retained_bridge
+from .paper_facts import crypto_query_code, retained_bridge
 
 HELD_EXIT_KELLY = "trend-v3-held-exit-kelly/v1"
 _DISCIPLINE_VERSION = re.compile(r"v[0-9]+(?:\.[0-9]+)*")
@@ -613,7 +613,14 @@ def _opening_label(report, line, evidence_root):
     (row,) = [row for row in matching if row["state"] == "qualified"]
     code = row["code"]
     market = BRIDGE_MARKETS.get(row["market"], row["market"])
-    if market in {"CN", "SH", "SZ"}:
+    perpetual = line["product"] == "crypto" and line.get("contract_type") == "PERPETUAL"
+    if perpetual:
+        _, base = crypto_query_code(code, row.get("currency"))
+        order_code = f"CC.{base}USDT"
+        currency_matches = (
+            line["currency"] == "USDT" and row.get("currency") in (None, "USD", "USDT")
+        )
+    elif market in {"CN", "SH", "SZ"}:
         exchange, symbol = a_share_symbol(market, code, explicit=True)
         order_code = f"{exchange}.{symbol}"
         code = f"{symbol}.{exchange}"
@@ -623,12 +630,14 @@ def _opening_label(report, line, evidence_root):
         )
     else:
         order_code = f"{'CC' if market == 'CRYPTO' else market}.{code}"
+    if not perpetual:
+        currency_matches = row["currency"] == line["currency"]
     if (
         line.get("observation_paths") != [row["projection_path"]]
         or row["section"] != "大类直属"
         or row["direction"] != line["direction"]
         or row["actual_day"] != line["signal_date"]
-        or row["currency"] != line["currency"]
+        or not currency_matches
         or market != BRIDGE_MARKETS.get(line["market"], line["market"])
         or product_for(row["instrument_type"], market) != line["product"]
         or order_code != line["code"]
@@ -888,7 +897,10 @@ def _gross_held_exits(root, as_of, *, execution=None):
         ):
             plan = strict_json(row["body"])
             for line in plan["lines"]:
-                if line["item"] == row["item"] and line.get("action") == "exit-long":
+                if (
+                    line["item"] == row["item"] and line.get("action") == "exit-long"
+                    and line.get("product") == "stock"
+                ):
                     candidates[line["origin"]["report"]].append(row["token"])
         for reference, tokens in candidates.items():
             try:

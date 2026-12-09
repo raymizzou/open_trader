@@ -248,10 +248,12 @@ def report_execution(db, schemas, report):
 def held_exit_attempts(db, schemas, root, opening, tokens):
     """Follow only independently authorized exits pointing back to this opening."""
     from .paper_exit import (
+        EXIT_ACTIONS,
         danger_authorization,
         discipline_for_release,
         matches_frozen_exit,
         retained_exits,
+        verified_crypto_flat_at,
     )
 
     results = {}
@@ -268,7 +270,10 @@ def held_exit_attempts(db, schemas, root, opening, tokens):
             continue
         plan = strict_json(row["body"])
         (line,) = [item for item in plan["lines"] if item["item"] == row["item"]]
-        if line.get("action") != "exit-long" or line["origin"]["report"] != opening.ref:
+        if (
+            line.get("action") not in EXIT_ACTIONS
+            or line["origin"]["report"] != opening.ref
+        ):
             continue
         date, revision = plan["date"], plan["report_version"]
         if (date, revision) not in checked:
@@ -334,7 +339,20 @@ def held_exit_attempts(db, schemas, root, opening, tokens):
         ):
             raise ValueError("exit report, rule or authorization does not match")
         flat_at = None
-        if has_position_history(schemas):
+        if (
+            has_position_history(schemas)
+            and line.get("product") == "crypto"
+            and line.get("exit_kind") == "full-close"
+            and attempt["state"] == "filled"
+        ):
+            flat_at = verified_crypto_flat_at(
+                db,
+                line,
+                row["token"],
+                quantity_decimal(attempt["filled"]),
+                earliest=earliest,
+            )
+        elif has_position_history(schemas) and line.get("product") != "crypto":
             values = []
             for position in db.execute(
                 "SELECT body FROM position_history WHERE identity=?",

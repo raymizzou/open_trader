@@ -1,9 +1,11 @@
-"""Freeze verified stock-long signals independently of opening candidates."""
+"""Freeze verified exit observations independently of opening candidates."""
 
 import os
 import re
 import stat
 from contextlib import nullcontext
+from datetime import datetime, time, timedelta
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 
@@ -13,14 +15,19 @@ from .paper_evidence import (
     SIGNALS,
     TAIPEI,
     bridge_projection,
+    continuous_target,
     day,
     decimal,
+    format_quantity,
     identity,
     instant,
     native_signal,
     observation_signal,
     paper_report_projection,
+    product_for,
     quantity_decimal,
+    quantity_value,
+    step_size_for,
     target,
 )
 from .paper_public import FLAT_REASON
@@ -31,8 +38,18 @@ SCHEMA = "trend-v3-held-exits/v1"
 CAPTURED_SCHEMA = "trend-v3-held-exits/v2"
 RECORDED_SCHEMA = "trend-v3-held-exits/v3"
 RECORDED_POLICY = "trend-v3-held-stock-recorded/v1"
+CRYPTO_RECORDED_POLICY = "trend-v3-held-crypto-recorded/v1"
+EXIT_ACTIONS = ("exit-long", "exit-short")
 RECORDED_FLAT_REASON = "当期个股温度为平"
 LABELS = ("右侧结束", "危险信号")
+CRYPTO_LONG_FULL_LABELS = LABELS
+CRYPTO_SHORT_FULL_LABELS = ("左侧结束", "反抽警报")
+CRYPTO_LABELS = ("右侧结束", "危险信号", "左侧结束", "反抽警报", "开香槟", "上天台")
+CRYPTO_LONG_TRIM_LABEL = "开香槟"
+CRYPTO_SHORT_TRIM_LABEL = "上天台"
+CRYPTO_LONG_EXIT_TEMPS = ("平", "凉", "寒", "冻")
+CRYPTO_SHORT_EXIT_TEMPS = ("平", "温", "热", "沸")
+TRIM_BELOW_MINIMUM = "exit_trim_below_minimum_size"
 SOURCE_NAME = re.compile(r"held-exit-[A-Za-z0-9][A-Za-z0-9._-]*\.json")
 FRAME_NAME = re.compile(r"held-exit-[A-Za-z0-9][A-Za-z0-9._-]*\.(?:png|jpg|jpeg)")
 
@@ -102,6 +119,7 @@ def _observations(
     *,
     capture_temperature=False,
 ):
+    from .paper_binance import canonical_crypto_code
     from .paper_facts import TEMPERATURES
 
     observed = {}
@@ -114,6 +132,7 @@ def _observations(
     window_start = frozen_window(directory, projection)
     target_evidence = collection.get("target_evidence", {})
     calendars = frozen_calendars(directory, projection, cutoff) if calendar_ref else {}
+    report_day = day(projection["date"])
     for path, digest in observation_refs(document).items():
         key = None
         try:
@@ -130,63 +149,94 @@ def _observations(
                 or not isinstance(market, str)
             ):
                 raise ValueError("held exit instrument identity is unverified")
-            key = (code, market, owner)
+            instrument_type = row["instrument_type"]
+            crypto_market = market in {"CRYPTO", "CC"}
+            crypto = (
+                crypto_market and isinstance(instrument_type, str)
+                and product_for(instrument_type, market) == "crypto"
+            )
+            key = (code, "CRYPTO" if crypto_market else market, owner)
             image, digest_image = frame_reference(row)
             if sha256(private_bytes(directory / image)).hexdigest() != digest_image:
                 raise ValueError("held exit frame digest mismatch")
             calendar_market = "CN" if market in {"SH", "SZ"} else market
-            expected = target(collection, calendar_market, day(projection["date"]))
+            expected = (
+                continuous_target(collection, "CRYPTO", report_day) if crypto
+                else target(collection, calendar_market, report_day)
+            )
             calendar = calendars.get(calendar_market)
             timestamp = instant(row["observed_at"])
             updated = instant(row.get("updated_at", row["observed_at"]))
             actual = day(row["data_date"])
             labels = row["labels"]
             if (
-                row["instrument_type"] != "stock"
+                (not crypto and (crypto_market or instrument_type != "stock"))
+                or (crypto and canonical_crypto_code(code) != code)
                 or row["surface"] not in {"official-detail", "official-market-row"}
                 or not isinstance(labels, list)
                 or not all(isinstance(tag, str) for tag in labels)
             ):
                 raise ValueError("held exit observation is unverified")
             temperature = row.get("temperature")
-            valid = (
-                actual is not None
-                and actual == expected
-                and timestamp is not None
-                and timestamp <= cutoff
-                and (
-                    window_start is None
-                    or (
-                        window_start <= timestamp
-                        and instant(row.get("updated_at")) is not None
+            if crypto:
+                updated = instant(row.get("updated_at"))
+                valid = (
+                    actual is not None
+                    and actual == expected
+                    and timestamp is not None
+                    and timestamp <= cutoff
+                    and updated is not None
+                    and updated <= timestamp
+                    and updated
+                    >= datetime.combine(actual + timedelta(days=1), time(), TAIPEI)
+                    and (
+                        timestamp.astimezone(TAIPEI).date() == report_day
+                        or (window_start is not None and window_start <= timestamp)
                     )
                 )
-                and updated is not None
-                and updated <= timestamp
-                and updated.astimezone(TAIPEI).date() >= actual
-                and timestamp.date() >= actual
-                and (
-                    timestamp.astimezone(TAIPEI).date() == day(projection["date"])
-                    or (
-                        window_start is not None
-                        and window_start <= timestamp
-                        and calendar is not None
+            else:
+                valid = (
+                    actual is not None
+                    and actual == expected
+                    and timestamp is not None
+                    and timestamp <= cutoff
+                    and (
+                        window_start is None
+                        or (
+                            window_start <= timestamp
+                            and instant(row.get("updated_at")) is not None
+                        )
+                    )
+                    and updated is not None
+                    and updated <= timestamp
+                    and updated.astimezone(TAIPEI).date() >= actual
+                    and timestamp.date() >= actual
+                    and (
+                        timestamp.astimezone(TAIPEI).date() == report_day
+                        or (
+                            window_start is not None
+                            and window_start <= timestamp
+                            and calendar is not None
+                        )
+                    )
+                    and (
+                        not calendar_ref
+                        or (
+                            calendar is not None
+                            and calendar == target_evidence.get(calendar_market)
+                            and instant(calendar["acquired_at"]) <= timestamp
+                        )
                     )
                 )
-                and (
-                    not calendar_ref
-                    or (
-                        calendar is not None
-                        and calendar == target_evidence.get(calendar_market)
-                        and instant(calendar["acquired_at"]) <= timestamp
-                    )
-                )
-            )
             observed.setdefault(key, []).append(
                 {
                     "data_date": actual.isoformat(),
                     "observed_at": timestamp.isoformat(),
-                    "labels": [tag for tag in LABELS if tag in labels],
+                    "labels": [
+                        tag
+                        for tag in (CRYPTO_LABELS if crypto else LABELS)
+                        if tag in labels
+                    ],
                     "source": path,
                     "sha256": digest,
                     "frame": image,
@@ -198,7 +248,7 @@ def _observations(
                     ),
                     **(
                         {"calendar_sha256": calendar_ref["sha256"]}
-                        if calendar_ref else {}
+                        if calendar_ref and not crypto else {}
                     ),
                 }
                 if valid
@@ -212,16 +262,70 @@ def _observations(
     return observed, complete, unverified
 
 
+def _crypto_opening(line, scope, direction):
+    return (
+        line["product"] == "crypto"
+        and line.get("contract_type") == "PERPETUAL"
+        and line.get("leverage") == 1
+        and decimal(line["multiplier"]) == 1
+        and line["direction"] == direction
+        and direction in {"long", "short"}
+        and line.get("action") not in EXIT_ACTIONS
+        and scope["category"] == "futures"
+        and scope["market"] == "CRYPTO"
+        and scope["currency"] == line["currency"] == "USDT"
+    )
+
+
+def _plan_report(root, evidence, plan):
+    from .kelly_paper_source import frozen_report
+
+    date, revision = plan["date"], plan["report_version"]
+    info = read_json(evidence / date / revision / "report-verification.json")
+    return frozen_report(root, date, revision, info["source"]["commit"])
+
+
+def _verified_trim(token, snapshot, report, row, opening_token, cutoff):
+    from .kelly_paper_source import authorized_attempt
+
+    attempt, line, scope, earliest = authorized_attempt(token, snapshot)
+    filled = quantity_decimal(attempt["filled"])
+    notional = decimal(attempt["filled_notional"])
+    settled = instant(attempt["reconciled"])
+    if (
+        line.get("action") != f"exit-{row['direction']}"
+        or line.get("exit_kind") != "trim-third"
+        or line["position_key"] != row["position"]
+        or line["origin"]["attempt"] != opening_token
+        or scope != line["origin"]["account_scope"]
+        or attempt["state"] not in {"filled", "cancelled"}
+        or settled is None or not earliest <= settled <= cutoff
+        or filled is None or filled <= 0 or notional is None or notional <= 0
+        or not any(
+            matches_frozen_exit(frozen, line)
+            for frozen in report.selection.get("held_exits", {}).get("rows", ())
+        )
+    ):
+        raise ValueError("prior trim attribution is unverified")
+    return {
+        "plan": attempt["plan"], "order": attempt["order_id"],
+        "quantity": quantity_value(filled), "notional": str(notional),
+        "signal_date": line["signal_date"], "exit_kind": line["exit_kind"],
+        "reconciled": settled.isoformat(),
+    }
+
+
 def stock_origins(root, cutoff, *, flat_candidates=()):
     """Recover only single attributed economic origins from official execution."""
     from .kelly_paper_source import (
         authorized_attempt,
-        frozen_report,
         has_position_history,
         read_execution,
         report_execution,
     )
     from .kelly_report import _open_positions, _opening_label, _position_attempts
+    from .paper_entry import _average_entry_matches
+    from .paper_risk import decimal_difference, decimal_sum
 
     evidence = root / "reports/_evidence"
     database = evidence / ".paper-entry/state.sqlite3"
@@ -235,48 +339,87 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
         for key, attempts in _position_attempts(db, positions, cutoff).items():
             position_at, position = positions[key]
             quantity = decimal(position["quantity"])
-            if position["product"] != "stock" or quantity is None or quantity <= 0:
+            crypto = position["product"] == "crypto"
+            if quantity is None or not quantity or (
+                not crypto and (position["product"] != "stock" or quantity < 0)
+            ):
                 continue
+            direction = "long" if quantity > 0 else "short"
             row = {
                 "position": key,
                 "code": position["code"],
                 "market": position["market"],
-                "quantity": str(quantity),
+                "quantity": format_quantity(quantity.copy_abs())
+                if crypto
+                else str(quantity),
                 "state": "pending",
+                **({"product": "crypto", "direction": direction} if crypto else {}),
             }
             results.append(row)
-            plans = {plan["id"]: plan for _, plan in attempts}
-            if len(plans) != 1:
+            if crypto and position.get("attribution_verified") is not True:
                 continue
-            (plan,) = plans.values()
             try:
-                date, revision = plan["date"], plan["report_version"]
-                info = read_json(
-                    evidence / date / revision / "report-verification.json"
-                )
-                release = info["source"]["commit"]
-                report = frozen_report(root, date, revision, release)
+                opening_attempts, trim_attempts = attempts, []
+                if crypto:
+                    opening_attempts = []
+                    for token, plan in attempts:
+                        attempt = db.execute(
+                            "SELECT item, state FROM attempts WHERE token=?",
+                            (token,),
+                        ).fetchone()
+                        if attempt["state"] in {"active", "unknown"}:
+                            raise ValueError("position has an unresolved attempt")
+                        (terms,) = [
+                            line
+                            for line in plan["lines"]
+                            if line["item"] == attempt["item"]
+                        ]
+                        group = (
+                            trim_attempts
+                            if terms.get("action") in EXIT_ACTIONS
+                            else opening_attempts
+                        )
+                        group.append((token, plan))
+                plans = {plan["id"]: plan for _, plan in opening_attempts}
+                if len(plans) != 1:
+                    continue
+                (plan,) = plans.values()
+                report = _plan_report(root, evidence, plan)
+                release = report.info["source"]["commit"]
                 snapshot = report_execution(db, schema, report)
                 verified = sorted(
-                    (authorized_attempt(token, snapshot) for token, _ in attempts),
+                    (
+                        authorized_attempt(token, snapshot)
+                        for token, _ in opening_attempts
+                    ),
                     key=lambda item: item[0]["number"],
                 )
                 opening, line, scope, _ = verified[0]
+                if crypto and (
+                    not _crypto_opening(line, scope, direction)
+                    or step_size_for(line) is None
+                ):
+                    continue
                 open_fills = {}
                 opening_times = []
                 total_cost = decimal(0)
                 for attempt, terms, account_scope, earliest in verified:
                     observed = instant(attempt["reconciled"])
                     notional = decimal(attempt["filled_notional"])
+                    filled = (
+                        quantity_decimal(attempt["filled"])
+                        if crypto
+                        else attempt["filled"]
+                    )
                     if (
                         terms != line
                         or account_scope != scope
-                        or line["direction"] != "long"
-                        or line.get("action") == "exit-long"
+                        or line["direction"] != direction
+                        or line.get("action") in EXIT_ACTIONS
                         or decimal(line["multiplier"]) != 1
                         or attempt["state"] not in {"filled", "cancelled"}
-                        or type(attempt["filled"]) is not int
-                        or attempt["filled"] <= 0
+                        or (not crypto and type(filled) is not int)
+                        or filled is None or filled <= 0
                         or observed is None
                         or not earliest <= observed <= position_at
                         or notional is None
@@ -285,14 +428,50 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                         raise ValueError("opening fill attribution is unverified")
                     open_fills[attempt["token"]] = {
                         "order": attempt["order_id"],
-                        "quantity": attempt["filled"],
+                        "quantity": quantity_value(filled) if crypto else filled,
                         "notional": str(notional),
                     }
                     opening_times.append(observed)
-                    total_cost += notional
-                if (
+                    total_cost = (
+                        decimal_sum((total_cost, notional))
+                        if crypto
+                        else total_cost + notional
+                    )
+                average = decimal(position["average_entry"])
+                prior_exits = {}
+                if crypto:
+                    for token, exit_plan in trim_attempts:
+                        prior_report = _plan_report(root, evidence, exit_plan)
+                        prior_snapshot = report_execution(db, schema, prior_report)
+                        prior_exits[token] = _verified_trim(
+                            token,
+                            prior_snapshot,
+                            prior_report,
+                            row,
+                            opening["token"],
+                            position_at,
+                        )
+                    open_total = decimal_sum(
+                        quantity_decimal(fill["quantity"])
+                        for fill in open_fills.values()
+                    )
+                    exit_total = decimal_sum(
+                        quantity_decimal(fill["quantity"])
+                        for fill in prior_exits.values()
+                    )
+                    remaining = decimal_difference(open_total, exit_total)
+                    if (
+                        remaining <= 0
+                        or remaining != quantity.copy_abs()
+                        or average is None
+                        or not _average_entry_matches(
+                            total_cost / open_total, average, line
+                        )
+                    ):
+                        continue
+                elif (
                     sum(fill["quantity"] for fill in open_fills.values()) != quantity
-                    or decimal(position["average_entry"]) != total_cost / quantity
+                    or average != total_cost / quantity
                 ):
                     continue
                 group, _, _ = _opening_label(report, line, evidence)
@@ -319,6 +498,32 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                     "opened_at": max(opening_times).isoformat(),
                     "lot": line["lot"],
                     "economic_instrument": line["economic_instrument"],
+                    **(
+                        {
+                            "product": "crypto",
+                            "direction": direction,
+                            "contract_type": "PERPETUAL",
+                            "leverage": 1,
+                            "step_size": format_quantity(step_size_for(line)),
+                        }
+                        if crypto
+                        else {}
+                    ),
+                    **(
+                        {
+                            "prior_exits": prior_exits,
+                            "take_profit_triggered": True,
+                            "last_activity_at": max(
+                                *opening_times,
+                                *(
+                                    instant(trim["reconciled"])
+                                    for trim in prior_exits.values()
+                                ),
+                            ).isoformat(),
+                        }
+                        if prior_exits
+                        else {}
+                    ),
                 },
             )
             instrument = (row["code"], row["market"], row["instrument_id"])
@@ -412,6 +617,7 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
     evidence = root / "reports/_evidence"
     try:
         origin = row["origin"]
+        crypto = row.get("product") == "crypto" or origin.get("product") == "crypto"
         date, revision, _ = origin["report"].split("/")
         discipline = origin["discipline"]
         report = frozen_report(root, date, revision, discipline["release"])
@@ -427,40 +633,100 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
         )
         with reader as (db, schema):
             snapshot = report_execution(db, schema, report)
+            if crypto:
+                for token, trim in origin.get("prior_exits", {}).items():
+                    (raw,) = db.execute(
+                        "SELECT body FROM plans WHERE id=?", (trim["plan"],)
+                    ).fetchone()
+                    prior_report = _plan_report(root, evidence, strict_json(raw))
+                    prior_snapshot = report_execution(db, schema, prior_report)
+                    if trim != _verified_trim(
+                        token,
+                        prior_snapshot,
+                        prior_report,
+                        row,
+                        origin["attempt"],
+                        cutoff,
+                    ):
+                        return False
         first, line, scope, _ = authorized_attempt(origin["attempt"], snapshot)
+        valid_opening = (
+            _crypto_opening(line, scope, origin["direction"])
+            and row["direction"] == origin["direction"]
+            and origin["product"] == "crypto"
+            and origin["contract_type"] == "PERPETUAL"
+            and origin["leverage"] == 1
+            and quantity_decimal(origin["step_size"]) == step_size_for(line)
+            if crypto else (
+                line["direction"] == "long"
+                and line["product"] == "stock"
+                and line.get("action") != "exit-long"
+                and scope["category"] == "securities"
+            )
+        )
         if (
             (first["plan"], first["order_id"]) != (origin["plan"], origin["order"])
             or (line["code"], line["market"], line["instrument_id"])
             != (row["code"], row["market"], row["instrument_id"])
-            or line["direction"] != "long"
-            or line["product"] != "stock"
-            or line.get("action") == "exit-long"
+            or not valid_opening
             or line["account"] != origin["account"]
             or scope != origin["account_scope"]
             or scope["identity"] != origin["account_identity"]
-            or scope["category"] != "securities"
         ):
             return False
         fills = origin["open_fills"]
         if origin["attempt"] not in fills:
             return False
+        opening_times = []
         for token, fill in fills.items():
             attempt, terms, account, earliest = authorized_attempt(token, snapshot)
             settled = instant(attempt["reconciled"])
+            observed = (attempt["filled"], fill["quantity"])
+            if crypto:
+                observed = tuple(quantity_decimal(value) for value in observed)
+                if observed[0] is None or observed[0] <= 0:
+                    return False
             if (
                 attempt["plan"] != origin["plan"]
                 or terms != line or account != scope
                 or attempt["state"] not in {"filled", "cancelled"}
                 or settled is None or not earliest <= settled <= cutoff
-                or (attempt["order_id"], attempt["filled"],
-                    decimal(attempt["filled_notional"]))
-                != (fill["order"], fill["quantity"], decimal(fill["notional"]))
+                or observed[0] != observed[1]
+                or (attempt["order_id"], decimal(attempt["filled_notional"]))
+                != (fill["order"], decimal(fill["notional"]))
+            ):
+                return False
+            opening_times.append(settled)
+        if crypto:
+            from .paper_risk import decimal_difference, decimal_sum
+
+            trims = origin.get("prior_exits", {})
+            if (
+                instant(origin["opened_at"]) != max(opening_times)
+                or bool(trims) != (origin.get("take_profit_triggered") is True)
+                or (
+                    trims
+                    and instant(origin.get("last_activity_at"))
+                    != max(
+                        *opening_times,
+                        *(instant(trim["reconciled"]) for trim in trims.values()),
+                    )
+                )
+                or quantity_decimal(row["quantity"])
+                != decimal_difference(
+                    decimal_sum(
+                        quantity_decimal(fill["quantity"]) for fill in fills.values()
+                    ),
+                    decimal_sum(
+                        quantity_decimal(trim["quantity"]) for trim in trims.values()
+                    ),
+                )
             ):
                 return False
         group, _, _ = _opening_label(report, line, evidence)
         return group == origin["group"] and (
             original_signal_consistent(report, line, evidence)
-            if recorded
+            if recorded or crypto
             else right_side_opening(report, line, group, evidence)
         )
     except (KeyError, IndexError, OSError, TypeError, ValueError):
@@ -469,6 +735,20 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
 
 def exit_reasons(row):
     labels = row["proof"]["labels"]
+    if row.get("product") == "crypto":
+        long = row["direction"] == "long"
+        if row.get("exit_kind") == "trim-third":
+            return [CRYPTO_LONG_TRIM_LABEL if long else CRYPTO_SHORT_TRIM_LABEL]
+        if row.get("exit_kind") == "full-close":
+            triggers = CRYPTO_LONG_FULL_LABELS if long else CRYPTO_SHORT_FULL_LABELS
+            reasons = [tag for tag in triggers if tag in labels]
+            if row.get("flat_exit"):
+                reasons.append(
+                    "当期温度为平" if row["proof"].get("temperature") == "平"
+                    else "当期温度离开右侧" if long else "当期温度离开左侧"
+                )
+            return reasons
+        return labels
     if row.get("flat_exit"):
         return [
             *labels,
@@ -477,7 +757,33 @@ def exit_reasons(row):
     return labels
 
 
+def _crypto_exit_state(row):
+    long = row["direction"] == "long"
+    proof = row["proof"]
+    action = f"exit-{row['direction']}"
+    full = CRYPTO_LONG_FULL_LABELS if long else CRYPTO_SHORT_FULL_LABELS
+    trim = CRYPTO_LONG_TRIM_LABEL if long else CRYPTO_SHORT_TRIM_LABEL
+    exit_temperatures = CRYPTO_LONG_EXIT_TEMPS if long else CRYPTO_SHORT_EXIT_TEMPS
+    temp_exit = proof.get("temperature") in exit_temperatures
+    if temp_exit or any(tag in proof["labels"] for tag in full):
+        return {
+            "state": "due", "action": action, "exit_kind": "full-close",
+            **({"flat_exit": True} if temp_exit else {}),
+        }
+    if trim in proof["labels"] and not any(
+        previous["signal_date"] == proof["data_date"]
+        for previous in row["origin"].get("prior_exits", {}).values()
+    ):
+        return {"state": "due", "action": action, "exit_kind": "trim-third"}
+    return {"state": "clear"}
+
+
 def scheduled_policy(row):
+    if (
+        row.get("product") == "crypto"
+        or row.get("recorded_policy") == CRYPTO_RECORDED_POLICY
+    ):
+        return None
     if row["market"] in {"CN", "SH", "SZ"} and not row["proof"].get("calendar_sha256"):
         return None
     if row.get("recorded_policy") == RECORDED_POLICY:
@@ -527,6 +833,8 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
     target_evidence = collection.get("target_evidence", {})
     calendars = frozen_calendars(directory, projection, cutoff) if calendar_ref else {}
     observations = {}
+    complete = False
+    unverified = set()
     references = []
     if path.exists():
         try:
@@ -538,7 +846,7 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
                 or instant(document.get("cutoff")) != cutoff
             ):
                 raise ValueError("held exit capture identity does not match")
-            observations, _, _ = _observations(
+            observations, complete, unverified = _observations(
                 directory, document, projection, cutoff, capture_temperature=True
             )
             references = document["records"]
@@ -548,9 +856,13 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
     if not rows and not path.exists():
         return None
     for row in rows:
+        crypto = row.get("product") == "crypto"
         market = "CN" if row["market"] in {"SH", "SZ"} else row["market"]
         calendar = calendars.get(market)
-        if (calendar_ref or (formal_capture and market == "CN")) and (
+        if crypto:
+            if continuous_target(collection, "CRYPTO", day(projection["date"])) is None:
+                row["reason"] = "exit_market_calendar_unverified"
+        elif (calendar_ref or (formal_capture and market == "CN")) and (
             not calendar or calendar != target_evidence.get(market)
         ):
             row["reason"] = "exit_market_calendar_unverified"
@@ -560,11 +872,19 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
         if (
             len(values) == 1
             and values[0] is not None
+            and (not crypto or (complete and key not in unverified))
             and "origin" in row
             and "reason" not in row
-            and instant(values[0]["observed_at"]) >= instant(row["origin"]["opened_at"])
+            and instant(values[0]["observed_at"]) >= instant(
+                row["origin"].get("last_activity_at", row["origin"]["opened_at"])
+            )
         ):
             row["proof"] = values[0]
+            if crypto:
+                row.update(
+                    recorded_policy=CRYPTO_RECORDED_POLICY, **_crypto_exit_state(row)
+                )
+                continue
             row["recorded_policy"] = RECORDED_POLICY
             if values[0].get("temperature") == "平":
                 row["flat_exit"] = True
@@ -596,18 +916,22 @@ def retained_exits(report, selection, info, directory, *, execution=None):
     rows = document["rows"]
     recorded = document["schema"] == RECORDED_SCHEMA
     captured = document["schema"] in (CAPTURED_SCHEMA, RECORDED_SCHEMA)
-    proofs = {
-        row["proof"]["source"]: row["proof"]["sha256"]
-        for row in rows
-        if row["state"] == "due"
-    }
-    references = (
-        document["records"] if captured
-        else [{"path": path, "sha256": digest} for path, digest in proofs.items()]
-    )
+    if captured:
+        references = document["records"]
+    else:
+        proofs = {
+            row["proof"]["source"]: row["proof"]["sha256"]
+            for row in rows
+            if row["state"] == "due"
+        }
+        references = [
+            {"path": path, "sha256": digest} for path, digest in proofs.items()
+        ]
     if not references:
         return [
-            row | {"state": "pending"} if recorded and row["state"] == "due" else row
+            row | {"state": "pending"}
+            if recorded and (row["state"] == "due" or row.get("product") == "crypto")
+            else row
             for row in rows
         ]
     cutoff = instant(info["cutoff"])
@@ -624,6 +948,39 @@ def retained_exits(report, selection, info, directory, *, execution=None):
     result = []
     for row in rows:
         key = (row["code"], row["market"], row.get("instrument_id"))
+        if row.get("product") == "crypto":
+            if row["state"] != "pending":
+                proof = row.get("proof")
+                if (
+                    not recorded
+                    or not complete
+                    or key in unverified
+                    or row.get("recorded_policy") != CRYPTO_RECORDED_POLICY
+                    or not isinstance(proof, dict)
+                    or observed.get(key) != [proof]
+                    or not retained_right_side(
+                        directory.parents[3],
+                        row,
+                        cutoff,
+                        recorded=True,
+                        execution=execution,
+                    )
+                    or instant(proof["observed_at"])
+                    < instant(
+                        row["origin"].get(
+                            "last_activity_at", row["origin"]["opened_at"]
+                        )
+                    )
+                ):
+                    row = row | {"state": "pending"}
+                else:
+                    expected = _crypto_exit_state(row)
+                    if any(row.get(field) != expected.get(field) for field in (
+                        "state", "action", "exit_kind", "flat_exit",
+                    )):
+                        row = row | {"state": "pending"}
+            result.append(row)
+            continue
         if row["state"] == "due" and observed.get(key) != [row["proof"]]:
             row = row | {"state": "pending"}
         elif recorded:
@@ -651,6 +1008,37 @@ def retained_exits(report, selection, info, directory, *, execution=None):
 
 
 def matches_frozen_exit(row, line):
+    if row.get("product") == "crypto":
+        from .paper_risk import is_step_multiple
+
+        position = quantity_decimal(row.get("quantity"))
+        step = step_size_for(line)
+        minimum = quantity_decimal(line.get("min_qty"))
+        if (
+            position is None
+            or position <= 0
+            or step is None
+            or minimum is None
+            or minimum <= 0
+            or not is_step_multiple(position, step)
+            or position
+            != quantity_decimal(line.get("position_quantity", line["quantity"]))
+            or line.get("product") != "crypto"
+            or line.get("contract_type") != "PERPETUAL"
+            or any(
+                row.get(field) != line.get(field)
+                for field in ("action", "exit_kind", "direction")
+            )
+        ):
+            return False
+        expected = _crypto_order_quantity(position, step, row["exit_kind"])
+        size_matches = (
+            expected >= minimum
+            and expected == quantity_decimal(line["quantity"])
+            and not trim_below_minimum(row["exit_kind"], position, expected, minimum)
+        )
+    else:
+        size_matches = decimal(row["quantity"]) == line["quantity"]
     return (
         row["state"] == "due"
         and row["origin"] == line["origin"]
@@ -658,7 +1046,7 @@ def matches_frozen_exit(row, line):
         and row["code"] == line["code"]
         and row["market"] == line["market"]
         and row["instrument_id"] == line["instrument_id"]
-        and decimal(row["quantity"]) == line["quantity"]
+        and size_matches
         and row.get("flat_exit") == line.get("flat_exit")
         and row["proof"]["data_date"] == line["signal_date"]
         and "、".join(exit_reasons(row)) == line["signal"]
@@ -708,8 +1096,16 @@ def public_exits(rows, *, include_position=False):
             "state": row["state"],
             **({"position": row["position"]} if include_position else {}),
             "labels": exit_reasons(row) if "proof" in row else [],
-            "quantity": row.get("quantity") if row["state"] == "due" else None,
+            "quantity": (
+                row.get("order_quantity") if row.get("product") == "crypto"
+                else row.get("quantity")
+            ) if row["state"] == "due" else None,
             **({"reason": row["reason"]} if "reason" in row else {}),
+            **({
+                "product": "crypto", "currency": "USDT", "direction": row["direction"],
+                "position_quantity": row.get("quantity"),
+                **{key: row[key] for key in ("action", "exit_kind") if key in row},
+            } if row.get("product") == "crypto" else {}),
         }
         for row in rows
         if row["state"] != "clear"
@@ -717,6 +1113,154 @@ def public_exits(rows, *, include_position=False):
 
 
 def exit_line(broker, row, report_day, now):
+    return plan_exit_line(broker, row, report_day, now)[0]
+
+
+def plan_exit_line(broker, row, report_day, now):
+    if row.get("product") == "crypto":
+        return _crypto_exit_line(broker, row, report_day, now)
+    return _stock_exit_line(broker, row, report_day, now), None
+
+
+def _crypto_order_quantity(position, step, kind):
+    from .paper_risk import decimal_product, step_count
+
+    if kind == "trim-third":
+        return decimal_product(Decimal(step_count(position, step) // 3), step)
+    return position
+
+
+def trim_below_minimum(kind, position, quantity, minimum):
+    from .paper_risk import decimal_difference
+
+    return kind == "trim-third" and (
+        quantity < minimum or decimal_difference(position, quantity) < minimum
+    )
+
+
+def _crypto_exit_line(broker, row, report_day, now):
+    from .paper_entry import fingerprint
+    from .paper_futu import BrokerUnavailable
+    from .paper_risk import decimal_product, is_step_multiple
+
+    try:
+        origin, code = row["origin"], row["code"]
+        action, direction, kind = row["action"], row["direction"], row["exit_kind"]
+        if (
+            (action, direction) not in (("exit-long", "long"), ("exit-short", "short"))
+            or kind not in {"trim-third", "full-close"}
+        ):
+            return None, None
+        opens = datetime.combine(day(report_day), time(), TAIPEI)
+        closes = opens + timedelta(days=1)
+        if now >= closes:
+            return None, None
+        account = broker.planning_account("CRYPTO", "crypto", "USDT", code, "1")
+        if (
+            account != origin["account"]
+            or broker.account_scope().get(account) != origin["account_scope"]
+        ):
+            return None, None
+        quote = broker.planning_quote(
+            "quote", code=code, market="CRYPTO", product="crypto"
+        )
+        if (
+            not isinstance(quote, dict)
+            or quote.get("contract_type") != "PERPETUAL"
+            or quote.get("status") != "TRADING"
+            or quote.get("currency") != "USDT"
+            or quote.get("quote_asset") != "USDT"
+            or quote.get("code") != code
+            or type(quote.get("leverage")) is not int
+            or quote["leverage"] != 1
+            or decimal(quote.get("multiplier")) != 1
+        ):
+            return None, None
+        price, mark = (
+            decimal(quote.get(key)) for key in ("reference_price", "mark_price")
+        )
+        step, minimum, maximum = (
+            quantity_decimal(quote.get(key))
+            for key in ("step_size", "min_qty", "max_qty")
+        )
+        min_notional = decimal(quote.get("min_notional"))
+        position = quantity_decimal(row["quantity"])
+        if (
+            price is None
+            or price <= 0
+            or mark is None
+            or mark <= 0
+            or step is None
+            or step <= 0
+            or step != quantity_decimal(origin["step_size"])
+            or minimum is None
+            or minimum <= 0
+            or maximum is None
+            or maximum < 0
+            or 0 < maximum < minimum
+            or min_notional is None
+            or min_notional < 0
+            or position is None
+            or position <= 0
+            or not is_step_multiple(position, step)
+        ):
+            return None, None
+        quantity = _crypto_order_quantity(position, step, kind)
+        if trim_below_minimum(kind, position, quantity, minimum):
+            return None, TRIM_BELOW_MINIMUM
+        if quantity < minimum or (maximum and quantity > maximum):
+            return None, None
+        signal_date = row["proof"]["data_date"]
+        item = [action, row["position"], origin["attempt"], report_day]
+        if kind == "trim-third":
+            item.insert(1, "trim")
+            item.append(signal_date)
+        line = {
+            "item": fingerprint(item)[:24],
+            "code": code,
+            "direction": direction,
+            "action": action,
+            "exit_kind": kind,
+            "instrument_id": row["instrument_id"],
+            "market": "CRYPTO",
+            "product": "crypto",
+            "contract_type": "PERPETUAL",
+            "leverage": 1,
+            "currency": "USDT",
+            "order_type": "MARKET",
+            "quantity": quantity_value(quantity),
+            "position_quantity": quantity_value(position),
+            "reference_price": str(price),
+            "mark_price": str(mark),
+            "notional": format(decimal_product(price, quantity), "f"),
+            "signal": "、".join(exit_reasons(row)),
+            "signal_date": signal_date,
+            "multiplier": "1",
+            "lot": quantity_value(step),
+            "step_size": format_quantity(step),
+            "min_qty": format_quantity(minimum),
+            "max_qty": format_quantity(maximum),
+            "min_notional": str(min_notional),
+            "account": account,
+            "account_identity": origin["account_identity"],
+            "economic_instrument": origin["economic_instrument"],
+            "opens_at": opens.isoformat(),
+            "closes_at": closes.isoformat(),
+            "session_date": report_day,
+            "timezone": "Asia/Taipei",
+            "origin": origin,
+            "position_key": row["position"],
+            **({"flat_exit": True} if row.get("flat_exit") else {}),
+        }
+        available, reason = broker.exit_inventory(line)
+        if reason is None and quantity_decimal(available) == position:
+            return line | {"sellable": quantity_value(available)}, None
+    except (BrokerUnavailable, KeyError, OSError, TypeError, ValueError):
+        return None, None
+    return None, None
+
+
+def _stock_exit_line(broker, row, report_day, now):
     from zoneinfo import ZoneInfo
 
     from .paper_entry import fingerprint
@@ -827,31 +1371,50 @@ def same_round_available(store, line, *, reservation=None):
     if not position:
         return False
     position = strict_json(position["body"])
+    expected = line["quantity"]
+    crypto = line.get("product") == "crypto"
+    if crypto:
+        expected = quantity_decimal(line["position_quantity"])
+        if expected is None or expected <= 0:
+            return False
+        if line["direction"] == "short":
+            expected = expected.copy_negate()
     if (
-        decimal(position["quantity"]) != line["quantity"]
+        decimal(position["quantity"]) != expected
         or not position.get("attribution_verified", True)
+        or (crypto and position.get("attribution_verified") is not True)
         or decimal(position["average_entry"]) != decimal(origin["average_entry"])
     ):
         return False
-    for token, fill in origin["open_fills"].items():
-        opening = store.execute(
+    fills = (
+        origin["open_fills"] | origin.get("prior_exits", {})
+        if crypto
+        else origin["open_fills"]
+    )
+    for token, fill in fills.items():
+        attempt = store.execute(
             "SELECT * FROM attempts WHERE token=? AND plan=?",
-            (token, origin["plan"]),
+            (token, fill.get("plan", origin["plan"]) if crypto else origin["plan"]),
         ).fetchone()
         if (
-            not opening
-            or opening["order_id"] != fill["order"]
-            or opening["state"] not in {"filled", "cancelled"}
-            or quantity_decimal(opening["filled"]) != quantity_decimal(fill["quantity"])
-            or decimal(opening["filled_notional"]) != decimal(fill["notional"])
+            not attempt
+            or attempt["order_id"] != fill["order"]
+            or attempt["state"] not in {"filled", "cancelled"}
+            or quantity_decimal(attempt["filled"]) != quantity_decimal(fill["quantity"])
+            or decimal(attempt["filled_notional"]) != decimal(fill["notional"])
             or position["flat_attempts"].get(token, 0)
+            or (
+                crypto and "reconciled" in fill
+                and instant(attempt["reconciled"]) != instant(fill["reconciled"])
+            )
         ):
             return False
     for attempt in store.execute(
         """SELECT attempts.*, plans.body FROM attempts
            JOIN plans ON plans.id=attempts.plan
-           WHERE attempts.state IN ('active', 'unknown') AND token<>?""",
-        (reservation or "",),
+           WHERE token<>? AND (attempts.state IN ('active', 'unknown')
+                                OR (? AND filled IS NOT NULL))""",
+        (reservation or "", crypto),
     ):
         plan = strict_json(attempt["body"])
         (other,) = [item for item in plan["lines"] if item["item"] == attempt["item"]]
@@ -865,9 +1428,52 @@ def same_round_available(store, line, *, reservation=None):
                 other["multiplier"],
             ]
         )
-        if key == line["position_key"]:
+        if key != line["position_key"]:
+            continue
+        if attempt["state"] in {"active", "unknown"}:
             return False
+        token = attempt["token"]
+        watermarked = quantity_decimal(position["flat_attempts"].get(token, 0))
+        if token not in fills:
+            filled = quantity_decimal(attempt["filled"])
+            if filled is None or watermarked is None or filled > watermarked:
+                return False
     return True
+
+
+def verified_crypto_flat_at(store, line, token, filled, cutoff=None, *, earliest=None):
+    """Return the first verified zero snapshot that accounts for the entire round."""
+    if filled is None or filled <= 0 or filled != quantity_decimal(line["quantity"]):
+        return None
+    origin = line["origin"]
+    fills = origin["open_fills"] | origin.get("prior_exits", {})
+    confirmed = []
+    for position in store.execute(
+        "SELECT as_of, body FROM position_history WHERE identity=?",
+        (line["position_key"],),
+    ):
+        body = strict_json(position["body"])
+        at = instant(position["as_of"])
+        flat = body["flat_attempts"]
+        if (
+            at is not None
+            and (cutoff is None or at <= cutoff)
+            and (earliest is None or at >= earliest)
+            and at == instant(body["as_of"])
+            and all(
+                body.get(field) == line[field]
+                for field in ("code", "market", "product", "currency")
+            )
+            and body["quantity"] == "0"
+            and body.get("attribution_verified") is True
+            and quantity_decimal(flat.get(token)) == filled
+            and all(
+                quantity_decimal(flat.get(token)) == quantity_decimal(fill["quantity"])
+                for token, fill in fills.items()
+            )
+        ):
+            confirmed.append(at)
+    return min(confirmed, default=None)
 
 
 def placed_exit_codes(store, report_day):
@@ -882,6 +1488,6 @@ def placed_exit_codes(store, report_day):
     for row in rows:
         plan = strict_json(row["body"])
         (line,) = [item for item in plan["lines"] if item["item"] == row["item"]]
-        if line.get("action") == "exit-long":
+        if line.get("action") in EXIT_ACTIONS:
             codes.add(line["code"])
     return codes

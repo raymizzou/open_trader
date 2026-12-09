@@ -4,6 +4,12 @@
 
 # Changelog
 
+## 2026-12-10 — Trend V3 补齐币安加密模拟持仓退出闭环：1/3 止盈与全平归零（#621）
+
+- 扩展 `paper_exit.py`、`kelly_report.py::_opening_label` 与 `paper_entry.py::freeze_positions`，支持归属明确的币安 U 本位 1x 永续合约多单（`positionAmt > 0`）与空单（`positionAmt < 0`）退出闭环（继续保持既有股票 `exit-long` 与 `scheduled-danger` 零回归）：支持小数成交归属与多步同回合追踪（拆分开仓 `open_fills` 与前置 1/3 止盈 `prior_exits`，在 `positions` / `position_history` JSON 内派生 `take_profit_triggered` 与 `take_profit_attempts` 而不改动 SQLite 表结构，全平归零后一并写入 `flat_attempts`）；`held-exit-observations.json` 按 T-1 `continuous_target` 连续市场日历与台北 `00:00` 日结后更新口径核验（与同日股票市场日历互不干扰）。
+- 按 `纪律.md` 落实「清仓 → 止盈」优先级、Tab 人工确认与碎单保护：多单在「危险信号」「右侧结束」或温度离开右侧（`平`/`凉`/`寒`/`冻`）触发 `exit-long` 全平，空单在「反抽警报」「左侧结束」或温度离开左侧（`平`/`温`/`热`/`沸`）触发 `exit-short` 全平；无清仓触发时「开香槟」/「上天台」按 `stepSize` 向下取整执行当前持仓 1/3 止盈（`reduceOnly="true"`，免除 `MIN_NOTIONAL` 限制且不关闭回合），当 1/3 数量或余仓低于 `minQty` 时按碎单保护跳过下单（`exit_trim_below_minimum_size`）并保留持仓待后续清仓；全部加密退出统一经原定时 Tab 确认后在 7×24 窗口即时执行（`scheduled-danger` 不自动提交加密单）。
+- 加固防重复/防超额平仓与下游 `#622` 接缝：分层 `economic_key`（全平绑定回合防重复，1/3 止盈绑定 `signal_date` 防同日重复止盈同时允许次日再止盈及后续全平）；`BinanceDemoBroker.exit_inventory`（带归属 `origin` 时）与 `exit_blocker` 双重校验实时持仓精确等于归属量、`entryPrice` 与开仓均价在 `1e-8` 容差内一致、杠杆为 `1x` 且零挂单；修复 `paper_risk.existing_reservations` 覆盖 `exit-short`、`placed_exit_codes` 覆盖双向当日防反手、`kelly_paper_source.held_exit_attempts` 兼容双向及前置止盈水位；同步更新 `paper_authority.py`（Tab 确认卡）与 `paper_public.py`（日报 HTML 退出列表基础币小数单位与 `已止盈 1/3` / `已平仓` / `已跳过（碎单保护）` 状态）并新增 `tests/test_paper_crypto_exit.py` 离线回归测试。币安 Kelly 账本入库与胜率重算（#622）及 Mini 线上发布切换保持独立边界。
+
 ## 2026-12-09 — Trend V3 接入币安模拟盘 Tab 确认后 7×24 即时开仓执行与持仓回读（#620）
 
 - 解除 #619 双层零下单临时护栏（移除 `paper_cli.py` 的 `PlanningOnlyBinanceBroker` 包装并移除 `paper_entry.py` / `paper_facts.py` 的 `crypto_execution_not_enabled` 拦截），在原定时 Tab 收到 Ray 明确回复确认后，7×24 计划窗口内即时复核行情/规则/2% 预算与可用资金（加密确认宽限 120 秒且不越过 `closes_at`）并提交 U 本位 1x 永续合约模拟市价单（做多/做空）；未确认、撤回、过期与风控阻断均保持零杠杆写入与零下单，`newClientOrderId = TV3<25hex>` 幂等防重单与 `UNKNOWN` 不重放保护不变。

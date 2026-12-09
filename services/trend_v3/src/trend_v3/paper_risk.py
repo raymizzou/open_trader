@@ -287,7 +287,7 @@ def existing_reservations(
             row["code"],
         ) in portfolio.order_ids
         key = (row["account"], attempt["order_id"], row["code"], attempt["token"])
-        if row.get("action") == "exit-long":
+        if row.get("action") in ("exit-long", "exit-short"):
             if key in portfolio.unpriced_orders:
                 currency, amount = portfolio.unpriced_orders.pop(key)
                 if currency != row["currency"] or not 0 < amount <= quantity:
