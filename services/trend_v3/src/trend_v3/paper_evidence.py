@@ -294,13 +294,37 @@ def receipt(proof, owner, market, kind, expected):
     )
 
 
+def _entry_market(market):
+    normalized = market.strip().upper() if isinstance(market, str) else market
+    return {
+        "SH": "CN", "SZ": "CN", "CN_EQUITY": "CN",
+        "HK_EQUITY": "HK", "US_EQUITY": "US",
+    }.get(normalized, BRIDGE_MARKETS.get(normalized, normalized))
+
+
 def target(collection, market, report_day):
-    expected = day(collection.get("targets", {}).get(market))
+    """Resolve one verified target per market, rejecting conflicting aliases."""
+    dates = collection.get("targets")
+    proofs = collection.get("target_evidence")
+    if not (isinstance(dates, dict) and isinstance(proofs, dict) and report_day):
+        return None
     basis = report_day - timedelta(days=1)
-    proof = collection.get("target_evidence", {}).get(market, {})
+    market = _entry_market(market)
+    verified = {
+        expected for label, value in dates.items()
+        if _entry_market(label) == market
+        and (expected := _verified_target(value, proofs.get(label), report_day, basis))
+        is not None
+    }
+    return verified.pop() if len(verified) == 1 else None
+
+
+def _verified_target(value, proof, report_day, basis):
+    expected = day(value)
     if (
         not expected
         or expected > basis
+        or not isinstance(proof, dict)
         or proof.get("state") != "verified"
         or not text(proof.get("source"))
         or day(proof.get("report_date")) != report_day
@@ -309,10 +333,11 @@ def target(collection, market, report_day):
         return None
     if proof.get("kind") == "continuous":
         return expected if expected == basis else None
-    if proof.get("kind") != "equity":
+    raw_sessions = proof.get("sessions")
+    if proof.get("kind") != "equity" or not isinstance(raw_sessions, list):
         return None
     covered = day(proof.get("covered_through"))
-    sessions = [day(value) for value in proof.get("sessions", [])]
+    sessions = [day(value) for value in raw_sessions]
     if not covered or covered < basis or not sessions:
         return None
     if any(value is None or value > basis for value in sessions):
@@ -320,17 +345,51 @@ def target(collection, market, report_day):
     return expected if max(sessions) == expected else None
 
 
+def _observed_by_cutoff(record, cutoff):
+    observed = instant(record.get("observed_at"))
+    return observed is not None and (cutoff is None or observed <= cutoff)
+
+
+def parent_board_has_temperature(report):
+    if report.get("selection_mode") != "threshold-v1":
+        return False
+    parent = (report.get("collection") or {}).get("parent_board")
+    if not isinstance(parent, dict):
+        return False
+    if parent.get("temperature_schema") == 1:
+        return True
+    groups = parent.get("groups")
+    return isinstance(groups, list) and any(
+        isinstance(group, dict) and "temperature" in group for group in groups
+    )
+
+
 def parent_class_entry_gap(report, row):
     """Return the first missing or ineligible parent fact for a threshold entry."""
-    collection = report.get("collection") or {}
-    parent = collection.get("parent_board")
-    if report.get("selection_mode") != "threshold-v1" or not isinstance(parent, dict):
+    if report.get("selection_mode") != "threshold-v1":
         return None
+    collection = report.get("collection") or {}
+    report_day = day(report.get("date"))
+    member_market = row.get("market")
+    if report_day is not None and text(member_market) and target(
+        collection, member_market, report_day,
+    ) is None:
+        return "market_calendar_unverified"
+
+    parent = collection.get("parent_board")
+    if not isinstance(parent, dict):
+        return "parent_market_data_unverified"
     groups = parent.get("groups")
+    strict = parent.get("temperature_schema") == 1
+    cutoff = instant(report.get("cutoff"))
     if (
         parent.get("state") != "verified" or not text(parent.get("source"))
         or parent.get("version") != report.get("board_version")
         or not isinstance(groups, list)
+        or (
+            ("observed_at" in parent or (strict and cutoff is not None))
+            and not _observed_by_cutoff(parent, cutoff)
+        )
     ):
         return "parent_market_data_unverified"
     matches = [group for group in groups
@@ -339,29 +398,32 @@ def parent_class_entry_gap(report, row):
     if len(matches) != 1 or direction not in PARENT_DIRECTION_TEMPERATURES:
         return "parent_market_data_unverified"
     [parent_row] = matches
-    if gap := _parent_class_date_gap(
-        collection, parent, parent_row, day(report.get("date")), row,
+    if (
+        ("state" in parent_row and parent_row["state"] != "verified")
+        or (
+            "version" in parent_row
+            and parent_row["version"] != report.get("board_version")
+        )
+        or ("observed_at" in parent_row and not _observed_by_cutoff(parent_row, cutoff))
     ):
+        return "parent_market_data_unverified"
+    if gap := _parent_class_date_gap(collection, parent, parent_row, report_day, row):
         return gap
-    if "strength" in parent_row:
-        strength = decimal(parent_row["strength"])
-        if strength is None or not 0 <= strength <= 100:
-            return "parent_class_strength_ineligible"
-    else:
+    strength = decimal(parent_row.get("strength"))
+    if "strength" not in parent_row and not strict:
         strength = next((
             decimal(group["board_strength"]) for group in report.get(direction, [])
             if isinstance(group, dict) and group.get("name") == row.get("group")
             and group.get("board_strength") is not None
         ), None)
-    if strength is not None and (
-        (direction == "long" and strength < 80)
+    if (
+        strength is None or not 0 <= strength <= 100
+        or (direction == "long" and strength < 80)
         or (direction == "short" and strength > 20)
     ):
         return "parent_class_strength_ineligible"
 
-    if parent.get("temperature_schema") == 1 or any(
-        isinstance(group, dict) and "temperature" in group for group in groups
-    ):
+    if parent_board_has_temperature(report):
         temperature = parent_row.get("temperature")
         if temperature not in TEMPERATURES:
             return "parent_class_temperature_unverified"
@@ -370,56 +432,32 @@ def parent_class_entry_gap(report, row):
     return None
 
 
-def _entry_market(market):
-    market = BRIDGE_MARKETS.get(market, market)
-    return "CN" if market in ("SH", "SZ") else market
-
-
 def _parent_class_date_gap(collection, parent, parent_row, report_day, row):
-    member_market = row.get("market")
-    if report_day is not None and text(member_market) and not (
-        target(collection, _entry_market(member_market), report_day)
-        or target(collection, member_market, report_day)
-    ):
-        return "market_calendar_unverified"
     if parent_row.get("indicator") == "flashing_yellow":
         return "parent_market_data_unverified"
-    if "row_date" in parent_row:
-        parent_day = day(parent_row["row_date"])
+    if "row_date" in parent_row or parent.get("temperature_schema") == 1:
+        parent_day = day(parent_row.get("row_date"))
     elif "data_date" in parent:
         parent_day = day(parent["data_date"])
     else:
-        parent_day = target(collection, "BOARD", report_day) if report_day else None
-    if parent_day is None:
-        return "parent_market_data_unverified"
-    if report_day and parent_day >= report_day:
+        parent_day = target(collection, "BOARD", report_day)
+    if parent_day is None or (report_day and parent_day >= report_day):
         return "parent_market_data_unverified"
 
     member_day = day(row.get("target_day"))
     market = parent_row.get("market")
-    targets = collection.get("targets") or {}
-    proofs = collection.get("target_evidence") or {}
     if text(market):
-        normalized = _entry_market(market)
-        expected = (
-            target(collection, market, report_day)
-            or target(collection, normalized, report_day)
-        ) if report_day else None
-        if expected is not None:
-            return "parent_market_data_unverified" if parent_day != expected else None
-        if (
-            (member_day and parent_day < member_day)
-            or market in targets or normalized in targets
-            or market in proofs or normalized in proofs
-        ):
+        if parent_day != target(collection, market, report_day):
             return "parent_market_data_unverified"
     elif market is None:
+        targets = collection.get("targets")
+        names = targets if isinstance(targets, dict) else ()
         verified_days = {
-            when for name in targets if name != "BOARD" and report_day
+            when for name in names if name != "BOARD"
             and (when := target(collection, name, report_day)) is not None
         }
-        latest = max(verified_days) if verified_days else (
-            target(collection, "BOARD", report_day) if report_day else None
+        latest = max(verified_days, default=None) or target(
+            collection, "BOARD", report_day,
         )
         if (
             (member_day and parent_day < member_day)
@@ -1037,6 +1075,7 @@ def candidates(report, facts):
     rows, skipped = [], []
     daily = "daily_evidence_hash" in facts
     sections = ("direct",) if daily else ("direct", "searchable", "related")
+    check_parent = parent_board_has_temperature(report)
     for direction in SIGNALS:
         groups = report.get(direction, [])
         verified_seats = set()
@@ -1050,6 +1089,13 @@ def candidates(report, facts):
                 skipped.append({"reason": "coverage_unverified"})
             for section in sections:
                 for offset, asset in enumerate(group.get(section, [])):
+                    if check_parent and (gap := parent_class_entry_gap(report, {
+                        "group": group.get("name"), "direction": direction,
+                        "market": asset.get("market"),
+                        "target_day": asset.get("data_date"),
+                    })):
+                        skipped.append({"code": asset.get("code"), "reason": gap})
+                        continue
                     item, reason = read_candidate(
                         asset,
                         group,

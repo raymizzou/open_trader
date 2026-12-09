@@ -6357,6 +6357,7 @@ def test_dated_projection_blocks_watch_eligible_when_parent_not_updated_or_flat(
         "source": "fixture parent board",
         "version": report["board_version"],
         "temperature_schema": 1,
+        "observed_at": f"{day}T08:00:00+08:00",
         "groups": [parent],
     }
     for path, proof in collection["evidence"].items():
@@ -6380,3 +6381,24 @@ def test_dated_projection_blocks_watch_eligible_when_parent_not_updated_or_flat(
     parent["temperature"] = "温"
     assert projected_asset()["watch_eligible"] is True
     assert asset["watch_eligible"] is True
+
+    saved_parent = collection.pop("parent_board")
+    missing_board = projected_asset()
+    assert missing_board["watch_eligible"] is False
+    assert missing_board["reason"] == "父类行情日期或观察证据待核"
+    collection["parent_board"] = saved_parent
+    saved_parent["data_date"] = parent.pop("row_date")
+    assert projected_asset()["watch_eligible"] is False
+    parent["row_date"] = target
+    saved_parent["observed_at"] = f"{day}T08:31:00+08:00"
+    assert projected_asset()["watch_eligible"] is False
+
+    saved_parent["observed_at"] = f"{day}T08:00:00+08:00"
+    asset["market"] = "US"
+    collection["targets"] = {"US": target, "HK": target}
+    proof = collection["target_evidence"].pop("CN")
+    collection["target_evidence"].update(US=proof, HK=None)
+    for path, field in collection["evidence"].items():
+        if path.startswith("/long/0/direct/0/"):
+            field["market"] = "US"
+    assert projected_asset()["watch_eligible"] is True

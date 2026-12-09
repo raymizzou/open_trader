@@ -22,6 +22,14 @@ _US_HOLIDAYS = frozenset({
     "07-03", "09-07", "11-26", "12-25",
 })
 
+HK_HALF_DAYS_2026 = frozenset({"2026-02-16", "2026-12-24", "2026-12-31"})
+
+_CN_DAYTIME_MARKETS = frozenset({
+    "CN", "SH", "SZ", "CN_EQUITY", "A股", "中国A股", "A股股票", "A股ETF",
+    "ETF基金", "中国ETF", "SHFE",
+})
+_HK_CASH_MARKETS = frozenset({"HK", "HK_EQUITY", "港股", "香港股票", "香港ETF"})
+
 _HOLIDAYS = {
     "CN": _CHINA_HOLIDAYS,
     "CFFEX": _CHINA_HOLIDAYS,
@@ -108,6 +116,8 @@ def builtin_market_calendars(report_day: str, *, markets=None) -> dict[str, dict
             }
             if sessions else {"state": "unknown", "kind": "equity", "source": None}
         )
+        if market == "HK" and sessions:
+            calendars[market]["half_days"] = sorted(HK_HALF_DAYS_2026)
     return calendars
 
 
@@ -130,18 +140,32 @@ def builtin_applicability(report_day: str, *, overrides: dict | None = None) -> 
     }
 
 
+def _hk_cash_close(target_day, proof):
+    if isinstance(proof, dict) and proof.get("state") == "verified":
+        closes = proof.get("session_closes")
+        close = closes.get(target_day) if isinstance(closes, dict) else None
+        if isinstance(close, str) and re.fullmatch(
+            r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", close,
+        ):
+            return close
+        half_days = proof.get("half_days")
+        if isinstance(half_days, (list, tuple)) and target_day in half_days:
+            return "12:10"
+    return "12:10" if target_day in HK_HALF_DAYS_2026 else "16:10"
+
+
 def market_component_floor(
     market: str | None, target_day: str, *, group: str | None = None,
+    proof: dict | None = None,
 ) -> datetime | None:
     """Earliest component page for a daytime exchange's target session."""
-    if market in ("CN", "SHFE"):
+    label = market.strip().upper() if isinstance(market, str) else None
+    if label in _CN_DAYTIME_MARKETS:
         close = "15:00"
-    elif market == "CFFEX":
+    elif label == "CFFEX":
         close = "15:00" if group == "股指期货" else "15:15"
-    elif market == "HK":
-        close = "12:00" if target_day in (
-            "2026-02-16", "2026-12-24", "2026-12-31",
-        ) else "16:00"
+    elif label in _HK_CASH_MARKETS:
+        close = _hk_cash_close(target_day, proof)
     else:
         return None
     return datetime.fromisoformat(f"{target_day}T{close}:00+08:00")

@@ -5421,6 +5421,13 @@ def test_parent_class_temperature_and_strength_gate_blocks_flat_or_mismatched_en
     )
     assert sdk.quote_calls == []
 
+    collection = projection["collection"]
+    collection["targets"]["HK"] = DEC7
+    collection["target_evidence"]["HK"] = {
+        "state": "verified", "kind": "equity", "report_date": DEC8,
+        "basis_date": DEC7, "covered_through": DEC7, "sessions": [DEC7],
+        "source": "fixture verified HK calendar",
+    }
     short = {"group": "港股", "direction": "short", "target_day": DEC7}
     short_parent = {"name": "港股", "market": "HK", "row_date": DEC7, "strength": 20}
     board["groups"].append(short_parent)
@@ -13708,3 +13715,229 @@ def test_manual_delivery_ignores_unvalidated_legacy_kelly_event_ids(
     assert b"kelly-table-v9" in target.read_bytes()
     entry = json.loads(history_path.read_bytes())["entries"][-1]
     assert entry["manual_events"] == [event]
+
+
+def test_threshold_opening_without_parent_board_stops_before_broker(tmp_path):
+    cutoff = f"{DEC8}T09:35:00+08:00"
+    projection, selection, info = dec8_bridge(
+        tmp_path,
+        [
+            (
+                LAODENG,
+                83,
+                "green",
+                [
+                    (
+                        "600566.SH",
+                        "济川药业",
+                        85,
+                        "热",
+                        "stock",
+                        ["温转热"],
+                        "qualified",
+                    ),
+                ],
+            ),
+        ],
+        cutoff=cutoff,
+    )
+    projection["collection"].pop("parent_board")
+    [row] = paper_facts.retained_bridge(
+        projection, selection, info, tmp_path, for_paper=True
+    )
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{DEC8} 09:38:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    broker = FutuPaperBroker(config, sdk=sdk)
+    [result] = paper_facts.preflight_observations(
+        [row],
+        projection,
+        selection,
+        tmp_path,
+        broker,
+        datetime.fromisoformat(f"{DEC8}T09:38:00+08:00"),
+        allow_late=True,
+    ).values()
+    assert result.get("reason") == "parent_market_data_unverified"
+    assert sdk.calls == sdk.quote_calls == []
+    del projection["collection"]["target_evidence"]["CN"]
+    assert (
+        paper_evidence.parent_class_entry_gap(
+            projection,
+            row,
+        )
+        == "market_calendar_unverified"
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("missing-row-date", "parent_market_data_unverified"),
+        ("missing-strength", "parent_class_strength_ineligible"),
+        ("invalid-historical-strength", "parent_class_strength_ineligible"),
+        ("unverified-row", "parent_market_data_unverified"),
+        ("late-row", "parent_market_data_unverified"),
+        ("wrong-row-version", "parent_market_data_unverified"),
+        ("no-named-calendar", "parent_market_data_unverified"),
+    ],
+)
+def test_threshold_parent_requires_verified_row_specific_evidence(case, reason):
+    projection, _ = report("ABC")
+    [group] = projection["long"]
+    projection.update(selection_mode="threshold-v1", cutoff=f"{DAY}T08:30:00+08:00")
+    parent = {
+        "name": group["name"],
+        "row_date": DATA_DAY,
+        "strength": 85,
+        "temperature": "温",
+    }
+    board = {
+        "state": "verified",
+        "source": "fixture financial board",
+        "version": projection["board_version"],
+        "groups": [parent],
+        "data_date": DATA_DAY,
+        "temperature_schema": 1,
+        "observed_at": f"{DAY}T08:00:00+08:00",
+    }
+    projection["collection"]["parent_board"] = board
+    row = {
+        "group": group["name"],
+        "direction": "long",
+        "market": "US",
+        "target_day": DATA_DAY,
+    }
+    assert paper_evidence.parent_class_entry_gap(projection, row) is None
+    if case == "missing-row-date":
+        del parent["row_date"]
+    elif case == "missing-strength":
+        del parent["strength"]
+        group["board_strength"] = "invalid"
+    elif case == "invalid-historical-strength":
+        del parent["strength"]
+        del board["temperature_schema"]
+        group["board_strength"] = 101
+    elif case == "unverified-row":
+        parent["state"] = "unknown"
+    elif case == "late-row":
+        parent["observed_at"] = f"{DAY}T08:31:00+08:00"
+    elif case == "wrong-row-version":
+        parent["version"] = "unbound"
+    elif case == "no-named-calendar":
+        parent["market"] = "HK"
+    assert paper_evidence.parent_class_entry_gap(projection, row) == reason
+
+
+@pytest.mark.parametrize("member_market", ["CRYPTO", "加密币"])
+def test_crypto_preflight_resolves_alias_and_rejects_conflicting_calendars(
+    tmp_path,
+    member_market,
+):
+    from trend_v3.market_calendars import builtin_applicability
+
+    _, _, now, edition, selection = frozen_bridge(
+        tmp_path,
+        [("BTC-USD", "CRYPTO", "qualified")],
+        late=True,
+    )
+    projection = json.loads((edition / "reader-projection.json").read_bytes())
+    collection = projection["collection"]
+    builtins = builtin_applicability(DAY)
+    collection["targets"] = {"加密币": DATA_DAY, "HK": DATA_DAY}
+    collection["target_evidence"] = {
+        "加密币": builtins["target_evidence"]["加密币"],
+        "HK": None,
+    }
+    [native_row] = selection["daily_bridge"]["observations"]
+    row = native_row | {"market": member_market}
+
+    def reason():
+        [result] = paper_facts.preflight_observations(
+            [row],
+            projection,
+            selection,
+            edition.parents[1],
+            None,
+            now,
+            allow_late=True,
+        ).values()
+        return result.get("reason")
+
+    assert reason() == "manual_crypto_preflight_required"
+    earlier = "2026-11-20"
+    collection["targets"]["CRYPTO"] = earlier
+    collection["target_evidence"]["CRYPTO"] = {
+        "kind": "equity",
+        "state": "verified",
+        "source": "fixture alternate calendar",
+        "report_date": DAY,
+        "basis_date": DATA_DAY,
+        "sessions": [earlier],
+        "covered_through": DATA_DAY,
+    }
+    assert reason() == "market_calendar_unverified"
+    assert paper_evidence.target(collection, "HK", paper_evidence.day(DAY)) is None
+
+
+def test_historical_temperature_board_gates_openings_before_routes(tmp_path):
+    projection, _ = report("ABC")
+    [group] = projection["long"]
+    parent = {
+        "name": group["name"],
+        "strength": 85,
+        "temperature": "平",
+        "row_date": DATA_DAY,
+    }
+    projection.update(selection_mode="threshold-v1", cutoff=f"{DAY}T08:30:00+08:00")
+    projection["collection"]["parent_board"] = {
+        "state": "verified",
+        "complete": True,
+        "source": "fixture parent board",
+        "data_date": DATA_DAY,
+        "version": "v1",
+        "row_count": 1,
+        "groups": [parent],
+        "temperature_schema": 1,
+        "observed_at": f"{DAY}T08:00:00+08:00",
+    }
+    root, _, _ = daily_files(tmp_path, projection)
+    evidence = root / "reports/_evidence"
+    edition = evidence / DAY / "v02"
+    selection = json.loads((edition / "selection-evidence.json").read_bytes())
+    info = json.loads((edition / "report-verification.json").read_bytes())
+    sdk = PlanningOpenD()
+    broker = FutuPaperBroker(paper_settings(), sdk=sdk)
+
+    def produce():
+        report_data, route_facts = paper_facts.produce(
+            projection,
+            selection,
+            info,
+            evidence,
+            broker,
+            PREOPEN,
+        )
+        return report_data, route_facts
+
+    blocked_report, blocked_facts = produce()
+    assert blocked_facts["gaps"] == {
+        "/long/0/direct/0": "parent_class_temperature_ineligible"
+    }
+    blocked, skipped = paper_evidence.candidates(blocked_report, blocked_facts)
+    assert blocked == []
+    assert {"code": "ABC", "reason": "parent_class_temperature_ineligible"} in skipped
+    assert sdk.calls == sdk.quote_calls == []
+
+    parent["temperature"] = "温"
+    verified_report, verified_facts = produce()
+    candidates, _ = paper_evidence.candidates(verified_report, verified_facts)
+    assert [candidate["code"] for candidate in candidates] == ["US.ABC"]
+    assert sdk.quote_calls
+
+    # A caller with previously built route facts must still recheck the current parent.
+    verified_report["collection"]["parent_board"]["groups"][0]["temperature"] = "平"
+    blocked, skipped = paper_evidence.candidates(verified_report, verified_facts)
+    assert blocked == []
+    assert {"code": "ABC", "reason": "parent_class_temperature_ineligible"} in skipped

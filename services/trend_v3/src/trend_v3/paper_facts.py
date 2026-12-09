@@ -27,6 +27,7 @@ from .paper_evidence import (
     native_signal,
     observation_signal,
     paper_report_projection,
+    parent_board_has_temperature,
     parent_class_entry_gap,
     product_for,
     receipt,
@@ -805,6 +806,7 @@ def produce(report, selection, info, evidence_root, broker, now, *, allow_late=F
     ):
         facts["report_gap"] = "board_unverified"
         return report, facts
+    check_parent = parent_board_has_temperature(report)
     raw = RawEvidence(evidence_root, selection)
     for direction in SIGNALS:
         groups = report.get(direction, [])
@@ -835,6 +837,12 @@ def produce(report, selection, info, evidence_root, broker, now, *, allow_late=F
                 ):
                     continue
                 path = f"{group_path}/direct/{offset}"
+                if check_parent and (gap := parent_class_entry_gap(report, {
+                    "group": group.get("name"), "direction": direction,
+                    "market": asset.get("market"), "target_day": asset.get("data_date"),
+                })):
+                    facts["gaps"][path] = gap
+                    continue
                 try:
                     record_facts(
                         report,

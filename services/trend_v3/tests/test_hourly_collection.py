@@ -524,7 +524,5 @@ def test_board_rows_preserves_verified_temperature_and_legacy_shape():
     assert api.board_rows(rows) == {
         rows[0]["name"]: rows[0],
         rows[1]["name"]: rows[1],
-        rows[2]["name"]: {
-            key: value for key, value in rows[2].items() if key != "temperature"
-        },
+        rows[2]["name"]: rows[2],
     }

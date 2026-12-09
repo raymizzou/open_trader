@@ -116,3 +116,29 @@ def test_cffex_treasury_close_floor_is_1515_and_index_futures_is_1500(host):  # 
             "members", scan | {"page_timestamp": f"{day}T{valid}+08:00"},
         )
         assert accepted["complete"] is True
+
+
+def test_hk_cash_close_floor_uses_verified_exchange_metadata():
+    from trend_v3.market_calendars import builtin_applicability, market_component_floor
+
+    def time(market, day, **options):
+        floor = market_component_floor(market, day, **options)
+        return floor.strftime("%H:%M") if floor else None
+
+    builtin = builtin_applicability("2026-12-25")["target_evidence"]["HK"]
+    assert time("hk_equity", "2026-12-08") == "16:10"
+    assert builtin["half_days"] == ["2026-02-16", "2026-12-24", "2026-12-31"]
+    assert time("港股", "2026-12-24", proof=builtin) == "12:10"
+    override = {"state": "verified", "half_days": ["2027-02-05"]}
+    assert time("香港股票", "2027-02-05", proof=override) == "12:10"
+    assert time("香港ETF", "2027-02-10", proof=override) == "16:10"
+    closes = override | {
+        "session_closes": {"2027-02-05": "12:22", "2027-02-10": "24:00"}
+    }
+    assert time("HK", "2027-02-05", proof=closes) == "12:22"
+    assert time("HK", "2027-02-10", proof=closes) == "16:10"
+    assert time("HK", "2027-02-05", proof=override | {"state": "unknown"}) == "16:10"
+    for market in ("香港期货", "香港股指期货"):
+        assert time(market, "2026-12-08") is None
+    for market in ("SH", "SZ", "cn_equity", "中国A股", "中国ETF", "SHFE"):
+        assert time(market, "2026-12-08") == "15:00"

@@ -757,12 +757,12 @@ def dated_projection(report):
     result = deepcopy(report)
     collection = report.get("collection") or {}
     evidence_bearing = "collection" in report
-    gate_parent = (
-        evidence_bearing and report.get("selection_mode") == "threshold-v1"
-        and isinstance(collection.get("parent_board"), dict)
-    )
+    gate_parent = evidence_bearing and report.get("selection_mode") == "threshold-v1"
     basis = (report_date(report["date"]) - timedelta(days=1)).isoformat()
-    targets = collection.get("targets", {})
+    targets = collection.get("targets")
+    targets = targets if isinstance(targets, dict) else {}
+    target_proofs = collection.get("target_evidence")
+    target_proofs = target_proofs if isinstance(target_proofs, dict) else {}
     obligations = {
         item.get("path"): item for item in collection.get("worklist", [])
         if isinstance(item, dict)
@@ -771,7 +771,7 @@ def dated_projection(report):
     try:
         validate_targets(report["date"], {
             "targets": {"BOARD": board_target},
-            "target_evidence": collection.get("target_evidence", {}),
+            "target_evidence": target_proofs,
         })
     except ValueError:
         board_target = None
@@ -810,9 +810,9 @@ def dated_projection(report):
                                 {
                                     "targets": {market: target},
                                     "target_evidence": {
-                                        market: collection["target_evidence"][market]
+                                        market: target_proofs[market]
                                     }
-                                    if market in collection.get("target_evidence", {})
+                                    if market in target_proofs
                                     else {},
                                 },
                             )
@@ -820,7 +820,7 @@ def dated_projection(report):
                             target = None
                             target_contradictory = True
                     if not target_contradictory and target is None:
-                        proof = collection.get("target_evidence", {}).get(market)
+                        proof = target_proofs.get(market)
                         if proof is not None:
                             through = (
                                 valid_date(proof.get("covered_through"))
@@ -871,7 +871,7 @@ def dated_projection(report):
                     try:
                         validate_targets(report["date"], {
                             "targets": {market: target},
-                            "target_evidence": collection.get("target_evidence", {}),
+                            "target_evidence": target_proofs,
                         }, require_proof=(market,))
                     except ValueError:
                         display_target = None
@@ -1062,7 +1062,7 @@ def dated_projection(report):
                     identity = search_identity(asset)
                     if asset.get("direct_verified") is not True or identity not in safe:
                         continue
-                    expected = collection.get("targets", {}).get(asset.get("market"))
+                    expected = targets.get(asset.get("market"))
                     if (
                         expected is None
                         and not evidence_bearing
@@ -1607,8 +1607,11 @@ def board_rows(values):
                 and strength_value(row.get("strength")) is not None
             ):
                 evidence = {key: row[key] for key in ("name", "strength", "row_date")}
-                if row.get("temperature") in TEMPERATURES:
-                    evidence["temperature"] = row["temperature"]
+                if "temperature" in row:
+                    temperature = row["temperature"]
+                    evidence["temperature"] = (
+                        temperature if temperature in TEMPERATURES else None
+                    )
                 rows.setdefault(row["name"].strip(), evidence)
     return rows
 
@@ -1779,6 +1782,11 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
         "board_version": version,
         "board_api_calls": calls,
     }
+    if complete and (
+        proof.get("temperature_schema") == 1
+        or (combined and all("temperature" in row for row in combined.values()))
+    ):
+        result["temperature_schema"] = 1
     if visual_complete and calls != 0:
         result.update(
             status="workflow_failed", reason="invalid_complete_visual_call_count",
