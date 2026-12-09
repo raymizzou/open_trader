@@ -3,11 +3,12 @@
 import json
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from multiprocessing import get_context
-from threading import get_ident
+from threading import Event, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -1214,6 +1215,212 @@ def test_standalone_approve_yields_to_stock_open_and_keeps_crypto_authorization(
     )
     [outcome] = tab_results(capsys)
     assert (outcome["code"], outcome["state"]) == ("CC.BTCUSDT", "filled")
+
+
+def scheduled_mixed_tab(
+    home, monkeypatch, capsys, *, setup_lead=12, approve_stock=True
+):
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    started = opens - timedelta(seconds=setup_lead)
+    fixture = crypto_bridge(home, stock=True, cutoff=started)
+    root, *_ = fixture
+    http = demo_execution_http()
+    fill_orders(http, {"BTCUSDT": (62001, "0.0022", "198")})
+    writes = []
+    sdk = FilledOpenD(lambda params: writes.append((params["code"], clock.at)))
+    plan, database, clock = configure_tab(
+        home,
+        fixture,
+        http,
+        monkeypatch,
+        capsys,
+        sdk=sdk,
+        now=started,
+    )
+    numbers = {
+        line["code"]: number for number, line in enumerate(plan["lines"], start=1)
+    }
+    if approve_stock:
+        tab_record(home, "user", f"只确认第{numbers['US.ABC']}项", clock.at)
+        assert tab_command("approve", plan["id"]) == 0
+        assert tab_results(capsys) == []
+    assert writes == []
+    return SimpleNamespace(
+        opens=opens,
+        root=root,
+        http=http,
+        writes=writes,
+        plan=plan,
+        database=database,
+        clock=clock,
+        crypto_number=numbers["CC.BTCUSDT"],
+    )
+
+
+def test_standalone_approve_records_withdrawal_during_opening_wait(
+    tmp_path, monkeypatch, capsys
+):
+    tab = scheduled_mixed_tab(tmp_path, monkeypatch, capsys)
+    plan_id = tab.plan["id"]
+    crypto = next(line for line in tab.plan["lines"] if line["code"] == "CC.BTCUSDT")
+    cycle = open_scheduled_entry(tmp_path, tab.root, tab.database, tab.clock)
+    tab.clock.at = tab.opens - timedelta(seconds=6)
+    tab_record(tmp_path, "user", f"只确认第{tab.crypto_number}项", tab.clock.at)
+
+    def stock_opens(seconds):
+        tab.clock.at += timedelta(seconds=seconds)
+        if tab.clock.at == tab.opens:
+            [stock] = cycle.submit(plan_id, now=tab.clock.at, opening=tab.opens)
+            assert (stock["code"], stock["state"]) == ("US.ABC", "filled")
+            tab_record(
+                tmp_path,
+                "user",
+                f"模拟撤回 {plan_id} {crypto['item']}",
+                tab.clock.at,
+            )
+
+    monkeypatch.setattr(paper_cli, "sleep_open", stock_opens)
+    assert tab_command("approve", plan_id) == 0
+    assert binance_writes(tab.http) == []
+    assert tab.writes == [("US.ABC", tab.opens)]
+    outputs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(
+        output.get("decision") == "deny" and output.get("items") == [crypto["item"]]
+        for output in outputs
+    )
+    [outcome] = [row for output in outputs for row in output.get("results", ())]
+    assert (outcome["code"], outcome["state"], outcome["reason"]) == (
+        "CC.BTCUSDT",
+        "denied",
+        "ray_denied",
+    )
+    with transaction(tab.database) as store:
+        [row] = store.execute(
+            "SELECT quantity FROM approvals WHERE plan=? AND item=?",
+            (plan_id, crypto["item"]),
+        )
+        assert row["quantity"] == "0"
+
+
+@pytest.mark.parametrize("command", ["approve", "cycle"])
+def test_reserved_stock_opening_remains_protected_until_send(
+    tmp_path, monkeypatch, capsys, command
+):
+    tab = scheduled_mixed_tab(tmp_path, monkeypatch, capsys)
+    plan_id = tab.plan["id"]
+    cycle = open_scheduled_entry(tmp_path, tab.root, tab.database, tab.clock)
+    send_reserved = cycle.send
+    reserved, send_allowed = Event(), Event()
+
+    def pause_after_reservation(*args, **kwargs):
+        reserved.set()
+        assert send_allowed.wait(5), "scheduled sender was not released"
+        return send_reserved(*args, **kwargs)
+
+    monkeypatch.setattr(cycle, "send", pause_after_reservation)
+    tab.clock.at = tab.opens - timedelta(seconds=6)
+    tab_record(tmp_path, "user", f"只确认第{tab.crypto_number}项", tab.clock.at)
+    tab.clock.at = tab.opens
+    requests = slow_foreground_crypto(tab.http, tab.clock, tab.writes)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending_stock = worker.submit(
+            cycle.submit, plan_id, now=tab.opens, opening=tab.opens
+        )
+        try:
+            assert reserved.wait(5), "scheduled reservation did not commit"
+            with transaction(tab.database) as store:
+                [attempt] = store.execute("SELECT reason FROM attempts")
+                assert attempt["reason"] == "awaiting_broker_receipt"
+            if command == "cycle":
+                tab.clock.at = tab.opens + timedelta(seconds=5)
+            started = tab.clock.at
+
+            def let_stock_send(seconds):
+                assert requests == []
+                assert cycle.approved_openings(plan_id, now=tab.clock.at) == [tab.opens]
+                with closing(sqlite3.connect(tab.database, timeout=0)) as probe:
+                    probe.execute("BEGIN IMMEDIATE")
+                send_allowed.set()
+                [stock] = pending_stock.result(timeout=5)
+                assert (stock["code"], stock["state"]) == ("US.ABC", "filled")
+                tab.clock.at += timedelta(seconds=seconds)
+
+            monkeypatch.setattr(paper_cli, "sleep_open", let_stock_send)
+            assert tab_command(command, plan_id) == 0
+            assert tab.writes[0] == ("US.ABC", started)
+            assert requests[0] > started
+            assert [code for code, _ in tab.writes] == ["US.ABC", "CC.BTCUSDT"]
+            assert any(
+                row["code"] == "CC.BTCUSDT" and row["state"] == "filled"
+                for row in tab_results(capsys)
+            )
+        finally:
+            send_allowed.set()
+
+
+def test_standalone_approve_does_not_wait_for_unreserved_stock_past_wake_window(
+    tmp_path, monkeypatch, capsys
+):
+    tab = scheduled_mixed_tab(tmp_path, monkeypatch, capsys)
+    at = tab.opens + timedelta(seconds=5)
+    tab.clock.at = at
+    tab_record(tmp_path, "user", f"只确认第{tab.crypto_number}项", at)
+
+    def unexpected_wait(_):
+        pytest.fail("An unreserved stock opening past its wake window delayed crypto")
+
+    monkeypatch.setattr(paper_cli, "sleep_open", unexpected_wait)
+    assert tab_command("approve", tab.plan["id"]) == 0
+    [outcome] = tab_results(capsys)
+    assert (outcome["code"], outcome["state"]) == ("CC.BTCUSDT", "filled")
+    assert binance_writes(tab.http)[-1][0] == "/fapi/v1/order"
+    assert tab.clock.at == at
+    assert tab.writes == []
+
+
+@pytest.mark.parametrize("seconds_after_open", [1, 5])
+def test_cycle_starting_after_open_services_eligible_stock_and_late_crypto(
+    tmp_path, monkeypatch, capsys, seconds_after_open
+):
+    tab = scheduled_mixed_tab(tmp_path, monkeypatch, capsys, approve_stock=False)
+    reply_at = tab.opens - timedelta(seconds=1)
+    tab_record(tmp_path, "user", "确认全部", reply_at)
+    at = tab.opens + timedelta(seconds=seconds_after_open)
+    tab.clock.at = at
+    requests = slow_foreground_crypto(tab.http, tab.clock, tab.writes)
+    assert tab_command("cycle", tab.plan["id"]) == 0
+    expected = ["US.ABC", "CC.BTCUSDT"] if seconds_after_open == 1 else ["CC.BTCUSDT"]
+    assert [code for code, _ in tab.writes] == expected
+    assert requests[0] == at
+    if seconds_after_open == 1:
+        assert tab.writes[0] == ("US.ABC", at)
+    assert {
+        row["code"] for row in tab_results(capsys) if row["state"] == "filled"
+    } == set(expected)
+
+
+def test_standalone_approve_reports_crypto_expiry_while_stock_opening_is_protected(
+    tmp_path, monkeypatch, capsys
+):
+    tab = scheduled_mixed_tab(tmp_path, monkeypatch, capsys, setup_lead=132)
+    reply_at = tab.opens - timedelta(seconds=125)
+    expires = reply_at + timedelta(seconds=120)
+    tab_record(tmp_path, "user", f"只确认第{tab.crypto_number}项", reply_at)
+    tab.clock.at = tab.opens - timedelta(seconds=10)
+    tab.http.calls.clear()
+
+    def wait(seconds):
+        assert tab.http.calls == []
+        tab.clock.at += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(paper_cli, "sleep_open", wait)
+    assert tab_command("approve", tab.plan["id"]) == 0
+    assert tab.clock.at == expires
+    assert tab.http.calls == []
+    [outcome] = tab_results(capsys)
+    assert (outcome["code"], outcome["state"]) == ("CC.BTCUSDT", "skipped")
+    assert outcome["reason"] in {"late_not_authorized", "late_dispatch_deadline"}
 
 
 @pytest.mark.parametrize("btc_entry", ["90000.15454545", "80000"])

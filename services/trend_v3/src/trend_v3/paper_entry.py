@@ -934,6 +934,13 @@ class PaperEntry:
                 ).fetchone()
                 if late_reply is not None:
                     authorization = (plan_id, line["item"], late_reply.get("event_id"))
+                    if (
+                        authorization in self.late_authorizations
+                        and approved is not None
+                        and quantity_decimal(approved["quantity"]) == 0
+                    ):
+                        self.late_authorizations.remove(authorization)
+                        return self.outcome(line, "denied", reason="ray_denied")
                     reply_at = instant(late_reply.get("at"))
                     by_item = {planned["item"]: planned for planned in plan["lines"]}
                     event = store.execute(
@@ -1734,7 +1741,7 @@ class PaperEntry:
                 return []
         return sorted({instant(line["opens_at"]) for line in plan["lines"]})
 
-    def approved_openings(self, plan_id):
+    def approved_openings(self, plan_id, *, now=None):
         with transaction(self.database) as store:
             plan, _ = self.current(store, plan_id)
             if plan is None:
@@ -1751,9 +1758,17 @@ class PaperEntry:
                 opening = instant(line["opens_at"])
                 at = instant(approval["at"])
                 if (
-                    at is not None and opening is not None and at < opening
-                    and self.attempt(store, line) is None
-                    and self.decision(store, plan_id, line) is None
+                    at is None or opening is None or at >= opening
+                    or self.decision(store, plan_id, line) is not None
+                ):
+                    continue
+                attempt = self.attempt(store, line)
+                if attempt is None:
+                    if now is None or now <= opening + OPEN_WAKE_SLACK:
+                        openings.add(opening)
+                elif (
+                    attempt["reason"] == "awaiting_broker_receipt"
+                    and (now is None or now < opening + OPEN_DISPATCH_SLACK)
                 ):
                     openings.add(opening)
         return sorted(openings)
