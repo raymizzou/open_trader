@@ -126,19 +126,30 @@ def class_version_key(row, page):
 
 def direction_epoch_state(entries):
     """Return the latest board order, scope, and start of the current epoch."""
-    ordered = sorted(entries, key=lambda entry: (instant(entry[0]), instant(entry[1])))
+    buckets = {}
+    for observed_at, page, complete, direction, row_key, row_date in entries:
+        order = (instant(observed_at), instant(page))
+        buckets.setdefault(order, []).append(
+            (complete, direction, tuple(row_key), row_date),
+        )
     latest_order = (None, None)
     latest_scope = (None, None, None)
     since = None
-    for observed_at, page, complete, direction, row_key, row_date in ordered:
-        version = tuple(row_key)
-        if version[0] == "page" and not complete:
-            version = latest_scope[1] or version
-        scope_key = (direction, version, row_date)
-        if scope_key != latest_scope:
-            latest_scope = scope_key
-            since = observed_at if direction is not None else None
-        latest_order = (observed_at, page)
+    for observed_at, page in sorted(buckets):
+        scopes = set()
+        for complete, direction, version, row_date in buckets[observed_at, page]:
+            if version[0] == "page" and not complete:
+                version = latest_scope[1] or version
+            scopes.add((direction, version, row_date))
+        latest_order = (observed_at.isoformat(), page.isoformat())
+        if len(scopes) == 1:
+            [scope_key] = scopes
+            if scope_key != latest_scope:
+                latest_scope = scope_key
+                since = latest_order[0] if scope_key[0] is not None else None
+        else:
+            latest_scope = (None, None, None)
+            since = None
     return latest_order, latest_scope, since
 
 
@@ -980,19 +991,26 @@ def board_observation(state, args, board, observed):
         if entry not in history:
             history.append(entry)
         latest_order, latest_scope, epoch_since = direction_epoch_state(history)
-        latest_at, latest_page = map(instant, latest_order)
+        latest_order = tuple(map(instant, latest_order))
         latest_direction, latest_key, latest_date = latest_scope
         latest_version = list(latest_key) if latest_key is not None else None
         epoch_scope = [latest_direction, latest_version, latest_date]
         epochs[name] = (epoch_scope, epoch_since)
         epoch_start = instant(epoch_since)
         row_key = version_key if rows or board_text(row.get("version")) else None
-        if (observed, updated) < (latest_at, latest_page) and (
+        order = (observed, updated)
+        scope_unverified = (
             direction != latest_direction
             or (row_key is not None and row_key != latest_version)
             or row_date != latest_date
             or epoch_start is None
-            or observed < epoch_start
+        )
+        is_earlier = order < latest_order
+        is_tie_conflict = (
+            order == latest_order and direction is not None and scope_unverified
+        )
+        if is_tie_conflict or (
+            is_earlier and (scope_unverified or observed < epoch_start)
         ):
             stale_observed_classes.add(name)
             changed.add(name)

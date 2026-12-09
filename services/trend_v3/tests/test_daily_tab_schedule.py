@@ -8467,6 +8467,54 @@ def test_subpool_equal_observation_time_prefers_newer_page(host):
 
 
 @pytest.mark.parametrize(
+    ("partial_versions", "complete_page"),
+    [
+        (("v3", "v2"), "17:45"),
+        (("v2", "v3"), "17:45"),
+        (("v3", "v3", "v2"), "17:45"),
+        (("v3", "v2", "v3"), "17:45"),
+        (("v2", "v3", "v3"), "17:45"),
+        (("v3",), "18:00"),
+    ],
+    ids=[
+        "v3-first", "v2-first", "duplicate-start", "duplicate-end",
+        "duplicate-after-v2", "complete-at-tie",
+    ],
+)
+def test_subpool_exact_timestamp_conflict_requires_newer_board(
+    host, partial_versions, complete_page,
+):
+    v2 = open_subpool_board(host, "港股")
+    complete_short_subpool(host, v2)
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    for version in partial_versions:
+        submit_partial_subpool_board(
+            host, v2 | {"version": version}, "21:05", page="18:00",
+        )
+    stale = subpool_board(host, "board", v2, "21:05", page=complete_page)
+    assert stale["candidates"] == []
+    pending = export_subpools(host, "21:06")["classes"]["港股"]
+    assert pending["pending_rescan"] is True and pending["complete"] is False
+    assert pending["subpool_coverage"]["direct_hits"] == []
+
+    host.tick(f"{SUBPOOL_DAY}T22:00")
+    fresh = subpool_board(host, "board", v2, "22:01", page="18:00")
+    assert fresh["candidates"] == ["港股"]
+    rows = [subpool_row("S1", 10, "凉")]
+    assert subpool_directory(host, v2, "22:02", rows)["pending_subpools"] == ["S1"]
+    stock = member("0700.HK", market="HK", instrument_type="stock", data_date=None)
+    leaf = subpool_leaves(host, v2, "22:03", "S1", [stock], page="18:00")
+    assert leaf["complete"] is True
+    current = export_subpools(host, "22:04")["classes"]["港股"]
+    assert current["complete"] is True
+    assert current["subpool_coverage"]["zero_hit_complete"] is True
+
+    host.tick(f"{SUBPOOL_DAY}T23:00")
+    probe = subpool_board(host, "probe", v2, "23:01", page="18:00")
+    assert probe["status"] == "unchanged" and probe["scan_required"] is False
+
+
+@pytest.mark.parametrize(
     ("authorization", "arrival_order", "prior_completion"),
     [
         ("late", "v3_first", False),
