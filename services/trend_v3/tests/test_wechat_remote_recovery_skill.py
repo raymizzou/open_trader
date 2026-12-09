@@ -138,9 +138,10 @@ def test_skill_document_contract() -> None:
     ):
         assert live_marker in body, f"Missing live-verified marker: {live_marker}"
 
-    # Handoff section must require delivery local_cleanup_ok plus exact
-    # output_path absence check only when QR capture occurred (L2), cover
-    # recaptured paths (e.g. $fresh_qr_path), and NEVER recommend unconditional
+    # Handoff section must require verified cleanup only when QR capture
+    # occurred (L2), match deliver_qr.py CLI error output (no attempt reported
+    # local_cleanup_ok: false), check non-empty $qr_path / $fresh_qr_path
+    # directly (no literal placeholder), and NEVER recommend unconditional
     # rm -f when local_cleanup_ok is false (must surface cleanup_error instead).
     handoff_section = body.split("## Post-Login Reopening and Handoff", 1)[1]
     assert "local_cleanup_ok" in handoff_section
@@ -148,6 +149,13 @@ def test_skill_document_contract() -> None:
     assert "output_path" in handoff_section
     assert "cleanup_error" in handoff_section
     assert "rm -f" not in handoff_section
+    assert "<captured_output_path>" not in handoff_section
+    assert '[ -n "$qr_path" ] && test ! -e "$qr_path"' in handoff_section
+    assert (
+        '[ -n "$qr_path" ] && test ! -e "$qr_path"'
+        ' && [ -n "$fresh_qr_path" ] && test ! -e "$fresh_qr_path"'
+        in handoff_section
+    )
     assert "L1" in handoff_section
     assert "$fresh_qr_path" in handoff_section
 
@@ -3318,6 +3326,432 @@ def test_capture_qr_refresh_forces_bounded_restart_without_bypassing_guards(
     assert mixed_recover_caps[0] == 3
     assert out_mixed_recover.read_bytes() == fresh_bytes
 
+    # (o) QR decoded on a conflicting quick-relogin frame during refresh_pending
+    #     must still be remembered as stale if a subsequent clean frame triggers
+    #     the refresh restart and the original QR reappears afterward.
+    clock[0] = 0.0
+    conflict_remember_restarts: list[set[int]] = []
+    conflict_remember_caps = [0]
+    out_conflict_rem = tmp_path / "refresh-conflict-remembers-qr-a.png"
+
+    def cap_conflict_rem(_wid: int, p: Path) -> None:
+        conflict_remember_caps[0] += 1
+        p.write_bytes(fresh_bytes if conflict_remember_caps[0] == 4 else stale_bytes)
+
+    def decode_conflict_rem(_p: Path) -> list[str]:
+        if conflict_remember_caps[0] == 1:
+            return ["http://weixin.qq.com/x/ConflictStaleA12345"]
+        if conflict_remember_caps[0] == 2:
+            return ["http://weixin.qq.com/x/CleanStaleB67890123"]
+        if conflict_remember_caps[0] == 3:
+            return ["http://weixin.qq.com/x/ConflictStaleA12345"]
+        return ["http://weixin.qq.com/x/BrandNewFreshC99999"]
+
+    def ocr_conflict_rem(_p: Path) -> list[str]:
+        if conflict_remember_caps[0] == 1:
+            return ["进入微信", "切换账号", "仅传输文件"]
+        return ["扫码登录", "仅传输文件"]
+
+    res_conflict_rem = capture_wechat_qr.capture_qr(
+        output_path=out_conflict_rem,
+        max_restarts=2,
+        refresh=True,
+        login_window_timeout=2.0,
+        poll_interval=0.5,
+        ps_runner=ps_running,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: login_win,
+        capture_runner=cap_conflict_rem,
+        qr_decoder=decode_conflict_rem,
+        screen_text_reader=ocr_conflict_rem,
+        restart_runner=lambda pids: conflict_remember_restarts.append(pids),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_conflict_rem.status == "qr_ready"
+    assert res_conflict_rem.restarts == 1
+    assert conflict_remember_restarts == [{101}]
+    assert conflict_remember_caps[0] == 4
+    assert out_conflict_rem.read_bytes() == fresh_bytes
+
+
+def test_capture_qr_ignores_small_system_overlay_and_recovers_routine_relogin_popup(
+    tmp_path: Path,
+    skill_scripts,
+) -> None:
+    import capture_wechat_qr
+
+    clock = [0.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    ps_running = _fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n")
+    popup_sheet = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "",
+        "window_number": 4545,
+        "is_onscreen": True,
+        "width": 280,
+        "height": 171,
+    }
+    screen_sharing_pill = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "Window",
+        "window_number": 4547,
+        "is_onscreen": True,
+        "width": 66,
+        "height": 20,
+    }
+    login_win = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "微信",
+        "window_number": 4543,
+        "is_onscreen": True,
+        "width": 280,
+        "height": 380,
+    }
+
+    # (a) Exact live Mini forced-logout 3-window layout: untitled 280x171 sheet
+    #     + macOS 66x20 "Window" screen-sharing pill ahead of 280x380 login window.
+    #     Must NOT falsely raise security_challenge; immediately restarts once from
+    #     the static routine popup (without wasting login_window_timeout), handles
+    #     a blurred spinner on restart #1, and delivers crisp QR on restart #2.
+    restarts: list[set[int]] = []
+    restart_times: list[float] = []
+    captured_wids: list[int] = []
+    out_ok = tmp_path / "popup-recovered.png"
+    fresh_bytes = b"\x89PNG\r\n\x1a\ncrisp-qr-after-popup-recovery"
+
+    def do_restart(pids: set[int]) -> None:
+        restarts.append(pids)
+        restart_times.append(clock[0])
+
+    def capture_step(wid: int, p: Path) -> None:
+        captured_wids.append(wid)
+        p.write_bytes(fresh_bytes)
+
+    def ocr_by_round(_p: Path) -> list[str]:
+        if len(restarts) == 0:
+            return [
+                "提示",
+                "为了你的账号安全，请重新登录。",
+                "我知道了",
+                "进入微信",
+                "切换账号",
+                "仅传输文件",
+            ]
+        if len(restarts) == 1:
+            return ["仅传输文件"]
+        return ["扫码登录", "仅传输文件"]
+
+    def qr_by_round(_p: Path) -> list[str]:
+        if len(restarts) >= 2:
+            return ["http://weixin.qq.com/x/FreshAfterPopup999"]
+        return []
+
+    res_ok = capture_wechat_qr.capture_qr(
+        output_path=out_ok,
+        max_restarts=2,
+        login_window_timeout=2.0,
+        poll_interval=0.5,
+        ps_runner=ps_running,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [popup_sheet, screen_sharing_pill, login_win],
+        capture_runner=capture_step,
+        qr_decoder=qr_by_round,
+        screen_text_reader=ocr_by_round,
+        restart_runner=do_restart,
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_ok.status == "qr_ready"
+    assert res_ok.restarts == 2
+    assert res_ok.qr_host == "weixin.qq.com"
+    assert restarts == [{101}, {101}]
+    assert restart_times[0] == 0.0  # Immediate restart on static routine popup.
+    assert restart_times[1] == 2.0  # Blurred spinner still polls full timeout.
+    assert set(captured_wids) == {4543}
+    assert out_ok.read_bytes() == fresh_bytes
+
+    # (b) Small explicit security-titled dialog on layer 0 STILL hard-stops
+    #     with security_challenge and 0 restarts.
+    for sec_title in ("SMS", "安全验证", "Captcha"):
+        small_sec = {
+            "layer": 0,
+            "owner": "WeChat",
+            "pid": 101,
+            "name": sec_title,
+            "window_number": 4600,
+            "is_onscreen": True,
+            "width": 66,
+            "height": 20,
+        }
+        res_small_sec = capture_wechat_qr.capture_qr(
+            output_path=tmp_path / f"small-sec-{sec_title}.png",
+            max_restarts=2,
+            login_window_timeout=1.0,
+            ps_runner=ps_running,
+            screen_capture_preflight=lambda: True,
+            window_list_provider=lambda w=small_sec: [w, login_win],
+            capture_runner=lambda *_a: pytest.fail("must stop before capture"),
+            qr_decoder=lambda _p: pytest.fail("must stop before decode"),
+            restart_runner=lambda _pids: pytest.fail("must not restart"),
+            monotonic=fake_monotonic,
+            sleep=fake_sleep,
+        )
+        assert res_small_sec.status == "security_challenge"
+        assert res_small_sec.reason == "verification_dialog_ahead_of_login"
+        assert res_small_sec.restarts == 0
+
+    # (c) Large (>=100x80) unknown named dialog ("Window") ahead of login STILL
+    #     fails closed with security_challenge and 0 restarts.
+    large_unknown = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "Window",
+        "window_number": 4601,
+        "is_onscreen": True,
+        "width": 120,
+        "height": 90,
+    }
+    res_large_unk = capture_wechat_qr.capture_qr(
+        output_path=tmp_path / "large-unknown.png",
+        max_restarts=2,
+        login_window_timeout=1.0,
+        ps_runner=ps_running,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [large_unknown, login_win],
+        capture_runner=lambda *_a: pytest.fail("must stop before capture"),
+        qr_decoder=lambda _p: pytest.fail("must stop before decode"),
+        restart_runner=lambda _pids: pytest.fail("must not restart"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_large_unk.status == "security_challenge"
+    assert res_large_unk.reason == "verification_dialog_ahead_of_login"
+    assert res_large_unk.restarts == 0
+
+    # (d) Routine forced-logout popup with max_restarts=0 must NOT restart.
+    clock[0] = 0.0
+    out_no_restart = tmp_path / "popup-no-restart.png"
+    res_no_restart = capture_wechat_qr.capture_qr(
+        output_path=out_no_restart,
+        max_restarts=0,
+        login_window_timeout=1.0,
+        poll_interval=0.5,
+        ps_runner=ps_running,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [popup_sheet, screen_sharing_pill, login_win],
+        capture_runner=lambda _wid, p: p.write_bytes(fresh_bytes),
+        qr_decoder=lambda _p: [],
+        screen_text_reader=lambda _p: [
+            "提示",
+            "为了你的账号安全，请重新登录。",
+            "我知道了",
+        ],
+        restart_runner=lambda _pids: pytest.fail("must not restart when max=0"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_no_restart.status == "qr_not_ready"
+    assert res_no_restart.reason == "routine_relogin_popup_detected"
+    assert res_no_restart.restarts == 0
+    assert res_no_restart.output_path is None
+    assert not out_no_restart.exists()
+
+    # (e) Routine forced-logout popup with refresh=True (no baseline QR) must NOT
+    #     restart blind (stops with refresh_baseline_qr_not_found, 0 restarts).
+    clock[0] = 0.0
+    out_ref_popup = tmp_path / "popup-refresh-no-baseline.png"
+    res_ref_popup = capture_wechat_qr.capture_qr(
+        output_path=out_ref_popup,
+        max_restarts=2,
+        refresh=True,
+        login_window_timeout=1.0,
+        poll_interval=0.5,
+        ps_runner=ps_running,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [popup_sheet, screen_sharing_pill, login_win],
+        capture_runner=lambda _wid, p: p.write_bytes(fresh_bytes),
+        qr_decoder=lambda _p: [],
+        screen_text_reader=lambda _p: [
+            "提示",
+            "为了你的账号安全，请重新登录。",
+            "我知道了",
+        ],
+        restart_runner=lambda _pids: pytest.fail("refresh must not restart blind"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_ref_popup.status == "qr_not_ready"
+    assert res_ref_popup.reason == "refresh_baseline_qr_not_found"
+    assert res_ref_popup.restarts == 0
+    assert res_ref_popup.output_path is None
+    assert not out_ref_popup.exists()
+
+    # (f) Popup containing both routine text AND a real security challenge marker
+    #     still hard-stops immediately as security_challenge with 0 restarts.
+    clock[0] = 0.0
+    res_real_sec = capture_wechat_qr.capture_qr(
+        output_path=tmp_path / "popup-real-challenge.png",
+        max_restarts=2,
+        login_window_timeout=2.0,
+        poll_interval=0.5,
+        ps_runner=ps_running,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [popup_sheet, screen_sharing_pill, login_win],
+        capture_runner=lambda _wid, p: p.write_bytes(fresh_bytes),
+        qr_decoder=lambda _p: [],
+        screen_text_reader=lambda _p: [
+            "提示",
+            "为了你的账号安全，请完成安全验证后重新登录。",
+            "我知道了",
+        ],
+        restart_runner=lambda _pids: pytest.fail("must not restart on challenge"),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_real_sec.status == "security_challenge"
+    assert res_real_sec.reason == "security_challenge_detected"
+    assert res_real_sec.restarts == 0
+
+    # (g) Named layer-0 foreground dialog with missing/unreadable/zero bounds
+    #     must FAIL CLOSED as security_challenge in both capture_qr and
+    #     wait_for_login (never exempted as a tiny overlay).
+    main_win = {
+        "layer": 0,
+        "owner": "WeChat",
+        "pid": 101,
+        "name": "微信",
+        "window_number": 4544,
+        "is_onscreen": True,
+        "width": 900,
+        "height": 680,
+    }
+    for bad_dialog in (
+        {
+            "layer": 0,
+            "owner": "WeChat",
+            "pid": 101,
+            "name": "Window",
+            "window_number": 4602,
+            "is_onscreen": True,
+        },
+        {
+            "layer": 0,
+            "owner": "WeChat",
+            "pid": 101,
+            "name": "Window",
+            "window_number": 4603,
+            "is_onscreen": True,
+            "width": 0,
+            "height": 0,
+        },
+        {
+            "layer": 0,
+            "owner": "WeChat",
+            "pid": 101,
+            "name": "Window",
+            "window_number": 4604,
+            "is_onscreen": True,
+            "width": "bad",
+            "height": None,
+        },
+    ):
+        out_bad = tmp_path / f"bad-bounds-{bad_dialog['window_number']}.png"
+        res_bad_cap = capture_wechat_qr.capture_qr(
+            output_path=out_bad,
+            max_restarts=2,
+            login_window_timeout=1.0,
+            ps_runner=ps_running,
+            screen_capture_preflight=lambda: True,
+            window_list_provider=lambda d=bad_dialog: [d, login_win],
+            capture_runner=lambda *_a: pytest.fail("must stop on unknown-size dialog"),
+            qr_decoder=lambda _p: pytest.fail("must stop before decode"),
+            restart_runner=lambda _pids: pytest.fail("must not restart"),
+            monotonic=fake_monotonic,
+            sleep=fake_sleep,
+        )
+        assert res_bad_cap.status == "security_challenge"
+        assert res_bad_cap.reason == "verification_dialog_ahead_of_login"
+        assert res_bad_cap.restarts == 0
+
+        res_bad_wait = capture_wechat_qr.wait_for_login(
+            timeout=1.0,
+            poll_interval=0.5,
+            ps_runner=ps_running,
+            screen_capture_preflight=lambda: True,
+            window_list_provider=lambda d=bad_dialog: [d, main_win],
+            monotonic=fake_monotonic,
+            sleep=fake_sleep,
+        )
+        assert res_bad_wait.status == "security_challenge"
+        assert res_bad_wait.window_id == bad_dialog["window_number"]
+
+    # (h) Cold-start --refresh seeing a transient routine popup at 0s then a QR
+    #     at 0.5s must capture the cold-start QR directly with 0 restarts (no
+    #     immediate fast-restart in refresh mode).
+    clock[0] = 0.0
+    cold_ps_calls = [0]
+
+    def ps_cold_popup(argv, **_kwargs):
+        cold_ps_calls[0] += 1
+        rows = (
+            ""
+            if cold_ps_calls[0] == 1
+            else f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n"
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout=rows.encode())
+
+    cold_caps = [0]
+    out_cold_popup = tmp_path / "cold-refresh-popup-then-qr.png"
+
+    def cap_cold_popup(_wid: int, p: Path) -> None:
+        cold_caps[0] += 1
+        p.write_bytes(fresh_bytes)
+
+    res_cold_popup = capture_wechat_qr.capture_qr(
+        output_path=out_cold_popup,
+        max_restarts=2,
+        refresh=True,
+        login_window_timeout=2.0,
+        poll_interval=0.5,
+        ps_runner=ps_cold_popup,
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [popup_sheet, login_win],
+        capture_runner=cap_cold_popup,
+        qr_decoder=lambda _p: (
+            []
+            if cold_caps[0] == 1
+            else ["http://weixin.qq.com/x/ColdRefreshQrAfterPopup"]
+        ),
+        screen_text_reader=lambda _p: (
+            ["提示", "为了你的账号安全，请重新登录。", "我知道了"]
+            if cold_caps[0] == 1
+            else ["扫码登录", "仅传输文件"]
+        ),
+        restart_runner=lambda _pids: pytest.fail(
+            "cold-start refresh must not fast-restart before deadline"
+        ),
+        monotonic=fake_monotonic,
+        sleep=fake_sleep,
+    )
+    assert res_cold_popup.status == "qr_ready"
+    assert res_cold_popup.restarts == 0
+    assert cold_caps[0] == 2
+    assert out_cold_popup.read_bytes() == fresh_bytes
+
 
 def test_capture_qr_detects_quick_relogin_without_restart(
     tmp_path: Path,
@@ -4655,6 +5089,10 @@ def test_open_trend_pro_swift_self_test_and_static_audit() -> None:
     assert "unnamedCoveringOverlay" in source
     assert "activateOfficialWeChatWithHooks" in source
     assert "openOfficialWeChatBundle" in source
+    assert "pumpRunLoop" in source
+    assert "RunLoop.current.run" in source
+    assert "sleepStep: { step in pumpRunLoop(for: step) }" in source
+    assert "pumpRunLoop(for: step)" in source
     assert "deadlineUptime" in source
     assert "systemUptime" in source
     assert '"/usr/bin/open"' in source
