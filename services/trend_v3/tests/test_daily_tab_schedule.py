@@ -8444,6 +8444,63 @@ def test_subpool_same_direction_version_bounce_requires_new_scan(host, interveni
     assert current["subpool_coverage"]["direct_hits"] == []
 
 
+def test_subpool_equal_observation_time_prefers_newer_page(host):
+    v2 = open_subpool_board(host, "港股")
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    submit_partial_subpool_board(host, v2 | {"version": "v3"}, "21:05", page="18:00")
+    older = subpool_board(host, "board", v2, "21:05", page="17:45")
+    assert older["candidates"] == []
+
+    host.tick(f"{SUBPOOL_DAY}T22:00")
+    fresh = subpool_board(host, "board", v2, "22:01", page="18:00")
+    assert fresh["candidates"] == ["港股"]
+    directory = subpool_directory(host, v2, "22:02", [subpool_row("S1", 10, "凉")])
+    assert directory["pending_subpools"] == ["S1"]
+    stock = member("0700.HK", market="HK", instrument_type="stock", data_date=None)
+    leaf = subpool_leaves(host, v2, "22:03", "S1", [stock], page="18:00")
+    assert leaf["complete"] is True
+    assert export_subpools(host, "22:04")["classes"]["港股"]["complete"] is True
+
+    host.tick(f"{SUBPOOL_DAY}T23:00")
+    probe = subpool_board(host, "probe", v2, "23:01", page="18:00")
+    assert probe["status"] == "unchanged" and probe["scan_required"] is False
+
+
+@pytest.mark.parametrize("authorization", ["late", "confirmed"])
+def test_subpool_scan_must_start_in_current_version_epoch(host, authorization):
+    v2 = open_subpool_board(host, "港股")
+    rows = [subpool_row("S1", 10, "凉")]
+    stock = member("0700.HK", market="HK", instrument_type="stock", data_date=None)
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    submit_partial_subpool_board(host, v2 | {"version": "v3"}, "21:05")
+    submit_partial_subpool_board(host, v2, "21:08")
+
+    board_at = "21:02" if authorization == "late" else "21:08"
+    result = subpool_board(host, "board", v2, board_at)
+    assert result["candidates"] == ([] if authorization == "late" else ["港股"])
+    early = subpool_directory(host, v2, "21:03", rows)
+    assert early["status"] == "unverified" and early["complete"] is False
+    early_leaf = subpool_leaves(host, v2, "21:04", "S1", [stock])
+    assert early_leaf["status"] == "unverified" and early_leaf["complete"] is False
+
+    if authorization == "late":
+        host.tick(f"{SUBPOOL_DAY}T22:00")
+        recovered = subpool_board(host, "board", v2, "22:01")
+        assert recovered["candidates"] == ["港股"]
+        directory_at, leaf_at, cutoff = "22:03", "22:04", "22:05"
+    else:
+        directory_at, leaf_at, cutoff = "21:09", "21:10", "21:11"
+    assert subpool_directory(host, v2, directory_at, rows)["pending_subpools"] == ["S1"]
+    assert subpool_leaves(host, v2, leaf_at, "S1", [stock])["complete"] is True
+    current = export_subpools(host, cutoff)["classes"]["港股"]
+    assert current["complete"] is True
+    assert current["subpool_coverage"]["zero_hit_complete"] is True
+
+    host.tick(f"{SUBPOOL_DAY}T23:00")
+    probe = subpool_board(host, "probe", v2, "23:01")
+    assert probe["status"] == "unchanged" and probe["scan_required"] is False
+
+
 def test_subpool_steady_direction_partial_without_version_preserves_scan(host):
     v2 = open_subpool_board(host, "港股")
     complete_short_subpool(host, v2)

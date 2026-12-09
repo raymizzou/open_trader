@@ -1000,21 +1000,39 @@ def board_observation(state, args, board, observed):
         if completed_invalidated or pending_invalidated:
             changed.add(name)
         prior_observation = observed_scopes.get(name)
-        if prior_observation and observed < instant(prior_observation[0]):
-            _, prior_direction, prior_key, prior_date = prior_observation
+        if prior_observation and len(prior_observation) == 4:
+            prior_at, prior_direction, prior_key, prior_date = prior_observation
+            # Older scopes only stored a page clock for page-keyed classes.
+            prior_page = (
+                prior_key[1] if prior_key and prior_key[0] == "page" else current
+            )
+            prior_observation = [
+                prior_at, prior_page, prior_direction, prior_key, prior_date, None,
+            ]
+        prior_at, prior_page, prior_direction, prior_key, prior_date, prior_since = (
+            prior_observation or [None] * 6
+        )
+        if prior_at and (observed, updated) < (instant(prior_at), instant(prior_page)):
             if (
                 direction != prior_direction
                 or (row_key is not None and prior_key not in (None, row_key))
                 or row_date != prior_date
+                or (prior_since is not None and observed < instant(prior_since))
             ):
                 stale_observed_classes.add(name)
                 changed.add(name)
         else:
-            effective_key = row_key
-            if effective_key is None and prior_observation:
-                effective_key = prior_observation[2]
+            effective_key = row_key if row_key is not None else prior_key
+            epoch_since = None
+            if direction is not None:
+                epoch_since = observed.isoformat()
+                if prior_since is not None and (direction, effective_key, row_date) == (
+                    prior_direction, prior_key, prior_date,
+                ):
+                    epoch_since = prior_since
             observed_scopes[name] = [
-                observed.isoformat(), direction, effective_key, row_date,
+                observed.isoformat(), current, direction, effective_key, row_date,
+                epoch_since,
             ]
     if changed:
         scope["reopened_direction_classes"] = sorted(
@@ -1277,6 +1295,9 @@ def board_observation(state, args, board, observed):
             close_checks=completion_checks[name],
             prior_direction=prior_completion_direction(scope, name, key, row_date),
         ):
+            observation = observed_scopes.get(name)
+            if observation and len(observation) == 6 and observation[5] is not None:
+                candidate["direction_since"] = observation[5]
             market = candidate["market"]
             proofs = (
                 calendar_proofs if market is None
@@ -1888,6 +1909,9 @@ def subpool_close_pairs(candidate, facts):
 
 def subpool_observation(state, scope, args, payload, candidate, page_stamp, observed):
     if candidate.get("parent_temperature_verified") is not True:
+        return {"status": "unverified", "complete": False}
+    direction_since = instant(candidate.get("direction_since"))
+    if direction_since is not None and observed < direction_since:
         return {"status": "unverified", "complete": False}
     name, page = payload["group"], payload["page"]
     tracker = scope.setdefault("pending_subpools", {})
