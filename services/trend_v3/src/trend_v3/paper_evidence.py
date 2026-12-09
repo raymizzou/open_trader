@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .freshness import is_opening_data_fresh
-from .market_calendars import CASH_CALENDAR_MARKET_ALIASES
+from .market_calendars import cash_calendar_market
 from .paper_public import format_quantity as format_quantity
 from .paper_public import quantity_decimal as quantity_decimal
 
@@ -55,11 +55,6 @@ BRIDGE_MARKETS = {
     "加密货币": "CRYPTO",
     "CC": "CRYPTO",
 }
-
-_CALENDAR_MARKET_ALIASES = CASH_CALENDAR_MARKET_ALIASES | dict.fromkeys(
-    ("CRYPTO", "加密币", "加密现货", "加密货币", "CC"), "CRYPTO",
-)
-
 
 def bridge_projection(report):
     for direction in SIGNALS:
@@ -299,13 +294,6 @@ def receipt(proof, owner, market, kind, expected):
     )
 
 
-def _entry_market(market):
-    if not isinstance(market, str):
-        return None
-    normalized = market.strip().upper()
-    return _CALENDAR_MARKET_ALIASES.get(normalized, normalized)
-
-
 def target(collection, market, report_day):
     """Resolve one verified target per market, rejecting conflicting aliases."""
     dates = collection.get("targets")
@@ -313,10 +301,10 @@ def target(collection, market, report_day):
     if not (isinstance(dates, dict) and isinstance(proofs, dict) and report_day):
         return None
     basis = report_day - timedelta(days=1)
-    canonical = _entry_market(market)
+    canonical = cash_calendar_market(market)
     verified = set()
     for label, value in dates.items():
-        if _entry_market(label) != canonical:
+        if cash_calendar_market(label) != canonical:
             continue
         proof = proofs.get(label)
         if value is None and (

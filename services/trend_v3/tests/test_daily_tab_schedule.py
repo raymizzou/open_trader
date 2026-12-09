@@ -6884,6 +6884,157 @@ def test_builtin_calendars_archive_only_operator_withdrawals(host, withdraw):
         assert saved["board"]["calendar_proofs"]["HK"] == half
 
 
+@pytest.mark.parametrize("mode", ["cli", "builtin"])
+def test_hourly_2026_calendar_alias_drives_named_and_composite_scans(
+    host, tmp_path, mode,
+):
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, day, corrected = "2026-12-09", "2026-12-08", "2026-12-07"
+    proof = alias_equity_calendar(report_day, day, corrected)
+    applicability = (
+        run_calendar_override_cli(
+            tmp_path, report_day, {"cn_equity": proof}, runner=host.run_offline,
+        )
+        if mode == "cli"
+        else {
+            "builtin": True, "targets": {"cn_equity": corrected},
+            "target_evidence": {"cn_equity": proof},
+        }
+    )
+    stale = group("stale CN", market="CN", version="v1", data_date=day)
+    named = group("corrected CN", market="CN", version="v1", data_date=corrected)
+    composite = group("composite", market=None, version="v1", data_date=day)
+    rows = [stale, named, composite]
+    page = f"{day}T17:40+08:00"
+
+    def submit(action, clock, stamp, visible):
+        payload = board(f"{day}T{clock}", stamp, visible)
+        return host.skill(action, payload | {"applicability": applicability})
+
+    host.tick(f"{day}T16:00:00")
+    submit("board", "16:01:00", f"{day}T09:10+08:00", [
+        row | {"version": "v0"} for row in rows
+    ])
+    host.tick(f"{day}T19:00:00")
+    observed = submit("board", "19:01:00", page, rows)
+    expected = [named["name"], composite["name"]]
+    assert observed["publishable_classes"] == observed["candidates"] == expected
+    good = member("CN-good", market="CN", data_date=corrected)
+    outdated = member("CN-outdated", market="CN", data_date=day)
+    scans = ((named["name"], [good]), (composite["name"], [good, outdated]))
+    for name, members in scans:
+        scanned = host.skill("members", membership(
+            name, f"{day}T19:02:00", members, page_timestamp=f"{day}T16:30+08:00",
+        ))
+        assert scanned["complete"] is True
+        actual = [
+            (row["instrument_id"], row["data_date"]) for row in scanned["members"]
+        ]
+        assert actual == [("CN-good", corrected)]
+        if name == composite["name"]:
+            assert [row["instrument_id"] for row in scanned["stale_members"]] == [
+                "CN-outdated",
+            ]
+    result = host.run_offline(
+        visual_export_command(
+            host, f"{day}T19:05+08:00", day=report_day,
+            launched_at=f"{day}T16:00+08:00",
+        ),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    saved = json.loads(result.stdout)["classes"]
+    assert set(saved) == set(expected)
+    assert all(row["complete"] is True for row in saved.values())
+    host.tick(f"{day}T20:00:00")
+    probe = submit("probe", "20:01:00", page, rows)
+    assert probe["status"] == "unchanged" and probe["scan_required"] is False
+
+
+@pytest.mark.parametrize("mode", ["cli", "builtin", "target-only-alias"])
+def test_hourly_2027_calendar_alias_preserves_override_and_completes(
+    host, tmp_path, mode,
+):
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, day = "2027-01-05", "2027-01-04"
+    proof = alias_equity_calendar(report_day, day, day)
+    if mode == "cli":
+        calendars = run_calendar_override_cli(
+            tmp_path, report_day, {"cn_equity": proof}, runner=host.run_offline,
+        )
+    else:
+        targets = {"cn_equity": day}
+        if mode == "target-only-alias":
+            targets["CN"] = day
+        calendars = {
+            "builtin": True, "targets": targets,
+            "target_evidence": {"cn_equity": proof},
+        }
+    page = f"{day}T17:40+08:00"
+    labels = ["CN", "cn_equity"]
+    rows = [group(label, market=label, version="v1", data_date=day) for label in labels]
+
+    def submit(action, clock, stamp, visible):
+        payload = board(f"{day}T{clock}", stamp, visible) | {"applicability": calendars}
+        return host.skill(action, payload)
+
+    host.tick(f"{day}T16:00:00")
+    submit("board", "16:01:00", f"{day}T09:10+08:00", [
+        row | {"version": "v0"} for row in rows
+    ])
+    host.tick(f"{day}T19:00:00")
+    saved = submit("board", "19:01:00", page, rows)
+    assert saved["publishable_classes"] == saved["candidates"] == labels
+    for label in labels:
+        scan = host.skill("members", membership(
+            label, f"{day}T19:02:00", [member("member", market=label, data_date=day)],
+            page_timestamp=f"{day}T16:10+08:00",
+        ))
+        assert scan["complete"] is True
+    result = host.run_offline(
+        visual_export_command(
+            host, f"{day}T19:05+08:00", day=report_day,
+            launched_at=f"{day}T16:00+08:00",
+        ),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    saved = json.loads(result.stdout)["classes"]
+    assert set(saved) == set(labels)
+    assert all(value["complete"] for value in saved.values())
+    host.tick(f"{day}T20:00:00")
+    probe = submit("probe", "20:01:00", page, rows)
+    assert probe["status"] == "unchanged" and probe["scan_required"] is False
+
+
+@pytest.mark.parametrize("withdraw", [True, False], ids=["withdrawn", "conflicting"])
+def test_hourly_operator_calendar_alias_vetoes_cn_class(host, tmp_path, withdraw):
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, day, earlier = "2026-12-09", "2026-12-08", "2026-12-07"
+    parent = group(
+        "中国A股", market="CN", version="v1", data_date=day, temperature="温",
+    )
+    flow = completed_named_market_scan(
+        host, day, report_day, parent, {"builtin": True}, "15:05",
+    )
+    overrides = {"cn_equity": {"state": "unknown"}} if withdraw else {
+        "CN": alias_equity_calendar(report_day, day, day),
+        "cn_equity": alias_equity_calendar(report_day, day, earlier),
+    }
+    calendars = run_calendar_override_cli(
+        tmp_path, report_day, overrides, runner=host.run_offline,
+    )
+    host.tick(f"{day}T20:00:00")
+    result = flow.submit("board", "20:02:00", calendars)
+    assert result["publishable_classes"] == result["candidates"] == []
+    if withdraw:
+        saved = flow.snapshot("20:05")
+        assert saved["classes"][parent["name"]]["status"] == "pending_rescan"
+
+
 def test_visual_named_market_alias_withdrawal_blocks_cn_class(host):
     day, report_day, name = "2026-12-08", "2026-12-09", "中国A股"
     parent = group(name, market="CN", version="v1", data_date=day, temperature="温")

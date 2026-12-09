@@ -142,3 +142,78 @@ def test_hk_cash_close_floor_uses_verified_exchange_metadata():
         assert time(market, "2026-12-08") is None
     for market in ("SH", "SZ", "cn_equity", "中国A股", "中国ETF", "SHFE"):
         assert time(market, "2026-12-08") == "15:00"
+
+
+def run_calendar_override_cli(tmp_path, report_day, overrides, *, runner=None):
+    path = tmp_path / "calendar-alias-overrides.json"
+    path.write_text(json.dumps(overrides))
+    result = (runner or subprocess.run)(
+        [
+            sys.executable, str(SKILL / "collection.py"),
+            "builtin-calendars", "--day", report_day, "--input", str(path),
+        ],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def alias_equity_calendar(report_day, basis, target):
+    return {
+        "state": "verified", "kind": "equity", "source": "fixture alias override",
+        "report_date": report_day, "basis_date": basis,
+        "covered_through": basis, "sessions": [target],
+    }
+
+
+def test_calendar_alias_overrides_replace_builtin_cash_defaults(tmp_path):
+    from trend_v3.market_calendars import market_component_floor
+
+    report_day, basis, corrected = "2026-12-09", "2026-12-08", "2026-12-07"
+    cn = alias_equity_calendar(report_day, basis, corrected)
+    resolved = run_calendar_override_cli(tmp_path, report_day, {"cn_equity": cn})
+    assert resolved["targets"] == {
+        **dict.fromkeys(("CFFEX", "SHFE", "HK", "US", "加密币"), basis),
+        "cn_equity": corrected,
+    }
+    assert "CN" not in resolved["target_evidence"]
+    assert resolved["target_evidence"]["cn_equity"] == cn
+    assert resolved["explicit_withdrawals"] == []
+    crypto = cn | {"kind": "continuous", "sessions": []}
+    crypto_resolved = run_calendar_override_cli(
+        tmp_path, report_day, {"CRYPTO": crypto},
+    )
+    assert crypto_resolved["targets"] == {
+        **dict.fromkeys(("CN", "CFFEX", "SHFE", "HK", "US"), basis),
+        "CRYPTO": basis,
+    }
+    assert "加密币" not in crypto_resolved["target_evidence"]
+    assert market_component_floor("CRYPTO", basis) is None
+
+
+def test_calendar_alias_overrides_distinguish_generated_and_explicit_unknowns(tmp_path):
+    from trend_v3.market_calendars import builtin_applicability
+
+    report_day, basis = "2027-01-05", "2027-01-04"
+    proof = alias_equity_calendar(report_day, basis, basis)
+    resolved = run_calendar_override_cli(tmp_path, report_day, {"cn_equity": proof})
+    assert "CN" not in resolved["targets"]
+    assert resolved["targets"]["cn_equity"] == basis
+    assert resolved["explicit_withdrawals"] == []
+    for market in ("CFFEX", "SHFE", "HK", "US"):
+        assert resolved["targets"][market] is None
+
+    withdrawn = run_calendar_override_cli(
+        tmp_path, "2026-12-09", {"cn_equity": {"state": "unknown"}},
+    )
+    assert "CN" not in withdrawn["targets"]
+    assert withdrawn["targets"]["cn_equity"] is None
+    assert withdrawn["explicit_withdrawals"] == ["cn_equity"]
+
+    report_day, basis, earlier = "2026-12-09", "2026-12-08", "2026-12-07"
+    conflicting = builtin_applicability(report_day, overrides={
+        "CN": alias_equity_calendar(report_day, basis, basis),
+        "cn_equity": alias_equity_calendar(report_day, basis, earlier),
+    })
+    assert conflicting["targets"]["CN"] == basis
+    assert conflicting["targets"]["cn_equity"] == earlier

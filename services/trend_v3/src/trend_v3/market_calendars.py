@@ -32,6 +32,7 @@ CASH_CALENDAR_MARKET_ALIASES = {
     ),
     **dict.fromkeys(("HK", "HK_EQUITY", "港股", "香港股票", "香港ETF"), "HK"),
     **dict.fromkeys(("US", "US_EQUITY", "美股", "美国股票", "美国ETF"), "US"),
+    **dict.fromkeys(("CRYPTO", "加密币", "加密现货", "加密货币", "CC"), "CRYPTO"),
 }
 
 _HOLIDAYS = {
@@ -127,8 +128,15 @@ def builtin_market_calendars(report_day: str, *, markets=None) -> dict[str, dict
 
 def builtin_applicability(report_day: str, *, overrides: dict | None = None) -> dict:
     calendars = builtin_market_calendars(report_day)
-    if overrides is not None:
-        calendars.update(overrides)
+    overrides = overrides or {}
+    override_families = {
+        cash_calendar_market(market) for market in overrides
+        if isinstance(market, str) and market.strip()
+    }
+    calendars = {
+        market: proof for market, proof in calendars.items()
+        if cash_calendar_market(market) not in override_families
+    } | overrides
     # Preserve caller-supplied proof even when its shape cannot resolve a date.
     targets = target_dates(report_day, {
         market: proof if isinstance(proof, dict) and (
@@ -141,6 +149,15 @@ def builtin_applicability(report_day: str, *, overrides: dict | None = None) -> 
         "calendars": calendars,
         "targets": targets,
         "target_evidence": calendars.copy(),
+        "explicit_withdrawals": sorted(
+            market for market, proof in overrides.items()
+            if isinstance(market, str) and market.strip() and market != "BOARD"
+            and targets.get(market) is None
+            and (
+                proof is None
+                or isinstance(proof, dict) and proof.get("state") in (None, "unknown")
+            )
+        ),
     }
 
 

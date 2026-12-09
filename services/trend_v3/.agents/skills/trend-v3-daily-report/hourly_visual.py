@@ -152,10 +152,21 @@ def verified_market_calendar(board, market, report_day, observed):
     targets, proofs = scope.get("targets"), scope.get("target_evidence")
     if not isinstance(targets, dict) or not isinstance(proofs, dict):
         return None, None
-    target, proof = targets.get(market), proofs.get(market)
-    return (target, proof) if valid_market_calendar(
-        market, target, proof, report_day, observed,
-    ) else (None, None)
+    matched_days, matched_proofs = set(), {}
+    for label, target in targets.items():
+        if not board_text(label) or cash_calendar_market(label) != family:
+            continue
+        proof = proofs.get(label)
+        if valid_market_calendar(label, target, proof, report_day, observed):
+            matched_days.add(target)
+            matched_proofs[label] = proof
+    if len(matched_days) != 1:
+        return None, None
+    target = matched_days.pop()
+    proof = close_floor_proof(matched_proofs, market, target, report_day, observed)
+    if proof is None:
+        proof = matched_proofs.get(market, next(iter(matched_proofs.values())))
+    return target, proof
 
 
 def verified_market_target(board, market, report_day, observed):
@@ -170,8 +181,10 @@ def calendar_evidence_for_targets(board, targets):
     if not isinstance(proofs, dict):
         return {}
     return {
-        market: proofs[market] for market, target in targets.items()
+        market: proof for market, target in targets.items()
         if target is not None
+        and isinstance(proof := proofs.get(market), dict)
+        and proof.get("state") == "verified"
     }
 
 
@@ -248,10 +261,19 @@ def with_builtin_applicability(payload, day, *, enabled):
         return payload
     operator_withdrawals = explicit_calendar_withdrawals(payload)
     base = builtin_applicability(day)
+    override_families = {
+        cash_calendar_market(market)
+        for field in ("targets", "target_evidence")
+        if isinstance(explicit.get(field), dict)
+        for market in explicit[field] if board_text(market)
+    }
     resolved = {"explicit_withdrawals": sorted(operator_withdrawals)}
     for key in ("targets", "target_evidence"):
         override = explicit.get(key, {})
-        resolved[key] = base[key] | override if isinstance(override, dict) else override
+        resolved[key] = (
+            without_calendar_families(base[key], override_families) | override
+            if isinstance(override, dict) else override
+        )
     if operator_withdrawals:
         proofs = resolved["target_evidence"]
         resolved["target_evidence"] = (
@@ -1160,6 +1182,17 @@ def strict_member_targets_for(row_date, member_targets):
     return set(member_targets) != {"BOARD"} or member_targets["BOARD"] != row_date
 
 
+def member_target_for_market(member_targets, market, default=None):
+    family = cash_calendar_market(market)
+    matches = {
+        valid_date(target) for label, target in member_targets.items()
+        if cash_calendar_market(label) == family
+    }
+    if not matches:
+        return default
+    return matches.pop() if len(matches) == 1 else None
+
+
 def verified_members(
     proof, row_date, observed_date=None, *,
     page=CLASS_COMPONENTS, legacy_series=False, member_targets=None,
@@ -1230,7 +1263,7 @@ def verified_members(
             fact["expiry_group"] = expiry
         expected = None if strict_member_targets else row_date
         if member_targets is not None:
-            expected = member_targets.get(row["market"], expected)
+            expected = member_target_for_market(member_targets, row["market"], expected)
         if data_date == expected:
             calendar = close_floor_proof(
                 calendar_proofs, row["market"], data_date, report_day, observed,

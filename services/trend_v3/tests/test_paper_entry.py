@@ -14023,6 +14023,112 @@ def test_malformed_parent_market_cannot_bypass_post_open_date_gate(
     assert sdk.calls == sdk.quote_calls == []
 
 
+def alias_calendar_preflight(tmp_path, report_day, calendars):
+    cutoff = f"{report_day}T09:35:00+08:00"
+    projection, selection, info = dec8_bridge(
+        tmp_path,
+        [("中国A股", 83, "green", [
+            ("600566.SH", "济川药业", 85, "热", "stock", ["温转热"], "qualified"),
+        ])],
+        cutoff=cutoff,
+        report_day=report_day,
+    )
+    collection = projection["collection"]
+    [parent] = collection["parent_board"]["groups"]
+    parent.update(market="CN", temperature="温")
+    [row] = paper_facts.retained_bridge(
+        projection, selection, info, tmp_path, for_paper=True,
+    )
+    collection.update(calendars)
+
+    def preflight(observation):
+        sdk = BridgeOpenD()
+        sdk.snapshot_time = f"{report_day} 09:36:00"
+        settings = paper_settings()
+        settings["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+        broker = FutuPaperBroker(settings, sdk=sdk)
+        [result] = paper_facts.preflight_observations(
+            [observation], projection, selection, tmp_path, broker,
+            datetime.fromisoformat(f"{report_day}T09:36:00+08:00"),
+            allow_late=True,
+        ).values()
+        return result, sdk
+
+    return projection, parent, row, preflight
+
+
+def test_paper_2026_calendar_alias_rejects_stale_parent_and_accepts_corrected(tmp_path):
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, basis, corrected = "2026-12-09", "2026-12-08", "2026-12-07"
+    proof = alias_equity_calendar(report_day, basis, corrected)
+    calendars = run_calendar_override_cli(tmp_path, report_day, {"cn_equity": proof})
+    projection, parent, row, preflight = alias_calendar_preflight(
+        tmp_path, report_day, calendars,
+    )
+    collection = projection["collection"]
+    report_date = paper_evidence.day(report_day)
+    for label in ("CN", "cn_equity"):
+        assert paper_evidence.target(collection, label, report_date) == (
+            paper_evidence.day(corrected)
+        )
+    stale, sdk = preflight(row)
+    assert stale["reason"] == "parent_market_data_unverified"
+    assert sdk.calls == sdk.quote_calls == []
+    assert paper_evidence.parent_class_entry_gap(projection, row) == stale["reason"]
+    parent["row_date"] = corrected
+    accepted = row | {"target_day": corrected, "actual_day": corrected}
+    assert paper_evidence.parent_class_entry_gap(projection, accepted) is None
+    result, sdk = preflight(accepted)
+    assert "route" in result and sdk.quote_calls
+
+
+def test_paper_2027_calendar_alias_reaches_cn_sdk_and_keeps_hk_closed(tmp_path):
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, basis = "2027-01-05", "2027-01-04"
+    proof = alias_equity_calendar(report_day, basis, basis)
+    calendars = run_calendar_override_cli(tmp_path, report_day, {"cn_equity": proof})
+    projection, _, row, preflight = alias_calendar_preflight(
+        tmp_path, report_day, calendars,
+    )
+    collection = projection["collection"]
+    report_date = paper_evidence.day(report_day)
+    for label in ("CN", "cn_equity"):
+        assert paper_evidence.target(collection, label, report_date) == (
+            paper_evidence.day(basis)
+        )
+    assert paper_evidence.parent_class_entry_gap(projection, row) is None
+    accepted, sdk = preflight(row)
+    assert "route" in accepted and sdk.quote_calls
+    assert paper_evidence.target(collection, "HK", report_date) is None
+    blocked, sdk = preflight(row | {"market": "HK"})
+    assert blocked["reason"] == "market_calendar_unverified"
+    assert sdk.calls == sdk.quote_calls == []
+
+
+@pytest.mark.parametrize("withdraw", [True, False], ids=["withdrawn", "conflicting"])
+def test_paper_operator_calendar_alias_veto_blocks_preflight(tmp_path, withdraw):
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, basis, earlier = "2026-12-09", "2026-12-08", "2026-12-07"
+    overrides = {"cn_equity": {"state": "unknown"}} if withdraw else {
+        "CN": alias_equity_calendar(report_day, basis, basis),
+        "cn_equity": alias_equity_calendar(report_day, basis, earlier),
+    }
+    calendars = run_calendar_override_cli(tmp_path, report_day, overrides)
+    projection, _, row, preflight = alias_calendar_preflight(
+        tmp_path, report_day, calendars,
+    )
+    for label in ("CN", "cn_equity"):
+        assert paper_evidence.target(
+            projection["collection"], label, paper_evidence.day(report_day),
+        ) is None
+    result, sdk = preflight(row)
+    assert result["reason"] == "market_calendar_unverified"
+    assert sdk.calls == sdk.quote_calls == []
+
+
 def test_post_open_cash_alias_withdrawal_blocks_preflight_before_sdk_calls(tmp_path):
     report_day = "2026-12-09"
     cutoff = f"{report_day}T09:35:00+08:00"
