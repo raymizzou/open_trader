@@ -24,11 +24,15 @@ _US_HOLIDAYS = frozenset({
 
 HK_HALF_DAYS_2026 = frozenset({"2026-02-16", "2026-12-24", "2026-12-31"})
 
-_CN_DAYTIME_MARKETS = frozenset({
-    "CN", "SH", "SZ", "CN_EQUITY", "A股", "中国A股", "A股股票", "A股ETF",
-    "ETF基金", "中国ETF", "SHFE",
-})
-_HK_CASH_MARKETS = frozenset({"HK", "HK_EQUITY", "港股", "香港股票", "香港ETF"})
+CASH_CALENDAR_MARKET_ALIASES = {
+    **dict.fromkeys(
+        ("CN", "SH", "SZ", "CN_EQUITY", "A股", "中国A股", "A股股票", "A股ETF",
+         "ETF基金", "中国ETF"),
+        "CN",
+    ),
+    **dict.fromkeys(("HK", "HK_EQUITY", "港股", "香港股票", "香港ETF"), "HK"),
+    **dict.fromkeys(("US", "US_EQUITY", "美股", "美国股票", "美国ETF"), "US"),
+}
 
 _HOLIDAYS = {
     "CN": _CHINA_HOLIDAYS,
@@ -140,6 +144,14 @@ def builtin_applicability(report_day: str, *, overrides: dict | None = None) -> 
     }
 
 
+def cash_calendar_market(market):
+    """Resolve cash aliases while keeping distinct derivative markets separate."""
+    if not isinstance(market, str):
+        return None
+    label = market.strip().upper()
+    return CASH_CALENDAR_MARKET_ALIASES.get(label, label)
+
+
 def _hk_cash_close(target_day, proof):
     if isinstance(proof, dict) and proof.get("state") == "verified":
         closes = proof.get("session_closes")
@@ -159,12 +171,12 @@ def market_component_floor(
     proof: dict | None = None,
 ) -> datetime | None:
     """Earliest component page for a daytime exchange's target session."""
-    label = market.strip().upper() if isinstance(market, str) else None
-    if label in _CN_DAYTIME_MARKETS:
+    label = cash_calendar_market(market)
+    if label in ("CN", "SHFE"):
         close = "15:00"
     elif label == "CFFEX":
         close = "15:00" if group == "股指期货" else "15:15"
-    elif label in _HK_CASH_MARKETS:
+    elif label == "HK":
         close = _hk_cash_close(target_day, proof)
     else:
         return None

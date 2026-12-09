@@ -13941,3 +13941,83 @@ def test_historical_temperature_board_gates_openings_before_routes(tmp_path):
     blocked, skipped = paper_evidence.candidates(verified_report, verified_facts)
     assert blocked == []
     assert {"code": "ABC", "reason": "parent_class_temperature_ineligible"} in skipped
+
+
+def test_cash_and_derivative_calendar_targets_are_independent():
+    report_day = paper_evidence.day("2026-12-26")
+    basis = "2026-12-25"
+    targets = {"HK": "2026-12-24", "香港期货": "2026-12-25"}
+    proofs = {
+        market: {
+            "state": "verified",
+            "kind": "equity",
+            "report_date": report_day.isoformat(),
+            "basis_date": basis,
+            "covered_through": basis,
+            "sessions": [session],
+            "source": f"fixture verified {market} calendar",
+        }
+        for market, session in targets.items()
+    }
+    collection = {"targets": targets, "target_evidence": proofs}
+    assert paper_evidence.target(collection, "HK", report_day) == paper_evidence.day(
+        "2026-12-24"
+    )
+    assert paper_evidence.target(
+        collection, "香港期货", report_day
+    ) == paper_evidence.day("2026-12-25")
+    del collection["targets"]["HK"]
+    del collection["target_evidence"]["HK"]
+    assert paper_evidence.target(collection, "HK", report_day) is None
+
+
+@pytest.mark.parametrize("parent_market", ["", "   ", 123, []])
+def test_malformed_parent_market_cannot_bypass_post_open_date_gate(
+    tmp_path, parent_market
+):
+    report_day = "2026-12-09"
+    cutoff = f"{report_day}T09:35:00+08:00"
+    projection, selection, info = dec8_bridge(
+        tmp_path,
+        [
+            (
+                LAODENG,
+                83,
+                "green",
+                [
+                    (
+                        "600566.SH",
+                        "济川药业",
+                        85,
+                        "热",
+                        "stock",
+                        ["温转热"],
+                        "qualified",
+                    ),
+                ],
+            ),
+        ],
+        cutoff=cutoff,
+        report_day=report_day,
+    )
+    [parent] = projection["collection"]["parent_board"]["groups"]
+    parent.update(row_date=DEC7, market=parent_market, temperature="温")
+    [row] = paper_facts.retained_bridge(
+        projection, selection, info, tmp_path, for_paper=True
+    )
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{report_day} 09:36:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    broker = FutuPaperBroker(config, sdk=sdk)
+    [result] = paper_facts.preflight_observations(
+        [row],
+        projection,
+        selection,
+        tmp_path,
+        broker,
+        datetime.fromisoformat(f"{report_day}T09:36:00+08:00"),
+        allow_late=True,
+    ).values()
+    assert result.get("reason") == "parent_market_data_unverified"
+    assert sdk.calls == sdk.quote_calls == []

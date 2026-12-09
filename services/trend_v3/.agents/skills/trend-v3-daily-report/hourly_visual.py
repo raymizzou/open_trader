@@ -32,6 +32,7 @@ from collection import (
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 from trend_v3.market_calendars import (  # noqa: E402
     builtin_applicability,
+    cash_calendar_market,
     market_component_floor,
 )
 from trend_v3.paper_authority import (  # noqa: E402
@@ -168,11 +169,25 @@ def calendar_evidence_for_targets(board, targets):
     }
 
 
+def close_market_proofs(proofs, market):
+    if not isinstance(proofs, dict) or market is None:
+        return {}
+    family = cash_calendar_market(market)
+    return {
+        label: proof for label, proof in proofs.items()
+        if cash_calendar_market(label) == family
+    }
+
+
 def close_floor_proof(proofs, market, target, report_day, observed):
-    proof = proofs.get(market) if isinstance(proofs, dict) else None
-    if valid_market_calendar(market, target, proof, report_day, observed):
-        return proof
-    return None
+    verified = [
+        proof for label, proof in close_market_proofs(proofs, market).items()
+        if valid_market_calendar(label, target, proof, report_day, observed)
+    ]
+    floors = {
+        market_component_floor(market, target, proof=proof) for proof in verified
+    }
+    return verified[0] if len(floors) == 1 else None
 
 
 def with_builtin_applicability(payload, day, *, enabled):
@@ -314,12 +329,40 @@ def parent_temperature_eligible(strength, row, *, require_temperature=False):
     return row.get("temperature") in PARENT_DIRECTION_TEMPERATURES[direction]
 
 
-def completed_matches(state, name, key, row_date, member_targets=None):
-    return (
+def latest_close_floor(pairs, group, report_day, observed, proofs, prior_proofs=None):
+    floors = []
+    for market, target in pairs:
+        if not valid_date(target):
+            continue
+        source = close_market_proofs(proofs, market) or prior_proofs
+        proof = close_floor_proof(source, market, target, report_day, observed)
+        if floor := market_component_floor(market, target, group=group, proof=proof):
+            floors.append(floor)
+    return max(floors, default=None)
+
+
+def completion_close_floor(state, row, report_day, observed, proofs):
+    market, name = row.get("market"), row["name"]
+    pairs = (
+        [(market, row.get("row_date"))] if market is not None
+        else state.get("completed_member_dates", {}).get(name, ())
+    )
+    return latest_close_floor(pairs, name, report_day, observed, proofs)
+
+
+def completed_matches(
+    state, name, key, row_date, member_targets=None, *, close_floor=None,
+):
+    if not (
         state.get("completed", {}).get(name) == key
         and state.get("completed_dates", {}).get(name) in (None, row_date)
         and state.get("completed_member_targets", {}).get(name) == member_targets
-    )
+    ):
+        return False
+    if close_floor is None:
+        return True
+    stamp = instant(state.get("completed_page_stamps", {}).get(name))
+    return stamp is not None and stamp >= close_floor
 
 
 def completed_date_corrected(state, name, row_date):
@@ -344,7 +387,7 @@ def completed_targets_changed(
 def drilldown_candidate(
     state, row, updated, key, row_date, *, applicable, update, changed_on_page=False,
     series_progress=None, member_targets=None, lagging_composite=False,
-    class_targets=None, require_temperature=False,
+    class_targets=None, require_temperature=False, close_floor=None,
 ):
     version = key[1] if key[0] == "class" else None
     name = row["name"]
@@ -354,13 +397,23 @@ def drilldown_candidate(
     targets_changed = completed_targets_changed(
         state, name, member_targets, version=version, class_targets=class_targets,
     )
+    completed_on_time = completed_matches(
+        state, name, key, row_date, member_targets, close_floor=close_floor,
+    )
+    close_corrected = (
+        not completed_on_time
+        and completed_matches(state, name, key, row_date, member_targets)
+    )
     strength = strength_value(row.get("strength"))
     if (
         (
             state.get("advanced") or changed_on_page or series_progress
-            or lagging_composite or targets_changed
+            or lagging_composite or targets_changed or close_corrected
         )
-        and (applicable or lagging_composite)
+        and (
+            applicable or lagging_composite
+            or (close_corrected and row.get("market") is None and member_targets)
+        )
         and parent_temperature_eligible(
             strength, row, require_temperature=require_temperature,
         )
@@ -369,12 +422,13 @@ def drilldown_candidate(
         and (
             version is None or version != previous_class
             or changed_on_page or series_progress or lagging_composite
-            or targets_changed
+            or targets_changed or close_corrected
         )
-        and not completed_matches(state, name, key, row_date, member_targets)
+        and not completed_on_time
         and (
             version is not None or completed is None
-            or (changed_on_page and date_corrected) or targets_changed
+            or (changed_on_page and date_corrected)
+            or targets_changed or close_corrected
         )
         and row_date and row_date <= updated.date().isoformat()
     ):
@@ -392,7 +446,7 @@ def drilldown_candidate(
 def confirmed_ineligible_candidate(
     state, board, row, current, updated, observed, report_day, *,
     changed_on_page=False, lagging_targets=None, member_targets=None,
-    class_targets=None, require_temperature=False,
+    class_targets=None, require_temperature=False, close_floor=None,
 ):
     if row is None:
         return True
@@ -411,7 +465,9 @@ def confirmed_ineligible_candidate(
     strength = strength_value(row.get("strength"))
     update = update_status(row.get("indicator"), updated.date() == observed.date())
     return (
-        completed_matches(state, name, key, row_date, member_targets)
+        completed_matches(
+            state, name, key, row_date, member_targets, close_floor=close_floor,
+        )
         or (
             version is None and completed is not None
             and not (targets_changed or (changed_on_page and date_corrected))
@@ -680,7 +736,8 @@ def board_observation(state, args, board, observed):
         state.update(
             page_timestamp=previous, advanced=False, class_versions=old_versions,
             prior_classes={}, completed={}, completed_dates={},
-            completed_member_targets={},
+            completed_member_targets={}, completed_page_stamps={},
+            completed_member_dates={},
         )
         scope["pending_candidates"] = {}
         scope["complete_roster"] = {
@@ -697,6 +754,7 @@ def board_observation(state, args, board, observed):
             page_timestamp=current, advanced=previous is not None,
             prior_classes=old_versions, class_versions={},
             completed={}, completed_dates={}, completed_member_targets={},
+            completed_page_stamps={}, completed_member_dates={},
         )
         scope["pending_candidates"] = {}
     rows_by_name = {row["name"]: row for row in rows}
@@ -778,6 +836,31 @@ def board_observation(state, args, board, observed):
         name: composite_targets for name, row in rows_by_name.items()
         if row.get("market") is None and composite_targets
     }
+    for name, targets in member_targets_by_class.items():
+        row = rows_by_name[name]
+        eligible = (
+            row.get("indicator") != "flashing_yellow"
+            and parent_temperature_eligible(
+                strength_value(row.get("strength")), row,
+                require_temperature=require_temperature,
+            )
+        )
+        key = class_version_key(row, current)
+        if not eligible and completed_targets_changed(
+            state, name, targets, version=key[1] if key[0] == "class" else None,
+            class_targets=class_targets,
+        ):
+            for index in (
+                "completed", "completed_dates", "completed_member_targets",
+                "completed_page_stamps", "completed_member_dates",
+            ):
+                state.get(index, {}).pop(name, None)
+            if class_targets is not None:
+                class_targets.pop(name, None)
+    completed_floors = {
+        name: completion_close_floor(state, row, args.day, observed, calendar_proofs)
+        for name, row in rows_by_name.items() if name in state.get("completed", {})
+    }
     pending_series = scope.setdefault("pending_series", {})
     for name, progress in list(pending_series.items()):
         row = rows_by_name.get(name)
@@ -839,14 +922,13 @@ def board_observation(state, args, board, observed):
             member_targets=member_targets_by_class.get(name),
             lagging_composite=name in lagging,
             class_targets=class_targets, require_temperature=require_temperature,
+            close_floor=completed_floors.get(name),
         ):
             market = candidate["market"]
-            proofs = calendar_proofs
-            if market is not None:
-                proofs = (
-                    {market: calendar_proofs[market]}
-                    if market in calendar_proofs else {}
-                )
+            proofs = (
+                calendar_proofs if market is None
+                else close_market_proofs(calendar_proofs, market)
+            )
             if proofs:
                 candidate["target_evidence"] = proofs
             candidates[name] = candidate
@@ -855,6 +937,7 @@ def board_observation(state, args, board, observed):
         if name not in candidates
         and not completed_matches(
             state, name, item["version"], item["row_date"], item.get("member_targets"),
+            close_floor=completed_floors.get(name),
         )
         and not confirmed_ineligible_candidate(
             state, board, rows_by_name.get(name), current, updated, observed, args.day,
@@ -864,6 +947,7 @@ def board_observation(state, args, board, observed):
                 member_targets_by_class.get(name) or item.get("member_targets")
             ),
             class_targets=class_targets, require_temperature=require_temperature,
+            close_floor=completed_floors.get(name),
         )
     }
     pending.update(candidates)
@@ -1297,6 +1381,12 @@ def members_observation(state, args, payload, observed):
     if complete:
         state["completed"][name] = candidate["version"]
         state.setdefault("completed_dates", {})[name] = candidate["row_date"]
+        state.setdefault("completed_page_stamps", {})[name] = page_stamp.isoformat()
+        if candidate["market"] is None:
+            state.setdefault("completed_member_dates", {})[name] = sorted({
+                (market, fact.get("data_date", candidate["row_date"]))
+                for (market, _, _), fact in facts.items()
+            })
         completed_member_targets = state.setdefault("completed_member_targets", {})
         if member_targets is not None:
             completed_member_targets[name] = member_targets
@@ -1930,6 +2020,12 @@ def project_visual_board(boards):
         for row in rows.values():
             if row.get("market") is None:
                 row["member_targets"] = latest_calendar["member_targets"]
+    calendar_context = {}
+    if latest_calendar is not None and "target_evidence" in latest_calendar:
+        calendar_context = {
+            "calendar_proofs": latest_calendar["target_evidence"],
+            "calendar_observed_at": latest_calendar["observed_at"],
+        }
     complete = latest is baseline
     return select_fields(latest, (
         "app", "page", "group", "header_count", "source", "head_evidence",
@@ -1942,10 +2038,28 @@ def project_visual_board(boards):
             (latest["observed_at"], *(row["observed_at"] for row in rows.values())),
             key=instant,
         ),
-    }, baseline
+    } | calendar_context, baseline
 
 
-def project_visual_classes(scans, board, series_scans):
+def scan_meets_close_floor(scan, market, report_day, observed, proofs):
+    pairs = (
+        [(market, scan["row_date"])] if market is not None
+        else [(row["market"], row["data_date"]) for row in scan["members"]]
+    )
+    floor = latest_close_floor(
+        pairs, scan["group"], report_day, observed or instant(scan["observed_at"]),
+        proofs, prior_proofs=scan.get("target_evidence"),
+    )
+    return floor is None or instant(scan["page_timestamp"]) >= floor
+
+
+def project_visual_classes(
+    scans, board, series_scans, *, report_day=None, effective_proofs=None,
+    effective_observed=None,
+):
+    if effective_proofs is None and board:
+        effective_proofs = board.get("calendar_proofs")
+        effective_observed = instant(board.get("calendar_observed_at"))
     parents = {row["name"]: row for row in board["rows"]} if board else {}
     by_class = {}
     for scan in scans:
@@ -1953,7 +2067,7 @@ def project_visual_classes(scans, board, series_scans):
     classes, historical = {}, {}
     for name, readings in by_class.items():
         parent = parents.get(name)
-        matching = [
+        bound = [
             scan for scan in readings
             if parent and scan["version"] == parent["version_key"]
             and scan["row_date"] == parent.get("row_date")
@@ -1962,8 +2076,15 @@ def project_visual_classes(scans, board, series_scans):
                 or scan.get("member_targets") == parent["member_targets"]
             )
         ]
+        matching = [
+            scan for scan in bound
+            if scan_meets_close_floor(
+                scan, scan.get("market", parent.get("market")), report_day,
+                effective_observed, effective_proofs,
+            )
+        ]
         latest = readings[-1]
-        candidates = matching or [
+        candidates = matching or bound or [
             scan for scan in readings if scan["version"] == latest["version"]
             and scan["row_date"] == latest["row_date"]
         ]
@@ -2011,6 +2132,11 @@ def project_visual_classes(scans, board, series_scans):
                 == manifest_page
                 and record.get("manifest_observed_at", manifest_at) == manifest_at
                 and instant(record["observed_at"]) >= instant(manifest_at)
+                and scan_meets_close_floor(
+                    record,
+                    record.get("market", parent.get("market") if parent else None),
+                    report_day, effective_observed, effective_proofs,
+                )
             } if series and not conflict else set()
             pending = [name for name in series if name not in matched]
             if pending or conflict:
@@ -2166,7 +2292,29 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         )
     }
     active = state.get("active", {})
-    classes, _ = project_visual_classes(member_scans, projected, series_scans)
+    board = baseline
+    effective_proofs = projected.get("calendar_proofs")
+    effective_observed = instant(projected.get("calendar_observed_at"))
+    if "applicability" in payload:
+        board = baseline | {"applicability": payload["applicability"]}
+        targets = declared_member_targets(board, args.day, observed)
+        current_proofs = calendar_evidence_for_targets(board, targets)
+        families = {cash_calendar_market(market) for market in current_proofs}
+        effective_proofs = {
+            market: proof for market, proof in (effective_proofs or {}).items()
+            if cash_calendar_market(market) not in families
+        } | current_proofs
+        effective_observed = observed
+    classes, _ = project_visual_classes(
+        member_scans, projected, series_scans, report_day=args.day,
+        effective_proofs=effective_proofs, effective_observed=effective_observed,
+    )
+    completed_floors = {
+        row["name"]: completion_close_floor(
+            state, row, args.day, observed, effective_proofs,
+        )
+        for row in baseline["rows"] if row["name"] in state.get("completed", {})
+    }
     if (
         (
             (active.get("day"), active.get("launch")) == (args.day, args.launch)
@@ -2175,7 +2323,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         or any(
             not completed_matches(
                 state, name, item["version"], item["row_date"],
-                item.get("member_targets"),
+                item.get("member_targets"), close_floor=completed_floors.get(name),
             )
             for name, item in scope["pending_candidates"].items()
         )
@@ -2187,9 +2335,6 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         )
     ):
         return "pending_candidates"
-    board = baseline
-    if "applicability" in payload:
-        board = baseline | {"applicability": payload["applicability"]}
     today = updated.date() == observed.date()
     roster = scope.get("complete_roster", {})
     changed, lagging_changed = [], []
@@ -2211,21 +2356,22 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         name = row["name"]
         key = class_version_key(row, current)
         version = key[1] if key[0] == "class" else None
-        if (
-            row.get("market") is None
-            and composite_targets is not None
-            and (
-                completed_targets_changed(
-                    state, name, composite_targets,
-                    version=version, class_targets=class_targets,
-                )
-                or (
-                    classes.get(name, {}).get("complete") is True
-                    and projected_targets.get(name) != composite_targets
-                )
+        if row.get("market") is None and composite_targets is not None:
+            completion_changed = completed_targets_changed(
+                state, name, composite_targets,
+                version=version, class_targets=class_targets,
             )
-        ):
-            return "pending_candidates"
+            if (
+                (name in eligible_classes and completion_changed)
+                or (
+                    projected_targets.get(name) != composite_targets
+                    and (
+                        completion_changed
+                        or classes.get(name, {}).get("complete") is True
+                    )
+                )
+            ):
+                return "pending_candidates"
         lagging = composite_lags_target(row, latest_target)
         applicable = not lagging and applicable_class(board, row, args.day, observed)
         update = update_status(row.get("indicator"), today)
@@ -2242,6 +2388,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             member_targets=composite_targets if row.get("market") is None else None,
             lagging_composite=bool(lagging_targets),
             class_targets=class_targets, require_temperature=require_temperature,
+            close_floor=completed_floors.get(name),
         ):
             return "pending_candidates"
     prior_facts = read_publishable_facts(scope["publishable_by_page"], current)
@@ -2333,7 +2480,7 @@ def projected_board_acquisition(board, baseline, day, launch, cutoff):
             "observed_at": cutoff, "coverage": "unavailable",
             "blocking_step": "no verified board observed by cutoff",
         }
-    rows = board_rows(board["rows"])
+    rows = board_rows(board["rows"], include_market_and_indicator=False)
     complete = (
         board["complete"] and len(rows) == len(baseline["rows"])
         and count_reconciled(baseline, baseline.get("header_count"), len(rows))
@@ -2345,6 +2492,8 @@ def projected_board_acquisition(board, baseline, day, launch, cutoff):
                 continue
             if "market" in source_row:
                 row["market"] = source_row["market"]
+            if "indicator" in source_row:
+                row["indicator"] = source_row["indicator"]
             if board_text(source_row.get("source")):
                 row["source"] = source_row["source"]
     proof = baseline if complete else board
@@ -2413,7 +2562,9 @@ def export_visual_evidence(args):
         board_markets=board_markets,
     )
     board, baseline = project_visual_board(boards)
-    classes, historical = project_visual_classes(scans, board, series_scans)
+    classes, historical = project_visual_classes(
+        scans, board, series_scans, report_day=day,
+    )
     result = {
         "schema_version": 1, "report_date": day, "launch": launch,
         "launched_at": launched.isoformat(), "cutoff": cutoff.isoformat(),

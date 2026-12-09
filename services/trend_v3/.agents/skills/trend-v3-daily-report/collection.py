@@ -1596,7 +1596,7 @@ def count_reconciled(
     )
 
 
-def board_rows(values):
+def board_rows(values, *, include_market_and_indicator=True):
     rows = {}
     if isinstance(values, list):
         for row in values:
@@ -1612,6 +1612,15 @@ def board_rows(values):
                     evidence["temperature"] = (
                         temperature if temperature in TEMPERATURES else None
                     )
+                    if include_market_and_indicator:
+                        if "market" in row and (
+                            row["market"] is None or board_text(row["market"])
+                        ):
+                            evidence["market"] = row["market"]
+                        if "indicator" in row and row["indicator"] in (
+                            None, "green", "flashing_yellow",
+                        ):
+                            evidence["indicator"] = row["indicator"]
                 rows.setdefault(row["name"].strip(), evidence)
     return rows
 

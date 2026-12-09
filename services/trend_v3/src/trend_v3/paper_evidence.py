@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .freshness import is_opening_data_fresh
+from .market_calendars import CASH_CALENDAR_MARKET_ALIASES
 from .paper_public import format_quantity as format_quantity
 from .paper_public import quantity_decimal as quantity_decimal
 
@@ -54,6 +55,10 @@ BRIDGE_MARKETS = {
     "加密货币": "CRYPTO",
     "CC": "CRYPTO",
 }
+
+_CALENDAR_MARKET_ALIASES = CASH_CALENDAR_MARKET_ALIASES | dict.fromkeys(
+    ("CRYPTO", "加密币", "加密现货", "加密货币", "CC"), "CRYPTO",
+)
 
 
 def bridge_projection(report):
@@ -295,11 +300,10 @@ def receipt(proof, owner, market, kind, expected):
 
 
 def _entry_market(market):
-    normalized = market.strip().upper() if isinstance(market, str) else market
-    return {
-        "SH": "CN", "SZ": "CN", "CN_EQUITY": "CN",
-        "HK_EQUITY": "HK", "US_EQUITY": "US",
-    }.get(normalized, BRIDGE_MARKETS.get(normalized, normalized))
+    if not isinstance(market, str):
+        return None
+    normalized = market.strip().upper()
+    return _CALENDAR_MARKET_ALIASES.get(normalized, normalized)
 
 
 def target(collection, market, report_day):
@@ -464,6 +468,8 @@ def _parent_class_date_gap(collection, parent, parent_row, report_day, row):
             or (latest and parent_day != latest)
         ):
             return "parent_market_data_unverified"
+    else:
+        return "parent_market_data_unverified"
     return None
 
 
