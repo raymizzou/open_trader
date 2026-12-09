@@ -1334,7 +1334,7 @@ def previous_close_gap(
         return None
     collection = report.get("collection") or {}
     market = quote_market_for_source(BRIDGE_MARKETS.get(row["market"], row["market"]))
-    expected = target(collection, market, report_day)
+    expected = target(collection, row["market"], report_day)
     if expected is None or expected != day(row["target_day"]):
         return "market_calendar_unverified"
     parent = collection.get("parent_board") or {}

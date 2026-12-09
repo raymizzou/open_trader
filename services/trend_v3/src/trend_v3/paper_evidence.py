@@ -402,6 +402,11 @@ def parent_class_entry_gap(report, row):
     if len(matches) != 1 or direction not in PARENT_DIRECTION_TEMPERATURES:
         return "parent_market_data_unverified"
     [parent_row] = matches
+    if parent.get("complete") is False and (
+        "indicator" not in parent_row
+        or parent_row["indicator"] not in (None, "green")
+    ):
+        return "parent_market_data_unverified"
     if (
         ("state" in parent_row and parent_row["state"] != "verified")
         or (

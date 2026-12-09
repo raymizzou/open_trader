@@ -14021,3 +14021,140 @@ def test_malformed_parent_market_cannot_bypass_post_open_date_gate(
     ).values()
     assert result.get("reason") == "parent_market_data_unverified"
     assert sdk.calls == sdk.quote_calls == []
+
+
+def test_preopen_hk_future_uses_its_own_verified_calendar(tmp_path):
+    market, underlying, contract = "香港期货", "HSImain", "HK.HSI2611"
+    cutoff = f"{DAY}T09:00:00+08:00"
+    opens = f"{DAY}T13:00:00+08:00"
+    sdk = NativeHKFutureOpenD()
+    sdk.day_type = "AFTERNOON"
+    sdk.snapshot_time = f"{DATA_DAY} 16:30:00"
+    mapping = {
+        "code": contract,
+        "root": "HSI",
+        "delivery_month": "2026-11",
+        "underlying": underlying,
+        "broker_owner": sdk.contract_owner,
+        "as_of": DAY,
+    }
+    revision = tmp_path / DAY / "v02"
+    revision.mkdir(parents=True)
+    native = private_input(
+        revision,
+        "derivative.json",
+        {
+            "tmId": "synthetic-hk-future",
+            "tickerSymbol": underlying,
+            "asset": market,
+            "asOfDate": DATA_DAY,
+            "brokerContract": mapping,
+            "trendTemperatureCurr": "热",
+            "tickerLabels": ["温转热"],
+            "observed_at": cutoff,
+        },
+    )
+    source = str(native.relative_to(tmp_path))
+    row = {
+        "state": "qualified",
+        "market": market,
+        "direction": "long",
+        "group": market,
+        "instrument_type": "future",
+        "identity": "synthetic-hk-future",
+        "code": underlying,
+        "target_day": DATA_DAY,
+        "currency": "HKD",
+        "projection_path": "/long/0/direct/0",
+        "sources": [
+            {"path": source, "sha256": sha256(native.read_bytes()).hexdigest()}
+        ],
+        "facts": {
+            "current": {"source": f"{source}#$#trendTemperatureCurr", "value": "热"},
+            "labels": {"source": f"{source}#$#tickerLabels", "value": ["温转热"]},
+            "brokerContract": {
+                "source": f"{source}#$#brokerContract",
+                "value": mapping,
+            },
+        },
+    }
+    parent = {"name": market, "market": market, "strength": 83, "row_date": DATA_DAY}
+    projection = {
+        "date": DAY,
+        "cutoff": cutoff,
+        "selection_mode": "threshold-v1",
+        "board_version": "v1",
+        "collection": {
+            "targets": {market: DATA_DAY},
+            "target_evidence": {
+                market: {
+                    "state": "verified",
+                    "kind": "equity",
+                    "report_date": DAY,
+                    "basis_date": DATA_DAY,
+                    "covered_through": DATA_DAY,
+                    "sessions": [DATA_DAY],
+                    "source": "fixture verified futures calendar",
+                }
+            },
+            "parent_board": {
+                "state": "verified",
+                "source": "fixture board",
+                "version": "v1",
+                "observed_at": cutoff,
+                "complete": True,
+                "groups": [parent],
+            },
+        },
+    }
+
+    class ContractBroker:
+        def planning_quote(self, method, **params):
+            _, rows = getattr(sdk, method)(**params)
+            return rows
+
+        def planning_account(self, market, product, currency, code, multiplier):
+            return "synthetic-account"
+
+    assert paper_evidence.parent_class_entry_gap(projection, row) is None
+    assert (
+        paper_facts.previous_close_gap(projection, row, tmp_path, opens_at=opens)
+        is None
+    )
+    [result] = paper_facts.preflight_observations(
+        [row],
+        projection,
+        {"revision": "v02"},
+        tmp_path,
+        ContractBroker(),
+        datetime.fromisoformat(cutoff),
+        allow_late=True,
+    ).values()
+    assert result["route"]["value"]["code"] == contract
+    assert result["session"]["opens_at"] == opens
+    assert sdk.writes == []
+
+    wrong_day = row | {"target_day": "2026-11-20"}
+    assert (
+        paper_facts.previous_close_gap(
+            projection,
+            wrong_day,
+            tmp_path,
+            opens_at=opens,
+        )
+        == "market_calendar_unverified"
+    )
+    parent["row_date"] = "2026-11-20"
+    assert (
+        paper_evidence.parent_class_entry_gap(projection, row)
+        == "parent_market_data_unverified"
+    )
+    assert (
+        paper_facts.previous_close_gap(
+            projection,
+            row,
+            tmp_path,
+            opens_at=opens,
+        )
+        == "parent_market_data_unverified"
+    )

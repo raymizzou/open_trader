@@ -6603,3 +6603,397 @@ def test_flat_composite_archives_calendar_withdrawal_once_and_rescans_when_warm(
     host.tick(f"{day}T22:00:00")
     assert submit("probe", "22:01:00", warm, withdrawn)["scan_required"] is True
     assert submit("board", "22:02:00", warm, withdrawn)["candidates"] == [name]
+
+
+@pytest.mark.parametrize(
+    "scenario", ["blank-market", "yellow-partial", "yellow-legacy"]
+)
+def test_closeout_cannot_turn_unverified_parent_scope_into_a_route(
+    host, tmp_path, scenario
+):
+    import test_paper_entry as paper_fixture
+    from test_hourly_collection import control
+
+    from trend_v3 import paper_evidence, paper_facts
+    from trend_v3.paper_futu import FutuPaperBroker
+
+    day, report_day, name = "2026-12-08", "2026-12-09", "中国A股"
+    complete = scenario == "blank-market"
+    row = group(
+        name,
+        strength=83,
+        data_date=day,
+        market="" if complete else "CN",
+        indicator="green" if complete else "flashing_yellow",
+    )
+    if scenario != "yellow-legacy":
+        row["temperature"] = "温"
+    host.tick(f"{day}T16:00:00")
+    reading = board(
+        f"{day}T16:01:00",
+        f"{day}T15:30+08:00",
+        [row],
+        complete=complete,
+    )
+    host.skill("board", reading | {"applicability": {"builtin": True}})
+    cutoff = f"{report_day}T09:35:00+08:00"
+    launched = f"{day}T16:00+08:00"
+    result = host.run_offline(
+        visual_export_command(
+            host,
+            cutoff,
+            day=report_day,
+            launched_at=launched,
+        ),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    acquisition = json.loads(result.stdout)["board_acquisition"]
+    closeout = control().fresh_board(
+        acquisition,
+        report_day,
+        visual_launch(host, report_day),
+        launched,
+        cutoff,
+    )
+    assert closeout["status"] == ("complete" if complete else "partial")
+
+    root = tmp_path / "paper-evidence"
+    projection, selection, info = paper_fixture.dec8_bridge(
+        root,
+        [
+            (
+                name,
+                83,
+                "green",
+                [
+                    (
+                        "600566.SH",
+                        "济川药业",
+                        85,
+                        "热",
+                        "stock",
+                        ["温转热"],
+                        "qualified",
+                    ),
+                ],
+            ),
+        ],
+        cutoff=cutoff,
+        report_day=report_day,
+    )
+    projection["board_version"] = closeout["board_version"]
+    projection["collection"]["parent_board"] = {
+        "state": "verified",
+        "source": acquisition["page_evidence"],
+        "version": closeout["board_version"],
+        "observed_at": closeout["observed_at"],
+        "complete": complete,
+        "groups": closeout["rows"],
+    }
+    if "temperature_schema" in closeout:
+        projection["collection"]["parent_board"]["temperature_schema"] = closeout[
+            "temperature_schema"
+        ]
+    [member_row] = paper_facts.retained_bridge(
+        projection,
+        selection,
+        info,
+        root,
+        for_paper=True,
+    )
+    sdk = paper_fixture.BridgeOpenD()
+    sdk.snapshot_time = f"{report_day} 09:36:00"
+    settings = paper_fixture.paper_settings()
+    settings["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    broker = FutuPaperBroker(settings, sdk=sdk)
+    [preflight] = paper_facts.preflight_observations(
+        [member_row],
+        projection,
+        selection,
+        root,
+        broker,
+        datetime.fromisoformat(f"{report_day}T09:36:00+08:00"),
+        allow_late=True,
+    ).values()
+    assert preflight.get("reason") == "parent_market_data_unverified"
+    assert sdk.calls == sdk.quote_calls == []
+    assert (
+        paper_evidence.parent_class_entry_gap(projection, member_row)
+        == preflight["reason"]
+    )
+    [saved] = closeout["rows"]
+    if scenario == "yellow-legacy":
+        assert saved == {"name": name, "strength": 83, "row_date": day}
+    else:
+        assert (
+            saved["market"] == row["market"] and saved["indicator"] == row["indicator"]
+        )
+        assert saved["temperature"] == "温"
+        assert (
+            "market" in acquisition["rows"][0] and "indicator" in acquisition["rows"][0]
+        )
+
+
+def hk_correction_calendar(day, report_day, *, half_day=False):
+    proof = {
+        "state": "verified",
+        "kind": "equity",
+        "report_date": report_day,
+        "basis_date": day,
+        "covered_through": day,
+        "sessions": [day],
+        "source": "fixture verified HK calendar",
+    }
+    if half_day:
+        proof["half_days"] = [day]
+    return proof
+
+
+def test_unrelated_calendar_keeps_hk_close_correction_at_later_cutoff(host):
+    day, report_day, name = "2027-02-05", "2027-02-06", "港股"
+    stamp = f"{day}T17:40+08:00"
+    parent = group(name, version="v1", market="HK", data_date=day, temperature="温")
+    half = hk_correction_calendar(day, report_day, half_day=True)
+    full = hk_correction_calendar(day, report_day)
+    observed_full = full | {"observed_at": f"{day}T20:01:00+08:00"}
+
+    def read(clock, proofs, page=stamp, row=parent):
+        scope = {"targets": dict.fromkeys(proofs, day), "target_evidence": proofs}
+        return host.skill(
+            "board",
+            board(f"{day}T{clock}", page, [row])
+            | {
+                "applicability": scope,
+            },
+        )
+
+    def snapshot(cutoff):
+        result = host.run_offline(
+            visual_export_command(
+                host,
+                f"{day}T{cutoff}+08:00",
+                day=report_day,
+                launched_at=f"{day}T16:00+08:00",
+            ),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["classes"][name]
+
+    host.tick(f"{day}T16:00:00")
+    read("16:01:00", {"HK": half}, f"{day}T09:10+08:00", parent | {"version": "v0"})
+    host.tick(f"{day}T19:00:00")
+    assert read("19:01:00", {"HK": half, "hk_equity": half})["candidates"] == [name]
+    observed = host.skill(
+        "members",
+        membership(
+            name,
+            f"{day}T19:02:00",
+            [member("00005", market="HK", data_date=day)],
+            page_timestamp=f"{day}T12:10+08:00",
+        ),
+    )
+    assert observed["complete"] is True
+    host.tick(f"{day}T20:00:00")
+    read("20:01:00", {"HK": observed_full})
+    corrected = snapshot("20:05")
+    assert corrected["status"] == "pending_rescan" and corrected["complete"] is False
+
+    host.tick(f"{day}T21:00:00")
+    read("21:01:00", {"CN": full | {"source": "fixture verified CN calendar"}})
+    later = snapshot("21:05")
+    assert later["status"] == "pending_rescan"
+    assert later["complete"] is False and later["pending_rescan"] is True
+    assert snapshot("19:10")["complete"] is True
+
+
+@pytest.mark.parametrize("scenario", ["page-advance", "manifest", "early-series"])
+def test_hk_close_correction_reopens_versioned_completion_and_option_pages(
+    host, scenario
+):
+    day, report_day, name = "2027-02-05", "2027-02-06", "港股"
+    stamp = f"{day}T17:40+08:00"
+    same_version = group(
+        name, version="v1", market="HK", data_date=day, temperature="温"
+    )
+    half = hk_correction_calendar(day, report_day, half_day=True)
+    full = hk_correction_calendar(day, report_day)
+    expiry = "2027年03月"
+
+    def submit(action, clock, proof, *, page=stamp, parent=same_version):
+        return host.skill(
+            action,
+            board(f"{day}T{clock}", page, [parent])
+            | {
+                "applicability": {
+                    "targets": {"HK": day},
+                    "target_evidence": {"HK": proof},
+                },
+            },
+        )
+
+    def read(clock, page_clock, rows, **extra):
+        return host.skill(
+            "members",
+            membership(
+                name,
+                f"{day}T{clock}",
+                rows,
+                page_timestamp=f"{day}T{page_clock}+08:00",
+                **extra,
+            ),
+        )
+
+    def complete(hour, first_page, series_page):
+        if scenario == "page-advance":
+            result = read(
+                f"{hour}:03:00",
+                first_page,
+                [member("00005", market="HK", data_date=day)],
+            )
+        else:
+            manifest = read(
+                f"{hour}:03:00",
+                first_page,
+                [
+                    member(
+                        series,
+                        name=series,
+                        market="HK",
+                        data_date=day,
+                        instrument_type="option_series",
+                        signals=["温转热"],
+                    )
+                    for series in ("calls", "puts")
+                ],
+            )
+            assert manifest["pending_series"] == ["calls", "puts"]
+            for minute, series in ((4, "calls"), (5, "puts")):
+                clock = series_page if series == "calls" else "16:10"
+                result = read(
+                    f"{hour}:0{minute}:00",
+                    clock,
+                    [
+                        member(
+                            series + "-1",
+                            market="HK",
+                            data_date=day,
+                            instrument_type="option",
+                            expiry_group=expiry,
+                        ),
+                    ],
+                    page="series_components",
+                    series=series,
+                    series_identity=["HK", "option_series", series],
+                    expiry_groups=[{"name": expiry, "count": 1}],
+                )
+        assert result["complete"] is True
+
+    host.tick(f"{day}T16:00:00")
+    submit(
+        "board",
+        "16:01:00",
+        half,
+        page=f"{day}T09:10+08:00",
+        parent=same_version | {"version": "v0"},
+    )
+    host.tick(f"{day}T19:00:00")
+    assert submit("board", "19:01:00", half)["candidates"] == [name]
+    if scenario == "early-series":
+        complete("19", "16:10", "12:10")
+    else:
+        complete("19", "12:10", "16:10")
+
+    corrected_stamp = f"{day}T18:40+08:00" if scenario == "page-advance" else stamp
+    host.tick(f"{day}T20:00:00")
+    assert (
+        submit("probe", "20:01:00", full, page=corrected_stamp)["scan_required"] is True
+    )
+    assert submit("board", "20:02:00", full, page=corrected_stamp)["candidates"] == [
+        name
+    ]
+    frozen = host.run_offline(
+        visual_export_command(
+            host,
+            f"{day}T20:02:30+08:00",
+            day=report_day,
+            launched_at=f"{day}T16:00+08:00",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert frozen.returncode == 0, frozen.stderr
+    pending = json.loads(frozen.stdout)["classes"][name]
+    assert pending["complete"] is False and pending["pending_rescan"] is True
+    complete("20", "16:10", "16:10")
+    host.tick(f"{day}T21:00:00")
+    result = submit("probe", "21:01:00", full, page=corrected_stamp)
+    assert result["status"] == "unchanged" and result["scan_required"] is False
+    assert submit("board", "21:02:00", full, page=corrected_stamp)["candidates"] == []
+
+
+def test_hk_conflicting_verified_closes_cannot_use_earlier_builtin_half_day(host):
+    day, report_day, name = "2026-12-24", "2026-12-25", "港股"
+    proof = hk_correction_calendar(day, report_day)
+    proofs = {
+        "hk_equity": proof | {"session_closes": {day: "12:10"}},
+        "HK": proof | {"session_closes": {day: "16:10"}},
+    }
+    scope = {
+        "applicability": {
+            "targets": dict.fromkeys(proofs, day),
+            "target_evidence": proofs,
+        },
+    }
+    parent = group(name, market="hk_equity", data_date=day, temperature="温")
+    host.tick(f"{day}T16:00:00")
+    host.skill(
+        "board",
+        board(
+            f"{day}T16:01:00",
+            f"{day}T09:10+08:00",
+            [parent],
+        )
+        | scope,
+    )
+    host.tick(f"{day}T19:00:00")
+    current = board(f"{day}T19:01:00", f"{day}T17:40+08:00", [parent]) | scope
+    assert host.skill("board", current)["candidates"] == [name]
+
+    def scan(minute, clock):
+        return host.skill(
+            "members",
+            membership(
+                name,
+                f"{day}T19:{minute}:00",
+                [member("00005", market="HK", data_date=day)],
+                page_timestamp=f"{day}T{clock}+08:00",
+            ),
+        )
+
+    early = scan("02", "12:10")
+    assert early["status"] == "version_unverified" and early["complete"] is False
+    assert scan("03", "16:10")["complete"] is True
+    export = visual_export_command(
+        host,
+        f"{day}T19:10+08:00",
+        day=report_day,
+        launched_at=f"{day}T16:00+08:00",
+    )
+    accepted = host.run_offline(export, capture_output=True, text=True, timeout=10)
+    assert accepted.returncode == 0, accepted.stderr
+    assert json.loads(accepted.stdout)["classes"][name]["complete"] is True
+    path = visual_pool(host, visual_launch(host, report_day), report_day)
+    stored = json.loads(path.read_bytes())
+    [scan_record] = stored["member_observations"]
+    scan_record["page_timestamp"] = f"{day}T12:10:00+08:00"
+    host.write_private(path, stored)
+    replay = host.run_offline(export, capture_output=True, text=True, timeout=10)
+    assert replay.returncode != 0
+    assert "invalid visual member scan scope" in replay.stderr
