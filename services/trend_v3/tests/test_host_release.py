@@ -913,3 +913,110 @@ def test_strict_verify_rejects_loaded_competing_triggers(mini, loaded_trigger):
     assert "loaded daily launchd job has a competing trigger" in result["error"]
     assert mini.plist.read_bytes() == plist_bytes
     assert mini.launch_calls() == ["print"]
+
+
+def test_switch_ignores_superseded_pending_deliveries(mini):
+    target = next_release(mini)
+    ledger = mini.state / f"{mini.today}.deliveries.json"
+    write_json(ledger, {"entries": [
+        {"revision": "v01", "status": "uploaded"},
+        {"revision": "v02", "status": "pending"},
+        {"revision": "v03", "status": "pending"},
+        {"revision": "v04", "status": "uploaded"},
+    ]})
+
+    status_code, status = run(mini, "status")
+    switch_code, result = run(mini, "switch", target, "--apply")
+
+    assert status_code == 0, status
+    assert (status["blockers"], switch_code) == ([], 0), result
+    assert run(mini, "status")[1]["pin"] == target
+
+
+@pytest.mark.parametrize(("entries", "staging", "kind"), (
+    pytest.param([
+        {"revision": "v01", "status": "uploaded"},
+        {"revision": "v02", "status": "pending"},
+    ], None, "deliveries", id="latest-pending"),
+    pytest.param([
+        {"revision": "v02", "status": "uploaded"},
+        {"revision": "v02", "status": "pending"},
+    ], None, "deliveries", id="same-revision-pending"),
+    pytest.param([
+        {"revision": "v02", "status": "pending"},
+        {"revision": "v03", "status": "uploaded"},
+        {"revision": "v04", "status": "pending"},
+    ], None, "deliveries", id="newer-pending-after-upload"),
+    pytest.param([
+        {"status": "pending"},
+        {"revision": "v02", "status": "uploaded"},
+    ], None, "deliveries", id="missing-revision"),
+    pytest.param([
+        {"revision": "v00", "status": "pending"},
+        {"revision": "v02", "status": "uploaded"},
+    ], None, "deliveries", id="zero-revision"),
+    pytest.param([
+        {"revision": "bad", "status": "pending"},
+        {"revision": "v02", "status": "uploaded"},
+    ], None, "deliveries", id="malformed-revision"),
+    pytest.param([
+        {"revision": "v02", "status": "reserved"},
+        {"revision": "v04", "status": "uploaded"},
+    ], None, "deliveries", id="older-reserved"),
+    pytest.param([
+        {"revision": "v02", "status": "pending"},
+        {"revision": "v04", "status": "uploaded"},
+    ], {"basename": "2026-12-09-v4.html"}, "deliveries", id="active-staging"),
+    pytest.param([
+        {"revision": "v01", "status": "unexpected"},
+        {"revision": "v04", "status": "uploaded"},
+    ], None, "unknown", id="unknown-status"),
+))
+def test_release_blocks_inflight_or_unknown_deliveries(mini, entries, staging, kind):
+    install_fake_launchd(mini)
+    target = next_release(mini)
+    ledger = mini.state / f"{mini.today}.deliveries.json"
+    value = {"entries": entries}
+    if staging is not None:
+        value["staging"] = staging
+    write_json(ledger, value)
+    expected = [{"file": ledger.name, "kind": kind}]
+    prior_pin = mini.pin.read_bytes()
+
+    code, status = run(mini, "status")
+    assert code == 0, status
+    assert status["blockers"] == expected
+
+    code, result = run(mini, "switch", target, "--apply")
+    assert code == 1, result
+    assert result["blockers"] == expected
+    assert mini.pin.read_bytes() == prior_pin
+    assert not (mini.releases / target).exists()
+
+
+@pytest.mark.parametrize("uploaded", (
+    pytest.param({"status": "uploaded"}, id="missing-revision"),
+    pytest.param({"status": "uploaded", "revision": "bad"}, id="malformed-revision"),
+))
+def test_invalid_uploaded_revision_blocks_release_with_pending_deliveries(
+    mini, uploaded,
+):
+    install_fake_launchd(mini)
+    target = next_release(mini)
+    ledger = mini.state / f"{mini.today}.deliveries.json"
+    write_json(ledger, {"entries": [
+        {"revision": "v02", "status": "pending"},
+        {"revision": "v04", "status": "uploaded"},
+        uploaded,
+    ]})
+    expected = [{"file": ledger.name, "kind": "deliveries"}]
+    prior_pin = mini.pin.read_bytes()
+
+    status_code, status = run(mini, "status")
+    switch_code, result = run(mini, "switch", target, "--apply")
+
+    assert status_code == 0, status
+    assert (status["blockers"], switch_code) == (expected, 1), result
+    assert result["blockers"] == expected
+    assert mini.pin.read_bytes() == prior_pin
+    assert not (mini.releases / target).exists()
