@@ -4,6 +4,14 @@
 
 # Changelog
 
+## 2026-12-09 — Trend V3 修复微信强制下线弹窗角标误拦截与登录后首次切前台刷新（#627）
+
+- 针对 Mac mini 零上下文干净 tab 盲测暴露的 2 项真实 macOS 运行时缺陷加固 `services/trend_v3/.agents/skills/wechat-remote-recovery/`：
+  - `capture_wechat_qr.py` 将 `_is_named_wechat_dialog` 对非显式安全标题窗口的最小尺寸门禁（`>= 100×80`）统一应用于包含 `layer=0` 在内的全部层级，不再将 macOS 屏幕共享/录屏附加在登录窗左上角的 `66×20` `"Window"` 指示角标误判为 `security_challenge`（`verification_dialog_ahead_of_login`）；仅在读取到有效正尺寸且 `< 100×80` 时豁免小角标，尺寸缺失/异常的 `layer=0` 命名窗口、所有显式安全标题弹窗（`SMS`/`滑块`/`安全验证`/`Captcha` 等）及 `>= 100×80` 的未知命名弹窗仍保持零重启硬停。
+  - `capture_wechat_qr.py` 新增 `_is_routine_relogin_popup`：在常规模式（非 `--refresh`）识别强制下线后的「为了你的账号安全，请重新登录。 / 我知道了」静态弹窗且未超重启预算时不再空等 15s，立即执行受控 AppKit 优雅重启进入抓码流程（实测 1–2 次重启即可免点击直出清晰 L2 二维码），冷启动 `--refresh` 仍保持直接轮询抓码不提前重启，并在 `--refresh` 冲突帧保留已见旧码指纹。
+  - `open_trend_pro.swift` 新增 `pumpRunLoop(for:)` 替换激活轮询与 `openOfficialWeChatBundle` 中的原生 `usleep`（补充正时长 RunLoop 回调自测），并在 `isOfficialWeChatFrontmost()` 读取前非阻塞驱动 `RunLoop.current`，解决 `NSWorkspace.shared.frontmostApplication` 进程内缓存不刷新导致登录后首次运行误报 `focus_lost` 的问题。
+  - 同步更新 `SKILL.md`（补充强制下线弹窗与 `< 100×80` 系统角标说明，并将 L2 删图核验对齐 `deliver_qr.py` 入参校验报错格式及互不掩盖退出码的单行 `[ -n "$qr_path" ] && test ! -e "$qr_path"` / iCloud 串联核验）与 `test_wechat_remote_recovery_skill.py` 回归单测；不触碰 `host/*`、数据库或线上发布版本。
+
 ## 2026-12-08 — Trend V3 修复小时视觉刷新滞留、内置分市场日历、解耦成分页时间与跨市场滞后组合下钻
 
 - 更新 `trend-animals-visual/SKILL.md`、`trend-v3-daily-report/SKILL.md` 与 `host/run-daily.py`：每轮小时 `probe` / `board` 截屏前必须先点一次趋势动物Pro 底栏中央「刷新」并等待页头与可见行加载稳定，解决常驻小程序持续读取早盘缓存页的问题；同步在定时指令中说明可选 `--builtin-calendars` 内置市场日历入口。
