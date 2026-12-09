@@ -893,9 +893,7 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
             and (not crypto or complete)
             and "origin" in row
             and "reason" not in row
-            and instant(values[0]["observed_at"]) >= instant(
-                row["origin"].get("last_activity_at", row["origin"]["opened_at"])
-            )
+            and instant(values[0]["observed_at"]) >= instant(row["origin"]["opened_at"])
         ):
             row["proof"] = values[0]
             if crypto:
@@ -984,18 +982,20 @@ def retained_exits(report, selection, info, directory, *, execution=None):
                         execution=execution,
                     )
                     or instant(proof["observed_at"])
-                    < instant(
-                        row["origin"].get(
-                            "last_activity_at", row["origin"]["opened_at"]
-                        )
-                    )
+                    < instant(row["origin"]["opened_at"])
                 ):
                     row = row | {"state": "pending"}
                 else:
                     expected = _crypto_exit_state(row)
-                    if any(row.get(field) != expected.get(field) for field in (
-                        "state", "action", "exit_kind", "flat_exit",
-                    )):
+                    if any(
+                        row.get(field) != expected.get(field)
+                        for field in (
+                            "state",
+                            "action",
+                            "exit_kind",
+                            "flat_exit",
+                        )
+                    ):
                         row = row | {"state": "pending"}
             result.append(row)
             continue
@@ -1480,20 +1480,27 @@ def same_round_available(store, line, *, reservation=None):
     return True
 
 
-def verified_crypto_flat_at(store, line, token, filled, cutoff=None, *, earliest=None):
+def verified_crypto_flat_at(
+    store, line, token, filled, cutoff=None, *, earliest=None, history=None,
+):
     """Return the first verified zero snapshot that accounts for the entire round."""
     if filled is None or filled <= 0 or filled != quantity_decimal(line["quantity"]):
         return None
     origin = line["origin"]
     fills = origin["open_fills"] | origin.get("prior_exits", {})
     confirmed = []
-    for position in store.execute(
-        "SELECT as_of, body FROM position_history WHERE identity=?",
-        (line["position_key"],),
-    ):
-        body = strict_json(position["body"])
-        at = instant(position["as_of"])
-        flat = body["flat_attempts"]
+    if history is None:
+        history = (
+            (instant(position["as_of"]), strict_json(position["body"]))
+            for position in store.execute(
+                "SELECT as_of, body FROM position_history WHERE identity=?",
+                (line["position_key"],),
+            )
+        )
+    for at, body in history:
+        flat = body.get("flat_attempts") if isinstance(body, dict) else None
+        if not isinstance(flat, dict):
+            continue
         if (
             at is not None
             and (cutoff is None or at <= cutoff)

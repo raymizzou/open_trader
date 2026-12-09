@@ -246,7 +246,7 @@ def report_execution(db, schemas, report):
     )
 
 
-def held_exit_attempts(db, schemas, root, opening, tokens):
+def held_exit_attempts(db, schemas, root, opening, tokens, *, crypto_history=None):
     """Follow only independently authorized exits pointing back to this opening."""
     from .paper_exit import (
         EXIT_ACTIONS,
@@ -259,12 +259,17 @@ def held_exit_attempts(db, schemas, root, opening, tokens):
 
     results = {}
     evidence = root / "reports/_evidence"
-    rows = db.execute(
-        """SELECT attempts.*, plans.body FROM attempts
-           JOIN plans ON plans.id=attempts.plan
-           WHERE attempts.state IN ('active', 'filled', 'cancelled')
-             AND order_id IS NOT NULL"""
-    )
+    query = """SELECT attempts.*, plans.body FROM attempts
+               JOIN plans ON plans.id=attempts.plan
+               WHERE attempts.state IN ('active', 'filled', 'cancelled')
+                 AND order_id IS NOT NULL"""
+    if crypto_history is None:
+        rows = db.execute(query)
+    else:
+        placeholders = ",".join("?" for _ in tokens)
+        rows = db.execute(
+            f"{query} AND attempts.token IN ({placeholders})", tuple(tokens)
+        )
     checked = {}
     for row in rows:
         if row["token"] not in tokens:
@@ -352,6 +357,8 @@ def held_exit_attempts(db, schemas, root, opening, tokens):
                 row["token"],
                 quantity_decimal(attempt["filled"]),
                 earliest=earliest,
+                history=crypto_history.get(line["position_key"], ())
+                if crypto_history is not None else None,
             )
         elif has_position_history(schemas) and line.get("product") != "crypto":
             values = []

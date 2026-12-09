@@ -563,7 +563,7 @@ def render_exits(rows, *, modern=True):
             position = holding_number(row.get("position_quantity"))
             filled = holding_number(row.get("filled"))
             if position is not None and filled is not None and 0 <= filled < position:
-                details.append(f"剩余 {_quantity_text(position - filled)} {unit}")
+                details.append(f"在仓 {_quantity_text(position - filled)} {unit}")
         if closed:
             details.append(f"平仓日期 {closed_at.isoformat()}")
         if state == "filled" and not trim:
