@@ -939,6 +939,8 @@ def board_observation(state, args, board, observed):
     rows = full_board_rows(board)
     observed_rows = rows or board_roster(raw_rows).values()
     pending_subpools = scope.setdefault("pending_subpools", {})
+    observed_scopes = scope.setdefault("class_observed_scopes", {})
+    stale_observed_classes = set()
     changed = set()
     for row in observed_rows:
         row_date = valid_date(row.get("row_date"))
@@ -951,8 +953,10 @@ def board_observation(state, args, board, observed):
             continue
         name = row["name"]
         direction = verified_parent_direction(row)
-        row_version = row.get("version")
-        explicit_key = ["class", row_version] if board_text(row_version) else None
+        row_key = (
+            class_version_key(row, current)
+            if rows or board_text(row.get("version")) else None
+        )
         pending = pending_subpools.get(name)
         binding = scope.get("class_completed_directions", {}).get(name)
         completed_direction = state.get("completed_directions", {}).get(
@@ -969,8 +973,8 @@ def board_observation(state, args, board, observed):
             and (
                 direction != completed_direction
                 or (
-                    explicit_key is not None
-                    and completed_version not in (None, explicit_key)
+                    row_key is not None
+                    and completed_version not in (None, row_key)
                 )
                 or completed_date not in (None, row_date)
             )
@@ -980,8 +984,8 @@ def board_observation(state, args, board, observed):
             and (
                 direction != pending.get("direction")
                 or (
-                    explicit_key is not None
-                    and pending.get("version") not in (None, explicit_key)
+                    row_key is not None
+                    and pending.get("version") not in (None, row_key)
                 )
                 or pending.get("row_date") not in (None, row_date)
             )
@@ -995,6 +999,23 @@ def board_observation(state, args, board, observed):
                 active.pop("subpools", None)
         if completed_invalidated or pending_invalidated:
             changed.add(name)
+        prior_observation = observed_scopes.get(name)
+        if prior_observation and observed < instant(prior_observation[0]):
+            _, prior_direction, prior_key, prior_date = prior_observation
+            if (
+                direction != prior_direction
+                or (row_key is not None and prior_key not in (None, row_key))
+                or row_date != prior_date
+            ):
+                stale_observed_classes.add(name)
+                changed.add(name)
+        else:
+            effective_key = row_key
+            if effective_key is None and prior_observation:
+                effective_key = prior_observation[2]
+            observed_scopes[name] = [
+                observed.isoformat(), direction, effective_key, row_date,
+            ]
     if changed:
         scope["reopened_direction_classes"] = sorted(
             changed.union(scope.get("reopened_direction_classes", ())),
@@ -1225,7 +1246,7 @@ def board_observation(state, args, board, observed):
         row_date = valid_date(row.get("row_date"))
         update = updates[name]
         classes.append({"name": name, "update": update, "data_date": row_date})
-        if name in withdrawn_classes:
+        if name in withdrawn_classes or name in stale_observed_classes:
             continue
         # An opaque class version and the page clock belong to distinct domains.
         key = class_version_key(row, current)
@@ -2758,8 +2779,8 @@ def project_visual_board(boards, report_day):
         first_pages.setdefault(page, at)
         for row in record["rows"]:
             name, row_date = row["name"], row.get("row_date")
-            scope_key = (name, *class_version_key(row, page), row_date)
-            first_rows.setdefault(scope_key, at)
+            row_key = tuple(class_version_key(row, page))
+            first_rows.setdefault((name, *row_key, row_date), at)
             if (
                 board_text(row.get("source"))
                 and row.get("indicator") != "flashing_yellow"
@@ -2767,9 +2788,10 @@ def project_visual_board(boards, report_day):
                 and strength_value(row.get("strength")) is not None
             ):
                 direction = verified_parent_direction(row)
-                row_version = row.get("version")
                 prior_scope, _ = direction_epochs.get(name, ((None, None, None), None))
-                version = row_version if board_text(row_version) else prior_scope[1]
+                version = row_key
+                if row_key[0] == "page" and not record["complete"]:
+                    version = prior_scope[1] or row_key
                 direction_scope = (direction, version, row_date)
                 if direction_scope != prior_scope:
                     direction_epochs[name] = (
@@ -2819,10 +2841,9 @@ def project_visual_board(boards, report_day):
         (direction, version, row_date), since = direction_epochs.get(
             name, ((None, None, None), None),
         )
-        kind, row_version = row["version_key"]
         if (
             since is not None and direction == verified_parent_direction(row)
-            and (kind != "class" or version == row_version)
+            and version == tuple(row["version_key"])
             and row_date == row.get("row_date")
         ):
             row["direction_since"] = since
