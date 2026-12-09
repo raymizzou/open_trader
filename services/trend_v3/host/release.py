@@ -171,11 +171,44 @@ def within_report_window(name, cutoff):
     return prefix is None or prefix[1] >= cutoff
 
 
-def delivery_pending(entry):
-    status = entry["status"]
-    if status not in ("reserved", "pending", "uploaded"):
-        raise ReleaseError("delivery status is unknown")
-    return status in ("reserved", "pending")
+def delivery_revision(entry):
+    revision = entry.get("revision")
+    if isinstance(revision, str) and re.fullmatch(r"v[0-9]{2,}", revision):
+        number = int(revision[1:])
+        if number >= 1:
+            return number
+    return None
+
+
+def deliveries_pending(value):
+    entries = value["entries"]
+    if not isinstance(entries, list):
+        raise ReleaseError("delivery entries must be a list")
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("status") not in (
+            "reserved", "pending", "uploaded",
+        ):
+            raise ReleaseError("delivery status is unknown")
+
+    if value.get("staging") is not None:
+        return True
+    latest_uploaded = max(
+        (revision for entry in entries if entry["status"] == "uploaded"
+         and (revision := delivery_revision(entry)) is not None),
+        default=None,
+    )
+    for entry in entries:
+        if entry["status"] == "reserved":
+            return True
+        if entry["status"] == "pending":
+            revision = delivery_revision(entry)
+            if (
+                revision is None
+                or latest_uploaded is None
+                or revision >= latest_uploaded
+            ):
+                return True
+    return False
 
 
 def host_lock_blocker(path):
@@ -197,7 +230,7 @@ def host_lock_blocker(path):
 
 def inflight(config):
     specs = {
-        "deliveries": delivery_pending,
+        "deliveries": deliveries_pending,
         "host-status": lambda entry: entry["status"] == "pending",
         "upload": lambda entry: entry.get("manual_delivery") == "pending",
         "paper-handoff": lambda entry: (
@@ -234,10 +267,7 @@ def inflight(config):
                 value.get("status"), str
             ):
                 raise ReleaseError(f"{kind} status must be a string")
-            entries = value["entries"] if kind == "deliveries" else [value]
-            if not isinstance(entries, list):
-                raise ReleaseError("delivery entries must be a list")
-            if any([specs[kind](entry) for entry in entries]):
+            if specs[kind](value):
                 blockers.append({"file": path.name, "kind": kind})
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             blockers.append({"file": path.name, "kind": "unknown"})
