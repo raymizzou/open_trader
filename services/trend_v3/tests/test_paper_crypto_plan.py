@@ -62,15 +62,28 @@ def crypto_bridge(home, *, btc=True, eth=False, stock=False, cutoff=NOW):
     native_path = revision / "bridge-fixture-native.json"
     native = json.loads(native_path.read_bytes())
     group = report["long"][0]
+    short_group = group["name"]
     if eth:
         asset = group["direct"].pop()
-        report["short"] = [group | {"direct": [asset]}]
+        if btc:
+            short_group = "Short crypto"
+            parent_rows = collection["parent_board"]["groups"]
+            parent_rows.append(
+                parent_rows[0] | {"name": short_group, "strength": 15}
+            )
+            report["short"] = [
+                group | {"name": short_group, "board_strength": 15, "direct": [asset]}
+            ]
+        else:
+            collection["parent_board"]["groups"][0]["strength"] = 15
+            report["short"] = [group | {"board_strength": 15, "direct": [asset]}]
     for row, record in zip(
         selection["daily_bridge"]["observations"], native["data"], strict=True
     ):
         if row["code"] == "ETH":
             asset.update(market="加密币", instrument_type="crypto spot", currency=None)
             row.update(
+                group=short_group,
                 market="加密币",
                 instrument_type="crypto spot",
                 currency=None,
@@ -812,13 +825,23 @@ def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_
         direction = "short" if case == "direction-conflict" else "long"
         groups = data.setdefault(direction, [])
         path = f"/{direction}/{len(groups)}/direct/0"
-        groups.append(group | {"name": "Second crypto group"})
+        groups.append(
+            group
+            | {
+                "name": "Second crypto group",
+                **(
+                    {"board_strength": 15}
+                    if direction == "short" else {}
+                ),
+            }
+        )
         parent = data["collection"]["parent_board"]["groups"]
         parent.append(
             parent[0]
             | {
                 "name": "Second crypto group",
                 "row_date": "2000-01-01" if case == "stale-parent" else DATA_DAY,
+                **({"strength": 15} if direction == "short" else {}),
             }
         )
         rows = selection["daily_bridge"]["observations"]

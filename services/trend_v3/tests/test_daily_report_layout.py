@@ -6316,3 +6316,168 @@ def test_yellow_cards_retain_verified_metrics_without_watch_or_open_eligibility(
             {"gaps": {}, "instruments": {}, "board_version": report["board_version"]},
         )
         assert candidate is None and reason == "data_date_unverified"
+
+
+def test_dated_projection_blocks_watch_eligible_when_parent_not_updated_or_flat():
+    from test_hourly_collection import control
+
+    api = control()
+    day, target = "2026-12-09", "2026-12-08"
+    report, _ = test_paper_entry.report("600566.SH")
+    report.update(
+        date=day,
+        cutoff=f"{day}T08:30:00+08:00",
+        selection_mode="threshold-v1",
+    )
+    [group] = report["long"]
+    group["name"] = "老登资产代表"
+    [asset] = group["direct"]
+    asset.update(name="济川药业", market="CN", currency="CNY", data_date=target)
+    parent = {
+        "name": group["name"],
+        "strength": 83,
+        "row_date": "2026-12-07",
+        "temperature": "温",
+    }
+    collection = report["collection"]
+    collection["targets"] = {"CN": target}
+    collection["target_evidence"] = {
+        "CN": {
+            "state": "verified",
+            "kind": "equity",
+            "report_date": day,
+            "basis_date": target,
+            "sessions": [target],
+            "covered_through": target,
+            "source": "fixture CN calendar",
+        }
+    }
+    collection["parent_board"] = {
+        "state": "verified",
+        "source": "fixture parent board",
+        "version": report["board_version"],
+        "temperature_schema": 1,
+        "observed_at": f"{day}T08:00:00+08:00",
+        "groups": [parent],
+    }
+    for path, proof in collection["evidence"].items():
+        if path.startswith("/long/0/direct/0/"):
+            proof.update(market="CN", data_date=target)
+
+    def projected_asset():
+        projected, _ = api.dated_projection(report)
+        [card] = projected["long"][0]["direct"]
+        assert card["_card_current"] is True
+        assert card["trend"] == "热" and card["signal_events"] == ["温转热"]
+        return card
+
+    lagging = projected_asset()
+    assert lagging["watch_eligible"] is False
+    assert lagging["reason"] == "父类行情日期或观察证据待核"
+    parent.update(row_date=target, temperature="平")
+    flat = projected_asset()
+    assert flat["watch_eligible"] is False
+    assert flat["reason"] == "大类当前温度不符合该方向开仓纪律（大类为平或反向）"
+    parent["temperature"] = "温"
+    assert projected_asset()["watch_eligible"] is True
+    assert asset["watch_eligible"] is True
+
+    saved_parent = collection.pop("parent_board")
+    missing_board = projected_asset()
+    assert missing_board["watch_eligible"] is False
+    assert missing_board["reason"] == "父类行情日期或观察证据待核"
+    collection["parent_board"] = saved_parent
+    saved_parent["data_date"] = parent.pop("row_date")
+    assert projected_asset()["watch_eligible"] is False
+    parent["row_date"] = target
+    saved_parent["observed_at"] = f"{day}T08:31:00+08:00"
+    assert projected_asset()["watch_eligible"] is False
+
+    saved_parent["observed_at"] = f"{day}T08:00:00+08:00"
+    asset["market"] = "US"
+    collection["targets"] = {"US": target, "HK": target}
+    proof = collection["target_evidence"].pop("CN")
+    collection["target_evidence"].update(US=proof, HK=None)
+    for path, field in collection["evidence"].items():
+        if path.startswith("/long/0/direct/0/"):
+            field["market"] = "US"
+    assert projected_asset()["watch_eligible"] is True
+
+
+def test_daily_reader_uses_cash_alias_for_calendar_only(tmp_path):
+    from test_hourly_collection import control
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, basis, earlier = "2026-12-09", "2026-12-08", "2026-12-07"
+    proof = alias_equity_calendar(report_day, basis, basis)
+    calendars = run_calendar_override_cli(tmp_path, report_day, {"cn_equity": proof})
+    report = complete_report()
+    report.update(
+        date=report_day, board_date=basis, cutoff=f"{report_day}T08:30:00+08:00",
+    )
+    collection = report["collection"]
+    collection.update(calendars)
+    collection["targets"]["BOARD"] = basis
+    collection["verified_at"] = f"{report_day}T08:20:00+08:00"
+    for direction in ("short", "long"):
+        for group in report[direction]:
+            group["data_date"] = basis
+            for asset in group.get("searchable", []):
+                asset["data_date"] = basis
+    group = report["long"][1]
+    [asset] = group["searchable"]
+    asset.update(market="CN", watch_eligible=True, signal_events=["温转热"])
+    for item in collection["worklist"]:
+        item["target_date"] = basis
+        field = collection["evidence"][item["path"]]
+        field["data_date"] = basis
+        if item["path"].startswith("/long/1/searchable/0/"):
+            item["market"] = field["market"] = "CN"
+            if item["path"].endswith("/signal_events"):
+                field["value"] = asset["signal_events"]
+        if item["path"] == "/board_date":
+            field["value"] = basis
+    # Finish the original reader's two-seat report with the alias-keyed calendar.
+    api = control()
+    assert api.assess(report)["pending"] == []
+
+    report["selection_mode"] = "threshold-v1"
+    parent = {"name": group["name"], "market": "CN", "row_date": basis,
+              "strength": 83, "temperature": "温"}
+    collection["parent_board"] = {
+        "state": "verified", "source": "fixture parent board",
+        "version": report["board_version"], "temperature_schema": 1,
+        "observed_at": f"{report_day}T08:00:00+08:00", "groups": [parent],
+    }
+
+    def project():
+        projected, _ = api.dated_projection(report)
+        return projected["long"][1]["searchable"][0]
+
+    card = project()
+    assert card["_freshness"] == "fresh" and card["watch_eligible"] is True
+    trend = collection["evidence"]["/long/1/searchable/0/trend"]
+    trend["market"] = "cn_equity"
+    card = project()
+    assert card["_freshness"] == "fresh"
+    assert card["trend"] is None and card["watch_eligible"] is False
+    trend["market"] = "CN"
+
+    note = api.reader_class_date_note(report, parent, earlier)
+    assert note == "更新日期 2026-12-07 · 待更新"
+    proof_entry = collection["target_evidence"]["cn_equity"]
+    proof_entry["acquired_at"] = f"{report_day}T08:31:00+08:00"
+    assert api.reader_class_date_note(report, parent, earlier) == "更新日期 2026-12-07"
+    proof_entry.pop("acquired_at")
+
+    targets, proofs = collection["targets"], collection["target_evidence"]
+    for target, alias_proof in (
+        (earlier, alias_equity_calendar(report_day, basis, earlier)),
+        (None, {"state": "unknown"}),
+    ):
+        targets["CN"], proofs["CN"] = basis, proof
+        targets["cn_equity"], proofs["cn_equity"] = target, alias_proof
+        card = project()
+        assert card["_freshness"] == "waiting" and card["watch_eligible"] is False
+        assert card["trend"] is None and card["strength"] is None
+        assert card["signal_events"] == []

@@ -502,3 +502,27 @@ def test_signal_coverage_rejects_stale_empty_members_and_divergent_market_target
     ]:
         container["data_date"] = "2026-11-20"
     assert api.assess(holiday)["complete"]
+
+
+def test_board_rows_preserves_verified_temperature_and_legacy_shape():
+    api = control()
+    rows = [
+        {
+            "name": "老登资产代表",
+            "strength": 83,
+            "row_date": "2026-12-08",
+            "temperature": "温",
+        },
+        {"name": "旧证据", "strength": 80, "row_date": "2026-12-08"},
+        {
+            "name": "温度不确定",
+            "strength": 85,
+            "row_date": "2026-12-08",
+            "temperature": None,
+        },
+    ]
+    assert api.board_rows(rows) == {
+        rows[0]["name"]: rows[0],
+        rows[1]["name"]: rows[1],
+        rows[2]["name"]: rows[2],
+    }

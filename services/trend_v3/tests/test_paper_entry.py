@@ -5061,25 +5061,27 @@ DEC8_STOCKS = (
 )
 
 
-def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
-    """Freeze a 12/08 synthetic native inventory with its independently dated close."""
-    cutoff = cutoff or f"{DEC8}T08:30:00+08:00"
+def dec8_bridge(root, groups, *, original_scores=None, cutoff=None, report_day=DEC8):
+    """Freeze synthetic native observations and their prior-day close."""
+    report_date = datetime.fromisoformat(report_day).date()
+    data_day = (report_date - timedelta(days=1)).isoformat()
+    cutoff = cutoff or f"{report_day}T08:30:00+08:00"
     info = {
-        "report_date": DEC8, "revision": "v02", "cutoff": cutoff,
+        "report_date": report_day, "revision": "v02", "cutoff": cutoff,
         "source": {"commit": RELEASE}, "projection_sha256": "b" * 64,
         "selection_sha256": "c" * 64,
     }
     binding = {field: info[field] for field in paper_evidence.BRIDGE_SCOPE}
     projection = {
-        "date": DEC8, "cutoff": cutoff, "board_version": DEC8_BOARD_VERSION,
+        "date": report_day, "cutoff": cutoff, "board_version": DEC8_BOARD_VERSION,
         "board_date": None,
         "selection_mode": "threshold-v1", "long": [],
     }
     collection = projection["collection"] = {
-        "targets": {"CN": DEC7, "参考汇率": None},
+        "targets": {"CN": data_day, "参考汇率": None},
         "target_evidence": {"CN": {
-            "state": "verified", "kind": "equity", "report_date": DEC8,
-            "basis_date": DEC7, "covered_through": DEC7, "sessions": [DEC7],
+            "state": "verified", "kind": "equity", "report_date": report_day,
+            "basis_date": data_day, "covered_through": data_day, "sessions": [data_day],
             "source": "fixture verified CN calendar",
         }},
         "evidence": {},
@@ -5091,13 +5093,13 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
         "source": "fixture board", "groups": parents, "row_count": len(groups),
     }
     observations, records, components = [], [], []
-    native_path = f"{DEC8}/v02/bridge-native.json"
-    components_path = f"{DEC8}/v02/component-observations.json"
+    native_path = f"{report_day}/v02/bridge-native.json"
+    components_path = f"{report_day}/v02/component-observations.json"
     frame = "frames/laodeng.png#row"
     for index, (group, board_strength, indicator, members) in enumerate(groups):
         parents.append({
             "name": group, "indicator": indicator, "market": None,
-            "strength": board_strength, "row_date": DEC7,
+            "strength": board_strength, "row_date": data_day,
         })
         direct = []
         coverage = {"state": "complete", "instrument_ids": []}
@@ -5106,7 +5108,7 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
             "coverage": coverage,
         })
         collection["evidence"][f"/long/{index}/coverage"] = receipt(
-            group, coverage, market="BOARD", kind=None, day=DEC7,
+            group, coverage, market="BOARD", kind=None, day=data_day,
             version=DEC8_BOARD_VERSION,
         )
         for offset, member in enumerate(members):
@@ -5115,11 +5117,12 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
             coverage["instrument_ids"].append(owner)
             direct.append({
                 "code": code, "name": name, "market": "CN", "currency": "CNY",
-                "instrument_type": kind, "instrument_id": owner, "data_date": DEC7,
+                "instrument_type": kind, "instrument_id": owner, "data_date": data_day,
             })
             where = f"{native_path}#$.data[{len(records)}]"
             records.append({
-                "tmId": owner, "tickerSymbol": code, "asset": "CN", "asOfDate": DEC7,
+                "tmId": owner, "tickerSymbol": code, "asset": "CN",
+                "asOfDate": data_day,
                 "trendTemperaturePrev": "温", "trendTemperatureCurr": current,
                 "tickerLabels": labels, "indicator": None,
             })
@@ -5127,7 +5130,7 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
                 "projection_path": f"/long/{index}/direct/{offset}", "identity": owner,
                 "code": code, "name": name, "market": "CN", "instrument_type": kind,
                 "currency": "CNY", "direction": "long", "group": group,
-                "section": "大类直属", "target_day": DEC7, "actual_day": DEC7,
+                "section": "大类直属", "target_day": data_day, "actual_day": data_day,
                 "state": state, "removed": False,
                 "report_action": (
                     "first_observation" if state == "qualified" else "none"
@@ -5151,15 +5154,15 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
                     "class_page_version": DEC8_COMPONENT_VERSION,
                 }
                 components.append({
-                    "group": group, "direction": "long", "report_date": DEC8,
+                    "group": group, "direction": "long", "report_date": report_day,
                     "identity": owner, "code": code, "market": "CN",
-                    "instrument_type": kind, "data_date": DEC7, "state": "verified",
+                    "instrument_type": kind, "data_date": data_day, "state": "verified",
                     "class_page_version": DEC8_COMPONENT_VERSION,
                     "class_page_source": frame,
                     "class_page_strength": (original_scores or {}).get(code, strength),
                 })
             observations.append(row)
-    directory = root / DEC8 / "v02"
+    directory = root / report_day / "v02"
     directory.mkdir(parents=True, mode=0o700)
     native = private_input(
         directory, "bridge-native.json", {"data": records, "observed_at": cutoff},
@@ -5171,7 +5174,7 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
         directory, "component-observations.json",
         {"board_version": DEC8_BOARD_VERSION, "records": components},
     )
-    frame_file = root / DEC8 / frame.split("#")[0]
+    frame_file = root / report_day / frame.split("#")[0]
     frame_file.parent.mkdir(mode=0o700)
     frame_file.write_bytes(b"synthetic component-page frame")
     frame_file.chmod(0o600)
@@ -5188,6 +5191,279 @@ def dec8_bridge(root, groups, *, original_scores=None, cutoff=None):
         },
     }
     return projection, selection, info
+
+
+@pytest.mark.parametrize(
+    "cutoff", ["2026-12-08T21:05:00+08:00", "2026-12-09T09:35:00+08:00"]
+)
+def test_lagging_composite_parent_excluded_from_plan_and_handoff_until_updated(
+    tmp_path,
+    delivery_host,
+    cutoff,
+):
+    report_day = "2026-12-09"
+    evidence = tmp_path / "reports/_evidence"
+    bundle = dec8_bridge(
+        evidence,
+        [
+            (
+                LAODENG,
+                83,
+                "green",
+                [
+                    (
+                        "600566.SH",
+                        "济川药业",
+                        85,
+                        "热",
+                        "stock",
+                        ["温转热"],
+                        "qualified",
+                    ),
+                ],
+            ),
+        ],
+        cutoff=cutoff,
+        report_day=report_day,
+    )
+    projection, selection, info = bundle
+    collection = projection["collection"]
+    add_mixed_parent_targets(collection, report_day, DEC8, DEC8)
+    [parent] = collection["parent_board"]["groups"]
+    parent.update(row_date=DEC7, temperature="温")
+    [row] = paper_facts.retained_bridge(
+        projection, selection, info, evidence, for_paper=True
+    )
+    assert row["state"] == "qualified"
+    now = datetime.fromisoformat(cutoff) + timedelta(minutes=5)
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{DEC8} 15:00:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    broker = FutuPaperBroker(config, sdk=sdk)
+
+    def preflight():
+        [item] = paper_facts.preflight_observations(
+            [row],
+            projection,
+            selection,
+            evidence,
+            broker,
+            now,
+            allow_late=True,
+        ).values()
+        return item
+
+    def plan(db):
+        service = paper_entry.PaperEntry(
+            tmp_path / db, broker, session() | {"date": report_day}
+        )
+        return paper_cli.plan_report(service, bundle, evidence, now)
+
+    def phase():
+        created = datetime.fromisoformat(f"{DEC8}T20:00:00+08:00")
+        owner = {"day": report_day, "created_ms": int(created.timestamp() * 1000)}
+        return delivery_host.handoff_phase(
+            tmp_path, tmp_path, owner, info, now, frozen=bundle
+        )
+
+    assert preflight().get("reason") == "parent_market_data_unverified"
+    blocked = plan("blocked.sqlite")
+    assert blocked["lines"] == []
+    assert blocked["skipped"] == [
+        {"code": "600566.SH", "reason": "parent_market_data_unverified"}
+    ]
+    assert "父类行情日期或观察证据待核" in str(blocked["display"])
+    assert sdk.quote_calls == []
+    if cutoff.startswith(DEC8):
+        assert phase() is None
+
+    parent["row_date"] = DEC8
+    if not cutoff.startswith(DEC8):
+        sdk.snapshot_time = f"{report_day} 09:40:00"
+    assert "route" in preflight()
+    assert [line["code"] for line in plan("updated.sqlite")["lines"]] == ["SH.600566"]
+    if cutoff.startswith(DEC8):
+        assert phase() == "planning"
+
+    mixed = deepcopy(projection)
+    mixed["date"] = "2026-11-27"
+    add_mixed_parent_targets(
+        mixed["collection"], mixed["date"], "2026-11-26", "2026-11-25"
+    )
+    [mixed_parent] = mixed["collection"]["parent_board"]["groups"]
+    members = [
+        row | {"market": market, "target_day": day}
+        for market, day in (("CN", "2026-11-26"), ("US", "2026-11-25"))
+    ]
+    mixed_parent["row_date"] = "2026-11-25"
+    for member in members:
+        assert (
+            paper_evidence.parent_class_entry_gap(mixed, member)
+            == "parent_market_data_unverified"
+        )
+    mixed_parent["row_date"] = "2026-11-26"
+    for member in members:
+        assert paper_evidence.parent_class_entry_gap(mixed, member) is None
+
+
+def add_mixed_parent_targets(collection, report_day, basis, us_day):
+    for market, expected in (("CN", basis), ("HK", basis), ("US", us_day)):
+        collection["targets"][market] = expected
+        collection["target_evidence"][market] = {
+            "state": "verified",
+            "kind": "equity",
+            "report_date": report_day,
+            "basis_date": basis,
+            "covered_through": basis,
+            "sessions": [expected],
+            "source": f"fixture verified {market} calendar",
+        }
+
+
+def test_parent_class_temperature_and_strength_gate_blocks_flat_or_mismatched_entries(
+    tmp_path,
+    delivery_host,
+):
+    cutoff = f"{DEC7}T21:05:00+08:00"
+    evidence = tmp_path / "reports/_evidence"
+    bundle = dec8_bridge(
+        evidence,
+        [
+            (
+                LAODENG,
+                83,
+                "green",
+                [
+                    (
+                        "600566.SH",
+                        "济川药业",
+                        85,
+                        "热",
+                        "stock",
+                        ["温转热"],
+                        "qualified",
+                    ),
+                ],
+            ),
+            (
+                "股指期权",
+                83,
+                "green",
+                [
+                    (
+                        "90007852",
+                        "深证100ETF沽3月4100",
+                        83,
+                        "热",
+                        "option",
+                        ["温转热"],
+                        "qualified",
+                    ),
+                ],
+            ),
+        ],
+        cutoff=cutoff,
+    )
+    projection, selection, info = bundle
+    board = projection["collection"]["parent_board"]
+    parent, option = board["groups"]
+    parent.update(strength=77, temperature="平")
+    option["temperature"] = "平"
+    rows = paper_facts.retained_bridge(
+        projection, selection, info, evidence, for_paper=True
+    )
+    now = datetime.fromisoformat(cutoff) + timedelta(minutes=5)
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{DEC7} 15:00:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    broker = FutuPaperBroker(config, sdk=sdk)
+
+    def reasons():
+        facts = paper_facts.preflight_observations(
+            rows,
+            projection,
+            selection,
+            evidence,
+            broker,
+            now,
+            allow_late=True,
+        )
+        return {
+            item["observation"]["group"]: item.get("reason") for item in facts.values()
+        }
+
+    assert reasons() == {
+        LAODENG: "parent_class_strength_ineligible",
+        "股指期权": "parent_class_temperature_ineligible",
+    }
+    parent["strength"] = 83
+    assert reasons() == dict.fromkeys(
+        (LAODENG, "股指期权"),
+        "parent_class_temperature_ineligible",
+    )
+    service = paper_entry.PaperEntry(
+        tmp_path / "flat.sqlite",
+        broker,
+        session() | {"date": DEC8},
+    )
+    plan = paper_cli.plan_report(service, bundle, evidence, now)
+    assert plan["lines"] == []
+    assert "大类当前温度不符合该方向开仓纪律（大类为平或反向）" in str(plan["display"])
+    owner = {
+        "day": DEC8,
+        "created_ms": int(datetime.fromisoformat(cutoff).timestamp() * 1000),
+    }
+    assert (
+        delivery_host.handoff_phase(tmp_path, tmp_path, owner, info, now, frozen=bundle)
+        is None
+    )
+    assert sdk.quote_calls == []
+
+    collection = projection["collection"]
+    collection["targets"]["HK"] = DEC7
+    collection["target_evidence"]["HK"] = {
+        "state": "verified", "kind": "equity", "report_date": DEC8,
+        "basis_date": DEC7, "covered_through": DEC7, "sessions": [DEC7],
+        "source": "fixture verified HK calendar",
+    }
+    short = {"group": "港股", "direction": "short", "target_day": DEC7}
+    short_parent = {"name": "港股", "market": "HK", "row_date": DEC7, "strength": 20}
+    board["groups"].append(short_parent)
+    for value in ("平", "温"):
+        short_parent["temperature"] = value
+        assert (
+            paper_evidence.parent_class_entry_gap(
+                projection,
+                short,
+            )
+            == "parent_class_temperature_ineligible"
+        )
+    short_parent["temperature"] = "凉"
+    assert paper_evidence.parent_class_entry_gap(projection, short) is None
+
+    del short_parent["temperature"]
+    assert (
+        paper_evidence.parent_class_entry_gap(
+            projection,
+            short,
+        )
+        == "parent_class_temperature_unverified"
+    )
+    del parent["temperature"]
+    del option["temperature"]
+    assert paper_evidence.parent_class_entry_gap(projection, short) is None
+    board["temperature_schema"] = 1
+    for value in (None, "不可辨认"):
+        short_parent["temperature"] = value
+        assert (
+            paper_evidence.parent_class_entry_gap(
+                projection,
+                short,
+            )
+            == "parent_class_temperature_unverified"
+        )
 
 
 def test_long_observation_signal_includes_boiling():
@@ -13439,3 +13715,628 @@ def test_manual_delivery_ignores_unvalidated_legacy_kelly_event_ids(
     assert b"kelly-table-v9" in target.read_bytes()
     entry = json.loads(history_path.read_bytes())["entries"][-1]
     assert entry["manual_events"] == [event]
+
+
+def test_threshold_opening_without_parent_board_stops_before_broker(tmp_path):
+    cutoff = f"{DEC8}T09:35:00+08:00"
+    projection, selection, info = dec8_bridge(
+        tmp_path,
+        [
+            (
+                LAODENG,
+                83,
+                "green",
+                [
+                    (
+                        "600566.SH",
+                        "济川药业",
+                        85,
+                        "热",
+                        "stock",
+                        ["温转热"],
+                        "qualified",
+                    ),
+                ],
+            ),
+        ],
+        cutoff=cutoff,
+    )
+    projection["collection"].pop("parent_board")
+    [row] = paper_facts.retained_bridge(
+        projection, selection, info, tmp_path, for_paper=True
+    )
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{DEC8} 09:38:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    broker = FutuPaperBroker(config, sdk=sdk)
+    [result] = paper_facts.preflight_observations(
+        [row],
+        projection,
+        selection,
+        tmp_path,
+        broker,
+        datetime.fromisoformat(f"{DEC8}T09:38:00+08:00"),
+        allow_late=True,
+    ).values()
+    assert result.get("reason") == "parent_market_data_unverified"
+    assert sdk.calls == sdk.quote_calls == []
+    del projection["collection"]["target_evidence"]["CN"]
+    assert (
+        paper_evidence.parent_class_entry_gap(
+            projection,
+            row,
+        )
+        == "market_calendar_unverified"
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("missing-row-date", "parent_market_data_unverified"),
+        ("missing-strength", "parent_class_strength_ineligible"),
+        ("invalid-historical-strength", "parent_class_strength_ineligible"),
+        ("unverified-row", "parent_market_data_unverified"),
+        ("late-row", "parent_market_data_unverified"),
+        ("wrong-row-version", "parent_market_data_unverified"),
+        ("no-named-calendar", "parent_market_data_unverified"),
+    ],
+)
+def test_threshold_parent_requires_verified_row_specific_evidence(case, reason):
+    projection, _ = report("ABC")
+    [group] = projection["long"]
+    projection.update(selection_mode="threshold-v1", cutoff=f"{DAY}T08:30:00+08:00")
+    parent = {
+        "name": group["name"],
+        "row_date": DATA_DAY,
+        "strength": 85,
+        "temperature": "温",
+    }
+    board = {
+        "state": "verified",
+        "source": "fixture financial board",
+        "version": projection["board_version"],
+        "groups": [parent],
+        "data_date": DATA_DAY,
+        "temperature_schema": 1,
+        "observed_at": f"{DAY}T08:00:00+08:00",
+    }
+    projection["collection"]["parent_board"] = board
+    row = {
+        "group": group["name"],
+        "direction": "long",
+        "market": "US",
+        "target_day": DATA_DAY,
+    }
+    assert paper_evidence.parent_class_entry_gap(projection, row) is None
+    if case == "missing-row-date":
+        del parent["row_date"]
+    elif case == "missing-strength":
+        del parent["strength"]
+        group["board_strength"] = "invalid"
+    elif case == "invalid-historical-strength":
+        del parent["strength"]
+        del board["temperature_schema"]
+        group["board_strength"] = 101
+    elif case == "unverified-row":
+        parent["state"] = "unknown"
+    elif case == "late-row":
+        parent["observed_at"] = f"{DAY}T08:31:00+08:00"
+    elif case == "wrong-row-version":
+        parent["version"] = "unbound"
+    elif case == "no-named-calendar":
+        parent["market"] = "HK"
+    assert paper_evidence.parent_class_entry_gap(projection, row) == reason
+
+
+@pytest.mark.parametrize("member_market", ["CRYPTO", "加密币"])
+def test_crypto_preflight_resolves_alias_and_rejects_conflicting_calendars(
+    tmp_path,
+    member_market,
+):
+    from trend_v3.market_calendars import builtin_applicability
+
+    _, _, now, edition, selection = frozen_bridge(
+        tmp_path,
+        [("BTC-USD", "CRYPTO", "qualified")],
+        late=True,
+    )
+    projection = json.loads((edition / "reader-projection.json").read_bytes())
+    collection = projection["collection"]
+    builtins = builtin_applicability(DAY)
+    collection["targets"] = {"加密币": DATA_DAY, "HK": DATA_DAY}
+    collection["target_evidence"] = {
+        "加密币": builtins["target_evidence"]["加密币"],
+        "HK": None,
+    }
+    [native_row] = selection["daily_bridge"]["observations"]
+    row = native_row | {"market": member_market}
+
+    def reason():
+        [result] = paper_facts.preflight_observations(
+            [row],
+            projection,
+            selection,
+            edition.parents[1],
+            None,
+            now,
+            allow_late=True,
+        ).values()
+        return result.get("reason")
+
+    assert reason() == "manual_crypto_preflight_required"
+    earlier = "2026-11-20"
+    collection["targets"]["CRYPTO"] = earlier
+    collection["target_evidence"]["CRYPTO"] = {
+        "kind": "equity",
+        "state": "verified",
+        "source": "fixture alternate calendar",
+        "report_date": DAY,
+        "basis_date": DATA_DAY,
+        "sessions": [earlier],
+        "covered_through": DATA_DAY,
+    }
+    assert reason() == "market_calendar_unverified"
+    assert paper_evidence.target(collection, "HK", paper_evidence.day(DAY)) is None
+
+
+def test_historical_temperature_board_gates_openings_before_routes(tmp_path):
+    projection, _ = report("ABC")
+    [group] = projection["long"]
+    parent = {
+        "name": group["name"],
+        "strength": 85,
+        "temperature": "平",
+        "row_date": DATA_DAY,
+    }
+    projection.update(selection_mode="threshold-v1", cutoff=f"{DAY}T08:30:00+08:00")
+    projection["collection"]["parent_board"] = {
+        "state": "verified",
+        "complete": True,
+        "source": "fixture parent board",
+        "data_date": DATA_DAY,
+        "version": "v1",
+        "row_count": 1,
+        "groups": [parent],
+        "temperature_schema": 1,
+        "observed_at": f"{DAY}T08:00:00+08:00",
+    }
+    root, _, _ = daily_files(tmp_path, projection)
+    evidence = root / "reports/_evidence"
+    edition = evidence / DAY / "v02"
+    selection = json.loads((edition / "selection-evidence.json").read_bytes())
+    info = json.loads((edition / "report-verification.json").read_bytes())
+    sdk = PlanningOpenD()
+    broker = FutuPaperBroker(paper_settings(), sdk=sdk)
+
+    def produce():
+        report_data, route_facts = paper_facts.produce(
+            projection,
+            selection,
+            info,
+            evidence,
+            broker,
+            PREOPEN,
+        )
+        return report_data, route_facts
+
+    blocked_report, blocked_facts = produce()
+    assert blocked_facts["gaps"] == {
+        "/long/0/direct/0": "parent_class_temperature_ineligible"
+    }
+    blocked, skipped = paper_evidence.candidates(blocked_report, blocked_facts)
+    assert blocked == []
+    assert {"code": "ABC", "reason": "parent_class_temperature_ineligible"} in skipped
+    assert sdk.calls == sdk.quote_calls == []
+
+    parent["temperature"] = "温"
+    verified_report, verified_facts = produce()
+    candidates, _ = paper_evidence.candidates(verified_report, verified_facts)
+    assert [candidate["code"] for candidate in candidates] == ["US.ABC"]
+    assert sdk.quote_calls
+
+    # A caller with previously built route facts must still recheck the current parent.
+    verified_report["collection"]["parent_board"]["groups"][0]["temperature"] = "平"
+    blocked, skipped = paper_evidence.candidates(verified_report, verified_facts)
+    assert blocked == []
+    assert {"code": "ABC", "reason": "parent_class_temperature_ineligible"} in skipped
+
+
+def test_cash_and_derivative_calendar_targets_are_independent():
+    report_day = paper_evidence.day("2026-12-26")
+    basis = "2026-12-25"
+    targets = {"HK": "2026-12-24", "香港期货": "2026-12-25"}
+    proofs = {
+        market: {
+            "state": "verified",
+            "kind": "equity",
+            "report_date": report_day.isoformat(),
+            "basis_date": basis,
+            "covered_through": basis,
+            "sessions": [session],
+            "source": f"fixture verified {market} calendar",
+        }
+        for market, session in targets.items()
+    }
+    collection = {"targets": targets, "target_evidence": proofs}
+    assert paper_evidence.target(collection, "HK", report_day) == paper_evidence.day(
+        "2026-12-24"
+    )
+    assert paper_evidence.target(
+        collection, "香港期货", report_day
+    ) == paper_evidence.day("2026-12-25")
+    del collection["targets"]["HK"]
+    del collection["target_evidence"]["HK"]
+    assert paper_evidence.target(collection, "HK", report_day) is None
+
+
+@pytest.mark.parametrize("parent_market", ["", "   ", 123, []])
+def test_malformed_parent_market_cannot_bypass_post_open_date_gate(
+    tmp_path, parent_market
+):
+    report_day = "2026-12-09"
+    cutoff = f"{report_day}T09:35:00+08:00"
+    projection, selection, info = dec8_bridge(
+        tmp_path,
+        [
+            (
+                LAODENG,
+                83,
+                "green",
+                [
+                    (
+                        "600566.SH",
+                        "济川药业",
+                        85,
+                        "热",
+                        "stock",
+                        ["温转热"],
+                        "qualified",
+                    ),
+                ],
+            ),
+        ],
+        cutoff=cutoff,
+        report_day=report_day,
+    )
+    [parent] = projection["collection"]["parent_board"]["groups"]
+    parent.update(row_date=DEC7, market=parent_market, temperature="温")
+    [row] = paper_facts.retained_bridge(
+        projection, selection, info, tmp_path, for_paper=True
+    )
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{report_day} 09:36:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    broker = FutuPaperBroker(config, sdk=sdk)
+    [result] = paper_facts.preflight_observations(
+        [row],
+        projection,
+        selection,
+        tmp_path,
+        broker,
+        datetime.fromisoformat(f"{report_day}T09:36:00+08:00"),
+        allow_late=True,
+    ).values()
+    assert result.get("reason") == "parent_market_data_unverified"
+    assert sdk.calls == sdk.quote_calls == []
+
+
+def alias_calendar_preflight(tmp_path, report_day, calendars):
+    cutoff = f"{report_day}T09:35:00+08:00"
+    projection, selection, info = dec8_bridge(
+        tmp_path,
+        [("中国A股", 83, "green", [
+            ("600566.SH", "济川药业", 85, "热", "stock", ["温转热"], "qualified"),
+        ])],
+        cutoff=cutoff,
+        report_day=report_day,
+    )
+    collection = projection["collection"]
+    [parent] = collection["parent_board"]["groups"]
+    parent.update(market="CN", temperature="温")
+    [row] = paper_facts.retained_bridge(
+        projection, selection, info, tmp_path, for_paper=True,
+    )
+    collection.update(calendars)
+
+    def preflight(observation):
+        sdk = BridgeOpenD()
+        sdk.snapshot_time = f"{report_day} 09:36:00"
+        settings = paper_settings()
+        settings["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+        broker = FutuPaperBroker(settings, sdk=sdk)
+        [result] = paper_facts.preflight_observations(
+            [observation], projection, selection, tmp_path, broker,
+            datetime.fromisoformat(f"{report_day}T09:36:00+08:00"),
+            allow_late=True,
+        ).values()
+        return result, sdk
+
+    return projection, parent, row, preflight
+
+
+def test_paper_2026_calendar_alias_rejects_stale_parent_and_accepts_corrected(tmp_path):
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, basis, corrected = "2026-12-09", "2026-12-08", "2026-12-07"
+    proof = alias_equity_calendar(report_day, basis, corrected)
+    calendars = run_calendar_override_cli(tmp_path, report_day, {"cn_equity": proof})
+    projection, parent, row, preflight = alias_calendar_preflight(
+        tmp_path, report_day, calendars,
+    )
+    collection = projection["collection"]
+    report_date = paper_evidence.day(report_day)
+    for label in ("CN", "cn_equity"):
+        assert paper_evidence.target(collection, label, report_date) == (
+            paper_evidence.day(corrected)
+        )
+    stale, sdk = preflight(row)
+    assert stale["reason"] == "parent_market_data_unverified"
+    assert sdk.calls == sdk.quote_calls == []
+    assert paper_evidence.parent_class_entry_gap(projection, row) == stale["reason"]
+    parent["row_date"] = corrected
+    accepted = row | {"target_day": corrected, "actual_day": corrected}
+    assert paper_evidence.parent_class_entry_gap(projection, accepted) is None
+    result, sdk = preflight(accepted)
+    assert "route" in result and sdk.quote_calls
+
+
+def test_paper_2027_calendar_alias_reaches_cn_sdk_and_keeps_hk_closed(tmp_path):
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, basis = "2027-01-05", "2027-01-04"
+    proof = alias_equity_calendar(report_day, basis, basis)
+    calendars = run_calendar_override_cli(tmp_path, report_day, {"cn_equity": proof})
+    projection, _, row, preflight = alias_calendar_preflight(
+        tmp_path, report_day, calendars,
+    )
+    collection = projection["collection"]
+    report_date = paper_evidence.day(report_day)
+    for label in ("CN", "cn_equity"):
+        assert paper_evidence.target(collection, label, report_date) == (
+            paper_evidence.day(basis)
+        )
+    assert paper_evidence.parent_class_entry_gap(projection, row) is None
+    accepted, sdk = preflight(row)
+    assert "route" in accepted and sdk.quote_calls
+    assert paper_evidence.target(collection, "HK", report_date) is None
+    blocked, sdk = preflight(row | {"market": "HK"})
+    assert blocked["reason"] == "market_calendar_unverified"
+    assert sdk.calls == sdk.quote_calls == []
+
+
+@pytest.mark.parametrize("withdraw", [True, False], ids=["withdrawn", "conflicting"])
+def test_paper_operator_calendar_alias_veto_blocks_preflight(tmp_path, withdraw):
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, basis, earlier = "2026-12-09", "2026-12-08", "2026-12-07"
+    overrides = {"cn_equity": {"state": "unknown"}} if withdraw else {
+        "CN": alias_equity_calendar(report_day, basis, basis),
+        "cn_equity": alias_equity_calendar(report_day, basis, earlier),
+    }
+    calendars = run_calendar_override_cli(tmp_path, report_day, overrides)
+    projection, _, row, preflight = alias_calendar_preflight(
+        tmp_path, report_day, calendars,
+    )
+    for label in ("CN", "cn_equity"):
+        assert paper_evidence.target(
+            projection["collection"], label, paper_evidence.day(report_day),
+        ) is None
+    result, sdk = preflight(row)
+    assert result["reason"] == "market_calendar_unverified"
+    assert sdk.calls == sdk.quote_calls == []
+
+
+def test_rejected_paper_coverage_resolves_cn_calendar_alias(tmp_path):
+    from test_market_calendars import alias_equity_calendar, run_calendar_override_cli
+
+    report_day, basis, earlier = "2026-12-09", "2026-12-08", "2026-12-07"
+    projection, selection, info = dec8_bridge(
+        tmp_path,
+        [("中国A股", 83, "green", [
+            ("001872.SZ", "招商港口", 80, "温", "stock", [], "rejected"),
+        ])],
+        report_day=report_day,
+    )
+    collection = projection["collection"]
+    [parent] = collection["parent_board"]["groups"]
+    parent["market"] = "CN"
+    rows = paper_evidence.bridge_observations(projection, selection, info)
+    assert [row["state"] for row in rows] == ["rejected"]
+    assert paper_facts.bridge_coverage_gap(projection, rows) is None
+    proof = alias_equity_calendar(report_day, basis, basis)
+    collection.update(run_calendar_override_cli(
+        tmp_path, report_day, {"cn_equity": proof},
+    ))
+    assert paper_facts.bridge_coverage_gap(projection, rows) is None
+
+    # Prove that the rejected member still needs a calendar even if the composite
+    # parent can independently establish that date through an unrelated market.
+    parent["market"] = None
+    targets, proofs = collection["targets"], collection["target_evidence"]
+    proofs.pop("cn_equity")
+    assert paper_facts.bridge_coverage_gap(projection, rows) == (
+        "daily_target_coverage_unverified"
+    )
+    targets["CN"], proofs["CN"] = basis, proof
+    for alias_target, alias_proof in (
+        (None, {"state": "unknown"}),
+        (earlier, alias_equity_calendar(report_day, basis, earlier)),
+    ):
+        targets["cn_equity"], proofs["cn_equity"] = alias_target, alias_proof
+        assert paper_facts.bridge_coverage_gap(projection, rows) == (
+            "daily_target_coverage_unverified"
+        )
+
+
+def test_post_open_cash_alias_withdrawal_blocks_preflight_before_sdk_calls(tmp_path):
+    report_day = "2026-12-09"
+    cutoff = f"{report_day}T09:35:00+08:00"
+    projection, selection, info = dec8_bridge(
+        tmp_path,
+        [(LAODENG, 83, "green", [
+            ("600566.SH", "济川药业", 85, "热", "stock", ["温转热"], "qualified"),
+        ])],
+        cutoff=cutoff,
+        report_day=report_day,
+    )
+    collection = projection["collection"]
+    [parent] = collection["parent_board"]["groups"]
+    parent.update(market="CN", temperature="温")
+    [row] = paper_facts.retained_bridge(
+        projection, selection, info, tmp_path, for_paper=True,
+    )
+    assert paper_evidence.parent_class_entry_gap(projection, row) is None
+    collection["targets"]["cn_equity"] = None
+    sdk = BridgeOpenD()
+    sdk.snapshot_time = f"{report_day} 09:36:00"
+    config = paper_settings()
+    config["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
+    broker = FutuPaperBroker(config, sdk=sdk)
+    [result] = paper_facts.preflight_observations(
+        [row], projection, selection, tmp_path, broker,
+        datetime.fromisoformat(f"{report_day}T09:36:00+08:00"),
+        allow_late=True,
+    ).values()
+    assert result.get("reason") == "market_calendar_unverified"
+    assert paper_evidence.parent_class_entry_gap(projection, row) == result["reason"]
+    assert sdk.calls == sdk.quote_calls == []
+
+
+def test_preopen_hk_future_uses_its_own_verified_calendar(tmp_path):
+    market, underlying, contract = "香港期货", "HSImain", "HK.HSI2611"
+    cutoff = f"{DAY}T09:00:00+08:00"
+    opens = f"{DAY}T13:00:00+08:00"
+    sdk = NativeHKFutureOpenD()
+    sdk.day_type = "AFTERNOON"
+    sdk.snapshot_time = f"{DATA_DAY} 16:30:00"
+    mapping = {
+        "code": contract,
+        "root": "HSI",
+        "delivery_month": "2026-11",
+        "underlying": underlying,
+        "broker_owner": sdk.contract_owner,
+        "as_of": DAY,
+    }
+    revision = tmp_path / DAY / "v02"
+    revision.mkdir(parents=True)
+    native = private_input(
+        revision,
+        "derivative.json",
+        {
+            "tmId": "synthetic-hk-future",
+            "tickerSymbol": underlying,
+            "asset": market,
+            "asOfDate": DATA_DAY,
+            "brokerContract": mapping,
+            "trendTemperatureCurr": "热",
+            "tickerLabels": ["温转热"],
+            "observed_at": cutoff,
+        },
+    )
+    source = str(native.relative_to(tmp_path))
+    row = {
+        "state": "qualified",
+        "market": market,
+        "direction": "long",
+        "group": market,
+        "instrument_type": "future",
+        "identity": "synthetic-hk-future",
+        "code": underlying,
+        "target_day": DATA_DAY,
+        "currency": "HKD",
+        "projection_path": "/long/0/direct/0",
+        "sources": [
+            {"path": source, "sha256": sha256(native.read_bytes()).hexdigest()}
+        ],
+        "facts": {
+            "current": {"source": f"{source}#$#trendTemperatureCurr", "value": "热"},
+            "labels": {"source": f"{source}#$#tickerLabels", "value": ["温转热"]},
+            "brokerContract": {
+                "source": f"{source}#$#brokerContract",
+                "value": mapping,
+            },
+        },
+    }
+    parent = {"name": market, "market": market, "strength": 83, "row_date": DATA_DAY}
+    projection = {
+        "date": DAY,
+        "cutoff": cutoff,
+        "selection_mode": "threshold-v1",
+        "board_version": "v1",
+        "collection": {
+            "targets": {market: DATA_DAY},
+            "target_evidence": {
+                market: {
+                    "state": "verified",
+                    "kind": "equity",
+                    "report_date": DAY,
+                    "basis_date": DATA_DAY,
+                    "covered_through": DATA_DAY,
+                    "sessions": [DATA_DAY],
+                    "source": "fixture verified futures calendar",
+                }
+            },
+            "parent_board": {
+                "state": "verified",
+                "source": "fixture board",
+                "version": "v1",
+                "observed_at": cutoff,
+                "complete": True,
+                "groups": [parent],
+            },
+        },
+    }
+
+    class ContractBroker:
+        def planning_quote(self, method, **params):
+            _, rows = getattr(sdk, method)(**params)
+            return rows
+
+        def planning_account(self, market, product, currency, code, multiplier):
+            return "synthetic-account"
+
+    assert paper_evidence.parent_class_entry_gap(projection, row) is None
+    assert (
+        paper_facts.previous_close_gap(projection, row, tmp_path, opens_at=opens)
+        is None
+    )
+    [result] = paper_facts.preflight_observations(
+        [row],
+        projection,
+        {"revision": "v02"},
+        tmp_path,
+        ContractBroker(),
+        datetime.fromisoformat(cutoff),
+        allow_late=True,
+    ).values()
+    assert result["route"]["value"]["code"] == contract
+    assert result["session"]["opens_at"] == opens
+    assert sdk.writes == []
+
+    wrong_day = row | {"target_day": "2026-11-20"}
+    assert (
+        paper_facts.previous_close_gap(
+            projection,
+            wrong_day,
+            tmp_path,
+            opens_at=opens,
+        )
+        == "market_calendar_unverified"
+    )
+    parent["row_date"] = "2026-11-20"
+    assert (
+        paper_evidence.parent_class_entry_gap(projection, row)
+        == "parent_market_data_unverified"
+    )
+    assert (
+        paper_facts.previous_close_gap(
+            projection,
+            row,
+            tmp_path,
+            opens_at=opens,
+        )
+        == "parent_market_data_unverified"
+    )

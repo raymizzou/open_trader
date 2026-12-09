@@ -28,6 +28,8 @@ from .paper_evidence import (
     native_signal,
     observation_signal,
     paper_report_projection,
+    parent_board_has_temperature,
+    parent_class_entry_gap,
     product_for,
     quantity_decimal,
     quantity_value,
@@ -936,6 +938,7 @@ def produce(report, selection, info, evidence_root, broker, now, *, allow_late=F
     ):
         facts["report_gap"] = "board_unverified"
         return report, facts
+    check_parent = parent_board_has_temperature(report)
     raw = RawEvidence(evidence_root, selection)
     for direction in SIGNALS:
         groups = report.get(direction, [])
@@ -966,6 +969,12 @@ def produce(report, selection, info, evidence_root, broker, now, *, allow_late=F
                 ):
                     continue
                 path = f"{group_path}/direct/{offset}"
+                if check_parent and (gap := parent_class_entry_gap(report, {
+                    "group": group.get("name"), "direction": direction,
+                    "market": asset.get("market"), "target_day": asset.get("data_date"),
+                })):
+                    facts["gaps"][path] = gap
+                    continue
                 try:
                     record_facts(
                         report,
@@ -1097,7 +1106,9 @@ def bridge_coverage_gap(report, observations):
             ]
             for asset in members:
                 market = asset.get("market")
-                expected_day = calendar_targets.get(market) if text(market) else None
+                expected_day = (
+                    target(collection, market, report_day) if text(market) else None
+                )
                 if expected_day is None or day(asset.get("data_date")) != expected_day:
                     return "daily_target_coverage_unverified"
             if any(
@@ -1461,7 +1472,10 @@ def previous_close_gap(
     collection = report.get("collection") or {}
     market = quote_market_for_source(BRIDGE_MARKETS.get(row["market"], row["market"]))
     crypto = product_for(row.get("instrument_type") or "", market) == "crypto"
-    expected = (continuous_target if crypto else target)(collection, market, report_day)
+    expected = (
+        continuous_target(collection, market, report_day)
+        if crypto else target(collection, row["market"], report_day)
+    )
     if (
         expected is None or expected != day(row["target_day"])
         or (crypto and "actual_day" in row and day(row["actual_day"]) != expected)
@@ -1552,6 +1566,9 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
             continue
         if not verify_member_page_strength(report, selection, row, root):
             item["reason"] = "observation_unverified"
+            continue
+        if gap := parent_class_entry_gap(report, row):
+            item["reason"] = gap
             continue
         market = BRIDGE_MARKETS.get(row["market"], row["market"])
         kind = row["instrument_type"]

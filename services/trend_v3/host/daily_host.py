@@ -61,7 +61,12 @@ def report_day_edition(verification, day):
 def handoff_phase(home, root, owner, verification, at, *, frozen=None):
     """Classify verified facts separately from the current notification window."""
     from trend_v3.paper_authority import latest_report as paper_report
-    from trend_v3.paper_evidence import BRIDGE_MARKETS, instant, product_for
+    from trend_v3.paper_evidence import (
+        BRIDGE_MARKETS,
+        instant,
+        parent_class_entry_gap,
+        product_for,
+    )
     from trend_v3.paper_exit import retained_exits
     from trend_v3.paper_facts import (
         previous_close_gap,
@@ -95,6 +100,7 @@ def handoff_phase(home, root, owner, verification, at, *, frozen=None):
             row["instrument_type"], BRIDGE_MARKETS.get(row["market"], row["market"]),
         ) != "option"
         and verify_member_page_strength(report, selected, row, evidence)
+        and parent_class_entry_gap(report, row) is None
         and previous_close_gap(report, row, evidence, defer_broker_close=True) is None
         for row in rows
     )

@@ -287,3 +287,13 @@ def test_smoke_prompt_preserves_offline_mode(launch_prompt):
     assert "WeChat" not in prompt
     assert "大类资产 → 金融资产" not in prompt
     assert "collection.py closeout" not in prompt
+
+
+def test_scheduled_prompt_includes_refresh_and_builtin_calendar_guidance(launch_prompt):
+    prompt = launch_prompt(smoke=False)
+
+    assert (
+        prompt.index("先读小时暂停状态") < prompt.index("底栏「刷新」")
+        < prompt.index("先交首屏给 probe")
+    )
+    assert "内置市场日历" in prompt and "--builtin-calendars" in prompt
