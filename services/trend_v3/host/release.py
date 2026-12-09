@@ -192,23 +192,24 @@ def deliveries_pending(value):
 
     if value.get("staging") is not None:
         return True
-    latest_uploaded = max(
-        (revision for entry in entries if entry["status"] == "uploaded"
-         and (revision := delivery_revision(entry)) is not None),
-        default=None,
-    )
+
+    pending = []
+    uploaded = []
     for entry in entries:
         if entry["status"] == "reserved":
             return True
         if entry["status"] == "pending":
-            revision = delivery_revision(entry)
-            if (
-                revision is None
-                or latest_uploaded is None
-                or revision >= latest_uploaded
-            ):
-                return True
-    return False
+            pending.append(entry)
+        else:
+            uploaded.append(entry)
+    if not pending:
+        return False
+
+    pending_revisions = [delivery_revision(entry) for entry in pending]
+    uploaded_revisions = [delivery_revision(entry) for entry in uploaded]
+    if None in pending_revisions or None in uploaded_revisions:
+        return True
+    return not uploaded_revisions or max(pending_revisions) >= max(uploaded_revisions)
 
 
 def host_lock_blocker(path):

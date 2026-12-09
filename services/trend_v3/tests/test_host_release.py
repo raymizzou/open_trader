@@ -992,3 +992,31 @@ def test_release_blocks_inflight_or_unknown_deliveries(mini, entries, staging, k
     assert result["blockers"] == expected
     assert mini.pin.read_bytes() == prior_pin
     assert not (mini.releases / target).exists()
+
+
+@pytest.mark.parametrize("uploaded", (
+    pytest.param({"status": "uploaded"}, id="missing-revision"),
+    pytest.param({"status": "uploaded", "revision": "bad"}, id="malformed-revision"),
+))
+def test_invalid_uploaded_revision_blocks_release_with_pending_deliveries(
+    mini, uploaded,
+):
+    install_fake_launchd(mini)
+    target = next_release(mini)
+    ledger = mini.state / f"{mini.today}.deliveries.json"
+    write_json(ledger, {"entries": [
+        {"revision": "v02", "status": "pending"},
+        {"revision": "v04", "status": "uploaded"},
+        uploaded,
+    ]})
+    expected = [{"file": ledger.name, "kind": "deliveries"}]
+    prior_pin = mini.pin.read_bytes()
+
+    status_code, status = run(mini, "status")
+    switch_code, result = run(mini, "switch", target, "--apply")
+
+    assert status_code == 0, status
+    assert (status["blockers"], switch_code) == (expected, 1), result
+    assert result["blockers"] == expected
+    assert mini.pin.read_bytes() == prior_pin
+    assert not (mini.releases / target).exists()
