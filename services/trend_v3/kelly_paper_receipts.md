@@ -48,6 +48,50 @@ manual copies and the same settlement keeps the original round and deal IDs.
 The import records these receipts; it does not place supplementary orders or
 infer a take-profit instruction.
 
+## Collect Binance Demo perpetual receipts
+
+Use the original opening report's date, revision and release. The collector
+reads the official execution DB and follows linked trims and full closes across
+revisions. Create an owned output directory with mode `0700`.
+
+```sh
+PYTHONPATH=src python -m trend_v3.kelly_paper collect-binance \
+  --root "$report_root" --date "$report_date" --revision "$report_revision" \
+  --release "$report_source_commit" --execution-db "$execution_db" \
+  --output-dir "$receipt_dir"
+```
+
+The collector sends only GET requests to Binance Demo USDT perpetual endpoints.
+It defaults to the private `~/.config/trend-v3/paper-entry/binance-demo.json`
+credential file and the configured HTTPS proxy. Use `--credentials` and
+`--proxy` to select different values. Review the private `binance-raw.json`
+and `binance-normalized.json`, then pass `binance-manifest.json` to `sync`.
+Each file has mode `0600`. The files contain the hashed account identity and
+redacted broker evidence.
+
+Binance orders use the same bindings below with `broker: "Binance"`,
+`environment: "SIMULATE"`, `account_market: "CRYPTO"`, `product: "crypto"`,
+and `currency: "USDT"`. Use the broker's 64-character lowercase hexadecimal
+account identity. Order, deal, checkpoint and supplementary position quantities
+are exact decimal strings. A deal can also carry decimal string `notional`,
+which must equal price times quantity times the contract multiplier.
+
+Binance settlements add `funding_fees` to the settlement fields below. Each
+executed order's signed decimal fee is positive for a charge or negative for a
+rebate. Each funding record supplies `tran_id`, `occurred_at` and signed decimal
+`amount`. Collected funding also includes `exchange_at`, the exchange time
+within the verified holding window. Positive funding is received and negative
+funding is paid. For a verified flat round, the collector corroborates
+trade commissions against
+income records and attributes funding within the verified holding window. An
+empty funding list and a fee of `"0"` mean confirmed zero. Unverified costs
+keep the round pending. The first `confirmed_at` records collection time.
+Funding discovered on a later collection uses that collection time for
+`occurred_at` in the receipt. The ledger exposes settlement and later
+collected funding from the time each first enters that ledger. Replays retain
+the original ledger event times. When importing a later funding adjustment,
+retain the original `confirmed_at` and all previously imported adjustments.
+
 ## Prepare receipt evidence
 
 Use the original SIMULATE account export or another original broker document.

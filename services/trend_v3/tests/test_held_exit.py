@@ -2169,9 +2169,9 @@ def test_partial_to_fee_settled_loss_updates_original_group_once(
     settle_stock_exit(tmp_path, monkeypatch, capsys, delivery_host)
 
 
-def later_edition(home, root, when, release, rule, *, board_proof=None):
+def later_edition(home, root, when, release, rule, *, board_proof=None, revision="v01"):
     report_day = when.date().isoformat()
-    edition = root / "reports/_evidence" / report_day / "v01"
+    edition = root / "reports/_evidence" / report_day / revision
     edition.mkdir(mode=0o700, parents=True)
     version = home / ".config/trend-animals/skill-releases" / release
     version.mkdir(parents=True)
@@ -2217,14 +2217,14 @@ def later_edition(home, root, when, release, rule, *, board_proof=None):
         "selection-draft.json",
         {
             "report_date": report_day,
-            "revision": "v01",
+            "revision": revision,
             "cutoff": when.isoformat(),
             "source": {"commit": release},
             **board_binding,
         },
     )
     fees = private_input(edition, "fees.json", {})
-    binding = paper_report.prepare_report_evidence(root, report_day, "v01", release)
+    binding = paper_report.prepare_report_evidence(root, report_day, revision, release)
     original = (
         '<section id="simulation"><h2>模拟盘持仓</h2></section>'
         '<section id="kelly"><h2>当前凯利胜率</h2><p class="positions-note">未接入</p>'
@@ -2234,7 +2234,7 @@ def later_edition(home, root, when, release, rule, *, board_proof=None):
     paper_report.atomic_private(reader, original)
     info = binding | {
         "report_date": report_day,
-        "revision": "v01",
+        "revision": revision,
         "cutoff": when.isoformat(),
         "source": {"commit": release},
         "status": "reader_verified",

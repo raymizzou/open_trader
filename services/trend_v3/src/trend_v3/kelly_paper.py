@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import suppress
 from pathlib import Path
 
+from .binance_demo_probe import BinanceProbeError
 from .kelly_ledger import KellyLedger
 from .kelly_paper_receipts import DemoLedgerError, require_formal_ledger, sync_receipts
 from .kelly_paper_source import execution_snapshot, frozen_report, report_catalog
@@ -60,7 +61,9 @@ def ledger_counts(ledger, report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("init", "inspect", "sync", "catalog"))
+    parser.add_argument(
+        "command", choices=("init", "inspect", "sync", "catalog", "collect-binance"),
+    )
     parser.add_argument("--execution-db", type=Path)
     parser.add_argument("--ledger", type=Path)
     parser.add_argument(
@@ -74,12 +77,31 @@ def main(argv=None):
     parser.add_argument(
         "--receipts", type=Path, help="private verified broker receipt package"
     )
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--credentials", type=Path)
+    parser.add_argument("--proxy")
     args = parser.parse_args(argv)
     if args.receipts and args.command != "sync":
         parser.error("--receipts is supported by sync")
-    if args.command != "catalog" and (args.execution_db is None or args.ledger is None):
-        parser.error("init, inspect and sync require --execution-db and --ledger")
+    if args.command == "collect-binance":
+        if args.execution_db is None or args.output_dir is None:
+            parser.error("collect-binance requires --execution-db and --output-dir")
+    else:
+        if any(v is not None for v in (args.output_dir, args.credentials, args.proxy)):
+            parser.error("collect-binance only: --output-dir, --credentials, --proxy")
+        if args.command != "catalog" and None in (args.execution_db, args.ledger):
+            parser.error("init, inspect and sync require --execution-db and --ledger")
     try:
+        if args.command == "collect-binance":
+            from .kelly_binance_receipts import collect_binance
+
+            result = collect_binance(
+                args.execution_db, args.root, args.date, args.revision, args.release,
+                args.output_dir, credentials_path=args.credentials,
+                proxy_url=args.proxy,
+            )
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return
         report = frozen_report(args.root, args.date, args.revision, args.release)
         if args.command == "catalog":
             print(
@@ -118,6 +140,7 @@ def main(argv=None):
     except (
         ArithmeticError,
         AttributeError,
+        BinanceProbeError,
         LookupError,
         OSError,
         sqlite3.Error,
