@@ -130,14 +130,27 @@ Use `--sync-host` when updating the installed launch and sync helpers. Add
 `--check-launchd` to verification. Use `--skip-checkout` to require an existing
 snapshot. Global `--home` and `--repo` overrides go before the subcommand.
 
+The switch plan lists interactive skill changes in both `~/.codex/skills/`
+and `~/.gemini/config/skills/`. On apply, each managed skill points to
+`skill-releases/<PIN>/services/trend_v3/.agents/skills/<skill>`. The switch
+backs up pre-existing static directories for managed names, including file
+digests and modes, and removes stale release links. Scheduled daily tabs
+keep the immutable snapshot at `skill-releases/<LAUNCH_SHA>` selected when
+they start. Use `verify` and the `skills_ok` field in `status` to check
+the interactive links against the active release.
+
 Keep the reported `backup_dir`. Preview a rollback with `rollback <BACKUP_DIR>`
 and add `--apply` once authorized. Omit the directory to select the latest
 backup manifest. The rollback validates saved file digests, restores the prior
 files and modes, and checks any reloaded schedule against the restored plist.
+It restores prior skill links and any static skill directories from the
+manifest. A rollback to a pre-sync state checks the restored entries against
+their backups. A rollback to a synced release also verifies the active links.
 
 `prune --keep 3` reports protected snapshots and suggests Git commands for
-eligible snapshots. Unreadable state or an unresolved opening report leaves
-the command list empty.
+eligible snapshots. Release links in either interactive skill root protect
+their target snapshots. Unreadable state, an unsafe skill root, or an
+unresolved opening report leaves the command list empty.
 
 ## Hourly original-tab schedule
 
