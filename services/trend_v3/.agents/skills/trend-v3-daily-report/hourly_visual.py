@@ -2279,6 +2279,7 @@ def lock_probe_state(directory, locks):
 def finish_probe_recovery(path, probe_state, status, *, verified):
     if status == "recovered":
         probe_state["active_incident"] = None
+        probe_state.pop("last_reopen_blocked_at", None)
     if verified:
         probe_state["reverify"].update(
             token=None,

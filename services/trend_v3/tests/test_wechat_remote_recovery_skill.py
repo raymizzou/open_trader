@@ -5101,6 +5101,8 @@ def test_open_trend_pro_swift_self_test_and_static_audit() -> None:
     assert "1_000_000" in source and "1_500_000" in source
     assert "cliDiscover" in source
     assert "topmostWindowAt" in source
+    assert '"login_required"' in source
+    assert "kAXRaiseAction" in source
     assert "windowOccluded" in source
     assert "optionOnScreenOnly" in source
     assert "openat(" in source
@@ -5148,3 +5150,21 @@ def test_open_trend_pro_swift_self_test_and_static_audit() -> None:
             or '"ui_events": 0' in proc.stdout
             or '"ui_events":0' in proc.stdout
         )
+
+
+def test_daily_visual_skills_document_safe_wechat_reopen() -> None:
+    skills = SKILL_DIR.parent
+    recovery = SKILL_MD.read_text(encoding="utf-8")
+    visual = (skills / "trend-animals-visual/SKILL.md").read_text(encoding="utf-8")
+    daily = (skills / "trend-v3-daily-report/SKILL.md").read_text(encoding="utf-8")
+    assert "login_required" in recovery and "AXRaise" in recovery
+    for skill in (visual, daily):
+        assert "../wechat-remote-recovery/scripts/open_trend_pro.swift" in skill
+        assert "login_required" in skill
+    step = daily.split("若收到主机发给原 tab 的复验指令", 1)[1].split("\n", 1)[0]
+    assert step.index("只读") < step.index("零点击") < step.index("大类资产 → 金融资产")
+    entry = visual.split("## 日报母榜现场入口", 1)[1].split("\n3. ", 1)[0]
+    assert "普通或手工入口" in entry and "持主机复验令牌时" in entry
+    reverify = entry.split("持主机复验令牌时", 1)[1]
+    assert "禁止操作微信主窗口或运行重开助手" in reverify
+    assert "窗口缺失时停止并等待下一次主机检查" in reverify

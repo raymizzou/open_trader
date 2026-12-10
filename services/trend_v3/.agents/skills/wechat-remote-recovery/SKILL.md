@@ -127,8 +127,9 @@ If a QR scan is required and the operator only has a single phone with no second
    swift ./scripts/open_trend_pro.swift
    ```
 
-   - Bypasses WeChat 4.x main-window anti-screenshot (`NSWindow.sharingType = .none`) and broken Qt Accessibility (`AXError.notImplemented` / `frame: null`) using bounded `CGEvent.post(tap: .cghidEventTap)` clicks.
-   - Brings official `/Applications/WeChat.app` frontmost via `NSRunningApplication.activate` with a bounded `/usr/bin/open -a /Applications/WeChat.app` fallback (reliable on macOS 14+ immediately after `wait-login`), then verifies `CGPreflightPostEventAccess()`, exact on-screen WeChat main window (`width >= 700, height >= 500`), `com.tencent.xinWeChat` frontmost focus before every click, topmost unoccluded window ownership at the exact click point (`topmostWindowAt`), and relative coordinate bounds (`0 <= x < width`, `0 <= y < height`, finite).
+   - Checks `CGPreflightPostEventAccess()` before normal operation. If the mini-program is already visible, the helper returns `already_open`. A visible WeChat login window with no visible main window returns `login_required` with zero clicks and no activation.
+   - When the main window is hidden, closed to the Dock (⌘W), or WeChat has exited, the helper first opens the official bundle with a bounded wait. It checks again for the mini-program and for a login window before any clicks. `--dry-run` plans clicks only from an already-visible main window and never opens or activates WeChat.
+   - After focusing the official client, a best-effort `AXRaise` brings its matched main window above sibling WeChat windows. Every click still requires Accessibility access, official foreground identity, a visible main window (at least 700 × 500), valid relative coordinates, and topmost ownership at the click point.
    - Default click sequence: `discover` `(29, 250)` -> `mini_programs` `(155, 260)` -> `pinned_trend_pro` `(350, 355)` -> fallback `recent_trend_pro` `(350, 218)` if `"趋势动物Pro"` is not yet open. Coordinates are overridable via external `0600` JSON config or CLI flags (`--discover`, `--mini-programs`, `--pinned`, `--recent`).
 
 2. Once 「趋势动物Pro」 is `window_visible`, verify WeChat and 「趋势动物Pro」 window visibility with the read-only host probe (`daily_wechat_probe.py`, expecting `ProbeResult(status='window_visible', ...)`):
