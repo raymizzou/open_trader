@@ -1283,7 +1283,7 @@ def test_closed_manual_round_still_binds_next_day_display(tmp_path):
     _, reader, info, cutoff, _ = edition(home, NEXT)
     root = rooted(home)
     manifest = refresh_report(root, NEXT, RELEASE, cutoff + timedelta(minutes=5))
-    assert manifest["presentation"] == "kelly-table-v9"
+    assert manifest["presentation"] == "kelly-table-v10"
     snapshot = manifest["manual_snapshot"]
     assert len(snapshot["rounds"]) == 1
     assert snapshot["positions"] == snapshot["display_fills"] == []
@@ -1310,7 +1310,7 @@ def test_closed_manual_round_still_binds_next_day_display(tmp_path):
             rejected.append((candidate["presentation"], candidate["as_of"]))
     assert rejected == [
         (manifest["presentation"], manifest["as_of"]),
-        ("kelly-table-v9", manifest["as_of"]),
+        ("kelly-table-v10", manifest["as_of"]),
         ("kelly-table-v7", manifest["as_of"]),
         ("kelly-table-v5", manifest["as_of"]),
         (None, manifest["as_of"]),
@@ -1393,7 +1393,7 @@ def test_legacy_manual_display_survives_v8_refresh(tmp_path):
 
     refreshed_at = legacy_at + timedelta(minutes=1)
     refreshed = refresh_report(root, D, RELEASE, refreshed_at)
-    assert refreshed["presentation"] == "kelly-table-v9"
+    assert refreshed["presentation"] == "kelly-table-v10"
     new_bytes = reader.read_bytes()
     assert verified_display(root, info, manifest=refreshed) == new_bytes
     assert verified_display(root, info, manifest=legacy) == old_bytes
@@ -1402,7 +1402,7 @@ def test_legacy_manual_display_survives_v8_refresh(tmp_path):
     assert old_bytes.count(marker) == 1
     assert v8_bytes == old_bytes + marker
     assert verified_display(root, info, manifest=frozen_v8) == v8_bytes
-    assert new_bytes.endswith(b"<!-- paper-display: kelly-table-v9 -->")
+    assert new_bytes.endswith(b"<!-- paper-display: kelly-table-v10 -->")
 
     inodes = reader.stat().st_ino, manifest_path.stat().st_ino
     repeated = refresh_report(root, D, RELEASE, refreshed_at + timedelta(minutes=1))
@@ -1454,7 +1454,7 @@ def test_unchanged_auto_display_survives_v8_refresh_after_manual_round(tmp_path)
     record(home, trade(action="close_all", quantity=None), now=D + "T19:10:00+08:00")
     manual_at = cutoff + timedelta(minutes=11)
     manual = refresh_report(root, NEXT, RELEASE, manual_at)
-    assert manual["presentation"] == "kelly-table-v9"
+    assert manual["presentation"] == "kelly-table-v10"
     snapshot = manual["manual_snapshot"]
     assert len(snapshot["rounds"]) == 1
     assert snapshot["positions"] == snapshot["display_fills"] == []
@@ -1462,7 +1462,7 @@ def test_unchanged_auto_display_survives_v8_refresh_after_manual_round(tmp_path)
     assert verified_display(root, info, manifest=manual) == new_bytes
     assert verified_display(root, info, manifest=auto) == original
     head, tail = original.rsplit(b"</body>", 1)
-    assert new_bytes == head + b"<!-- paper-display: kelly-table-v9 --></body>" + tail
+    assert new_bytes == head + b"<!-- paper-display: kelly-table-v10 --></body>" + tail
 
     (root / "manual-paper/trades.sqlite3").write_bytes(b"corrupt")
     assert verified_display(root, info, manifest=auto) == original
@@ -1570,6 +1570,280 @@ def settled(symbol="EXPERPUSDT", **facts):
     }
 
 
+def test_repository_discipline_version_preserves_observation_rules(
+    tmp_path, monkeypatch,
+):
+    from trend_v3.paper_exit import discipline_for_release
+
+    raw = (SERVICE.parents[1] / "纪律.md").read_bytes()
+    release = tmp_path / ".config/trend-animals/skill-releases" / RELEASE
+    release.mkdir(mode=0o700, parents=True)
+    (release / "纪律.md").write_bytes(raw)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert discipline_for_release(RELEASE)["version"] == "v3.3"
+    content = raw.decode()
+    assert "多级下钻选池" in content
+    assert "反向／杠杆 ETF" in content
+
+
+def record_manual_cohorts(home, *, newer=False):
+    rounds = [("EXWIN", "v3.3", "0.10"), ("EXLOSS", "v3.3", "-0.05")]
+    if newer:
+        rounds.append(("EXNEW", "v3.4", "0.20"))
+    return {
+        symbol: record(
+            home, settled(symbol, market="US", discipline=rule, return_rate=rate),
+            now=D + "T08:40:00+08:00",
+        )["round_id"]
+        for symbol, rule, rate in rounds
+    }
+
+
+def cohort_edition(home, rule):
+    from trend_v3.paper_report import atomic_private
+
+    path, info, cutoff = frozen_input(home, D, rule=rule)
+    original = (
+        '<html><body><section id="simulation"><h2>模拟盘持仓情况</h2>'
+        '<p>未接入</p></section><section id="kelly"><h2>当前凯利胜率</h2>'
+        '<p class="positions-note">未接入</p></section></body></html>'
+    ).encode()
+    reader = rooted(home) / "reports" / f"{D}.html"
+    atomic_private(path.parent / "reader-original.html", original)
+    atomic_private(reader, original)
+    info["report_sha256"] = hashlib.sha256(original).hexdigest()
+    private_json(path.parent / "report-verification.json", info)
+    private_json(
+        path.parent.parent / "latest-revision.json",
+        {"report_date": D, "revision": "v01"},
+    )
+    return path, reader, info, cutoff
+
+
+def cohort_ledger(home):
+    from trend_v3.kelly_ledger import KellyLedger
+
+    folder = rooted(home) / "kelly-paper"
+    folder.mkdir(mode=0o700)
+    return KellyLedger.create(folder / "paper-kelly.sqlite")
+
+
+V33_METRICS = (2, 2, "50.00%", "2.50%", "2", "0.25")
+V33_STATS = (
+    "确认轮次 2 · 有效收益率样本数 2 · 胜率 50.00% · 平均收益率 2.50%"
+    " · 盈亏比 2 · Kelly 0.25"
+)
+V34_METRICS = (1, 1, "100.00%", "20.00%", "—", "—")
+V34_STATS = (
+    "确认轮次 1 · 有效收益率样本数 1 · 胜率 100.00% · 平均收益率 20.00%"
+    " · 盈亏比 — · Kelly —"
+)
+
+
+@pytest.mark.parametrize(
+    ("rule", "newer", "metrics", "manual_count"),
+    [
+        pytest.param("v3.4", False, (0, 0, "—", "—", "—", "—"), 0,
+                     id="historical"),
+        pytest.param("v3.3", False, V33_METRICS, 2, id="matching"),
+        pytest.param("v3.4", True, V34_METRICS, 1, id="multiple"),
+        pytest.param(None, False, (0, 0, "—", "—", "—", "—"), 0, id="unbound"),
+    ],
+)
+def test_manual_cohort_metrics_and_details(
+    tmp_path, rule, newer, metrics, manual_count,
+):
+    from trend_v3.paper_public import UNIVERSAL_KELLY_NOTE, render_kelly
+
+    ids = record_manual_cohorts(tmp_path, newer=newer)
+    path, _, _, cutoff = cohort_edition(tmp_path, rule)
+    cohort_ledger(tmp_path)
+    kelly = paper_statistics(tmp_path, path, cutoff.isoformat())
+    assert kelly["held_exit_discipline"] == rule
+    assert kelly["metrics"][GROUP] == metrics
+    assert kelly["manual_samples"] == manual_count
+    cohorts = kelly["manual_cohort_details"][GROUP]
+    assert [(cohort["discipline"], cohort["metrics"]) for cohort in cohorts] == (
+        [("v3.3", V33_METRICS), ("v3.4", V34_METRICS)] if newer
+        else [("v3.3", V33_METRICS)]
+    )
+    assert set(cohorts[0]["sample_ids"]) == {f"manual:{ids[s]}" for s in (
+        "EXWIN", "EXLOSS",
+    )}
+    assert {row["code"] for row in cohorts[0]["trades"]} == {"US.EXWIN", "US.EXLOSS"}
+
+    html = render_kelly(kelly, D, "v01", table_version=7)
+    label = '<p class="kelly-detail-label">纪律 v3.3 · 手工模拟</p>'
+    assert label in html and UNIVERSAL_KELLY_NOTE in html
+    old_detail = html.split(label, 1)[1]
+    if newer:
+        old_detail, new_detail = old_detail.split("纪律 v3.4 · 手工模拟", 1)
+        assert V34_STATS in new_detail and "US.EXNEW" in new_detail
+        assert "US.EXNEW" not in old_detail and "US.EXWIN" not in new_detail
+    assert "US.EXWIN" in old_detail and "US.EXLOSS" in old_detail
+    assert (V33_STATS in old_detail) == (rule != "v3.3")
+
+
+def test_mixed_automatic_and_manual_cohorts_show_subset_metrics(
+    tmp_path, monkeypatch, capsys,
+):
+    from test_held_exit import DAY, settle_stock_exit
+    from test_paper_entry import RELEASE as STOCK_RELEASE
+    from test_paper_entry import synthetic_delivery_host
+
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+    from trend_v3.paper_public import render_kelly
+
+    run_process = subprocess.run
+    with synthetic_delivery_host(monkeypatch) as host:
+        root, at = settle_stock_exit(tmp_path, monkeypatch, capsys, host)
+    group = "Verified board group"
+    with monkeypatch.context() as cli_env:
+        cli_env.setattr(subprocess, "run", run_process)
+        for symbol, rate in (("EXWIN", "0.10"), ("EXLOSS", "-0.05")):
+            record(
+                tmp_path, settled(
+                    symbol, market="US", group=group, discipline="v3.3",
+                    return_rate=rate,
+                ), now=at.isoformat(),
+            )
+
+    source = frozen_report(root, DAY, "v03", STOCK_RELEASE)
+    kelly = report_kelly(root, root / "reports/_evidence" / DAY / "v03", source, at)
+    assert kelly["metrics"][group] == (3, 3, "33.33%", "-0.67%", "1.66667", "-0.06667")
+    assert kelly["manual_samples"] == 2
+    html = render_kelly(kelly, DAY, "v03", table_version=7)
+    auto_detail, manual_detail = html.split("纪律 v3.3 · 手工模拟", 1)
+    assert "纪律 v3.3 · 费前平多" in auto_detail
+    assert (
+        "确认轮次 1 · 有效收益率样本数 1 · 胜率 0.00% · 平均收益率 -7.00%"
+        " · 盈亏比 — · Kelly —"
+    ) in auto_detail
+    assert "US.ABC" in auto_detail
+    assert V33_STATS in manual_detail
+    assert "US.EXWIN" in manual_detail and "US.EXLOSS" in manual_detail
+
+
+@pytest.mark.parametrize("rule", ["v3.3", "v3.4"])
+def test_frozen_v9_display_verifies_and_refreshes_to_v10(tmp_path, rule):
+    from trend_v3.kelly_report import offline_verified_reader
+    from trend_v3.paper_report import (
+        atomic_private,
+        display_bytes,
+        manual_paper,
+        refresh_report,
+        verified_display,
+    )
+
+    record_manual_cohorts(tmp_path)
+    path, reader, info, cutoff = cohort_edition(tmp_path, rule)
+    cohort_ledger(tmp_path)
+    root = rooted(tmp_path)
+    lookup = (path, D, "v01", info["projection_sha256"])
+    kelly = paper_statistics(tmp_path, path, cutoff.isoformat())
+    snapshot = kelly["manual_snapshot"]
+    original = reader.read_bytes()
+    legacy = display_bytes(
+        original, manual_paper(None, snapshot, D, "v01"), D, "v01",
+        kelly=kelly, presentation="kelly-table-v9",
+    )
+    # Captured from refresh_report on the untouched v9 implementation.
+    digest = {
+        "v3.3": "5ce5aee1c31faba41d32df84649e5cfdf50ae936789737f0df5345aef4083450",
+        "v3.4": "5d0be1ca3e7ed2d1d29bd20936d42fd896ddbb29ed7484ac8a9e30b3cc000245",
+    }[rule]
+    assert hashlib.sha256(legacy).hexdigest() == digest
+    legacy_kelly = legacy.split(b'<section id="kelly"', 1)[1]
+    assert (b"US.EXWIN" in legacy_kelly) == (rule == "v3.3")
+    assert (b"US.EXLOSS" in legacy_kelly) == (rule == "v3.3")
+    frozen_manifest = {
+        "report_date": D,
+        "revision": "v01",
+        "source": info["source"],
+        "source_sha256": info["report_sha256"],
+        "display_sha256": digest,
+        "as_of": cutoff.isoformat(),
+        "presentation": "kelly-table-v9",
+        "manual_events": snapshot["event_ids"],
+        "manual_snapshot": snapshot,
+        "kelly": True,
+    }
+    private_json(path.parent / "paper-display.json", frozen_manifest)
+    atomic_private(reader, legacy)
+    assert verified_display(root, info) == legacy
+    assert offline_verified_reader(*lookup) == legacy
+
+    current = refresh_report(root, D, RELEASE, cutoff + timedelta(minutes=5))
+    assert current["presentation"] == "kelly-table-v10"
+    rendered = reader.read_bytes()
+    rendered_kelly = rendered.split(b'<section id="kelly"', 1)[1]
+    assert b"<!-- paper-display: kelly-table-v10 -->" in rendered
+    assert "纪律 v3.3 · 手工模拟".encode() in rendered_kelly
+    assert b"US.EXWIN" in rendered_kelly and b"US.EXLOSS" in rendered_kelly
+    assert verified_display(root, info) == offline_verified_reader(*lookup) == rendered
+    assert verified_display(root, info, manifest=frozen_manifest) == legacy
+    assert (path.parent / "reader-original.html").read_bytes() == original
+
+    stripped = dict(current)
+    del stripped["manual_snapshot"], stripped["manual_events"]
+    for presentation in (None, *(f"kelly-table-v{v}" for v in range(1, 11))):
+        with pytest.raises(ValueError):
+            verified_display(root, info, manifest=stripped | {
+                "presentation": presentation,
+            })
+
+
+def test_offline_verified_reader_upgrades_unpresented_manual_snapshot(tmp_path):
+    from trend_v3.kelly_report import offline_verified_reader
+
+    record_manual_cohorts(tmp_path)
+    path, reader, info, _ = cohort_edition(tmp_path, "v3.4")
+    original = reader.read_bytes()
+    html = offline_verified_reader(path, D, "v01", info["projection_sha256"]).decode()
+    assert "<!-- paper-display: kelly-table-v10 -->" in html
+    assert "纪律 v3.3 · 手工模拟" in html and V33_STATS in html
+    assert "US.EXWIN" in html and "US.EXLOSS" in html
+    assert reader.read_bytes() == original
+    assert not (path.parent / "paper-display.json").exists()
+
+
+def test_offline_renderer_shows_historical_manual_cohort(tmp_path):
+    record_manual_cohorts(tmp_path)
+    path, _, _, _ = cohort_edition(tmp_path, "v3.4")
+    html = render_daily(tmp_path, path, tmp_path / "offline.html")
+    kelly = html.split('<section id="kelly"', 1)[1]
+    assert "纪律 v3.3 · 手工模拟" in kelly
+    assert V33_STATS in kelly
+    assert "US.EXWIN" in kelly and "US.EXLOSS" in kelly
+
+
+def test_manual_cohort_escapes_labels_and_rejects_invalid_codes():
+    from trend_v3.paper_public import render_kelly
+
+    discipline = 'v3.3 <b>"escaped"</b>'
+    row = {"discipline": discipline, "outcome": "win"}
+    kelly = {
+        "date": D,
+        "revision": "v01",
+        "groups": [GROUP],
+        "trades": [],
+        "manual_details": {GROUP: [row | {"code": "US.OLD"}]},
+        "manual_cohort_details": {GROUP: [{
+            "discipline": discipline,
+            "metrics": V33_METRICS,
+            "trades": [row | {"code": "US.EXWIN"}, row | {"code": "US.<bad>"}],
+        }]},
+    }
+    html = render_kelly(kelly, D, "v01", table_version=7)
+    assert "纪律 v3.3 &lt;b&gt;&quot;escaped&quot;&lt;/b&gt; · 手工模拟" in html
+    assert "US.EXWIN" in html
+    assert "US.<bad>" not in html and "US.&lt;bad&gt;" not in html
+    assert "US.OLD" not in html
+    del kelly["manual_cohort_details"]
+    assert "US.OLD" in render_kelly(kelly, D, "v01", table_version=7)
+
+
 def test_universal_fills_keep_units_and_fractional_balances_across_days(tmp_path):
     home = tmp_path / "home"
     for symbol, product, market, currency, quantity, unit in (
@@ -1654,7 +1928,7 @@ def test_closed_rounds_feed_kelly_and_verified_daily_html(tmp_path):
     }, now=at)
     root = rooted(home)
     manifest = refresh_report(root, D, RELEASE, datetime.fromisoformat(at))
-    assert manifest["presentation"] == "kelly-table-v9"
+    assert manifest["presentation"] == "kelly-table-v10"
     assert result["event_id"] in manifest["manual_events"]
     assert corrected["event_id"] in manifest["manual_events"]
     assert verified_display(root, info) == reader.read_bytes()

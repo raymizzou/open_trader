@@ -235,7 +235,7 @@ _KELLY_STYLE_V3 = _KELLY_STYLE_OPEN + """\
 KELLY_TABLE_STYLES = {
     1: _KELLY_STYLE_V1, 2: _KELLY_STYLE_V2,
     3: _KELLY_STYLE_V3, 4: _KELLY_STYLE_V3, 5: _KELLY_STYLE_V3,
-    6: _KELLY_STYLE_V3,
+    6: _KELLY_STYLE_V3, 7: _KELLY_STYLE_V3,
 }
 KELLY_COLUMNS = (
     "资产大类", "确认轮次", "有效收益", "胜率", "平均收益率", "盈亏比", "Kelly",
@@ -380,21 +380,56 @@ def _kelly_held_exit_detail(cohorts, *, modern=False, aggregate_samples=()):
     return "".join(parts)
 
 
-def _kelly_group_rows(
-    index, group, metrics, trades, cohorts, *, modern=False, aggregate_samples=(),
-    manual=(),
-):
-    detail = "".join(_kelly_trade(row, order_detail=True) for row in trades)
-    detail += _kelly_held_exit_detail(
-        cohorts, modern=modern, aggregate_samples=aggregate_samples,
-    )
-    for row in manual:
+def _kelly_manual_rows(rows):
+    parts = []
+    for row in rows:
         code = row.get("code")
         if isinstance(code, str) and _MANUAL_CODE.fullmatch(code):
             words = [f"手工模拟 · 纪律 {row['discipline']}", code, *_settled_words(row)]
             if outcome := _OUTCOMES.get(row.get("outcome")):
                 words.append(outcome)
-            detail += f'<p class="kelly-order-facts">{escape(" · ".join(words))}</p>'
+            detail = escape(" · ".join(words))
+            parts.append(f'<p class="kelly-order-facts">{detail}</p>')
+    return "".join(parts)
+
+
+def _kelly_manual_cohort_detail(cohorts, *, modern=True, aggregate_samples=()):
+    parts = []
+    columns = KELLY_COLUMNS_V5 if modern else KELLY_COLUMNS
+    for cohort in cohorts:
+        parts.append(
+            f'<p class="kelly-detail-label">纪律 {escape(cohort["discipline"])}'
+            ' · 手工模拟</p>'
+        )
+        same_scope = (
+            modern and len(cohorts) == 1 and bool(aggregate_samples)
+            and len(cohort.get("sample_ids", [])) == len(aggregate_samples)
+            and set(cohort["sample_ids"]) == set(aggregate_samples)
+        )
+        if not same_scope:
+            stats = " · ".join(
+                f"{column} {value}"
+                for column, value in zip(columns[1:], cohort["metrics"], strict=True)
+            )
+            parts.append(f'<p class="kelly-order-facts">{escape(stats)}</p>')
+        parts.append(_kelly_manual_rows(cohort.get("trades", ())))
+    return "".join(parts)
+
+
+def _kelly_group_rows(
+    index, group, metrics, trades, cohorts, *, modern=False, aggregate_samples=(),
+    manual=(), manual_cohorts=(),
+):
+    detail = "".join(_kelly_trade(row, order_detail=True) for row in trades)
+    detail += _kelly_held_exit_detail(
+        cohorts, modern=modern, aggregate_samples=aggregate_samples,
+    )
+    if manual_cohorts:
+        detail += _kelly_manual_cohort_detail(
+            manual_cohorts, modern=modern, aggregate_samples=aggregate_samples,
+        )
+    elif manual:
+        detail += _kelly_manual_rows(manual)
     label = '<p class="kelly-detail-label">模拟单明细</p>'
     if not detail:
         label = (
@@ -434,7 +469,11 @@ def render_kelly(kelly, report_day, revision, *, table_version=5):
     ]
     if table_version < 3:
         parts.append("<tbody>")
-    manual = kelly.get("manual_details", {}) if table_version >= 6 else {}
+    manual, manual_cohorts = {}, {}
+    if table_version >= 7 and "manual_cohort_details" in kelly:
+        manual_cohorts = kelly["manual_cohort_details"]
+    elif table_version >= 6:
+        manual = kelly.get("manual_details", {})
     for index, group in enumerate(kelly["groups"], start=1):
         values = kelly.get("metrics", {}).get(group, ("—",) * 6)
         metrics = "".join(f"<td>{escape(str(value))}</td>" for value in values)
@@ -445,6 +484,7 @@ def render_kelly(kelly, report_day, revision, *, table_version=5):
                 index, group, metrics, orders, cohorts, modern=table_version >= 5,
                 aggregate_samples=kelly.get("aggregate_samples", {}).get(group, ()),
                 manual=manual.get(group, ()),
+                manual_cohorts=manual_cohorts.get(group, ()),
             ))
             continue
         details = "".join(_kelly_trade(row) for row in orders)
@@ -463,7 +503,7 @@ def render_kelly(kelly, report_day, revision, *, table_version=5):
         note = GROSS_KELLY_NOTE
     if table_version >= 5:
         note = SAMPLE_KELLY_NOTE
-    if manual:
+    if manual or any(manual_cohorts.get(group) for group in kelly["groups"]):
         note = UNIVERSAL_KELLY_NOTE
     parts.append(f'</table></div><p class="kelly-note">{note}</p>')
     return "".join(parts)

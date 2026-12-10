@@ -1802,6 +1802,7 @@ def report_kelly(
     samples, trades, metrics, cohorts = None, [], {}, {}
     aggregate_samples = {}
     manual_groups, manual_cohorts, manual_count = {}, defaultdict(dict), 0
+    manual_cohort_details = defaultdict(list)
     path = root / "kelly-paper/paper-kelly.sqlite"
     with ExitStack() as stack:
         ledger = None
@@ -1860,8 +1861,15 @@ def report_kelly(
             group: rows for (group, version), rows in reported_cohorts.items()
             if version == rule
         }
-        for (group, version), rows in reported_cohorts.items():
-            manual_cohorts[group][version] = _group_metrics((), rows)
+        for (group, version), rows in sorted(reported_cohorts.items()):
+            metrics_tuple = _group_metrics((), rows)
+            manual_cohorts[group][version] = metrics_tuple
+            manual_cohort_details[group].append({
+                "discipline": version,
+                "metrics": metrics_tuple,
+                "sample_ids": ["manual:" + row["round_id"] for row in rows],
+                "trades": rows,
+            })
         manual_count = sum(map(len, manual_groups.values()))
 
         if ledger_ok:
@@ -1948,6 +1956,7 @@ def report_kelly(
     } | ({
         "manual_snapshot": manual, "manual_samples": manual_count,
         "manual_cohorts": dict(manual_cohorts),
+        "manual_cohort_details": dict(manual_cohort_details),
         "manual_details": manual_groups,
     } if manual is not None else {}) | ({
         "standalone_paper": standalone_paper,
@@ -2041,6 +2050,7 @@ def offline_verified_reader(path, report_day, revision, input_sha256):
     from .paper_report import (
         DECOUPLED_MANUAL_PRESENTATION,
         DECOUPLED_PRESENTATION,
+        MANUAL_COHORT_PRESENTATION,
         MANUAL_PRESENTATION,
         UNIVERSAL_MANUAL_PRESENTATION,
         display_bytes,
@@ -2058,6 +2068,7 @@ def offline_verified_reader(path, report_day, revision, input_sha256):
         DECOUPLED_PRESENTATION,
         DECOUPLED_MANUAL_PRESENTATION,
         UNIVERSAL_MANUAL_PRESENTATION,
+        MANUAL_COHORT_PRESENTATION,
     ):
         return reader
     kelly = report_kelly(root, path.parent, report, as_of, standalone=None)
@@ -2069,7 +2080,7 @@ def offline_verified_reader(path, report_day, revision, input_sha256):
         standalone_holdings=True,
     )
     target_presentation = (
-        UNIVERSAL_MANUAL_PRESENTATION
+        MANUAL_COHORT_PRESENTATION
         if snapshot is not None
         else DECOUPLED_PRESENTATION
     )

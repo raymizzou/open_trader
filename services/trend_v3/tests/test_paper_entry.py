@@ -12840,7 +12840,7 @@ def test_manual_delivery_refreshes_same_launch_after_pin_switch(
     assert code == 0 and result["uploaded"] and "manual_delivery" not in result
     assert result["path"] == str(target)
     html = target.read_text()
-    assert "EXPERPUSDC" in html and "kelly-table-v9" in html
+    assert "EXPERPUSDC" in html and "kelly-table-v10" in html
     assert '<table class="kelly-stats">' in html and "收益率 20.00%" in html
     assert case.verification.read_bytes() == frozen
     assert case.verification.with_name("reader-original.html").read_bytes() == original
@@ -13173,7 +13173,7 @@ def test_manual_delivery_covers_earlier_confirmed_event_in_new_edition(
     code, result = case.invoke(at)
     assert code == 0 and result["revision"] == "v03"
     delivered = target.read_bytes()
-    assert b"EXPERPUSDC" in delivered and b"kelly-table-v9" in delivered
+    assert b"EXPERPUSDC" in delivered and b"kelly-table-v10" in delivered
     evidence = json.loads(manifest.read_bytes())
     assert evidence["manual_events"] == [event]
     at += timedelta(seconds=1)
@@ -13817,7 +13817,7 @@ def test_manual_delivery_ignores_unvalidated_legacy_kelly_event_ids(
     code, result = case.invoke(at + timedelta(seconds=1))
     assert code == 0 and result["uploaded"]
     assert b"EXPERPUSDC" in target.read_bytes()
-    assert b"kelly-table-v9" in target.read_bytes()
+    assert b"kelly-table-v10" in target.read_bytes()
     entry = json.loads(history_path.read_bytes())["entries"][-1]
     assert entry["manual_events"] == [event]
 
