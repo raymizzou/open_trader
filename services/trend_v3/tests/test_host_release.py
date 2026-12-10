@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import plistlib
@@ -441,6 +442,246 @@ def test_rollback_accepts_legacy_manifest_without_skill_fields(mini):
     assert code == 0, result
     assert result["verification"]["pin"] == mini.sha
     assert result["verification"]["skills_checked"] is False
+
+
+@pytest.fixture
+def release_cli():
+    spec = importlib.util.spec_from_file_location(
+        "release_under_test", HOST / "release.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def static_migration(mini, skill_roots):
+    prior = skill_release(mini, "alpha")
+    bind_skill_release(mini, prior)
+    target = skill_release(mini, "alpha", "beta")
+    alpha = static_skill(skill_roots["codex"])
+    original = alpha.stat().st_mode, tree_contents(alpha)
+    code, switched = run(mini, "switch", target, "--apply")
+    assert code == 0, switched
+    return SimpleNamespace(
+        prior=prior, target=target, alpha=alpha, original=original,
+        backup=Path(switched["backup_dir"]),
+    )
+
+
+@pytest.mark.parametrize("interruption", ["partial-switch", "partial-rollback"])
+def test_rollback_accepts_unchanged_static_skill_after_interruption(
+    mini, skill_roots, static_migration, interruption,
+):
+    migration = static_migration
+    migration.alpha.unlink()
+    alpha = static_skill(skill_roots["codex"])
+    inode = alpha.stat().st_ino
+    if interruption == "partial-switch":
+        shutil.copy2(migration.backup / mini.pin.name, mini.pin)
+        assert migration.target in mini.sop.read_text()
+    else:
+        shutil.copy2(migration.backup / mini.sop.name, mini.sop)
+        assert migration.target in mini.pin.read_text()
+    for root in skill_roots.values():
+        for path in root.iterdir():
+            if path.is_symlink():
+                path.unlink()
+
+    code, result = run(mini, "rollback", str(migration.backup), "--apply")
+
+    assert code == 0, result
+    assert result["verification"]["pin"] == migration.prior
+    assert mini.sop.read_bytes() == (migration.backup / mini.sop.name).read_bytes()
+    assert not alpha.is_symlink()
+    assert (alpha.stat().st_mode, tree_contents(alpha)) == migration.original
+    assert alpha.stat().st_ino == inode
+    assert not os.path.lexists(skill_roots["codex"] / "beta")
+    assert not list(skill_roots["agy"].iterdir())
+
+
+def test_rollback_still_rejects_divergent_static_skill(
+    mini, skill_roots, static_migration,
+):
+    migration = static_migration
+    migration.alpha.unlink()
+    alpha = static_skill(skill_roots["codex"])
+    (alpha / "SKILL.md").write_bytes(b"new personal edits\n")
+    before = tree_contents(mini.home)
+
+    code, result = run(mini, "rollback", str(migration.backup), "--apply")
+
+    assert code == 1, result
+    assert "SHA-256" in result["error"]
+    assert tree_contents(mini.home) == before
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    ["missing-root", "missing-skill", "missing-flag", "missing-map", "string-flag",
+     "foreign-entry", "wrong-target-name"],
+)
+def test_rollback_rejects_incomplete_or_foreign_managed_skills(
+    mini, skill_roots, static_migration, tamper,
+):
+    migration = static_migration
+    path = migration.backup / "backup-manifest.json"
+    manifest = json.loads(path.read_text())
+    saved = manifest["prior_managed_skills"]
+    if tamper == "missing-root":
+        del saved["agy"]
+    elif tamper == "missing-skill":
+        del saved["codex"]["beta"]
+    elif tamper == "missing-flag":
+        del manifest["prior_skills_synced"]
+    elif tamper == "missing-map":
+        del manifest["prior_managed_skills"]
+    elif tamper == "string-flag":
+        manifest["prior_skills_synced"] = ""
+    elif tamper == "foreign-entry":
+        saved["codex"]["personal"] = {"kind": "absent"}
+    else:
+        saved["codex"]["personal"] = {
+            "kind": "symlink",
+            "target": str(expected_skill(mini, migration.prior, "alpha")),
+        }
+    personal = skill_roots["codex"] / "personal"
+    personal.symlink_to(mini.sop)
+    write_json(path, manifest)
+    before = tree_contents(mini.home)
+
+    code, result = run(mini, "rollback", str(migration.backup), "--apply")
+
+    assert code == 1, result
+    assert tree_contents(mini.home) == before
+    assert os.readlink(personal) == str(mini.sop)
+    assert_skill_links(mini, skill_roots, migration.target, "alpha", "beta")
+
+
+def test_skill_link_staging_survives_abandoned_stage(
+    mini, skill_roots, release_cli, monkeypatch,
+):
+    sha = skill_release(mini, "alpha")
+    code, switched = run(mini, "switch", sha, "--apply")
+    assert code == 0, switched
+    root = skill_roots["codex"]
+    dst = root / "alpha"
+    target = os.readlink(dst)
+    actual_replace = os.replace
+    staged = []
+
+    def record_stage(pending, destination):
+        staged.append((Path(pending), Path(pending).parent.stat().st_mode & 0o777))
+        return actual_replace(pending, destination)
+
+    monkeypatch.setattr(release_cli.os, "replace", record_stage)
+    release_cli.replace_skill_link(dst, target)
+    (pending, mode), = staged
+    assert pending.parent.parent == root
+    assert pending.parent.name.startswith(".release-stage-")
+    assert mode == 0o700
+    assert not pending.parent.exists()
+    pending.parent.mkdir(mode=0o700)
+    pending.symlink_to(target)
+
+    for argv in (("switch", sha), ("verify",)):
+        code, result = run(mini, *argv)
+        assert code == 0, result
+    assert pending.is_symlink()
+
+
+def test_displaced_static_skill_keeps_late_edit(
+    mini, skill_roots, release_cli, monkeypatch,
+):
+    root = skill_roots["codex"]
+    alpha = static_skill(root)
+    spec = release_cli.inspect_skill_directory(alpha)
+    real_rename = os.rename
+    changed = b"late edit after backup\n"
+    displaced = []
+
+    def rename_then_edit(src, dst):
+        real_rename(src, dst)
+        displaced.append(Path(dst))
+        (Path(dst) / "SKILL.md").write_bytes(changed)
+
+    monkeypatch.setattr(release_cli.os, "rename", rename_then_edit)
+    expected = expected_skill(mini, mini.sha, "alpha")
+
+    with pytest.raises(release_cli.ReleaseError, match="preserved at") as error:
+        release_cli.replace_skill_link(alpha, str(expected), directory_spec=spec)
+
+    original, = displaced
+    assert str(original) in str(error.value)
+    assert original.name.startswith(".release-replaced-alpha-")
+    assert (original / "SKILL.md").read_bytes() == changed
+    assert original.stat().st_mode & 0o777 == 0o750
+    assert (original / "scripts").stat().st_mode & 0o777 == 0o710
+    assert os.readlink(alpha) == str(expected)
+
+
+def test_switch_rejects_case_only_skill_collision(
+    mini, skill_roots, release_cli, monkeypatch, capsys,
+):
+    target = skill_release(mini, "alpha")
+    root = skill_roots["codex"]
+    personal, managed = root / "Alpha", root / "alpha"
+    personal.mkdir(parents=True)
+    before = tree_contents(mini.home)
+    if not managed.exists():
+        # Simulate the case-folded lookup while iteration keeps the actual spelling.
+        real_lstat, real_iterdir = Path.lstat, Path.iterdir
+
+        def case_lstat(path):
+            return real_lstat(personal if path == managed else path)
+
+        def case_iterdir(path):
+            return real_iterdir(personal if path == managed else path)
+
+        monkeypatch.setattr(Path, "lstat", case_lstat)
+        monkeypatch.setattr(Path, "iterdir", case_iterdir)
+
+    code = release_cli.main([
+        "--home", str(mini.home), "--repo", str(mini.repo), "switch", target,
+    ])
+
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1, result
+    assert "case-only skill name collision" in result["error"]
+    assert tree_contents(mini.home) == before
+
+
+@pytest.mark.parametrize("missing", ["snapshot", "service"])
+def test_status_rejects_missing_skill_snapshot_directory(mini, missing):
+    directory = mini.releases / mini.sha
+    if missing == "service":
+        directory /= "services/trend_v3"
+    shutil.rmtree(directory)
+    install_fake_launchd(mini)
+
+    code, result = run(mini, "status")
+
+    assert code == 0, result
+    assert result["skills_ok"] is False
+    assert result["skills_error"]
+
+
+def test_dry_run_rejects_tracked_symlink_skill_parent(mini, skill_roots):
+    sha = skill_release(mini, "alpha")
+    code, switched = run(mini, "switch", sha, "--apply")
+    assert code == 0, switched
+    parent = mini.service / ".agents"
+    shutil.rmtree(parent)
+    parent.symlink_to("src")
+    target = commit(mini.repo, "symlinked skill parent")
+    before = tree_contents(mini.home)
+
+    code, result = run(mini, "switch", target)
+
+    assert code == 1, result
+    assert ".agents" in result["error"]
+    assert tree_contents(mini.home) == before
+    assert_skill_links(mini, skill_roots, sha, "alpha")
 
 
 def test_switch_dry_run_makes_zero_writes(mini):
