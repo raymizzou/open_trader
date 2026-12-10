@@ -829,21 +829,25 @@ def skill_restore_kind(dst, spec):
     return kind
 
 
-def skill_restore_plan(home, backup, saved, target):
+def skill_restore_plan(
+    home, backup, saved, target_skills, prior_skills, prior_skills_synced,
+):
     restore, remove = {}, {}
     if not isinstance(saved, dict) or saved.keys() != SKILL_ROOTS.keys():
         raise ReleaseError("prior_managed_skills must cover both skill roots")
     releases = home / CONFIG / "skill-releases"
-    snapshot = releases / target
-    require_snapshot(snapshot, target)
-    target_skills = snapshot_skills(snapshot / SERVICE)
+    required = target_skills.keys() | prior_skills.keys()
     for key, entries in saved.items():
         if not isinstance(entries, dict):
             raise ReleaseError(f"invalid backup skill root: {key}")
-        if missing := target_skills.keys() - entries.keys():
+        if missing := required - entries.keys():
             raise ReleaseError(f"backup skill root {key} is missing {sorted(missing)}")
         root = home / SKILL_ROOTS[key]
         validate_skill_root(root, home)
+        if prior_skills_synced and root.exists():
+            for entry in root.iterdir():
+                if entry.name not in entries and release_skill_ref(entry, releases):
+                    raise ReleaseError(f"unmanaged release skill link: {entry}")
         for name, spec in entries.items():
             if not SKILL_NAME.fullmatch(name):
                 raise ReleaseError(f"invalid backup skill name: {name}")
@@ -851,7 +855,12 @@ def skill_restore_plan(home, backup, saved, target):
                 raise ReleaseError(f"invalid backup entry for skill {key}/{name}")
             dst = root / name
             kind = spec["kind"]
+            if name in prior_skills and (
+                kind != "symlink" or spec.get("target") != str(prior_skills[name])
+            ):
+                raise ReleaseError(f"backup skill does not match prior: {key}/{name}")
             source = None
+            ref = None
             if kind == "directory":
                 relative = Path("managed-skills") / key / name
                 source = backup / relative
@@ -869,13 +878,16 @@ def skill_restore_plan(home, backup, saved, target):
                 if not isinstance(raw, str) or not raw or "\0" in raw:
                     raise ReleaseError(f"invalid backup link for skill {key}/{name}")
                 os.fsencode(raw)
+                ref = release_skill_target(raw, releases)
             elif kind != "absent":
                 raise ReleaseError(f"invalid backup entry for skill {key}/{name}")
-            if name not in target_skills:
-                ref = (release_skill_target(spec["target"], releases)
-                       if kind == "symlink" else None)
-                if ref is None or ref[1] != name:
+            if prior_skills_synced:
+                if name not in prior_skills and (
+                    name not in target_skills or ref is not None
+                ):
                     raise ReleaseError(f"unexpected backup skill {key}/{name}")
+            elif name not in target_skills and (ref is None or ref[1] != name):
+                raise ReleaseError(f"unexpected backup skill {key}/{name}")
             skill_restore_kind(dst, spec)
             if kind == "absent":
                 remove[f"{key}/{name}"] = dst
@@ -1139,7 +1151,7 @@ def latest_backup(home):
     return max(candidates, key=lambda path: (path.stat().st_mtime_ns, path.name))
 
 
-def rollback(home, args):
+def rollback(home, repo, args):
     paths = host_paths(home)
     backup = args.backup.resolve() if args.backup else latest_backup(home)
     manifest = read_object(backup / "backup-manifest.json")
@@ -1172,6 +1184,10 @@ def rollback(home, args):
             restore[name] = (data, mode)
         else:
             raise ReleaseError(f"invalid backup entry for {name}")
+    releases = home / CONFIG / "skill-releases"
+    snapshot = releases / prior
+    require_snapshot(snapshot, prior)
+    service = snapshot / SERVICE
     restore_skills, remove_skills, prior_skills_synced = {}, {}, False
     if "prior_managed_skills" in manifest or "prior_skills_synced" in manifest:
         prior_skills_synced = manifest.get("prior_skills_synced")
@@ -1179,14 +1195,23 @@ def rollback(home, args):
             prior_skills_synced, bool
         ):
             raise ReleaseError("incomplete or invalid backup skill metadata")
+        prior_skills = snapshot_skills(service) if prior_skills_synced else {}
+        for candidate in (snapshot, repo):
+            try:
+                commit = git(candidate, "rev-parse", "--verify", f"{target}^{{commit}}")
+            except ReleaseError:
+                continue
+            if commit == target:
+                break
+        else:
+            raise ReleaseError(f"outgoing release commit is unavailable: {target}")
+        target_skills = repo_skills(candidate, target, releases / target / SERVICE)
         restore_skills, remove_skills = skill_restore_plan(
-            home, backup, manifest["prior_managed_skills"], target,
+            home, backup, manifest["prior_managed_skills"],
+            target_skills, prior_skills, prior_skills_synced,
         )
     reload_job = (args.reload_launchd or DAILY_PLIST in changed
                   or bool(manifest.get("launchd_reloaded")))
-    snapshot = home / CONFIG / "skill-releases" / prior
-    require_snapshot(snapshot, prior)
-    service = snapshot / SERVICE
     if not {PIN_FILE, SOP} <= restore.keys():
         raise ReleaseError("backup is missing the original pin or SOP")
     files = {name: data for name, (data, _) in restore.items()}
@@ -1538,7 +1563,7 @@ def main(argv=None):
         elif args.command == "switch":
             report = mutate(home, args.apply, switch, args.repo.resolve(), args)
         elif args.command == "rollback":
-            report = mutate(home, args.apply, rollback, args)
+            report = mutate(home, args.apply, rollback, args.repo.resolve(), args)
         else:
             report = prune(home, args.repo.resolve(), args.keep)
         result = int("error" in report)

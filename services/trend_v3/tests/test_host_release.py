@@ -445,6 +445,135 @@ def test_rollback_accepts_legacy_manifest_without_skill_fields(mini):
 
 
 @pytest.fixture
+def synced_skill_upgrade(mini, skill_roots):
+    install_fake_launchd(mini)
+    mini.launch_log.touch()
+    mini.loaded.write_bytes(mini.plist.read_bytes())
+    prior = skill_release(mini, "alpha", "beta")
+    code, switched = run(mini, "switch", prior, "--apply")
+    assert code == 0, switched
+    assert_skill_links(mini, skill_roots, prior, "alpha", "beta")
+    pin, sop = mini.pin.read_bytes(), mini.sop.read_bytes()
+    target = skill_release(mini, "beta", "gamma")
+    code, switched = run(mini, "switch", target, "--apply")
+    assert code == 0, switched
+    backup = Path(switched["backup_dir"])
+    manifest_path = backup / "backup-manifest.json"
+    assert json.loads(manifest_path.read_text())["prior_skills_synced"] is True
+    return SimpleNamespace(
+        prior=prior, target=target, backup=backup, manifest_path=manifest_path,
+        pin=pin, sop=sop,
+    )
+
+
+def rollback_state(mini, skill_roots):
+    return (
+        mini.pin.read_bytes(), mini.sop.read_bytes(),
+        {root: {path.name: os.readlink(path) for path in root.iterdir()}
+         for root in skill_roots.values()},
+        mini.loaded.read_bytes(), mini.launch_calls(),
+    )
+
+
+@pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+@pytest.mark.parametrize("tamper", [
+    "missing-prior-skill", "wrong-prior-kind", "wrong-prior-target",
+    "target-only-release-link", "extra-backup-link", "unmanaged-stale-link",
+])
+def test_synced_rollback_preflights_prior_skill_state(
+    mini, skill_roots, synced_skill_upgrade, tamper, apply,
+):
+    upgrade = synced_skill_upgrade
+    manifest = json.loads(upgrade.manifest_path.read_text())
+    agy = manifest["prior_managed_skills"]["agy"]
+    if tamper == "missing-prior-skill":
+        del agy["alpha"]
+    elif tamper == "wrong-prior-kind":
+        agy["alpha"] = {"kind": "absent"}
+    elif tamper == "wrong-prior-target":
+        agy["alpha"]["target"] = str(expected_skill(mini, mini.sha, "alpha"))
+    elif tamper == "target-only-release-link":
+        agy["gamma"] = {
+            "kind": "symlink",
+            "target": str(expected_skill(mini, upgrade.target, "gamma")),
+        }
+    elif tamper == "extra-backup-link":
+        agy["retired"] = {
+            "kind": "symlink",
+            "target": str(expected_skill(mini, mini.sha, "retired")),
+        }
+    else:
+        (skill_roots["agy"] / "stray").symlink_to(
+            expected_skill(mini, upgrade.prior, "beta")
+        )
+    write_json(upgrade.manifest_path, manifest)
+    before = rollback_state(mini, skill_roots)
+    flags = ["--apply"] if apply else []
+
+    code, result = run(
+        mini, "rollback", str(upgrade.backup), "--reload-launchd", *flags,
+    )
+
+    assert code == 1, result
+    assert rollback_state(mini, skill_roots) == before
+
+
+@pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+@pytest.mark.parametrize("outgoing", ["clean", "dirty", "missing"])
+def test_synced_rollback_uses_outgoing_commit_for_skill_coverage(
+    mini, skill_roots, synced_skill_upgrade, outgoing, apply,
+):
+    upgrade = synced_skill_upgrade
+    target = mini.releases / upgrade.target
+    if outgoing == "dirty":
+        (target / "operator-notes").write_text("untracked\n")
+    elif outgoing == "missing":
+        shutil.rmtree(target)
+    before = rollback_state(mini, skill_roots)
+    flags = ["--apply"] if apply else []
+
+    # The retained prior worktree can supply the commit without --repo access.
+    code, result = run(
+        mini, "--repo", str(mini.home / "unavailable-repo"),
+        "rollback", str(upgrade.backup), "--reload-launchd", *flags,
+    )
+
+    assert code == 0, result
+    assert result["prior_pin"] == upgrade.prior
+    assert result["restore_skills"] == [
+        "agy/alpha", "agy/beta", "codex/alpha", "codex/beta",
+    ]
+    assert result["remove_skills"] == ["agy/gamma", "codex/gamma"]
+    if apply:
+        assert mini.pin.read_bytes() == upgrade.pin
+        assert mini.sop.read_bytes() == upgrade.sop
+        assert result["verification"]["skills_ok"] is True
+        assert_skill_links(mini, skill_roots, upgrade.prior, "alpha", "beta")
+        assert all(not os.path.lexists(root / "gamma") for root in skill_roots.values())
+        assert mini.launch_calls() == ["bootout", "bootstrap", "print"]
+    else:
+        assert rollback_state(mini, skill_roots) == before
+
+
+@pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+def test_synced_rollback_rejects_dirty_prior_snapshot(
+    mini, skill_roots, synced_skill_upgrade, apply,
+):
+    upgrade = synced_skill_upgrade
+    (mini.releases / upgrade.prior / "operator-notes").write_text("untracked\n")
+    before = rollback_state(mini, skill_roots)
+    flags = ["--apply"] if apply else []
+
+    code, result = run(
+        mini, "rollback", str(upgrade.backup), "--reload-launchd", *flags,
+    )
+
+    assert code == 1, result
+    assert f"expected a clean detached snapshot for {upgrade.prior}" in result["error"]
+    assert rollback_state(mini, skill_roots) == before
+
+
+@pytest.fixture
 def release_cli():
     spec = importlib.util.spec_from_file_location(
         "release_under_test", HOST / "release.py",
