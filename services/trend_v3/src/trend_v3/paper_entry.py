@@ -30,11 +30,15 @@ from .paper_evidence import (
     text,
 )
 from .paper_exit import (
+    EXIT_ACTIONS,
+    TRIM_BELOW_MINIMUM,
     discipline_for_release,
-    exit_line,
     placed_exit_codes,
+    plan_exit_line,
     public_exits,
     same_round_available,
+    trim_below_minimum,
+    verified_crypto_flat_at,
 )
 from .paper_futu import BrokerUnavailable, MissedOpening, OrderPreflightRejected
 from .paper_risk import (
@@ -158,7 +162,7 @@ def late_trade_date(line, at):
     return (
         line["product"] in {"stock", "etf", "future"}
         and at >= instant(line["opens_at"])
-        and (line.get("action") != "exit-long" or at < instant(line["closes_at"]))
+        and (line.get("action") not in EXIT_ACTIONS or at < instant(line["closes_at"]))
         and at.astimezone(ZoneInfo(line["timezone"])).date().isoformat()
         == line["session_date"]
     )
@@ -171,7 +175,7 @@ def late_deadline(line, at):
         CRYPTO_DISPATCH_SLACK if line["product"] == "crypto" else LATE_DISPATCH_SLACK
     )
     deadline = min(at + slack, datetime.combine(tomorrow, time(), zone))
-    if line.get("action") == "exit-long" or line["product"] == "crypto":
+    if line.get("action") in EXIT_ACTIONS or line["product"] == "crypto":
         deadline = min(deadline, instant(line["closes_at"]))
     return deadline
 
@@ -335,9 +339,24 @@ class PaperEntry:
                 exits = []
                 for row in facts["held_exits"]:
                     if row["state"] == "due":
-                        line = exit_line(self.broker, row, report["date"], now)
-                        if line is not None and same_round_available(store, line):
+                        line, skip_reason = plan_exit_line(
+                            self.broker, row, report["date"], now,
+                            report_version=facts.get("report_version"),
+                        )
+                        if skip_reason == TRIM_BELOW_MINIMUM:
+                            row = row | {"state": "skipped", "reason": skip_reason}
+                            skipped.append({"code": row["code"], "reason": skip_reason})
+                        elif (
+                            line is not None
+                            and line.get("exit_kind") == "trim-third"
+                            and (previous_trim := self.attempt(store, line)) is not None
+                            and previous_trim["state"] != "skipped"
+                        ):
+                            row = row | {"state": "clear"}
+                        elif line is not None and same_round_available(store, line):
                             exit_lines.append(line)
+                            if row.get("product") == "crypto":
+                                row = row | {"order_quantity": line["quantity"]}
                         else:
                             row = row | {"state": "pending"}
                     exits.append(row)
@@ -801,7 +820,7 @@ class PaperEntry:
             return False
         (selected,) = reply["items"]
         line = items.get(selected.get("item"))
-        if line is None or line.get("action") == "exit-long":
+        if line is None or line.get("action") in EXIT_ACTIONS:
             return False
         attempt = self.attempt(store, line)
         at = instant(reply["at"])
@@ -1021,14 +1040,14 @@ class PaperEntry:
                 return self.finalize(store, plan_id, line, expired_reason)
             previous_fills = self.previous_fills(store, line) if attempt else 0
             execution_line = line
-            crypto_entry = (
+            crypto_perpetual = (
                 line.get("product") == "crypto"
                 and line.get("contract_type") == "PERPETUAL"
-                and line.get("action") in (None, "entry")
             )
+            crypto_entry = crypto_perpetual and line.get("action") in (None, "entry")
             crypto_retry = retry and crypto_entry
             request_deadline = (
-                deadline if crypto_entry and self.clock is not None else None
+                deadline if crypto_perpetual and self.clock is not None else None
             )
             previous_notional = None
             if crypto_retry:
@@ -1041,14 +1060,15 @@ class PaperEntry:
             try:
                 with broker_deadline(self.broker, request_deadline):
                     if crypto_retry or (
-                        late_reply is not None and line.get("action") != "exit-long"
+                        late_reply is not None
+                        and line.get("action") not in EXIT_ACTIONS
                     ):
                         execution_line, reason = (
                             self.recheck_late(line, self.clock() if self.clock else now)
                             if self.recheck_late is not None
                             else (None, "execution_conditions_unverified")
                         )
-                    if not reason and line.get("action") != "exit-long":
+                    if not reason and line.get("action") not in EXIT_ACTIONS:
                         reason = self.execution_blocker(
                             store,
                             execution_line,
@@ -1204,7 +1224,7 @@ class PaperEntry:
 
     def authorized_retry(self, store, plan, line, attempt, now, retry):
         if (
-            line.get("action") == "exit-long"
+            line.get("action") in EXIT_ACTIONS
             or not retry
             or attempt["plan"] != plan["id"]
             or attempt["state"] not in RETRYABLE
@@ -1283,7 +1303,7 @@ class PaperEntry:
                 result = ("skipped", None, 0, "report_revised_or_unverified")
             elif self.clock is not None and self.clock() >= deadline:
                 result = ("skipped", None, 0, expired)
-            elif line.get("action") == "exit-long" and (
+            elif line.get("action") in EXIT_ACTIONS and (
                 exit_reason := self.exit_blocker(store, current, line, token, now)
             ):
                 result = ("skipped", None, 0, exit_reason)
@@ -1376,7 +1396,7 @@ class PaperEntry:
                     token,
                 ),
             )
-            if line.get("action") == "exit-long":
+            if line.get("action") in EXIT_ACTIONS:
                 save_exit_receipt(store, token, self.clock() if self.clock else now)
             return self.attempt_outcome(store, line, self.attempt(store, line))
 
@@ -1412,9 +1432,27 @@ class PaperEntry:
             )
             if reason or not terms:
                 return reason or "execution_conditions_unverified"
+            if line.get("product") == "crypto":
+                quantity = quantity_decimal(line["quantity"])
+                position = quantity_decimal(line["position_quantity"])
+                minimum = quantity_decimal(terms["min_qty"])
+                maximum = quantity_decimal(terms["max_qty"])
+                if trim_below_minimum(line["exit_kind"], position, quantity, minimum):
+                    return TRIM_BELOW_MINIMUM
+                if quantity < minimum or (maximum and quantity > maximum):
+                    return "approved_size_unavailable"
             if not self.broker.market_open(line):
                 return "market_not_open"
-            _, reason = self.broker.exit_inventory(line)
+            available, reason = self.broker.exit_inventory(line)
+            if (
+                line.get("product") == "crypto"
+                and reason is None
+                and (
+                    quantity_decimal(available)
+                    != quantity_decimal(line.get("position_quantity", line["quantity"]))
+                )
+            ):
+                return "exit_inventory_unverified"
             return reason
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
             return "execution_conditions_unverified"
@@ -1566,7 +1604,7 @@ class PaperEntry:
                 (attempt["token"],),
             )
             store.execute("DELETE FROM retries WHERE token=?", (attempt["token"],))
-            if line.get("action") == "exit-long":
+            if line.get("action") in EXIT_ACTIONS:
                 save_exit_receipt(
                     store, attempt["token"], self.clock() if self.clock else now
                 )
@@ -1590,7 +1628,7 @@ class PaperEntry:
                 attempt["token"],
             ),
         )
-        if line.get("action") == "exit-long":
+        if line.get("action") in EXIT_ACTIONS:
             save_exit_receipt(
                 store, attempt["token"], self.clock() if self.clock else now
             )
@@ -1631,10 +1669,16 @@ class PaperEntry:
 
     @staticmethod
     def economic_key(line):
-        if line.get("action") == "exit-long":
-            return encode(
-                ["exit-long", line["position_key"], line["origin"]["attempt"]]
-            )
+        if line.get("action") in EXIT_ACTIONS:
+            key = [line["action"], line["position_key"], line["origin"]["attempt"]]
+            if line.get("exit_kind") == "trim-third":
+                key.insert(1, "trim")
+                key.append(line["signal_date"])
+            if line.get("product") == "crypto" and line.get("report_version"):
+                if line.get("exit_kind") == "full-close":
+                    key.append(line["session_date"])
+                key.append(line["report_version"])
+            return encode(key)
         return encode(
             [
                 line["market"],
@@ -1817,7 +1861,10 @@ class PaperEntry:
                 result = self.outcome(
                     line, "skipped", reason="report_revised_or_unverified"
                 )
-            elif result is None or late_trade_date(line, now):
+            elif result is None or (
+                late_trade_date(line, now)
+                and result.get("reason") != TRIM_BELOW_MINIMUM
+            ):
                 result = self.unsubmitted_status(store, plan["id"], line, now)
             approval = store.execute(
                 "SELECT quantity FROM approvals WHERE plan=? AND item=?",
@@ -1869,7 +1916,7 @@ class PaperEntry:
             pending_codes.add(line["code"])
         exits = [dict(row) for row in plan.get("held_exits", ())]
         for line in plan["lines"]:
-            if line.get("action") != "exit-long":
+            if line.get("action") not in EXIT_ACTIONS:
                 continue
             (detail,) = [
                 row for row in exits if row["position"] == line["position_key"]
@@ -1889,8 +1936,29 @@ class PaperEntry:
                         quantity_decimal(receipt["quantity"]), filled
                     ),
                 )
+                if (
+                    has_position_history
+                    and line.get("product") == "crypto"
+                    and line.get("exit_kind") == "full-close"
+                    and receipt["state"] == "filled"
+                    and detail["remaining"] == 0
+                    and filled is not None
+                    and filled > 0
+                    and (
+                        flat_at := verified_crypto_flat_at(
+                            store, line, attempt["token"], filled, now
+                        )
+                    )
+                ):
+                    detail["closed_at"] = flat_at.astimezone(TAIPEI).date().isoformat()
             elif attempt is not None and attempt["state"] == "unknown":
                 detail["state"] = "unknown"
+            elif (
+                verified and decision is not None and line.get("product") == "crypto"
+                and decision.get("state") == "skipped"
+                and decision.get("reason") == TRIM_BELOW_MINIMUM
+            ):
+                detail.update(state="skipped", reason=TRIM_BELOW_MINIMUM)
             elif decision is not None or not verified:
                 detail["state"] = "pending"
             else:
@@ -1965,6 +2033,7 @@ class PaperEntry:
                     "filled": filled,
                     "direction": line["direction"],
                     "action": line.get("action"),
+                    "exit_kind": line.get("exit_kind"),
                 }
             )
         if routes is not None:
@@ -2015,13 +2084,20 @@ class PaperEntry:
                 observed_quantity = decimal(old["quantity"])
             all_open_attempts_observed = True
             quantity, cost, known_cost = Decimal(0), Decimal(0), True
-            signed_quantity, reductions, directions = Decimal(0), Decimal(0), set()
+            signed_quantity = long_reductions = short_reductions = Decimal(0)
+            directions = set()
+            take_profit_tokens = []
             for attempt in attempts:
                 consumed = quantity_decimal(flat.get(attempt["token"], 0)) or Decimal(0)
                 unaccounted = decimal_difference(attempt["filled"], consumed)
                 amount = max(Decimal(0), unaccounted)
-                if attempt["action"] == "exit-long":
-                    reductions = decimal_sum((reductions, amount))
+                if attempt["action"] in EXIT_ACTIONS:
+                    if attempt["action"] == "exit-long":
+                        long_reductions = decimal_sum((long_reductions, amount))
+                    else:
+                        short_reductions = decimal_sum((short_reductions, amount))
+                    if amount and attempt["exit_kind"] == "trim-third":
+                        take_profit_tokens.append(attempt["token"])
                     continue
                 quantity = decimal_sum((quantity, amount))
                 if amount:
@@ -2040,11 +2116,22 @@ class PaperEntry:
                         known_cost = False
                     else:
                         cost = decimal_sum((cost, notional))
-            expected = (
-                decimal_difference(signed_quantity, reductions)
-                if len(directions) <= 1 and (not reductions or directions == {1})
-                and (not reductions or signed_quantity >= reductions) else None
-            )
+            if (
+                directions == {1}
+                and not short_reductions
+                and signed_quantity >= long_reductions
+            ):
+                expected = decimal_difference(signed_quantity, long_reductions)
+            elif (
+                directions == {-1}
+                and not long_reductions
+                and signed_quantity.copy_abs() >= short_reductions
+            ):
+                expected = decimal_sum((signed_quantity, short_reductions))
+            elif not directions and not long_reductions and not short_reductions:
+                expected = Decimal(0)
+            else:
+                expected = None
             account = accounts_by_route.get(route, {}).get(line["account"], {})
             positions = account.get("positions")
             valid = (
@@ -2085,9 +2172,18 @@ class PaperEntry:
                 body["observed_quantity"] = str(observed_quantity)
             if actual == 0:
                 # An empty snapshot can precede a new fill reaching account balances.
+                exact_crypto_flat = line["product"] == "crypto" and (
+                    long_reductions > 0 or short_reductions > 0
+                )
                 if (
-                    expected == 0 or all_open_attempts_observed
-                    or (observed_quantity is not None and observed_quantity == expected)
+                    expected == 0
+                    or not exact_crypto_flat and (
+                        all_open_attempts_observed
+                        or (
+                            observed_quantity is not None
+                            and observed_quantity == expected
+                        )
+                    )
                 ):
                     body["attribution_verified"] = True
                     body["quantity"] = "0"
@@ -2130,6 +2226,9 @@ class PaperEntry:
                 body["observed_attempts"] = {
                     a["token"]: quantity_value(a["filled"]) for a in attempts
                 }
+                if take_profit_tokens:
+                    body["take_profit_triggered"] = True
+                    body["take_profit_attempts"] = take_profit_tokens
                 body.pop("observed_quantity", None)
             elif actual is None and old:
                 body.update(

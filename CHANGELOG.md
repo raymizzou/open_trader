@@ -4,6 +4,12 @@
 
 # Changelog
 
+## 2026-12-10 — Trend V3 补齐币安加密模拟持仓退出闭环：1/3 止盈与全平归零（#621）
+
+- 扩展 `paper_calendar.py`、`paper_exit.py`、`kelly_report.py` 与 `paper_entry.py::freeze_positions`，支持归属明确的币安 U 本位 1x 永续合约多单（`positionAmt > 0`）与空单（`positionAmt < 0`）退出闭环（继续保持既有股票 `exit-long`、`scheduled-danger` 与 `_gross_held_exits` 零回归）：`paper_calendar.py` 直接为 `CC.*` 持仓派生无需 OpenD 的 `CRYPTO` 连续 `D-1` 日历凭证并映射 `market_for_code("CC.*") -> "CRYPTO"`，使定时采集 `held-exit-targets` 能正确入库加密退出观测；支持小数成交归属、多步同回合追踪及终态已对账部分/零成交平仓余仓恢复（拆分开仓 `open_fills` 与先序减仓 `prior_exits`，仅真实 `trim-third` 标记 `take_profit_triggered`，观测新鲜度统一对齐开仓 `opened_at` 以兼容同日保留观测的余仓续平，全平归零后一并写入 `flat_attempts`，并在 `kelly_report.py::completed_held_exits` 与 `standalone_completed_exits` 中按归零快照预筛补齐纯展示已完成加密平仓行而不改动 Kelly 统计或 SQLite 表结构）。
+- 按 `纪律.md` 落实「清仓 → 止盈」优先级、Tab 人工确认与碎单保护：多单在「危险信号」「右侧结束」或温度离开右侧（`平`/`凉`/`寒`/`冻`）触发 `exit-long` 全平，空单在「反抽警报」「左侧结束」或温度离开左侧（`平`/`温`/`热`/`沸`）触发 `exit-short` 全平；无清仓触发时「开香槟」/「上天台」按 `stepSize` 向下取整执行当前持仓 1/3 止盈（`reduceOnly="true"`，免除 `MIN_NOTIONAL` 限制且不关闭回合），当 1/3 数量或余仓低于 `minQty` 时按碎单保护跳过下单（`exit_trim_below_minimum_size`）并在状态与 HTML 中保留 `已跳过（碎单保护）`；全部加密退出统一经原定时 Tab 确认后在 7×24 窗口即时执行（`scheduled-danger` 不自动提交加密单）。
+- 加固防重复/防超额平仓与下游 `#622` 接缝：加密退出 `economic_key` 绑定 `(session_date, report_version)`（并在 `kelly_paper_source.py::authorized_attempt` 核验计划修订一致性），使终态已对账的取消/拒单可在新修订或次日经 Ray 重新确认后安全平清余仓，同时对 `active` / `unknown` 与未对账终态严格阻断重放；`BinanceDemoBroker.exit_inventory` 与 `place_market` 最终 `_position_risk` 入场复核共用 `_verified_exit_available`，下单前双端校验实时持仓精确等于归属量、`entryPrice` 与开仓均价在 `1e-8` 容差内一致、杠杆为 `1x` 且零挂单；修复 `_observations` 先赋身份 `key` 再读 `instrument_type` 以保持畸形重复记录 fail-closed；同步更新 `paper_risk.existing_reservations`、`placed_exit_codes`、`paper_authority.py`（Tab 确认卡）、`paper_report.py`（保护历史 1/3 止盈回执不被后续全平覆写）与 `paper_public.py`（日报 HTML 退出列表基础币小数单位与 `已止盈 1/3` `在仓` 余仓 / `已平仓` / `已跳过（碎单保护）`），并新增 `tests/test_paper_crypto_exit.py` 20 项离线回归测试。币安 Kelly 账本入库与胜率重算（#622）及 Mini 线上发布切换保持独立边界。
+
 ## 2026-12-09 — Trend V3 纪律 v3.4 与小时视觉多级下钻
 
 - 小时观察按 80/20 强度和同侧温度逐组筛选行业、ETF 分类和期货系列。读完合格子池的成分页，对信号命中补核逐只详情日期，保留跨小时进度和可离线复核的覆盖证据。反向 ETF 镜像命中单列为代理观察，模拟自动执行仍限于 1 倍 ETF。此为源码候选，Mini 定时发布切换单独执行。

@@ -24,6 +24,9 @@ PAPER_REASONS = {
     "exit_inventory_unverified": "原模拟多头或全量可卖数待核",
     "exit_order_pending": "同标的已有未结或待核委托",
     "exit_origin_or_order_unverified": "原开仓归属或未结委托待核",
+    "exit_trim_below_minimum_size": (
+        "1/3 止盈数量或余仓低于最小下单量，已跳过（碎单保护）"
+    ),
     "board_unverified": "榜单日期或版本证据待核",
     "platform_close_unverified": "平台收盘批更新待核或仍为盘中版本",
     "market_calendar_unverified": "市场适用交易日日历待核",
@@ -474,7 +477,7 @@ def render_exits(rows, *, modern=True):
     states = {
         "due": "待平多", "pending": "退出待核", "active": "已受理",
         "partial": "部分成交", "filled": "已成交", "cancelled": "已取消",
-        "unknown": "委托待核", "rejected": "委托被拒",
+        "unknown": "委托待核", "rejected": "委托被拒", "skipped": "已跳过",
     }
     if not isinstance(rows, list):
         return ""
@@ -486,43 +489,84 @@ def render_exits(rows, *, modern=True):
         if (
             not isinstance(code, str) or not PAPER_CODE.fullmatch(code)
             or not isinstance(state, str) or state not in states
+            or (state == "skipped" and row.get("product") != "crypto")
         ):
             continue
+        crypto = row.get("product") == "crypto"
+        trim = crypto and row.get("exit_kind") == "trim-third"
+        short = crypto and (
+            row.get("action") == "exit-short" or row.get("direction") == "short"
+        )
         labels = row.get("labels")
+        allowed_reasons = ("右侧结束", "危险信号", FLAT_REASON, "当期个股温度为平")
+        if crypto:
+            allowed_reasons += (
+                "左侧结束",
+                "反抽警报",
+                "开香槟",
+                "上天台",
+                "当期温度为平",
+                "当期温度离开右侧",
+                "当期温度离开左侧",
+            )
         reasons = (
-            [tag for tag in ("右侧结束", "危险信号", FLAT_REASON, "当期个股温度为平")
-             if tag in labels]
-            if isinstance(labels, list) else []
+            [tag for tag in allowed_reasons if tag in labels]
+            if isinstance(labels, list)
+            else []
         )
         try:
             closed_at = date.fromisoformat(row.get("closed_at"))
         except (TypeError, ValueError):
             closed_at = None
         closed = (
-            modern and state == "filled" and closed_at is not None
+            modern and state == "filled" and not trim and closed_at is not None
             and closed_at.isoformat() == row.get("closed_at")
             and (holding_number(row.get("filled")) or 0) > 0
             and holding_number(row.get("remaining")) == 0
         )
-        details = [
-            code, "已平仓" if closed else states[state],
-            "、".join(reasons),
-        ]
+        label = "已平仓" if closed else states[state]
+        if crypto and state == "due":
+            label = "待止盈 1/3" if trim else "待平空" if short else "待平多"
+        elif trim and state == "filled":
+            label = "已止盈 1/3"
+        elif (
+            crypto
+            and state == "skipped"
+            and row.get("reason") == "exit_trim_below_minimum_size"
+        ):
+            label = "已跳过（碎单保护）"
+        details = [code, label, "、".join(reasons)]
         if row.get("reason") == "exit_market_calendar_unverified":
             details.append("缺市场日历")
         quantities = (("sellable", "可卖"), ("filled", "已成交"), ("remaining", "剩余"))
-        if state == "due" and row.get("sellable") is None:
+        if state == "due" and crypto:
+            inventory = (
+                "sellable" if row.get("sellable") is not None else "position_quantity"
+            )
+            quantities = (("quantity", "计划"), (inventory, "在仓"))
+        elif state == "due" and row.get("sellable") is None:
             quantities = (("quantity", "归属"),)
             details.append("可卖待核")
         if closed:
-            quantities = (("filled", "卖出"), ("remaining", "剩余"))
+            quantities = (
+                ("filled", "买入" if short else "卖出"),
+                ("remaining", "剩余"),
+            )
+        if crypto and state == "filled" and trim:
+            quantities = (("filled", "已成交"),)
+        unit = _crypto_unit(code, row.get("currency")) if crypto else "股"
         for field, caption in quantities:
             number = holding_number(row.get(field))
-            if number is not None and number >= 0 and number == int(number):
-                details.append(f"{caption} {int(number)} 股")
+            if number is not None and number >= 0 and (crypto or number == int(number)):
+                details.append(f"{caption} {_quantity_text(number)} {unit}")
+        if trim and state == "filled":
+            position = holding_number(row.get("position_quantity"))
+            filled = holding_number(row.get("filled"))
+            if position is not None and filled is not None and 0 <= filled < position:
+                details.append(f"在仓 {_quantity_text(position - filled)} {unit}")
         if closed:
             details.append(f"平仓日期 {closed_at.isoformat()}")
-        if state == "filled":
+        if state == "filled" and not trim:
             net = holding_number(row.get("net_pnl"))
             currency = row.get("currency")
             if net is None or currency not in {"USD", "HKD", "CNY"}:
@@ -789,6 +833,13 @@ def _quantity_text(amount):
     return format(amount, "f").rstrip("0") if amount % 1 else str(int(amount))
 
 
+def _crypto_unit(code, currency):
+    symbol = code.split(".")[-1]
+    if currency == "USDT" and len(symbol) > 4:
+        return symbol.removesuffix("USDT")
+    return symbol
+
+
 def _money_text(amount, currency):
     if prefix := _MONEY_PREFIX.get(currency):
         return prefix + f"{amount:,.2f}"
@@ -848,13 +899,7 @@ def render_holdings(
             holding_number(row.get("unrealized_pnl")),
         )
         if product == "crypto":
-            symbol_unit = code.split(".")[-1]
-            unit = (
-                symbol_unit[:-4]
-                if currency == "USDT" and symbol_unit.endswith("USDT")
-                and len(symbol_unit) > 4
-                else symbol_unit
-            )
+            unit = _crypto_unit(code, currency)
         elif product == "future":
             unit = "手" if is_manual else "张"
         else:

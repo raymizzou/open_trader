@@ -465,6 +465,10 @@ def stored_status(
             matches = completed_held_exits(root, selection, now, execution=execution)
             frozen = selection.get("held_exits", {}).get("rows", [])
             for row in status.get("held_exits", []):
+                if row.get("product") == "crypto" and (
+                    row.get("exit_kind") == "trim-third" or row.get("state") == "filled"
+                ):
+                    continue
                 candidates = [item for item in frozen if item["code"] == row["code"]]
                 if len(candidates) == 1 and candidates[0]["position"] in matches:
                     row.update(matches[candidates[0]["position"]])

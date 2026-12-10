@@ -838,15 +838,38 @@ class BinanceDemoBroker:
         requested = quantity_decimal(line.get("quantity"))
         self._one_way()
         risk = self._position_risk(symbol)
-        position = decimal(risk.get("positionAmt")) if risk is not None else None
-        if position is None or requested is None or requested <= 0:
-            return None, "exit_inventory_unverified"
-        available = position if direction == "long" else position.copy_negate()
-        if available < requested:
+        available = self._verified_exit_available(line, risk, requested)
+        if available is None:
             return None, "exit_inventory_unverified"
         if self._open_orders({"symbol": symbol}):
             return None, "exit_order_pending"
         return (int(available) if is_integer_step(line) else available), None
+
+    def _verified_exit_available(self, line, risk, requested):
+        position = decimal(risk.get("positionAmt")) if risk is not None else None
+        if position is None or requested is None or requested <= 0:
+            return None
+        available = position if line["direction"] == "long" else position.copy_negate()
+        if available < requested:
+            return None
+        if "origin" in line:
+            from .paper_entry import _average_entry_matches
+
+            expected = quantity_decimal(line.get("position_quantity", line["quantity"]))
+            entry = decimal(risk.get("entryPrice"))
+            average = decimal(line["origin"].get("average_entry"))
+            if (
+                expected is None
+                or available != expected
+                or integer(risk.get("leverage")) != 1
+                or entry is None
+                or entry <= 0
+                or average is None
+                or average <= 0
+                or not _average_entry_matches(average, entry, line)
+            ):
+                return None
+        return available
 
     def _order_intent(self, line, token, quantity):
         symbol = self._route(line)
@@ -932,6 +955,14 @@ class BinanceDemoBroker:
 
         self._one_way()
         risk = self._position_risk(intent.symbol)
+        if (
+            intent.reduce_only and "origin" in line
+            and self._verified_exit_available(line, risk, qty) is None
+        ):
+            raise OrderPreflightRejected(
+                "Binance Demo exit inventory is unverified",
+                reason="exit_inventory_unverified",
+            )
         if risk is None or integer(risk.get("leverage")) != 1:
             raise OrderPreflightRejected(
                 "Binance Demo symbol leverage must be 1x",

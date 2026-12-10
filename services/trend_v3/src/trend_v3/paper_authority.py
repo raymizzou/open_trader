@@ -253,7 +253,13 @@ def observation_reason(plan, row):
 
 
 def delivery_card(plan, *, historical=False, include_observations=False):
-    has_exits = any(line.get("action") == "exit-long" for line in plan["lines"])
+    from .paper_exit import EXIT_ACTIONS, TRIM_BELOW_MINIMUM
+
+    has_exits = any(line.get("action") in EXIT_ACTIONS for line in plan["lines"])
+    has_equity_exits = any(
+        line.get("action") == "exit-long" and line.get("contract_type") != "PERPETUAL"
+        for line in plan["lines"]
+    )
     title = "模拟盘操作计划" if has_exits or plan.get("held_exits") else "模拟开仓计划"
     rows = [f"{title} {plan['id']} · 日报 {plan['report_version']}"]
     context = plan.get("report_context") if include_observations else None
@@ -264,6 +270,23 @@ def delivery_card(plan, *, historical=False, include_observations=False):
         )
     approvals = {}
     for number, line in enumerate(plan["lines"], 1):
+        if (
+            line.get("contract_type") == "PERPETUAL"
+            and line.get("action") in EXIT_ACTIONS
+        ):
+            side = "平多" if line["action"] == "exit-long" else "平空"
+            operation = (
+                f"止盈1/3（{side}）"
+                if line["exit_kind"] == "trim-third"
+                else f"{side}（全平）"
+            )
+            approvals[line["item"]] = (
+                f"第{number}项 | {line['item']} | {line['code']} | U本位1x永续合约 | "
+                f"{line['signal']} {operation} | 数量 {line['quantity']} | "
+                f"在仓 {line['position_quantity']} | 市价 reduceOnly 7×24 窗口 "
+                f"{line['opens_at']} 至 {line['closes_at']} {line['timezone']}"
+            )
+            continue
         if line.get("action") == "exit-long":
             sellable = "待核" if line["sellable"] is None else f'{line["sellable"]} 股'
             approvals[line["item"]] = (
@@ -317,6 +340,12 @@ def delivery_card(plan, *, historical=False, include_observations=False):
                 if row.get("reason") == "exit_market_calendar_unverified":
                     labels = "、".join(filter(None, (labels, "缺市场日历")))
                 rows.append(f"{code} | 退出待核" + (f" | {labels}" if labels else ""))
+            elif row["state"] == "skipped" and row.get("reason") == TRIM_BELOW_MINIMUM:
+                code = " ".join(row["code"].split())
+                labels = "、".join(row["labels"])
+                rows.append(
+                    f"{code} | 已跳过（碎单保护）" + (f" | {labels}" if labels else "")
+                )
     if not historical and plan["lines"]:
         if context:
             rows.append("回复「确认全部」「只确认第1项」或「确认第1、3项」。")
@@ -337,7 +366,7 @@ def delivery_card(plan, *, historical=False, include_observations=False):
                 "加密永续：7×24 计划窗口内确认后即时复核并提交 U 本位 1x 模拟市价单；"
                 "窗口截止后原确认失效。"
             )
-    if has_exits and not historical:
+    if has_equity_exits and not historical:
         rows.append(
             "平多仅在已核实的正常交易时段提交。盘前确认等开盘，盘中确认即时复核。"
             "错过或条件不符时需要重新确认。"

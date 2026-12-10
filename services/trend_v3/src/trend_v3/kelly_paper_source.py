@@ -30,6 +30,7 @@ from .paper_evidence import (
     target,
     text,
 )
+from .paper_exit import EXIT_ACTIONS
 from .paper_facts import verify_membership
 from .paper_risk import decimal_difference
 from .paper_store import DANGER_AUTHORIZATIONS, EXIT_RECEIPTS, SCHEMA
@@ -245,30 +246,40 @@ def report_execution(db, schemas, report):
     )
 
 
-def held_exit_attempts(db, schemas, root, opening, tokens):
+def held_exit_attempts(db, schemas, root, opening, tokens, *, crypto_history=None):
     """Follow only independently authorized exits pointing back to this opening."""
     from .paper_exit import (
+        EXIT_ACTIONS,
         danger_authorization,
         discipline_for_release,
         matches_frozen_exit,
         retained_exits,
+        verified_crypto_flat_at,
     )
 
     results = {}
     evidence = root / "reports/_evidence"
-    rows = db.execute(
-        """SELECT attempts.*, plans.body FROM attempts
-           JOIN plans ON plans.id=attempts.plan
-           WHERE attempts.state IN ('active', 'filled', 'cancelled')
-             AND order_id IS NOT NULL"""
-    )
+    query = """SELECT attempts.*, plans.body FROM attempts
+               JOIN plans ON plans.id=attempts.plan
+               WHERE attempts.state IN ('active', 'filled', 'cancelled')
+                 AND order_id IS NOT NULL"""
+    if crypto_history is None:
+        rows = db.execute(query)
+    else:
+        placeholders = ",".join("?" for _ in tokens)
+        rows = db.execute(
+            f"{query} AND attempts.token IN ({placeholders})", tuple(tokens)
+        )
     checked = {}
     for row in rows:
         if row["token"] not in tokens:
             continue
         plan = strict_json(row["body"])
         (line,) = [item for item in plan["lines"] if item["item"] == row["item"]]
-        if line.get("action") != "exit-long" or line["origin"]["report"] != opening.ref:
+        if (
+            line.get("action") not in EXIT_ACTIONS
+            or line["origin"]["report"] != opening.ref
+        ):
             continue
         date, revision = plan["date"], plan["report_version"]
         if (date, revision) not in checked:
@@ -334,7 +345,22 @@ def held_exit_attempts(db, schemas, root, opening, tokens):
         ):
             raise ValueError("exit report, rule or authorization does not match")
         flat_at = None
-        if has_position_history(schemas):
+        if (
+            has_position_history(schemas)
+            and line.get("product") == "crypto"
+            and line.get("exit_kind") == "full-close"
+            and attempt["state"] == "filled"
+        ):
+            flat_at = verified_crypto_flat_at(
+                db,
+                line,
+                row["token"],
+                quantity_decimal(attempt["filled"]),
+                earliest=earliest,
+                history=crypto_history.get(line["position_key"], ())
+                if crypto_history is not None else None,
+            )
+        elif has_position_history(schemas) and line.get("product") != "crypto":
             values = []
             for position in db.execute(
                 "SELECT body FROM position_history WHERE identity=?",
@@ -437,6 +463,12 @@ def authorized_attempt(token, snapshot):
     (attempt,) = matching
     plan = snapshot.plans[attempt["plan"]]
     (line,) = [row for row in plan["lines"] if row["item"] == attempt["item"]]
+    if (
+        line.get("product") == "crypto" and line.get("action") in EXIT_ACTIONS
+        and line.get("report_version") is not None
+        and line["report_version"] != plan["report_version"]
+    ):
+        raise ValueError("crypto exit report revision is unverified")
     economic_key = PaperEntry.economic_key(line)
     number = attempt["number"]
     if (
