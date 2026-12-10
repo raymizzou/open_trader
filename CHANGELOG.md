@@ -4,6 +4,14 @@
 
 # Changelog
 
+## 2026-12-10 — Trend V3 交互技能随 Mini 发布同步
+
+- 视觉与日报技能从同版 `wechat-remote-recovery` 查找
+  `open_trend_pro.swift` 重开小程序，登录恢复继续依实际母榜和页面时间核实。
+- `release.py` 将 `~/.codex/skills` 和 `~/.gemini/config/skills` 的
+  受管技能链接到当前发布，备份并可回滚旧目录及链接，核验漂移并在清理时保留
+  链接引用的快照。定时日报继续使用启动时绑定的快照。
+
 ## 2026-12-10 — Trend V3 恢复 v3.3 纪律版本，展开历史手工回合
 
 - `纪律.md` 恢复 v3.3 版本标记，保留多级下钻和反向 ETF 代理观察细则。

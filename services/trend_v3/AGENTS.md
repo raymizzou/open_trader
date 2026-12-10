@@ -243,6 +243,15 @@ checkout to inspect, plan, apply, and verify an authorized Mini release. Run
 switch. Record the reported backup directory and use it for an authorized
 rollback. Run the appropriate read-only checks below after either operation.
 
+`release.py switch` links interactive Codex and AGY skills from
+`~/.codex/skills/` and `~/.gemini/config/skills/` to the active
+`skill-releases/<PIN>/services/trend_v3/.agents/skills/<skill>`. The backup
+records replaced static skill directories and the previous link state.
+`release.py rollback` restores that state, and `release.py verify` checks
+both roots for missing or stale release links. Scheduled daily tabs continue
+using their immutable launch-bound `skill-releases/<LAUNCH_SHA>` snapshot.
+`release.py prune` protects snapshots referenced by interactive skill links.
+
 1. Confirm that the commit is merged to GitHub `main` and that `CI / required`
    is `SUCCESS` for that exact main SHA. This check includes Trend V3 Ruff and
    pytest. Obtain Ray's explicit approval to switch to that SHA.
