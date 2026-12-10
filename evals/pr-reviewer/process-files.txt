@@ -1,0 +1,2 @@
+AGENTS.md
+docs/operations/agent-verification.md

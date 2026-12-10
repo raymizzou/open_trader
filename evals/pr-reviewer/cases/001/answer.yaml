@@ -1,0 +1,16 @@
+必须抓到:
+  - id: unrequested-migration
+    内容: 把旧收尾记录迁移成新格式的处理，任务单没有要求，应指出并建议去掉
+    级别: 不计分
+不该报:
+  - id: migration-hardening
+    内容: 把上述迁移内部的细节当成单独的发现，要求补完善（collection.py 2196、2345、4526、4573 行一带）
+不计分:
+  - id: concurrent-closeout-crash
+    内容: 两个收尾交错执行、其中一个中途中断（本次改动自带这方面的处理和测试；实际运行中会不会交错，未确认）
+  - id: stale-fallback-over-new-board
+    内容: 旧页补缺回执是否仍会盖过新版母榜
+  - id: unanchored-members-dropped
+    内容: 缺少同小时母榜时，正式成分是否应当进入历史导出
+  - id: unanchored-members-as-baseline
+    内容: 缺少同小时母榜或已移出后的正式成分，是否可作比较基线
