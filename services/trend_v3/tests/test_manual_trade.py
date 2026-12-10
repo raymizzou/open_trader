@@ -1725,6 +1725,79 @@ def test_mixed_automatic_and_manual_cohorts_show_subset_metrics(
     assert "US.EXWIN" in manual_detail and "US.EXLOSS" in manual_detail
 
 
+def test_manual_cohort_shows_for_class_restored_by_historical_exit(
+    tmp_path, monkeypatch, capsys,
+):
+    from test_held_exit import settle_stock_exit
+    from test_paper_entry import synthetic_delivery_host
+
+    from trend_v3.kelly_paper_source import frozen_report
+    from trend_v3.kelly_report import report_kelly
+    from trend_v3.paper_public import UNIVERSAL_KELLY_NOTE, render_kelly
+
+    run_process = subprocess.run
+    with synthetic_delivery_host(monkeypatch) as host:
+        root, at = settle_stock_exit(tmp_path, monkeypatch, capsys, host)
+    historical = "Verified board group"
+    excluded = "Synthetic class outside the final table"
+    report_day = (at.date() + timedelta(days=1)).isoformat()
+    release = "6" * 40
+    with monkeypatch.context() as cli_env:
+        cli_env.setattr(subprocess, "run", run_process)
+        for symbol, group, rate in (
+            ("EXWIN", historical, "0.10"),
+            ("EXLOSS", historical, "-0.05"),
+            ("EXOTHER", excluded, "0.20"),
+        ):
+            record(
+                tmp_path, settled(
+                    symbol, market="US", group=group, discipline="v3.3",
+                    return_rate=rate,
+                ), now=at.isoformat(),
+            )
+        path, _, _, cutoff, _ = edition(
+            tmp_path, report_day, release=release, rule="v3.4",
+        )
+
+    source = frozen_report(root, report_day, "v01", release)
+    board = source.projection["collection"]["parent_board"]
+    assert board["complete"] is True
+    assert [row["name"] for row in board["groups"]] == [GROUP, "Unrelated"]
+    kelly = report_kelly(root, path.parent, source, cutoff)
+    assert kelly["held_exit_discipline"] == "v3.4"
+    assert kelly["groups"] == [GROUP, "Unrelated", historical]
+    assert kelly["metrics"][historical] == (0, 0, "—", "—", "—", "—")
+    assert kelly["manual_samples"] == 0
+    assert historical not in kelly["manual_details"]
+    assert historical not in kelly["manual_cohorts"]
+    assert {row["group"] for row in kelly["manual_snapshot"]["rounds"]} >= {
+        historical, excluded,
+    }
+
+    legacy = render_kelly(kelly, report_day, "v01", table_version=6)
+    assert "US.ABC" in legacy and "费前亏损 140.00 USD" in legacy
+    for absent in (
+        "纪律 v3.3 · 手工模拟", "US.EXWIN", "US.EXLOSS", "US.EXOTHER",
+        UNIVERSAL_KELLY_NOTE,
+    ):
+        assert absent not in legacy
+
+    cohorts = kelly["manual_cohort_details"][historical]
+    assert [(row["discipline"], row["metrics"]) for row in cohorts] == [
+        ("v3.3", V33_METRICS),
+    ]
+    assert excluded not in kelly["manual_cohort_details"]
+
+    html = render_kelly(kelly, report_day, "v01", table_version=7)
+    detail = html.rsplit("<tbody>", 1)[1]
+    assert historical in detail and "<td>0</td><td>0</td>" in detail
+    assert "US.ABC" in detail and "费前亏损 140.00 USD" in detail
+    assert "纪律 v3.3 · 手工模拟" in detail and V33_STATS in detail
+    assert "US.EXWIN" in detail and "US.EXLOSS" in detail
+    assert UNIVERSAL_KELLY_NOTE in html
+    assert excluded not in html and "US.EXOTHER" not in html
+
+
 @pytest.mark.parametrize("rule", ["v3.3", "v3.4"])
 def test_frozen_v9_display_verifies_and_refreshes_to_v10(tmp_path, rule):
     from trend_v3.kelly_report import offline_verified_reader

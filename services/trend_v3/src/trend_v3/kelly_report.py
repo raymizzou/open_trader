@@ -1802,7 +1802,6 @@ def report_kelly(
     samples, trades, metrics, cohorts = None, [], {}, {}
     aggregate_samples = {}
     manual_groups, manual_cohorts, manual_count = {}, defaultdict(dict), 0
-    manual_cohort_details = defaultdict(list)
     path = root / "kelly-paper/paper-kelly.sqlite"
     with ExitStack() as stack:
         ledger = None
@@ -1862,14 +1861,7 @@ def report_kelly(
             if version == rule
         }
         for (group, version), rows in sorted(reported_cohorts.items()):
-            metrics_tuple = _group_metrics((), rows)
-            manual_cohorts[group][version] = metrics_tuple
-            manual_cohort_details[group].append({
-                "discipline": version,
-                "metrics": metrics_tuple,
-                "sample_ids": ["manual:" + row["round_id"] for row in rows],
-                "trades": rows,
-            })
+            manual_cohorts[group][version] = _group_metrics((), rows)
         manual_count = sum(map(len, manual_groups.values()))
 
         if ledger_ok:
@@ -1941,6 +1933,17 @@ def report_kelly(
                 groups = [*groups, *historical_groups]
             except _UNVERIFIED:
                 pass
+
+    manual_cohort_details = defaultdict(list)
+    if manual is not None:
+        final_cohorts = _manual_groups(manual, set(groups))
+        for (group, version), rows in sorted(final_cohorts.items()):
+            manual_cohort_details[group].append({
+                "discipline": version,
+                "metrics": _group_metrics((), rows),
+                "sample_ids": ["manual:" + row["round_id"] for row in rows],
+                "trades": rows,
+            })
     return {
         "date": report_day,
         "revision": report.info["revision"],
