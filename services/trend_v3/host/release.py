@@ -9,6 +9,7 @@ import json
 import os
 import plistlib
 import re
+import secrets
 import shlex
 import shutil
 import sqlite3
@@ -32,6 +33,9 @@ PRIVATE_REF = rf"private-entry-releases/({SHA})\b"
 PRIVATE_SOP = rf"(?:{PRIVATE_REF}|分组阅读器版本为\s*\x60?{SHA}\b)"
 CONFIG = Path(".config/trend-animals")
 SERVICE = Path("services/trend_v3")
+SKILLS = Path(".agents/skills")
+SKILL_ROOTS = {"codex": Path(".codex/skills"), "agy": Path(".gemini/config/skills")}
+SKILL_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 AGENTS = Path("Library/LaunchAgents")
 DAILY = "com.ray.trend507-daily"
 DAILY_PLIST = f"{DAILY}.plist"
@@ -288,6 +292,142 @@ def host_paths(home):
     return paths
 
 
+def path_stat(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def snapshot_skills(service):
+    if service.is_symlink() or service.parent.is_symlink() or not service.is_dir():
+        raise ReleaseError(f"missing or unsafe snapshot service directory: {service}")
+    directory = service / SKILLS
+    if directory.parent.is_symlink():
+        raise ReleaseError(f"invalid snapshot skills parent: {directory.parent}")
+    info = path_stat(directory)
+    if info is None:
+        return {}
+    if not stat.S_ISDIR(info.st_mode):
+        raise ReleaseError(f"invalid snapshot skills directory: {directory}")
+    result = {}
+    for entry in sorted(directory.iterdir()):
+        if not SKILL_NAME.fullmatch(entry.name) or not stat.S_ISDIR(
+            entry.lstat().st_mode
+        ):
+            raise ReleaseError(f"invalid snapshot skill: {entry}")
+        document = path_stat(entry / "SKILL.md")
+        if document is None or not stat.S_ISREG(document.st_mode):
+            raise ReleaseError(f"expected a regular SKILL.md in {entry}")
+        result[entry.name] = entry
+    return result
+
+
+def git_tree_entries(repo, tree, *pathspec):
+    entries = {}
+    for entry in git(repo, "ls-tree", "-z", tree, "--", *pathspec).split("\0"):
+        if entry:
+            metadata, name = entry.split("\t", 1)
+            mode, kind, _ = metadata.split()
+            entries[name] = (mode, kind)
+    return entries
+
+
+def repo_skills(repo, sha, service):
+    skills_path = SERVICE / SKILLS
+    for parent in reversed(skills_path.parents):
+        if parent == Path("."):
+            continue
+        prefix = str(parent)
+        entry = git_tree_entries(repo, sha, prefix).get(prefix)
+        if entry is None:
+            return {}
+        if entry != ("040000", "tree"):
+            raise ReleaseError(f"invalid snapshot skills parent: {prefix}")
+    directory = str(skills_path)
+    entry = git_tree_entries(repo, sha, directory).get(directory)
+    if entry is None:
+        return {}
+    if entry != ("040000", "tree"):
+        raise ReleaseError(f"invalid snapshot skills directory: {directory}")
+    result = {}
+    tree = f"{sha}:{directory}"
+    for name, entry in sorted(git_tree_entries(repo, tree).items()):
+        if entry != ("040000", "tree") or not SKILL_NAME.fullmatch(name):
+            raise ReleaseError(f"invalid snapshot skill: {name}")
+        document = git_tree_entries(repo, f"{tree}/{name}", "SKILL.md").get(
+            "SKILL.md"
+        )
+        if document not in {("100644", "blob"), ("100755", "blob")}:
+            raise ReleaseError(f"expected a regular SKILL.md in {name}")
+        result[name] = service / SKILLS / name
+    return result
+
+
+def validate_skill_root(root, home):
+    parent = home
+    for name in root.relative_to(home).parts:
+        parent /= name
+        info = path_stat(parent)
+        if info is None:
+            return
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) & 0o022):
+            raise ReleaseError(f"unsafe interactive skill root component: {parent}")
+
+
+def check_exact_skill_entry(root, name):
+    if path_stat(root / name) is not None and not any(
+        entry.name == name for entry in root.iterdir()
+    ):
+        raise ReleaseError(f"case-only skill name collision in {root} for {name}")
+
+
+def release_skill_target(raw, releases_dir):
+    target = Path(raw)
+    if not target.is_absolute() or str(target) != raw:
+        return None
+    if not target.is_relative_to(releases_dir):
+        return None
+    parts = target.relative_to(releases_dir).parts
+    if (len(parts) == 6 and re.fullmatch(SHA, parts[0])
+            and parts[1:-1] == (*SERVICE.parts, *SKILLS.parts)
+            and SKILL_NAME.fullmatch(parts[-1])):
+        return parts[0], parts[-1]
+    return None
+
+
+def release_skill_ref(link_path, releases_dir):
+    if link_path.is_symlink():
+        return release_skill_target(os.readlink(link_path), releases_dir)
+    return None
+
+
+def verify_skills(home, sha):
+    releases = home / CONFIG / "skill-releases"
+    snapshot = releases / sha
+    if snapshot.is_symlink() or not snapshot.is_dir():
+        raise ReleaseError(f"missing or unsafe skill snapshot: {snapshot}")
+    skills = snapshot_skills(snapshot / SERVICE)
+    roots = {key: home / root for key, root in SKILL_ROOTS.items()}
+    for root in roots.values():
+        validate_skill_root(root, home)
+        for name, expected in skills.items():
+            check_exact_skill_entry(root, name)
+            link = root / name
+            if (not link.is_symlink() or os.readlink(link) != str(expected)
+                    or not (link / "SKILL.md").is_file()):
+                raise ReleaseError(f"interactive skill link does not match: {link}")
+        if root.exists():
+            for entry in root.iterdir():
+                ref = release_skill_ref(entry, releases)
+                if ref is not None and (ref != (sha, entry.name)
+                                        or entry.name not in skills):
+                    raise ReleaseError(f"stale interactive skill link: {entry}")
+    return {"skills_ok": True, "managed_skills": sorted(skills),
+            "skill_roots": {key: str(root) for key, root in roots.items()}}
+
+
 def status(home):
     config = home / CONFIG
     pin, root, space = installed_pin(config)
@@ -296,12 +436,16 @@ def status(home):
         sop = {"sop_ok": True}
     except (OSError, ValueError) as exc:
         sop = {"sop_ok": False, "sop_error": str(exc)}
+    try:
+        skills = verify_skills(home, pin)
+    except (OSError, ValueError) as exc:
+        skills = {"skills_ok": False, "skills_error": str(exc)}
     paths = host_paths(home)
     launchd = {"available": bool(shutil.which("launchctl"))}
     if launchd["available"]:
         result = command("launchctl", "print", job_target(), check=False)
         launchd.update(loaded=result.returncode == 0)
-    return {"pin": pin, "service_root": str(root), "space_id": space, **sop,
+    return {"pin": pin, "service_root": str(root), "space_id": space, **sop, **skills,
             "snapshot": inspect_snapshot(config / "skill-releases" / pin),
             "host_files": {name: file_info(path) for name, path in paths.items()},
             "launchd": launchd, "blockers": inflight(config)}
@@ -392,7 +536,7 @@ def runtime_inputs(home, sop, files=None):
     return interpreters
 
 
-def verify(home, sha=None, prior=None, check_launchd=False):
+def verify(home, sha=None, prior=None, check_launchd=False, check_skills=True):
     config = home / CONFIG
     pin, root, space = installed_pin(config)
     sha = pin if sha is None else require_sha(sha)
@@ -412,6 +556,10 @@ def verify(home, sha=None, prior=None, check_launchd=False):
             )}
     if check_launchd:
         report["launchd"] = verify_launchd(home, strict=True)
+    if check_skills:
+        report.update(verify_skills(home, sha))
+    else:
+        report.update(skills_ok=None, skills_checked=False)
     return report
 
 
@@ -442,7 +590,143 @@ def new_directory(parent, name):
             number += 1
 
 
-def backup_release(home, files, prior, sha):
+def skill_kind(path):
+    info = path_stat(path)
+    if info is None:
+        return "absent"
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink"
+    if stat.S_ISDIR(info.st_mode):
+        return "directory"
+    raise ReleaseError(f"unsafe interactive skill entry: {path}")
+
+
+def read_skill_file(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        mode = os.fstat(stream.fileno()).st_mode
+        if not stat.S_ISREG(mode):
+            raise ReleaseError(f"unsafe static skill file: {path}")
+        return stream.read(), f"{stat.S_IMODE(mode):04o}"
+
+
+def inspect_skill_directory(directory):
+    mode = directory.lstat().st_mode
+    if not stat.S_ISDIR(mode):
+        raise ReleaseError(f"expected a real skill directory: {directory}")
+    dirs, files = {}, {}
+
+    def inspect(parent):
+        for path in sorted(parent.iterdir()):
+            name = str(path.relative_to(directory))
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                dirs[name] = f"{stat.S_IMODE(mode):04o}"
+                inspect(path)
+            elif stat.S_ISREG(mode):
+                data, permissions = read_skill_file(path)
+                files[name] = {
+                    "mode": permissions, "size": len(data), "sha256": sha256(data),
+                }
+            else:
+                raise ReleaseError(f"unsafe static skill entry: {path}")
+
+    inspect(directory)
+    return {"mode": f"{stat.S_IMODE(mode):04o}", "dirs": dirs, "files": files}
+
+
+def plan_skill_links(home, skills, releases):
+    plan = {}
+    for key, relative in SKILL_ROOTS.items():
+        root = home / relative
+        validate_skill_root(root, home)
+        entries = plan[key] = {}
+        for name, expected in skills.items():
+            check_exact_skill_entry(root, name)
+            dst = root / name
+            kind = skill_kind(dst)
+            if kind == "directory":
+                inspect_skill_directory(dst)
+            action = {
+                "absent": "create", "symlink": "update",
+                "directory": "replace_directory",
+            }[kind]
+            if kind == "symlink" and os.readlink(dst) == str(expected):
+                action = "unchanged"
+            entries[name] = {"action": action, "target": str(expected)}
+        if root.exists():
+            for entry in sorted(root.iterdir()):
+                ref = release_skill_ref(entry, releases)
+                if entry.name not in skills and ref is not None:
+                    if ref[1] != entry.name:
+                        raise ReleaseError(f"invalid release skill link name: {entry}")
+                    entries[entry.name] = {"action": "remove"}
+    return plan
+
+
+def verify_skill_directory(directory, spec, *, check_modes):
+    actual = inspect_skill_directory(directory)
+    if actual["dirs"].keys() != spec["dirs"].keys():
+        raise ReleaseError(f"skill directory layout mismatch: {directory}")
+    if actual["files"].keys() != spec["files"].keys():
+        raise ReleaseError(f"skill directory file list mismatch: {directory}")
+    for name, info in actual["files"].items():
+        expected = spec["files"][name]
+        if any(info[key] != expected[key] for key in ("sha256", "size")):
+            raise ReleaseError(
+                f"skill file SHA-256 or size mismatch: {directory / name}"
+            )
+    if check_modes and any(actual[key] != spec[key] for key in actual):
+        raise ReleaseError(f"skill directory modes do not match: {directory}")
+
+
+def copy_skill_directory(source, dst, spec, *, restore_modes=False):
+    dst.mkdir(parents=True, mode=0o700)
+    for name in sorted(spec["dirs"]):
+        (dst / name).mkdir(mode=0o700)
+    for name, info in spec["files"].items():
+        data, _ = read_skill_file(source / name)
+        path = dst / name
+        atomic_write(path, data)
+        if restore_modes:
+            path.chmod(int(info["mode"], 8))
+    if restore_modes:
+        for name, mode in sorted(spec["dirs"].items(), reverse=True):
+            (dst / name).chmod(int(mode, 8))
+        dst.chmod(int(spec["mode"], 8))
+    verify_skill_directory(dst, spec, check_modes=restore_modes)
+
+
+def backup_skills(home, backup, skill_plan):
+    saved = {}
+    releases = home / CONFIG / "skill-releases"
+    for key, entries in skill_plan.items():
+        root = home / SKILL_ROOTS[key]
+        validate_skill_root(root, home)
+        saved[key] = {}
+        for name, entry in entries.items():
+            check_exact_skill_entry(root, name)
+            dst = root / name
+            kind = skill_kind(dst)
+            spec = {"kind": kind}
+            if kind == "symlink":
+                spec["target"] = os.readlink(dst)
+            elif kind == "directory":
+                if entry["action"] != "replace_directory":
+                    raise ReleaseError(f"skill changed during planning: {dst}")
+                relative = f"managed-skills/{key}/{name}"
+                spec.update(backup=relative, **inspect_skill_directory(dst))
+                copy_skill_directory(dst, backup / relative, spec)
+            if entry["action"] == "remove":
+                ref = (release_skill_target(spec["target"], releases)
+                       if kind == "symlink" else None)
+                if ref is None or ref[1] != name:
+                    raise ReleaseError(f"stale skill link changed before backup: {dst}")
+            saved[key][name] = spec
+    return saved
+
+
+def backup_release(home, files, prior, sha, skill_plan):
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
     backup = new_directory(home / CONFIG / "release-backups", f"pre-{sha[:12]}-{stamp}")
     changed, unchanged = {}, {}
@@ -457,10 +741,195 @@ def backup_release(home, files, prior, sha):
             atomic_write(backup / name, path.read_bytes(), permissions)
             if file_info(backup / name)["sha256"] != info["sha256"]:
                 raise ReleaseError(f"backup SHA-256 mismatch for {name}")
+    prior_skills_synced = False
+    if (home / CONFIG / "skill-releases" / prior).is_dir():
+        try:
+            verify_skills(home, prior)
+        except (OSError, ValueError):
+            pass
+        else:
+            prior_skills_synced = True
     manifest = {"prior_pin": prior, "target_pin": sha, "prior_changed_files": changed,
-                "unchanged_baseline": unchanged, "launchd_reloaded": False}
+                "unchanged_baseline": unchanged, "launchd_reloaded": False,
+                "prior_skills_synced": prior_skills_synced,
+                "prior_managed_skills": backup_skills(home, backup, skill_plan)}
     atomic_write(backup / "backup-manifest.json", json.dumps(manifest).encode())
     return backup, manifest
+
+
+def replace_skill_link(dst, target, *, directory_spec=None):
+    suffix = f"{dst.name}-{os.getpid()}-{secrets.token_hex(4)}"
+    replaced = dst.with_name(f".release-replaced-{suffix}")
+    moved = False
+    with tempfile.TemporaryDirectory(prefix=".release-stage-", dir=dst.parent) as stage:
+        pending = Path(stage) / "link"
+        pending.symlink_to(target)
+        try:
+            if directory_spec is not None:
+                os.rename(dst, replaced)
+                moved = True
+            os.replace(pending, dst)
+            if os.readlink(dst) != target:
+                raise ReleaseError(f"skill link readback mismatch: {dst}")
+        except (OSError, ValueError):
+            if moved:
+                if dst.is_symlink():
+                    dst.unlink()
+                os.rename(replaced, dst)
+            raise
+    if moved:
+        try:
+            verify_skill_directory(replaced, directory_spec, check_modes=True)
+        except (OSError, ValueError) as exc:
+            raise ReleaseError(
+                f"displaced static skill changed after backup; preserved at {replaced}"
+            ) from exc
+        directory_modes = {"": directory_spec["mode"], **directory_spec["dirs"]}
+        for name, mode in sorted(directory_modes.items()):
+            path = replaced / name
+            if not os.access(path, os.W_OK | os.X_OK):
+                path.chmod(int(mode, 8) | 0o700)
+        shutil.rmtree(replaced)
+
+
+def apply_skill_links(home, plan, saved, releases):
+    for key, entries in plan.items():
+        root = home / SKILL_ROOTS[key]
+        validate_skill_root(root, home)
+        if any("target" in entry for entry in entries.values()):
+            root.mkdir(mode=0o755, parents=True, exist_ok=True)
+            validate_skill_root(root, home)
+        for name, entry in entries.items():
+            check_exact_skill_entry(root, name)
+            dst = root / name
+            spec = saved[key][name]
+            kind = skill_kind(dst)
+            if kind != spec["kind"] or (
+                kind == "symlink" and os.readlink(dst) != spec["target"]
+            ):
+                raise ReleaseError(f"skill changed after backup: {dst}")
+            if entry["action"] == "remove":
+                if release_skill_ref(dst, releases) is None:
+                    raise ReleaseError(f"expected a stale release link at {dst}")
+                dst.unlink()
+            elif entry["action"] != "unchanged":
+                directory_spec = spec if kind == "directory" else None
+                if directory_spec is not None:
+                    verify_skill_directory(dst, spec, check_modes=True)
+                replace_skill_link(dst, entry["target"], directory_spec=directory_spec)
+
+
+def skill_restore_kind(dst, spec):
+    check_exact_skill_entry(dst.parent, dst.name)
+    kind = skill_kind(dst)
+    if kind == "directory" and spec["kind"] == "directory":
+        verify_skill_directory(dst, spec, check_modes=True)
+    elif kind not in {"absent", "symlink"}:
+        raise ReleaseError(f"unsafe skill rollback destination: {dst}")
+    return kind
+
+
+def skill_restore_plan(
+    home, backup, saved, target_skills, prior_skills, prior_skills_synced,
+):
+    restore, remove = {}, {}
+    if not isinstance(saved, dict) or saved.keys() != SKILL_ROOTS.keys():
+        raise ReleaseError("prior_managed_skills must cover both skill roots")
+    releases = home / CONFIG / "skill-releases"
+    required = target_skills.keys() | prior_skills.keys()
+    for key, entries in saved.items():
+        if not isinstance(entries, dict):
+            raise ReleaseError(f"invalid backup skill root: {key}")
+        if missing := required - entries.keys():
+            raise ReleaseError(f"backup skill root {key} is missing {sorted(missing)}")
+        root = home / SKILL_ROOTS[key]
+        validate_skill_root(root, home)
+        if prior_skills_synced and root.exists():
+            for entry in root.iterdir():
+                if entry.name not in entries and release_skill_ref(entry, releases):
+                    raise ReleaseError(f"unmanaged release skill link: {entry}")
+        for name, spec in entries.items():
+            if not SKILL_NAME.fullmatch(name):
+                raise ReleaseError(f"invalid backup skill name: {name}")
+            if not isinstance(spec, dict):
+                raise ReleaseError(f"invalid backup entry for skill {key}/{name}")
+            dst = root / name
+            kind = spec["kind"]
+            if name in prior_skills and (
+                kind != "symlink" or spec.get("target") != str(prior_skills[name])
+            ):
+                raise ReleaseError(f"backup skill does not match prior: {key}/{name}")
+            source = None
+            ref = None
+            if kind == "directory":
+                relative = Path("managed-skills") / key / name
+                source = backup / relative
+                if (spec["backup"] != str(relative)
+                        or any(skill_kind(path) != "directory" for path in
+                               (source.parent.parent, source.parent, source))):
+                    raise ReleaseError(f"invalid backup path for skill {key}/{name}")
+                verify_skill_directory(source, spec, check_modes=False)
+                modes = [spec["mode"], *spec["dirs"].values(),
+                         *(info["mode"] for info in spec["files"].values())]
+                if any(not re.fullmatch(r"[0-7]{4}", mode) for mode in modes):
+                    raise ReleaseError(f"invalid backup mode for skill {key}/{name}")
+            elif kind == "symlink":
+                raw = spec["target"]
+                if not isinstance(raw, str) or not raw or "\0" in raw:
+                    raise ReleaseError(f"invalid backup link for skill {key}/{name}")
+                os.fsencode(raw)
+                ref = release_skill_target(raw, releases)
+            elif kind != "absent":
+                raise ReleaseError(f"invalid backup entry for skill {key}/{name}")
+            if prior_skills_synced:
+                if name not in prior_skills and (
+                    name not in target_skills or ref is not None
+                ):
+                    raise ReleaseError(f"unexpected backup skill {key}/{name}")
+            elif name not in target_skills and (ref is None or ref[1] != name):
+                raise ReleaseError(f"unexpected backup skill {key}/{name}")
+            skill_restore_kind(dst, spec)
+            if kind == "absent":
+                remove[f"{key}/{name}"] = dst
+            else:
+                restore[f"{key}/{name}"] = (dst, spec, source)
+    return restore, remove
+
+
+def restore_skill_entries(home, restore, remove):
+    for dst in remove.values():
+        validate_skill_root(dst.parent, home)
+        check_exact_skill_entry(dst.parent, dst.name)
+        if skill_kind(dst) == "symlink":
+            dst.unlink()
+        if skill_kind(dst) != "absent":
+            raise ReleaseError(f"skill should be absent after rollback: {dst}")
+    for dst, spec, source in restore.values():
+        validate_skill_root(dst.parent, home)
+        dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        validate_skill_root(dst.parent, home)
+        kind = skill_restore_kind(dst, spec)
+        if kind == "directory":
+            continue
+        if source is None:
+            replace_skill_link(dst, spec["target"])
+            continue
+        with tempfile.TemporaryDirectory(
+            prefix=".release-restore-", dir=dst.parent,
+        ) as stage:
+            candidate = Path(stage) / "skill"
+            copy_skill_directory(source, candidate, spec, restore_modes=True)
+            target = None
+            if kind == "symlink":
+                target = os.readlink(dst)
+                dst.unlink()
+            try:
+                os.rename(candidate, dst)
+            except OSError:
+                if target is not None:
+                    replace_skill_link(dst, target)
+                raise
+        verify_skill_directory(dst, spec, check_modes=True)
 
 
 
@@ -582,7 +1051,8 @@ def switch(home, repo, args):
     sha = require_sha(args.sha)
     if args.reload_launchd and not args.with_schedule:
         require_hourly_schedule(plistlib.loads(daily_plist(home).read_bytes()))
-    snapshot = config / "skill-releases" / sha
+    releases = config / "skill-releases"
+    snapshot = releases / sha
     service = snapshot / SERVICE
     prior, _, space = installed_pin(config)
     current_sop = (config / SOP).read_text()
@@ -609,8 +1079,16 @@ def switch(home, repo, args):
             raise ReleaseError("target SHA does not name a commit")
         checkout = ["git", "-C", str(repo), "worktree", "add", "--detach",
                     str(snapshot), sha]
+        skills = repo_skills(repo, sha, service)
+    else:
+        require_snapshot(snapshot, sha)
+        skills = snapshot_skills(service)
+    skill_plan = plan_skill_links(home, skills, releases)
     if checkout and args.apply:
         command(*checkout)
+        require_snapshot(snapshot, sha)
+        if snapshot_skills(service) != skills:
+            raise ReleaseError("checked-out skills do not match the release plan")
     prepare = args.sync_host or args.with_lifecycle or args.with_schedule
     planned_files = set(files)
     if prepare:
@@ -619,8 +1097,7 @@ def switch(home, repo, args):
         planned_files.add("daily_lifecycle.py")
     if args.with_schedule:
         planned_files.add(daily_plist(home).name)
-    if snapshot.exists():
-        require_snapshot(snapshot, sha)
+    if checkout is None or args.apply:
         if prepare and args.apply:
             parent = config / "release-staging"
             parent.mkdir(mode=0o700, exist_ok=True)
@@ -640,10 +1117,10 @@ def switch(home, repo, args):
         )}
     plan = {"dry_run": not args.apply, "target_pin": sha, "prior_pin": prior,
             "checkout": checkout, "runtime": runtime, "files": sorted(planned_files),
-            "reload_launchd": args.reload_launchd}
+            "reload_launchd": args.reload_launchd, "skills": skill_plan}
     if not args.apply:
         return plan
-    backup, manifest = backup_release(home, files, prior, sha)
+    backup, manifest = backup_release(home, files, prior, sha, skill_plan)
     paths = host_paths(home)
     try:
         if args.reload_launchd:
@@ -651,9 +1128,11 @@ def switch(home, repo, args):
             manifest["launchd_reloaded"] = True
             atomic_write(backup / "backup-manifest.json", json.dumps(manifest).encode())
             bootout()
-        for name in (*sorted(files.keys() - {PIN_FILE}), PIN_FILE):
+        for name in sorted(files.keys() - {PIN_FILE}):
             mode = 0o700 if name == "run-daily.py" else 0o600
             atomic_write(paths[name], files[name], mode)
+        apply_skill_links(home, skill_plan, manifest["prior_managed_skills"], releases)
+        atomic_write(paths[PIN_FILE], files[PIN_FILE])
         if args.reload_launchd:
             bootstrap(home)
         plan["verification"] = verify(home, sha, prior, args.reload_launchd)
@@ -672,7 +1151,7 @@ def latest_backup(home):
     return max(candidates, key=lambda path: (path.stat().st_mtime_ns, path.name))
 
 
-def rollback(home, args):
+def rollback(home, repo, args):
     paths = host_paths(home)
     backup = args.backup.resolve() if args.backup else latest_backup(home)
     manifest = read_object(backup / "backup-manifest.json")
@@ -705,11 +1184,34 @@ def rollback(home, args):
             restore[name] = (data, mode)
         else:
             raise ReleaseError(f"invalid backup entry for {name}")
-    reload_job = (args.reload_launchd or DAILY_PLIST in changed
-                  or bool(manifest.get("launchd_reloaded")))
-    snapshot = home / CONFIG / "skill-releases" / prior
+    releases = home / CONFIG / "skill-releases"
+    snapshot = releases / prior
     require_snapshot(snapshot, prior)
     service = snapshot / SERVICE
+    restore_skills, remove_skills, prior_skills_synced = {}, {}, False
+    if "prior_managed_skills" in manifest or "prior_skills_synced" in manifest:
+        prior_skills_synced = manifest.get("prior_skills_synced")
+        if "prior_managed_skills" not in manifest or not isinstance(
+            prior_skills_synced, bool
+        ):
+            raise ReleaseError("incomplete or invalid backup skill metadata")
+        prior_skills = snapshot_skills(service) if prior_skills_synced else {}
+        for candidate in (snapshot, repo):
+            try:
+                commit = git(candidate, "rev-parse", "--verify", f"{target}^{{commit}}")
+            except ReleaseError:
+                continue
+            if commit == target:
+                break
+        else:
+            raise ReleaseError(f"outgoing release commit is unavailable: {target}")
+        target_skills = repo_skills(candidate, target, releases / target / SERVICE)
+        restore_skills, remove_skills = skill_restore_plan(
+            home, backup, manifest["prior_managed_skills"],
+            target_skills, prior_skills, prior_skills_synced,
+        )
+    reload_job = (args.reload_launchd or DAILY_PLIST in changed
+                  or bool(manifest.get("launchd_reloaded")))
     if not {PIN_FILE, SOP} <= restore.keys():
         raise ReleaseError("backup is missing the original pin or SOP")
     files = {name: data for name, (data, _) in restore.items()}
@@ -719,6 +1221,8 @@ def rollback(home, args):
                   runtime_inputs(home, sop, files))
     plan = {"dry_run": not args.apply, "backup_dir": str(backup), "prior_pin": prior,
             "restore": sorted(restore), "remove": sorted(remove),
+            "restore_skills": sorted(restore_skills),
+            "remove_skills": sorted(remove_skills),
             "reload_launchd": reload_job}
     if not args.apply:
         return plan
@@ -727,14 +1231,16 @@ def rollback(home, args):
             bootout()
         for name in remove:
             paths[name].unlink(missing_ok=True)
-        for name in (*sorted(restore.keys() - {PIN_FILE}), PIN_FILE):
+        for name in sorted(restore.keys() - {PIN_FILE}):
             atomic_write(paths[name], *restore[name])
+        restore_skill_entries(home, restore_skills, remove_skills)
+        atomic_write(paths[PIN_FILE], *restore[PIN_FILE])
         if reload_job:
             bootstrap(home)
         for name, info in changed.items():
             if file_info(paths[name]) != info:
                 raise ReleaseError(f"restored file does not match its manifest: {name}")
-        verification = verify(home, prior)
+        verification = verify(home, prior, check_skills=prior_skills_synced)
         if reload_job:
             verification["launchd"] = verify_launchd(home, strict=False)
         return plan | {"verification": verification}
@@ -891,7 +1397,8 @@ def paper_report_refs(db, tables):
                     )
                 ], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
                 flat = unresolved.get(identity, {}).get("flat_attempts", {})
-                if identity in unresolved and filled_qty > Decimal(str(flat.get(token, 0))):
+                if (identity in unresolved
+                        and filled_qty > Decimal(str(flat.get(token, 0)))):
                     resolved.add(identity)
                     yield day, plan["report_version"], "open paper position"
     if "danger_authorizations" in tables and db.execute(
@@ -976,6 +1483,18 @@ def prune(home, repo, keep):
     data = home / ".local/share/trend-animals"
     evidence = data / "reports/_evidence"
     unknown = []
+    for key, relative in SKILL_ROOTS.items():
+        root = home / relative
+        try:
+            validate_skill_root(root, home)
+            if root.exists():
+                for entry in root.iterdir():
+                    if ref := release_skill_ref(entry, releases):
+                        protected[ref[0]].add(
+                            f"managed skill symlink ({key}/{entry.name})"
+                        )
+        except (OSError, ValueError) as exc:
+            unknown.append(f"{key} skill root: {exc}")
     for label, references in (
         ("daily-state", state_references(config / "daily-state")),
         ("state.sqlite3",
@@ -1044,7 +1563,7 @@ def main(argv=None):
         elif args.command == "switch":
             report = mutate(home, args.apply, switch, args.repo.resolve(), args)
         elif args.command == "rollback":
-            report = mutate(home, args.apply, rollback, args)
+            report = mutate(home, args.apply, rollback, args.repo.resolve(), args)
         else:
             report = prune(home, args.repo.resolve(), args.keep)
         result = int("error" in report)
