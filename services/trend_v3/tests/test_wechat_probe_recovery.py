@@ -1115,6 +1115,8 @@ def test_late_verified_evidence_does_not_retire_a_newer_outage(host, monkeypatch
     (["login", "hidden_trend"], "mini_program_closed", True),
     (["login", "main"], "mini_program_closed", False),
     (["login", "visible_trend"], "window_visible", False),
+    (["localized_trend"], "window_visible", False),
+    (["hidden_localized_trend"], "mini_program_closed", False),
     (["hidden_login", "pill", "sibling", "wrong_pid", "wrong_layer", "infinite"],
      "mini_program_closed", False),
 ])
@@ -1132,6 +1134,8 @@ def test_probe_reports_only_onscreen_trend_and_official_login(
         "main": official | {"width": 700.0, "height": 500.0},
         "visible_trend": trend,
         "hidden_trend": trend | {"is_onscreen": False},
+        "localized_trend": trend | {"owner": "微信"},
+        "hidden_localized_trend": trend | {"owner": "微信", "is_onscreen": False},
         "pill": official | {"width": 149.0, "height": 30.0},
         "sibling": official | {"name": "微信 (窗口)", "width": 576.0, "height": 689.0},
         "wrong_pid": login_window | {"pid": 12},
@@ -1215,24 +1219,30 @@ def test_scheduled_reopens_after_login_cooldown_and_dispatches_reverify(
     assert len(alerts) == 1
 
 
+@pytest.mark.parametrize("opened", [False, True], ids=["failed", "opened"])
 def test_scheduled_reopens_exited_wechat_only_once_per_blocker(
-    paused_host, monkeypatch,
+    paused_host, monkeypatch, opened,
 ):
     host, set_probe, _ = paused_host
     set_probe("wechat_not_running")
     attempted = []
-    monkeypatch.setattr(
-        host.launcher, "reopen_wechat_window", lambda: attempted.append(True) or False,
-    )
-    assert host.tick("2026-12-01T17:00:00") == "visual checks paused"
-    marker = grant_state(host)["last_reopen_blocked_at"]
-    assert marker == "2026-12-01T16:04:00+08:00"
+    def reopen():
+        attempted.append(grant_state(host).get("last_reopen_blocked_at"))
+        if opened:
+            set_probe("window_visible", "11:42")
+        return opened
+
+    monkeypatch.setattr(host.launcher, "reopen_wechat_window", reopen)
+    expected = "scheduled notice submitted" if opened else "visual checks paused"
+    assert host.tick("2026-12-01T17:00:00") == expected
+    set_probe("wechat_not_running")
     assert host.tick("2026-12-01T18:00:00") == "visual checks paused"
-    assert attempted == [True]
+    marker = "2026-12-01T16:04:00+08:00"
+    assert attempted == [marker]
 
     set_probe("window_visible", "11:42")
     assert host.tick("2026-12-01T19:00:00") == "scheduled notice submitted"
-    assert "last_reopen_blocked_at" not in grant_state(host)
+    assert grant_state(host)["last_reopen_blocked_at"] == marker
 
 
 @pytest.mark.parametrize(("time", "visual", "prior", "eligible"), [
@@ -1299,3 +1309,133 @@ def test_reopen_subprocess_is_bounded_and_accepts_only_success(
     monkeypatch.setattr(launcher.subprocess, "run", run)
     helper = runpy.run_path(launcher.__file__)["reopen_wechat_window"]
     assert helper() is expected
+
+
+@pytest.mark.parametrize("outage", ["mini_program_closed", "wechat_not_running"])
+def test_inconclusive_reprobe_preserves_morning_outage(host, monkeypatch, outage):
+    from daily_wechat_probe import ProbeResult
+
+    host.tick("2026-12-01T16:00:00")
+    attempts = []
+    alerts = []
+
+    def probe():
+        if not attempts:
+            return ProbeResult(outage)
+        if outage == "wechat_not_running":
+            raise OSError("window readback unavailable")
+        return ProbeResult("probe_unavailable")
+
+    def notify(_home, _incident, payload):
+        alerts.append(payload["kind"])
+        return "sent", None
+
+    monkeypatch.setattr(host.launcher, "probe_wechat_window", probe)
+    monkeypatch.setattr(
+        host.launcher, "reopen_wechat_window", lambda: attempts.append(True),
+    )
+    monkeypatch.setattr(host.launcher, "notify_wechat_alert", notify)
+
+    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
+    assert "不要打开微信" in host.actions.events[-1][1]
+    assert alerts == [outage] and attempts == [True]
+    assert grant_state(host)["last_probe"] == {
+        "status": outage, "checked_at": "2026-12-02T08:00:00+08:00",
+        "window_key": None, "reprobe_status": "probe_unavailable",
+    }
+
+
+@pytest.mark.parametrize("problem", ["corrupt", "symlink", "write_failed"])
+def test_blocked_wechat_reopen_requires_trusted_durable_state(
+    paused_host, monkeypatch, problem,
+):
+    host, set_probe, _ = paused_host
+    set_probe("wechat_not_running")
+    path = host.state / "wechat-probe-state.json"
+    if problem == "corrupt":
+        path.write_text("{")
+    elif problem == "symlink":
+        target = path.with_name("other-probe-state.json")
+        path.rename(target)
+        path.symlink_to(target)
+    else:
+        def fail_write(*_):
+            raise OSError("probe state could not be saved")
+
+        monkeypatch.setattr(
+            host.launcher.daily_wechat_probe, "write_probe_state", fail_write,
+        )
+
+    attempts = []
+    monkeypatch.setattr(
+        host.launcher, "reopen_wechat_window", lambda: attempts.append(True),
+    )
+    assert host.tick("2026-12-01T17:00:00") == "visual checks paused"
+    assert attempts == []
+
+
+@pytest.mark.parametrize("verified", [False, True], ids=["manual", "token"])
+def test_confirmed_recovery_clears_exited_wechat_reservation(
+    paused_host, monkeypatch, redeem, verified,
+):
+    host, set_probe, _ = paused_host
+    set_probe("wechat_not_running")
+    attempts = []
+    monkeypatch.setattr(
+        host.launcher, "reopen_wechat_window", lambda: attempts.append(True),
+    )
+    assert host.tick("2026-12-01T17:00:00") == "visual checks paused"
+    assert attempts == [True]
+
+    set_probe("window_visible", "11:42")
+    assert host.tick("2026-12-01T18:00:00") == "scheduled notice submitted"
+    state = grant_state(host)
+    assert state["last_reopen_blocked_at"] == "2026-12-01T16:04:00+08:00"
+    evidence = reverify_evidence() | {
+        "observed_at": "2026-12-01T18:05:00+08:00",
+        "page_timestamp": "2026-12-01T18:00:00+08:00",
+    }
+    if verified:
+        result = redeem(
+            host, state["reverify"]["token"], evidence, now="2026-12-01T18:06+08:00",
+        )
+    else:
+        result = host.skill("recover", evidence | {"manual_confirmation": True})
+    assert result["status"] == "recovered"
+    assert "last_reopen_blocked_at" not in grant_state(host)
+
+    blocker = {
+        "observed_at": "2026-12-01T18:10+08:00",
+        "blocker": "login_security", "source": "fixture/next-security-prompt",
+    }
+    assert host.skill("board", blocker)["status"] == "login_security"
+    set_probe("wechat_not_running")
+    assert host.tick("2026-12-01T19:00:00") == "visual checks paused"
+    assert grant_state(host)["last_reopen_blocked_at"] == "2026-12-01T18:10:00+08:00"
+    assert host.tick("2026-12-01T20:00:00") == "visual checks paused"
+    assert attempts == [True, True]
+
+
+def test_reopened_same_window_can_replace_expired_reverify_grant(
+    paused_host, monkeypatch,
+):
+    host, set_probe, alerts = paused_host
+    set_probe("window_visible", "11:42")
+    assert host.tick("2026-12-01T17:00:00") == "scheduled notice submitted"
+    first = grant_state(host)["reverify"]
+    assert first["outcome"] == "dispatched" and first["seen_non_visible"] is False
+    assert first["expires_at"] == "2026-12-01T17:55:00+08:00"
+    set_probe("mini_program_closed")
+
+    def reopen():
+        set_probe("window_visible", "11:42")
+        return True
+
+    monkeypatch.setattr(host.launcher, "reopen_wechat_window", reopen)
+    assert host.tick("2026-12-01T18:00:00") == "scheduled notice submitted"
+    second = grant_state(host)["reverify"]
+    assert second["window_key"] == first["window_key"]
+    assert second["blocked_at"] == first["blocked_at"]
+    assert second["token"] != first["token"] and second["outcome"] == "dispatched"
+    assert second["expires_at"] == "2026-12-01T18:55:00+08:00"
+    assert len(alerts) == 1

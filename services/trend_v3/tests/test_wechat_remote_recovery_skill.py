@@ -5145,3 +5145,8 @@ def test_daily_visual_skills_document_safe_wechat_reopen() -> None:
         assert "login_required" in skill
     step = daily.split("若收到主机发给原 tab 的复验指令", 1)[1].split("\n", 1)[0]
     assert step.index("只读") < step.index("零点击") < step.index("大类资产 → 金融资产")
+    entry = visual.split("## 日报母榜现场入口", 1)[1].split("\n3. ", 1)[0]
+    assert "普通或手工入口" in entry and "持主机复验令牌时" in entry
+    reverify = entry.split("持主机复验令牌时", 1)[1]
+    assert "禁止操作微信主窗口或运行重开助手" in reverify
+    assert "窗口缺失时停止并等待下一次主机检查" in reverify

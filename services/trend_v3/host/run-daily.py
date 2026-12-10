@@ -1759,10 +1759,12 @@ def can_attempt_reopen(probe, visual, prior_probe_state, at):
     if visual.get("login_blocked") is not True:
         return True
     blocked_at = visual.get("blocked_at")
-    if not daily_wechat_probe.reverify_cooldown_elapsed(blocked_at, at):
+    if (
+        not isinstance(prior_probe_state, dict)
+        or not daily_wechat_probe.reverify_cooldown_elapsed(blocked_at, at)
+    ):
         return False
-    prior = prior_probe_state or {}
-    reverify = prior.get("reverify")
+    reverify = prior_probe_state.get("reverify")
     if (
         isinstance(reverify, dict) and reverify.get("blocked_at") == blocked_at
         and reverify.get("outcome") == "still_blocked"
@@ -1770,7 +1772,7 @@ def can_attempt_reopen(probe, visual, prior_probe_state, at):
         return False
     return not (
         probe.status == "wechat_not_running"
-        and prior.get("last_reopen_blocked_at") == blocked_at
+        and prior_probe_state.get("last_reopen_blocked_at") == blocked_at
     )
 
 
@@ -1785,30 +1787,39 @@ def observe_wechat(home, probe_path, visual, day, at):
     try:
         prior = daily_wechat_probe.read_probe_state(probe_path)
     except (OSError, ValueError):
-        prior = {}
-    probe = safe_wechat_probe()
-    attempted_exited_while_blocked = False
-    if can_attempt_reopen(probe, visual, prior, at):
-        attempted_exited_while_blocked = (
-            visual.get("login_blocked") is True and probe.status == "wechat_not_running"
-        )
+        prior = None
+    initial_probe = safe_wechat_probe()
+    probe = initial_probe
+    saw_non_visible = initial_probe.status in daily_wechat_probe.UNAVAILABLE
+    reprobe_status = None
+    attempt_reopen = can_attempt_reopen(initial_probe, visual, prior, at)
+    if (
+        attempt_reopen and visual.get("login_blocked") is True
+        and initial_probe.status == "wechat_not_running"
+    ):
+        # Keep the reservation even if the helper is interrupted or opens a window.
+        prior["last_reopen_blocked_at"] = visual.get("blocked_at")
+        try:
+            daily_wechat_probe.write_probe_state(probe_path, prior)
+        except (OSError, ValueError):
+            attempt_reopen = False
+    if attempt_reopen:
         try:
             reopen_wechat_window()
         except Exception:
             pass
         # Read back the window even if the helper could not confirm the result.
-        probe = safe_wechat_probe()
+        post_probe = safe_wechat_probe()
+        if post_probe.status == "probe_unavailable" and saw_non_visible:
+            reprobe_status = post_probe.status
+        else:
+            probe = post_probe
 
     try:
         state = daily_wechat_probe.update_probe_state(
             home, probe_path, probe, visual, day, at, notify_wechat_alert,
+            saw_non_visible=saw_non_visible, reprobe_status=reprobe_status,
         )
-        if (
-            attempted_exited_while_blocked and probe.status != "window_visible"
-            and state is not None
-        ):
-            state["last_reopen_blocked_at"] = visual.get("blocked_at")
-            daily_wechat_probe.write_probe_state(probe_path, state)
     except Exception:
         # Independent alert I/O cannot stop the scheduled report. Without a
         # trusted state write the scheduler cannot dispatch a reverify grant.

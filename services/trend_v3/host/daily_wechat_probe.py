@@ -29,6 +29,7 @@ CONFIG_DIR = Path(".config/trend-animals")
 PROBE_STATE = "wechat-probe-state.json"
 UNAVAILABLE = ("wechat_not_running", "mini_program_closed")
 WECHAT_EXECUTABLE = "/Applications/WeChat.app/Contents/MacOS/WeChat"
+WECHAT_NAMES = ("WeChat", "微信")
 PS = ("/bin/ps", "-eo", "pid=,ppid=,comm=,args=")
 FRAMEWORKS = Path("/System/Library/Frameworks")
 FILE_LIMIT = 65_536
@@ -230,7 +231,7 @@ def window_key(windows, pids):
         pid = window.get("pid")
         if (
             type(pid) is int and pid > 0 and window.get("layer") == 0
-            and pid in pids and window.get("owner") == "WeChat"
+            and pid in pids and window.get("owner") in WECHAT_NAMES
             and window.get("name") == "趋势动物Pro"
             and window.get("is_onscreen", True) is True
         ):
@@ -245,8 +246,8 @@ def visible_login_window(windows, pids):
         pid = window.get("pid")
         if not (
             type(pid) is int and pid > 0 and pid in pids and window.get("layer") == 0
-            and window.get("owner") in {"WeChat", "微信"}
-            and window.get("name") in {"WeChat", "微信"}
+            and window.get("owner") in WECHAT_NAMES
+            and window.get("name") in WECHAT_NAMES
             and window.get("is_onscreen", True) is True
         ):
             continue
@@ -617,17 +618,22 @@ def alert_payload(kind, day, now):
     }
 
 
-def update_probe_state(home, path, probe, visual, day, now, notify):
+def update_probe_state(
+    home, path, probe, visual, day, now, notify, *,
+    saw_non_visible: bool = False, reprobe_status: str | None = None,
+):
     state = read_probe_state(path)
-    if probe.status == "window_visible":
+    if visual.get("login_blocked") is not True:
         state.pop("last_reopen_blocked_at", None)
     checked_at = now.isoformat()
     state["last_probe"] = {
         "status": probe.status, "checked_at": checked_at,
         "window_key": probe.window_key,
     }
+    if reprobe_status is not None:
+        state["last_probe"]["reprobe_status"] = reprobe_status
     previous_grant = state.get("reverify")
-    if previous_grant is not None and probe.status in UNAVAILABLE:
+    if previous_grant is not None and (probe.status in UNAVAILABLE or saw_non_visible):
         previous_grant["seen_non_visible"] = True
 
     incident = state.get("active_incident")
