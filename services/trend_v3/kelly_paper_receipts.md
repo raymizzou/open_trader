@@ -79,12 +79,17 @@ which must equal price times quantity times the contract multiplier.
 Binance settlements add `funding_fees` to the settlement fields below. Each
 executed order's signed decimal fee is positive for a charge or negative for a
 rebate. Each funding record supplies `tran_id`, `occurred_at` and signed decimal
-`amount`. Positive funding is received and negative funding is paid. For a
-verified flat round, the collector corroborates trade commissions against
+`amount`. Collected funding also includes `exchange_at`, the exchange time
+within the verified holding window. Positive funding is received and negative
+funding is paid. For a verified flat round, the collector corroborates
+trade commissions against
 income records and attributes funding within the verified holding window. An
 empty funding list and a fee of `"0"` mean confirmed zero. Unverified costs
-keep the round pending. When importing a later funding adjustment, retain the
-original `confirmed_at` and all previously imported adjustments.
+keep the round pending. The first `confirmed_at` records collection time.
+Funding discovered on a later collection uses that collection time for
+`occurred_at`, preserving earlier reports. When importing a later funding
+adjustment, retain the original `confirmed_at` and all previously imported
+adjustments.
 
 ## Prepare receipt evidence
 

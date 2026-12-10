@@ -26,6 +26,10 @@ RECEIPT_SCHEMA = "trend-v3-kelly-receipts-v1"
 DOCUMENT_SCHEMA = "trend-v3-kelly-document-v1"
 
 
+def _utc_now():
+    return datetime.now(UTC)
+
+
 class DemoLedgerError(ValueError):
     """A formal paper command targeted the known fabricated fixture."""
 
@@ -529,10 +533,13 @@ def _settle_binance(db, ledger, round_id, identity, orders, settlement, observed
         )
         for order_id, charge in fees.items()
     ]
-    for tran_id, occurred, amount in settlement["funding_fees"]:
+    for tran_id, occurred, amount, exchange_at in settlement["funding_fees"]:
         if (
             not opened_at <= occurred <= observed_at
             or occurred > at and not prior_confirmation
+            or exchange_at is not None and (
+                not opened_at < exchange_at <= closed_at or exchange_at > occurred
+            )
         ):
             raise ValueError("invalid Binance funding timestamp")
         adjustments.append(_Event(
@@ -672,17 +679,18 @@ def _verified_settlement(settlement, directory, checked):
     funding = {}
     funding_fields = {"tran_id", "occurred_at", "amount"}
     for item in settlement["funding_fees"]:
-        if not isinstance(item, dict) or set(item) != funding_fields:
+        if not isinstance(item, dict) or set(item) - {"exchange_at"} != funding_fields:
             raise ValueError("invalid Binance funding event")
         tran_id = _id(item["tran_id"])
         if tran_id in funding:
             raise ValueError("duplicate Binance funding event")
         funding[tran_id] = (
-            _timestamp(item["occurred_at"]), _binance_amount(item["amount"]),
+            tran_id, _timestamp(item["occurred_at"]), _binance_amount(item["amount"]),
+            _timestamp(item["exchange_at"]) if "exchange_at" in item else None,
         )
     return settlement | {
         "fees": {id_: _binance_amount(fee) for id_, fee in settlement["fees"].items()},
-        "funding_fees": [(key, at, amount) for key, (at, amount) in funding.items()],
+        "funding_fees": list(funding.values()),
     }
 
 
@@ -720,7 +728,7 @@ def sync_receipts(ledger, report, snapshot, payload, directory, *, evidence_root
         ):
             raise ValueError("unbound or conflicting settlement")
     pending = 0
-    observed_at = _timestamp(datetime.now(UTC).isoformat())
+    observed_at = _timestamp(_utc_now().isoformat())
     with localcontext(Context(prec=64)), ledger._write() as db:
         require_formal_ledger(db)
         prepared = []
@@ -758,8 +766,12 @@ def sync_receipts(ledger, report, snapshot, payload, directory, *, evidence_root
                 )
             closes = [
                 link for link in links
-                if not (link[1].get("product") == "crypto"
-                        and link[1].get("exit_kind") == "trim-third")
+                if not (
+                    link[1].get("product") == "crypto" and (
+                        link[1].get("exit_kind") == "trim-third"
+                        or link[0]["state"] == "cancelled" and link[4] is None
+                    )
+                )
             ]
             if len(closes) > 1:
                 raise ValueError("conflicting official exit bindings")

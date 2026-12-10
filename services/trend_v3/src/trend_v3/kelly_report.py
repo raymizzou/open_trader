@@ -1207,6 +1207,7 @@ def completed_held_exits(root, selection, as_of, *, execution=None):
                         continue
                     matches.append(
                         {
+                            "exit_attempt": execution["exit_attempt"],
                             "state": "filled",
                             "closed_at": trade["closed_at"],
                             "filled": execution["quantity"],
@@ -1503,6 +1504,7 @@ def _completed_crypto_exits(
                         )
                     },
                     "quantity": quantity_value(filled),
+                    "exit_attempt": token,
                     "state": "filled",
                     "closed_at": closed_day,
                     "filled": quantity_value(filled),
@@ -1580,6 +1582,7 @@ def standalone_completed_exits(root, report_day, as_of, *, execution=None):
                     "product": exec_info["product"],
                     "currency": trade["currency"],
                     "quantity": exec_info["quantity"],
+                    "exit_attempt": exec_info["exit_attempt"],
                     "state": "filled",
                     "closed_at": trade["closed_at"],
                     "filled": exec_info["quantity"],

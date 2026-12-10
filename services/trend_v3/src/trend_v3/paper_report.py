@@ -435,6 +435,7 @@ def stored_status(
         existing_keys = {
             (
                 row.get("code"),
+                row.get("direction"),
                 row.get("state"),
                 row.get("closed_at"),
                 row.get("filled"),
@@ -448,6 +449,7 @@ def stored_status(
                 continue
             sig = (
                 exit_row.get("code"),
+                exit_row.get("direction"),
                 exit_row.get("state"),
                 exit_row.get("closed_at"),
                 exit_row.get("filled"),
@@ -457,15 +459,13 @@ def stored_status(
             existing_keys.add(sig)
             added.append(dict(exit_row))
         if added:
-            if info is not None:
-                with_exit_results(root, info, added, now)
             status["held_exits"] = [*existing_rows, *added]
         return status
 
     def project_completed(status, execution=None):
-        if status is None or not completed:
+        if status is None:
             return status
-        if selection is not None:
+        if completed and selection is not None:
             from .kelly_report import completed_held_exits
 
             matches = completed_held_exits(root, selection, now, execution=execution)
@@ -478,7 +478,13 @@ def stored_status(
                 candidates = [item for item in frozen if item["code"] == row["code"]]
                 if len(candidates) == 1 and candidates[0]["position"] in matches:
                     row.update(matches[candidates[0]["position"]])
-        return merge_standalone_exits(status, execution=execution)
+        status = merge_standalone_exits(status, execution=execution)
+        rows = status.get("held_exits", ())
+        if info is not None and rows:
+            with_exit_results(root, info, rows, now)
+        for row in rows:
+            row.pop("exit_attempt", None)
+        return status
 
     def frozen_status(execution=None):
         if target_revision is None:
@@ -559,8 +565,6 @@ def stored_status(
         }
         if combined_exits:
             status["held_exits"] = combined_exits
-            if info is not None:
-                with_exit_results(root, info, status["held_exits"], now)
         return status
 
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
@@ -655,13 +659,12 @@ def stored_status(
             plan_id=historical_plan_id,
             verified_holdings=standalone_holdings,
         )
-        if info is not None and status.get("held_exits"):
-            with_exit_results(root, info, status["held_exits"], now)
         return project_completed(status, execution)
 
 
 def with_exit_results(root, info, rows, now):
     import sqlite3
+    from collections import defaultdict
     from datetime import UTC, datetime, time, timedelta
     from decimal import localcontext
 
@@ -686,46 +689,56 @@ def with_exit_results(root, info, rows, now):
             require_formal_ledger(db)
             if not has_held_exit_rounds(db):
                 return
-            primary, same_day = {}, {}
+            by_attempt, primary = defaultdict(list), defaultdict(list)
             for record in db.execute(
-                """SELECT r.instrument_key, r.net_pnl, r.currency, r.closed_at,
-                          r.round_id, h.exit_report_ref, MIN(e.occurred_at) AS settled
+                """SELECT r.instrument_key, r.direction, r.net_pnl, r.currency,
+                          r.closed_at, r.round_id, h.exit_attempt, h.exit_report_ref,
+                          MIN(e.occurred_at) AS settled
                    FROM held_exit_rounds h JOIN rounds r USING (round_id)
-                   JOIN trade_events e USING (round_id)
-                   WHERE r.environment='SIMULATE' AND e.event_type='settle'
+                   LEFT JOIN trade_events e ON e.round_id=r.round_id
+                     AND e.event_type='settle'
+                   WHERE r.environment='SIMULATE'
                      AND (h.exit_report_ref=? OR (r.closed_at>=? AND r.closed_at<?))
                    GROUP BY r.round_id""",
                 (reference, *window),
             ):
-                settled = instant(record["settled"])
-                if settled is None or settled > now:
-                    continue
                 exact = record["exit_report_ref"] == reference
                 closed = instant(record["closed_at"])
-                today = (
-                    closed is not None and closed <= settled and starts <= closed < ends
-                )
-                if not exact and not today:
-                    continue
-                net = decimal(record["net_pnl"])
-                if net is None:
-                    continue
-                net = _net_as_of(db, record["round_id"], net, now)
-                result = {
-                    "net_pnl": str(net), "currency": record["currency"],
-                }
+                today = closed is not None and starts <= closed < ends
+                code = record["instrument_key"]
+                if exact or today:
+                    by_attempt[record["exit_attempt"], code].append((exact, record))
                 if exact:
-                    primary.setdefault(record["instrument_key"], []).append(result)
-                if today:
-                    same_day.setdefault(record["instrument_key"], []).append(result)
+                    primary[code].append(record)
             for row in rows:
                 if row.get("state") != "filled":
                     continue
-                matches = primary.get(row["code"], ())
-                if not matches and row.get("closed_at") == info["report_date"]:
-                    matches = same_day.get(row["code"], ())
-                if len(matches) == 1:
-                    row.update(matches[0])
+                code = row["code"]
+                if "exit_attempt" in row:
+                    attempt_rows = by_attempt[row["exit_attempt"], code]
+                    matches = [
+                        record for exact, record in attempt_rows
+                        if exact or row.get("closed_at") == info["report_date"]
+                    ]
+                else:
+                    matches = [
+                        record for record in primary[code]
+                        if "direction" not in row
+                        or record["direction"] == row["direction"]
+                    ]
+                if len(matches) != 1:
+                    continue
+                [record] = matches
+                settled = instant(record["settled"])
+                closed = instant(record["closed_at"])
+                net = decimal(record["net_pnl"])
+                if (
+                    closed is None or settled is None
+                    or not closed <= settled <= now or net is None
+                ):
+                    continue
+                net = _net_as_of(db, record["round_id"], net, now)
+                row.update(net_pnl=str(net), currency=record["currency"])
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return
 

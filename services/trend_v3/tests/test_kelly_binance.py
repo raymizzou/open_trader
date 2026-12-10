@@ -3,7 +3,7 @@
 import json
 import sqlite3
 from contextlib import closing
-from datetime import timedelta
+from datetime import UTC, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
@@ -29,14 +29,25 @@ from test_paper_crypto_exec import (
 from test_paper_crypto_plan import NOW, crypto_bridge, save_crypto_bridge
 from test_paper_entry import DAY, NATIVE_SESSION, RELEASE, private_input, tab_record
 
-from trend_v3 import kelly_paper, paper_cli
+from trend_v3 import (
+    kelly_binance_receipts,
+    kelly_paper,
+    kelly_paper_receipts,
+    paper_cli,
+)
 from trend_v3.kelly_paper_source import frozen_report
 from trend_v3.kelly_report import report_kelly, standalone_completed_exits
 from trend_v3.paper_binance import _FuturesDemoTransport
 from trend_v3.paper_evidence import TAIPEI
 from trend_v3.paper_futu import FutuPaperBroker
 from trend_v3.paper_public import render_exits, render_kelly
-from trend_v3.paper_report import display_bytes, with_exit_results
+from trend_v3.paper_report import (
+    display_bytes,
+    refresh_report,
+    stored_status,
+    verified_display,
+    with_exit_results,
+)
 
 delivery_host = stock_exit.delivery_host
 
@@ -130,34 +141,50 @@ def exit_at_price(
 
 
 class ReceiptTransport(DemoHTTP):
-    def __init__(self, fills):
+    def __init__(self, fills, *, now=None):
         super().__init__()
         self.orders = {}
         self.trades = {}
+        self.now_ms = int((now or max(at for _, at, _ in fills)).timestamp() * 1000)
         for order, at, commission in fills:
             order_id = str(order["orderId"])
-            self.orders[order_id] = order
+            timestamp = int(at.timestamp() * 1000)
+            self.orders[order_id] = {"time": timestamp, "updateTime": timestamp} | order
+            if not Decimal(order["executedQty"]):
+                continue
             self.trades[order_id] = {
                 "id": order["orderId"] + 10000,
                 "orderId": order["orderId"],
                 "symbol": order["symbol"],
                 "side": order["side"],
+                "positionSide": "BOTH",
+                "quoteQty": order["cumQuote"],
                 "price": order["avgPrice"],
                 "qty": order["executedQty"],
                 "commission": commission,
                 "commissionAsset": "USDT",
-                "time": int(at.timestamp() * 1000),
+                "time": timestamp,
                 "fixture_echo": ["offline-key", "offline-secret"],
             }
         self.income = {"COMMISSION": [], "FUNDING_FEE": []}
         self.responses.update(
             {
-                ("GET", "/fapi/v1/time"): {"serverTime": 1796000000000},
+                ("GET", "/fapi/v1/time"): {"serverTime": self.now_ms},
                 ("GET", "/fapi/v1/order"): lambda p: self.orders[p["orderId"]],
-                ("GET", "/fapi/v1/userTrades"): lambda p: [self.trades[p["orderId"]]],
+                ("GET", "/fapi/v1/userTrades"): self.trade_response,
                 ("GET", "/fapi/v1/income"): self.income_response,
             }
         )
+
+    def trade_response(self, params):
+        if "startTime" in params or "endTime" in params:
+            assert "fromId" not in params
+            first, last = int(params["startTime"]), int(params["endTime"])
+            assert 0 <= last - first < 7 * 86400000
+        else:
+            first, last = self.now_ms - 7 * 86400000, self.now_ms
+        trade = self.trades.get(params["orderId"])
+        return [trade] if trade and first <= trade["time"] <= last else []
 
     def income_response(self, params):
         return [
@@ -180,7 +207,10 @@ class ReceiptTransport(DemoHTTP):
             for fill in self.trades.values()
         ]
 
-    def install(self, monkeypatch):
+    def install(self, monkeypatch, *, clock):
+        monkeypatch.setattr(kelly_binance_receipts, "_utc_now", lambda: clock.at)
+        monkeypatch.setattr(kelly_paper_receipts, "_utc_now", lambda: clock.at)
+
         def request(_transport, method, url, *, headers, body):
             return self.request(method, url, headers=headers, body=body)
 
@@ -244,7 +274,7 @@ def test_collect_binance_builds_verified_package_and_distinguishes_unknown_vs_ze
         (close, opened.clock.at, "0.02639520"),
     ]
     fake = ReceiptTransport(fills)
-    fake.install(monkeypatch)
+    fake.install(monkeypatch, clock=opened.clock)
     package = tmp_path / "receipts"
     package.mkdir(mode=0o700)
     ledger = opened.root / "kelly-paper/paper-kelly.sqlite"
@@ -321,7 +351,7 @@ def test_collect_binance_builds_verified_package_and_distinguishes_unknown_vs_ze
     zero.mkdir(mode=0o700)
     zero_ledger = zero / "kelly.sqlite"
     zero_fake = ReceiptTransport([(order, at, "0") for order, at, _ in fills])
-    zero_fake.install(monkeypatch)
+    zero_fake.install(monkeypatch, clock=opened.clock)
     assert collect(zero)["settlements"] == 1
     [settlement] = json.loads((zero / "binance-normalized.json").read_bytes())[
         "settlements"
@@ -489,7 +519,7 @@ def collect_and_sync(opened, monkeypatch, capsys, package, ledger, fills, fundin
                 "time": int(fills[1][1].timestamp() * 1000),
             }
         ]
-    fake.install(monkeypatch)
+    fake.install(monkeypatch, clock=opened.clock)
     summary = audit(
         opened,
         capsys,
@@ -704,13 +734,23 @@ def test_hand_calculated_long_and_short_rounds_with_trim_commissions_and_funding
     with monkeypatch.context() as patch:
         patch.setattr(Path, "home", classmethod(lambda _: first.home))
         later_projection, _, later_info = stock_exit.later_edition(
-            first.home, first.root, next_day, "4" * 40, "v3.3",
+            first.home,
+            first.root,
+            next_day,
+            "4" * 40,
+            "v3.3",
         )
         later_report = frozen_report(
-            first.root, later_info["report_date"], "v01", "4" * 40,
+            first.root,
+            later_info["report_date"],
+            "v01",
+            "4" * 40,
         )
         next_kelly = report_kelly(
-            first.root, later_projection.parent, later_report, next_day,
+            first.root,
+            later_projection.parent,
+            later_report,
+            next_day,
         )
     assert next_kelly["metrics"]["BTC"] == kelly["metrics"]["BTC"]
     reader = (
@@ -949,7 +989,7 @@ def test_breakeven_sample_late_funding_recalculation_and_futu_isolation(
     late = settled + timedelta(hours=1)
     fake = ReceiptTransport([(entry, entry_at, "0.05"), (close, settled, "0.05")])
     fake.confirm_commissions()
-    fake.install(monkeypatch)
+    fake.install(monkeypatch, clock=opened.clock)
     summary = audit(
         opened,
         capsys,
@@ -982,6 +1022,7 @@ def test_breakeven_sample_late_funding_recalculation_and_futu_isolation(
     historical = kelly_for(opened, settled)
     assert historical["metrics"]["BTC"] == (1, 1, "0.00%", "0.00%", "—", "—")
 
+    opened.clock.at = late
     set_funding(package, late_funding)
     audit(opened, capsys, "sync", "--ledger", ledger, "--receipts", manifest)
     [(late_id, late_net)] = sql(
@@ -1018,3 +1059,542 @@ def test_breakeven_sample_late_funding_recalculation_and_futu_isolation(
         audit(opened, capsys, "sync", "--ledger", ledger, "--receipts", manifest)
     assert exc.value.code == 1
     assert kelly_for(opened, late)["metrics"] == current["metrics"]
+
+
+def new_ledger(opened, capsys):
+    ledger = opened.root / "kelly-paper/paper-kelly.sqlite"
+    ledger.parent.mkdir(mode=0o700)
+    audit(opened, capsys, "init", "--ledger", ledger)
+    return ledger
+
+
+def collect_receipts(opened, monkeypatch, capsys, package, transport):
+    package.mkdir(mode=0o700, exist_ok=True)
+    transport.install(monkeypatch, clock=opened.clock)
+    return audit(
+        opened,
+        capsys,
+        "collect-binance",
+        "--output-dir",
+        package,
+        "--credentials",
+        opened.home / ".config/trend-v3/paper-entry/binance-demo.json",
+    )
+
+
+def sync_package(opened, capsys, ledger, package):
+    return audit(
+        opened,
+        capsys,
+        "sync",
+        "--ledger",
+        ledger,
+        "--receipts",
+        package / "binance-manifest.json",
+    )["kelly"]
+
+
+def round_fixture(
+    home,
+    monkeypatch,
+    capsys,
+    *,
+    short=False,
+    order_id=62300,
+    days=0,
+    close_price="50050",
+):
+    now = NOW.replace(microsecond=120000) + timedelta(hours=int(short))
+    opened, entry = open_btc(
+        home,
+        monkeypatch,
+        capsys,
+        now=now,
+        order_id=order_id,
+        quantity="0.002",
+        short=short,
+    )
+    start = opened.clock.at
+    opened.clock.at += timedelta(days=days, minutes=3)
+    session = (
+        crypto_exit.next_day_tab(home, opened, monkeypatch) if days else NATIVE_SESSION
+    )
+    close, info = exit_at_price(
+        home,
+        opened,
+        monkeypatch,
+        capsys,
+        "v01" if days else "v03",
+        btc_observation(opened, short=short)
+        | {"labels": ["左侧结束" if short else "危险信号"]},
+        order_id=order_id + 1,
+        remaining="0",
+        price=close_price,
+        session=session,
+    )
+    return opened, [(entry, start, "0.05"), (close, opened.clock.at, "0.05")], info
+
+
+def install_kelly_reader(monkeypatch):
+    publish = crypto_exit.publish_fixture
+
+    def publish_reader(home, evidence):
+        info = publish(home, evidence)
+        directory = evidence[3]
+        original = directory / "reader-original.html"
+        body = (
+            original.read_text()
+            .replace(
+                "</html>",
+                '<section id="kelly"><h2>当前凯利胜率</h2>'
+                '<p class="positions-note">未接入</p></section></html>',
+            )
+            .encode()
+        )
+        original.write_bytes(body)
+        (directory.parents[2] / f"{info['report_date']}.html").write_bytes(body)
+        digest = sha256(body).hexdigest()
+        upload_file = (
+            home
+            / ".config/trend-animals/daily-state"
+            / f"{info['report_date']}.upload.json"
+        )
+        private_input(
+            upload_file.parent,
+            upload_file.name,
+            json.loads(upload_file.read_bytes()) | {"sha256": digest},
+        )
+        info["report_sha256"] = digest
+        private_input(directory, "report-verification.json", info)
+        return info
+
+    monkeypatch.setattr(crypto_exit, "publish_fixture", publish_reader)
+
+
+def test_collection_observation_preserves_frozen_kelly_displays(
+    tmp_path, monkeypatch, capsys
+):
+    install_kelly_reader(monkeypatch)
+    opened, entry = open_btc(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        now=NOW.replace(microsecond=120000),
+        order_id=62310,
+        quantity="0.003",
+    )
+    ledger = new_ledger(opened, capsys)
+    package = tmp_path / "receipt"
+    fills = [(entry, opened.clock.at, "0.06")]
+    previous = []
+    for revision, order_id, price, remaining, label, fee, wording in (
+        ("v03", 62311, "53000", "0.002", "开香槟", "0.0212", "已止盈 1/3"),
+        ("v04", 62312, "51500", "0", "危险信号", "0.0412", "费用及净结果待结算"),
+    ):
+        opened.clock.at += timedelta(minutes=3)
+        result, info = exit_at_price(
+            tmp_path,
+            opened,
+            monkeypatch,
+            capsys,
+            revision,
+            btc_observation(opened) | {"labels": [label]},
+            order_id=order_id,
+            remaining=remaining,
+            price=price,
+        )
+        fills.append((result, opened.clock.at, fee))
+        refresh_report(opened.root, DAY, RELEASE, opened.clock.at)
+        directory = opened.root / "reports/_evidence" / DAY / revision
+        manifest = json.loads((directory / "paper-display.json").read_bytes())
+        display = verified_display(opened.root, info, manifest=manifest)
+        assert (
+            manifest["presentation"] == "kelly-table-v7" and manifest["kelly"] is True
+        )
+        assert wording in display.decode()
+        previous.append((info, manifest, display))
+
+    opened.clock.at += timedelta(minutes=5)
+    fake = ReceiptTransport(fills)
+    fake.confirm_commissions()
+    assert (
+        collect_receipts(opened, monkeypatch, capsys, package, fake)["settlements"] == 1
+    )
+    assert sync_package(opened, capsys, ledger, package)["confirmed_samples"] == 1
+    for info, manifest, display in previous:
+        assert verified_display(opened.root, info, manifest=manifest) == display
+    assert sql(
+        ledger, "SELECT occurred_at FROM trade_events WHERE event_type='settle'"
+    ) == [
+        (opened.clock.at.astimezone(UTC).isoformat(timespec="microseconds"),),
+    ]
+
+    opened.clock.at += timedelta(minutes=1)
+    evidence = crypto_exit.prepare_exits(opened.root, opened.clock.at, "v05", [])
+    current = crypto_exit.publish_fixture(tmp_path, evidence)
+    refresh_report(opened.root, DAY, RELEASE, opened.clock.at)
+    display = verified_display(opened.root, current)
+    assert "已结算 盈利 5.8776 USDT" in display.decode()
+    assert display == (opened.root / "reports" / f"{DAY}.html").read_bytes()
+
+
+def test_same_day_exit_results_require_the_verified_attempt(
+    tmp_path, monkeypatch, capsys
+):
+    long_home, short_home = tmp_path / "long", tmp_path / "short"
+    long_home.mkdir()
+    short_home.mkdir()
+    long, long_fills, long_info = round_fixture(
+        long_home,
+        monkeypatch,
+        capsys,
+        order_id=62320,
+        close_price="52975",
+    )
+    long_fake = ReceiptTransport(long_fills)
+    long_fake.confirm_commissions()
+    package = long_home / "receipt"
+    assert (
+        collect_receipts(long, monkeypatch, capsys, package, long_fake)["settlements"]
+        == 1
+    )
+    [long_row] = standalone_completed_exits(long.root, DAY, long.clock.at).values()
+    short, short_fills, _ = round_fixture(
+        short_home,
+        monkeypatch,
+        capsys,
+        short=True,
+        order_id=62330,
+    )
+    ledger = new_ledger(short, capsys)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "home", classmethod(lambda _: long_home))
+        assert sync_package(long, capsys, ledger, package)["confirmed_samples"] == 1
+
+    short_package = short_home / "receipt"
+    short_fake = ReceiptTransport(short_fills)
+    short.clock.at += timedelta(minutes=1)
+    evidence = crypto_exit.prepare_exits(short.root, short.clock.at, "v04", [])
+    later = crypto_exit.publish_fixture(short_home, evidence)
+    report = frozen_report(short.root, DAY, "v04", RELEASE)
+    directory = short.root / "reports/_evidence" / DAY / "v04"
+    for already_imported in (False, True):
+        if already_imported:
+            result = collect_receipts(
+                short, monkeypatch, capsys, short_package, short_fake
+            )
+            assert result["rounds_pending_costs"] == 1
+            assert (
+                sync_package(short, capsys, ledger, short_package)[
+                    "closed_pending_costs"
+                ]
+                == 1
+            )
+        [short_row] = standalone_completed_exits(
+            short.root, DAY, short.clock.at
+        ).values()
+        rows = [dict(long_row), dict(short_row)]
+        with_exit_results(short.root, later, rows, short.clock.at)
+        assert rows[1].get("net_pnl") is None
+        assert Decimal(rows[0]["net_pnl"]) == Decimal("5.85")
+        no_attempt = {
+            key: value for key, value in long_row.items() if key != "exit_attempt"
+        }
+        with_exit_results(short.root, later, [no_attempt], short.clock.at)
+        assert "net_pnl" not in no_attempt
+        assert rows[0]["exit_attempt"] == long_fills[1][0]["clientOrderId"]
+        assert rows[1]["exit_attempt"] == short_fills[1][0]["clientOrderId"]
+        for status in (
+            stored_status(
+                short.root,
+                DAY,
+                short.clock.at,
+                later,
+                selection=report.selection,
+                standalone_holdings=True,
+            ),
+            report_kelly(short.root, directory, report, short.clock.at)[
+                "standalone_paper"
+            ],
+        ):
+            [row] = status["held_exits"]
+            assert row.get("net_pnl") is None and "exit_attempt" not in row
+            assert "费用及净结果待结算" in render_exits([row])
+    assert long_info["report_date"] == later["report_date"]
+    stock_ledger = new_ledger(long, capsys)
+    with (
+        closing(sqlite3.connect(ledger)) as source,
+        closing(sqlite3.connect(stock_ledger)) as dest,
+    ):
+        source.backup(dest)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "home", classmethod(lambda _: long_home))
+        long.clock.at = short.clock.at
+        evidence = crypto_exit.prepare_exits(long.root, long.clock.at, "v04", [])
+        long_later = crypto_exit.publish_fixture(long_home, evidence)
+        selection = frozen_report(long.root, DAY, "v04", RELEASE).selection
+        status = stored_status(
+            long.root,
+            DAY,
+            long.clock.at,
+            long_later,
+            selection=selection,
+            standalone_holdings=True,
+        )
+    [row] = status["held_exits"]
+    assert "exit_attempt" not in row
+    assert "已结算 盈利 5.85 USDT" in render_exits([row])
+
+
+@pytest.mark.parametrize(
+    ("filled", "remaining"), [("0.0006", "0.0014"), ("0", "0.002")]
+)
+def test_cancelled_full_close_recovery_settles_terminal_attempt(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    filled,
+    remaining,
+):
+    opened, entry = open_btc(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        now=NOW.replace(microsecond=120000),
+        order_id=62340,
+        quantity="0.002",
+    )
+    fills = [(entry, opened.clock.at, "0.06")]
+    opened.clock.at += timedelta(minutes=3)
+    signal = btc_observation(opened) | {"labels": ["危险信号"]}
+    first, _, cli = crypto_exit.plan_exit_edition(
+        tmp_path, opened, capsys, "v03", [signal]
+    )
+    crypto_exit.fill_reduction(
+        opened.http,
+        order_id=62341,
+        remaining=remaining,
+        status="EXPIRED",
+        filled=filled,
+    )
+    crypto_exit.confirm_exit(tmp_path, opened, first)
+    opened.http.calls.clear()
+    assert paper_cli.main([*cli, "approve", first["id"]]) == 0
+    [result] = crypto_exit.tab_results(capsys)
+    assert result["state"] == "cancelled"
+    [(_, order)] = binance_writes(opened.http)
+    cancelled = opened.http.responses["GET", "/fapi/v1/order"](
+        {"origClientOrderId": order["newClientOrderId"]},
+    )
+    fills.append((cancelled, opened.clock.at, "0.01" if Decimal(filled) else "0"))
+    opened.clock.at += timedelta(seconds=1)
+    assert paper_cli.main([*cli, "reconcile", first["id"]]) == 0
+    capsys.readouterr()
+    opened.clock.at += timedelta(minutes=1)
+    terminal, _ = exit_at_price(
+        tmp_path,
+        opened,
+        monkeypatch,
+        capsys,
+        "v04",
+        signal,
+        order_id=62342,
+        remaining="0",
+        price="50050",
+    )
+    fills.append((terminal, opened.clock.at, "0.02"))
+    fake = ReceiptTransport(fills)
+    fake.confirm_commissions()
+    ledger = new_ledger(opened, capsys)
+    package = tmp_path / "receipt"
+    summary = collect_receipts(opened, monkeypatch, capsys, package, fake)
+    assert summary["orders"] == 3 and summary["deals"] == (3 if Decimal(filled) else 2)
+    assert sync_package(opened, capsys, ledger, package)["confirmed_samples"] == 1
+    assert sql(ledger, "SELECT exit_attempt FROM held_exit_rounds") == [
+        (terminal["clientOrderId"],),
+    ]
+    assert sql(ledger, "SELECT net_pnl FROM rounds") == [
+        ("-0.02" if Decimal(filled) else "0.02",),
+    ]
+
+
+def test_recollection_retains_funding_observation_and_historical_metrics(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    opened, fills, _ = round_fixture(tmp_path, monkeypatch, capsys)
+    ledger = new_ledger(opened, capsys)
+    package = tmp_path / "receipt"
+    fake = ReceiptTransport(fills)
+    fake.confirm_commissions()
+    opened.clock.at += timedelta(minutes=1)
+    t1 = opened.clock.at
+    collect_receipts(opened, monkeypatch, capsys, package, fake)
+    assert sync_package(opened, capsys, ledger, package)["confirmed_samples"] == 1
+    before = kelly_for(opened, t1)
+    assert before["metrics"]["BTC"] == (1, 1, "0.00%", "0.00%", "—", "—")
+    exchange_at = fills[0][1] + timedelta(seconds=5)
+    fake.income["FUNDING_FEE"] = [
+        {
+            "symbol": "BTCUSDT",
+            "asset": "USDT",
+            "incomeType": "FUNDING_FEE",
+            "tranId": 62400,
+            "income": "-0.20",
+            "time": int(exchange_at.timestamp() * 1000),
+        }
+    ]
+    opened.clock.at += timedelta(minutes=1)
+    t2 = opened.clock.at
+    collect_receipts(opened, monkeypatch, capsys, package, fake)
+    assert sync_package(opened, capsys, ledger, package)["confirmed_samples"] == 1
+    assert kelly_for(opened, t1)["metrics"] == before["metrics"]
+    assert kelly_for(opened, t2)["metrics"]["BTC"][3] == "-0.20%"
+    document = package / "binance-normalized.json"
+    [settlement] = json.loads(document.read_bytes())["settlements"]
+    assert settlement["confirmed_at"] == t1.astimezone(UTC).isoformat(
+        timespec="microseconds"
+    )
+    assert settlement["funding_fees"] == [
+        {
+            "tran_id": "62400",
+            "amount": "-0.2",
+            "exchange_at": exchange_at.astimezone(UTC).isoformat(
+                timespec="microseconds"
+            ),
+            "occurred_at": t2.astimezone(UTC).isoformat(timespec="microseconds"),
+        }
+    ]
+    original_events = sql(ledger, "SELECT * FROM trade_events ORDER BY rowid")
+    opened.clock.at += timedelta(minutes=1)
+    collect_receipts(opened, monkeypatch, capsys, package, fake)
+    sync_package(opened, capsys, ledger, package)
+    assert sql(ledger, "SELECT * FROM trade_events ORDER BY rowid") == original_events
+    assert json.loads(document.read_bytes())["settlements"] == [settlement]
+
+    original = document.read_bytes()
+    [funding] = fake.income["FUNDING_FEE"]
+    for changes in (
+        [],
+        [funding | {"income": "-0.21"}],
+        [funding | {"time": funding["time"] + 1}],
+    ):
+        fake.income["FUNDING_FEE"] = changes
+        with pytest.raises(SystemExit) as exc:
+            collect_receipts(opened, monkeypatch, capsys, package, fake)
+        assert exc.value.code == 1 and document.read_bytes() == original
+        capsys.readouterr()
+
+
+def test_commissions_deduplicate_only_identical_transactions(
+    tmp_path, monkeypatch, capsys
+):
+    opened, fills, _ = round_fixture(tmp_path, monkeypatch, capsys)
+    fake = ReceiptTransport(fills)
+    fake.confirm_commissions()
+    original = list(fake.income["COMMISSION"])
+    first = original[0]
+    for index, (extra, expected) in enumerate(
+        (
+            (first, 1),
+            (first | {"tranId": first["tranId"] + 1_000_000}, 0),
+            (first | {"time": first["time"] + 1}, 0),
+        )
+    ):
+        fake.income["COMMISSION"] = [*original, extra]
+        summary = collect_receipts(
+            opened, monkeypatch, capsys, tmp_path / str(index), fake
+        )
+        assert summary["settlements"] == expected
+        assert summary["rounds_pending_costs"] == 1 - expected
+
+
+@pytest.mark.parametrize(
+    ("record", "field", "value"),
+    [
+        ("order", "positionSide", "SHORT"),
+        ("order", "reduceOnly", False),
+        ("order", "type", "LIMIT"),
+        ("fill", "side", "BUY"),
+        ("fill", "side", None),
+        ("fill", "positionSide", "SHORT"),
+        ("fill", "positionSide", None),
+        ("fill", "quoteQty", "123"),
+        ("fill", "quoteQty", None),
+    ],
+)
+def test_collection_rejects_unverified_one_way_market_execution(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    record,
+    field,
+    value,
+):
+    opened, fills, _ = round_fixture(tmp_path, monkeypatch, capsys)
+    fake = ReceiptTransport(fills)
+    close_id = str(fills[1][0]["orderId"])
+    changed = (fake.orders if record == "order" else fake.trades)[close_id]
+    if value is None:
+        del changed[field]
+    else:
+        changed[field] = value
+    package = tmp_path / "receipt"
+    with pytest.raises(SystemExit) as exc:
+        collect_receipts(opened, monkeypatch, capsys, package, fake)
+    assert exc.value.code == 1
+    assert not (package / "binance-manifest.json").exists()
+
+
+def test_collection_reconciles_a_round_open_for_eight_days(
+    tmp_path, monkeypatch, capsys
+):
+    opened, fills, _ = round_fixture(tmp_path, monkeypatch, capsys, days=8)
+    assert fills[1][1] - fills[0][1] > timedelta(days=8)
+    fake = ReceiptTransport(fills, now=opened.clock.at)
+    fake.confirm_commissions()
+    package = tmp_path / "receipt"
+    ledger = new_ledger(opened, capsys)
+    assert collect_receipts(opened, monkeypatch, capsys, package, fake)["deals"] == 2
+    assert sync_package(opened, capsys, ledger, package)["confirmed_samples"] == 1
+    assert sql(ledger, "SELECT net_pnl FROM rounds") == [("0",)]
+
+
+def test_kelly_preserves_usdt_average_precision():
+    trades = [
+        {
+            "code": code,
+            "currency": currency,
+            "buy_average": buy,
+            "sell_average": sell,
+            "closed_at": DAY,
+            "date": DAY,
+            "revision": "v02",
+            "net_pnl": "0",
+        }
+        for code, currency, buy, sell in (
+            ("CC.XUSDT", "USDT", "0.0031", "0.0049"),
+            ("CC.BTCUSDT", "USDT", "50656.10", "50700"),
+            ("US.ABC", "USD", "12.345", "12.351"),
+        )
+    ]
+    metrics = (3, 3, "0.00%", "0.00%", "—", "—")
+    markup = render_kelly(
+        {
+            "date": DAY,
+            "revision": "v02",
+            "groups": ["Class"],
+            "trades": [],
+            "metrics": {"Class": metrics},
+            "held_exit_cohorts": {
+                "Class": [{"discipline": "v3.3", "metrics": metrics, "trades": trades}],
+            },
+        },
+        DAY,
+        "v02",
+        table_version=7,
+    )
+    assert "买入均价 0.0031 USDT · 卖出均价 0.0049 USDT" in markup
+    assert "买入均价 50656.10 USDT · 卖出均价 50700.00 USDT" in markup
+    assert "买入均价 12.34 USD · 卖出均价 12.35 USD" in markup

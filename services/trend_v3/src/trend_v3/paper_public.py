@@ -382,7 +382,12 @@ def _kelly_held_exit_detail(cohorts, *, modern=False, aggregate_samples=()):
                                        ("sell_average", "卖出均价")):
                     number = holding_number(trade.get(field))
                     if number is not None and number > 0:
-                        facts.append(f"{caption} {number:.2f} {trade['currency']}")
+                        currency = trade["currency"]
+                        price = (
+                            _usdt_amount_text(number) if currency == "USDT"
+                            else f"{number:.2f}"
+                        )
+                        facts.append(f"{caption} {price} {currency}")
                 if trade.get("opened_at"):
                     facts.append(f"开仓日期 {trade['opened_at']}")
                 else:

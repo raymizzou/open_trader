@@ -38,8 +38,13 @@ from .paper_exit import EXIT_ACTIONS
 from .paper_report import atomic_private
 
 _PAGE_SIZE = 1000
+_MAX_TRADE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000 - 1
 _ORDER_STATES = {"active", "filled", "cancelled"}
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _utc_now():
+    return datetime.now(UTC)
 
 
 def _utc_ms(ms):
@@ -138,48 +143,59 @@ class _ReceiptReader:
             raise ValueError("invalid Binance receipt page")
         return rows
 
-    def trades(self, symbol, order_id):
-        params = {"symbol": symbol, "orderId": order_id}
-        deals = {}
-        cursor = None
-        while True:
-            rows = self.page("/fapi/v1/userTrades", params)
-            for row in rows:
-                trade_id = _natural(row["id"])
-                if (
-                    str(_natural(row["orderId"])) != order_id
-                    or row["symbol"] != symbol
-                    or row["commissionAsset"] != "USDT"
-                    or (cursor is not None and trade_id < cursor)
-                    or deals.setdefault(trade_id, row) != row
-                ):
-                    raise ValueError("Binance deal identity does not match the order")
-            if len(rows) < _PAGE_SIZE:
-                return list(deals.values())
-            cursor = max(_natural(row["id"]) for row in rows) + 1
-            params["fromId"] = str(cursor)
-
-    def income(self, symbol, kind, start, end):
+    def window(self, endpoint, params, start, end):
         rows = self.page(
-            "/fapi/v1/income",
-            {
-                "symbol": symbol,
-                "incomeType": kind,
+            endpoint,
+            params
+            | {
                 "startTime": str(start),
                 "endTime": str(end),
             },
         )
         if len(rows) < _PAGE_SIZE:
-            return rows
-        # Split inclusive windows without dropping multiple events at a boundary.
+            for row in rows:
+                yield row, start, end
+            return
+        # Subdivide without losing timestamps that appear more than once.
         if start == end:
-            raise ValueError(
-                "Binance income cannot be verified within a truncated millisecond"
-            )
+            raise ValueError("Binance receipt page is truncated within a millisecond")
         middle = (start + end) // 2
-        return self.income(symbol, kind, start, middle) + self.income(
-            symbol, kind, middle + 1, end
-        )
+        yield from self.window(endpoint, params, start, middle)
+        yield from self.window(endpoint, params, middle + 1, end)
+
+    def trades(self, symbol, order_id, start, end):
+        params = {"symbol": symbol, "orderId": order_id}
+        deals = {}
+        while start <= end:
+            last = min(start + _MAX_TRADE_WINDOW_MS, end)
+            for row, first_ms, last_ms in self.window(
+                "/fapi/v1/userTrades",
+                params,
+                start,
+                last,
+            ):
+                trade_id = _natural(row["id"])
+                if (
+                    str(_natural(row["orderId"])) != order_id
+                    or row["symbol"] != symbol
+                    or row["commissionAsset"] != "USDT"
+                    or not first_ms <= _natural(row["time"]) <= last_ms
+                    or deals.setdefault(trade_id, row) != row
+                ):
+                    raise ValueError("Binance deal identity does not match the order")
+            start = last + 1
+        return list(deals.values())
+
+    def income(self, symbol, kind, start, end):
+        return [
+            row
+            for row, _, _ in self.window(
+                "/fapi/v1/income",
+                {"symbol": symbol, "incomeType": kind},
+                start,
+                end,
+            )
+        ]
 
     def order(self, attempt, line, account):
         symbol = normalize_binance_symbol(line["code"])
@@ -189,6 +205,8 @@ class _ReceiptReader:
         executed = _amount(row["executedQty"])
         notional = _amount(row["cumQuote"])
         state = _order_state(row["status"], executed, quantity)
+        created_ms = _natural(row["time"])
+        updated_ms = _natural(row.get("updateTime", created_ms))
         is_exit = line.get("action") in EXIT_ACTIONS
         side = "SELL" if (line["direction"] == "long") == is_exit else "BUY"
         if (
@@ -197,6 +215,10 @@ class _ReceiptReader:
             or row["clientOrderId"] != attempt["token"]
             or row["symbol"] != symbol
             or row["side"] != side
+            or row.get("type") != "MARKET"
+            or row.get("positionSide") != "BOTH"
+            or row.get("reduceOnly", False) is not is_exit
+            or updated_ms < created_ms
             or state != attempt["state"]
             or executed != quantity_decimal(attempt["filled"])
             or quantity != quantity_decimal(attempt["quantity"])
@@ -207,16 +229,28 @@ class _ReceiptReader:
                 "Binance order receipt does not match the official attempt"
             )
 
-        trades = self.trades(symbol, order_id)
+        trades = self.trades(
+            symbol,
+            order_id,
+            max(0, created_ms - 60_000),
+            updated_ms + 60_000,
+        )
         deals = []
         filled = Decimal(0)
         cumulative = Decimal(0)
         for fill in trades:
             price, qty = _amount(fill["price"]), _amount(fill["qty"])
-            if price <= 0 or qty <= 0 or fill.get("side", side) != side:
-                raise ValueError("invalid Binance trade price, quantity or side")
+            quote = price * qty
+            if (
+                price <= 0
+                or qty <= 0
+                or fill.get("side") != side
+                or fill.get("positionSide") != "BOTH"
+                or _amount(fill.get("quoteQty")) != quote
+            ):
+                raise ValueError("invalid Binance One-Way trade receipt")
             filled += qty
-            cumulative += price * qty
+            cumulative += quote
             deals.append(
                 {
                     "deal_id": str(_natural(fill["id"])),
@@ -247,9 +281,27 @@ class _ReceiptReader:
 
 
 def _commissions(trades, income, symbol):
-    matched = defaultdict(list)
+    matched = {
+        str(_natural(fill["id"])): [] for fills in trades.values() for fill in fills
+    }
+    unique = {}
     for row in income:
-        matched[str(row.get("tradeId"))].append(row)
+        trade_id = str(row.get("tradeId"))
+        if trade_id not in matched:
+            continue
+        tran_id = str(_natural(row["tranId"]))
+        if (
+            row.get("symbol") != symbol
+            or row.get("incomeType") != "COMMISSION"
+            or row.get("asset") != "USDT"
+        ):
+            raise ValueError("invalid Binance commission transaction")
+        if tran_id in unique:
+            if unique[tran_id] != row:
+                raise ValueError("conflicting Binance commission transaction")
+            continue
+        unique[tran_id] = row
+        matched[trade_id].append(_amount(row["income"]))
     fees = {}
     for order_id, fills in trades.items():
         if not fills:
@@ -258,13 +310,7 @@ def _commissions(trades, income, symbol):
         for fill in fills:
             charge = _amount(fill["commission"])
             records = matched[str(_natural(fill["id"]))]
-            if (charge and not records) or any(
-                row.get("symbol") != symbol
-                or row.get("incomeType") != "COMMISSION"
-                or row.get("asset") != "USDT"
-                or _amount(row["income"]) != -charge
-                for row in records
-            ):
+            if (not records and charge != 0) or (records and records != [-charge]):
                 raise ValueError("Binance trade commission could not be corroborated")
             total += charge
         fees[order_id] = _decimal_text(total)
@@ -289,7 +335,7 @@ def _funding_fees(income, symbol, first, last):
     return [
         {
             "tran_id": tran_id,
-            "occurred_at": _utc_ms(_natural(row["time"])),
+            "exchange_at": _utc_ms(_natural(row["time"])),
             "amount": _decimal_text(_amount(row["income"])),
         }
         for tran_id, row in sorted(
@@ -302,8 +348,11 @@ def _funding_fees(income, symbol, first, last):
 def _settlement(reader, anchor, symbol, trades, account, flat_at, observed):
     times = [_natural(fill["time"]) for fills in trades.values() for fill in fills]
     first, last = min(times), max(times)
-    confirmed = max(_utc_ms(last), _timestamp(flat_at.isoformat()) if flat_at else "")
-    if confirmed > observed:
+    min_confirmed = max(
+        _utc_ms(last),
+        _timestamp(flat_at.isoformat()) if flat_at else "",
+    )
+    if min_confirmed > observed:
         raise ValueError("Binance flat observation is in the future")
     commissions = reader.income(symbol, "COMMISSION", max(0, first - 5000), last + 5000)
     funding = reader.income(symbol, "FUNDING_FEE", first, last)
@@ -320,13 +369,14 @@ def _settlement(reader, anchor, symbol, trades, account, flat_at, observed):
         "account_id": account,
         "account_market": "CRYPTO",
         "currency": "USDT",
-        "confirmed_at": confirmed,
+        "confirmed_at": observed,
+        "min_confirmed": min_confirmed,
         "fees": fees,
         "funding_fees": funding_fees,
     }
 
 
-def _prior_confirmations(path, account):
+def _prior_settlements(path, account):
     try:
         previous = read_json(path)
     except FileNotFoundError:
@@ -334,10 +384,39 @@ def _prior_confirmations(path, account):
     if previous["schema"] != DOCUMENT_SCHEMA or previous["source"] != "broker_export":
         raise ValueError("invalid prior Binance receipt document")
     return {
-        row["opening_order_id"]: _timestamp(row["confirmed_at"])
+        row["opening_order_id"]: row
         for row in previous["settlements"]
         if row["broker"] == "Binance" and row["account_id"] == account
     }
+
+
+def _bind_observation(row, prior, observed):
+    min_confirmed = row.pop("min_confirmed")
+    funding = {item["tran_id"]: item for item in row["funding_fees"]}
+    if prior is None:
+        for item in funding.values():
+            item["occurred_at"] = item["exchange_at"]
+        return
+
+    confirmed = _timestamp(prior["confirmed_at"])
+    if not min_confirmed <= confirmed <= observed:
+        raise ValueError("prior Binance confirmation is outside the verified interval")
+    prior_funding = {item["tran_id"]: item for item in prior["funding_fees"]}
+    if not prior_funding.keys() <= funding.keys():
+        raise ValueError("Binance collection omits previously observed funding")
+    row["confirmed_at"] = confirmed
+    for tran_id, item in funding.items():
+        old = prior_funding.get(tran_id)
+        if old is None:
+            item["occurred_at"] = observed
+            continue
+        if (
+            _amount(old["amount"]) != _amount(item["amount"])
+            or "exchange_at" in old
+            and _timestamp(old["exchange_at"]) != item["exchange_at"]
+        ):
+            raise ValueError("Binance collection changes previously observed funding")
+        item["occurred_at"] = old["occurred_at"]
 
 
 def _encode(value):
@@ -374,11 +453,15 @@ def _publish_package(
     directory, reader, orders, settlements, bindings, observed, account
 ):
     normalized = directory / "binance-normalized.json"
-    previous = _prior_confirmations(normalized, account)
+    previous = _prior_settlements(normalized, account)
+    collected = {
+        binding.get("opening_order_id", binding["order_id"]) for binding in bindings
+    }
+    settled = {row["opening_order_id"] for row in settlements}
+    if (previous.keys() & collected) - settled:
+        raise ValueError("Binance collection cannot reverify a previous settlement")
     for row in settlements:
-        prior = previous.get(row["opening_order_id"])
-        if prior is not None and row["confirmed_at"] <= prior <= observed:
-            row["confirmed_at"] = prior
+        _bind_observation(row, previous.get(row["opening_order_id"]), observed)
     raw_path = directory / "binance-raw.json"
     raw = _encode(redact_payload(reader.responses, reader.client.secrets))
     document = _encode(
@@ -442,7 +525,7 @@ def collect_binance(
             reader.sync_clock()
         orders, bindings, settlements = [], [], []
         pending = 0
-        observed = _timestamp((now or datetime.now(UTC)).isoformat())
+        observed = _timestamp((now if now is not None else _utc_now()).isoformat())
         with localcontext(Context(prec=64)):
             for anchor, entries in rounds.items():
                 trades = {}
