@@ -400,6 +400,7 @@ def stored_status(
     completed=True,
     standalone_holdings=False,
     revision=None,
+    crypto_kelly=True,
 ):
     from .kelly_paper_source import has_position_history, read_execution
     from .paper_entry import PaperEntry
@@ -481,7 +482,7 @@ def stored_status(
         status = merge_standalone_exits(status, execution=execution)
         rows = status.get("held_exits", ())
         if info is not None and rows:
-            with_exit_results(root, info, rows, now)
+            with_exit_results(root, info, rows, now, crypto_kelly=crypto_kelly)
         for row in rows:
             row.pop("exit_attempt", None)
         return status
@@ -662,7 +663,7 @@ def stored_status(
         return project_completed(status, execution)
 
 
-def with_exit_results(root, info, rows, now):
+def with_exit_results(root, info, rows, now, *, crypto_kelly=True):
     import sqlite3
     from collections import defaultdict
     from datetime import UTC, datetime, time, timedelta
@@ -685,28 +686,39 @@ def with_exit_results(root, info, rows, now):
         ends = starts + timedelta(days=1)
         window = tuple(at.astimezone(UTC).isoformat(timespec="microseconds")
                        for at in (starts, ends))
+        attempts = {
+            row["exit_attempt"] for row in rows
+            if row.get("state") == "filled" and isinstance(row.get("exit_attempt"), str)
+        }
+        attempt_clause = ""
+        if attempts:
+            placeholders = ",".join("?" for _ in attempts)
+            attempt_clause = f" OR h.exit_attempt IN ({placeholders})"
         with localcontext(prec=64), KellyLedger(ledger).read() as db:
             require_formal_ledger(db)
             if not has_held_exit_rounds(db):
                 return
             by_attempt, primary = defaultdict(list), defaultdict(list)
             for record in db.execute(
-                """SELECT r.instrument_key, r.direction, r.net_pnl, r.currency,
+                f"""SELECT r.instrument_key, r.direction, r.net_pnl, r.currency,
                           r.closed_at, r.round_id, h.exit_attempt, h.exit_report_ref,
                           MIN(e.occurred_at) AS settled
                    FROM held_exit_rounds h JOIN rounds r USING (round_id)
                    LEFT JOIN trade_events e ON e.round_id=r.round_id
                      AND e.event_type='settle'
                    WHERE r.environment='SIMULATE'
-                     AND (h.exit_report_ref=? OR (r.closed_at>=? AND r.closed_at<?))
+                     AND (h.exit_report_ref=? OR (r.closed_at>=? AND r.closed_at<?)
+                          {attempt_clause})
                    GROUP BY r.round_id""",
-                (reference, *window),
+                (reference, *window, *attempts),
             ):
+                if not crypto_kelly and record["currency"] == "USDT":
+                    continue
                 exact = record["exit_report_ref"] == reference
                 closed = instant(record["closed_at"])
                 today = closed is not None and starts <= closed < ends
                 code = record["instrument_key"]
-                if exact or today:
+                if exact or today or record["exit_attempt"] in attempts:
                     by_attempt[record["exit_attempt"], code].append((exact, record))
                 if exact:
                     primary[code].append(record)
@@ -1222,15 +1234,18 @@ def verified_display(root, info, *, manifest=None):
     source = frozen_report(root, report_day, revision, info["source"]["commit"])
     with_kelly = manifest.get("kelly") is True
     presentation = manifest.get("presentation")
-    if presentation is not None and (
-        not isinstance(presentation, str) or presentation not in _KELLY_TABLE_VERSIONS
-    ):
+    crypto_kelly = manifest.get("crypto_kelly", False)
+    known_presentation = presentation is None or (
+        isinstance(presentation, str) and presentation in _KELLY_TABLE_VERSIONS
+    )
+    if type(crypto_kelly) is not bool or not known_presentation:
         raise ValueError("daily display presentation is unavailable")
     is_decoupled = presentation in _DECOUPLED_PRESENTATIONS
     paper = stored_status(
         root, report_day, as_of, info, selection=source.selection,
         completed=presentation in _MODERN_PRESENTATIONS,
         standalone_holdings=is_decoupled,
+        crypto_kelly=crypto_kelly,
     )
     snapshot = None
     if presentation in _MANUAL_PRESENTATIONS:
@@ -1256,6 +1271,7 @@ def verified_display(root, info, *, manifest=None):
             manual=snapshot,
             allow_fallback=is_decoupled,
             standalone=None,
+            crypto_kelly=crypto_kelly,
         )
     if paper is None and not with_kelly and presentation is None:
         raise ValueError("daily display state does not match")
@@ -1468,6 +1484,7 @@ def refresh_report(
             "display_sha256": sha256(output).hexdigest(),
             "as_of": now.isoformat(),
             "presentation": presentation,
+            "crypto_kelly": True,
         }
         if snapshot is not None:
             manifest["manual_events"] = snapshot["event_ids"]

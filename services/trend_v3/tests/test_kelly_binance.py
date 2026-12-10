@@ -1598,3 +1598,305 @@ def test_kelly_preserves_usdt_average_precision():
     assert "买入均价 0.0031 USDT · 卖出均价 0.0049 USDT" in markup
     assert "买入均价 50656.10 USDT · 卖出均价 50700.00 USDT" in markup
     assert "买入均价 12.34 USD · 卖出均价 12.35 USD" in markup
+
+
+def test_pre_crypto_display_manifest_authenticates_open_btc(
+    tmp_path, monkeypatch, capsys
+):
+    opened, _ = open_btc(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        now=NOW,
+        order_id=62410,
+        quantity="0.003",
+    )
+    directory = opened.root / "reports/_evidence" / DAY / "v02"
+    info_path = directory / "report-verification.json"
+    info = json.loads(info_path.read_bytes())
+    source_reader = directory / "reader-original.html"
+    reader = opened.root / "reports" / f"{DAY}.html"
+    original = (
+        source_reader.read_text()
+        .replace(
+            "</html>",
+            '<section id="kelly"><h2>当前凯利胜率</h2>'
+            '<p class="positions-note">未接入</p></section></html>',
+        )
+        .encode()
+    )
+    source_reader.write_bytes(original)
+    info["report_sha256"] = sha256(original).hexdigest()
+    private_input(directory, info_path.name, info)
+    report = frozen_report(opened.root, DAY, "v02", RELEASE)
+    paper = stored_status(
+        opened.root,
+        DAY,
+        opened.clock.at,
+        info,
+        selection=report.selection,
+        standalone_holdings=True,
+    )
+    kelly = kelly_for(opened, opened.clock.at)
+    assert [trade["quantity"] for trade in kelly["trades"]] == ["0.003"]
+    # The base projection showed the verified holding in the simulation section
+    # but did not show an open Binance row in the Kelly table.
+    base = display_bytes(
+        original,
+        paper,
+        DAY,
+        "v02",
+        kelly=kelly | {"trades": []},
+        presentation="kelly-table-v7",
+    )
+    manifest = {
+        "report_date": DAY,
+        "revision": "v02",
+        "source": info["source"],
+        "source_sha256": info["report_sha256"],
+        "as_of": opened.clock.at.isoformat(),
+        "presentation": "kelly-table-v7",
+        "kelly": True,
+        "display_sha256": sha256(base).hexdigest(),
+    }
+    manifest_path = private_input(directory, "paper-display.json", manifest)
+    reader.write_bytes(base)
+    assert verified_display(opened.root, info) == base
+
+    refresh_report(opened.root, DAY, RELEASE, opened.clock.at)
+    refreshed = json.loads(manifest_path.read_bytes())
+    assert refreshed["presentation"] == "kelly-table-v7"
+    assert refreshed["crypto_kelly"] is True
+    display = verified_display(opened.root, info)
+    assert display == reader.read_bytes()
+    assert display != base and "0.003 BTC" in display.decode()
+    assert verified_display(opened.root, info, manifest=manifest) == base
+    with pytest.raises(ValueError, match="daily display presentation is unavailable"):
+        verified_display(opened.root, info, manifest=refreshed | {"crypto_kelly": 1})
+
+
+def freeze_kelly_display(opened, info):
+    day, revision = info["report_date"], info["revision"]
+    refresh_report(opened.root, day, RELEASE, opened.clock.at)
+    directory = opened.root / "reports/_evidence" / day / revision
+    manifest = json.loads((directory / "paper-display.json").read_bytes())
+    assert manifest["as_of"] == opened.clock.at.isoformat()
+    return manifest, verified_display(opened.root, info, manifest=manifest)
+
+
+def funding_record(at, tran_id, amount):
+    return {
+        "symbol": "BTCUSDT",
+        "asset": "USDT",
+        "incomeType": "FUNDING_FEE",
+        "tranId": tran_id,
+        "income": amount,
+        "time": int(at.timestamp() * 1000),
+    }
+
+
+def test_binance_settlement_and_funding_first_import_preserve_intervening_displays(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    install_kelly_reader(monkeypatch)
+    opened, fills, _ = round_fixture(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        close_price="50100",
+    )
+    ledger = new_ledger(opened, capsys)
+    package = tmp_path / "receipt"
+    fake = ReceiptTransport(fills)
+    collect_receipts(opened, monkeypatch, capsys, package, fake)
+    assert sync_package(opened, capsys, ledger, package)["closed_pending_costs"] == 1
+
+    opened.clock.at += timedelta(seconds=10)
+    fake.confirm_commissions()
+    collect_receipts(opened, monkeypatch, capsys, package, fake)
+    opened.clock.at += timedelta(seconds=10)
+    pending_edition = crypto_exit.prepare_exits(opened.root, opened.clock.at, "v04", [])
+    info = crypto_exit.publish_fixture(tmp_path, pending_edition)
+    pending_manifest, pending_display = freeze_kelly_display(opened, info)
+    assert "费用及净结果待结算" in pending_display.decode()
+    opened.clock.at += timedelta(seconds=10)
+    t3 = opened.clock.at
+    assert sync_package(opened, capsys, ledger, package)["confirmed_samples"] == 1
+    assert (
+        verified_display(opened.root, info, manifest=pending_manifest)
+        == pending_display
+    )
+    _, settled = freeze_kelly_display(opened, info)
+    assert "已结算 盈利 0.10 USDT" in settled.decode()
+
+    opened.clock.at += timedelta(seconds=10)
+    fake.income["FUNDING_FEE"] = [
+        funding_record(fills[0][1] + timedelta(seconds=3), 62420, "-0.20"),
+    ]
+    collect_receipts(opened, monkeypatch, capsys, package, fake)
+    opened.clock.at += timedelta(seconds=10)
+    evidence = crypto_exit.prepare_exits(opened.root, opened.clock.at, "v05", [])
+    later = crypto_exit.publish_fixture(tmp_path, evidence)
+    old_funding_manifest, old_funding_display = freeze_kelly_display(opened, later)
+    assert "已结算 盈利 0.10 USDT" in old_funding_display.decode()
+
+    opened.clock.at += timedelta(seconds=10)
+    t6 = opened.clock.at
+    assert sync_package(opened, capsys, ledger, package)["confirmed_samples"] == 1
+    assert (
+        verified_display(
+            opened.root,
+            later,
+            manifest=old_funding_manifest,
+        )
+        == old_funding_display
+    )
+    _, adjusted = freeze_kelly_display(opened, later)
+    assert "已结算 亏损 -0.10 USDT" in adjusted.decode()
+    assert sql(
+        ledger,
+        """
+        SELECT occurred_at FROM trade_events
+        WHERE event_type='settle' OR event_key LIKE 'binance-funding/%'
+        ORDER BY occurred_at
+    """,
+    ) == [
+        (t3.astimezone(UTC).isoformat(timespec="microseconds"),),
+        (t6.astimezone(UTC).isoformat(timespec="microseconds"),),
+    ]
+
+
+def test_binance_fresh_collection_directory_replays_existing_ledger(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    opened, fills, _ = round_fixture(tmp_path, monkeypatch, capsys)
+    ledger = new_ledger(opened, capsys)
+    fake = ReceiptTransport(fills)
+    fake.confirm_commissions()
+    event = funding_record(fills[0][1] + timedelta(seconds=3), 62430, "-0.20")
+    fake.income["FUNDING_FEE"] = [event]
+    first = tmp_path / "dir1"
+    collect_receipts(opened, monkeypatch, capsys, first, fake)
+    assert sync_package(opened, capsys, ledger, first)["confirmed_samples"] == 1
+    tables = ("rounds", "trade_events", "held_exit_rounds")
+    original = {table: sql(ledger, f"SELECT * FROM {table}") for table in tables}
+
+    opened.clock.at += timedelta(seconds=10)
+    second = tmp_path / "dir2"
+    collect_receipts(opened, monkeypatch, capsys, second, fake)
+    assert sync_package(opened, capsys, ledger, second)["confirmed_samples"] == 1
+    assert {
+        table: sql(ledger, f"SELECT * FROM {table}") for table in tables
+    } == original
+
+    for name, funding in (
+        ("mutated", [event | {"income": "-0.21"}]),
+        ("omitted", []),
+    ):
+        opened.clock.at += timedelta(seconds=10)
+        rejected = tmp_path / name
+        fake.income["FUNDING_FEE"] = funding
+        collect_receipts(opened, monkeypatch, capsys, rejected, fake)
+        with pytest.raises(SystemExit) as exc:
+            sync_package(opened, capsys, ledger, rejected)
+        assert exc.value.code == 1
+        capsys.readouterr()
+        assert {
+            table: sql(ledger, f"SELECT * FROM {table}") for table in tables
+        } == original
+
+    extended = tmp_path / "superset"
+    fake.income["FUNDING_FEE"] = [
+        event,
+        funding_record(fills[0][1] + timedelta(seconds=5), 62431, "+0.05"),
+    ]
+    collect_receipts(opened, monkeypatch, capsys, extended, fake)
+    opened.clock.at += timedelta(seconds=10)
+    assert sync_package(opened, capsys, ledger, extended)["confirmed_samples"] == 1
+    events = sql(ledger, "SELECT * FROM trade_events")
+    assert events[:-1] == original["trade_events"]
+    assert len(events) == len(original["trade_events"]) + 1
+    assert sql(ledger, "SELECT net_pnl FROM rounds") == [("-0.15",)]
+
+
+def test_exit_settlement_follows_verified_attempt_across_taipei_midnight(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    install_kelly_reader(monkeypatch)
+    opened, entry = open_btc(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        now=NOW,
+        order_id=62440,
+        quantity="0.002",
+    )
+    entry_at = opened.clock.at
+    opened.clock.at = opened.clock.at.replace(hour=23, minute=59, second=57)
+    signal = btc_observation(opened) | {"labels": ["危险信号"]}
+    close_plan, _, cli = crypto_exit.plan_exit_edition(
+        tmp_path,
+        opened,
+        capsys,
+        "v03",
+        [signal],
+    )
+    crypto_exit.fill_reduction(opened.http, order_id=62441, remaining="0.002")
+    submit = opened.http.responses["POST", "/fapi/v1/order"]
+
+    def profitable_close(params):
+        receipt = submit(params)
+        receipt.update(avgPrice="50100", cumQuote="100.2")
+        return receipt
+
+    opened.http.responses["POST", "/fapi/v1/order"] = profitable_close
+    crypto_exit.confirm_exit(tmp_path, opened, close_plan)
+    opened.http.calls.clear()
+    assert paper_cli.main([*cli, "approve", close_plan["id"]]) == 0
+    capsys.readouterr()
+    final_fill_at = opened.clock.at
+    assert final_fill_at.strftime("%H:%M:%S%z") == "23:59:59+0800"
+    [(_, sent)] = binance_writes(opened.http)
+    order = opened.http.responses["GET", "/fapi/v1/order"](
+        {"origClientOrderId": sent["newClientOrderId"]},
+    )
+    assert standalone_completed_exits(opened.root, DAY, final_fill_at) == {}
+
+    opened.clock.at += timedelta(seconds=6)
+    [risk] = opened.http.responses["GET", "/fapi/v2/positionRisk"](
+        {"symbol": "BTCUSDT"}
+    )
+    risk["positionAmt"] = "0"
+    opened.http.responses["GET", "/fapi/v2/account"]["positions"].clear()
+    assert paper_cli.main([*cli, "reconcile", close_plan["id"]]) == 0
+    capsys.readouterr()
+    new_day = opened.clock.at.date().isoformat()
+    [closed] = standalone_completed_exits(
+        opened.root, new_day, opened.clock.at
+    ).values()
+    assert (
+        closed["closed_at"] == new_day
+        and closed["exit_attempt"] == order["clientOrderId"]
+    )
+
+    ledger = new_ledger(opened, capsys)
+    fake = ReceiptTransport([(entry, entry_at, "0.05"), (order, final_fill_at, "0.05")])
+    fake.confirm_commissions()
+    package = tmp_path / "receipt"
+    opened.clock.at += timedelta(seconds=5)
+    collect_receipts(opened, monkeypatch, capsys, package, fake)
+    assert sync_package(opened, capsys, ledger, package)["confirmed_samples"] == 1
+    assert sql(ledger, "SELECT closed_at FROM rounds") == [
+        (final_fill_at.astimezone(UTC).isoformat(timespec="microseconds"),),
+    ]
+    evidence = crypto_exit.prepare_exits(opened.root, opened.clock.at, "v01", [])
+    next_info = crypto_exit.publish_fixture(tmp_path, evidence)
+    _, display = freeze_kelly_display(opened, next_info)
+    assert "已结算 盈利 0.10 USDT" in display.decode()
+    assert "费用及净结果待结算" not in display.decode()

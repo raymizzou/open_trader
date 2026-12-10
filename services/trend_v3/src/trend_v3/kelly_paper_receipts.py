@@ -520,10 +520,18 @@ def _settle_binance(db, ledger, round_id, identity, orders, settlement, observed
     if closed_at is None or not closed_at <= at <= observed_at:
         raise ValueError("settlement requires a confirmed closed round")
     settle_key = "binance-settle/" + round_id
-    prior_confirmation = db.execute(
-        "SELECT 1 FROM trade_events WHERE round_id=? AND event_key=? AND occurred_at=?",
-        (round_id, settle_key, at),
-    ).fetchone() is not None
+    settle_row = db.execute(
+        "SELECT occurred_at FROM trade_events WHERE round_id=? AND event_key=?",
+        (round_id, settle_key),
+    ).fetchone()
+    settle_at = settle_row[0] if settle_row is not None else observed_at
+    if not closed_at <= settle_at <= observed_at:
+        raise ValueError("stored Binance settlement is outside the observed interval")
+    existing_adj = dict(db.execute(
+        "SELECT event_key, occurred_at FROM trade_events "
+        "WHERE round_id=? AND event_type='adjustment'",
+        (round_id,),
+    ))
     adjustments = [
         _Event(
             "binance-commission/" + fingerprint([account, order_id]),
@@ -536,32 +544,30 @@ def _settle_binance(db, ledger, round_id, identity, orders, settlement, observed
     for tran_id, occurred, amount, exchange_at in settlement["funding_fees"]:
         if (
             not opened_at <= occurred <= observed_at
-            or occurred > at and not prior_confirmation
+            or occurred > at and settle_row is None
             or exchange_at is not None and (
                 not opened_at < exchange_at <= closed_at or exchange_at > occurred
             )
         ):
             raise ValueError("invalid Binance funding timestamp")
+        fund_key = "binance-funding/" + fingerprint([account, tran_id])
+        first_seen = (
+            observed_at if settle_row is not None and exchange_at is not None
+            else occurred
+        )
+        adj_at = existing_adj.get(fund_key, first_seen)
         adjustments.append(_Event(
-            "binance-funding/" + fingerprint([account, tran_id]),
-            occurred, "adjustment", None, None, _decimal_text(amount),
+            fund_key, adj_at, "adjustment", None, None, _decimal_text(amount),
             "binance-funding-ref/" + fingerprint([account, anchor, tran_id]),
         ))
-    previous = {
-        row[0] for row in db.execute(
-            "SELECT event_key FROM trade_events "
-            "WHERE round_id=? AND event_type='adjustment'",
-            (round_id,),
-        )
-    }
-    if not previous <= {event.event_key for event in adjustments}:
+    if not existing_adj.keys() <= {event.event_key for event in adjustments}:
         raise ValueError(
             "settlement omits previously imported adjustments for this round"
         )
     for event in adjustments:
         ledger._save_cash_event(db, round_id, event)
     ledger._save_cash_event(db, round_id, _Event(
-        settle_key, at, "settle", None, None, None,
+        settle_key, settle_at, "settle", None, None, None,
         "binance-settlement/" + fingerprint([account, anchor]),
     ))
 

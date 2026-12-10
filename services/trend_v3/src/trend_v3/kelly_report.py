@@ -51,6 +51,7 @@ HELD_EXIT_KELLY = "trend-v3-held-exit-kelly/v1"
 _DISCIPLINE_VERSION = re.compile(r"v[0-9]+(?:\.[0-9]+)*")
 
 _POSITION_FIELDS = ("code", "market", "product", "currency")
+_CRYPTO_ROUND_SQL = "(r.currency='USDT' AND r.instrument_key GLOB 'CC.*')"
 _UNVERIFIED = (AttributeError, KeyError, OSError, TypeError, ValueError, sqlite3.Error)
 _INVALID_DATE = object()
 
@@ -539,18 +540,20 @@ def _prior_complete_catalog(root, report_day, revision, cutoff, as_of):
     return []
 
 
-def _ledger_groups(ledger, as_of):
+def _ledger_groups(ledger, as_of, *, crypto_kelly=True):
     """Extract verified SIMULATE source groups from paper-kelly.sqlite <= as_of."""
     if ledger is None:
         return set()
     found = set()
     rows = ledger.execute(
-        """SELECT r.source_group, r.opened_at, r.closed_at, r.net_pnl,
+        f"""SELECT r.source_group, r.opened_at, r.closed_at, r.net_pnl,
                   MIN(e.occurred_at) AS settled_at
            FROM rounds AS r LEFT JOIN trade_events AS e
                ON e.round_id=r.round_id AND e.event_type='settle'
            WHERE r.environment='SIMULATE'
-           GROUP BY r.round_id"""
+             AND (? OR NOT {_CRYPTO_ROUND_SQL})
+           GROUP BY r.round_id""",
+        (crypto_kelly,),
     )
     for row in rows:
         group = row["source_group"]
@@ -741,7 +744,7 @@ def _ledger_agrees(ledger, source, group, line, attempt, as_of):
     )
 
 
-def _open_trades(root, as_of, groups, ledger):
+def _open_trades(root, as_of, groups, ledger, *, crypto_kelly=True):
     evidence_root = root / "reports/_evidence"
     database = evidence_root / ".paper-entry/state.sqlite3"
     if not database.exists():
@@ -755,7 +758,7 @@ def _open_trades(root, as_of, groups, ledger):
             position_at, position = positions[key]
             crypto = position.get("product") == "crypto"
             if crypto:
-                if position.get("attribution_verified") is not True:
+                if not crypto_kelly or position.get("attribution_verified") is not True:
                     continue
                 trims = position.get("take_profit_attempts", ())
                 candidates = [row for row in candidates if row[0] not in trims]
@@ -871,12 +874,12 @@ def _held_exit_cohort(report):
     return True, rule["version"]
 
 
-def _settled_held_exits(ledger, as_of, *, crypto_only=False):
+def _settled_held_exits(ledger, as_of, *, crypto_only=False, crypto_kelly=True):
     """Read only imported, fee-settled official held exits."""
     if ledger is None or not has_held_exit_rounds(ledger):
         return []
     rows = ledger.execute(
-        """SELECT r.round_id, r.instrument_key, r.source_group, r.report_ref,
+        f"""SELECT r.round_id, r.instrument_key, r.source_group, r.report_ref,
                   r.currency, r.direction, r.opened_at, r.closed_at, r.net_pnl,
                   r.return_base,
                   h.discipline_version, h.discipline_release, h.discipline_sha256,
@@ -885,10 +888,11 @@ def _settled_held_exits(ledger, as_of, *, crypto_only=False):
            JOIN trade_events e USING (round_id)
            WHERE r.environment='SIMULATE' AND r.direction IN ('long', 'short')
              AND e.event_type='settle' AND r.net_pnl IS NOT NULL
-             AND (NOT ? OR (r.currency='USDT' AND r.instrument_key GLOB 'CC.*'))
+             AND (NOT ? OR {_CRYPTO_ROUND_SQL})
+             AND (? OR NOT {_CRYPTO_ROUND_SQL})
            GROUP BY r.round_id
            ORDER BY r.closed_at, r.instrument_key, r.round_id""",
-        (crypto_only,),
+        (crypto_only, crypto_kelly),
     )
     settled = []
     with localcontext(prec=64):
@@ -1647,7 +1651,7 @@ def _cohort_details(settled):
     return result
 
 
-def _settled_count(ledger, report, groups, as_of, held=()):
+def _settled_count(ledger, report, groups, as_of, held=(), *, crypto_kelly=True):
     """Count the same frozen simulation scope as the formal Kelly preview."""
     if ledger is None:
         return None
@@ -1658,8 +1662,9 @@ def _settled_count(ledger, report, groups, as_of, held=()):
         FROM rounds AS r LEFT JOIN trade_events AS e
             ON e.round_id=r.round_id AND e.event_type='settle'
         WHERE r.environment='SIMULATE' AND ({scope}) AND r.net_pnl IS NOT NULL
+          AND (? OR NOT {_CRYPTO_ROUND_SQL})
         GROUP BY r.round_id""",
-        params,
+        (*params, crypto_kelly),
     )
     for group, closed_at, net_pnl, settled_at in rows:
         if group not in groups:
@@ -1718,6 +1723,7 @@ def _group_metrics(rounds, manual=()):
 
 def _scoped_metrics(
     ledger, report, groups, as_of, held=(), *, with_samples=False, manual=None,
+    crypto_kelly=True,
 ):
     if ledger is None:
         return ({}, {}) if with_samples else {}
@@ -1739,8 +1745,9 @@ def _scoped_metrics(
         FROM rounds AS r LEFT JOIN trade_events AS e
             ON e.round_id=r.round_id AND e.event_type='settle'
         WHERE r.environment='SIMULATE' AND ({scope}) AND r.net_pnl IS NOT NULL
+          AND (? OR NOT {_CRYPTO_ROUND_SQL})
         GROUP BY r.round_id""",
-        params,
+        (*params, crypto_kelly),
     )
     with localcontext(prec=64):
         for row in rounds:
@@ -1812,6 +1819,7 @@ def report_kelly(
     manual=_READ_MANUAL,
     allow_fallback=True,
     standalone=_READ_STANDALONE,
+    crypto_kelly=True,
 ):
     """Return only allowlisted facts from the selected report and read-only store."""
     cutoff = instant(report.info.get("cutoff"))
@@ -1843,6 +1851,7 @@ def report_kelly(
                 selection=report.selection,
                 standalone_holdings=True,
                 revision=report.info["revision"],
+                crypto_kelly=crypto_kelly,
             )
         except _UNVERIFIED:
             standalone_paper = None
@@ -1898,11 +1907,15 @@ def report_kelly(
             fallback_ledger_groups = set()
             if ledger_ok:
                 try:
-                    fallback_ledger_groups |= _ledger_groups(ledger, as_of)
+                    fallback_ledger_groups |= _ledger_groups(
+                        ledger, as_of, crypto_kelly=crypto_kelly,
+                    )
                 except _UNVERIFIED:
                     pass
                 try:
-                    cached_open_trades = _open_trades(root, as_of, None, ledger)
+                    cached_open_trades = _open_trades(
+                        root, as_of, None, ledger, crypto_kelly=crypto_kelly,
+                    )
                     fallback_ledger_groups |= {
                         row["group"] for row in cached_open_trades
                     }
@@ -1948,7 +1961,9 @@ def report_kelly(
                     )
                 )
                 settled = (
-                    _settled_held_exits(ledger, as_of, crypto_only=gross)
+                    _settled_held_exits(
+                        ledger, as_of, crypto_only=gross, crypto_kelly=crypto_kelly,
+                    )
                     if cumulative else []
                 )
                 if gross_rows:
@@ -1956,13 +1971,15 @@ def report_kelly(
                 cohorts = _cohort_details(settled)
                 historical_groups = sorted(cohorts.keys() - set(groups))
                 current = [row for row in settled if row["discipline"] == rule]
-                samples = _settled_count(ledger, report, groups, as_of, current)
+                samples = _settled_count(
+                    ledger, report, groups, as_of, current, crypto_kelly=crypto_kelly,
+                )
                 if samples is not None:
                     samples += manual_count
                 metrics, aggregate_samples = _scoped_metrics(
                     ledger, report, groups, as_of,
                     [row for row in current if row["group"] in groups],
-                    with_samples=True, manual=manual_groups,
+                    with_samples=True, manual=manual_groups, crypto_kelly=crypto_kelly,
                 )
                 if ledger is None and (gross_rows is not None or manual_groups):
                     visible = groups if gross_rows is not None else manual_groups
@@ -1982,7 +1999,9 @@ def report_kelly(
                         row for row in cached_open_trades if row["group"] in group_set
                     ]
                 else:
-                    trades = _open_trades(root, as_of, groups, ledger)
+                    trades = _open_trades(
+                        root, as_of, groups, ledger, crypto_kelly=crypto_kelly,
+                    )
                 if rule is None and cohorts:
                     samples = None
                     metrics = {

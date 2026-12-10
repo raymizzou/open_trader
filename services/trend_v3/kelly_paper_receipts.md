@@ -87,9 +87,10 @@ income records and attributes funding within the verified holding window. An
 empty funding list and a fee of `"0"` mean confirmed zero. Unverified costs
 keep the round pending. The first `confirmed_at` records collection time.
 Funding discovered on a later collection uses that collection time for
-`occurred_at`, preserving earlier reports. When importing a later funding
-adjustment, retain the original `confirmed_at` and all previously imported
-adjustments.
+`occurred_at` in the receipt. The ledger exposes settlement and later
+collected funding from the time each first enters that ledger. Replays retain
+the original ledger event times. When importing a later funding adjustment,
+retain the original `confirmed_at` and all previously imported adjustments.
 
 ## Prepare receipt evidence
 
