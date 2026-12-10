@@ -6,6 +6,7 @@ import errno
 import hashlib
 import hmac
 import json
+import math
 import os
 import queue
 import secrets
@@ -49,6 +50,14 @@ class ProbeResult:
     status: str
     window_key: str | None = None
     reason: str | None = None
+    login_window_visible: bool = False
+
+
+class _CGRect(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_double), ("y", ctypes.c_double),
+        ("width", ctypes.c_double), ("height", ctypes.c_double),
+    ]
 
 
 def call_before(deadline, operation):
@@ -152,10 +161,16 @@ def macos_windows():
     ptr, index = ctypes.c_void_p, ctypes.c_long
     functions = (
         (cg.CGWindowListCopyWindowInfo, [ctypes.c_uint32, ctypes.c_uint32], ptr),
+        (
+            cg.CGRectMakeWithDictionaryRepresentation,
+            [ptr, ctypes.POINTER(_CGRect)],
+            ctypes.c_bool,
+        ),
         (cf.CFArrayGetCount, [ptr], index),
         (cf.CFArrayGetValueAtIndex, [ptr, index], ptr),
         (cf.CFDictionaryGetValue, [ptr, ptr], ptr),
         (cf.CFNumberGetValue, [ptr, ctypes.c_int, ptr], ctypes.c_bool),
+        (cf.CFBooleanGetValue, [ptr], ctypes.c_bool),
         (cf.CFStringGetCString, [ptr, ptr, index, ctypes.c_uint32], ctypes.c_bool),
         (cf.CFRelease, [ptr], None),
     )
@@ -170,6 +185,8 @@ def macos_windows():
         ("name", "kCGWindowName", str), ("owner", "kCGWindowOwnerName", str),
     )
     keys = [(name, ptr.in_dll(cg, symbol), kind) for name, symbol, kind in fields]
+    onscreen_key = ptr.in_dll(cg, "kCGWindowIsOnscreen")
+    bounds_key = ptr.in_dll(cg, "kCGWindowBounds")
     # kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements.
     windows = cg.CGWindowListCopyWindowInfo(1 << 4, 0)
     if not windows:
@@ -193,6 +210,15 @@ def macos_windows():
                     label = ctypes.create_string_buffer(1024)
                     if cf.CFStringGetCString(value, label, len(label), 0x08000100):
                         window[name] = label.value.decode("utf-8")
+            onscreen = cf.CFDictionaryGetValue(entry, onscreen_key)
+            window["is_onscreen"] = bool(onscreen and cf.CFBooleanGetValue(onscreen))
+            bounds = cf.CFDictionaryGetValue(entry, bounds_key)
+            if bounds:
+                rect = _CGRect()
+                if cg.CGRectMakeWithDictionaryRepresentation(
+                    bounds, ctypes.byref(rect),
+                ):
+                    window.update(width=rect.width, height=rect.height)
             result.append(window)
     finally:
         cf.CFRelease(windows)
@@ -206,10 +232,35 @@ def window_key(windows, pids):
             type(pid) is int and pid > 0 and window.get("layer") == 0
             and pid in pids and window.get("owner") == "WeChat"
             and window.get("name") == "趋势动物Pro"
+            and window.get("is_onscreen", True) is True
         ):
             number = window.get("window_number")
             return f"{pid}:{number}" if number is not None else str(pid)
     return None
+
+
+def visible_login_window(windows, pids):
+    has_login = False
+    for window in windows:
+        pid = window.get("pid")
+        if not (
+            type(pid) is int and pid > 0 and pid in pids and window.get("layer") == 0
+            and window.get("owner") in {"WeChat", "微信"}
+            and window.get("name") in {"WeChat", "微信"}
+            and window.get("is_onscreen", True) is True
+        ):
+            continue
+        width, height = window.get("width", 0), window.get("height", 0)
+        if not (
+            isinstance(width, (int, float)) and isinstance(height, (int, float))
+            and math.isfinite(width) and math.isfinite(height)
+        ):
+            continue
+        if width >= 700 and height >= 500:
+            return False
+        if width >= 150 and height >= 150:
+            has_login = True
+    return has_login
 
 
 def probe_wechat_window(
@@ -237,12 +288,20 @@ def probe_wechat_window(
         )
     try:
         get_windows = window_list_provider or macos_windows
-        key = call_before(deadline, lambda: window_key(get_windows(), pids))
+
+        def inspect_windows():
+            windows = list(get_windows())
+            key = window_key(windows, pids)
+            if key is not None:
+                return ProbeResult("window_visible", window_key=key)
+            return ProbeResult(
+                "mini_program_closed",
+                login_window_visible=visible_login_window(windows, pids),
+            )
+
+        return call_before(deadline, inspect_windows)
     except Exception:
         return ProbeResult("probe_unavailable", reason="window_probe_failed")
-    return ProbeResult("window_visible", window_key=key) if key else ProbeResult(
-        "mini_program_closed",
-    )
 
 
 def canonical_path(path):
@@ -560,6 +619,8 @@ def alert_payload(kind, day, now):
 
 def update_probe_state(home, path, probe, visual, day, now, notify):
     state = read_probe_state(path)
+    if probe.status == "window_visible":
+        state.pop("last_reopen_blocked_at", None)
     checked_at = now.isoformat()
     state["last_probe"] = {
         "status": probe.status, "checked_at": checked_at,
@@ -625,17 +686,21 @@ def fresh_visual(visual, incident):
     )
 
 
-def can_auto_reverify(visual, state, probe, day, now):
-    blocked_at = instant(visual.get("blocked_at"))
-    if (
-        visual.get("login_blocked") is not True or blocked_at is None
-        or probe.status != "window_visible" or now < blocked_at + REVERIFY_COOLDOWN
-    ):
+def reverify_cooldown_elapsed(blocked_at, now):
+    blocked_at = instant(blocked_at)
+    if blocked_at is None or now < blocked_at + REVERIFY_COOLDOWN:
         return False
     blocked_hour = blocked_at.astimezone(now.tzinfo).replace(
         minute=0, second=0, microsecond=0,
     )
-    if now.replace(minute=0, second=0, microsecond=0) <= blocked_hour:
+    return now.replace(minute=0, second=0, microsecond=0) > blocked_hour
+
+
+def can_auto_reverify(visual, state, probe, day, now):
+    if (
+        visual.get("login_blocked") is not True or probe.status != "window_visible"
+        or not reverify_cooldown_elapsed(visual.get("blocked_at"), now)
+    ):
         return False
     grant = state.get("reverify")
     if (

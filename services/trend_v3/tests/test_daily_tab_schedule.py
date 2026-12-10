@@ -89,6 +89,7 @@ def host(tmp_path, monkeypatch):
         launcher, "probe_wechat_window",
         lambda: launcher.daily_wechat_probe.ProbeResult("probe_unavailable"),
     )
+    monkeypatch.setattr(launcher, "reopen_wechat_window", lambda *_, **__: False)
     monkeypatch.setattr(launcher, "notify_wechat_alert", lambda *_: ("disabled", None))
 
     def foreground_pid(terminal):

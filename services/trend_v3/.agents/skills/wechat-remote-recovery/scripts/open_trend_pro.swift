@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
@@ -98,6 +99,22 @@ func isTrendProWindow(_ win: WindowCandidate) -> Bool {
         && win.isOnscreen
         && wechatNames.contains(win.owner)
         && win.name == trendProTitle
+}
+
+func isLoginWeChatWindow(_ win: WindowCandidate) -> Bool {
+    return win.layer == 0
+        && win.isOnscreen
+        && wechatNames.contains(win.owner)
+        && wechatNames.contains(win.name)
+        && win.bounds.width.isFinite
+        && win.bounds.height.isFinite
+        && win.bounds.width >= 150
+        && win.bounds.height >= 150
+        && (win.bounds.width < minMainWidth || win.bounds.height < minMainHeight)
+}
+
+func shouldAbortForLoginWindow(_ windows: [WindowCandidate]) -> Bool {
+    return findMainWindow(windows) == nil && windows.contains(where: isLoginWeChatWindow)
 }
 
 func resolveClickPoint(relative: RelativePoint, windowBounds: CGRect) throws -> CGPoint {
@@ -475,6 +492,72 @@ func activateOfficialWeChat(timeoutSeconds: Double = 4.0) -> Bool {
     )
 }
 
+func ensureOfficialWeChatReady(
+    initialWindows: [WindowCandidate],
+    isRunning: () -> Bool,
+    openBundle: (TimeInterval) -> Void,
+    readWindows: () -> [WindowCandidate],
+    now: () -> TimeInterval,
+    sleepStep: (TimeInterval) -> Void
+) -> [WindowCandidate] {
+    if findTrendProWindow(initialWindows) != nil || shouldAbortForLoginWindow(initialWindows)
+        || (isRunning() && findMainWindow(initialWindows) != nil) {
+        return initialWindows
+    }
+
+    let start = now()
+    let deadline = start + 4.0
+    // Opening the running bundle also reopens a main window closed with ⌘W,
+    // even when WeChat is already frontmost.
+    openBundle(start + 2.0)
+    while true {
+        let windows = readWindows()
+        if findTrendProWindow(windows) != nil || findMainWindow(windows) != nil
+            || shouldAbortForLoginWindow(windows) {
+            return windows
+        }
+        let remaining = deadline - now()
+        if remaining <= 0 {
+            return windows
+        }
+        sleepStep(min(0.1, remaining))
+    }
+}
+
+func raiseMainWeChatWindow(pid: Int32, targetBounds: CGRect) {
+    let app = AXUIElementCreateApplication(pid)
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+          let windows = value as? [AXUIElement] else {
+        return
+    }
+
+    let matches = windows.filter { window in
+        var position: CFTypeRef?
+        var size: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &position) == .success,
+              let position, CFGetTypeID(position) == AXValueGetTypeID(),
+              AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &size) == .success,
+              let size, CFGetTypeID(size) == AXValueGetTypeID() else {
+            return false
+        }
+        var point = CGPoint.zero
+        var extent = CGSize.zero
+        return AXValueGetValue(position as! AXValue, .cgPoint, &point)
+            && AXValueGetValue(size as! AXValue, .cgSize, &extent)
+            && CGRect(origin: point, size: extent) == targetBounds
+    }
+    guard matches.count == 1, let target = matches.first else { return }
+
+    var minimized: CFTypeRef?
+    if AXUIElementCopyAttributeValue(target, kAXMinimizedAttribute as CFString, &minimized) == .success,
+       (minimized as? Bool) == true {
+        AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+    }
+    AXUIElementPerformAction(target, kAXRaiseAction as CFString)
+    pumpRunLoop(for: 0.15)
+}
+
 func postLeftClick(at screenPoint: CGPoint) throws {
     guard let move = CGEvent(
         mouseEventSource: nil,
@@ -563,6 +646,58 @@ func runSelfTest() throws {
         bounds: CGRect(x: 100, y: 80, width: 900, height: 650)
     )
     try expect(!isMainWeChatWindow(offscreenMain), "offscreen window accepted as main")
+
+    let trend = WindowCandidate(
+        layer: 0, owner: "WeChat", name: trendProTitle, pid: 101, windowNumber: 44,
+        isOnscreen: true, bounds: CGRect(x: 100, y: 80, width: 414, height: 780)
+    )
+    let auxiliary = WindowCandidate(
+        layer: 0, owner: "微信", name: "微信 (窗口)", pid: 101, windowNumber: 45,
+        isOnscreen: true, bounds: CGRect(x: 100, y: 80, width: 576, height: 689)
+    )
+    let indicator = WindowCandidate(
+        layer: 0, owner: "微信", name: "微信", pid: 101, windowNumber: 46,
+        isOnscreen: true, bounds: CGRect(x: 100, y: 80, width: 149, height: 380)
+    )
+    let hiddenLogin = WindowCandidate(
+        layer: 0, owner: "WeChat", name: "微信", pid: 101, windowNumber: 47,
+        isOnscreen: false, bounds: smallLogin.bounds
+    )
+    try expect(isLoginWeChatWindow(smallLogin), "login window not detected")
+    try expect(!isLoginWeChatWindow(validMain), "main window flagged as login")
+    try expect(
+        ![trend, auxiliary, indicator, hiddenLogin].contains(where: isLoginWeChatWindow),
+        "a non-login window blocked reopening"
+    )
+    try expect(shouldAbortForLoginWindow([offscreenMain, smallLogin]), "visible login allowed reopening")
+    try expect(!shouldAbortForLoginWindow([validMain, smallLogin]), "visible main did not take precedence")
+
+    let readinessCases: [(initial: [WindowCandidate], running: Bool, appeared: [WindowCandidate],
+                          expected: [Int], opens: Int, elapsed: TimeInterval)] = [
+        ([smallLogin], true, [validMain], [41], 0, 0),
+        ([trend], true, [validMain], [44], 0, 0),
+        ([validMain], true, [], [42], 0, 0),
+        ([], true, [validMain], [42], 1, 0.2),
+        ([offscreenMain], true, [trend], [44], 1, 0.2),
+        ([], false, [smallLogin], [41], 1, 0.2),
+        ([], false, [validMain], [42], 1, 0.2),
+        ([], false, [], [], 1, 4.0),
+    ]
+    for scenario in readinessCases {
+        var elapsed = 0.0
+        var openDeadlines: [TimeInterval] = []
+        let windows = ensureOfficialWeChatReady(
+            initialWindows: scenario.initial,
+            isRunning: { scenario.running },
+            openBundle: { openDeadlines.append($0) },
+            readWindows: { elapsed >= 0.2 ? scenario.appeared : [] },
+            now: { elapsed },
+            sleepStep: { elapsed += $0 }
+        )
+        try expect(windows.map(\.windowNumber) == scenario.expected, "unexpected ready windows")
+        try expect(openDeadlines == Array(repeating: 2.0, count: scenario.opens), "unexpected open request")
+        try expect(abs(elapsed - scenario.elapsed) < 0.0001, "unbounded or premature readiness poll")
+    }
 
     let seq = ClickSequence()
     let nonCoveringSibling = WindowCandidate(
@@ -991,20 +1126,59 @@ func main() -> Int32 {
             return 1
         }
 
-        let initialWindows = liveWeChatWindows()
-        if let existing = findTrendProWindow(initialWindows) {
-            emitJSON([
-                "status": "already_open",
-                "window_number": existing.windowNumber,
-                "ui_events": 0,
-            ])
-            return 0
+        func earlyWindowResult(_ windows: [WindowCandidate], loginReason: String) -> Int32? {
+            if let existing = findTrendProWindow(windows) {
+                emitJSON([
+                    "status": "already_open",
+                    "window_number": existing.windowNumber,
+                    "ui_events": 0,
+                ])
+                return 0
+            }
+            if shouldAbortForLoginWindow(windows) {
+                emitJSON(["status": "login_required", "reason": loginReason, "ui_events": 0])
+                return 1
+            }
+            return nil
         }
 
-        guard let mainWin = findMainWindow(initialWindows) else {
+        let initialWindows = liveWeChatWindows()
+        if let result = earlyWindowResult(initialWindows, loginReason: "WeChat login window is visible") {
+            return result
+        }
+
+        var activeWindows = initialWindows
+        var focused = false
+        if !dryRun {
+            activeWindows = ensureOfficialWeChatReady(
+                initialWindows: initialWindows,
+                isRunning: {
+                    NSRunningApplication.runningApplications(withBundleIdentifier: officialBundleID)
+                        .contains { $0.executableURL?.path == officialExecutable }
+                },
+                openBundle: { deadline in openOfficialWeChatBundle(deadlineUptime: deadline) },
+                readWindows: liveWeChatWindows,
+                now: { ProcessInfo.processInfo.systemUptime },
+                sleepStep: { step in pumpRunLoop(for: step) }
+            )
+            let loginReason = "WeChat login window appeared after activation"
+            if let result = earlyWindowResult(activeWindows, loginReason: loginReason) {
+                return result
+            }
+            if findMainWindow(activeWindows) != nil {
+                focused = activateOfficialWeChat(timeoutSeconds: 5.0)
+                activeWindows = liveWeChatWindows()
+                if let result = earlyWindowResult(activeWindows, loginReason: loginReason) {
+                    return result
+                }
+            }
+        }
+
+        guard let mainWin = findMainWindow(activeWindows) else {
             emitJSON([
                 "status": "main_window_not_found",
                 "reason": "official WeChat main window (>=700x500) is not visible",
+                "ui_events": 0,
             ])
             return 1
         }
@@ -1026,13 +1200,16 @@ func main() -> Int32 {
             return 0
         }
 
-        guard activateOfficialWeChat() else {
+        guard focused else {
             emitJSON([
                 "status": "focus_lost",
                 "reason": "unable to focus official com.tencent.xinWeChat",
+                "ui_events": 0,
             ])
             return 1
         }
+
+        raiseMainWeChatWindow(pid: mainWin.pid, targetBounds: mainWin.bounds)
 
         func clickStep(_ name: String, relative: RelativePoint) throws {
             guard isOfficialWeChatFrontmost() else {

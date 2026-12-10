@@ -5083,6 +5083,8 @@ def test_open_trend_pro_swift_self_test_and_static_audit() -> None:
     assert "1_000_000" in source and "1_500_000" in source
     assert "cliDiscover" in source
     assert "topmostWindowAt" in source
+    assert '"login_required"' in source
+    assert "kAXRaiseAction" in source
     assert "windowOccluded" in source
     assert "optionOnScreenOnly" in source
     assert "openat(" in source
@@ -5130,3 +5132,16 @@ def test_open_trend_pro_swift_self_test_and_static_audit() -> None:
             or '"ui_events": 0' in proc.stdout
             or '"ui_events":0' in proc.stdout
         )
+
+
+def test_daily_visual_skills_document_safe_wechat_reopen() -> None:
+    skills = SKILL_DIR.parent
+    recovery = SKILL_MD.read_text(encoding="utf-8")
+    visual = (skills / "trend-animals-visual/SKILL.md").read_text(encoding="utf-8")
+    daily = (skills / "trend-v3-daily-report/SKILL.md").read_text(encoding="utf-8")
+    assert "login_required" in recovery and "AXRaise" in recovery
+    for skill in (visual, daily):
+        assert "../wechat-remote-recovery/scripts/open_trend_pro.swift" in skill
+        assert "login_required" in skill
+    step = daily.split("若收到主机发给原 tab 的复验指令", 1)[1].split("\n", 1)[0]
+    assert step.index("只读") < step.index("零点击") < step.index("大类资产 → 金融资产")

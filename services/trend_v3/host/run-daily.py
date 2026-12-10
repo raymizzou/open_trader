@@ -29,6 +29,7 @@ notify_wechat_alert = daily_wechat_probe.send_configured_alert
 TAIPEI = ZoneInfo("Asia/Taipei")
 HERDR_BUNDLE = Path("/Applications/Herdr.app")
 HERDR_STARTUP_SECONDS = 12
+OPEN_TREND_PRO_TIMEOUT = 20.0
 CONFIRMED_NOT_SENT = frozenset({
     "original tab busy", "Herdr focus unknown", "original tab activity changed",
     "notice was not sent",
@@ -241,13 +242,15 @@ def reverify_prompt(home, day, launch, at, token):
     verification = f"{command} recover --reverify-token {token}"
     return (
         "主机已检测到官方「趋势动物Pro」窗口，小时视觉暂停仍有效。"
-        "只读核实当前画面，不自动点击、打开微信或操作登录。"
-        "确认当前官方金融资产母榜及页面更新时间后，先提交现场证据：\n"
+        "先只读检查「趋势动物Pro」当前画面。复验期间禁止操作微信主窗口、登录及安全验证。"
+        "如有登录或安全验证提示，保持零点击，记录观测时点、现场来源及 "
+        "blocker: login_security，运行以下命令后立即停止。\n"
+        f"{verification} <blocker.json>\n"
+        "确认小程序已登录且没有验证提示后，如当前在首页或其他页面，"
+        "可在小程序内导航至「大类资产 → 金融资产」。"
+        "核对金融资产母榜及页面更新时间后提交证据。\n"
         f"{verification} <evidence.json>\n"
         "只在返回 recovered 后继续本小时观察和 held-exit-targets。"
-        "若仍显示登录或安全验证，保留观测时点、现场来源及 blocker: login_security，"
-        "运行以下命令并停止：\n"
-        f"{verification} <blocker.json>\n"
         "以下小时指令仅在 recovered 后执行。\n"
         + hourly_prompt(home, day, launch, at)
     )
@@ -1726,15 +1729,86 @@ def replace_tab(home, root, day, now, *, clock=None):
         ) from None
 
 
+def reopen_wechat_window(timeout=OPEN_TREND_PRO_TIMEOUT):
+    script = (
+        SERVICE_ROOT / ".agents/skills/wechat-remote-recovery"
+        / "scripts/open_trend_pro.swift"
+    )
+    try:
+        result = subprocess.run(
+            ["/usr/bin/swift", str(script)],
+            capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=timeout,
+        )
+        if result.returncode != 0:
+            return False
+        payload = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("status") in ("opened", "already_open")
+    )
+
+
+def can_attempt_reopen(probe, visual, prior_probe_state, at):
+    if (
+        probe.status not in daily_wechat_probe.UNAVAILABLE
+        or getattr(probe, "login_window_visible", False)
+    ):
+        return False
+    if visual.get("login_blocked") is not True:
+        return True
+    blocked_at = visual.get("blocked_at")
+    if not daily_wechat_probe.reverify_cooldown_elapsed(blocked_at, at):
+        return False
+    prior = prior_probe_state or {}
+    reverify = prior.get("reverify")
+    if (
+        isinstance(reverify, dict) and reverify.get("blocked_at") == blocked_at
+        and reverify.get("outcome") == "still_blocked"
+    ):
+        return False
+    return not (
+        probe.status == "wechat_not_running"
+        and prior.get("last_reopen_blocked_at") == blocked_at
+    )
+
+
+def safe_wechat_probe():
+    try:
+        return probe_wechat_window()
+    except Exception:
+        return daily_wechat_probe.ProbeResult("probe_unavailable")
+
+
 def observe_wechat(home, probe_path, visual, day, at):
     try:
-        probe = probe_wechat_window()
-    except Exception:
-        probe = daily_wechat_probe.ProbeResult("probe_unavailable")
+        prior = daily_wechat_probe.read_probe_state(probe_path)
+    except (OSError, ValueError):
+        prior = {}
+    probe = safe_wechat_probe()
+    attempted_exited_while_blocked = False
+    if can_attempt_reopen(probe, visual, prior, at):
+        attempted_exited_while_blocked = (
+            visual.get("login_blocked") is True and probe.status == "wechat_not_running"
+        )
+        try:
+            reopen_wechat_window()
+        except Exception:
+            pass
+        # Read back the window even if the helper could not confirm the result.
+        probe = safe_wechat_probe()
+
     try:
         state = daily_wechat_probe.update_probe_state(
             home, probe_path, probe, visual, day, at, notify_wechat_alert,
         )
+        if (
+            attempted_exited_while_blocked and probe.status != "window_visible"
+            and state is not None
+        ):
+            state["last_reopen_blocked_at"] = visual.get("blocked_at")
+            daily_wechat_probe.write_probe_state(probe_path, state)
     except Exception:
         # Independent alert I/O cannot stop the scheduled report. Without a
         # trusted state write the scheduler cannot dispatch a reverify grant.
