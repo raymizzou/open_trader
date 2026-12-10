@@ -1345,7 +1345,9 @@ def test_inconclusive_reprobe_preserves_morning_outage(host, monkeypatch, outage
     }
 
 
-@pytest.mark.parametrize("problem", ["corrupt", "symlink", "write_failed"])
+@pytest.mark.parametrize("problem", [
+    "corrupt", "symlink", "write_failed", "read_recursion", "write_recursion",
+])
 def test_blocked_wechat_reopen_requires_trusted_durable_state(
     paused_host, monkeypatch, problem,
 ):
@@ -1359,12 +1361,15 @@ def test_blocked_wechat_reopen_requires_trusted_durable_state(
         path.rename(target)
         path.symlink_to(target)
     else:
-        def fail_write(*_):
-            raise OSError("probe state could not be saved")
-
-        monkeypatch.setattr(
-            host.launcher.daily_wechat_probe, "write_probe_state", fail_write,
+        operation = (
+            "read_probe_state" if problem == "read_recursion" else "write_probe_state"
         )
+        error = OSError if problem == "write_failed" else RecursionError
+
+        def fail_state_io(*_):
+            raise error("probe state unavailable")
+
+        monkeypatch.setattr(host.launcher.daily_wechat_probe, operation, fail_state_io)
 
     attempts = []
     monkeypatch.setattr(
@@ -1372,6 +1377,25 @@ def test_blocked_wechat_reopen_requires_trusted_durable_state(
     )
     assert host.tick("2026-12-01T17:00:00") == "visual checks paused"
     assert attempts == []
+
+
+def test_morning_fallback_survives_probe_state_recursion_error(host, monkeypatch):
+    from daily_wechat_probe import ProbeResult
+
+    host.tick("2026-12-01T16:00:00")
+
+    def fail_read(_path):
+        raise RecursionError("probe state nesting limit")
+
+    monkeypatch.setattr(host.launcher.daily_wechat_probe, "read_probe_state", fail_read)
+    monkeypatch.setattr(
+        host.launcher, "probe_wechat_window",
+        lambda: ProbeResult("mini_program_closed"),
+    )
+    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
+    prompt = host.actions.events[-1][1]
+    assert "不要打开微信" in prompt and "冻结" in prompt
+    assert "held-exit-targets" in prompt and "publish-report" in prompt
 
 
 @pytest.mark.parametrize("verified", [False, True], ids=["manual", "token"])

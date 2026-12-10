@@ -1786,7 +1786,7 @@ def safe_wechat_probe():
 def observe_wechat(home, probe_path, visual, day, at):
     try:
         prior = daily_wechat_probe.read_probe_state(probe_path)
-    except (OSError, ValueError):
+    except Exception:
         prior = None
     initial_probe = safe_wechat_probe()
     probe = initial_probe
@@ -1801,7 +1801,7 @@ def observe_wechat(home, probe_path, visual, day, at):
         prior["last_reopen_blocked_at"] = visual.get("blocked_at")
         try:
             daily_wechat_probe.write_probe_state(probe_path, prior)
-        except (OSError, ValueError):
+        except Exception:
             attempt_reopen = False
     if attempt_reopen:
         try:
