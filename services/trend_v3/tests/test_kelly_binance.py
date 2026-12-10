@@ -8,6 +8,7 @@ from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from stat import S_IMODE
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -37,6 +38,7 @@ from trend_v3 import (
 )
 from trend_v3.kelly_paper_source import frozen_report
 from trend_v3.kelly_report import report_kelly, standalone_completed_exits
+from trend_v3.paper_authority import latest_report
 from trend_v3.paper_binance import _FuturesDemoTransport
 from trend_v3.paper_evidence import TAIPEI
 from trend_v3.paper_futu import FutuPaperBroker
@@ -483,7 +485,28 @@ def open_btc(
     tab_record(home, "user", "确认全部", clock.at)
     if sdk is not None:
         advance_to_us_open(monkeypatch, clock)
-    assert tab_command("cycle", plan["id"]) == 0
+    observer_threads = set()
+    poll = paper_cli.ReceiptObserver.poll
+
+    def track_observer_thread(observer):
+        try:
+            poll(observer)
+        finally:
+            if observer.thread is not None:
+                observer_threads.add(observer.thread)
+
+    # The CLI leaves receipt I/O in flight across openings. This in-process
+    # fixture must finish that work before the test publishes another edition.
+    with monkeypatch.context() as cycle_patch:
+        cycle_patch.setattr(paper_cli.ReceiptObserver, "poll", track_observer_thread)
+        try:
+            assert tab_command("cycle", plan["id"]) == 0
+        finally:
+            for thread in observer_threads:
+                thread.join(timeout=5)
+            assert not any(thread.is_alive() for thread in observer_threads), (
+                "cycle receipt observer did not stop"
+            )
     capsys.readouterr()
     [risk] = http.responses["GET", "/fapi/v2/positionRisk"]({"symbol": "BTCUSDT"})
     risk.update(entryPrice="50000", markPrice="50000")
@@ -934,6 +957,91 @@ def set_funding(package, funding):
     for binding in [*bindings["orders"], *bindings["settlements"]]:
         binding["proof"] = private_proof(document)
     private_input(package, manifest.name, bindings)
+
+
+def test_open_btc_reclaims_receipt_observer_before_next_edition(
+    tmp_path, monkeypatch, capsys, delivery_host
+):
+    cli_returned = Event()
+    release_refresh = Event()
+    observer_finished = Event()
+    threads = []
+    main = paper_cli.main
+    poll = paper_cli.ReceiptObserver.poll
+
+    def mark_cycle_return(args):
+        try:
+            return main(args)
+        finally:
+            if "cycle" in args:
+                cli_returned.set()
+
+    def delay_observer_refresh(observer):
+        refresh = observer.refresh
+
+        def refresh_after_cycle():
+            assert cli_returned.wait(2), "cycle did not return"
+            assert release_refresh.wait(5), "observer refresh was not released"
+            try:
+                refresh()
+            finally:
+                observer_finished.set()
+
+        observer.refresh = refresh_after_cycle
+        poll(observer)
+        thread = observer.thread
+        if thread is not None:
+            threads.append(thread)
+            join = thread.join
+
+            def release_and_join(timeout=None):
+                release_refresh.set()
+                join(timeout)
+
+            # Hold the refresh until fixture teardown attempts to reclaim it.
+            observer_patch.setattr(thread, "join", release_and_join)
+
+    sdk = FilledOpenD()
+    with monkeypatch.context() as observer_patch:
+        observer_patch.setattr(paper_cli, "main", mark_cycle_return)
+        observer_patch.setattr(
+            paper_cli.ReceiptObserver, "poll", delay_observer_refresh
+        )
+        try:
+            opened, _entry = open_btc(
+                tmp_path,
+                monkeypatch,
+                capsys,
+                now=NOW.replace(hour=8, minute=29, second=58, microsecond=120000),
+                order_id=62291,
+                quantity="0.002",
+                sdk=sdk,
+            )
+            assert len(threads) == 1
+            assert observer_finished.is_set()
+            assert not threads[0].is_alive()
+        finally:
+            release_refresh.set()
+            for thread in threads:
+                thread.join(timeout=5)
+                assert not thread.is_alive(), "test receipt observer did not stop"
+
+    ledger = new_ledger(opened, capsys)
+    package = tmp_path / "receipts"
+    package.mkdir(mode=0o700)
+    stock = settle_futu_stock(
+        tmp_path, opened, sdk, monkeypatch, capsys, delivery_host, package, ledger
+    )
+    assert stock["kelly"]["confirmed_samples"] == 1
+    # Ledger sync adds the sample after the exit command last refreshed the reader.
+    refresh_report(opened.root, DAY, RELEASE, opened.clock.at)
+    _, _, info = latest_report(opened.root, DAY, RELEASE, source_only=True)
+    assert info["revision"] == "v03"
+    display = verified_display(opened.root, info)
+    assert display == (opened.root / "reports" / f"{DAY}.html").read_bytes()
+    assert kelly_for(opened, opened.clock.at)["metrics"]["US stocks"] == (
+        1, 1, "100.00%", "5.00%", "—", "—"
+    )
 
 
 def test_breakeven_sample_late_funding_recalculation_and_futu_isolation(
