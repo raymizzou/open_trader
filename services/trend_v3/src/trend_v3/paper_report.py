@@ -662,9 +662,13 @@ def stored_status(
 
 def with_exit_results(root, info, rows, now):
     import sqlite3
+    from datetime import UTC, datetime, time, timedelta
+    from decimal import localcontext
 
     from .kelly_ledger import KellyLedger, has_held_exit_rounds
     from .kelly_paper_receipts import require_formal_ledger
+    from .kelly_report import _net_as_of
+    from .paper_evidence import TAIPEI
 
     ledger = root / "kelly-paper/paper-kelly.sqlite"
     if not ledger.exists():
@@ -674,39 +678,53 @@ def with_exit_results(root, info, rows, now):
     ).hexdigest()
     reference = f"{info['report_date']}/{info['revision']}/{digest}"
     try:
-        with KellyLedger(ledger).read() as db:
+        starts = datetime.combine(day(info["report_date"]), time(), TAIPEI)
+        ends = starts + timedelta(days=1)
+        window = tuple(at.astimezone(UTC).isoformat(timespec="microseconds")
+                       for at in (starts, ends))
+        with localcontext(prec=64), KellyLedger(ledger).read() as db:
             require_formal_ledger(db)
             if not has_held_exit_rounds(db):
                 return
-            values = {}
+            primary, same_day = {}, {}
             for record in db.execute(
-                """SELECT r.instrument_key, r.net_pnl, r.currency, r.source_group,
-                          r.round_id, MIN(e.occurred_at) AS settled
+                """SELECT r.instrument_key, r.net_pnl, r.currency, r.closed_at,
+                          r.round_id, h.exit_report_ref, MIN(e.occurred_at) AS settled
                    FROM held_exit_rounds h JOIN rounds r USING (round_id)
                    JOIN trade_events e USING (round_id)
-                   WHERE h.exit_report_ref=? AND e.event_type='settle'
+                   WHERE r.environment='SIMULATE' AND e.event_type='settle'
+                     AND (h.exit_report_ref=? OR (r.closed_at>=? AND r.closed_at<?))
                    GROUP BY r.round_id""",
-                (reference,),
+                (reference, *window),
             ):
                 settled = instant(record["settled"])
                 if settled is None or settled > now:
                     continue
+                exact = record["exit_report_ref"] == reference
+                closed = instant(record["closed_at"])
+                today = (
+                    closed is not None and closed <= settled and starts <= closed < ends
+                )
+                if not exact and not today:
+                    continue
                 net = decimal(record["net_pnl"])
                 if net is None:
                     continue
-                for event in db.execute(
-                    """SELECT occurred_at, cash_adjustment FROM trade_events
-                       WHERE round_id=? AND event_type='adjustment'""",
-                    (record["round_id"],),
-                ):
-                    if instant(event["occurred_at"]) > now:
-                        net -= decimal(event["cash_adjustment"])
-                values.setdefault(record["instrument_key"], []).append({
+                net = _net_as_of(db, record["round_id"], net, now)
+                result = {
                     "net_pnl": str(net), "currency": record["currency"],
-                })
+                }
+                if exact:
+                    primary.setdefault(record["instrument_key"], []).append(result)
+                if today:
+                    same_day.setdefault(record["instrument_key"], []).append(result)
             for row in rows:
-                matches = values.get(row["code"], ())
-                if row["state"] == "filled" and len(matches) == 1:
+                if row.get("state") != "filled":
+                    continue
+                matches = primary.get(row["code"], ())
+                if not matches and row.get("closed_at") == info["report_date"]:
+                    matches = same_day.get(row["code"], ())
+                if len(matches) == 1:
                     row.update(matches[0])
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return

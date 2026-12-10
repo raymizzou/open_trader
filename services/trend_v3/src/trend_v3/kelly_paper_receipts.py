@@ -17,9 +17,9 @@ from .kelly_ledger import (
     bind_held_exit_round,
 )
 from .kelly_paper_source import authorized_attempt, opening_group
-from .paper_authority import private_bytes, strict_json
+from .paper_authority import HEX_DIGEST, private_bytes, strict_json
 from .paper_entry import fingerprint
-from .paper_evidence import BRIDGE_REPORT_SCHEMA, text
+from .paper_evidence import BRIDGE_REPORT_SCHEMA, quantity_decimal, text
 from .paper_futu import FutuPaperBroker
 
 RECEIPT_SCHEMA = "trend-v3-kelly-receipts-v1"
@@ -55,14 +55,43 @@ def _quantity(value, *, signed=False):
     return value
 
 
+def _binance_amount(value):
+    if not isinstance(value, str):
+        raise ValueError("Binance receipts require decimal strings")
+    return _amount(value)
+
+
+def _binance_quantity(value, *, signed=False):
+    quantity = _binance_amount(value)
+    if not signed and quantity < 0:
+        raise ValueError("invalid Binance receipt quantity")
+    return quantity
+
+
+def _receipt_quantity(broker, value, *, signed=False):
+    parse = _binance_quantity if broker == "Binance" else _quantity
+    return parse(value, signed=signed)
+
+
+def _require_binance_account(row):
+    if (
+        row["environment"] != "SIMULATE"
+        or row["account_market"] != "CRYPTO"
+        or row["currency"] != "USDT"
+        or not HEX_DIGEST.fullmatch(_id(row["account_id"]))
+    ):
+        raise ValueError("receipt needs a verified Binance Demo simulation account")
+
+
 @dataclass(frozen=True)
 class ReceiptOrder:
     data: dict
+    broker: str
     account: str
     id: str
     side: str
-    quantity: int
-    filled: int
+    quantity: int | Decimal
+    filled: int | Decimal
     notional: Decimal
     state: str
 
@@ -91,8 +120,14 @@ class ReceiptOrder:
         }:
             raise ValueError("unknown order evidence field")
         account_id = _id(row["account_id"])
-        if (
-            row["broker"] != "Futu"
+        broker = row["broker"]
+        if broker == "Binance":
+            _require_binance_account(row)
+            if row["product"] != "crypto":
+                raise ValueError("Binance receipt must describe a crypto order")
+            account = account_id
+        elif (
+            broker != "Futu"
             or row["environment"] != "SIMULATE"
             or not account_id.isascii()
             or not account_id.isdecimal()
@@ -100,12 +135,13 @@ class ReceiptOrder:
             or str(int(account_id)) != account_id
         ):
             raise ValueError("receipt needs an explicit verified simulation account")
-        account = FutuPaperBroker.account_identity(
-            {"id": int(account_id), "trade_market": _id(row["account_market"])}
-        )
+        else:
+            account = FutuPaperBroker.account_identity(
+                {"id": int(account_id), "trade_market": _id(row["account_market"])}
+            )
         side = row["side"]
-        quantity = _quantity(row["order_quantity"])
-        filled = _quantity(row["filled_quantity"])
+        quantity = _receipt_quantity(broker, row["order_quantity"])
+        filled = _receipt_quantity(broker, row["filled_quantity"])
         notional = _amount(row["filled_notional"])
         state = row["state"]
         if (
@@ -120,7 +156,8 @@ class ReceiptOrder:
         ):
             raise ValueError("invalid receipt order totals")
         return cls(
-            row, account, _id(row["order_id"]), side, quantity, filled, notional, state
+            row, broker, account, _id(row["order_id"]), side,
+            quantity, filled, notional, state,
         )
 
     @property
@@ -129,7 +166,15 @@ class ReceiptOrder:
 
     @property
     def ref(self):
-        return "futu-order/" + fingerprint([self.account, self.id])
+        return f"{self.broker.lower()}-order/" + fingerprint([self.account, self.id])
+
+    def matches_attempt_quantities(self, attempt):
+        if self.broker == "Binance":
+            return (
+                self.quantity == quantity_decimal(attempt["quantity"])
+                and self.filled == quantity_decimal(attempt["filled"])
+            )
+        return self.quantity == attempt["quantity"] and self.filled == attempt["filled"]
 
     def require_position(self, identity, line):
         if (
@@ -145,20 +190,28 @@ class ReceiptOrder:
             raise ValueError("invalid broker deals")
         fills = {}
         for item in self.data["deals"]:
-            if set(item) != {"deal_id", "quantity", "price", "executed_at"}:
+            fields = set(item)
+            if self.broker == "Binance":
+                fields.discard("notional")
+            if fields != {"deal_id", "quantity", "price", "executed_at"}:
                 raise ValueError("invalid deal evidence fields")
-            key = "futu-deal/" + fingerprint([self.account, _id(item["deal_id"])])
-            quantity = _quantity(item["quantity"])
+            key = f"{self.broker.lower()}-deal/" + fingerprint(
+                [self.account, _id(item["deal_id"])]
+            )
+            quantity = _receipt_quantity(self.broker, item["quantity"])
             price = _amount(item["price"])
             occurred = _timestamp(item["executed_at"])
             if not quantity or price <= 0 or occurred > observed_at:
                 raise ValueError("invalid executed deal")
+            notional = _amount(price * quantity * multiplier)
+            if "notional" in item and _binance_amount(item["notional"]) != notional:
+                raise ValueError("deal notional does not match quantity and price")
             fill = Fill(
                 key,
                 occurred,
                 self.side,
-                str(quantity),
-                _amount(price * quantity * multiplier),
+                _decimal_text(quantity) if self.broker == "Binance" else str(quantity),
+                notional,
                 self.ref,
             )
             if fills.setdefault(key, fill) != fill:
@@ -174,17 +227,19 @@ class ReceiptOrder:
         if not isinstance(checkpoints, list):
             raise ValueError("invalid order checkpoints")
         prefix = {0: Decimal(0)}
-        quantity = 0
+        quantity = Decimal(0) if self.broker == "Binance" else 0
         for fill in fills:
-            next_quantity = quantity + int(fill.quantity)
+            parse = Decimal if self.broker == "Binance" else int
+            next_quantity = quantity + parse(fill.quantity)
             prefix[next_quantity] = prefix[quantity] + fill.notional
             quantity = next_quantity
         previous_qty, previous_total = 0, Decimal(0)
-        for check in [
-            *checkpoints,
-            {"filled_quantity": self.filled, "filled_notional": self.notional},
-        ]:
-            qty = _quantity(check["filled_quantity"])
+        final = {"filled_quantity": self.filled, "filled_notional": self.notional}
+        for check in [*checkpoints, final]:
+            qty = (
+                self.filled if check is final else
+                _receipt_quantity(self.broker, check["filled_quantity"])
+            )
             total = _amount(check["filled_notional"])
             if (
                 qty > self.filled
@@ -204,6 +259,9 @@ class ReceiptOrder:
 def _bind_order(order, snapshot):
     attempt, line, scope, earliest = authorized_attempt(order.data["attempt"], snapshot)
     entry = "buy" if line["direction"] == "long" else "sell"
+    notional = attempt["filled_notional"]
+    if order.broker == "Binance" and notional is None and not order.filled:
+        notional = "0"
     if (
         order.id != attempt["order_id"]
         or order.account != scope["identity"]
@@ -211,11 +269,10 @@ def _bind_order(order, snapshot):
         or order.data["currency"] != scope["currency"]
         or order.data["code"] != line["code"]
         or order.data["product"] != line["product"]
-        or order.quantity != attempt["quantity"]
+        or not order.matches_attempt_quantities(attempt)
         or order.side != entry
         or order.state != attempt["state"]
-        or order.filled != attempt["filled"]
-        or _amount(attempt["filled_notional"]) != order.notional
+        or _amount(notional) != order.notional
     ):
         raise ValueError("receipt does not match the official order")
     return attempt, line, earliest
@@ -229,8 +286,13 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at, evidence_ro
         for row in snapshot.attempts
         if row["plan"] == attempt["plan"] and row["item"] == attempt["item"]
     }
+    filled = {
+        number: quantity_decimal(row["filled"])
+        if root.broker == "Binance" else row["filled"]
+        for number, row in earlier.items()
+    }
     if any(
-        earlier[number]["filled"] != 0
+        filled[number] != 0
         or earlier[number]["state"] not in {"cancelled", "rejected"}
         for number in range(1, attempt["number"])
     ):
@@ -245,8 +307,14 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at, evidence_ro
     if links:
         documented = {order.data.get("attempt") for order in orders.values()}
         for _, exit_line, *_ in links:
-            if not exit_line["origin"]["open_fills"].keys() <= documented:
-                raise ValueError("held exit needs all verified opening fills")
+            origin = exit_line["origin"]
+            required = (
+                origin["open_fills"].keys() | origin.get("prior_exits", {}).keys()
+            )
+            if not required <= documented:
+                raise ValueError(
+                    "held exit receipt lacks verified entry or prior exits"
+                )
     if (
         links or report.selection.get("schema") == BRIDGE_REPORT_SCHEMA
         or "daily_bridge" in report.selection
@@ -268,21 +336,23 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at, evidence_ro
     entries = []
     pending = False
     for order in orders.values():
+        if order.broker != root.broker:
+            raise ValueError("receipt round mixes brokers")
         order.require_position(identity, line)
         fills = order.deals(_amount(line["multiplier"]), observed_at)
         exit_binding = exit_bindings.get(order.data.get("attempt"))
         if exit_binding is not None:
             other, exit_line, scope, earliest, _, _ = exit_binding
             origin = exit_line["origin"]
+            expected_side = "sell" if line["direction"] == "long" else "buy"
             if (
                 origin["report"] != report.ref or origin["plan"] != attempt["plan"]
                 or origin["attempt"] != attempt["token"] or origin["order"] != anchor
                 or origin["group"] != group or order.anchor != anchor
                 or other["order_id"] != order.id or other["state"] != order.state
-                or other["quantity"] != order.quantity
-                or other["filled"] != order.filled
+                or not order.matches_attempt_quantities(other)
                 or _amount(other["filled_notional"] or "0") != order.notional
-                or order.side != "sell" or scope["identity"] != order.account
+                or order.side != expected_side or scope["identity"] != order.account
                 or order.data["account_market"] != scope["market"]
                 or any(
                     not _timestamp(earliest.isoformat()) <= f.occurred_at
@@ -297,9 +367,9 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at, evidence_ro
                 or other["plan"] != attempt["plan"]
                 or other["number"] < attempt["number"]
                 or any(
-                    earlier[number]["filled"] is None
+                    filled[number] is None
                     or (
-                        earlier[number]["filled"] > 0
+                        filled[number] > 0
                         and (
                             earlier[number]["order_id"] not in orders
                             or orders[earlier[number]["order_id"]].data.get("attempt")
@@ -328,7 +398,7 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at, evidence_ro
     if entries and entries[0][1] != root:
         raise ValueError("first deal does not belong to the opening order")
 
-    position = 0
+    position = Decimal(0) if root.broker == "Binance" else 0
     previous_time = None
     seen = set()
     for first_time, order, fills in entries:
@@ -337,8 +407,10 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at, evidence_ro
         previous_time = fills[-1].occurred_at
         after = position + order.filled * (1 if order.side == "buy" else -1)
         if "attempt" not in order.data and (
-            _quantity(order.data["position_before"], signed=True) != position
-            or _quantity(order.data["position_after"], signed=True) != after
+            _receipt_quantity(root.broker, order.data["position_before"], signed=True)
+            != position
+            or _receipt_quantity(root.broker, order.data["position_after"], signed=True)
+            != after
         ):
             raise ValueError("supplementary receipt does not prove position movement")
         if after < 0 if identity.direction == "long" else after > 0:
@@ -361,6 +433,9 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at, evidence_ro
 
 def _settle(db, ledger, round_id, identity, orders, settlement, anchor, observed_at):
     root = orders[anchor]
+    if root.broker == "Binance":
+        _settle_binance(db, ledger, round_id, identity, orders, settlement, observed_at)
+        return
     if (
         settlement["currency"] != identity.currency
         or settlement["broker"] != "Futu"
@@ -410,6 +485,78 @@ def _settle(db, ledger, round_id, identity, orders, settlement, anchor, observed
         round_id,
         _Event("futu-settle/" + round_id, at, "settle", None, None, None, fee_ref),
     )
+
+
+def _settle_binance(db, ledger, round_id, identity, orders, settlement, observed_at):
+    account = identity.account_key
+    anchor = settlement["opening_order_id"]
+    if (
+        settlement["broker"] != "Binance"
+        or settlement["account_id"] != orders[anchor].account
+        or settlement["account_id"] != account
+        or identity.currency != "USDT"
+    ):
+        raise ValueError("settlement does not match the Binance round account")
+    fill_times = dict(db.execute(
+        "SELECT receipt_ref, MAX(occurred_at) FROM trade_events "
+        "WHERE round_id=? AND event_type IN ('buy','sell') GROUP BY receipt_ref",
+        (round_id,),
+    ))
+    fees = settlement["fees"]
+    if (
+        not fill_times
+        or fill_times.keys() != {orders[order_id].ref for order_id in fees}
+        or any(order.state == "active" for order in orders.values())
+    ):
+        raise ValueError("settlement lacks complete fees for the executed orders")
+    opened_at, closed_at = db.execute(
+        "SELECT opened_at, closed_at FROM rounds WHERE round_id=?", (round_id,),
+    ).fetchone()
+    at = _timestamp(settlement["confirmed_at"])
+    if closed_at is None or not closed_at <= at <= observed_at:
+        raise ValueError("settlement requires a confirmed closed round")
+    settle_key = "binance-settle/" + round_id
+    prior_confirmation = db.execute(
+        "SELECT 1 FROM trade_events WHERE round_id=? AND event_key=? AND occurred_at=?",
+        (round_id, settle_key, at),
+    ).fetchone() is not None
+    adjustments = [
+        _Event(
+            "binance-commission/" + fingerprint([account, order_id]),
+            fill_times[orders[order_id].ref], "adjustment", None, None,
+            _decimal_text(-charge),
+            "binance-fees/" + fingerprint([account, anchor, order_id]),
+        )
+        for order_id, charge in fees.items()
+    ]
+    for tran_id, occurred, amount in settlement["funding_fees"]:
+        if (
+            not opened_at <= occurred <= observed_at
+            or occurred > at and not prior_confirmation
+        ):
+            raise ValueError("invalid Binance funding timestamp")
+        adjustments.append(_Event(
+            "binance-funding/" + fingerprint([account, tran_id]),
+            occurred, "adjustment", None, None, _decimal_text(amount),
+            "binance-funding-ref/" + fingerprint([account, anchor, tran_id]),
+        ))
+    previous = {
+        row[0] for row in db.execute(
+            "SELECT event_key FROM trade_events "
+            "WHERE round_id=? AND event_type='adjustment'",
+            (round_id,),
+        )
+    }
+    if not previous <= {event.event_key for event in adjustments}:
+        raise ValueError(
+            "settlement omits previously imported adjustments for this round"
+        )
+    for event in adjustments:
+        ledger._save_cash_event(db, round_id, event)
+    ledger._save_cash_event(db, round_id, _Event(
+        settle_key, at, "settle", None, None, None,
+        "binance-settlement/" + fingerprint([account, anchor]),
+    ))
 
 
 def _pinned_bytes(proof, directory, checked):
@@ -502,6 +649,43 @@ def _verified_fee(order_id, fee, settlement, directory, checked):
     return charge, (source, target, _decimal_text(amount), _decimal_text(rate))
 
 
+def _verified_settlement(settlement, directory, checked):
+    expected = {
+        "opening_order_id", "broker", "environment", "account_id", "account_market",
+        "currency", "confirmed_at", "fees",
+    }
+    is_binance = settlement["broker"] == "Binance"
+    if is_binance:
+        expected.add("funding_fees")
+    if set(settlement) != expected or not isinstance(settlement["fees"], dict):
+        raise ValueError("invalid settlement evidence fields")
+    if not is_binance:
+        return settlement | {
+            "fees": {
+                id_: _verified_fee(id_, fee, settlement, directory, checked)
+                for id_, fee in settlement["fees"].items()
+            }
+        }
+    _require_binance_account(settlement)
+    if not isinstance(settlement["funding_fees"], list):
+        raise ValueError("invalid Binance funding evidence")
+    funding = {}
+    funding_fields = {"tran_id", "occurred_at", "amount"}
+    for item in settlement["funding_fees"]:
+        if not isinstance(item, dict) or set(item) != funding_fields:
+            raise ValueError("invalid Binance funding event")
+        tran_id = _id(item["tran_id"])
+        if tran_id in funding:
+            raise ValueError("duplicate Binance funding event")
+        funding[tran_id] = (
+            _timestamp(item["occurred_at"]), _binance_amount(item["amount"]),
+        )
+    return settlement | {
+        "fees": {id_: _binance_amount(fee) for id_, fee in settlement["fees"].items()},
+        "funding_fees": [(key, at, amount) for key, (at, amount) in funding.items()],
+    }
+
+
 def sync_receipts(ledger, report, snapshot, payload, directory, *, evidence_root=None):
     if (
         set(payload) != {"schema", "orders", "settlements"}
@@ -528,26 +712,8 @@ def sync_receipts(ledger, report, snapshot, payload, directory, *, evidence_root
         settlement = _document_row(
             binding, "settlements", "opening_order_id", directory, checked
         )
-        if set(settlement) != {
-            "opening_order_id",
-            "broker",
-            "environment",
-            "account_id",
-            "account_market",
-            "currency",
-            "confirmed_at",
-            "fees",
-        }:
-            raise ValueError("invalid settlement evidence fields")
         anchor = _id(settlement["opening_order_id"])
-        if not isinstance(settlement["fees"], dict):
-            raise ValueError("invalid settlement fees")
-        settlement = settlement | {
-            "fees": {
-                id_: _verified_fee(id_, fee, settlement, directory, checked)
-                for id_, fee in settlement["fees"].items()
-            }
-        }
+        settlement = _verified_settlement(settlement, directory, checked)
         if (
             anchor not in rounds
             or settlements.setdefault(anchor, settlement) != settlement
@@ -590,15 +756,29 @@ def sync_receipts(ledger, report, snapshot, payload, directory, *, evidence_root
                 raise ValueError(
                     "package omits previously imported deals for this round"
                 )
-            if links:
-                (attempt, line, _, _, flat_at, exit_report), = links
-                bind_held_exit_round(db, round_id, line, attempt["token"], exit_report)
+            closes = [
+                link for link in links
+                if not (link[1].get("product") == "crypto"
+                        and link[1].get("exit_kind") == "trim-third")
+            ]
+            if len(closes) > 1:
+                raise ValueError("conflicting official exit bindings")
+            if closes:
+                (attempt, line, _, _, flat_at, exit_report), = closes
                 if anchor in settlements and (
                     flat_at is None
                     or _timestamp(flat_at.isoformat())
                     > _timestamp(settlements[anchor]["confirmed_at"])
                 ):
                     raise ValueError("held exit requires verified flat inventory")
+                if line.get("product") != "crypto" or db.execute(
+                    "SELECT closed_at FROM rounds WHERE round_id=?", (round_id,),
+                ).fetchone()[0] is not None:
+                    bind_held_exit_round(
+                        db, round_id, line, attempt["token"], exit_report,
+                    )
+            elif links and anchor in settlements:
+                raise ValueError("held exit requires verified flat inventory")
             if anchor in settlements:
                 _settle(
                     db,

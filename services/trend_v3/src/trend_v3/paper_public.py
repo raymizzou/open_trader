@@ -2,7 +2,7 @@
 
 import re
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from html import escape
 
 _QUANTITY_PATTERN = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?")
@@ -281,6 +281,11 @@ def _kelly_trades(kelly):
 def _kelly_trade(row, *, order_detail=False):
     title = f'{row["name"]}（{row["code"]}）'
     unit = {"stock": "股", "etf": "股", "future": "手"}.get(row["product"], "")
+    quantity = row["quantity"]
+    if row["product"] == "crypto":
+        unit = _crypto_unit(row["code"], row["currency"])
+        if (number := holding_number(quantity)) is not None:
+            quantity = _quantity_text(number)
     price = row["price"]
     if row["currency"] == "CNY":
         price = "¥" + price
@@ -291,12 +296,12 @@ def _kelly_trade(row, *, order_detail=False):
             f'<p class="kelly-order-asset"><strong>{escape(title)}</strong>'
             '<span class="kelly-order-status">未结算</span></p>'
             f'<p class="kelly-order-facts"><span>{PAPER_STATES[row["state"]]}</span>'
-            f'<span>{row["quantity"]} {unit}</span><span>均价 {escape(price)}</span>'
+            f'<span>{quantity} {unit}</span><span>均价 {escape(price)}</span>'
             f'<span>来源 {escape(row["date"])} {escape(row["revision"])}</span></p>'
         )
     return (
         f'<p><strong>{escape(title)}</strong> · 未结算<br>'
-        f'{PAPER_STATES[row["state"]]} · {row["quantity"]} {unit} · '
+        f'{PAPER_STATES[row["state"]]} · {quantity} {unit} · '
         f'{escape(price)}<br>'
         f'{escape(row["date"])} {escape(row["revision"])}</p>'
     )
@@ -325,10 +330,18 @@ def render_legacy_kelly(kelly, report_day, revision):
 def _kelly_held_exit_detail(cohorts, *, modern=False, aggregate_samples=()):
     parts = []
     for cohort in cohorts:
+        if cohort.get("basis") == "gross":
+            label = "费前平多"
+        elif any(
+            _crypto_kelly_trade(trade) or trade.get("direction") == "short"
+            for trade in cohort["trades"]
+        ):
+            label = "已结算"
+        else:
+            label = "已结算平多"
         parts.append(
             '<p class="kelly-detail-label">纪律 '
-            f'{escape(cohort["discipline"])} · '
-            f'{"费前平多" if cohort.get("basis") == "gross" else "已结算平多"}</p>'
+            f'{escape(cohort["discipline"])} · {label}</p>'
         )
         columns = KELLY_COLUMNS_V5 if modern else KELLY_COLUMNS
         stats = " · ".join(
@@ -360,7 +373,11 @@ def _kelly_held_exit_detail(cohorts, *, modern=False, aggregate_samples=()):
                 facts = [title]
                 quantity = holding_number(trade.get("quantity"))
                 if quantity is not None and quantity > 0:
-                    facts.append(f"{quantity:f} 股")
+                    if _crypto_kelly_trade(trade):
+                        unit = _crypto_unit(trade["code"], trade["currency"])
+                        facts.append(f"{_quantity_text(quantity)} {unit}")
+                    else:
+                        facts.append(f"{quantity:f} 股")
                 for field, caption in (("buy_average", "买入均价"),
                                        ("sell_average", "卖出均价")):
                     number = holding_number(trade.get(field))
@@ -372,12 +389,20 @@ def _kelly_held_exit_detail(cohorts, *, modern=False, aggregate_samples=()):
                     facts.append(f"来源 {trade['date']} {trade['revision']}")
                 facts.append(f"平仓日期 {trade['closed_at']}")
                 basis = "费前" if "gross_pnl" in trade else "已结算"
-                facts.append(f"{basis}{outcome} {abs(result):.2f} {trade['currency']}")
+                amount = (
+                    _usdt_amount_text(abs(result))
+                    if trade["currency"] == "USDT" else f"{abs(result):.2f}"
+                )
+                facts.append(f"{basis}{outcome} {amount} {trade['currency']}")
                 if trade.get("return"):
                     facts.append(f"收益率 {trade['return']}")
                 detail = " · ".join(facts)
             parts.append(f'<p class="kelly-order-facts">{escape(detail)}</p>')
     return "".join(parts)
+
+
+def _crypto_kelly_trade(trade):
+    return trade.get("product") == "crypto" or trade.get("currency") == "USDT"
 
 
 def _kelly_manual_rows(rows):
@@ -609,11 +634,12 @@ def render_exits(rows, *, modern=True):
         if state == "filled" and not trim:
             net = holding_number(row.get("net_pnl"))
             currency = row.get("currency")
-            if net is None or currency not in {"USD", "HKD", "CNY"}:
+            if net is None or currency not in {"USD", "HKD", "CNY", "USDT"}:
                 details.append("费用及净结果待结算")
             else:
                 result = "盈利" if net > 0 else "亏损" if net < 0 else "持平"
-                details.append(f"已结算 {result} {net:f} {currency}")
+                amount = _usdt_amount_text(net) if currency == "USDT" else f"{net:f}"
+                details.append(f"已结算 {result} {amount} {currency}")
         summary = " · ".join(value for value in details if value)
         displayed.append(f"<li>{summary}</li>")
     if not displayed:
@@ -878,6 +904,12 @@ def _crypto_unit(code, currency):
     if currency == "USDT" and len(symbol) > 4:
         return symbol.removesuffix("USDT")
     return symbol
+
+
+def _usdt_amount_text(amount):
+    with localcontext(prec=64):
+        whole, fractional = f"{amount:.8f}".split(".")
+    return whole + "." + fractional.rstrip("0").ljust(2, "0")
 
 
 def _money_text(amount, currency):

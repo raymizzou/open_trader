@@ -31,7 +31,7 @@ from .paper_evidence import (
     text,
 )
 from .paper_exit import EXIT_ACTIONS
-from .paper_facts import verify_membership
+from .paper_facts import crypto_query_code, verify_membership
 from .paper_risk import decimal_difference
 from .paper_store import DANGER_AUTHORIZATIONS, EXIT_RECEIPTS, SCHEMA
 
@@ -407,11 +407,15 @@ def opening_group(report, line):
                 continue
             prefix = f"/{direction}/{index}"
             kind = asset["instrument_type"]
+            currencies = (
+                (None, "USD", "USDT") if line["product"] == "crypto"
+                else (None, line["currency"])
+            )
             if (
                 not board_seat_verified(projection, evidence, direction, index)
                 or asset.get("market") != market
                 or product_for(kind, market) != line["product"]
-                or asset.get("currency") not in (None, line["currency"])
+                or asset.get("currency") not in currencies
                 or not all(
                     asset.get(flag) is True
                     for flag in (
@@ -427,6 +431,9 @@ def opening_group(report, line):
             code = asset["code"]
             if line["product"] == "future":
                 matches_code = line["economic_instrument"] == code.upper()
+            elif line["product"] == "crypto":
+                _, base = crypto_query_code(code, asset.get("currency"))
+                matches_code = line["code"] == f"CC.{base}USDT"
             else:
                 prefix = (
                     market

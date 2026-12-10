@@ -29,13 +29,14 @@ from .paper_authority import (
     read_json,
     strict_json,
 )
-from .paper_entry import fingerprint
+from .paper_entry import _average_entry_matches, fingerprint
 from .paper_evidence import (
     BRIDGE_MARKETS,
     TAIPEI,
     a_share_symbol,
     day,
     decimal,
+    format_quantity,
     identity,
     instant,
     paper_report_projection,
@@ -719,7 +720,8 @@ def _ledger_agrees(ledger, source, group, line, attempt, as_of):
     if ledger is None:
         return True
     account = line["account_identity"]
-    receipt = "futu-order/" + fingerprint([account, attempt["order_id"]])
+    prefix = "binance-order/" if line.get("product") == "crypto" else "futu-order/"
+    receipt = prefix + fingerprint([account, attempt["order_id"]])
     rounds = ledger.execute(
         """SELECT DISTINCT rounds.* FROM rounds
         JOIN trade_events USING (round_id)
@@ -750,10 +752,16 @@ def _open_trades(root, as_of, groups, ledger):
             return []
         positions = _open_positions(db, as_of)
         for key, candidates in _position_attempts(db, positions, as_of).items():
+            position_at, position = positions[key]
+            crypto = position.get("product") == "crypto"
+            if crypto:
+                if position.get("attribution_verified") is not True:
+                    continue
+                trims = position.get("take_profit_attempts", ())
+                candidates = [row for row in candidates if row[0] not in trims]
             if len(candidates) != 1:
                 continue
             [(token, plan)] = candidates
-            position_at, position = positions[key]
             try:
                 date, revision = plan["date"], plan["report_version"]
                 if position["flat_attempts"].get(token, 0):
@@ -776,28 +784,50 @@ def _open_trades(root, as_of, groups, ledger):
                     token, snapshots[date, revision],
                 )
                 reconciled = instant(attempt["reconciled"])
-                shares = attempt["filled"]
                 multiplier = decimal(line["multiplier"])
                 cost = decimal(attempt["filled_notional"])
                 if (
                     reconciled is None
                     or not earliest <= reconciled <= position_at
-                    or type(shares) is not int
-                    or not 0 < shares <= attempt["quantity"]
                     or multiplier is None or multiplier <= 0
                     or cost is None or cost <= 0
                     or line["direction"] not in {"long", "short"}
                     or any(
                         position.get(field) != line[field] for field in _POSITION_FIELDS
                     )
-                    or decimal(position["quantity"]) != (
-                        shares if line["direction"] == "long" else -shares
-                    )
                 ):
                     continue
-                price = cost / shares / multiplier
-                if decimal(position["average_entry"]) != price:
-                    continue
+                average = decimal(position["average_entry"])
+                if crypto:
+                    shares = quantity_decimal(attempt["filled"])
+                    planned = quantity_decimal(attempt["quantity"])
+                    remaining = quantity_decimal(position["quantity"])
+                    if (
+                        shares is None or planned is None or remaining is None
+                        or not 0 < shares <= planned
+                        or not 0 < abs(remaining) <= shares
+                        or (remaining > 0) != (line["direction"] == "long")
+                        or average is None or average <= 0
+                        or not _average_entry_matches(
+                            cost / shares / multiplier, average, line,
+                        )
+                    ):
+                        continue
+                    quantity = format_quantity(abs(remaining))
+                    price = format_quantity(average)
+                else:
+                    shares = attempt["filled"]
+                    if (
+                        type(shares) is not int or not 0 < shares <= attempt["quantity"]
+                        or decimal(position["quantity"]) != (
+                            shares if line["direction"] == "long" else -shares
+                        )
+                    ):
+                        continue
+                    entry_price = cost / shares / multiplier
+                    if average != entry_price:
+                        continue
+                    quantity, price = shares, format(entry_price, "f")
                 group, name, code = _opening_label(source, line, evidence_root)
                 if (
                     (groups is not None and group not in groups)
@@ -811,8 +841,8 @@ def _open_trades(root, as_of, groups, ledger):
             except _UNVERIFIED:
                 continue
             trades.append({
-                "group": group, "name": name, "code": code,
-                "quantity": shares, "price": format(price, "f"),
+                "group": group, "name": name, "code": line["code"] if crypto else code,
+                "quantity": quantity, "price": price,
                 "currency": line["currency"], "product": line["product"],
                 "date": date, "revision": revision, "state": attempt["state"],
             })
@@ -841,21 +871,24 @@ def _held_exit_cohort(report):
     return True, rule["version"]
 
 
-def _settled_held_exits(ledger, as_of):
+def _settled_held_exits(ledger, as_of, *, crypto_only=False):
     """Read only imported, fee-settled official held exits."""
     if ledger is None or not has_held_exit_rounds(ledger):
         return []
     rows = ledger.execute(
         """SELECT r.round_id, r.instrument_key, r.source_group, r.report_ref,
-                  r.currency, r.closed_at, r.net_pnl, r.return_base,
+                  r.currency, r.direction, r.opened_at, r.closed_at, r.net_pnl,
+                  r.return_base,
                   h.discipline_version, h.discipline_release, h.discipline_sha256,
                   MIN(e.occurred_at) AS settled_at
            FROM held_exit_rounds h JOIN rounds r USING (round_id)
            JOIN trade_events e USING (round_id)
-           WHERE r.environment='SIMULATE' AND r.direction='long'
+           WHERE r.environment='SIMULATE' AND r.direction IN ('long', 'short')
              AND e.event_type='settle' AND r.net_pnl IS NOT NULL
+             AND (NOT ? OR (r.currency='USDT' AND r.instrument_key GLOB 'CC.*'))
            GROUP BY r.round_id
-           ORDER BY r.closed_at, r.instrument_key, r.round_id"""
+           ORDER BY r.closed_at, r.instrument_key, r.round_id""",
+        (crypto_only,),
     )
     settled = []
     with localcontext(prec=64):
@@ -866,6 +899,9 @@ def _settled_held_exits(ledger, as_of):
             net, base = decimal(row["net_pnl"]), decimal(row["return_base"])
             date, revision, digest = row["report_ref"].split("/")
             version = row["discipline_version"]
+            is_crypto = (
+                row["currency"] == "USDT" and row["instrument_key"].startswith("CC.")
+            )
             if (
                 closed is None or confirmed is None or confirmed < closed or net is None
                 or day(date) is None or not REVISION.fullmatch(revision)
@@ -873,17 +909,46 @@ def _settled_held_exits(ledger, as_of):
                 or not _DISCIPLINE_VERSION.fullmatch(version)
                 or not HEX_SHA.fullmatch(row["discipline_release"])
                 or not HEX_DIGEST.fullmatch(row["discipline_sha256"])
-                or row["currency"] not in {"USD", "HKD", "CNY"}
+                or not is_crypto and (
+                    row["direction"] != "long"
+                    or row["currency"] not in {"USD", "HKD", "CNY"}
+                )
             ):
                 raise ValueError("unverified held exit settlement")
             net = _net_as_of(ledger, row["round_id"], net, as_of)
-            settled.append({
+            trade = {
                 "group": row["source_group"], "discipline": version,
                 "code": row["instrument_key"], "currency": row["currency"],
                 "net": net, "base": base, "date": date, "revision": revision,
                 "closed_at": closed.astimezone(TAIPEI).date().isoformat(),
-            })
+            }
+            if is_crypto:
+                trade.update(_crypto_settled_details(ledger, row))
+            settled.append(trade)
     return settled
+
+
+def _crypto_settled_details(ledger, row):
+    quantities = dict.fromkeys(("buy", "sell"), Decimal(0))
+    notionals = dict.fromkeys(quantities, Decimal(0))
+    for side, quantity, notional in ledger.execute(
+        """SELECT event_type, quantity, notional FROM trade_events
+           WHERE round_id=? AND event_type IN ('buy', 'sell')""",
+        (row["round_id"],),
+    ):
+        quantities[side] += Decimal(quantity)
+        notionals[side] += Decimal(notional)
+    opened = instant(row["opened_at"])
+    if not quantities["buy"] == quantities["sell"] > 0 or opened is None:
+        raise ValueError("unverified crypto exit fills")
+    return {
+        "product": "crypto", "direction": row["direction"],
+        "sample_id": "ledger:" + row["round_id"],
+        "quantity": format_quantity(quantities["buy"]),
+        "buy_average": format_quantity(notionals["buy"] / quantities["buy"]),
+        "sell_average": format_quantity(notionals["sell"] / quantities["sell"]),
+        "opened_at": opened.astimezone(TAIPEI).date().isoformat(),
+    }
 
 
 def _gross_held_exits(root, as_of, *, execution=None):
@@ -1553,9 +1618,10 @@ def _cohort_details(settled):
     for (group, version), rows in sorted(cohorts.items()):
         with localcontext(prec=64):
             metrics = _group_metrics([(row["net"], row["base"]) for row in rows])
+        is_gross = all(row.get("basis") == "gross" for row in rows)
         result.setdefault(group, []).append({
             "discipline": version,
-            **({"basis": "gross"} if rows[0].get("basis") == "gross" else {}),
+            **({"basis": "gross"} if is_gross else {}),
             "metrics": metrics,
             "sample_ids": [row["sample_id"] for row in rows if "sample_id" in row],
             "trades": [
@@ -1563,7 +1629,8 @@ def _cohort_details(settled):
                     "code", "currency", "date", "revision", "closed_at",
                 )} | {
                     key: str(row[key]) for key in (
-                        "name", "quantity", "buy_average", "sell_average", "opened_at",
+                    "name", "quantity", "buy_average", "sell_average", "opened_at",
+                    "product", "direction",
                     ) if key in row and row[key] is not None
                 } | ({"return": f"{row['net'] / row['base']:.2%}"}
                      if row["base"] is not None and row["base"] > 0 else {})
@@ -1877,9 +1944,12 @@ def report_kelly(
                         else None
                     )
                 )
-                settled = (gross_rows or []) if cumulative and gross else (
-                    _settled_held_exits(ledger, as_of) if cumulative else []
+                settled = (
+                    _settled_held_exits(ledger, as_of, crypto_only=gross)
+                    if cumulative else []
                 )
+                if gross_rows:
+                    settled = [*gross_rows, *settled]
                 cohorts = _cohort_details(settled)
                 historical_groups = sorted(cohorts.keys() - set(groups))
                 current = [row for row in settled if row["discipline"] == rule]
