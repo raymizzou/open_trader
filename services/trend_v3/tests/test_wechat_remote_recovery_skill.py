@@ -24,6 +24,24 @@ SCRIPTS_DIR = SKILL_DIR / "scripts"
 OFFICIAL_WECHAT = "/Applications/WeChat.app/Contents/MacOS/WeChat"
 
 
+def test_daily_skills_reference_same_release_wechat_recovery() -> None:
+    visual = (SKILL_DIR.parent / "trend-animals-visual/SKILL.md").read_text()
+    daily = (SKILL_DIR.parent / "trend-v3-daily-report/SKILL.md").read_text()
+    entry = visual.split("## 日报母榜现场入口", 1)[1].split("\n## ", 1)[0]
+    hourly = visual.split("## 日报小时观察", 1)[1].split("\n## ", 1)[0]
+    recovery = daily.split("## 小时视觉观察", 1)[1].split("\n## ", 1)[0]
+    for section in (entry, hourly, recovery):
+        assert "../wechat-remote-recovery/SKILL.md" in section
+        assert "open_trend_pro.swift" in section
+    for guard in ("CAPTCHA", "滑块", "短信", "好友验证", "冻结", "未获授权"):
+        assert guard in entry
+    for proof in (
+        "金融资产母榜", "页面更新时间", "manual_confirmation: true",
+        "--reverify-token", "login_security", "probe_wechat_window()", "清理",
+    ):
+        assert proof in recovery
+
+
 @pytest.fixture
 def skill_scripts(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.syspath_prepend(str(SCRIPTS_DIR))
