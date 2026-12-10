@@ -18,6 +18,31 @@ def control():
     return module
 
 
+def test_count_reconciled_supports_proven_non_instrument_rows():
+    reconcile = control().count_reconciled
+    proof = {
+        "source": "frames/treasury-head.png",
+        "tail_seen": True,
+        "tail_evidence": "frames/treasury-tail.png",
+        "non_instrument_count": 2,
+    }
+    evidence = {"non_instrument_evidence": "frames/treasury-tail.png"}
+    assert reconcile(proof | evidence, 6, 4) is True
+    assert reconcile(proof | {"reconciliation_evidence": "two nav rows"}, 6, 4)
+    assert reconcile(proof, 6, 4) is False
+    assert reconcile(proof | evidence, 7, 4) is False
+    for invalid in (-2, True, "2", None):
+        invalid_proof = proof | evidence | {"non_instrument_count": invalid}
+        assert reconcile(invalid_proof, 6, 4) is False
+    for missing in ("source", "tail_seen", "tail_evidence"):
+        incomplete = proof | evidence
+        del incomplete[missing]
+        assert reconcile(incomplete, 6, 4) is False
+    with_removed = proof | evidence | {"removed_count": 1}
+    assert reconcile(with_removed, 6, 3) is False
+    assert reconcile(with_removed | {"removed_evidence": "removed row"}, 6, 3)
+
+
 def test_hourly_slot_recovery_and_stop(tmp_path):
     from test_daily_report_layout import complete_report
 

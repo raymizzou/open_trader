@@ -1594,6 +1594,16 @@ def count_reconciled(
     if removed is not None and (type(removed) is not int or removed < 0):
         return False
     reconciliation = board_text(proof.get("reconciliation_evidence"))
+    non_instrument = proof.get("non_instrument_count", 0)
+    if type(non_instrument) is not int or non_instrument < 0:
+        return False
+    if non_instrument:
+        removed_proven = board_text(proof.get("removed_evidence")) or reconciliation
+        return (
+            visible_count + (removed or 0) + non_instrument == expected_count
+            and (board_text(proof.get("non_instrument_evidence")) or reconciliation)
+            and (not removed or removed_proven)
+        )
     actual_visual = visible_count if visual_count is None else visual_count
     return (
         visible_count == expected_count and removed in (None, 0)
