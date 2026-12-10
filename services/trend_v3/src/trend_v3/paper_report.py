@@ -414,6 +414,17 @@ def stored_status(
     exits = public_exits((selection or {}).get("held_exits", {}).get("rows", []))
     target_revision = info["revision"] if info is not None else revision
 
+    def exit_signature(row):
+        key = (
+            row.get("code"), row.get("state"), row.get("closed_at"), row.get("filled"),
+        )
+        return (*key, row.get("direction")) if crypto_kelly else key
+
+    def add_legacy_exit_results(rows):
+        # Unmarked displays resolved settlements as each set of exit rows was read.
+        if not crypto_kelly and info is not None and rows:
+            with_exit_results(root, info, rows, now, crypto_kelly=False)
+
     def merge_standalone_exits(status, execution=None):
         if (
             status is None
@@ -434,32 +445,19 @@ def stored_status(
         }
         existing_rows = list(status.get("held_exits", []))
         existing_keys = {
-            (
-                row.get("code"),
-                row.get("direction"),
-                row.get("state"),
-                row.get("closed_at"),
-                row.get("filled"),
-            )
-            for row in existing_rows
-            if isinstance(row, dict)
+            exit_signature(row) for row in existing_rows if isinstance(row, dict)
         }
         added = []
         for pos_key, exit_row in extra.items():
             if pos_key in known_positions:
                 continue
-            sig = (
-                exit_row.get("code"),
-                exit_row.get("direction"),
-                exit_row.get("state"),
-                exit_row.get("closed_at"),
-                exit_row.get("filled"),
-            )
+            sig = exit_signature(exit_row)
             if sig in existing_keys:
                 continue
             existing_keys.add(sig)
             added.append(dict(exit_row))
         if added:
+            add_legacy_exit_results(added)
             status["held_exits"] = [*existing_rows, *added]
         return status
 
@@ -481,8 +479,8 @@ def stored_status(
                     row.update(matches[candidates[0]["position"]])
         status = merge_standalone_exits(status, execution=execution)
         rows = status.get("held_exits", ())
-        if info is not None and rows:
-            with_exit_results(root, info, rows, now, crypto_kelly=crypto_kelly)
+        if crypto_kelly and info is not None and rows:
+            with_exit_results(root, info, rows, now)
         for row in rows:
             row.pop("exit_attempt", None)
         return status
@@ -566,6 +564,7 @@ def stored_status(
         }
         if combined_exits:
             status["held_exits"] = combined_exits
+            add_legacy_exit_results(combined_exits)
         return status
 
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
@@ -660,12 +659,48 @@ def stored_status(
             plan_id=historical_plan_id,
             verified_holdings=standalone_holdings,
         )
+        add_legacy_exit_results(status.get("held_exits"))
         return project_completed(status, execution)
+
+
+def _legacy_exit_results(db, reference, rows, now):
+    """Reproduce the frozen display's exact-revision settled results."""
+    values = {}
+    for record in db.execute(
+        """SELECT r.instrument_key, r.net_pnl, r.currency, r.round_id,
+                  MIN(e.occurred_at) AS settled
+           FROM held_exit_rounds h JOIN rounds r USING (round_id)
+           JOIN trade_events e USING (round_id)
+           WHERE h.exit_report_ref=? AND e.event_type='settle' AND r.currency!='USDT'
+           GROUP BY r.round_id""",
+        (reference,),
+    ):
+        settled = instant(record["settled"])
+        if settled is None or settled > now:
+            continue
+        net = decimal(record["net_pnl"])
+        if net is None:
+            continue
+        for event in db.execute(
+            """SELECT occurred_at, cash_adjustment FROM trade_events
+               WHERE round_id=? AND event_type='adjustment'""",
+            (record["round_id"],),
+        ):
+            if instant(event["occurred_at"]) > now:
+                net -= decimal(event["cash_adjustment"])
+        values.setdefault(record["instrument_key"], []).append({
+            "net_pnl": str(net), "currency": record["currency"],
+        })
+    for row in rows:
+        matches = values.get(row["code"], ())
+        if row.get("state") == "filled" and len(matches) == 1:
+            row.update(matches[0])
 
 
 def with_exit_results(root, info, rows, now, *, crypto_kelly=True):
     import sqlite3
     from collections import defaultdict
+    from contextlib import nullcontext
     from datetime import UTC, datetime, time, timedelta
     from decimal import localcontext
 
@@ -682,22 +717,29 @@ def with_exit_results(root, info, rows, now, *, crypto_kelly=True):
     ).hexdigest()
     reference = f"{info['report_date']}/{info['revision']}/{digest}"
     try:
-        starts = datetime.combine(day(info["report_date"]), time(), TAIPEI)
-        ends = starts + timedelta(days=1)
-        window = tuple(at.astimezone(UTC).isoformat(timespec="microseconds")
-                       for at in (starts, ends))
-        attempts = {
-            row["exit_attempt"] for row in rows
-            if row.get("state") == "filled" and isinstance(row.get("exit_attempt"), str)
-        }
-        attempt_clause = ""
-        if attempts:
-            placeholders = ",".join("?" for _ in attempts)
-            attempt_clause = f" OR h.exit_attempt IN ({placeholders})"
-        with localcontext(prec=64), KellyLedger(ledger).read() as db:
+        precision = localcontext(prec=64) if crypto_kelly else nullcontext()
+        with precision, KellyLedger(ledger).read() as db:
             require_formal_ledger(db)
             if not has_held_exit_rounds(db):
                 return
+            if not crypto_kelly:
+                _legacy_exit_results(db, reference, rows, now)
+                return
+            starts = datetime.combine(day(info["report_date"]), time(), TAIPEI)
+            ends = starts + timedelta(days=1)
+            window = tuple(
+                at.astimezone(UTC).isoformat(timespec="microseconds")
+                for at in (starts, ends)
+            )
+            attempts = {
+                row["exit_attempt"] for row in rows
+                if row.get("state") == "filled"
+                and isinstance(row.get("exit_attempt"), str)
+            }
+            attempt_clause = ""
+            if attempts:
+                placeholders = ",".join("?" for _ in attempts)
+                attempt_clause = f" OR h.exit_attempt IN ({placeholders})"
             by_attempt, primary = defaultdict(list), defaultdict(list)
             for record in db.execute(
                 f"""SELECT r.instrument_key, r.direction, r.net_pnl, r.currency,
@@ -712,8 +754,6 @@ def with_exit_results(root, info, rows, now, *, crypto_kelly=True):
                    GROUP BY r.round_id""",
                 (reference, *window, *attempts),
             ):
-                if not crypto_kelly and record["currency"] == "USDT":
-                    continue
                 exact = record["exit_report_ref"] == reference
                 closed = instant(record["closed_at"])
                 today = closed is not None and starts <= closed < ends

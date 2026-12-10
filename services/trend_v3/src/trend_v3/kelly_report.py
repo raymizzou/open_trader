@@ -719,11 +719,14 @@ def _position_attempts(db, positions, as_of, *, include_unreconciled_crypto=Fals
     return candidates
 
 
-def _ledger_agrees(ledger, source, group, line, attempt, as_of):
+def _ledger_agrees(ledger, source, group, line, attempt, as_of, *, crypto_kelly=True):
     if ledger is None:
         return True
     account = line["account_identity"]
-    prefix = "binance-order/" if line.get("product") == "crypto" else "futu-order/"
+    prefix = (
+        "binance-order/" if crypto_kelly and line.get("product") == "crypto"
+        else "futu-order/"
+    )
     receipt = prefix + fingerprint([account, attempt["order_id"]])
     rounds = ledger.execute(
         """SELECT DISTINCT rounds.* FROM rounds
@@ -756,9 +759,9 @@ def _open_trades(root, as_of, groups, ledger, *, crypto_kelly=True):
         positions = _open_positions(db, as_of)
         for key, candidates in _position_attempts(db, positions, as_of).items():
             position_at, position = positions[key]
-            crypto = position.get("product") == "crypto"
-            if crypto:
-                if not crypto_kelly or position.get("attribution_verified") is not True:
+            use_crypto = crypto_kelly and position.get("product") == "crypto"
+            if use_crypto:
+                if position.get("attribution_verified") is not True:
                     continue
                 trims = position.get("take_profit_attempts", ())
                 candidates = [row for row in candidates if row[0] not in trims]
@@ -801,7 +804,7 @@ def _open_trades(root, as_of, groups, ledger, *, crypto_kelly=True):
                 ):
                     continue
                 average = decimal(position["average_entry"])
-                if crypto:
+                if use_crypto:
                     shares = quantity_decimal(attempt["filled"])
                     planned = quantity_decimal(attempt["quantity"])
                     remaining = quantity_decimal(position["quantity"])
@@ -839,16 +842,24 @@ def _open_trades(root, as_of, groups, ledger, *, crypto_kelly=True):
                     or not text(code)
                 ):
                     continue
-                if not _ledger_agrees(ledger, source, group, line, attempt, as_of):
+                if not _ledger_agrees(
+                    ledger, source, group, line, attempt, as_of,
+                    crypto_kelly=crypto_kelly,
+                ):
                     continue
             except _UNVERIFIED:
                 continue
-            trades.append({
-                "group": group, "name": name, "code": line["code"] if crypto else code,
+            trade = {
+                "group": group,
+                "name": name,
+                "code": line["code"] if use_crypto else code,
                 "quantity": quantity, "price": price,
                 "currency": line["currency"], "product": line["product"],
                 "date": date, "revision": revision, "state": attempt["state"],
-            })
+            }
+            if line["product"] == "crypto" and not crypto_kelly:
+                trade["legacy_unit"] = True
+            trades.append(trade)
     return sorted(trades, key=lambda row: (
         row["group"], row["code"], row["date"], row["revision"], row["quantity"],
         row["price"],

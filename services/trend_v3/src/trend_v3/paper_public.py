@@ -282,7 +282,7 @@ def _kelly_trade(row, *, order_detail=False):
     title = f'{row["name"]}（{row["code"]}）'
     unit = {"stock": "股", "etf": "股", "future": "手"}.get(row["product"], "")
     quantity = row["quantity"]
-    if row["product"] == "crypto":
+    if row["product"] == "crypto" and not row.get("legacy_unit"):
         unit = _crypto_unit(row["code"], row["currency"])
         if (number := holding_number(quantity)) is not None:
             quantity = _quantity_text(number)

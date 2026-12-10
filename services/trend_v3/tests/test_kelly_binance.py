@@ -1600,8 +1600,27 @@ def test_kelly_preserves_usdt_average_precision():
     assert "买入均价 12.34 USD · 卖出均价 12.35 USD" in markup
 
 
+def write_pre_crypto_display(root, info, at, body):
+    day, revision = info["report_date"], info["revision"]
+    manifest = {
+        "report_date": day,
+        "revision": revision,
+        "source": info["source"],
+        "source_sha256": info["report_sha256"],
+        "as_of": at.isoformat(),
+        "presentation": "kelly-table-v7",
+        "kelly": True,
+        "display_sha256": sha256(body).hexdigest(),
+    }
+    directory = root / "reports/_evidence" / day / revision
+    path = private_input(directory, "paper-display.json", manifest)
+    (root / "reports" / f"{day}.html").write_bytes(body)
+    return path, manifest
+
+
+@pytest.mark.parametrize("quantity", ["1", "0.003"])
 def test_pre_crypto_display_manifest_authenticates_open_btc(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, quantity,
 ):
     opened, _ = open_btc(
         tmp_path,
@@ -1609,7 +1628,7 @@ def test_pre_crypto_display_manifest_authenticates_open_btc(
         capsys,
         now=NOW,
         order_id=62410,
-        quantity="0.003",
+        quantity=quantity,
     )
     directory = opened.root / "reports/_evidence" / DAY / "v02"
     info_path = directory / "report-verification.json"
@@ -1638,29 +1657,27 @@ def test_pre_crypto_display_manifest_authenticates_open_btc(
         standalone_holdings=True,
     )
     kelly = kelly_for(opened, opened.clock.at)
-    assert [trade["quantity"] for trade in kelly["trades"]] == ["0.003"]
-    # The base projection showed the verified holding in the simulation section
-    # but did not show an open Binance row in the Kelly table.
+    assert [(trade["code"], trade["quantity"]) for trade in kelly["trades"]] == [
+        ("CC.BTCUSDT", quantity),
+    ]
+    # The old table only rendered integer fills, with the opening alias and no unit.
     base = display_bytes(
         original,
         paper,
         DAY,
         "v02",
-        kelly=kelly | {"trades": []},
+        kelly=kelly if quantity == "1" else kelly | {"trades": []},
         presentation="kelly-table-v7",
     )
-    manifest = {
-        "report_date": DAY,
-        "revision": "v02",
-        "source": info["source"],
-        "source_sha256": info["report_sha256"],
-        "as_of": opened.clock.at.isoformat(),
-        "presentation": "kelly-table-v7",
-        "kelly": True,
-        "display_sha256": sha256(base).hexdigest(),
-    }
-    manifest_path = private_input(directory, "paper-display.json", manifest)
-    reader.write_bytes(base)
+    if quantity == "1":
+        code = "（CC.BTCUSDT）".encode()
+        assert base.count(code) == base.count(b"<span>1 BTC</span>") == 1
+        base = base.replace(code, "（BTC-USD）".encode()).replace(
+            b"<span>1 BTC</span>", b"<span>1 </span>",
+        )
+    manifest_path, manifest = write_pre_crypto_display(
+        opened.root, info, opened.clock.at, base,
+    )
     assert verified_display(opened.root, info) == base
 
     refresh_report(opened.root, DAY, RELEASE, opened.clock.at)
@@ -1669,10 +1686,46 @@ def test_pre_crypto_display_manifest_authenticates_open_btc(
     assert refreshed["crypto_kelly"] is True
     display = verified_display(opened.root, info)
     assert display == reader.read_bytes()
-    assert display != base and "0.003 BTC" in display.decode()
+    assert display != base and f"<span>{quantity} BTC</span>" in display.decode()
+    assert "（CC.BTCUSDT）" in display.decode()
     assert verified_display(opened.root, info, manifest=manifest) == base
     with pytest.raises(ValueError, match="daily display presentation is unavailable"):
         verified_display(opened.root, info, manifest=refreshed | {"crypto_kelly": 1})
+
+
+def test_pre_crypto_display_keeps_later_futu_exit_pending(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    root, settled_at = stock_exit.settle_stock_exit(
+        tmp_path, monkeypatch, capsys, delivery_host,
+    )
+    at = settled_at.astimezone(TAIPEI) + timedelta(minutes=1)
+    release = "4" * 40
+    _, reader, info = stock_exit.later_edition(
+        tmp_path, root, at, release, "v3.3", revision="v09",
+    )
+    day = info["report_date"]
+    assert day == DAY
+    private_input(
+        root / "reports/_evidence" / day,
+        "latest-revision.json",
+        {"report_date": day, "revision": "v09"},
+    )
+    assert refresh_report(root, day, release, at)
+    display = reader.read_bytes()
+    settled = "已结算 亏损 -143 USD".encode()
+    pending = "费用及净结果待结算".encode()
+    assert display.count(settled) == 1
+    base = display.replace(settled, pending)
+    path, manifest = write_pre_crypto_display(root, info, at, base)
+    assert verified_display(root, info) == base
+
+    refresh_report(root, day, release, at)
+    refreshed = json.loads(path.read_bytes())
+    assert refreshed["crypto_kelly"] is True
+    assert refreshed["presentation"] == "kelly-table-v7"
+    assert verified_display(root, info) == reader.read_bytes() == display
+    assert verified_display(root, info, manifest=manifest) == base
 
 
 def freeze_kelly_display(opened, info):
