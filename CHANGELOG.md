@@ -4,6 +4,11 @@
 
 # Changelog
 
+## 2026-12-10 — Trend V3 恢复 v3.3 纪律版本，展开历史手工回合
+
+- `纪律.md` 恢复 v3.3 版本标记，保留多级下钻和反向 ETF 代理观察细则。
+- 手工账本刷新使用 `kelly-table-v10`，在各大类明细按纪律显示已结手工回合。主表继续按日报冻结纪律统计手工样本，已认证的 `kelly-table-v9` 及更早展示继续按原版本核验。
+
 ## 2026-12-10 — Trend V3 补齐币安加密模拟持仓退出闭环：1/3 止盈与全平归零（#621）
 
 - 扩展 `paper_calendar.py`、`paper_exit.py`、`kelly_report.py` 与 `paper_entry.py::freeze_positions`，支持归属明确的币安 U 本位 1x 永续合约多单（`positionAmt > 0`）与空单（`positionAmt < 0`）退出闭环（继续保持既有股票 `exit-long`、`scheduled-danger` 与 `_gross_held_exits` 零回归）：`paper_calendar.py` 直接为 `CC.*` 持仓派生无需 OpenD 的 `CRYPTO` 连续 `D-1` 日历凭证并映射 `market_for_code("CC.*") -> "CRYPTO"`，使定时采集 `held-exit-targets` 能正确入库加密退出观测；支持小数成交归属、多步同回合追踪及终态已对账部分/零成交平仓余仓恢复（拆分开仓 `open_fills` 与先序减仓 `prior_exits`，仅真实 `trim-third` 标记 `take_profit_triggered`，观测新鲜度统一对齐开仓 `opened_at` 以兼容同日保留观测的余仓续平，全平归零后一并写入 `flat_attempts`，并在 `kelly_report.py::completed_held_exits` 与 `standalone_completed_exits` 中按归零快照预筛补齐纯展示已完成加密平仓行而不改动 Kelly 统计或 SQLite 表结构）。

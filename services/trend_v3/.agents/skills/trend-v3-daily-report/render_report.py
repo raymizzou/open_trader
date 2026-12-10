@@ -482,7 +482,7 @@ def render(
         KELLY_PLACEHOLDER + "<!-- paper-kelly -->",
         render_kelly(
             kelly, day.isoformat(), report_revision,
-            table_version=6 if snapshot is not None else 5,
+            table_version=7 if snapshot is not None else 5,
         ).replace("$", "$$"),
         1,
     )

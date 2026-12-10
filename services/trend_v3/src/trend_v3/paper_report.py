@@ -49,11 +49,17 @@ DECOUPLED_MANUAL_PRESENTATION = "kelly-table-v8"
 _MANUAL_DISPLAY_MARKER = "<!-- paper-display: kelly-table-v8 -->"
 UNIVERSAL_MANUAL_PRESENTATION = "kelly-table-v9"
 _UNIVERSAL_MANUAL_DISPLAY_MARKER = "<!-- paper-display: kelly-table-v9 -->"
+MANUAL_COHORT_PRESENTATION = "kelly-table-v10"
+_MANUAL_COHORT_DISPLAY_MARKER = "<!-- paper-display: kelly-table-v10 -->"
 _MANUAL_MARKERS = {
     DECOUPLED_MANUAL_PRESENTATION: _MANUAL_DISPLAY_MARKER,
     UNIVERSAL_MANUAL_PRESENTATION: _UNIVERSAL_MANUAL_DISPLAY_MARKER,
+    MANUAL_COHORT_PRESENTATION: _MANUAL_COHORT_DISPLAY_MARKER,
 }
 _MANUAL_PRESENTATIONS = (MANUAL_PRESENTATION, *_MANUAL_MARKERS)
+_UNIVERSAL_MANUAL_PRESENTATIONS = (
+    UNIVERSAL_MANUAL_PRESENTATION, MANUAL_COHORT_PRESENTATION,
+)
 _DECOUPLED_PRESENTATIONS = (DECOUPLED_PRESENTATION, *_MANUAL_MARKERS)
 _MODERN_PRESENTATIONS = (
     KELLY_PRESENTATION,
@@ -65,7 +71,7 @@ _KELLY_TABLE_VERSIONS = {
     "kelly-table-v1": 1, "kelly-table-v2": 2, "kelly-table-v3": 3,
     "kelly-table-v4": 4, KELLY_PRESENTATION: 5, MANUAL_PRESENTATION: 5,
     DECOUPLED_PRESENTATION: 5, DECOUPLED_MANUAL_PRESENTATION: 5,
-    UNIVERSAL_MANUAL_PRESENTATION: 6,
+    UNIVERSAL_MANUAL_PRESENTATION: 6, MANUAL_COHORT_PRESENTATION: 7,
 }
 _COVERAGE_UNKNOWN = object()
 
@@ -347,7 +353,7 @@ def display_bytes(
             + simulation_section(
                 paper, report_day, revision, favorite_heat,
                 modern=presentation in _MODERN_PRESENTATIONS,
-                universal=presentation == UNIVERSAL_MANUAL_PRESENTATION,
+                universal=presentation in _UNIVERSAL_MANUAL_PRESENTATIONS,
             )
             + "\n      "
             + match[2],
@@ -1203,7 +1209,7 @@ def verified_display(root, info, *, manifest=None):
             as_of,
             manifest,
             verified_only=is_decoupled,
-            universal=presentation == UNIVERSAL_MANUAL_PRESENTATION,
+            universal=presentation in _UNIVERSAL_MANUAL_PRESENTATIONS,
         )
         paper = manual_paper(paper, snapshot, report_day, revision)
     elif presentation == DECOUPLED_PRESENTATION:
@@ -1390,7 +1396,7 @@ def refresh_report(
             standalone_holdings=True,
         )
         presentation = (
-            UNIVERSAL_MANUAL_PRESENTATION
+            MANUAL_COHORT_PRESENTATION
             if snapshot is not None
             else DECOUPLED_PRESENTATION
         )
