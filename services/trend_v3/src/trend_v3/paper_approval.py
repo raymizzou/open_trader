@@ -17,6 +17,7 @@ from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 from sqlite3 import Row
+from tempfile import TemporaryDirectory
 from threading import Event, RLock
 from time import monotonic, sleep
 from urllib.parse import urlsplit
@@ -29,6 +30,7 @@ from .paper_authority import (
     SESSION_ID,
     latest_report,
     observation_reason,
+    original_prompt,
     private_bytes,
     read_json,
     require_private_dir,
@@ -354,26 +356,33 @@ class ApprovalService:
         self.broker_factory = broker_factory or self._broker
         self.wake_event = Event()
         self.locks = defaultdict(RLock)
+        self.refresh_locks = defaultdict(RLock)
 
     def _broker(self):
         config = read_json(self.config.paper_settings_path)
         if config.get("environment") != "SIMULATE":
             raise ValueError("paper broker configuration must be explicitly SIMULATE")
+        if "host" not in config:
+            config["host"] = os.getenv("OPEN_TRADER_FUTU_HOST", "127.0.0.1")
+        if "port" not in config:
+            config["port"] = int(os.getenv("OPEN_TRADER_FUTU_PORT", "11111"))
         return paper_cli.build_broker(self.config.home, config, clock=self.clock)
 
     @contextmanager
-    def _live(self, scope, report_date, *, reply=None):
+    def _live(self, scope, report_date, *, reply=None, database=None):
         broker = self.broker_factory()
         try:
-            yield self._entry(scope, report_date, broker, reply=reply)
+            yield self._entry(
+                scope, report_date, broker, reply=reply, database=database
+            )
         finally:
             if close := getattr(broker, "close", None):
                 close()
 
-    def _entry(self, scope, report_date, broker=None, *, reply=None):
+    def _entry(self, scope, report_date, broker=None, *, reply=None, database=None):
         broker = broker if broker is not None else paper_cli.OfflineBroker()
         return PaperEntry(
-            self.database,
+            database if database is not None else self.database,
             broker,
             scope,
             verify_reply=None
@@ -521,11 +530,15 @@ class ApprovalService:
             launch = {}
         session = launch.get("session")
         owner = launch.get("tab")
-        if isinstance(session, str) and SESSION_ID.fullmatch(session):
+        if launch:
             prior = tuple(
-                (item["tab"], item["session"])
+                (item["tab"], item.get("session"))
                 for item in launch.get("prior_launches", ())
             )
+            if session is None:
+                session = self._scheduled_session(launch, report_date)
+            elif not isinstance(session, str) or not SESSION_ID.fullmatch(session):
+                raise ValueError("scheduled launch session is invalid")
         elif plan is not None:
             owner, session = plan["owner"], plan["session"]
         else:
@@ -542,6 +555,78 @@ class ApprovalService:
             "prior_owners": prior,
             "launch": launch.get("launch"),
         }
+
+    def _scheduled_session(self, launch, report_date):
+        home, root = self.config.home, self.config.data_root
+
+        def verified(candidate):
+            try:
+                return original_prompt(
+                    home, candidate, root, launch["launch"], report_date
+                )
+            except (OSError, ValueError, TypeError, AttributeError):
+                return False
+
+        try:
+            completion = read_json(
+                self.evidence / report_date / "daily-completion.json"
+            )
+        except (OSError, ValueError):
+            completion = {}
+        candidate = completion.get("session")
+        if (
+            (completion.get("report_date"), completion.get("launch"))
+            == (report_date, launch["launch"])
+            and isinstance(candidate, str)
+            and SESSION_ID.fullmatch(candidate)
+            and verified(candidate)
+        ):
+            return candidate
+        candidates = {
+            path.stem[-36:]
+            for path in (home / ".codex/sessions").glob("**/*.jsonl")
+            if SESSION_ID.fullmatch(path.stem[-36:])
+        }
+        matches = [candidate for candidate in candidates if verified(candidate)]
+        return matches[0] if len(matches) == 1 else None
+
+    def _unbound_preview(self, scope, artifacts, plan, now):
+        report_date = scope["date"]
+        reason_text = "原日报会话归属待核"
+        if plan is None:
+            with TemporaryDirectory(dir=self.database.parent) as scratch:
+                database = Path(scratch) / "preview.sqlite3"
+                preview_scope = scope | {"id": f"preview-{report_date}"}
+                try:
+                    with self._live(
+                        preview_scope, report_date, database=database
+                    ) as entry:
+                        plan = self._plan(entry, artifacts, now)
+                except (BrokerUnavailable, OSError):
+                    entry = self._entry(preview_scope, report_date, database=database)
+                    plan = self._plan(entry, artifacts, now)
+                result = self._inspection(artifacts, plan, now, database=database)
+        else:
+            result = self._inspection(artifacts, plan, now)
+        result.update(plan_id=None, unavailable_reason=reason_text)
+        for item in result["items"]:
+            item["plan_id"] = None
+            if item["state"] in {"actionable", "night_planning_only"}:
+                item.update(
+                    state="blocked",
+                    state_text="暂不可下单",
+                    reason="scheduled_session_unverified",
+                    reason_text=reason_text,
+                )
+                for key in (
+                    "item_id",
+                    "approve_token",
+                    "deny_token",
+                    "issued_at",
+                    "expires_at",
+                ):
+                    item.pop(key, None)
+        return result
 
     def _plan(self, service, artifacts, now):
         projection, selection, info = artifacts
@@ -597,8 +682,15 @@ class ApprovalService:
             if today > next_day:
                 if not matched:
                     plan = None
-            elif not matched or self._retry_planning(plan):
+            elif scope["id"] is None or not matched or self._retry_planning(plan):
                 try:
+                    if scope["id"] is None:
+                        return self._unbound_preview(
+                            scope,
+                            artifacts,
+                            plan if matched else None,
+                            now,
+                        )
                     plan = self._plan_for_inspection(
                         scope, artifacts, plan, matched, now
                     )
@@ -695,18 +787,19 @@ class ApprovalService:
                 is None
             )
 
-    def _inspection(self, artifacts, plan, now):
+    def _inspection(self, artifacts, plan, now, *, database=None):
         projection, _, info = artifacts
         return {
             "report_date": info["report_date"],
             "revision": info["revision"],
             "plan_id": plan["id"],
-            "items": self._items(projection, plan, now),
+            "items": self._items(projection, plan, now, database=database),
         }
 
-    def _items(self, projection, plan, now):
+    def _items(self, projection, plan, now, *, database=None):
         report_date = plan["date"]
-        entry = self._entry(self._scope(report_date, plan), report_date)
+        scope = {"owner": plan["owner"], "id": plan["session"], "date": report_date}
+        entry = self._entry(scope, report_date, database=database)
         by_path = {
             path: line
             for line in plan["lines"]
@@ -745,8 +838,8 @@ class ApprovalService:
             (row for row in plan["skipped"] if not row.get("code")),
             None,
         )
-        items = []
-        with readonly_store(self.database) as store:
+        opening_items = {}
+        with readonly_store(entry.database) as store:
             store.row_factory = Row
             approvals = entry.approvals(store, plan["id"])
             for path, direction, group, _, asset in bridge_projection(projection):
@@ -794,15 +887,30 @@ class ApprovalService:
                         reason=gap["reason"],
                         reason_text=observation_reason(plan, gap),
                     )
-                items.append(item)
-            items.extend(self._exit_items(entry, store, plan, approvals, now))
-        return items
+                identity = (
+                    direction,
+                    group["name"],
+                    code,
+                    item.get("item_id"),
+                    item["state"],
+                    item.get("reason"),
+                    item.get("reason_text"),
+                )
+                prior = opening_items.get(identity)
+                if prior is None:
+                    opening_items[identity] = item
+                else:
+                    prior["observation_paths"].append(path)
+            return [
+                *opening_items.values(),
+                *self._exit_items(entry, store, plan, approvals, now),
+            ]
 
     def _exit_items(self, entry, store, plan, approvals, now):
         exits = {
-            line["code"]: line
+            (line["position_key"], line["code"]): line
             for line in plan["lines"]
-            if line.get("action") in EXIT_ACTIONS
+            if line.get("action") in EXIT_ACTIONS and line.get("position_key")
         }
         for row in plan.get("held_exits", ()):
             if row["state"] == "clear":
@@ -816,7 +924,12 @@ class ApprovalService:
                 "observation_paths": [],
                 "position_quantity": row.get("position_quantity", row.get("quantity")),
             }
-            if line := exits.get(code):
+            line = (
+                exits.pop((row.get("position"), code), None)
+                if row["state"] == "due"
+                else None
+            )
+            if line is not None:
                 status = self._line_item(entry, store, plan, line, approvals, now)
                 status["position_quantity"] = (
                     line.get("position_quantity") or item["position_quantity"]
@@ -892,7 +1005,15 @@ class ApprovalService:
             }
         if approved is not None:
             decision = entry.decision(store, plan["id"], line) or {}
-            reason = decision.get("reason") or "approval_evidence_unavailable"
+            reason = decision.get("reason")
+            if reason is None and instant(approved["at"]) < opens:
+                if now <= opens + OPEN_WAKE_SLACK:
+                    return result | {
+                        "state": "queued_preopen",
+                        "state_text": "已同意 · 开盘报单处理中",
+                    }
+                reason = "missed_open"
+            reason = reason or "approval_evidence_unavailable"
             return result | {
                 "state": "blocked",
                 "state_text": "暂不可下单",
@@ -995,6 +1116,8 @@ class ApprovalService:
                 raise ApprovalStaleError("日报或模拟盘计划已更新")
             plan, created = current
             scope = self._scope(report_date, plan)
+            if scope["id"] is None:
+                raise ApprovalStaleError("原日报会话归属待核")
             line = next(
                 (line for line in plan["lines"] if line["item"] == item_id), None
             )
@@ -1072,8 +1195,9 @@ class ApprovalService:
                         )
             if action == "approve" and now < opens:
                 self.wake_event.set()
-            self.refresh_report(report_date, now=now)
-            return self._decision_result(artifacts, plan, item_id, now)
+            result = self._decision_result(artifacts, plan, item_id, now)
+        self.refresh_report(report_date, now=now)
+        return result
 
     def _decision_result(
         self, artifacts, plan, item_id, now, *, status="ok", idempotent=False
@@ -1089,12 +1213,15 @@ class ApprovalService:
 
     def refresh_report(self, report_date, *, now=None):
         now = now if now is not None else self.clock()
-        return refresh_report(
-            self.config.data_root,
-            report_date,
-            self._release_for_report(report_date),
-            now,
-        )
+        with self.refresh_locks[report_date]:
+            if self.live_clock:
+                now = max(now, self.live_clock())
+            return refresh_report(
+                self.config.data_root,
+                report_date,
+                self._release_for_report(report_date),
+                now,
+            )
 
     def next_opening_wake(self, report_day, *, now=None):
         now = now if now is not None else self.clock()
@@ -1102,7 +1229,10 @@ class ApprovalService:
         if current is None:
             return None
         plan, _ = current
-        entry = self._entry(self._scope(report_day, plan), report_day)
+        scope = self._scope(report_day, plan)
+        if scope["id"] is None:
+            return None
+        entry = self._entry(scope, report_day)
         return min(entry.approved_openings(plan["id"], now=now), default=None)
 
     def dispatch_due_openings(self, report_day, *, now=None):
@@ -1115,6 +1245,8 @@ class ApprovalService:
                 return []
             plan, _ = current
             scope = self._scope(report_day, plan)
+            if scope["id"] is None:
+                return []
             projected = self._entry(scope, report_day)
             with readonly_store(self.database) as store:
                 store.row_factory = Row
@@ -1150,8 +1282,9 @@ class ApprovalService:
                         entry.reconcile(
                             plan["id"], now=now, items=pending, pending_only=True
                         )
-                self.refresh_report(report_day, now=now)
-            return outcomes
+        if due:
+            self.refresh_report(report_day, now=now)
+        return outcomes
 
     def _pending_receipts(self, report_day):
         with readonly_store(self.database) as store:

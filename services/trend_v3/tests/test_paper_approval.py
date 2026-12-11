@@ -1,5 +1,6 @@
 """Offline contracts for interactive approvals over retained report evidence."""
 
+import test_paper_entry
 from test_paper_binance import demo_broker
 from test_paper_crypto_exec import demo_execution_http
 from test_paper_crypto_plan import NOW, crypto_bridge, market_rules
@@ -11,6 +12,8 @@ from test_paper_entry import (
     paper_settings,
     previous_close_bridge,
 )
+
+delivery_host = test_paper_entry.delivery_host
 
 
 def approval_case(
@@ -511,3 +514,297 @@ def test_inspect_report_exclusively_creates_then_reopens_private_decision_lock(
     assert service.inspect_report(DAY, now=NOW)["plan_id"] == first["plan_id"]
     reopened = lock.stat()
     assert (reopened.st_dev, reopened.st_ino) == (created.st_dev, created.st_ino)
+
+
+def test_interactive_first_plan_resolves_scheduled_launch_before_persisting(tmp_path):
+    from test_paper_entry import NATIVE_SESSION, private_input, scheduled_rollout
+
+    from trend_v3.paper_authority import read_json
+    from trend_v3.paper_store import handoff_plan, handoff_plan_conflict
+
+    for mode in ("scan", "completion", "unverified"):
+        home = tmp_path / mode
+        home.mkdir()
+        service, _, http = approval_case(home)
+        state = home / ".config/trend-animals/daily-state"
+        assert not list(state.glob("*upload.json"))
+        launch = read_json(state / f"{DAY}.launch.json")
+        assert launch["session"] is None
+        transcript = scheduled_rollout(home)
+        if mode == "unverified":
+            transcript.unlink()
+        elif mode == "completion":
+            other_id = "00000000-0000-0000-0000-000000000002"
+            other = transcript.with_name(f"rollout-{other_id}.jsonl")
+            other.write_text(transcript.read_text().replace(NATIVE_SESSION, other_id))
+            other.chmod(0o600)
+            private_input(
+                service.evidence / DAY,
+                "daily-completion.json",
+                {
+                    "report_date": DAY,
+                    "launch": launch["launch"],
+                    "session": NATIVE_SESSION,
+                },
+            )
+
+        inspection = service.inspect_report(DAY, now=NOW)
+        scope = {
+            "date": DAY,
+            "owner": launch["tab"],
+            "id": NATIVE_SESSION,
+            "prior_owners": (),
+        }
+        assert handoff_plan_conflict(service.database, scope) is None
+        if mode == "unverified":
+            assert not service.database.exists()
+            assert inspection["plan_id"] is None
+            [preview] = inspection["items"]
+            assert preview["state"] == "blocked"
+            assert preview["reason_text"] == "原日报会话归属待核"
+            assert "approve_token" not in preview and "deny_token" not in preview
+        else:
+            _, _, verification = service.latest_report(DAY)
+            plan, _ = handoff_plan(service.database, scope, verification)
+            assert plan["id"] == inspection["plan_id"]
+            assert inspection["items"][0]["state"] == "actionable"
+        assert all(method == "GET" for method, *_ in http.calls)
+
+
+def test_held_exit_controls_belong_to_one_frozen_position(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+    from datetime import timedelta
+
+    from test_paper_crypto_exit import (
+        btc_exit_observation,
+        open_crypto,
+        prepare_exits,
+        publish_fixture,
+    )
+
+    from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+    from trend_v3.paper_entry import encode, fingerprint
+    from trend_v3.paper_store import transaction
+
+    opened = open_crypto(tmp_path, monkeypatch, capsys, eth=False)
+    opened.clock.at = NOW + timedelta(minutes=3)
+    publish_fixture(
+        tmp_path,
+        prepare_exits(
+            opened.root,
+            opened.clock.at,
+            "v03",
+            [btc_exit_observation(opened)],
+        ),
+    )
+    service = ApprovalService(
+        ApprovalConfig(home=tmp_path, data_root=opened.root, release_pin=RELEASE),
+        ActionSigner(b"test-key" * 4),
+        clock=lambda: opened.clock.at,
+    )
+    initial = service.inspect_report(DAY)
+    plan_id = initial["plan_id"]
+    with transaction(service.database) as store:
+        (body,) = store.execute(
+            "SELECT body FROM plans WHERE id=?", (plan_id,)
+        ).fetchone()
+        plan = json.loads(body)
+        [due] = plan["held_exits"]
+        assert due["state"] == "due"
+        assert plan["lines"][0]["position_key"] == due["position"]
+        plan["held_exits"].append(
+            due
+            | {
+                "position": fingerprint("independent same-symbol position"),
+                "state": "pending",
+                "reason": "exit_inventory_unverified",
+            }
+        )
+        plan["content_hash"] = fingerprint(
+            {
+                key: value
+                for key, value in plan.items()
+                if key not in {"content_hash", "id"}
+            }
+        )
+        store.execute("UPDATE plans SET body=? WHERE id=?", (encode(plan), plan_id))
+
+    actionable, blocked = service.inspect_report(DAY)["items"]
+    assert actionable["code"] == blocked["code"] == "CC.BTCUSDT"
+    assert actionable["state"] == "actionable" and actionable["approve_token"]
+    assert blocked["state"] == "blocked"
+    assert blocked["reason_text"] == "原模拟多头或全量可卖数待核"
+    assert not {"approve_token", "deny_token", "item_id"}.intersection(blocked)
+
+
+def test_preopen_dispatch_submits_while_approval_display_refresh_is_paused(
+    tmp_path,
+    monkeypatch,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta
+    from threading import Event
+    from types import SimpleNamespace
+
+    from test_paper_crypto_exec import FilledOpenD
+
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    clock = SimpleNamespace(now=opens - timedelta(seconds=1))
+    refresh_started, release_refresh, submitted = Event(), Event(), Event()
+    sdk = FilledOpenD(on_order=lambda _: submitted.set())
+    service, _, _ = approval_case(
+        tmp_path,
+        stock=True,
+        sdk=sdk,
+        cutoff=clock.now,
+        clock=lambda: clock.now,
+    )
+    inspection = service.inspect_report(DAY)
+    stock = next(row for row in inspection["items"] if row["code"] == "US.ABC")
+    actual_refresh = service.refresh_report
+
+    def hold_approval_refresh(report_day, *, now):
+        if now < opens:
+            refresh_started.set()
+            assert release_refresh.wait(10)
+        return actual_refresh(report_day, now=now)
+
+    monkeypatch.setattr(service, "refresh_report", hold_approval_refresh)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        approved = pool.submit(service.decide, **request_for(stock, inspection))
+        try:
+            assert refresh_started.wait(5)
+            clock.now = opens
+            dispatch = pool.submit(service.dispatch_due_openings, DAY, now=opens)
+            assert submitted.wait(3), (
+                "Order was blocked by the approval display refresh"
+            )
+        finally:
+            release_refresh.set()
+        assert approved.result(timeout=5)["status"] == "ok"
+        assert dispatch.result(timeout=5)
+    [order] = sdk.writes
+    assert order["code"] == "US.ABC"
+
+
+def test_unsubmitted_preopen_approval_shows_opening_progress_then_missed_window(
+    tmp_path,
+):
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    clock = SimpleNamespace(now=opens - timedelta(seconds=1))
+    service, _, _ = approval_case(
+        tmp_path,
+        stock=True,
+        cutoff=clock.now,
+        clock=lambda: clock.now,
+    )
+    inspection = service.inspect_report(DAY)
+    stock = next(row for row in inspection["items"] if row["code"] == "US.ABC")
+    service.decide(**request_for(stock, inspection))
+    clock.now = opens
+    at_open = next(
+        row for row in service.inspect_report(DAY)["items"] if row["code"] == "US.ABC"
+    )
+    assert at_open["state"] == "queued_preopen"
+    assert at_open["state_text"] == "已同意 · 开盘报单处理中"
+    clock.now += timedelta(seconds=3)
+    missed = next(
+        row for row in service.inspect_report(DAY)["items"] if row["code"] == "US.ABC"
+    )
+    assert missed["state"] == "blocked"
+    assert (
+        missed["reason"] == "missed_open" and missed["reason_text"] == "已错过本次开盘"
+    )
+
+
+def test_interactive_broker_accepts_minimal_settings_with_futu_defaults(
+    tmp_path,
+    monkeypatch,
+):
+    from test_paper_entry import private_input
+
+    from trend_v3 import paper_cli
+    from trend_v3.paper_approval import ApprovalService
+    from trend_v3.paper_futu import FutuPaperBroker
+
+    monkeypatch.delenv("OPEN_TRADER_FUTU_HOST", raising=False)
+    monkeypatch.delenv("OPEN_TRADER_FUTU_PORT", raising=False)
+    supplied = []
+
+    def open_futu(config, *, clock):
+        supplied.append((config.get("host"), config.get("port")))
+        return FutuPaperBroker(config, sdk=PlanningOpenD(), clock=clock)
+
+    monkeypatch.setattr(paper_cli, "FutuPaperBroker", open_futu)
+    prepared, _, _ = approval_case(tmp_path, stock=True)
+    path = prepared.config.paper_settings_path
+    path.parent.mkdir(mode=0o700, parents=True)
+    private_input(path.parent, path.name, {"environment": "SIMULATE"})
+    service = ApprovalService(prepared.config, prepared.signer, clock=lambda: NOW)
+    state = service.inspect_report(DAY)
+    assert (state["report_date"], state["revision"]) == (DAY, "v02")
+    assert state["plan_id"]
+    assert supplied == [("127.0.0.1", 11111)]
+
+
+def test_first_overnight_inspection_can_plan_exit_only_us_report(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    delivery_host,
+):
+    from datetime import datetime, timedelta
+
+    from test_held_exit import open_stock, publish_exit_edition
+    from test_paper_entry import OPEN
+
+    from trend_v3.interactive_web import augment_report_html
+    from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+    from trend_v3.paper_futu import FutuPaperBroker
+
+    root, live, sdk, clock, _ = open_stock(tmp_path, monkeypatch, capsys)
+    clock.at = OPEN + timedelta(minutes=5)
+    publish_exit_edition(
+        tmp_path,
+        root,
+        live,
+        clock.at,
+        ["危险信号"],
+        delivery_host,
+        monkeypatch,
+        prepare_only=True,
+    )
+    service = ApprovalService(
+        ApprovalConfig(home=tmp_path, data_root=root, release_pin=RELEASE),
+        ActionSigner(b"test-key" * 4),
+        broker_factory=lambda: FutuPaperBroker(
+            paper_settings(), sdk=sdk, clock=lambda: clock.at
+        ),
+        clock=lambda: clock.at,
+    )
+    projection, _, info = service.latest_report(DAY)
+    assert projection["long"] == projection["short"] == []
+    assert info["revision"] == "v03"
+    clock.at = datetime.fromisoformat(f"{DAY}T01:00:00+08:00") + timedelta(days=1)
+    inspection = service.inspect_report(DAY)
+    [exit_item] = inspection["items"]
+    assert exit_item["is_exit"] and exit_item["code"] == "US.ABC"
+    assert exit_item["state"] == "actionable"
+    html = augment_report_html(
+        (root / "reports" / f"{DAY}.html").read_bytes(),
+        inspection,
+        nonce="test-nonce",
+    ).decode()
+    simulation = html.split('<section id="simulation"', 1)[1].split("</section>", 1)[0]
+    assert "【同意】" in simulation and "【拒绝】" in simulation
+
+    clock.at = datetime.fromisoformat(exit_item["closes_at"])
+    [closed] = service.inspect_report(DAY)["items"]
+    assert closed["state"] == "blocked" and closed["reason_text"] == "已错过本次开盘"
+    assert "approve_token" not in closed
+    assert len(sdk.writes) == 1  # Only the synthetic opening was submitted.

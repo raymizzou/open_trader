@@ -279,12 +279,13 @@ class PaperEntry:
         rows, skipped = candidates(report, facts)
         if report.get("date") != self.session["date"]:
             raise ValueError("report date must match the current scheduled report")
-        same_taipei_day = now.astimezone(TAIPEI).date().isoformat() == report["date"]
+        report_day = day(report["date"])
+        taipei_day = now.astimezone(TAIPEI).date()
+        same_taipei_day = taipei_day == report_day
         scheduled = self.session["kind"] == "scheduled"
         previous_close = (
             scheduled and facts.get("previous_close_planning") is True
-            and now.astimezone(TAIPEI).date() + timedelta(days=1)
-            == day(report["date"])
+            and taipei_day + timedelta(days=1) == report_day
         )
         eligible = []
         for row in rows:
@@ -314,7 +315,11 @@ class PaperEntry:
                         and was_delivered(previous, created)
                     ):
                         return previous
-            if not same_taipei_day and not previous_close and not eligible:
+            exit_only = not same_taipei_day and not previous_close and not eligible
+            if exit_only and not (
+                scheduled and facts.get("held_exits") and report_day is not None
+                and taipei_day == report_day + timedelta(days=1)
+            ):
                 raise ValueError("report date must match the current scheduled report")
             lines = self.size_candidates(store, eligible, skipped, now)
             content = {
@@ -343,6 +348,11 @@ class PaperEntry:
                             self.broker, row, report["date"], now,
                             report_version=facts.get("report_version"),
                         )
+                        if (
+                            exit_only and line is not None
+                            and not late_trade_date(line, now)
+                        ):
+                            line = None
                         if skip_reason == TRIM_BELOW_MINIMUM:
                             row = row | {"state": "skipped", "reason": skip_reason}
                             skipped.append({"code": row["code"], "reason": skip_reason})
@@ -363,6 +373,8 @@ class PaperEntry:
                 lines.extend(exit_lines)
                 content["held_exits"] = public_exits(exits, include_position=True)
                 content["report_context"] = facts["report_context"]
+            if exit_only and not lines:
+                raise ValueError("report date must match the current scheduled report")
             scope = getattr(self.broker, "account_scope", dict)()
             content["account_scope"] = (
                 {line["account"]: scope[line["account"]]

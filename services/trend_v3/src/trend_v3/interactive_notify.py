@@ -168,9 +168,9 @@ class FeishuReportNotifier:
             raise ValueError("Feishu endpoint must be HTTPS")
         return base, app_id, app_secret, id_type, receive_id
 
-    def _send(self, key, message):
+    def _send(self, key, message, *, settings):
+        base, app_id, secret, id_type, receive_id = settings
         try:
-            base, app_id, secret, id_type, receive_id = self._settings()
             auth = self.post_json(
                 f"{base}/auth/v3/tenant_access_token/internal",
                 {"app_id": app_id, "app_secret": secret},
@@ -241,28 +241,35 @@ class FeishuReportNotifier:
             for item in rows
         )
         key = (date, revision, plan, stage)
+        where = "report_date=? AND revision=? AND plan_id=? AND window_stage=?"
+        try:
+            settings = self._settings()
+        except (AttributeError, OSError, TypeError, ValueError):
+            raise NotificationError(
+                "Feishu notification configuration is unavailable"
+            ) from None
+        url = report_url(self.config, self.signer, date, now=now)
         with self.store.transaction() as db:
             if db.execute(
-                "SELECT status FROM feishu_notifications WHERE "
-                "report_date=? AND revision=? AND plan_id=? AND window_stage=?",
+                f"SELECT 1 FROM feishu_notifications WHERE {where}",
                 key,
             ).fetchone():
                 return None
-            url = report_url(self.config, self.signer, date, now=now)
-            message_id = self._send(
-                key, f"{date} {revision} · {label}\n{summary}\n{url}"
-            )
+            # Retain the reservation if the process loses the remote receipt.
             db.execute(
                 "INSERT INTO feishu_notifications "
-                "VALUES (?, ?, ?, ?, 'sent', ?, ?, ?, ?, ?, ?)",
-                (
-                    *key,
-                    len(rows),
-                    summary,
-                    url,
-                    message_id,
-                    now.isoformat(),
-                    now.isoformat(),
-                ),
+                "VALUES (?, ?, ?, ?, 'unknown', ?, ?, ?, NULL, ?, NULL)",
+                (*key, len(rows), summary, url, now.isoformat()),
             )
-            return message_id
+        message_id = self._send(
+            key,
+            f"{date} {revision} · {label}\n{summary}\n{url}",
+            settings=settings,
+        )
+        with self.store.transaction() as db:
+            db.execute(
+                "UPDATE feishu_notifications "
+                f"SET status='sent', feishu_message_id=?, sent_at=? WHERE {where}",
+                (message_id, now.isoformat(), *key),
+            )
+        return message_id

@@ -142,3 +142,48 @@ def test_notifier_suppresses_all_denied_items_and_keeps_state_sqlite_schema_clea
     with read_execution(paper.database) as (db, schema):
         assert schema == original_schema
         assert db.execute("SELECT quantity FROM approvals").fetchone()[0] == "0"
+
+
+def test_feishu_uncertain_send_is_reserved_across_restart_but_bad_config_can_retry(
+    tmp_path,
+):
+    from datetime import timedelta
+
+    import pytest
+
+    from trend_v3.interactive_notify import NotificationError
+
+    class LostReceipt(FeishuHTTP):
+        def post(self, url, body, headers, timeout):
+            result = super().post(url, body, headers, timeout)
+            if "/im/v1/messages" in url:
+                raise OSError("connection reset after send")
+            return result
+
+    original_http = LostReceipt()
+    original = make_notifier(tmp_path, original_http)
+    pending = inspection("actionable")
+    with pytest.raises(NotificationError):
+        original.notify_if_needed(pending, now=NOW)
+    assert len(original_http.messages) == 1
+    restarted_http = FeishuHTTP()
+    restarted = make_notifier(tmp_path, restarted_http)
+    assert restarted.notify_if_needed(pending, now=NOW + timedelta(minutes=65)) is None
+    assert restarted_http.messages == []
+    with sqlite3.connect(restarted.store.path) as database:
+        row = database.execute(
+            "SELECT status, feishu_message_id, sent_at FROM feishu_notifications"
+        ).fetchone()
+        assert row == ("unknown", None, None)
+
+    broken_home = tmp_path / "bad-config"
+    broken_home.mkdir()
+    recovered_http = FeishuHTTP()
+    broken = make_notifier(broken_home, recovered_http)
+    (broken_home / "feishu.env").unlink()
+    with pytest.raises(NotificationError):
+        broken.notify_if_needed(pending, now=NOW)
+    assert not broken.store.path.exists() and not recovered_http.messages
+    repaired = make_notifier(broken_home, recovered_http)
+    assert repaired.notify_if_needed(pending, now=NOW) == "om_1"
+    assert len(recovered_http.messages) == 1

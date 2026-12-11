@@ -132,7 +132,7 @@ def running_server(service):
     return bound_request()
 
 
-def verified_reader(service, reader):
+def verified_reader(service, reader, *, equity=False):
     from hashlib import sha256
 
     from test_paper_entry import DAY, private_input
@@ -168,6 +168,16 @@ def verified_reader(service, reader):
       </details></section>
       <section id="simulation"><h2>模拟盘持仓情况</h2><p>未接入</p></section>
     </main></body></html>"""
+    if equity:
+        body = body.replace(
+            "</ul></div>",
+            """</ul></div><ul><li class="asset reader-card">
+            <article class="reader-surface fresh">
+              <h4 class="reader-name">ABC <span>· Equity</span></h4>
+              <span class="reader-marker">应建观察仓</span>
+            </article></li></ul>""",
+            1,
+        )
     raw = body.encode()
     reader.write_bytes(raw)
     directory = service.evidence / DAY / "v02"
@@ -329,3 +339,135 @@ def test_supervisor_dispatches_preopen_order_at_open_and_drains_on_pin_change(tm
     finally:
         supervisor.stop()
         thread.join(timeout=5)
+
+
+def test_served_verified_reader_csp_allows_nonce_and_same_origin_fetch(tmp_path):
+    import re
+    from hashlib import sha256
+    from html import unescape
+
+    from test_daily_report_layout import render
+    from test_paper_approval import approval_case
+    from test_paper_entry import DAY, private_input
+
+    service, reader, _ = approval_case(tmp_path)
+    projection, _, verification = service.latest_report(DAY)
+    original = render(tmp_path, projection, "csp-reader").encode()
+    assert b"form-action 'none'" in original
+    reader.write_bytes(original)
+    private_input(
+        service.evidence / DAY / verification["revision"],
+        "report-verification.json",
+        verification | {"report_sha256": sha256(original).hexdigest()},
+    )
+    target = f"/reports/{DAY}"
+    with running_server(service) as request:
+        auth = grant_cookie(request, service, target)
+        status, headers, raw = request("GET", target, headers=auth)
+    assert status == 200
+    assert reader.read_bytes() == original
+    document = raw.decode()
+    nonce = re.search(r'<script nonce="([^"]+)">', document)[1]
+    metas = re.findall(
+        r'<meta http-equiv="Content-Security-Policy" content="([^"]+)"\s*/?>',
+        document,
+        re.I,
+    )
+    assert metas
+    for policy in [headers["Content-Security-Policy"], *map(unescape, metas)]:
+        assert f"script-src 'nonce-{nonce}'" in policy
+        assert "connect-src 'self'" in policy
+        assert "form-action 'none'" not in policy
+    assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
+    assert all("frame-ancestors" not in policy for policy in metas)
+
+
+def test_actionable_equity_and_crypto_cards_disclose_submit_timing(tmp_path):
+    import re
+    from datetime import datetime
+
+    from test_paper_approval import approval_case
+    from test_paper_entry import DAY
+
+    cutoff = datetime.fromisoformat(f"{DAY}T09:29:00-05:00")
+    service, reader, _ = approval_case(tmp_path, eth=True, stock=True, cutoff=cutoff)
+    verified_reader(service, reader, equity=True)
+    target = f"/reports/{DAY}"
+    with running_server(service) as request:
+        auth = grant_cookie(request, service, target)
+        status, _, raw = request("GET", target, headers=auth)
+    assert status == 200
+    cards = re.findall(r"<article[^>]*>.*?</article>", raw.decode(), re.S)
+    for code, disclosure in (
+        (
+            "ABC",
+            "开盘前点【同意】入盘前队列待开盘自动报单；"
+            "开盘后在同一交易日窗口内点【同意】将即时复核并提交模拟市价单。",
+        ),
+        (
+            "BTC-USD",
+            "7×24 窗口内点【同意】将即时核验 1x 杠杆并提交 "
+            "U 本位模拟市价单；窗口截止后确认失效。",
+        ),
+    ):
+        [card] = [
+            card
+            for card in cards
+            if f'class="reader-name">{code} ' in card
+            and 'data-action="approve"' in card
+        ]
+        note = f'<p class="interactive-timing-note">{disclosure}</p>'
+        assert note in card
+        assert card.index(note) < card.index('data-action="approve"')
+
+
+def test_reconciled_reader_card_uses_one_order_for_both_observation_paths(tmp_path):
+    import re
+    from copy import deepcopy
+
+    from test_paper_approval import approval_case
+    from test_paper_entry import DAY, save_bridge_fixture
+
+    from trend_v3.interactive_web import augment_report_html
+
+    service, reader, _ = approval_case(tmp_path)
+    projection, selection, info = service.latest_report(DAY)
+    group = projection["long"][0]
+    group["searchable"] = [deepcopy(group["direct"][0])]
+    observations = selection["daily_bridge"]["observations"]
+    observations.append(
+        deepcopy(observations[0])
+        | {
+            "projection_path": "/long/0/searchable/0",
+            "section": "趋势动物里面能够查到",
+        }
+    )
+    save_bridge_fixture(
+        service.evidence / DAY / info["revision"], projection, selection
+    )
+    original = verified_reader(service, reader)
+    inspection = service.inspect_report(DAY)
+    [item] = inspection["items"]
+    assert item["state"] == "actionable"
+    assert set(item["observation_paths"]) == {
+        "/long/0/direct/0",
+        "/long/0/searchable/0",
+    }
+
+    def positive(state):
+        document = augment_report_html(original, state, nonce="test-nonce").decode()
+        return re.search(r'<div class="entry-positive">.*?</ul>', document, re.S)[0]
+
+    rendered = positive(inspection)
+    assert rendered.count('class="interactive-order-box"') == 1
+    assert (
+        rendered.count('data-action="approve"')
+        == rendered.count('data-action="deny"')
+        == 1
+    )
+    same_order = [
+        item | {"observation_paths": [path]} for path in item["observation_paths"]
+    ]
+    assert 'data-action="approve"' in positive(inspection | {"items": same_order})
+    conflicting = [same_order[0], same_order[1] | {"item_id": "different-order"}]
+    assert 'data-action="approve"' not in positive(inspection | {"items": conflicting})

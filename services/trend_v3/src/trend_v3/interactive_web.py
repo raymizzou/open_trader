@@ -56,6 +56,14 @@ DECISION_FIELDS = {
 }
 
 
+def interactive_policy(nonce):
+    return (
+        "default-src 'none'; style-src 'unsafe-inline'; "
+        f"script-src 'nonce-{nonce}'; connect-src 'self'; img-src 'self' data:; "
+        "form-action 'self'; base-uri 'none'"
+    )
+
+
 def report_days(service, now):
     today = now.astimezone(TAIPEI).date()
     allowed = {today.isoformat()}
@@ -235,11 +243,7 @@ class ApprovalHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError, sqlite3.Error):
             self._error(404, "日报证据暂不可用")
             return
-        policy = (
-            "default-src 'none'; style-src 'unsafe-inline'; "
-            f"script-src 'nonce-{nonce}'; connect-src 'self'; img-src 'self' data:; "
-            "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-        )
+        policy = interactive_policy(nonce) + "; frame-ancestors 'none'"
         self._response(
             200,
             document,
@@ -438,6 +442,14 @@ def render_order_box(item, inspection):
         lines.append(f"<p>{value('reason_text')}</p>")
     attrs = f' data-item-id="{item_id}"' if item_id else ""
     if item["state"] == "actionable":
+        timing = (
+            "7×24 窗口内点【同意】将即时核验 1x 杠杆并提交 "
+            "U 本位模拟市价单；窗口截止后确认失效。"
+            if item.get("route_label") == "Binance Demo USDS-M 1x"
+            else "开盘前点【同意】入盘前队列待开盘自动报单；"
+            "开盘后在同一交易日窗口内点【同意】将即时复核并提交模拟市价单。"
+        )
+        lines.append(f'<p class="interactive-timing-note">{timing}</p>')
         payload = {
             "report_date": inspection["report_date"],
             "revision": inspection["revision"],
@@ -483,6 +495,7 @@ class ReportElements(HTMLParser):
         super().__init__()
         self.stack = []
         self.nodes = []
+        self.csp_spans = []
         self.lines = [0, *(match.end() for match in re.finditer("\n", source))]
         self.feed(source)
         self.close()
@@ -493,6 +506,7 @@ class ReportElements(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         if tag in self.VOID:
+            self._record_csp(tag, attrs)
             return
         values = dict(attrs)
         element = Element(
@@ -506,8 +520,17 @@ class ReportElements(HTMLParser):
         self.stack.append(element)
 
     def handle_startendtag(self, tag, attrs):
-        # Void and self-closing markup has no content to augment.
-        pass
+        self._record_csp(tag, attrs)
+
+    def _record_csp(self, tag, attrs):
+        if (
+            tag == "meta"
+            and (dict(attrs).get("http-equiv") or "").casefold()
+            == "content-security-policy"
+            and not any(element.tag == "template" for element in self.stack)
+        ):
+            start = self._offset()
+            self.csp_spans.append((start, start + len(self.get_starttag_text())))
 
     def handle_endtag(self, tag):
         for index in range(len(self.stack) - 1, -1, -1):
@@ -552,8 +575,22 @@ def _card_item(card, meta, group, ancestors, inspection):
         and title.casefold()
         in {item["code"].casefold(), item.get("report_code", "").casefold()}
     ]
-    if len(matches) == 1:
-        return matches[0]
+    if matches:
+        first = matches[0]
+        identity = (first.get("plan_id"), first.get("item_id"), first["state"])
+        if first.get("item_id") is not None:
+            if all(
+                (item.get("plan_id"), item.get("item_id"), item["state"]) == identity
+                for item in matches
+            ):
+                return first
+        elif all(
+            item.get("item_id") is None
+            and (item["state"], item.get("reason_text"))
+            == (first["state"], first.get("reason_text"))
+            for item in matches
+        ):
+            return first
     return {
         "state": "blocked",
         "state_text": "暂不可下单",
@@ -564,9 +601,10 @@ def _card_item(card, meta, group, ancestors, inspection):
 def augment_report_html(source, inspection, *, nonce):
     """Insert interactive card controls without rewriting the verified reader."""
     document = source.decode("utf-8")
+    parsed = ReportElements(document)
     nodes = [
         node
-        for node in ReportElements(document).nodes
+        for node in parsed.nodes
         if node.close is not None
         and not any(parent.tag == "template" for parent in node.ancestors())
     ]
@@ -632,8 +670,12 @@ def augment_report_html(source, inspection, *, nonce):
         inserts.get(body, "")
         + f'<script nonce="{escape(nonce)}">{PAGE_SCRIPT}</script>'
     )
-    for offset, markup in sorted(inserts.items(), reverse=True):
-        document = document[:offset] + markup + document[offset:]
+    policy = escape(interactive_policy(nonce), quote=True)
+    meta = f'<meta http-equiv="Content-Security-Policy" content="{policy}">'
+    edits = [(start, end, meta) for start, end in parsed.csp_spans]
+    edits.extend((offset, offset, markup) for offset, markup in inserts.items())
+    for start, end, markup in sorted(edits, reverse=True):
+        document = document[:start] + markup + document[end:]
     return document.encode()
 
 
@@ -684,7 +726,14 @@ class Supervisor:
                 if due is not None and due <= self.service.clock():
                     self.service.dispatch_due_openings(date, now=self.service.clock())
                     due = self.service.next_opening_wake(date, now=self.service.clock())
-            except (BrokerUnavailable, OSError, ValueError, sqlite3.Error):
+            except (
+                BrokerUnavailable,
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                sqlite3.Error,
+            ):
                 self._log_once("预开盘调度", date)
                 continue
             self.maintenance_errors.discard(("预开盘调度", date))
@@ -709,7 +758,14 @@ class Supervisor:
                     return
                 try:
                     self.service.reconcile_active_orders(date, now=now)
-                except (BrokerUnavailable, OSError, ValueError, sqlite3.Error):
+                except (
+                    BrokerUnavailable,
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    sqlite3.Error,
+                ):
                     self._log_once("订单对账", date)
                 else:
                     self.maintenance_errors.discard(("订单对账", date))
@@ -721,7 +777,14 @@ class Supervisor:
                         now = self.service.clock()
                         inspection = self.service.inspect_report(date, now=now)
                         self.notifier.notify_if_needed(inspection, now=now)
-                    except (NotificationError, OSError, ValueError, sqlite3.Error):
+                    except (
+                        NotificationError,
+                        OSError,
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                        sqlite3.Error,
+                    ):
                         self._log_once("飞书日报提醒", date)
                     else:
                         self.maintenance_errors.discard(("飞书日报提醒", date))
