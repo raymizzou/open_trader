@@ -2109,10 +2109,11 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
     observation_scope = payload_scope if directory else payload_scope or manifest_scope
     previous = member_watermark(scope, name, candidate)
     previous_at = instant(previous.get("observed_at"))
+    invalidated_manifest = observed == previous_at and bool(previous.get("invalidated"))
     if previous_at is not None and (
         observed < previous_at
         or (observed == previous_at and (
-            previous["mode"] == "direct" or previous["invalidated"]
+            previous["mode"] == "direct" or invalidated_manifest
             or observation_scope != previous["directory_scope"]
         ))
     ):
@@ -2167,8 +2168,10 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         tracker.pop(name, None)
         candidate.pop("subpools", None)
         progress = {}
+        invalidated_manifest = True
     page_record = [page_stamp.isoformat(), subpool_close_pairs(candidate, facts)]
     if directory and scan_complete:
+        invalidated_manifest = False
         specs = required_subpool_specs(facts, candidate["direction"])
         if specs != progress.get("specs") or scope_changed:
             if observed == latest_manifest:
@@ -2194,7 +2197,7 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
             scope.get("pending_series", {}).pop(name, None)
         record_member_watermark(
             scope, name, candidate, observed, "subpool", page,
-            directory_scope=observation_scope, invalidated=directory and not progress,
+            directory_scope=observation_scope, invalidated=invalidated_manifest,
         )
     pending = unfinished_drilldowns(progress)
     complete = scan_complete and not pending
@@ -3324,8 +3327,26 @@ def project_subpool_coverage(
 
 def class_member_page_identity(record):
     if record.get("subpool_directory"):
-        return "subpool", subpool_directory_scope(record)
-    return "direct", {}
+        return "subpool", tuple(subpool_directory_scope(record).items())
+    return "direct", ()
+
+
+def active_class_page_readings(readings):
+    by_time = {}
+    for entry in readings:
+        by_time.setdefault(instant(entry["observed_at"]), []).append(entry)
+    ordered_times = sorted(by_time)
+    latest = ordered_times[-1]
+    identities = {class_member_page_identity(entry) for entry in by_time[latest]}
+    if len(identities) > 1:
+        return by_time[latest], True
+    start = latest
+    for at in reversed(ordered_times[:-1]):
+        if {class_member_page_identity(entry) for entry in by_time[at]} != identities:
+            break
+        start = at
+    active = [entry for at in ordered_times if at >= start for entry in by_time[at]]
+    return active, False
 
 
 def project_visual_classes(
@@ -3359,8 +3380,18 @@ def project_visual_classes(
                 or scan.get("member_targets") == parent["member_targets"]
             )
         ]
+        latest = readings[-1]
+        scope_readings = bound or [
+            scan for scan in readings if scan["version"] == latest["version"]
+            and scan["row_date"] == latest["row_date"]
+        ]
+        latest_targets = scope_readings[-1].get("member_targets")
+        active_readings, ambiguous_completion = active_class_page_readings([
+            entry for entry in scope_readings
+            if entry.get("member_targets") == latest_targets
+        ])
         matching = [
-            scan for scan in bound
+            scan for scan in active_readings
             if (
                 not scan.get("subpool_directory")
                 or (
@@ -3376,33 +3407,13 @@ def project_visual_classes(
                 scan, scan.get("market", parent.get("market")), report_day,
                 effective_proofs, proof_times,
             )
-        ]
-        latest = readings[-1]
-        candidates = matching or bound or [
-            scan for scan in readings if scan["version"] == latest["version"]
-            and scan["row_date"] == latest["row_date"]
-        ]
-        latest_targets = candidates[-1].get("member_targets")
-        candidates = [
-            entry for entry in candidates
-            if entry.get("member_targets") == latest_targets
-        ]
-        scan = next(
-            (entry for entry in reversed(candidates) if entry["complete"]),
-            candidates[-1],
-        )
-        ambiguous_completion = False
-        if scan["complete"]:
-            scan_at = instant(scan["observed_at"])
-            page_identity = class_member_page_identity(scan)
-            if any(
-                instant(entry["observed_at"]) >= scan_at
-                and class_member_page_identity(entry) != page_identity
-                for entry in candidates
-            ):
-                scan = candidates[-1]
-                # Only an equal-time conflict can leave the replacement complete.
-                ambiguous_completion = scan["complete"]
+        ] if bound and not ambiguous_completion else []
+        candidates = matching or active_readings
+        scan = candidates[-1]
+        if not ambiguous_completion:
+            scan = next(
+                (entry for entry in reversed(candidates) if entry["complete"]), scan,
+            )
         result = select_fields(scan, (
             "complete", "version", "row_date", "page_timestamp", "observed_at",
             "source", "members", "stale_members",
@@ -3419,6 +3430,8 @@ def project_visual_classes(
                 manifest_current=scan in matching, floor_valid=floor_valid,
                 min_observed_at=direction_since,
             ))
+        elif ambiguous_completion:
+            result["complete"] = False
         elif scan["complete"]:
             series = scan_option_series_identities(scan)
             manifest_at, manifest_page = scan["observed_at"], scan["page_timestamp"]
@@ -3460,13 +3473,8 @@ def project_visual_classes(
             if pending or conflict:
                 result.update(complete=False, pending_series=pending)
         else:
-            direct_entries = []
-            for entry in reversed(candidates):
-                if entry.get("subpool_directory"):
-                    break
-                direct_entries.append(entry)
             merged = {}
-            for entry in reversed(direct_entries):
+            for entry in candidates:
                 for field in ("members", "stale_members"):
                     for row in entry[field]:
                         identity = tuple(row[key] for key in IDENTITY)
@@ -3475,8 +3483,6 @@ def project_visual_classes(
                 result[field] = [
                     row for bucket, row in merged.values() if bucket == field
                 ]
-        if ambiguous_completion:
-            result["complete"] = False
         if parent is None:
             historical[name] = result | {"status": "historical"}
         elif not matching:
