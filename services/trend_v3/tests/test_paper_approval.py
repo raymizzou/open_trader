@@ -522,7 +522,7 @@ def test_interactive_first_plan_resolves_scheduled_launch_before_persisting(tmp_
     from trend_v3.paper_authority import read_json
     from trend_v3.paper_store import handoff_plan, handoff_plan_conflict
 
-    for mode in ("scan", "completion", "unverified"):
+    for mode in ("scan", "completion", "unverified", "ambiguous"):
         home = tmp_path / mode
         home.mkdir()
         service, _, http = approval_case(home)
@@ -533,20 +533,21 @@ def test_interactive_first_plan_resolves_scheduled_launch_before_persisting(tmp_
         transcript = scheduled_rollout(home)
         if mode == "unverified":
             transcript.unlink()
-        elif mode == "completion":
+        elif mode in {"completion", "ambiguous"}:
             other_id = "00000000-0000-0000-0000-000000000002"
             other = transcript.with_name(f"rollout-{other_id}.jsonl")
             other.write_text(transcript.read_text().replace(NATIVE_SESSION, other_id))
             other.chmod(0o600)
-            private_input(
-                service.evidence / DAY,
-                "daily-completion.json",
-                {
-                    "report_date": DAY,
-                    "launch": launch["launch"],
-                    "session": NATIVE_SESSION,
-                },
-            )
+            if mode == "completion":
+                private_input(
+                    service.evidence / DAY,
+                    "daily-completion.json",
+                    {
+                        "report_date": DAY,
+                        "launch": launch["launch"],
+                        "session": NATIVE_SESSION,
+                    },
+                )
 
         inspection = service.inspect_report(DAY, now=NOW)
         scope = {
@@ -556,7 +557,7 @@ def test_interactive_first_plan_resolves_scheduled_launch_before_persisting(tmp_
             "prior_owners": (),
         }
         assert handoff_plan_conflict(service.database, scope) is None
-        if mode == "unverified":
+        if mode in {"unverified", "ambiguous"}:
             assert not service.database.exists()
             assert inspection["plan_id"] is None
             [preview] = inspection["items"]
@@ -568,6 +569,11 @@ def test_interactive_first_plan_resolves_scheduled_launch_before_persisting(tmp_
             plan, _ = handoff_plan(service.database, scope, verification)
             assert plan["id"] == inspection["plan_id"]
             assert inspection["items"][0]["state"] == "actionable"
+        if mode == "ambiguous":
+            other.unlink()
+            recovered = service.inspect_report(DAY, now=NOW)
+            assert recovered["items"][0]["state"] == "actionable"
+            assert handoff_plan_conflict(service.database, scope) is None
         assert all(method == "GET" for method, *_ in http.calls)
 
 
@@ -808,3 +814,104 @@ def test_first_overnight_inspection_can_plan_exit_only_us_report(
     assert closed["state"] == "blocked" and closed["reason_text"] == "已错过本次开盘"
     assert "approve_token" not in closed
     assert len(sdk.writes) == 1  # Only the synthetic opening was submitted.
+
+
+def test_verified_launch_scans_once_then_dispatches_without_rescanning_archive(
+    tmp_path,
+    monkeypatch,
+):
+    from datetime import datetime, timedelta
+    from pathlib import Path
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from test_paper_crypto_exec import FilledOpenD
+    from test_paper_entry import NATIVE_SESSION, private_input
+
+    from trend_v3.paper_approval import ApprovalService
+    from trend_v3.paper_authority import read_json
+    from trend_v3.paper_entry import encode
+
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    clock = SimpleNamespace(now=opens - timedelta(seconds=1))
+    sdk = FilledOpenD()
+    service, _, _ = approval_case(
+        tmp_path,
+        stock=True,
+        sdk=sdk,
+        cutoff=clock.now,
+        clock=lambda: clock.now,
+    )
+    launch_path = tmp_path / ".config/trend-animals/daily-state" / f"{DAY}.launch.json"
+    launch = read_json(launch_path)
+    assert launch["session"] is None
+    assert not (service.evidence / DAY / "daily-completion.json").exists()
+    sessions = tmp_path / ".codex/sessions"
+    archive = sessions / "2026/12/10"
+    archive.mkdir(parents=True)
+    wrong_launch = "f" * 32
+    wrong_prompt = (
+        f"Initialize the scheduled daily session for {DAY} (Asia/Taipei). "
+        f"Original immutable host launch ID: {wrong_launch}."
+    )
+    for number in range(2, 514):
+        session = str(UUID(int=number))
+        path = archive / f"rollout-{session}.jsonl"
+        records = (
+            {
+                "type": "session_meta",
+                "payload": {"id": session, "cwd": str(service.config.data_root)},
+            },
+            {
+                "type": "response_item",
+                "payload": {"role": "user", "content": [{"text": wrong_prompt}]},
+            },
+        )
+        path.write_text("\n".join(map(encode, records)) + "\n")
+        path.chmod(0o600)
+
+    scans = []
+    glob = Path.glob
+
+    def counted_glob(path, pattern):
+        if path == sessions:
+            scans.append(pattern)
+        return glob(path, pattern)
+
+    monkeypatch.setattr(Path, "glob", counted_glob)
+    inspection = service.inspect_report(DAY)
+    stock = next(item for item in inspection["items"] if item["code"] == "US.ABC")
+    assert stock["state"] == "actionable"
+    assert len(scans) == 1 and scans[0] == "**/*.jsonl", len(scans)
+    scans.clear()
+
+    assert (
+        service.decide(**request_for(stock, inspection))["item"]["state"]
+        == "queued_preopen"
+    )
+    assert service.next_opening_wake(DAY) == opens
+    assert scans == []
+
+    restarted = ApprovalService(
+        service.config,
+        service.signer,
+        broker_factory=service.broker_factory,
+        clock=lambda: clock.now,
+    )
+    assert restarted.next_opening_wake(DAY) == opens
+    assert scans == [f"**/*{NATIVE_SESSION}.jsonl"]
+    scans.clear()
+
+    private_input(launch_path.parent, launch_path.name, launch | {"launch": "e" * 32})
+    assert service.next_opening_wake(DAY) is None
+    assert "**/*.jsonl" in scans
+    assert sdk.writes == []
+    private_input(launch_path.parent, launch_path.name, launch)
+    scans.clear()
+
+    clock.now = opens
+    [outcome] = service.dispatch_due_openings(DAY)
+    assert outcome["state"] == "filled"
+    assert [order["code"] for order in sdk.writes] == ["US.ABC"]
+    assert service.next_opening_wake(DAY) is None
+    assert scans == []

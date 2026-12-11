@@ -15,10 +15,13 @@ from uuid import NAMESPACE_URL, uuid5
 from .paper_authority import private_bytes, read_json, require_private_dir
 from .paper_entry import encode
 from .paper_evidence import TAIPEI, day
+from .paper_store import readonly_store
 
 FEISHU_BASE = "https://open.feishu.cn/open-apis"
 RECEIVE_ID_TYPES = {"open_id", "user_id", "union_id", "email", "chat_id"}
 RESPONSE_LIMIT = 1_000_000
+STAGE_KEY = "report_date=? AND revision=? AND plan_id=? AND window_stage=?"
+SELECT_STAGE = f"SELECT 1 FROM feishu_notifications WHERE {STAGE_KEY}"
 
 
 class NotificationError(Exception):
@@ -65,6 +68,18 @@ def report_url(config, signer, report_date, *, now):
 class InteractiveNotificationStore:
     def __init__(self, root):
         self.path = root / "reports/_evidence/.paper-entry/interactive.sqlite3"
+
+    def has_stage(self, key):
+        with readonly_store(self.path) as db:
+            if (
+                db is None
+                or not db.execute(
+                    "SELECT 1 FROM sqlite_schema "
+                    "WHERE type='table' AND name='feishu_notifications'"
+                ).fetchone()
+            ):
+                return False
+            return db.execute(SELECT_STAGE, key).fetchone() is not None
 
     @contextmanager
     def transaction(self):
@@ -168,8 +183,8 @@ class FeishuReportNotifier:
             raise ValueError("Feishu endpoint must be HTTPS")
         return base, app_id, app_secret, id_type, receive_id
 
-    def _send(self, key, message, *, settings):
-        base, app_id, secret, id_type, receive_id = settings
+    def _tenant_token(self, settings):
+        base, app_id, secret, _, _ = settings
         try:
             auth = self.post_json(
                 f"{base}/auth/v3/tenant_access_token/internal",
@@ -184,6 +199,13 @@ class FeishuReportNotifier:
                 or not token
             ):
                 raise NotificationError
+            return token
+        except (AttributeError, OSError, TypeError, ValueError, NotificationError):
+            raise NotificationError("Feishu tenant token is unavailable") from None
+
+    def _post_message(self, key, message, *, settings, token):
+        base, app_id, _, id_type, receive_id = settings
+        try:
             nonce = str(
                 uuid5(NAMESPACE_URL, encode([*key, app_id, id_type, receive_id]))
             )
@@ -241,19 +263,18 @@ class FeishuReportNotifier:
             for item in rows
         )
         key = (date, revision, plan, stage)
-        where = "report_date=? AND revision=? AND plan_id=? AND window_stage=?"
+        if self.store.has_stage(key):
+            return None
         try:
             settings = self._settings()
         except (AttributeError, OSError, TypeError, ValueError):
             raise NotificationError(
                 "Feishu notification configuration is unavailable"
             ) from None
+        token = self._tenant_token(settings)
         url = report_url(self.config, self.signer, date, now=now)
         with self.store.transaction() as db:
-            if db.execute(
-                f"SELECT 1 FROM feishu_notifications WHERE {where}",
-                key,
-            ).fetchone():
+            if db.execute(SELECT_STAGE, key).fetchone():
                 return None
             # Retain the reservation if the process loses the remote receipt.
             db.execute(
@@ -261,15 +282,16 @@ class FeishuReportNotifier:
                 "VALUES (?, ?, ?, ?, 'unknown', ?, ?, ?, NULL, ?, NULL)",
                 (*key, len(rows), summary, url, now.isoformat()),
             )
-        message_id = self._send(
+        message_id = self._post_message(
             key,
             f"{date} {revision} · {label}\n{summary}\n{url}",
             settings=settings,
+            token=token,
         )
         with self.store.transaction() as db:
             db.execute(
                 "UPDATE feishu_notifications "
-                f"SET status='sent', feishu_message_id=?, sent_at=? WHERE {where}",
+                f"SET status='sent', feishu_message_id=?, sent_at=? WHERE {STAGE_KEY}",
                 (message_id, now.isoformat(), *key),
             )
         return message_id

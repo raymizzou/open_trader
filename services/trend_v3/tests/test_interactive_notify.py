@@ -187,3 +187,75 @@ def test_feishu_uncertain_send_is_reserved_across_restart_but_bad_config_can_ret
     repaired = make_notifier(broken_home, recovered_http)
     assert repaired.notify_if_needed(pending, now=NOW) == "om_1"
     assert len(recovered_http.messages) == 1
+
+
+def test_feishu_token_timeout_keeps_stage_retryable_without_replaying_sent_message(
+    tmp_path,
+):
+    from datetime import timedelta
+
+    import pytest
+
+    from trend_v3.interactive_notify import NotificationError
+
+    class DelayedToken(FeishuHTTP):
+        def __init__(self):
+            super().__init__()
+            self.auth_requests = 0
+
+        def post(self, url, body, headers, timeout):
+            if url.endswith("/auth/v3/tenant_access_token/internal"):
+                self.auth_requests += 1
+                if self.auth_requests == 1:
+                    raise OSError("token timeout")
+            return super().post(url, body, headers, timeout)
+
+    http = DelayedToken()
+    pending = inspection("actionable")
+    notifier = make_notifier(tmp_path, http)
+    with pytest.raises(NotificationError):
+        notifier.notify_if_needed(pending, now=NOW)
+    assert http.auth_requests == 1 and not http.messages
+    reserved_after_timeout = notifier.store.path.exists()
+
+    later = NOW + timedelta(minutes=65)
+    restarted = make_notifier(tmp_path, http)
+    assert restarted.notify_if_needed(pending, now=later) == "om_1"
+    assert not reserved_after_timeout
+    with sqlite3.connect(restarted.store.path) as db:
+        assert db.execute(
+            "SELECT status, feishu_message_id, created_at, sent_at "
+            "FROM feishu_notifications"
+        ).fetchone() == ("sent", "om_1", later.isoformat(), later.isoformat())
+    assert restarted.notify_if_needed(pending, now=later) is None
+    assert http.auth_requests == 2 and len(http.messages) == 1
+
+
+def test_feishu_concurrent_token_prefetch_reserves_only_one_message(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    both_have_requested_auth = Barrier(2, timeout=5)
+
+    class ConcurrentAuth(FeishuHTTP):
+        def post(self, url, body, headers, timeout):
+            if url.endswith("/auth/v3/tenant_access_token/internal"):
+                both_have_requested_auth.wait()
+            else:
+                with sqlite3.connect(first.store.path) as db:
+                    [status] = db.execute(
+                        "SELECT status FROM feishu_notifications"
+                    ).fetchone()
+                    assert status == "unknown"
+            return super().post(url, body, headers, timeout)
+
+    http = ConcurrentAuth()
+    first, second = (make_notifier(tmp_path, http) for _ in range(2))
+    pending = inspection("actionable")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [
+            pool.submit(notifier.notify_if_needed, pending, now=NOW)
+            for notifier in (first, second)
+        ]
+        assert {attempt.result(timeout=5) for attempt in attempts} == {"om_1", None}
+    assert len(http.messages) == 1

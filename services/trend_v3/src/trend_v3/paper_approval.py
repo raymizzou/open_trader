@@ -28,6 +28,7 @@ from .paper_authority import (
     HEX_SHA,
     REVISION,
     SESSION_ID,
+    find_original_session,
     latest_report,
     observation_reason,
     original_prompt,
@@ -357,6 +358,7 @@ class ApprovalService:
         self.wake_event = Event()
         self.locks = defaultdict(RLock)
         self.refresh_locks = defaultdict(RLock)
+        self.launch_sessions: dict[tuple[str, str, str], str] = {}
 
     def _broker(self):
         config = read_json(self.config.paper_settings_path)
@@ -536,7 +538,7 @@ class ApprovalService:
                 for item in launch.get("prior_launches", ())
             )
             if session is None:
-                session = self._scheduled_session(launch, report_date)
+                session = self._scheduled_session(launch, report_date, plan=plan)
             elif not isinstance(session, str) or not SESSION_ID.fullmatch(session):
                 raise ValueError("scheduled launch session is invalid")
         elif plan is not None:
@@ -556,39 +558,40 @@ class ApprovalService:
             "launch": launch.get("launch"),
         }
 
-    def _scheduled_session(self, launch, report_date):
+    def _scheduled_session(self, launch, report_date, *, plan=None):
+        key = (report_date, launch["launch"], launch["tab"])
+        cached = self.launch_sessions.get(key)
+        if cached is not None and launch.get("session") in (None, cached):
+            return cached
         home, root = self.config.home, self.config.data_root
-
-        def verified(candidate):
-            try:
-                return original_prompt(
-                    home, candidate, root, launch["launch"], report_date
-                )
-            except (OSError, ValueError, TypeError, AttributeError):
-                return False
-
         try:
             completion = read_json(
                 self.evidence / report_date / "daily-completion.json"
             )
         except (OSError, ValueError):
             completion = {}
-        candidate = completion.get("session")
-        if (
-            (completion.get("report_date"), completion.get("launch"))
-            == (report_date, launch["launch"])
-            and isinstance(candidate, str)
-            and SESSION_ID.fullmatch(candidate)
-            and verified(candidate)
-        ):
-            return candidate
-        candidates = {
-            path.stem[-36:]
-            for path in (home / ".codex/sessions").glob("**/*.jsonl")
-            if SESSION_ID.fullmatch(path.stem[-36:])
-        }
-        matches = [candidate for candidate in candidates if verified(candidate)]
-        return matches[0] if len(matches) == 1 else None
+        candidates = []
+        if (completion.get("report_date"), completion.get("launch")) == key[:2]:
+            candidates.append(completion.get("session"))
+        if plan is not None and plan["owner"] == launch["tab"]:
+            candidates.append(plan.get("session"))
+        verified = None
+        for candidate in candidates:
+            if not isinstance(candidate, str) or not SESSION_ID.fullmatch(candidate):
+                continue
+            try:
+                if original_prompt(
+                    home, candidate, root, launch["launch"], report_date
+                ):
+                    verified = candidate
+                    break
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+        if verified is None:
+            verified = find_original_session(home, root, launch["launch"], report_date)
+        if verified is not None:
+            self.launch_sessions[key] = verified
+        return verified
 
     def _unbound_preview(self, scope, artifacts, plan, now):
         report_date = scope["date"]
