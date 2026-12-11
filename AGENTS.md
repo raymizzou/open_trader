@@ -379,14 +379,16 @@ workflow) evidence on the selected final GitHub `main` SHA.
 A failed main SHA cannot be deployed and does not change running production.
 An older main ancestor needs its own valid evidence when selected for deployment.
 
-Screenshots are optional unless requested. After the owning host reads the
-GitHub issue as CLOSED and acceptance is complete or has Ray's explicit recorded
-acceptance, its Main must process the registered paths under the
-[post-closure local cleanup policy](docs/operations/agent-verification.md#post-closure-local-cleanup),
-freeing eligible worktrees or task-owned evidence/temporary outputs and recording
-retained items. This standing confirmation is limited to that case; all other
-cleanup still requires GitHub merge, user confirmation, and a clean worktree.
-Never delete dirty work.
+Screenshots are optional unless requested. When Ray indicates an issue can close,
+Main follows the locked
+[`post-close-cleanup`](.agents/skills/post-close-cleanup/SKILL.md) skill and
+[post-closure local cleanup](docs/operations/agent-verification.md#post-closure-local-cleanup):
+run a read-only preview of this ticket's local worktrees and temporary copies,
+ask Ray in chat whether to clean the eligible items when at least one exists,
+and remove them only after explicit chat confirmation, verified issue acceptance,
+and a live check that the GitHub issue is `CLOSED`. All other worktree cleanup
+still requires GitHub merge, user confirmation, and a clean worktree. Never
+delete dirty work.
 At handoff acceptance, the owning Main must immediately close eligible task-owned
 worker/reviewer panes and verify both session exit and pane absence. Save work,
 settle commands and complete assigned/exclusive duties or transfer them to a
@@ -411,3 +413,8 @@ See `docs/agents/triage-labels.md`.
 
 Use the existing multi-context layout through `CONTEXT-MAP.md`.
 See `docs/agents/domain.md`.
+
+### Post-close cleanup
+
+Use the locked project skill at `.agents/skills/post-close-cleanup/SKILL.md`
+(installed via `npx skills` and pinned in `skills-lock.json`).
