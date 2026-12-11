@@ -623,6 +623,10 @@ def prior_completion_direction(scope, name, key, row_date):
     return None
 
 
+def pending_class_matches(item, key, row_date):
+    return item.get("version") == key and item.get("row_date") == row_date
+
+
 def completed_targets_changed(
     state, name, member_targets, *, version=None, class_targets=None,
 ):
@@ -1009,6 +1013,7 @@ def board_observation(state, args, board, observed):
     empty["publishable_classes"] = list(publishable_facts)
     rows = full_board_rows(board)
     observed_rows = rows or board_roster(raw_rows).values()
+    pending_series = scope.setdefault("pending_series", {})
     pending_subpools = scope.setdefault("pending_subpools", {})
     histories = scope.setdefault("class_observation_history", {})
     epochs = {}
@@ -1206,23 +1211,40 @@ def board_observation(state, args, board, observed):
             if name not in previous_names and row.get("market") is None
             and board_text(row.get("source"))
         )
-    elif prior_pending:
-        still_pending = set()
-        carried = set(prior_changed).union(prior_lagging_changed)
-        for name in carried.intersection(prior_pending, rows_by_name):
+    elif prior_pending or pending_series or pending_subpools:
+        carried = set(prior_changed).union(prior_lagging_changed) & prior_pending.keys()
+        unfinished = carried.union(pending_series, pending_subpools)
+        for name in unfinished.intersection(rows_by_name):
             row = rows_by_name[name]
-            version = roster_facts[name]["version"]
-            direction = verified_parent_direction(row)
+            facts = roster_facts[name]
+            version, row_date = facts["version"], facts["row_date"]
+            previous_version = old_versions.get(
+                name, previous_facts.get(name, {}).get("version"),
+            )
             if (
-                direction is not None and board_text(version)
-                and version == old_versions.get(name)
-                and prior_completion_direction(
-                    scope, name, ["class", version], roster_facts[name]["row_date"],
-                ) != direction
+                not board_text(version) or version != previous_version
+                or not parent_temperature_eligible(
+                    facts["strength"], row, require_temperature=require_temperature,
+                )
             ):
-                still_pending.add(name)
-        changed.update(still_pending.intersection(prior_changed))
-        lagging_changed.update(still_pending.intersection(prior_lagging_changed))
+                continue
+            key = ["class", version]
+            in_flight = pending_series.get(name) or pending_subpools.get(name, {})
+            if not pending_class_matches(in_flight, key, row_date):
+                if name not in carried or not pending_class_matches(
+                    prior_pending[name], key, row_date,
+                ):
+                    continue
+                direction = verified_parent_direction(row)
+                prior_direction = prior_completion_direction(scope, name, key, row_date)
+                if (
+                    direction is None or direction == prior_direction
+                    or (prior_direction is None and class_completion_pages(
+                        scope, name, key, row_date, row.get("market"),
+                    ))
+                ):
+                    continue
+            (lagging_changed if name in stale_composites else changed).add(name)
     if previous_facts:
         changed.update(
             name for name, facts in roster_facts.items()
@@ -1308,7 +1330,6 @@ def board_observation(state, args, board, observed):
     completion_checks = completion_close_checks(
         state, rows, current, scope, args.day, observed, calendar_proofs,
     )
-    pending_series = scope.setdefault("pending_series", {})
     reopen_manifests = set()
     for tracker, name, progress in (
         (tracker, name, progress)
@@ -1537,6 +1558,13 @@ def valid_subpool_directory_fields(proof):
 
 def subpool_directory_scope(record):
     return select_fields(record, SUBPOOL_DIRECTORY_FIELDS)
+
+
+def same_subpool_directory(record, directory_scope):
+    return (
+        record.get("subpool_directory") is True
+        and subpool_directory_scope(record) == directory_scope
+    )
 
 
 def subpool_row_identity(row, directory):
@@ -2045,7 +2073,7 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         return {"status": "unverified", "complete": False}
     name, page = payload["group"], payload["page"]
     directory = page == CLASS_COMPONENTS
-    if directory and not valid_subpool_directory_fields(payload):
+    if not valid_subpool_directory_fields(payload):
         return {"status": "unverified", "complete": False}
     tracker = scope.setdefault("pending_subpools", {})
     progress = candidate.get("subpools") or {}
@@ -2060,6 +2088,8 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
     latest_manifest = instant(
         progress.get("latest_observed_at") or progress.get("observed_at"),
     )
+    payload_scope = subpool_directory_scope(payload)
+    scope_changed = payload_scope != progress.get("directory_scope", {})
     spec = None
     if directory:
         series = candidate.get("series") or {}
@@ -2068,6 +2098,7 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         )
         if (
             (latest_manifest is not None and observed < latest_manifest)
+            or (progress and scope_changed and observed == latest_manifest)
             or (series_at is not None and observed <= series_at)
         ):
             return {"status": "unverified", "complete": False}
@@ -2076,6 +2107,7 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
             not board_text(subpool) or subpool not in unfinished_drilldowns(progress)
             or not board_text(payload.get("source"))
             or observed < instant(progress["observed_at"])
+            or (payload_scope and scope_changed)
         ):
             return {"status": "unverified", "complete": False}
         spec = progress["specs"][subpool]
@@ -2089,20 +2121,23 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         page_stamp=page_stamp, calendar_proofs=candidate.get("target_evidence"),
         report_day=args.day, directory=directory, subpool_spec=spec,
     )
+    if (
+        directory and not scan_complete and progress and scope_changed
+        and board_text(payload.get("source"))
+    ):
+        tracker.pop(name, None)
+        candidate.pop("subpools", None)
+        progress = {}
     page_record = [page_stamp.isoformat(), subpool_close_pairs(candidate, facts)]
     if directory and scan_complete:
         specs = required_subpool_specs(facts, candidate["direction"])
-        directory_scope = subpool_directory_scope(payload)
-        if (
-            specs != progress.get("specs")
-            or directory_scope != progress.get("directory_scope", {})
-        ):
+        if specs != progress.get("specs") or scope_changed:
             if observed == latest_manifest:
                 return {"status": "unverified", "complete": False}
             progress = {
                 "version": candidate["version"], "row_date": row_date,
                 "member_targets": targets, "specs": specs,
-                "direction": candidate["direction"], "directory_scope": directory_scope,
+                "direction": candidate["direction"], "directory_scope": payload_scope,
                 "completed": [], "subpool_records": {},
                 "observed_at": observed.isoformat(), "page_timestamp": page_record[0],
                 "manifest_member_dates": page_record[1],
@@ -3150,21 +3185,20 @@ def subpool_manifest_binding(
     if anchor_at == manifest_at and anchor_page != manifest_page:
         return None
     if anchor_at != manifest_at and not any(
-        entry["complete"] and entry.get("subpool_directory")
+        entry["complete"] and same_subpool_directory(entry, directory_scope)
         and entry["observed_at"] == anchor_at
         and entry["page_timestamp"] == anchor_page
         and instant(anchor_at) < instant(manifest_at)
-        and subpool_directory_scope(entry) == directory_scope
         and subpool_scan_specs(entry, parent) == specs and floor_valid(entry)
         for entry in candidates
     ):
         return None
     conflicting = any(
-        entry["complete"]
-        and instant(anchor_at) <= instant(entry["observed_at"]) <= instant(manifest_at)
-        and (not entry.get("subpool_directory")
-             or subpool_directory_scope(entry) != directory_scope
-             or subpool_scan_specs(entry, parent) != specs)
+        instant(anchor_at) <= instant(entry["observed_at"]) <= instant(manifest_at)
+        and (
+            not same_subpool_directory(entry, directory_scope)
+            or (entry["complete"] and subpool_scan_specs(entry, parent) != specs)
+        )
         for entry in candidates
     )
     return None if conflicting else (anchor_at, anchor_page)
@@ -3282,6 +3316,14 @@ def project_visual_classes(
             (entry for entry in reversed(candidates) if entry["complete"]),
             candidates[-1],
         )
+        if scan["complete"] and scan.get("subpool_directory"):
+            directory_scope = subpool_directory_scope(scan)
+            if any(
+                instant(entry["observed_at"]) > instant(scan["observed_at"])
+                and not same_subpool_directory(entry, directory_scope)
+                for entry in candidates
+            ):
+                scan = candidates[-1]
         result = select_fields(scan, (
             "complete", "version", "row_date", "page_timestamp", "observed_at",
             "source", "members", "stale_members",
