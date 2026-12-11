@@ -830,7 +830,7 @@ class Supervisor:
                     return
                 self._sync_card(date, self.service.clock())
             if self.notifier is not None:
-                for date in [*active_days, previous]:
+                for date in dict.fromkeys([*active_days, previous]):
                     if self.stopping.is_set():
                         return
                     try:

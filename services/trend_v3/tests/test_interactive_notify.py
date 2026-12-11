@@ -626,7 +626,7 @@ def test_large_plan_keeps_items_on_their_original_cards_and_retires_each_part(tm
             expected[message_id] - {first["item_id"]}
         )
     assert notifier.sync_latest_card(updated, now=NOW)
-    assert {key for key, _ in http.patches} == set(expected)
+    assert [key for key, _ in http.patches] == ["om_1"]
     http.patches.clear()
     assert (
         notifier.notify_if_needed(
@@ -752,9 +752,7 @@ def test_callback_card_sync_patches_all_confirmed_parts_with_shared_item(tmp_pat
         for item in pending["items"]
     ]}
     assert notifier.sync_latest_card(decided, message_id="om_1", now=NOW)
-    assert {message_id for message_id, _ in http.patches} == {
-        "om_1", "om_2", "om_3", "om_4",
-    }
+    assert {message_id for message_id, _ in http.patches} == {"om_1", "om_4"}
     assert all(
         button["value"]["item_id"] != "shared"
         for _, card in http.patches
@@ -1016,3 +1014,65 @@ def test_next_day_maintenance_patches_execution_card_without_posting(tmp_path):
     new_plan = ready | {"plan_id": "never-posted", "ready_classes": ["Short crypto"]}
     assert notifier.notify_if_needed(new_plan, now=closed_at) is None
     assert len(http.messages) == 1
+
+
+@pytest.mark.parametrize("revision", ["v02", "v03"])
+def test_next_day_maintenance_retires_card_when_plan_was_replaced(tmp_path, revision):
+    from datetime import timedelta
+
+    late = NOW.replace(hour=23, minute=59, second=59)
+    after_midnight = late + timedelta(seconds=1)
+    old = inspection("actionable")
+    [item] = old["items"]
+    replacement = old | {
+        "revision": revision,
+        "plan_id": "replacement-plan",
+        "items": [item | {"code": "US.ABC", "plan_id": "replacement-plan"}],
+    }
+    current = old
+    http = CardHTTP()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=lambda date, *, now: current,
+    )
+    assert notifier.notify_if_needed(old, now=late) == "om_1"
+    assert len(decision_buttons(json.loads(http.messages[0]["content"]))) == 2
+
+    current = replacement
+    assert notifier.notify_if_needed(replacement, now=after_midnight) is None
+    assert notifier.notify_if_needed(replacement, now=after_midnight) is None
+    assert len(http.messages) == 1
+    [(message_id, retired)] = http.patches
+    assert message_id == "om_1" and not decision_buttons(retired)
+    assert retired["header"]["template"] == "grey"
+    assert notifier.store.sent_parts(DAY) == []
+
+
+def test_confirmed_card_dedupes_unchanged_receipt_updates(tmp_path):
+    from datetime import timedelta
+
+    class CountingCardHTTP(CardHTTP):
+        token_requests = 0
+
+        def post(self, url, body, headers, timeout):
+            if url.endswith("/internal"):
+                self.token_requests += 1
+            return super().post(url, body, headers, timeout)
+
+    http = CountingCardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    ready = inspection("actionable")
+    assert notifier.notify_if_needed(ready, now=NOW) == "om_1"
+    [item] = ready["items"]
+    filled = ready | {"items": [item | {
+        "state": "filled", "order_id": "filled-once", "filled": "0.0022",
+        "avg_fill_price": "90001",
+    }]}
+    assert notifier.sync_latest_card(filled, now=NOW)
+    token_count = http.token_requests
+    for retry in range(1, 4):
+        assert notifier.sync_latest_card(filled, now=NOW + timedelta(seconds=retry))
+    assert len(http.messages) == 1
+    assert [target for target, _ in http.patches] == ["om_1"]
+    assert http.token_requests == token_count
+    assert not decision_buttons(http.patches[0][1])

@@ -3132,3 +3132,57 @@ def test_cli_checks_current_plan_after_final_wave_read(tmp_path, monkeypatch, ca
     assert {line["code"] for line in returned["lines"]} >= {"CC.ETHUSDT"}
     assert returned["approve_all"] == "确认全部"
     assert [order["code"] for order in case.sdk.writes] == ["US.ABC"]
+
+
+@pytest.mark.parametrize("change", ["same-edition", "new-edition"])
+def test_cached_cli_handoff_revalidates_plan_after_wave_read(
+    tmp_path, monkeypatch, capsys, change,
+):
+    import json
+
+    from trend_v3 import paper_approval, paper_cli
+
+    case = cli_wave_case(tmp_path, monkeypatch, capsys, make_plan=False)
+    case.wave.classes[:] = ["Unselected class"]
+    initial = case.service.inspect_report(DAY)
+    saved = case.service._current(DAY)[0]
+    assert saved["id"] == initial["plan_id"] and saved["lines"] == []
+    readiness = paper_approval.wave_readiness
+    changed = False
+    replacement_id = None
+
+    def read_during_change(*args, **kwargs):
+        nonlocal changed, replacement_id
+        result = readiness(*args, **kwargs)
+        if not changed:
+            changed = True
+            if change == "same-edition":
+                case.wave.classes.append("Verified board group")
+                replacement = case.service.inspect_report(DAY)
+                replacement_id = replacement["plan_id"]
+                assert replacement_id != saved["id"]
+                assert {item["code"] for item in replacement["items"]} >= {"US.ABC"}
+            else:
+                new_hk_wave_edition(tmp_path, case.service, case.clock.now)
+        return result
+
+    def unexpected_broker(*args, **kwargs):
+        pytest.fail("the cached handoff should not open a broker")
+
+    monkeypatch.setattr(paper_approval, "wave_readiness", read_during_change)
+    monkeypatch.setattr(paper_cli, "build_broker", unexpected_broker)
+    if change == "same-edition":
+        assert case.cli("plan", "--handoff", "fixture-handoff") == 0
+        output = json.loads(capsys.readouterr().out)
+        assert output["id"] == replacement_id
+        current = case.service._current(DAY)[0]
+        codes = {line["code"] for line in output["lines"]}
+        assert {"US.ABC", "CC.BTCUSDT"} <= codes
+        assert codes == {line["code"] for line in current["lines"]}
+    else:
+        with pytest.raises(SystemExit) as stopped:
+            case.cli("plan", "--handoff", "fixture-handoff")
+        assert stopped.value.code == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "daily report revision changed during planning" in captured.err

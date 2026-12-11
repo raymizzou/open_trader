@@ -60,7 +60,12 @@ from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable, FutuPaperBroker
 from .paper_public import WAVE_REASON, WAVE_WAITING
 from .paper_report import prepare_report_evidence, refresh_report
-from .paper_store import day_owner_lock, handoff_plan, readonly_store
+from .paper_store import (
+    day_owner_lock,
+    handoff_plan,
+    handoff_plan_snapshot,
+    readonly_store,
+)
 
 
 def utc_now():
@@ -256,6 +261,12 @@ class OfflineBroker:
         raise BrokerUnavailable("offline quote unavailable")
 
 
+def _verify_planning_edition(latest, initial):
+    keys = ("revision", "source", "projection_sha256", "selection_sha256")
+    if any(latest[2][key] != initial[2][key] for key in keys):
+        raise ValueError("daily report revision changed during planning")
+
+
 def plan_report(
     service,
     artifacts,
@@ -310,9 +321,7 @@ def plan_report(
                 evidence_dir.parents[1], service.session["date"],
                 artifacts[2]["source"]["commit"], source_only=True,
             )
-            keys = ("revision", "source", "projection_sha256", "selection_sha256")
-            if any(latest[2][key] != artifacts[2][key] for key in keys):
-                raise ValueError("daily report revision changed during planning")
+            _verify_planning_edition(latest, artifacts)
             paths = wave_pool_paths(
                 evidence_dir, service.session["date"], service.session["launch"],
             )
@@ -798,7 +807,7 @@ def run_daily_once(args):
         if args.handoff:
             verify_handoff(args.handoff, artifacts[2], fresh=True)
             retained_bridge(*artifacts, root / "reports/_evidence", for_paper=True)
-            plan, _ = handoff_plan(state / "state.sqlite3", scope, artifacts[2])
+            database = state / "state.sqlite3"
             if args.command == "plan":
                 from .paper_approval import (
                     _wave_openings_unlocked,
@@ -807,31 +816,53 @@ def run_daily_once(args):
                     wave_readiness,
                 )
 
-                paths = wave_pool_paths(state.parent, report_day, scope["launch"])
-                if paths:
-                    readiness = wave_readiness(report_day, artifacts, now, paths)
-                    if not readiness["wave_ready"] or (
-                        plan is not None
-                        and any(
-                            not wave_allows_line(readiness, artifacts[0], line)
-                            for line in plan["lines"]
-                        )
-                    ):
-                        raise ValueError(WAVE_WAITING)
-                    expand_wave = plan is not None and _wave_openings_unlocked(
-                        plan, artifacts[0], readiness
+                for attempt in range(2):
+                    plan, _, slot_id = handoff_plan_snapshot(
+                        database, scope, artifacts[2],
                     )
-            if args.command == "scheduled-danger" and (
-                report_day != today.isoformat()
-                or instant(artifacts[2].get("cutoff")) is None
-                or instant(artifacts[2]["cutoff"]) > now
-                or plan is None
-                or not check_plan(plan)
-            ):
-                raise ValueError("matching host planning notice is unavailable")
-            if args.command == "plan" and plan is not None and not expand_wave:
-                emit(public_plan(plan))
-                return 0
+                    paths = wave_pool_paths(state.parent, report_day, scope["launch"])
+                    readiness, expand_wave = None, False
+                    if paths:
+                        readiness = wave_readiness(
+                            report_day, artifacts, utc_now(), paths,
+                        )
+                        if not readiness["wave_ready"] or (
+                            plan is not None
+                            and any(
+                                not wave_allows_line(readiness, artifacts[0], line)
+                                for line in plan["lines"]
+                            )
+                        ):
+                            raise ValueError(WAVE_WAITING)
+                        expand_wave = plan is not None and _wave_openings_unlocked(
+                            plan, artifacts[0], readiness
+                        )
+                    verified = plan is None or expand_wave or check_plan(plan)
+                    latest = latest_report(root, report_day, pin, source_only=True)
+                    _verify_planning_edition(latest, artifacts)
+                    after, _, after_id = handoff_plan_snapshot(
+                        database, scope, artifacts[2],
+                    )
+                    if slot_id != after_id or plan != after:
+                        if attempt == 0 and (after is not None or after_id is None):
+                            continue
+                        raise ValueError("daily report plan changed during planning")
+                    if not verified:
+                        raise ValueError("matching host planning notice is unavailable")
+                    break
+                if plan is not None and not expand_wave:
+                    emit(public_plan(plan))
+                    return 0
+            else:
+                plan, _ = handoff_plan(database, scope, artifacts[2])
+                if (
+                    report_day != today.isoformat()
+                    or instant(artifacts[2].get("cutoff")) is None
+                    or instant(artifacts[2]["cutoff"]) > now
+                    or plan is None
+                    or not check_plan(plan)
+                ):
+                    raise ValueError("matching host planning notice is unavailable")
     if args.command == "status":
         database = state / "state.sqlite3"
         result = (

@@ -606,14 +606,17 @@ class FeishuReportNotifier:
             return None
         key = (date, revision, plan, stage)
         fresh, pending_parts = self.store.stage(key)
+        now = self._current_now(now)
+        if target_state is None or report_day < now.astimezone(TAIPEI).date():
+            self._retire_prior_cards(key, inspection, now)
+            return None
         if not fresh:
             inspection = self._sync_confirmed_parts(key, inspection, now)
             if inspection is None or not pending_parts:
                 return None
         now = self._current_now(now)
         if (
-            target_state is None
-            or report_day < now.astimezone(TAIPEI).date()
+            report_day < now.astimezone(TAIPEI).date()
             or inspection.get("wave_ready") is False
             or inspection.get("display_synced") is False
         ):
@@ -702,50 +705,65 @@ class FeishuReportNotifier:
             confirmed = self.store.confirmed_parts(key)
             if not confirmed:
                 return inspection
-            if self.inspect_report is not None:
-                try:
-                    latest = self._live_inspection(key[0], now)
-                    if (
-                        latest.get("plan_id") is None
-                        or latest.get("unavailable_reason")
-                        or self._key(latest) != key[:3]
-                    ):
-                        return None
-                except Exception:
-                    LOGGER.warning(
-                        "Feishu maintenance inspection is unavailable (%s)", key[0],
-                    )
-                    return None
-                inspection = latest
-            updates = []
-            for row in confirmed:
-                keys = json.loads(row["item_keys_json"])
-                digest = _part_state_digest(
-                    inspection, keys, key[3], row["part_index"], row["part_count"],
-                )
-                if row["rendered_state"] != digest:
-                    updates.append((row, keys, digest))
-            if not updates and not self.store.sent_parts(key[0], before=key):
-                return inspection
-            url = report_url(self.config, self.signer, key[0], now=now)
-            settings = self._delivery_settings()
-            token = self._tenant_token(settings)
-            self._supersede(key, url, settings=settings, token=token)
-            for row, keys, digest in updates:
-                index, count = row["part_index"], row["part_count"]
-                message_id = row["feishu_message_id"]
-                card = _card_for_part(inspection, keys, url, key[3], index, count)
-                try:
-                    self._patch_message(
-                        message_id, card, settings=settings, token=token,
-                    )
-                except NotificationError:
-                    LOGGER.warning(
-                        "Feishu maintenance card sync is unavailable (%s)", key[0],
-                    )
-                    continue
-                self.store.record_state(key, index, message_id, digest)
+            inspection = self._inspection_for_update(key[0], inspection, now)
+            if inspection is None or self._key(inspection) != key[:3]:
+                return None
+            prior = self.store.sent_parts(key[0], before=key)
+            self._update_confirmed_parts(key, inspection, now, confirmed, prior)
         return inspection
+
+    def _retire_prior_cards(self, key, inspection, now):
+        date = key[0]
+        with self.card_updates:
+            now = self._current_now(now)
+            if not self.store.sent_parts(date):
+                return
+            inspection = self._inspection_for_update(date, inspection, now)
+            if inspection is None:
+                return
+            key = (*self._key(inspection), key[3])
+            prior = [
+                row for row in self.store.sent_parts(date)
+                if _stage_key(row)[:3] != key[:3]
+            ]
+            confirmed = self.store.confirmed_parts(key)
+            self._update_confirmed_parts(key, inspection, now, confirmed, prior)
+
+    def _inspection_for_update(self, date, inspection, now):
+        try:
+            if self.inspect_report is not None:
+                inspection = self._live_inspection(date, now)
+                if (
+                    inspection.get("plan_id") is None
+                    or inspection.get("unavailable_reason")
+                    or self._key(inspection)[0] != date
+                ):
+                    return None
+        except Exception:
+            LOGGER.warning("Feishu maintenance inspection is unavailable (%s)", date)
+            return None
+        return inspection
+
+    def _update_confirmed_parts(self, key, inspection, now, confirmed, prior):
+        updates = _changed_card_parts(inspection, key[3], confirmed)
+        if not updates and not prior:
+            return
+        url = report_url(self.config, self.signer, key[0], now=now)
+        settings = self._delivery_settings()
+        token = self._tenant_token(settings)
+        self._supersede(key, url, settings=settings, token=token, prior=prior)
+        for row, keys, digest in updates:
+            index, count = row["part_index"], row["part_count"]
+            message_id = row["feishu_message_id"]
+            card = _card_for_part(inspection, keys, url, key[3], index, count)
+            try:
+                self._patch_message(message_id, card, settings=settings, token=token)
+            except NotificationError:
+                LOGGER.warning(
+                    "Feishu maintenance card sync is unavailable (%s)", key[0],
+                )
+                continue
+            self.store.record_state(key, index, message_id, digest)
 
     def _sync_initial_part(
         self, key, index, count, keys, digest, message_id, now, *, settings, token
@@ -768,9 +786,11 @@ class FeishuReportNotifier:
         except (NotificationError, OSError, ValueError, sqlite3.Error):
             LOGGER.warning("Feishu initial card receipt sync is unavailable (%s)", date)
 
-    def _supersede(self, key, url, *, settings, token):
+    def _supersede(self, key, url, *, settings, token, prior=None):
         date, revision = key[:2]
-        for row in self.store.sent_parts(date, before=key):
+        if prior is None:
+            prior = self.store.sent_parts(date, before=key)
+        for row in prior:
             card = build_feishu_card(
                 {"report_date": date, "revision": row["revision"]},
                 report_link=url,
@@ -813,14 +833,17 @@ class FeishuReportNotifier:
             if target is None:
                 return False
             stage = target["window_stage"]
+            updates = _changed_card_parts(
+                inspection, stage,
+                (row for row in reversed(confirmed) if row["window_stage"] == stage),
+            )
+            if not updates:
+                return True
             url = report_url(self.config, self.signer, date, now=now)
             settings = self._delivery_settings()
             token = self._tenant_token(settings)
             failed = False
-            for row in reversed(confirmed):
-                if row["window_stage"] != stage:
-                    continue
-                keys = json.loads(row["item_keys_json"])
+            for row, keys, digest in updates:
                 index, count = row["part_index"], row["part_count"]
                 card = _card_for_part(inspection, keys, url, stage, index, count)
                 try:
@@ -830,7 +853,6 @@ class FeishuReportNotifier:
                 except NotificationError:
                     failed = True
                     continue
-                digest = _part_state_digest(inspection, keys, stage, index, count)
                 self.store.record_state(
                     _stage_key(row), index, row["feishu_message_id"], digest,
                 )
@@ -886,6 +908,18 @@ def _part_state_digest(inspection, keys, stage, index, count):
     }
     card = _card_for_part(stable, keys, "", stage, index, count)
     return sha256(encode(card).encode()).hexdigest()
+
+
+def _changed_card_parts(inspection, stage, confirmed):
+    updates = []
+    for row in confirmed:
+        keys = json.loads(row["item_keys_json"])
+        digest = _part_state_digest(
+            inspection, keys, stage, row["part_index"], row["part_count"],
+        )
+        if row["rendered_state"] != digest:
+            updates.append((row, keys, digest))
+    return updates
 
 
 def _partition_cards(inspection, *, report_link, window_stage, max_card_bytes):
