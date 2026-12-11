@@ -41,6 +41,8 @@ from .paper_authority import (
 )
 from .paper_entry import (
     OPEN_WAKE_SLACK,
+    WAVE_REASON,
+    WAVE_WAITING,
     PaperEntry,
     encode,
     late_deadline,
@@ -89,8 +91,6 @@ DECISION_FIELDS = {
     "issued_at",
     "expires_at",
 }
-WAVE_REASON = "wave_not_ready"
-WAVE_WAITING = "当前波次大类或持仓信号采集未完成，待收齐后解锁审批"
 CLASS_WAITING = "当前大类下钻尚未完成，暂不生成委托"
 UNAVAILABLE_REASONS = {
     "account_or_size_unverified",
@@ -733,7 +733,7 @@ class ApprovalService:
             return self._inspect_report(report_date, now, None)
 
     def _inspect_report(
-        self, report_date, now, expected_reader, *, allow_planning=True,
+        self, report_date, now, expected_reader, *, allow_expansion=True,
     ):
         expansion = None
         with self._locked(report_date):
@@ -753,7 +753,7 @@ class ApprovalService:
                     "unavailable_reason": "等待行情核验",
                     **readiness,
                 }
-            expand_wave = matched and _wave_openings_unlocked(
+            expand_wave = allow_expansion and matched and _wave_openings_unlocked(
                 plan, artifacts[0], readiness
             )
             today = now.astimezone(TAIPEI).date()
@@ -761,12 +761,9 @@ class ApprovalService:
             if today > next_day:
                 if not matched:
                     plan = None
-            elif not allow_planning:
-                if not matched:
-                    plan = None
             elif readiness["wave_ready"] and (
                 scope["id"] is None or not matched or expand_wave
-                or self._retry_planning(plan)
+                or (allow_expansion and self._retry_planning(plan))
             ):
                 try:
                     if scope["id"] is None:
@@ -825,7 +822,7 @@ class ApprovalService:
             if self.live_clock:
                 now = max(now, self.live_clock())
             return self._inspect_report(
-                report_date, now, expected_reader, allow_planning=False,
+                report_date, now, expected_reader, allow_expansion=False,
             )
         if paths and readiness["wave_ready"]:
             inspection["display_synced"] = self._sync_plan_display(inspection, now)
@@ -892,7 +889,7 @@ class ApprovalService:
         binding = ("revision", "source", "projection_sha256", "selection_sha256")
 
         @contextmanager
-        def guard(at):
+        def guard(at, _proposed):
             with self._locked(report_date):
                 if self.live_clock:
                     at = max(at, self.live_clock())
@@ -920,6 +917,9 @@ class ApprovalService:
                     lambda at: self._planning_inputs(service, artifacts, at, readiness),
                     now=now, edition=(baseline["revision"], baseline["report_hash"]),
                     commit_guard=guard,
+                    expansion_needed=lambda plan: _wave_openings_unlocked(
+                        plan, artifacts[0], readiness,
+                    ),
                 )
         except (BrokerUnavailable, OSError):
             # Inspection can project the current verified plan without broker reads.

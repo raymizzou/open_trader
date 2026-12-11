@@ -73,6 +73,8 @@ OPEN_DISPATCH_SLACK = timedelta(seconds=30)
 LATE_DISPATCH_SLACK = timedelta(seconds=30)
 CRYPTO_DISPATCH_SLACK = timedelta(seconds=120)
 RETRY_EXPIRY = timedelta(minutes=1)
+WAVE_REASON = "wave_not_ready"
+WAVE_WAITING = "当前波次大类或持仓信号采集未完成，待收齐后解锁审批"
 RETRYABLE = {"rejected", "cancelled"}
 
 
@@ -295,6 +297,7 @@ class PaperEntry:
         clock=None,
         check_plan=None,
         recheck_late=None,
+        allow_wave=None,
     ):
         if broker.environment != "SIMULATE":
             raise ValueError("paper entry requires a simulation broker")
@@ -305,6 +308,7 @@ class PaperEntry:
         self.clock = clock
         self.check_plan = check_plan
         self.recheck_late = recheck_late
+        self.allow_wave = allow_wave
         self.late_authorizations = set()
 
     def plan(self, report, facts, *, now, was_delivered=None, expand_wave=False):
@@ -324,6 +328,7 @@ class PaperEntry:
 
     def expand_plan(
         self, lookup, *, now, was_delivered=None, edition=None, commit_guard=None,
+        expansion_needed=None,
     ):
         """Prepare outside the writer lock and commit against the checked ledger."""
         if not self.database.exists():
@@ -343,6 +348,11 @@ class PaperEntry:
                         return previous
                     if self._wave_commitments(observed, previous, now) is None:
                         return previous
+                if (
+                    previous is not None and not inherited and expansion_needed
+                    and not expansion_needed(previous)
+                ):
+                    return previous
                 try:
                     report, facts = lookup(now)
                     plan, commitments = self._prepare_plan(
@@ -352,12 +362,14 @@ class PaperEntry:
                     if observed.execute("PRAGMA data_version").fetchone()[0] != version:
                         continue
                     raise
-                if self.check_plan and not self.check_plan(plan):
-                    return self._planning_base(observed)[0]
+                verified = self.check_plan is None or self.check_plan(plan)
                 commit_now = max(now, self.clock()) if self.clock else now
-                guard = commit_guard(commit_now) if commit_guard else nullcontext(True)
+                guard = (
+                    commit_guard(commit_now, plan)
+                    if commit_guard else nullcontext(True)
+                )
                 with guard as valid:
-                    if not valid:
+                    if not valid or not verified:
                         return self._planning_base(observed)[0]
                     with transaction(self.database) as store:
                         current, inherited = self._planning_base(store)
@@ -368,6 +380,8 @@ class PaperEntry:
                             and current["report_hash"] == plan["report_hash"]
                         )
                         if expanding:
+                            if expansion_needed and not expansion_needed(current):
+                                return current
                             live = self._wave_commitments(store, current, commit_now)
                             if live is None:
                                 return current
@@ -1065,6 +1079,10 @@ class PaperEntry:
             items = {line["item"]: line for line in plan["lines"]}
             decision = reply["decision"]
             selected = [item["item"] for item in reply["items"]]
+            if decision in {"approve", "retry"} and self.allow_wave is not None:
+                lines = [items[item] for item in selected if item in items]
+                if not self.allow_wave(plan, lines):
+                    raise ValueError(WAVE_WAITING)
             result = {"decision": decision, "items": selected, "recorded": True}
             if decision == "retry":
                 return (
@@ -1445,6 +1463,8 @@ class PaperEntry:
                 if retry:
                     return self.outcome(line, "skipped", reason=expired_reason)
                 return self.finalize(store, plan_id, line, expired_reason)
+            if self.allow_wave is not None and not self.allow_wave(plan, (line,)):
+                return self.outcome(line, "skipped", reason=WAVE_REASON)
             previous_fills = self.previous_fills(store, line) if attempt else 0
             execution_line = line
             crypto_perpetual = (
@@ -1751,8 +1771,17 @@ class PaperEntry:
             else:
 
                 def mark_submission(at=None):
-                    stamped = (at or (self.clock() if self.clock else now)).isoformat()
                     if verify_policy is None:
+                        if self.allow_wave is not None:
+                            if not self.allow_wave(current, (line,)):
+                                raise OrderPreflightRejected(reason=WAVE_REASON)
+                            if self.clock is not None:
+                                at = self.clock()
+                                if at >= deadline:
+                                    raise MissedOpening
+                        stamped = (
+                            at or (self.clock() if self.clock else now)
+                        ).isoformat()
                         store.execute(
                             "UPDATE attempt_dispatches SET submitted_at=? "
                             "WHERE token=?",
@@ -1821,7 +1850,7 @@ class PaperEntry:
                 # Reservation ended before the broker call. Preserve the reason
                 # as a decision without claiming that an order was attempted.
                 store.execute("DELETE FROM attempts WHERE token=?", (token,))
-                if retry:
+                if retry or result[3] == WAVE_REASON:
                     return self.outcome(line, "skipped", reason=result[3])
                 return self.finalize(store, plan_id, line, result[3], state=result[0])
             state, order_id, filled, reason = result

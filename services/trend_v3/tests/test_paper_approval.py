@@ -2054,6 +2054,344 @@ def test_wave_expansion_preserves_pending_intraday_dispatch(
     )
 
 
+def cli_wave_case(home, monkeypatch, capsys, *, at=None):
+    import json
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from test_paper_crypto_exec import FilledOpenD
+
+    from trend_v3 import paper_approval, paper_cli
+
+    clock = SimpleNamespace(now=at or test_paper_entry.OPEN - timedelta(seconds=20))
+    root, live, *_ = crypto_bridge(home, eth=True, stock=True, cutoff=clock.now)
+    upload = home / ".config/trend-animals/daily-state" / f"{DAY}.upload.json"
+    receipt = json.loads(upload.read_bytes())
+    sdk = FilledOpenD()
+    service, _, _ = approval_case(
+        home, eth=True, stock=True, root=root, sdk=sdk, clock=lambda: clock.now,
+    )
+    test_paper_entry.private_input(upload.parent, upload.name, receipt)
+    assert test_paper_entry.run_daily_plan(
+        home, sdk, clock.now, live, monkeypatch,
+        command=("--report-date", DAY, "status"),
+    ) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.now)
+    monkeypatch.setattr(
+        paper_cli, "sleep_open",
+        lambda seconds: setattr(clock, "now", clock.now + timedelta(seconds=seconds)),
+    )
+    monkeypatch.setattr(
+        paper_cli, "build_broker", lambda *a, **k: service.broker_factory(),
+    )
+    monkeypatch.setattr(paper_cli, "verify_host_handoff", lambda *a, **k: None)
+    _wave_pool(service)
+    wave = SimpleNamespace(ready=True, classes=["Verified board group"])
+
+    def readiness(*_args):
+        return {
+            "wave_ready": wave.ready,
+            "openings_ready": wave.ready,
+            "ready_classes": wave.classes.copy(),
+            "waiting_classes": [],
+            "pending_drill_classes": [] if len(wave.classes) > 1 else ["Short crypto"],
+        }
+
+    monkeypatch.setattr(paper_approval, "wave_readiness", readiness)
+    initial = service.inspect_report(DAY)
+    plan = service._current(DAY)[0]
+    assert initial["plan_id"] == plan["id"]
+    assert {line["code"] for line in plan["lines"]} == {"US.ABC", "CC.BTCUSDT"}
+
+    def cli(*args):
+        return paper_cli.main(
+            ["--session", test_paper_entry.NATIVE_SESSION, "--report-date", DAY, *args]
+        )
+
+    return SimpleNamespace(
+        service=service, clock=clock, wave=wave, plan=plan, cli=cli, sdk=sdk,
+    )
+
+
+def new_hk_wave_edition(home, service, at):
+    import json
+    from hashlib import sha256
+
+    from test_paper_crypto_exit import publish_fixture
+    from test_paper_entry import frozen_bridge, private_input, save_bridge_fixture
+
+    from trend_v3.market_calendars import builtin_applicability
+
+    fixture = home / "hk-source"
+    fixture.mkdir()
+    _, _, _, source, selection = frozen_bridge(
+        fixture, [("ABC", "US", "qualified")], cutoff_at=at, group_name="港股",
+    )
+    projection = json.loads((source / "reader-projection.json").read_bytes())
+    [asset] = projection["long"][0]["direct"]
+    asset.update(market="HK", currency="HKD", code="00005")
+    collection = projection["collection"]
+    parent = collection["parent_board"]["groups"][0]
+    parent.update(market="HK", row_date=builtin_applicability(DAY)["targets"]["HK"])
+    collection["targets"]["HK"] = collection["targets"]["US"]
+    collection["target_evidence"]["HK"] = collection["target_evidence"]["US"]
+    selection = json.loads(json.dumps(selection).replace("/v02/", "/v03/"))
+    selection["revision"] = selection["daily_bridge"]["revision"] = "v03"
+    [observation] = selection["daily_bridge"]["observations"]
+    observation.update(market="HK", currency="HKD", code="00005")
+    directory = service.evidence / DAY / "v03"
+    directory.mkdir(mode=0o700)
+    native = "bridge-fixture-native.json"
+    document = json.loads((source / native).read_bytes())
+    [record] = document["data"]
+    record.update(asset="HK", tickerSymbol="00005")
+    observation["sources"][0]["sha256"] = sha256(
+        private_input(directory, native, document).read_bytes()
+    ).hexdigest()
+    info = json.loads((source / "report-verification.json").read_bytes()) | {
+        "revision": "v03",
+    }
+    private_input(directory, "reader-projection.json", projection)
+    private_input(directory, "selection-evidence.json", selection)
+    publish_fixture(home, (projection, selection, info, directory))
+    save_bridge_fixture(directory, projection, selection)
+
+
+@pytest.mark.parametrize("change", ["waiting", "revision"])
+def test_cli_wave_expansion_refuses_stale_handoff(
+    tmp_path, monkeypatch, capsys, change,
+):
+    from trend_v3 import paper_cli
+
+    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case.wave.classes.append("Short crypto")
+    produce = paper_cli.produce
+
+    def lookup(*args, **kwargs):
+        result = produce(*args, **kwargs)
+        if change == "waiting":
+            case.wave.ready = False
+        else:
+            new_hk_wave_edition(tmp_path, case.service, case.clock.now)
+        return result
+
+    monkeypatch.setattr(paper_cli, "produce", lookup)
+    with pytest.raises(SystemExit) as stopped:
+        case.cli("plan", "--handoff", "fixture-handoff")
+    assert stopped.value.code == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert (
+        "当前波次" if change == "waiting" else "daily report revision changed"
+    ) in output.err
+    assert not case.sdk.writes
+
+
+@pytest.mark.parametrize(
+    "command", ["approve", "cycle", "retry", "already-approved", "before-send",
+                "blocked-class"],
+)
+def test_cli_waiting_wave_blocks_replies_and_order_submission(
+    tmp_path, monkeypatch, capsys, command,
+):
+    import json
+    from datetime import timedelta
+
+    from trend_v3 import paper_cli, paper_entry
+    from trend_v3.paper_store import readonly_store
+
+    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    [stock] = [line for line in case.plan["lines"] if line["code"] == "US.ABC"]
+    shown = paper_cli.public_plan(case.plan)
+    case.clock.now += timedelta(seconds=1)
+    test_paper_entry.show_plan(tmp_path, shown, case.clock.now)
+    case.clock.now += timedelta(seconds=1)
+    selection = f"模拟批准 {case.plan['id']} {stock['item']}"
+    test_paper_entry.tab_record(tmp_path, "user", selection, case.clock.now)
+    plan_id = case.plan["id"]
+    if command in {"retry", "already-approved", "before-send"}:
+        assert case.cli("approve", plan_id) == 0
+        capsys.readouterr()
+        case.clock.now = test_paper_entry.OPEN
+    if command == "retry":
+        place = case.sdk.place_order
+
+        def reject(**params):
+            status, rows = place(**params)
+            rows[0].update(order_status="FAILED", dealt_qty=0)
+            case.sdk.positions = []
+            return status, rows
+
+        with monkeypatch.context() as patch:
+            patch.setattr(case.sdk, "place_order", reject)
+            assert case.cli("submit", plan_id) == 0
+        capsys.readouterr()
+        case.clock.now += timedelta(seconds=1)
+        assert case.cli("reconcile", plan_id) == 0
+        [outcome] = json.loads(capsys.readouterr().out)["results"]
+        case.clock.now += timedelta(seconds=1)
+        test_paper_entry.tab_record(
+            tmp_path, "user", outcome["retry_reply"], case.clock.now,
+        )
+    before = list(case.sdk.writes)
+    with readonly_store(case.service.database) as store:
+        [reply_count] = store.execute("SELECT count(*) FROM replies").fetchone()
+    if command == "before-send":
+        prepare = paper_entry.PaperEntry.prepare_order
+
+        def mark_waiting(*args, **kwargs):
+            case.wave.ready = False
+            return prepare(*args, **kwargs)
+
+        monkeypatch.setattr(paper_entry.PaperEntry, "prepare_order", mark_waiting)
+    elif command == "blocked-class":
+        case.wave.classes = ["Short crypto"]
+    else:
+        case.wave.ready = False
+    argv = (
+        ("submit", plan_id, "--retry-item", stock["item"]) if command == "retry"
+        else (
+            {"already-approved": "submit", "before-send": "submit",
+             "blocked-class": "approve"}.get(command, command),
+            plan_id,
+        )
+    )
+    try:
+        result = case.cli(*argv)
+    except SystemExit as stopped:
+        result = stopped.code
+    assert result == 2
+    assert case.sdk.writes == before
+    with readonly_store(case.service.database) as store:
+        [count] = store.execute("SELECT count(*) FROM replies").fetchone()
+        assert count == reply_count
+        if command == "before-send":
+            assert store.execute("SELECT count(*) FROM attempts").fetchone() == (0,)
+            assert store.execute("SELECT count(*) FROM decisions").fetchone() == (0,)
+    output = capsys.readouterr()
+    assert "wave_not_ready" in output.out or "当前波次" in output.err
+    if command == "before-send":
+        [dispatch, _status] = map(json.loads, output.out.splitlines())
+        [outcome] = dispatch["results"]
+        assert (outcome["code"], outcome["reason"]) == ("US.ABC", "wave_not_ready")
+
+
+def test_cli_waiting_wave_still_allows_original_tab_withdrawal(
+    tmp_path, monkeypatch, capsys,
+):
+    from datetime import timedelta
+
+    from trend_v3 import paper_cli
+    from trend_v3.paper_store import readonly_store
+
+    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    plan_id = case.plan["id"]
+    case.clock.now += timedelta(seconds=1)
+    test_paper_entry.show_plan(
+        tmp_path, paper_cli.public_plan(case.plan), case.clock.now,
+    )
+    case.clock.now += timedelta(seconds=1)
+    test_paper_entry.tab_record(tmp_path, "user", "只确认第1项", case.clock.now)
+    assert case.cli("approve", plan_id) == 0
+    case.wave.ready = False
+    case.clock.now += timedelta(seconds=1)
+    test_paper_entry.tab_record(
+        tmp_path, "user", f"模拟撤回 {plan_id} 全部", case.clock.now,
+    )
+    assert case.cli("approve", plan_id) == 0
+    assert not case.sdk.writes
+    with readonly_store(case.service.database) as store:
+        assert store.execute(
+            "SELECT DISTINCT quantity FROM approvals WHERE plan=?", (plan_id,),
+        ).fetchall() == [("0",)]
+
+
+def test_inspection_plans_new_revision_before_sending_feishu_card(
+    tmp_path, monkeypatch, capsys,
+):
+    import json
+
+    from test_interactive_notify import FeishuHTTP, make_notifier
+
+    from trend_v3 import paper_approval
+    from trend_v3.paper_futu import FutuPaperBroker
+
+    case = cli_wave_case(tmp_path, monkeypatch, capsys, at=NOW.replace(hour=10))
+    case.wave.classes.append("Short crypto")
+    produce = paper_approval.produce
+
+    def lookup(*args, **kwargs):
+        result = produce(*args, **kwargs)
+        if args[2]["revision"] == "v02":
+            new_hk_wave_edition(tmp_path, case.service, case.clock.now)
+            settings = paper_settings()
+            settings["accounts"]["paper-us"].update(trade_market="HK", currency="HKD")
+            sdk = PlanningOpenD(market="HK", lot=100)
+            monkeypatch.setattr(case.service, "broker_factory", lambda: FutuPaperBroker(
+                settings, sdk=sdk, clock=lambda: case.clock.now,
+            ))
+        return result
+
+    monkeypatch.setattr(paper_approval, "produce", lookup)
+    inspection = case.service.inspect_report(DAY)
+    http = FeishuHTTP()
+    notifier = make_notifier(tmp_path, http)
+    assert notifier.notify_if_needed(inspection, now=case.clock.now) == "om_1"
+    assert inspection["revision"] == "v03" and inspection["plan_id"]
+    live = [item for item in inspection["items"] if item["state"] == "actionable"]
+    assert len(live) == 1, inspection["items"]
+    [stock] = live
+    assert stock["code"] == "HK.00005"
+    [message] = http.messages
+    card = json.dumps(json.loads(message["content"]), ensure_ascii=False)
+    assert "HK.00005" in card and "均无触发" not in card
+
+
+def test_cli_wave_retry_preserves_concurrent_expansion(tmp_path, monkeypatch, capsys):
+    import json
+
+    from trend_v3 import paper_cli
+    from trend_v3.paper_store import readonly_store
+
+    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case.wave.classes.append("Short crypto")
+    produce = paper_cli.produce
+    lookups = []
+
+    def lookup(*args, **kwargs):
+        result = produce(*args, **kwargs)
+        if not lookups:
+            expanded = case.service.inspect_report(DAY)
+            assert expanded["plan_id"] != case.plan["id"]
+            assert any(item["code"] == "CC.ETHUSDT" for item in expanded["items"])
+            lookups.append(expanded["plan_id"])
+            quote = case.sdk.get_market_snapshot
+
+            def updated_quote(**params):
+                status, rows = quote(**params)
+                for row in rows:
+                    if row["code"] == "US.ABC":
+                        assert row["last_price"] == "20"
+                        row["last_price"] = "21"
+                return status, rows
+
+            monkeypatch.setattr(case.sdk, "get_market_snapshot", updated_quote)
+        else:
+            lookups.append(None)
+        return result
+
+    monkeypatch.setattr(paper_cli, "produce", lookup)
+    assert case.cli("plan", "--handoff", "fixture-handoff") == 0
+    returned = json.loads(capsys.readouterr().out)
+    assert returned["id"] == lookups[0]
+    [stock] = [line for line in returned["lines"] if line["code"] == "US.ABC"]
+    assert stock["reference_price"] == "20"
+    assert len(lookups) == 1
+    with readonly_store(case.service.database) as store:
+        assert store.execute("SELECT count(*) FROM plans").fetchone() == (2,)
+
+
 @pytest.mark.parametrize("start", ["before-open", "at-open", "finish-in-wake"])
 def test_wave_lookup_does_not_take_the_opening_dispatch_window(
     tmp_path, monkeypatch, start,

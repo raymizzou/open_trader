@@ -45,6 +45,7 @@ from .paper_entry import (
     LATE_DISPATCH_SLACK,
     OPEN_DISPATCH_SLACK,
     OPEN_WAKE_SLACK,
+    WAVE_WAITING,
     PaperEntry,
     encode,
     late_deadline,
@@ -294,39 +295,56 @@ def plan_report(
         return report, facts
 
     if expand_wave:
-        from .paper_approval import wave_pool_paths, wave_readiness
+        from .paper_approval import (
+            _wave_openings_unlocked,
+            wave_allows_line,
+            wave_pool_paths,
+            wave_readiness,
+        )
+
+        def live_wave(at, plan):
+            if clock:
+                at = max(at, clock())
+            latest = latest_report(
+                evidence_dir.parents[1], service.session["date"],
+                artifacts[2]["source"]["commit"], source_only=True,
+            )
+            keys = ("revision", "source", "projection_sha256", "selection_sha256")
+            if any(latest[2][key] != artifacts[2][key] for key in keys):
+                raise ValueError("daily report revision changed during planning")
+            if readiness is None:
+                return None
+            paths = wave_pool_paths(
+                evidence_dir, service.session["date"], service.session["launch"],
+            )
+            live = wave_readiness(service.session["date"], latest, at, paths)
+            if not paths or not live["wave_ready"] or any(
+                not wave_allows_line(live, latest[0], line) for line in plan["lines"]
+            ):
+                raise ValueError(WAVE_WAITING)
+            return live
 
         @contextmanager
-        def guard(at):
-            if readiness is None:
-                yield True
-            else:
-                if clock:
-                    at = max(at, clock())
-                paths = wave_pool_paths(
-                    evidence_dir, service.session["date"], service.session["launch"],
-                )
-                latest = latest_report(
-                    evidence_dir.parents[1], service.session["date"],
-                    artifacts[2]["source"]["commit"], source_only=True,
-                )
-                keys = ("revision", "source", "projection_sha256", "selection_sha256")
-                same_report = all(latest[2][key] == artifacts[2][key] for key in keys)
-                yield wave_readiness(
-                    service.session["date"], latest, at, paths,
-                ) == readiness and same_report
+        def guard(at, proposed):
+            yield live_wave(at, proposed) == readiness
+
+        def expansion_needed(current):
+            return _wave_openings_unlocked(current, artifacts[0], readiness)
 
         info = artifacts[2]
         digest = sha256(
             (info["projection_sha256"] + info["selection_sha256"]).encode()
         ).hexdigest()
-        return public_plan(
-            service.expand_plan(
-                lookup, now=clock() if clock else now, was_delivered=was_delivered,
-                edition=(int(info["revision"][1:]), digest),
-                commit_guard=guard,
-            )
+        plan = service.expand_plan(
+            lookup, now=clock() if clock else now, was_delivered=was_delivered,
+            edition=(int(info["revision"][1:]), digest),
+            commit_guard=guard,
+            expansion_needed=expansion_needed if readiness is not None else None,
         )
+        if plan is None:
+            raise ValueError("matching host planning notice is unavailable")
+        live_wave(now, plan)
+        return public_plan(plan)
     report, facts = lookup(now)
     return public_plan(
         service.plan(
@@ -457,6 +475,7 @@ PUBLIC_ERRORS = {
     "matching host planning notice is unavailable",
     "latest daily report pointer does not match",
     "daily report revision does not match its verification",
+    "daily report revision changed during planning",
     "daily report artifact digest does not match",
     "daily report artifact date does not match",
     "daily selection evidence already exists",
@@ -464,6 +483,7 @@ PUBLIC_ERRORS = {
     "frozen report cutoff is unavailable",
     "daily observation evidence unverified",
     "scheduled exit request is still in progress",
+    WAVE_WAITING,
 }
 
 
@@ -730,7 +750,6 @@ def run_daily_once(args):
             plan, _ = handoff_plan(state / "state.sqlite3", scope, artifacts[2])
             if args.command == "plan":
                 from .paper_approval import (
-                    WAVE_WAITING,
                     _wave_openings_unlocked,
                     wave_allows_line,
                     wave_pool_paths,
@@ -817,7 +836,37 @@ def run_daily_once(args):
         return 0 if recorded else 2
     broker = build_broker(home, settings(home), clock=utc_now)
     authorized = None
+    wave_blocked = False
+    observed_wave_pool = False
     refresh_needed = args.command != "plan"
+
+    def allow_wave(plan, lines):
+        from .paper_approval import wave_allows_line, wave_pool_paths, wave_readiness
+
+        nonlocal observed_wave_pool, wave_blocked
+        paths = wave_pool_paths(state.parent, report_day, scope["launch"])
+        observed_wave_pool |= bool(paths)
+        if not observed_wave_pool:
+            return True
+        allowed = False
+        if paths:
+            try:
+                latest = latest_report(root, report_day, pin, source_only=True)
+                info = latest[2]
+                digest = sha256(
+                    (info["projection_sha256"] + info["selection_sha256"]).encode()
+                ).hexdigest()
+                live = wave_readiness(report_day, latest, utc_now(), paths)
+                allowed = (
+                    plan["report_version"] == info["revision"]
+                    and plan["report_hash"] == digest
+                    and live["wave_ready"]
+                    and all(wave_allows_line(live, latest[0], line) for line in lines)
+                )
+            except (KeyError, OSError, TypeError, ValueError):
+                pass
+        wave_blocked |= not allowed
+        return allowed
 
     def record_reply(service, plan, reply):
         nonlocal authorized
@@ -833,6 +882,7 @@ def run_daily_once(args):
             verify_reply=lambda reply: reply is authorized,
             check_plan=check_plan,
             recheck_late=lambda line, now: late_execution_terms(broker, line, now),
+            allow_wave=allow_wave,
         )
         if args.command == "plan":
             plan = plan_report(
@@ -895,7 +945,7 @@ def run_daily_once(args):
             def record(reply):
                 return record_reply(service, plan, reply)
 
-            return run_action(
+            result = run_action(
                 args,
                 service,
                 plan,
@@ -903,6 +953,7 @@ def run_daily_once(args):
                 record,
                 refresh=lambda: refresh_report(root, report_day, pin, utc_now()),
             )
+            return 2 if wave_blocked else result
     finally:
         try:
             if refresh_needed:

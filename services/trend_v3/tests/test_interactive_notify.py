@@ -324,6 +324,20 @@ class CardHTTP(FeishuHTTP):
         return {"code": 0}
 
 
+@pytest.mark.parametrize(
+    "updates", [{"plan_id": None}, {"unavailable_reason": "blocked"}],
+)
+def test_notifier_skips_ready_wave_without_usable_plan(tmp_path, updates):
+    http = FeishuHTTP()
+    notifier = make_notifier(tmp_path, http)
+    waiting = inspection("actionable") | {
+        "items": [], "wave_ready": True, "ready_classes": ["美股"],
+    } | updates
+    assert notifier.notify_if_needed(waiting, now=NOW) is None
+    assert http.messages == []
+    assert not notifier.store.path.exists()
+
+
 def test_ready_empty_wave_sends_once_and_new_card_retires_prior_buttons(tmp_path):
     http = CardHTTP()
     notifier = make_notifier(tmp_path, http, request_json=http.request)
@@ -334,7 +348,7 @@ def test_ready_empty_wave_sends_once_and_new_card_retires_prior_buttons(tmp_path
 
     revision = first | {
         "revision": "v03",
-        "plan_id": None,
+        "plan_id": "fixture-plan-v03",
         "items": [],
         "wave_ready": True,
         "ready_classes": ["A股", "中国国债期货"],

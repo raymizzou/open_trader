@@ -541,6 +541,8 @@ class FeishuReportNotifier:
     def notify_if_needed(self, inspection, *, now):
         if (
             self.config.external_base_url is None
+            or inspection.get("plan_id") is None
+            or inspection.get("unavailable_reason")
             or inspection.get("wave_ready") is False
             or inspection.get("display_synced") is False
         ):
