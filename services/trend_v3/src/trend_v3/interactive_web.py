@@ -710,6 +710,7 @@ class Supervisor:
         self.stopping = Event()
         self.maintenance_wake = Event()
         self.report_updates = SimpleQueue()
+        self.pending_refreshes = set()
         self.maintenance_errors = set()
 
     def stop(self):
@@ -829,10 +830,15 @@ class Supervisor:
                     return
                 self._sync_card(date, self.service.clock())
             if self.notifier is not None:
-                for date in active_days:
+                for date in [*active_days, previous]:
                     if self.stopping.is_set():
                         return
                     try:
+                        if (
+                            date == previous
+                            and not self.notifier.store.sent_parts(date)
+                        ):
+                            continue
                         now = self.service.clock()
                         inspection = self.service.inspect_report(date, now=now)
                         self.notifier.notify_if_needed(inspection, now=now)
@@ -856,19 +862,19 @@ class Supervisor:
             self.maintenance_wake.wait(min(10, (boundary - at).total_seconds()))
 
     def _flush_dispatch_updates(self):
-        changed_days = set()
         while True:
             try:
-                changed_days.add(self.report_updates.get_nowait())
+                self.pending_refreshes.add(self.report_updates.get_nowait())
             except Empty:
                 break
-        for date in sorted(changed_days):
+        for date in sorted(self.pending_refreshes):
             now = self.service.clock()
             try:
                 self.service.refresh_report(date, now=now)
             except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
                 self._log_once("报单后日报更新", date)
             else:
+                self.pending_refreshes.discard(date)
                 self.maintenance_errors.discard(("报单后日报更新", date))
             self._sync_card(date, now)
 
@@ -877,7 +883,8 @@ def serve(service, *, startup_pin):
     config = service.config
     notifier = (
         FeishuReportNotifier(
-            config, service.signer, inspect_report=service.inspect_report
+            config, service.signer, inspect_report=service.inspect_report,
+            clock=service.clock,
         )
         if config.external_base_url is not None
         and config.feishu_alert_config_path.exists()

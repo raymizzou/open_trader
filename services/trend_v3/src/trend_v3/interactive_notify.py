@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import timedelta
 from hashlib import sha256
 from http.client import HTTPException
-from inspect import signature
+from inspect import Parameter, signature
 from pathlib import Path
 from threading import Lock
 from urllib.parse import quote, urlencode, urlsplit
@@ -404,7 +404,8 @@ class InteractiveNotificationStore:
 
 class FeishuReportNotifier:
     def __init__(
-        self, config, signer, *, post_json=None, request_json=None, inspect_report=None
+        self, config, signer, *, post_json=None, request_json=None, inspect_report=None,
+        clock=None,
     ):
         self.config = config
         self.signer = signer
@@ -412,6 +413,8 @@ class FeishuReportNotifier:
         self.request_json = request_json or request_json_https
         self.card_updates = Lock()
         self.inspect_report = inspect_report
+        owner = getattr(inspect_report, "__self__", None)
+        self.clock = clock or getattr(owner, "clock", None)
         if request_json is None and post_json is not None:
             try:
                 signature(post_json).bind(None, None, None, None, method="PATCH")
@@ -425,6 +428,22 @@ class FeishuReportNotifier:
                 self.request_json = request
             else:
                 self.request_json = post_json
+
+    def _current_now(self, now):
+        return max(now, self.clock()) if self.clock is not None else now
+
+    def _live_inspection(self, date, now):
+        if self.clock is None:
+            try:
+                now_parameter = signature(self.inspect_report).parameters.get("now")
+            except (TypeError, ValueError):
+                now_parameter = None
+            if (
+                now_parameter is not None
+                and now_parameter.default is not Parameter.empty
+            ):
+                return self.inspect_report(date)
+        return self.inspect_report(date, now=now)
 
     def _settings(self):
         config = read_json(self.config.feishu_alert_config_path)
@@ -574,12 +593,15 @@ class FeishuReportNotifier:
         ):
             return None
         date, revision, plan = self._key(inspection)
+        now = self._current_now(now)
         local = now.astimezone(TAIPEI)
         report_day = day(date)
         if report_day == local.date() + timedelta(days=1) and local.hour >= 16:
             stage, target_state = "planning_only", "night_planning_only"
         elif report_day == local.date():
             stage, target_state = "execution", "actionable"
+        elif report_day == local.date() - timedelta(days=1):
+            stage, target_state = "execution", None
         else:
             return None
         key = (date, revision, plan, stage)
@@ -588,8 +610,11 @@ class FeishuReportNotifier:
             inspection = self._sync_confirmed_parts(key, inspection, now)
             if inspection is None or not pending_parts:
                 return None
+        now = self._current_now(now)
         if (
-            inspection.get("wave_ready") is False
+            target_state is None
+            or report_day < now.astimezone(TAIPEI).date()
+            or inspection.get("wave_ready") is False
             or inspection.get("display_synced") is False
         ):
             return None
@@ -666,19 +691,20 @@ class FeishuReportNotifier:
                     self._supersede(key, url, settings=settings, token=token)
                     first_sent = message_id
                 self._sync_initial_part(
-                    key, index, count, keys, digest, message_id, url, now,
+                    key, index, count, keys, digest, message_id, now,
                     settings=settings, token=token,
                 )
         return first_sent
 
     def _sync_confirmed_parts(self, key, inspection, now):
         with self.card_updates:
+            now = self._current_now(now)
             confirmed = self.store.confirmed_parts(key)
             if not confirmed:
                 return inspection
             if self.inspect_report is not None:
                 try:
-                    latest = self.inspect_report(key[0], now=now)
+                    latest = self._live_inspection(key[0], now)
                     if (
                         latest.get("plan_id") is None
                         or latest.get("unavailable_reason")
@@ -722,16 +748,18 @@ class FeishuReportNotifier:
         return inspection
 
     def _sync_initial_part(
-        self, key, index, count, keys, digest, message_id, url, now, *, settings, token
+        self, key, index, count, keys, digest, message_id, now, *, settings, token
     ):
         if self.inspect_report is None:
             return
         date, _, _, stage = key
+        now = self._current_now(now)
         try:
-            latest = self.inspect_report(date, now=now)
+            latest = self._live_inspection(date, now)
             if self._key(latest) == key[:3]:
                 latest_digest = _part_state_digest(latest, keys, stage, index, count)
                 if digest != latest_digest:
+                    url = report_url(self.config, self.signer, date, now=now)
                     updated = _card_for_part(latest, keys, url, stage, index, count)
                     self._patch_message(
                         message_id, updated, settings=settings, token=token
@@ -767,8 +795,9 @@ class FeishuReportNotifier:
     def sync_latest_card(self, inspection, *, message_id=None, now):
         date = inspection["report_date"]
         with self.card_updates:
+            now = self._current_now(now)
             if self.inspect_report is not None:
-                inspection = self.inspect_report(date, now=now)
+                inspection = self._live_inspection(date, now)
             key = self._key(inspection)
             confirmed = [
                 row for row in self.store.sent_parts(date)

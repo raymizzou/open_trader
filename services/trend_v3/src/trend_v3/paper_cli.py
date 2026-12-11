@@ -60,7 +60,7 @@ from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable, FutuPaperBroker
 from .paper_public import WAVE_REASON, WAVE_WAITING
 from .paper_report import prepare_report_evidence, refresh_report
-from .paper_store import day_owner_lock, handoff_plan
+from .paper_store import day_owner_lock, handoff_plan, readonly_store
 
 
 def utc_now():
@@ -344,7 +344,21 @@ def plan_report(
             (info["projection_sha256"] + info["selection_sha256"]).encode()
         ).hexdigest()
         edition = (int(info["revision"][1:]), digest)
-        for _ in range(2):
+
+        def current_saved_plan():
+            with readonly_store(service.database) as store:
+                if store is not None:
+                    store.row_factory = sqlite3.Row
+                    saved, inherited = service._planning_base(store)
+                    if saved is not None and not inherited:
+                        if (saved["revision"], saved["report_hash"]) != edition:
+                            raise ValueError(
+                                "daily report revision changed during planning"
+                            )
+                        return saved
+            raise ValueError("daily report plan changed during planning")
+
+        for attempt in range(2):
             plan = service.expand_plan(
                 lookup, now=clock() if clock else now, was_delivered=was_delivered,
                 edition=edition, commit_guard=guard,
@@ -363,15 +377,22 @@ def plan_report(
                     continue
                 raise ValueError("matching host planning notice is unavailable")
             check_wave_lines(plan, live)
+            saved = current_saved_plan()
+            replaced = saved["id"] != plan["id"]
+            if replaced:
+                plan = saved
+                live = live_wave(now)
+                check_wave_lines(plan, live)
+            if current_saved_plan()["id"] != plan["id"]:
+                raise ValueError("daily report plan changed during planning")
             if (
-                live != readiness and readiness is not None
+                attempt == 0 and live is not None
+                and (replaced or (readiness is not None and live != readiness))
                 and _wave_openings_unlocked(plan, artifacts[0], live)
             ):
                 readiness = live
                 expand_wave = True
                 continue
-            return public_plan(plan)
-        if matches_edition:
             return public_plan(plan)
         raise ValueError(WAVE_WAITING)
     report, facts = lookup(now)
@@ -505,6 +526,7 @@ PUBLIC_ERRORS = {
     "latest daily report pointer does not match",
     "daily report revision does not match its verification",
     "daily report revision changed during planning",
+    "daily report plan changed during planning",
     "daily report artifact digest does not match",
     "daily report artifact date does not match",
     "daily selection evidence already exists",

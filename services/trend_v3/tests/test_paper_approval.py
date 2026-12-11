@@ -3023,3 +3023,112 @@ def test_overnight_miss_does_not_mask_new_edition_with_open_us_session(
     assert looked_up == ["v02", "v03"]
     with readonly_store(service.database) as store:
         assert store.execute("SELECT count(*) FROM plans").fetchone() == (1,)
+
+
+def test_supervisor_retries_failed_post_fill_display_refresh(
+    tmp_path, monkeypatch, capsys,
+):
+    from types import SimpleNamespace
+
+    from trend_v3 import paper_approval
+    from trend_v3.interactive_web import Supervisor
+
+    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    service = case.service
+    initial = service.inspect_report(DAY)
+    stock = next(item for item in initial["items"] if item["code"] == "US.ABC")
+    assert service.decide(**request_for(stock, initial))["item"]["state"] == (
+        "queued_preopen"
+    )
+    path = service.config.data_root / "reports" / f"{DAY}.html"
+    queued_html = path.read_bytes()
+    clock = case.clock
+    recovery = False
+    attempts = []
+    receipts = []
+    refresh = paper_approval.refresh_report
+
+    def write_display(root, date, release, now):
+        attempts.append(date)
+        if not recovery:
+            raise OSError("fixture post-fill display write failed")
+        return refresh(root, date, release, now)
+
+    def sync_card(inspection, *, now):
+        item = next(row for row in inspection["items"] if row["code"] == "US.ABC")
+        receipts.append((item["state"], inspection["display_synced"]))
+
+    monkeypatch.setattr(paper_approval, "refresh_report", write_display)
+    supervisor = Supervisor(
+        service, startup_pin=RELEASE,
+        notifier=SimpleNamespace(sync_latest_card=sync_card),
+    )
+    clock.now = test_paper_entry.OPEN
+    supervisor._dispatch(clock.now)
+    assert [order["code"] for order in case.sdk.writes] == ["US.ABC"]
+    supervisor._flush_dispatch_updates()
+    assert attempts and path.read_bytes() == queued_html
+    assert receipts == [("filled", False)]
+
+    # Do not depend on another inspection or another order to repair the HTML.
+    before = len(attempts)
+    recovery = True
+    supervisor._flush_dispatch_updates()
+    assert attempts[before:] == [DAY]
+    assert path.read_bytes() != queued_html
+    assert receipts[-1] == ("filled", True)
+    assert service.inspect_report(DAY)["display_synced"] is True
+    supervisor._flush_dispatch_updates()
+    assert attempts[before:] == [DAY]
+
+
+def test_cli_checks_current_plan_after_final_wave_read(tmp_path, monkeypatch, capsys):
+    import json
+
+    from trend_v3 import paper_cli
+    from trend_v3.paper_entry import PaperEntry
+
+    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    initial = case.service.inspect_report(DAY)
+    stock = next(item for item in initial["items"] if item["code"] == "US.ABC")
+    assert case.service.decide(**request_for(stock, initial))["item"]["state"] == (
+        "queued_preopen"
+    )
+    case.wave.classes.append("Short crypto")
+    case.clock.now = test_paper_entry.OPEN
+    expand = PaperEntry.expand_plan
+    latest_report = paper_cli.latest_report
+    final_read = False
+    fired = False
+    replacement = None
+
+    def expand_then_read(entry, *args, **kwargs):
+        nonlocal final_read
+        plan = expand(entry, *args, **kwargs)
+        if not fired:
+            assert plan["id"] == initial["plan_id"]
+            final_read = True
+        return plan
+
+    def read_during_concurrent_expansion(*args, **kwargs):
+        nonlocal final_read, fired, replacement
+        artifacts = latest_report(*args, **kwargs)
+        if final_read:
+            final_read = False
+            fired = True
+            assert kwargs["source_only"]
+            [fill] = case.service.dispatch_due_openings(DAY)
+            assert fill["state"] == "filled"
+            replacement = case.service.inspect_report(DAY)
+            assert replacement["plan_id"] != initial["plan_id"]
+            assert {row["code"] for row in replacement["items"]} >= {"CC.ETHUSDT"}
+        return artifacts
+
+    monkeypatch.setattr(PaperEntry, "expand_plan", expand_then_read)
+    monkeypatch.setattr(paper_cli, "latest_report", read_during_concurrent_expansion)
+    assert case.cli("plan", "--handoff", "fixture-handoff") == 0
+    returned = json.loads(capsys.readouterr().out)
+    assert replacement is not None and returned["id"] == replacement["plan_id"]
+    assert {line["code"] for line in returned["lines"]} >= {"CC.ETHUSDT"}
+    assert returned["approve_all"] == "确认全部"
+    assert [order["code"] for order in case.sdk.writes] == ["US.ABC"]

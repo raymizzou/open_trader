@@ -18,7 +18,7 @@ from hashlib import sha256
 from pathlib import Path
 from sqlite3 import Row
 from tempfile import TemporaryDirectory
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -393,6 +393,8 @@ class ApprovalService:
         self.locks = defaultdict(RLock)
         self.refresh_locks = defaultdict(RLock)
         self.synced_plans = {}
+        self.display_cache_lock = Lock()
+        self.display_generations = defaultdict(int)
         self.launch_sessions: dict[tuple[str, str, str], str] = {}
 
     def _broker(self):
@@ -880,8 +882,7 @@ class ApprovalService:
         with self.refresh_locks[date]:
             if self.synced_plans.get(date) != identity:
                 try:
-                    refreshed = self.refresh_report(date, now=now)
-                    persisted = self._current(date)
+                    self.refresh_report(date, now=now)
                 except (
                     AttributeError,
                     IndexError,
@@ -891,15 +892,12 @@ class ApprovalService:
                     ValueError,
                 ):
                     return False
-                if (
-                    refreshed is not None
-                    and refreshed.get("revision") != identity[0]
-                    or persisted is None
-                    or persisted[0]["id"] != identity[1]
-                ):
-                    return False
-                self.synced_plans[date] = identity
-            return True
+            return self.synced_plans.get(date) == identity
+
+    def _invalidate_plan_display(self, report_date):
+        with self.display_cache_lock:
+            self.synced_plans.pop(report_date, None)
+            self.display_generations[report_date] += 1
 
     def _plan_for_inspection(
         self, scope, artifacts, matched, now, readiness, expected_reader,
@@ -1528,6 +1526,7 @@ class ApprovalService:
             ):
                 self.wake_event.set()
             result = self._decision_result(artifacts, plan, item_id, now)
+            self._invalidate_plan_display(report_date)
         self.refresh_report(report_date, now=now)
         return result
 
@@ -1546,14 +1545,35 @@ class ApprovalService:
     def refresh_report(self, report_date, *, now=None):
         now = now if now is not None else self.clock()
         with self.refresh_locks[report_date]:
+            with self.display_cache_lock:
+                self.synced_plans.pop(report_date, None)
+                generation = self.display_generations[report_date]
+            previous = self._current(report_date)
             if self.live_clock:
                 now = max(now, self.live_clock())
-            return refresh_report(
+            refreshed = refresh_report(
                 self.config.data_root,
                 report_date,
                 self._release_for_report(report_date),
                 now,
             )
+            persisted = self._current(report_date)
+            if (
+                persisted is not None and previous is not None
+                and persisted[0]["id"] == previous[0]["id"]
+                and (
+                    refreshed is None
+                    or refreshed.get("revision") == persisted[0]["report_version"]
+                )
+            ):
+                # Dispatch may invalidate the display while the renderer is writing.
+                with self.display_cache_lock:
+                    if self.display_generations[report_date] == generation:
+                        plan = persisted[0]
+                        self.synced_plans[report_date] = (
+                            plan["report_version"], plan["id"],
+                        )
+            return refreshed
 
     def next_opening_wake(self, report_day, *, now=None):
         now = now if now is not None else self.clock()
@@ -1614,7 +1634,10 @@ class ApprovalService:
                         entry.reconcile(
                             plan["id"], now=now, items=pending, pending_only=True
                         )
-        if refresh and dispatch_mutated(outcomes):
+            changed = dispatch_mutated(outcomes)
+            if changed:
+                self._invalidate_plan_display(report_day)
+        if refresh and changed:
             self.refresh_report(report_day, now=now)
         return outcomes
 
@@ -1673,6 +1696,7 @@ class ApprovalService:
                 )
         changed = self._pending_receipts(report_day) != before
         if changed:
+            self._invalidate_plan_display(report_day)
             self.refresh_report(report_day, now=now)
         return changed
 

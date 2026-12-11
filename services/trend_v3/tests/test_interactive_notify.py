@@ -956,3 +956,63 @@ def test_suppressed_multipart_poll_still_patches_confirmed_part(tmp_path, suppre
         ).fetchall() == [
             ("sent", "om_1"), ("unknown", None), ("pending", None), ("pending", None),
         ]
+
+
+@pytest.mark.parametrize("clock_source", ["bound", "optional-now"])
+def test_delayed_feishu_poll_keeps_midnight_expired_buttons_removed(
+    tmp_path, clock_source,
+):
+    from datetime import timedelta
+
+    late = NOW.replace(hour=23, minute=59, second=59)
+    closed_at = late + timedelta(seconds=1)
+    current_time = late
+    ready = inspection("actionable")
+    closed = inspection("blocked")
+
+    class Report:
+        def clock(self):
+            return current_time
+
+        def inspect(self, date, *, now):
+            return ready if now < closed_at else closed
+
+    def inspect_optional(date, *, now=None):
+        at = current_time if now is None else now
+        return ready if at < closed_at else closed
+
+    http = CardHTTP()
+    inspect_report = Report().inspect if clock_source == "bound" else inspect_optional
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request, inspect_report=inspect_report,
+    )
+    assert notifier.notify_if_needed(ready, now=late) == "om_1"
+    assert len(decision_buttons(json.loads(http.messages[0]["content"]))) == 2
+
+    # The older poll is delayed until the current receipt has updated the card.
+    current_time = closed_at
+    assert notifier.sync_latest_card(closed, now=closed_at)
+    assert len(http.patches) == 1 and not decision_buttons(http.patches[-1][1])
+    assert notifier.notify_if_needed(ready, now=late) is None
+    assert len(http.messages) == 1 and len(http.patches) == 1
+    assert not decision_buttons(http.patches[-1][1])
+
+
+def test_next_day_maintenance_patches_execution_card_without_posting(tmp_path):
+    from datetime import timedelta
+
+    late = NOW.replace(hour=23, minute=59, second=59)
+    closed_at = late + timedelta(seconds=1)
+    ready = inspection("actionable")
+    closed = inspection("blocked")
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(ready, now=late) == "om_1"
+    assert notifier.notify_if_needed(closed, now=closed_at) is None
+    assert len(http.messages) == 1
+    [(message_id, updated)] = http.patches
+    assert message_id == "om_1" and not decision_buttons(updated)
+
+    new_plan = ready | {"plan_id": "never-posted", "ready_classes": ["Short crypto"]}
+    assert notifier.notify_if_needed(new_plan, now=closed_at) is None
+    assert len(http.messages) == 1
