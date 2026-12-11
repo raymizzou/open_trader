@@ -816,28 +816,32 @@ def run_daily_once(args):
                     wave_readiness,
                 )
 
+                def evaluate_wave(candidate):
+                    paths = wave_pool_paths(state.parent, report_day, scope["launch"])
+                    if not paths:
+                        return None, False
+                    ready = wave_readiness(report_day, artifacts, utc_now(), paths)
+                    if not ready["wave_ready"] or (
+                        candidate is not None
+                        and any(
+                            not wave_allows_line(ready, artifacts[0], line)
+                            for line in candidate["lines"]
+                        )
+                    ):
+                        raise ValueError(WAVE_WAITING)
+                    return ready, candidate is not None and _wave_openings_unlocked(
+                        candidate, artifacts[0], ready,
+                    )
+
                 for attempt in range(2):
                     plan, _, slot_id = handoff_plan_snapshot(
                         database, scope, artifacts[2],
                     )
-                    paths = wave_pool_paths(state.parent, report_day, scope["launch"])
-                    readiness, expand_wave = None, False
-                    if paths:
-                        readiness = wave_readiness(
-                            report_day, artifacts, utc_now(), paths,
-                        )
-                        if not readiness["wave_ready"] or (
-                            plan is not None
-                            and any(
-                                not wave_allows_line(readiness, artifacts[0], line)
-                                for line in plan["lines"]
-                            )
-                        ):
-                            raise ValueError(WAVE_WAITING)
-                        expand_wave = plan is not None and _wave_openings_unlocked(
-                            plan, artifacts[0], readiness
-                        )
-                    verified = plan is None or expand_wave or check_plan(plan)
+                    readiness, expand_wave = evaluate_wave(plan)
+                    verified = plan is None or check_plan(plan)
+                    latest = latest_report(root, report_day, pin, source_only=True)
+                    _verify_planning_edition(latest, artifacts)
+                    after_readiness, after_expand = evaluate_wave(plan)
                     latest = latest_report(root, report_day, pin, source_only=True)
                     _verify_planning_edition(latest, artifacts)
                     after, _, after_id = handoff_plan_snapshot(
@@ -847,7 +851,13 @@ def run_daily_once(args):
                         if attempt == 0 and (after is not None or after_id is None):
                             continue
                         raise ValueError("daily report plan changed during planning")
-                    if not verified:
+                    if (after_readiness, after_expand) != (readiness, expand_wave):
+                        readiness, expand_wave = after_readiness, after_expand
+                        if expand_wave:
+                            break
+                        if attempt == 0:
+                            continue
+                    if not expand_wave and not verified:
                         raise ValueError("matching host planning notice is unavailable")
                     break
                 if plan is not None and not expand_wave:

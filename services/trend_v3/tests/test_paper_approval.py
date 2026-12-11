@@ -3186,3 +3186,46 @@ def test_cached_cli_handoff_revalidates_plan_after_wave_read(
         captured = capsys.readouterr()
         assert captured.out == ""
         assert "daily report revision changed during planning" in captured.err
+
+
+@pytest.mark.parametrize("wave_change", ["waiting", "unlock"])
+def test_cached_cli_rechecks_wave_after_source_verification(
+    tmp_path, monkeypatch, capsys, wave_change,
+):
+    import json
+
+    from trend_v3 import paper_cli
+
+    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    plan_id = case.plan["id"]
+    assert {line["code"] for line in case.plan["lines"]} == {"US.ABC", "CC.BTCUSDT"}
+    read_latest = paper_cli.latest_report
+    changed = False
+
+    def change_during_source_read(*args, **kwargs):
+        nonlocal changed
+        artifacts = read_latest(*args, **kwargs)
+        if kwargs.get("source_only") and not changed:
+            changed = True
+            if wave_change == "waiting":
+                case.wave.ready = False
+            else:
+                case.wave.classes.append("Short crypto")
+        return artifacts
+
+    monkeypatch.setattr(paper_cli, "latest_report", change_during_source_read)
+    if wave_change == "waiting":
+        with pytest.raises(SystemExit) as stopped:
+            case.cli("plan", "--handoff", "fixture-handoff")
+        assert stopped.value.code == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and "当前波次" in captured.err
+        assert case.service._current(DAY)[0]["id"] == plan_id
+    else:
+        assert case.cli("plan", "--handoff", "fixture-handoff") == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["id"] != plan_id
+        assert {line["code"] for line in result["lines"]} == {
+            "US.ABC", "CC.BTCUSDT", "CC.ETHUSDT",
+        }
+    assert changed and not case.sdk.writes

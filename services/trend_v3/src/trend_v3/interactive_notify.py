@@ -253,6 +253,16 @@ class InteractiveNotificationStore:
                 (now.isoformat(), *key, index),
             ).rowcount == 1
 
+    def defer_unposted(self, key, index):
+        """Release a reservation when this sender has not attempted the POST."""
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE feishu_interactive_cards SET status='pending' "
+                f"WHERE {STAGE_KEY} AND part_index=? AND status='unknown' "
+                "AND feishu_message_id IS NULL AND superseded_by IS NULL",
+                (*key, index),
+            )
+
     def confirm(self, key, index, message_id, now, rendered_state):
         with self.transaction() as db:
             db.execute(
@@ -572,6 +582,16 @@ class FeishuReportNotifier:
         ):
             raise NotificationError("Feishu did not confirm the card update") from None
 
+    def _patch_confirmed_part(
+        self, key, index, message_id, card, digest, *, settings, token,
+    ):
+        try:
+            self._patch_message(message_id, card, settings=settings, token=token)
+        except NotificationError:
+            self.store.record_state(key, index, message_id, None)
+            raise
+        self.store.record_state(key, index, message_id, digest)
+
     @staticmethod
     def _key(inspection):
         date, revision = (inspection[name] for name in ("report_date", "revision"))
@@ -596,9 +616,9 @@ class FeishuReportNotifier:
         now = self._current_now(now)
         local = now.astimezone(TAIPEI)
         report_day = day(date)
-        if report_day == local.date() + timedelta(days=1) and local.hour >= 16:
+        if _posting_window_open(report_day, "planning_only", now):
             stage, target_state = "planning_only", "night_planning_only"
-        elif report_day == local.date():
+        elif _posting_window_open(report_day, "execution", now):
             stage, target_state = "execution", "actionable"
         elif report_day == local.date() - timedelta(days=1):
             stage, target_state = "execution", None
@@ -607,8 +627,9 @@ class FeishuReportNotifier:
         key = (date, revision, plan, stage)
         fresh, pending_parts = self.store.stage(key)
         now = self._current_now(now)
-        if target_state is None or report_day < now.astimezone(TAIPEI).date():
-            self._retire_prior_cards(key, inspection, now)
+        if not _posting_window_open(report_day, stage, now):
+            if report_day < now.astimezone(TAIPEI).date():
+                self._retire_prior_cards(key, inspection, now)
             return None
         if not fresh:
             inspection = self._sync_confirmed_parts(key, inspection, now)
@@ -616,7 +637,7 @@ class FeishuReportNotifier:
                 return None
         now = self._current_now(now)
         if (
-            report_day < now.astimezone(TAIPEI).date()
+            not _posting_window_open(report_day, stage, now)
             or inspection.get("wave_ready") is False
             or inspection.get("display_synced") is False
         ):
@@ -671,27 +692,61 @@ class FeishuReportNotifier:
             self._message_body(key, card, settings, index + 1)
             for index, _, _, card in outgoing
         ]
-        if any(
-            len(body["content"].encode()) > CARD_LIMIT
-            or len(encode(body).encode()) > MESSAGE_LIMIT
-            for body in bodies
-        ):
-            raise NotificationError("Feishu message exceeds the supported size")
+        for body in bodies:
+            _check_message_size(body)
+        now = self._current_now(now)
+        if not _posting_window_open(report_day, stage, now):
+            if report_day < now.astimezone(TAIPEI).date():
+                self._retire_prior_cards(key, inspection, now)
+            return None
         if fresh and not self.store.begin(
             key, rows, url, ready_classes, membership, now
         ):
             return None
 
         first_sent = None
-        for (index, count, keys, card), body in zip(outgoing, bodies, strict=True):
-            if not (fresh and index == 0) and not self.store.reserve(key, index, now):
-                continue
-            digest = _part_state_digest(inspection, keys, stage, index, count)
+        for (index, count, keys, _), body in zip(outgoing, bodies, strict=True):
+            already_reserved = fresh and index == 0
+            part_inspection = inspection
+            part_url = url
+            if not already_reserved:
+                now = self._current_now(now)
+                if not _posting_window_open(report_day, stage, now):
+                    break
+                if self.inspect_report is not None:
+                    part_inspection = self._inspection_for_update(date, inspection, now)
+                    if (
+                        part_inspection is None or self._key(part_inspection) != key[:3]
+                        or part_inspection.get("wave_ready") is False
+                        or part_inspection.get("display_synced") is False
+                    ):
+                        break
+                    now = self._current_now(now)
+                    part_url = report_url(self.config, self.signer, date, now=now)
+                    card = _card_for_part(
+                        part_inspection, keys, part_url, stage, index, count,
+                    )
+                    body = self._message_body(key, card, settings, index + 1)
+                    _check_message_size(body)
+            digest = _part_state_digest(part_inspection, keys, stage, index, count)
+            now = self._current_now(now)
+            if not _posting_window_open(report_day, stage, now):
+                if already_reserved:
+                    self.store.defer_unposted(key, index)
+                break
+            if not already_reserved:
+                if not self.store.reserve(key, index, now):
+                    continue
+                now = self._current_now(now)
+                if not _posting_window_open(report_day, stage, now):
+                    self.store.defer_unposted(key, index)
+                    break
             message_id = self._post_message(body, settings=settings, token=token)
             with self.card_updates:
+                now = self._current_now(now)
                 self.store.confirm(key, index, message_id, now, digest)
                 if first_sent is None:
-                    self._supersede(key, url, settings=settings, token=token)
+                    self._supersede(key, part_url, settings=settings, token=token)
                     first_sent = message_id
                 self._sync_initial_part(
                     key, index, count, keys, digest, message_id, now,
@@ -757,13 +812,15 @@ class FeishuReportNotifier:
             message_id = row["feishu_message_id"]
             card = _card_for_part(inspection, keys, url, key[3], index, count)
             try:
-                self._patch_message(message_id, card, settings=settings, token=token)
+                self._patch_confirmed_part(
+                    key, index, message_id, card, digest,
+                    settings=settings, token=token,
+                )
             except NotificationError:
                 LOGGER.warning(
                     "Feishu maintenance card sync is unavailable (%s)", key[0],
                 )
                 continue
-            self.store.record_state(key, index, message_id, digest)
 
     def _sync_initial_part(
         self, key, index, count, keys, digest, message_id, now, *, settings, token
@@ -779,10 +836,10 @@ class FeishuReportNotifier:
                 if digest != latest_digest:
                     url = report_url(self.config, self.signer, date, now=now)
                     updated = _card_for_part(latest, keys, url, stage, index, count)
-                    self._patch_message(
-                        message_id, updated, settings=settings, token=token
+                    self._patch_confirmed_part(
+                        key, index, message_id, updated, latest_digest,
+                        settings=settings, token=token,
                     )
-                    self.store.record_state(key, index, message_id, latest_digest)
         except (NotificationError, OSError, ValueError, sqlite3.Error):
             LOGGER.warning("Feishu initial card receipt sync is unavailable (%s)", date)
 
@@ -847,15 +904,13 @@ class FeishuReportNotifier:
                 index, count = row["part_index"], row["part_count"]
                 card = _card_for_part(inspection, keys, url, stage, index, count)
                 try:
-                    self._patch_message(
-                        row["feishu_message_id"], card, settings=settings, token=token
+                    self._patch_confirmed_part(
+                        _stage_key(row), index, row["feishu_message_id"], card, digest,
+                        settings=settings, token=token,
                     )
                 except NotificationError:
                     failed = True
                     continue
-                self.store.record_state(
-                    _stage_key(row), index, row["feishu_message_id"], digest,
-                )
             if failed:
                 raise NotificationError("Feishu did not confirm all card updates")
             return True
@@ -863,6 +918,21 @@ class FeishuReportNotifier:
 
 def _stage_key(row):
     return tuple(row[column] for column in STAGE_COLUMNS)
+
+
+def _posting_window_open(report_day, stage, now):
+    local = now.astimezone(TAIPEI)
+    if stage == "planning_only":
+        return report_day == local.date() + timedelta(days=1) and local.hour >= 16
+    return stage == "execution" and report_day == local.date()
+
+
+def _check_message_size(body):
+    if (
+        len(body["content"].encode()) > CARD_LIMIT
+        or len(encode(body).encode()) > MESSAGE_LIMIT
+    ):
+        raise NotificationError("Feishu message exceeds the supported size")
 
 
 def _item_key(item):
