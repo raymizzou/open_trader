@@ -14651,7 +14651,7 @@ def test_wave_expansion_sizes_new_opening_after_carried_commitments(
         assert next_plan["id"] != first["id"]
         assert first["id"] in next_plan["carried_attempt_plans"][approved["item"]]
         return
-    if reservation in {"late", "late_after_missed_open"}:
+    if reservation in {"late", "late_after_missed_open", "retry"}:
         assert second["id"] == first["id"]
         return
     assert second["id"] != first["id"]
@@ -14675,9 +14675,169 @@ def test_wave_expansion_sizes_new_opening_after_carried_commitments(
         assert [order[0] for order in broker.orders] == ["US.AAA"]
 
 
+def dispatch_wave_fixture(tmp_path):
+    service = make_service(tmp_path)
+    planner = paper_entry.PaperEntry(service.database, service.broker, service.session)
+
+    def plan(*codes, now, expand=False):
+        data, facts = report(*codes)
+        facts.update(
+            report_revision=2, report_version="v02", daily_evidence_hash="a" * 64,
+        )
+        return planner.plan(data, facts, now=now, expand_wave=expand)
+
+    return service, plan
+
+
+def reject_and_reconcile_for_retry(service, plan):
+    service.broker.reply = service.broker.reconciled = {
+        "state": "rejected", "id": "rejected-opening", "filled": 0,
+    }
+    assert service.approve(plan["id"], approval(plan), now=PREOPEN)
+    [rejected] = service.submit(plan["id"], now=OPEN)
+    assert rejected["state"] == "rejected"
+    service.reconcile(plan["id"], now=OPEN + timedelta(seconds=1))
+    return rejected
+
+
+@pytest.mark.parametrize("mode", ["opening", "late", "retry", "expired", "session-cap"])
+def test_wave_expansion_during_committed_order_reservation(tmp_path, monkeypatch, mode):
+    service, plan = dispatch_wave_fixture(tmp_path)
+    first = plan("AAA", now=PREOPEN)
+    [line] = first["lines"]
+    expired = mode in {"expired", "session-cap"}
+    service.broker.accounts["paper-us"]["available"] = "2000" if expired else "4000"
+    service.recheck_late = lambda terms, at: (terms, None)
+    now = OPEN
+    approved_at = PREOPEN
+    options = {}
+    if mode == "session-cap":
+        service.session["expires_at"] = (OPEN + timedelta(seconds=10)).isoformat()
+    if mode == "retry":
+        rejected = reject_and_reconcile_for_retry(service, first)
+        approved_at = now = OPEN + timedelta(seconds=2)
+        reply = retry_reply(first, rejected, now, line["quantity"])
+        options["retry"] = True
+    else:
+        if mode == "late":
+            approved_at = now = OPEN + timedelta(seconds=3)
+        reply = approval(first, approved_at, late_timing_disclosed=True)
+        if mode == "late":
+            options["late_reply"] = reply
+    assert service.approve(first["id"], reply, now=now)
+    service.clock = lambda: now
+    service.broker.reply = {
+        "state": "filled", "id": "reserved-dispatch", "filled": 100,
+        "filled_notional": "2000",
+    }
+    orders_before = list(service.broker.orders)
+    send = service.send
+    expanded = None
+    token = None
+
+    class DispatcherStopped(Exception):
+        pass
+
+    def reserved_rows(order_token):
+        with paper_entry.transaction(service.database) as store:
+            attempt = store.execute(
+                "SELECT * FROM attempts WHERE token=?", (order_token,)
+            ).fetchone()
+            stamp = store.execute(
+                "SELECT mode, submitted_at FROM attempt_dispatches WHERE token=?",
+                (order_token,),
+            ).fetchone()
+        return dict(attempt), tuple(stamp)
+
+    def pause(plan_id, terms, order_token, quantity, deadline, **kwargs):
+        nonlocal now, expanded, token
+        token = order_token
+        before = reserved_rows(token)
+        attempt, stamp = before
+        assert (attempt["state"], attempt["reason"]) == (
+            "unknown", "awaiting_broker_receipt",
+        )
+        assert stamp == ("opening" if expired else mode, None)
+        if mode == "session-cap":
+            assert deadline == OPEN + timedelta(seconds=10)
+        now = deadline if expired else deadline - timedelta(seconds=1)
+        expanded = plan("AAA", "BBB", now=now, expand=True)
+        assert reserved_rows(token) == before
+        if expired:
+            raise DispatcherStopped
+        return send(plan_id, terms, token, quantity, deadline, **kwargs)
+
+    monkeypatch.setattr(service, "send", pause)
+    if expired:
+        with pytest.raises(DispatcherStopped):
+            service.submit(first["id"], now=now, **options)
+        assert expanded["id"] != first["id"]
+        assert {line["code"] for line in expanded["lines"]} == {"US.AAA"}
+        assert any(
+            gap.get("code") == "US.BBB"
+            and gap["reason"] == "account_or_size_unverified"
+            for gap in expanded["skipped"]
+        )
+        assert first["id"] in expanded["carried_attempt_plans"][line["item"]]
+        before = reserved_rows(token)
+        [unknown] = service.submit(expanded["id"], now=now, retry=True)
+        assert unknown["state"] == "unknown" and unknown["attempt"] == token
+        assert reserved_rows(token) == before
+        assert service.broker.orders == orders_before
+        return
+
+    [filled] = service.submit(first["id"], now=now, **options)
+    assert filled["state"] == "filled", filled.get("reason")
+    assert expanded["id"] == first["id"]
+    assert service.broker.orders == [*orders_before, ("US.AAA", "long", 100, token)]
+    replacement = plan("AAA", "BBB", now=now, expand=True)
+    assert replacement["id"] != first["id"]
+    assert first["id"] in replacement["carried_attempt_plans"][line["item"]]
+    [retained] = service.submit(replacement["id"], now=now, item=line["item"])
+    assert retained["state"] == "filled" and retained["attempt"] == token
+    assert len(service.broker.orders) == len(orders_before) + 1
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["dispatch", "expired"])
+def test_wave_expansion_after_recording_retry_before_reservation(tmp_path, expired):
+    service, plan = dispatch_wave_fixture(tmp_path)
+    first = plan("AAA", now=PREOPEN)
+    [line] = first["lines"]
+    rejected = reject_and_reconcile_for_retry(service, first)
+    now = OPEN + timedelta(seconds=2)
+    reply = retry_reply(first, rejected, now, line["quantity"])
+    assert service.record_reply(first["id"], reply, now=now)["recorded"]
+    if expired:
+        now += paper_entry.RETRY_EXPIRY
+        assert plan("AAA", "BBB", now=now, expand=True)["id"] == first["id"]
+    now += timedelta(seconds=1)
+    during = plan("AAA", "BBB", now=now, expand=True)
+    service.broker.reply = {
+        "state": "filled", "id": "proved-retry", "filled": 100,
+        "filled_notional": "2000",
+    }
+    [attempt] = service.submit(first["id"], now=now, retry=True)
+    if expired:
+        assert during["id"] != first["id"]
+        [no_retry] = service.submit(
+            during["id"], now=now, item=line["item"], retry=True,
+        )
+        assert no_retry["attempt"] == rejected["attempt"]
+        assert len(service.broker.orders) == 1
+        return
+    assert attempt["state"] == "filled", attempt.get("reason")
+    assert during["id"] == first["id"]
+    assert service.broker.orders[-1] == ("US.AAA", "long", 100, attempt["attempt"])
+    assert len(service.broker.orders) == 2
+    replacement = plan("AAA", "BBB", now=now, expand=True)
+    assert replacement["id"] != first["id"]
+    assert {line["code"] for line in replacement["lines"]} == {"US.AAA", "US.BBB"}
+    assert first["id"] in replacement["carried_attempt_plans"][line["item"]]
+
+
 @pytest.mark.parametrize("retry_on_predecessor", [False, True])
 def test_wave_expansion_allows_exact_carried_reconciled_opening_retry(
-    tmp_path, retry_on_predecessor
+    tmp_path, monkeypatch, retry_on_predecessor
 ):
     from trend_v3.kelly_paper_source import (
         FrozenReport,
@@ -14717,8 +14877,12 @@ def test_wave_expansion_allows_exact_carried_reconciled_opening_retry(
         assert service.approve(
             first["id"], retry_reply(first, rejected, at, 100), now=at,
         )
-    expanded = plan("AAA", "BBB", now=at, expand=True)
-    expanded = plan("AAA", "BBB", "CCC", now=at, expand=True)
+    with monkeypatch.context() as patch:
+        if retry_on_predecessor:
+            # Recreate a plan carried by a release that expanded during a retry.
+            patch.setattr(service, "authorized_retry", lambda *args: None)
+        expanded = plan("AAA", "BBB", now=at, expand=True)
+        expanded = plan("AAA", "BBB", "CCC", now=at, expand=True)
     assert expanded["id"] != first["id"] and line in expanded["lines"]
     assert len(broker.orders) == 1
     at += timedelta(seconds=1)

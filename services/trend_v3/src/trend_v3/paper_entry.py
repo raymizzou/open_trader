@@ -542,6 +542,14 @@ class PaperEntry:
             if approval is None and item not in decisions and attempt is None:
                 continue
             preserved.append(dict(line))
+            if attempt is not None and (
+                attempt["plan"] == plan_id and self._reserved_dispatch_pending(
+                    store, line, attempt, approval, now,
+                )
+                or self.authorized_retry(store, previous, line, attempt, now, True)
+                is not None
+            ):
+                return None
             if (
                 item in decisions or approval is None
                 or (quantity_decimal(approval["quantity"]) or 0) <= 0
@@ -571,6 +579,57 @@ class PaperEntry:
                 reason = "late_dispatch_deadline"
             decisions[item] = {"state": "skipped", "reason": reason}
         return approvals, decisions, preserved
+
+    def _reserved_dispatch_pending(self, store, line, attempt, approval, now):
+        if (attempt["state"], attempt["reason"]) != (
+            "unknown", "awaiting_broker_receipt",
+        ):
+            return False
+        expires = instant(self.session.get("expires_at"))
+        if expires is not None and now >= expires:
+            return False
+        token = attempt["token"]
+        dispatch = store.execute(
+            "SELECT mode, event_id, submitted_at FROM attempt_dispatches WHERE token=?",
+            (token,),
+        ).fetchone()
+        if dispatch is None:
+            if not has_danger_authorizations(store):
+                return False
+            danger = store.execute(
+                "SELECT body, submitted_at FROM danger_authorizations WHERE token=?",
+                (token,),
+            ).fetchone()
+            if danger is None or danger["submitted_at"] is not None:
+                return False
+            authorized_at = instant(json.loads(danger["body"]).get("authorized_at"))
+            return (
+                authorized_at is not None
+                and late_trade_date(line, now)
+                and now < late_deadline(line, authorized_at)
+            )
+        if dispatch["submitted_at"] is not None:
+            return False
+        closes = instant(line["closes_at"])
+        if dispatch["mode"] == "opening":
+            return now < min(instant(line["opens_at"]) + OPEN_DISPATCH_SLACK, closes)
+        if dispatch["mode"] == "retry":
+            retry = store.execute(
+                "SELECT at FROM retries WHERE event_id=?", (dispatch["event_id"],),
+            ).fetchone()
+            retry_at = instant(retry["at"]) if retry else None
+            return retry_at is not None and now < min(retry_at + RETRY_EXPIRY, closes)
+        reply = store.execute(
+            "SELECT body FROM replies WHERE event_id=?", (dispatch["event_id"],),
+        ).fetchone()
+        reply_at = instant(json.loads(reply["body"]).get("at")) if reply else None
+        if reply_at is None and approval is not None:
+            reply_at = instant(approval["at"])
+        return (
+            reply_at is not None
+            and late_trade_date(line, now)
+            and now < late_deadline(line, reply_at)
+        )
 
     def _carried_opening_reservations(
         self, store, plan, lines, approvals, decisions, now

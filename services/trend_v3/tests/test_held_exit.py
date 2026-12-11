@@ -711,6 +711,65 @@ def test_scheduled_danger_exit_sells_once_without_reply(
         assert db.execute("SELECT COUNT(*) FROM replies").fetchone() == (1,)
 
 
+def test_scheduled_danger_dispatch_defers_same_revision_expansion(
+    tmp_path, monkeypatch, capsys, delivery_host,
+):
+    from trend_v3 import paper_cli, paper_entry
+    from trend_v3.paper_authority import latest_report
+
+    sdk = BridgeOpenD()
+    root, live, _, clock, call = open_stock(
+        tmp_path, monkeypatch, capsys, cn_sdk=sdk,
+    )
+    clock.at += timedelta(seconds=4)
+    use_calendar_response(sdk, monkeypatch)
+    handoff, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, ["危险信号"], delivery_host, monkeypatch,
+        calendar_sdk=sdk, code="SH.699998", market="CN",
+        instrument_id="exact-CN-699998.SH",
+    )
+    assert call("plan", "--handoff", handoff) == 0
+    initial = json.loads(capsys.readouterr().out)
+    artifacts = latest_report(root, DAY, RELEASE)
+    evidence = root / "reports/_evidence"
+    send = paper_entry.PaperEntry.send
+    candidates = paper_entry.candidates
+    expanded = []
+
+    def new_wave(*args):
+        rows, skipped = candidates(*args)
+        return rows, [*skipped, {"code": "SH.000001", "reason": "wave_not_ready"}]
+
+    def pause(entry, plan_id, line, token, quantity, deadline, **options):
+        assert options["mode"] == "danger"
+        with paper_entry.transaction(entry.database) as store:
+            [submitted] = store.execute(
+                "SELECT submitted_at FROM danger_authorizations WHERE token=?",
+                (token,),
+            ).fetchone()
+            assert submitted is None
+        planner = paper_entry.PaperEntry(entry.database, entry.broker, entry.session)
+        with monkeypatch.context() as patch:
+            patch.setattr(paper_entry, "candidates", new_wave)
+            expanded.append(paper_cli.plan_report(
+                planner, artifacts, evidence, clock.at, expand_wave=True,
+            ))
+        outcome = send(entry, plan_id, line, token, quantity, deadline, **options)
+        assert outcome["state"] in {"active", "filled"}, outcome.get("reason")
+        with monkeypatch.context() as patch:
+            patch.setattr(paper_entry, "candidates", new_wave)
+            expanded.append(paper_cli.plan_report(
+                planner, artifacts, evidence, clock.at, expand_wave=True,
+            ))
+        return outcome
+
+    monkeypatch.setattr(paper_entry.PaperEntry, "send", pause)
+    assert call("scheduled-danger", "--handoff", handoff) == 0
+    assert [order["trd_side"] for order in sdk.writes] == ["BUY", "SELL"]
+    during, after = expanded
+    assert during["id"] == initial["id"] and after["id"] != initial["id"]
+
+
 def next_day_held_launch(home, monkeypatch, capsys):
     sdk = BridgeOpenD()
     root, _, _, _, _ = open_stock(home, monkeypatch, capsys, cn_sdk=sdk)
