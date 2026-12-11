@@ -17,6 +17,7 @@ PARENT_DIRECTION_TEMPERATURES = {
     "long": ("温", "热", "沸"),
     "short": ("凉", "寒", "冻"),
 }
+LEADER_DEAD_SIGNAL = "龙头已死"
 EXTREME_TEMPERATURE = {"long": "沸", "short": "冻"}
 
 BOARD_SEATS = (1, 2)
@@ -273,6 +274,37 @@ def text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def parse_row_signals(row):
+    """Distinguish an absent legacy field from verified or invalid labels."""
+    signals = None
+    for key in ("signals", "labels"):
+        if key not in row:
+            continue
+        raw = row[key]
+        if not isinstance(raw, list) or not all(text(item) for item in raw):
+            return False, None
+        normalized = sorted({item.strip() for item in raw})
+        if signals is not None and signals != normalized:
+            return False, None
+        signals = normalized
+    return True, signals
+
+
+def row_has_leader_dead(row):
+    valid, signals = parse_row_signals(row)
+    return bool(valid and signals and LEADER_DEAD_SIGNAL in signals)
+
+
+def parent_temperature_direction_ok(temperature, direction, row):
+    if direction not in PARENT_DIRECTION_TEMPERATURES:
+        return False
+    valid, signals = parse_row_signals(row)
+    return valid and (
+        temperature in PARENT_DIRECTION_TEMPERATURES[direction]
+        or (temperature == "平" and LEADER_DEAD_SIGNAL in (signals or ()))
+    )
+
+
 def identity(value):
     if text(value) or (type(value) is int and value >= 0):
         return str(value).strip()
@@ -387,6 +419,21 @@ def parent_board_has_temperature(report):
     )
 
 
+def parent_board_requires_entry_check(report):
+    if parent_board_has_temperature(report):
+        return True
+    if report.get("selection_mode") != "threshold-v1":
+        return False
+    parent = (report.get("collection") or {}).get("parent_board")
+    if not isinstance(parent, dict):
+        return False
+    groups = parent.get("groups")
+    return isinstance(groups, list) and any(
+        isinstance(group, dict) and ("signals" in group or "labels" in group)
+        for group in groups
+    )
+
+
 def parent_class_entry_gap(report, row):
     """Return the first missing or ineligible parent fact for a threshold entry."""
     if report.get("selection_mode") != "threshold-v1":
@@ -451,11 +498,14 @@ def parent_class_entry_gap(report, row):
     ):
         return "parent_class_strength_ineligible"
 
+    valid_signals, _ = parse_row_signals(parent_row)
+    if not valid_signals:
+        return "parent_class_temperature_unverified"
     if parent_board_has_temperature(report):
         temperature = parent_row.get("temperature")
         if temperature not in TEMPERATURES:
             return "parent_class_temperature_unverified"
-        if temperature not in PARENT_DIRECTION_TEMPERATURES[direction]:
+        if not parent_temperature_direction_ok(temperature, direction, parent_row):
             return "parent_class_temperature_ineligible"
     return None
 
@@ -1140,7 +1190,7 @@ def candidates(report, facts):
     rows, skipped = [], []
     daily = "daily_evidence_hash" in facts
     sections = ("direct",) if daily else ("direct", "searchable", "related")
-    check_parent = parent_board_has_temperature(report)
+    check_parent = parent_board_requires_entry_check(report)
     for direction in SIGNALS:
         groups = report.get(direction, [])
         verified_seats = set()

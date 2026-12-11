@@ -14048,6 +14048,123 @@ def test_historical_temperature_board_gates_openings_before_routes(tmp_path):
     assert {"code": "ABC", "reason": "parent_class_temperature_ineligible"} in skipped
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [{"signals": None}, {"signals": "龙头已死"},
+     {"signals": ["龙头已死"], "labels": ["平转热"]}],
+    ids=["unreadable", "string", "conflict"],
+)
+@pytest.mark.parametrize("stage", ["produce", "candidates"])
+def test_temperatureless_parent_signals_gate_both_paper_paths(tmp_path, invalid, stage):
+    report_data, _ = report("ABC")
+    [group] = report_data["long"]
+    parent = {"name": group["name"], "strength": 85, "row_date": DATA_DAY}
+    report_data.update(selection_mode="threshold-v1", cutoff=f"{DAY}T08:30+08:00")
+    report_data["collection"]["parent_board"] = {
+        "state": "verified", "complete": True, "source": "fixture parent board",
+        "data_date": DATA_DAY, "version": "v1", "row_count": 1, "groups": [parent],
+        "observed_at": f"{DAY}T08:00+08:00",
+    }
+    root, _, _ = daily_files(tmp_path, report_data)
+    evidence = root / "reports/_evidence"
+    edition = evidence / DAY / "v02"
+    selection = json.loads((edition / "selection-evidence.json").read_bytes())
+    info = json.loads((edition / "report-verification.json").read_bytes())
+    sdk = PlanningOpenD()
+    broker = FutuPaperBroker(paper_settings(), sdk=sdk)
+
+    def produce():
+        return paper_facts.produce(
+            report_data, selection, info, evidence, broker, PREOPEN,
+        )
+
+    for signals in ({}, {"signals": []}):
+        parent.update(signals)
+        clean, facts = produce()
+        allowed, _ = paper_evidence.candidates(clean, facts)
+        assert [row["code"] for row in allowed] == ["US.ABC"]
+
+    expected = "parent_class_temperature_unverified"
+    if stage == "produce":
+        parent.update(invalid)
+        sdk.calls.clear()
+        sdk.quote_calls.clear()
+        denied, gaps = produce()
+        assert gaps["gaps"] == {"/long/0/direct/0": expected}
+        assert sdk.calls == sdk.quote_calls == []
+    else:
+        denied, gaps = clean, facts
+        denied["collection"]["parent_board"]["groups"][0].update(invalid)
+    blocked, skipped = paper_evidence.candidates(denied, gaps)
+    assert blocked == []
+    assert {"code": "ABC", "reason": expected} in skipped
+
+
+def test_flat_leader_dead_btc_parent_allows_crypto_perpetual_candidates():
+    from trend_v3.market_calendars import builtin_applicability
+
+    codes = ("SOXL", "ONDO", "NVDA")
+    projection, facts = report(*codes, short=True, product="crypto spot")
+    [group] = projection["short"]
+    group.update(name="BTC", board_strength=0)
+    parent = dict(
+        name="BTC", strength=0, temperature="平", row_date=DATA_DAY,
+        market="加密币", signals=["龙头已死"],
+    )
+    collection = projection["collection"]
+    collection.update(builtin_applicability(DAY))
+    collection["targets"]["BOARD"] = DATA_DAY
+    projection.update(selection_mode="threshold-v1", cutoff=f"{DAY}T08:30+08:00")
+    collection["parent_board"] = dict(
+        state="verified", complete=True, source="fixture/board", version="v1",
+        data_date=DATA_DAY, groups=[parent], row_count=1, temperature_schema=1,
+        observed_at=f"{DAY}T08:00+08:00",
+    )
+    evidence = collection["evidence"]
+    evidence["/short/0/board_strength"].update(identity="BTC", value=0)
+    facts["sessions"]["CRYPTO"] = dict(
+        state="verified", source="fixture/crypto-session", market="CRYPTO",
+        report_date=DAY, session_date=DAY, data_date=DATA_DAY,
+        opens_at=f"{DAY}T00:00+08:00", closes_at=f"{DAY}T23:59+08:00",
+        timezone="Asia/Taipei", session="continuous",
+    )
+    for index, asset in enumerate(group["direct"]):
+        code = asset["code"]
+        asset.update(market="CRYPTO", currency="USDT")
+        for field in ("trend", "signal_events", "strength"):
+            evidence[f"/short/0/direct/{index}/{field}"]["market"] = "CRYPTO"
+        instrument = facts["instruments"][code]
+        for proof in instrument.values():
+            proof["market"] = "CRYPTO"
+        instrument["membership"]["value"]["group"] = "BTC"
+        instrument["route"]["value"].update(
+            code=f"CC.{code}USDT", account="binance-demo", currency="USDT",
+            perpetual_verified=True, contract_type="PERPETUAL", leverage=1,
+            ticker_mapping_verified=True, underlying_id=code,
+            step_size="1", min_qty="1", max_qty="100", min_notional="5",
+            mark_price="20",
+        )
+    candidates, skipped = paper_evidence.candidates(projection, facts)
+    assert skipped == []
+    assert {
+        (row["code"], row["market"], row["product"], row["direction"], row["account"])
+        for row in candidates
+    } == {
+        (f"CC.{code}USDT", "CRYPTO", "crypto", "short", "binance-demo")
+        for code in codes
+    }
+
+    for temperature, signals, reason in (
+        ("平", [], "parent_class_temperature_ineligible"),
+        ("平", "龙头已死", "parent_class_temperature_unverified"),
+        ("凉", [" "], "parent_class_temperature_unverified"),
+    ):
+        parent.update(temperature=temperature, signals=signals)
+        denied, skipped = paper_evidence.candidates(projection, facts)
+        assert denied == []
+        assert skipped == [{"code": code, "reason": reason} for code in codes]
+
+
 def test_cash_and_derivative_calendar_targets_are_independent():
     report_day = paper_evidence.day("2026-12-26")
     basis = "2026-12-25"

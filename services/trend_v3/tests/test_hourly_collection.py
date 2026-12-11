@@ -551,3 +551,65 @@ def test_board_rows_preserves_verified_temperature_and_legacy_shape():
         rows[1]["name"]: rows[1],
         rows[2]["name"]: rows[2],
     }
+
+
+@pytest.mark.parametrize(
+    ("row_signals", "archived", "gap"),
+    [
+        (
+            {"labels": [" 龙头已死 ", "龙头已死"], "signals": ["龙头已死"]},
+            ["龙头已死"],
+            None,
+        ),
+        ({"signals": []}, [], "parent_class_temperature_ineligible"),
+        ({"signals": "龙头已死"}, None, "parent_class_temperature_unverified"),
+    ],
+    ids=["qualified", "flat", "malformed"],
+)
+def test_btc_parent_signals_survive_dated_projection(row_signals, archived, gap):
+    from trend_v3.market_calendars import builtin_applicability
+    from trend_v3.paper_public import PAPER_REASONS
+
+    day, basis, cutoff = "2026-12-11", "2026-12-10", "2026-12-11T10:00+08:00"
+    market, kind = "加密币", "crypto spot"
+    parent = dict(
+        name="BTC", row_date=basis, strength=0, temperature="平", market=market,
+    ) | row_signals
+    api = control()
+    groups = list(api.board_rows([parent]).values())
+    assert groups[0]["signals"] == archived
+
+    assets, evidence = [], {}
+    for index, code in enumerate(("SOXL", "ONDO", "NVDA")):
+        asset = dict(
+            instrument_id=code, code=code, market=market, instrument_type=kind,
+            data_date=basis, trend="寒", signal_events=["凉转寒"], watch_eligible=True,
+        )
+        assets.append(asset)
+        for field in ("trend", "signal_events"):
+            evidence[f"/short/0/direct/{index}/{field}"] = dict(
+                state="verified", identity=code, value=asset[field], market=market,
+                instrument_type=kind, data_date=basis, version="v1",
+                source="frames/row",
+            )
+    report = {
+        "date": day, "board_date": basis, "board_version": "v1", "cutoff": cutoff,
+        "selection_mode": "threshold-v1",
+        "short": [{"name": "BTC", "data_date": basis, "direct": assets}],
+        "collection": builtin_applicability(day) | {
+            "evidence": evidence,
+            "parent_board": {
+                "groups": groups, "source": "frames/board", "state": "verified",
+                "version": "v1", "observed_at": "2026-12-11T09:50+08:00",
+                "temperature_schema": 1,
+            },
+        },
+    }
+    projected, _ = api.dated_projection(report)
+    assert [asset["watch_eligible"] for asset in projected["short"][0]["direct"]] == [
+        gap is None,
+    ] * 3
+    if gap:
+        assert {asset["reason"] for asset in projected["short"][0]["direct"]} == {
+            PAPER_REASONS[gap],
+        }

@@ -24,7 +24,11 @@ from trend_v3.market_calendars import (  # noqa: E402
     target_dates,
     valid_date,
 )
-from trend_v3.paper_evidence import TEMPERATURES, parent_class_entry_gap  # noqa: E402
+from trend_v3.paper_evidence import (  # noqa: E402
+    TEMPERATURES,
+    parent_class_entry_gap,
+    parse_row_signals,
+)
 from trend_v3.paper_public import PAPER_REASONS  # noqa: E402
 
 
@@ -1627,6 +1631,9 @@ def board_rows(values):
                 and strength_value(row.get("strength")) is not None
             ):
                 evidence = {key: row[key] for key in ("name", "strength", "row_date")}
+                valid_signals, signals = parse_row_signals(row)
+                if not valid_signals or signals is not None:
+                    evidence["signals"] = signals
                 if "temperature" in row:
                     temperature = row["temperature"]
                     evidence["temperature"] = (

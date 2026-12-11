@@ -7733,6 +7733,836 @@ def export_subpools(host, cutoff):
     return json.loads(result.stdout)
 
 
+@pytest.mark.parametrize(
+    ("parent_strength", "leaf_strength", "kind", "inverse"),
+    [(20, 20, "industry", False), (80, 80, "industry", False),
+     (20, 80, "etf_group", True)],
+    ids=["short", "long", "inverse"],
+)
+def test_flat_leader_dead_selects_parent_and_subpool(
+    host, parent_strength, leaf_strength, kind, inverse,
+):
+    parent = group(
+        "港股", market="HK", strength=parent_strength, temperature="平",
+        version="v2", data_date=SUBPOOL_DAY, signals=[],
+    )
+    host.tick(f"{SUBPOOL_DAY}T16:00")
+    subpool_board(host, "board", parent | {"version": "v1"}, "16:01", page="09:10")
+    host.tick(f"{SUBPOOL_DAY}T20:00")
+    assert subpool_board(host, "board", parent, "20:01")["candidates"] == []
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    marked = parent | {"signals": ["龙头已死"]}
+    assert subpool_board(host, "board", marked, "21:01")["candidates"] == ["港股"]
+    flat = subpool_row("无信号", leaf_strength, "平", kind=kind, inverse_proxy=inverse)
+    tagged = flat | {
+        "name": "有信号", "signals": ["龙头已死"], "labels": [" 龙头已死 "],
+    }
+    opposite = tagged | {"name": "错误方向", "strength": 100 - leaf_strength}
+    result = subpool_directory(host, marked, "21:02", [flat, tagged, opposite])
+    assert result["pending_subpools"] == ["有信号"]
+
+
+def test_flat_leader_dead_probe_and_partial_board_restart_direction_epoch(host):
+    flat = group(
+        "港股", market="HK", strength=20, temperature="平", version="v2",
+        data_date=SUBPOOL_DAY, signals=[],
+    )
+    active = flat | {"signals": ["龙头已死"]}
+    host.tick(f"{SUBPOOL_DAY}T16:00")
+    subpool_board(host, "board", flat | {"version": "v1"}, "16:01", page="09:10")
+    host.tick(f"{SUBPOOL_DAY}T20:00")
+    assert subpool_board(host, "board", flat, "20:01")["candidates"] == []
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    absent = {key: value for key, value in flat.items() if key != "signals"}
+    for row in (absent, active):
+        probe = subpool_board(host, "probe", row, "21:01")
+        assert (probe["scan_required"], probe["reason"]) == (True, "board_head_changed")
+    assert subpool_board(host, "board", active, "21:02")["candidates"] == ["港股"]
+    assert subpool_directory(host, active, "21:03", [
+        subpool_row("冷门行业", 10, "凉"),
+    ])["pending_subpools"] == ["冷门行业"]
+    hit = member(
+        "0700.HK", market="HK", instrument_type="stock", data_date=SUBPOOL_DAY,
+        temperature="寒", signals=["凉转寒"], detail_source="frames/0700-detail.png",
+    )
+    assert subpool_leaves(host, active, "21:04", "冷门行业", [hit])["complete"]
+    assert export_subpools(host, "21:05")["classes"]["港股"]["complete"]
+
+    host.tick(f"{SUBPOOL_DAY}T22:00")
+    equivalent = absent | {"labels": [" 龙头已死 ", "龙头已死"]}
+    assert subpool_board(host, "probe", equivalent, "22:01")["status"] == "unchanged"
+    probe = subpool_board(host, "probe", flat, "22:02")
+    assert (probe["scan_required"], probe["reason"]) == (True, "board_head_changed")
+    submit_partial_subpool_board(host, flat, "22:03")
+    revoked = export_subpools(host, "22:04")
+    assert revoked["board"]["complete"] is False
+    assert revoked["board_acquisition"]["rows"][0]["signals"] == []
+    assert not revoked["classes"]["港股"]["complete"]
+    assert revoked["classes"]["港股"]["subpool_coverage"]["direct_hits"] == []
+
+    host.tick(f"{SUBPOOL_DAY}T23:00")
+    assert subpool_board(host, "board", active, "23:01")["candidates"] == ["港股"]
+    pending = export_subpools(host, "23:02")["classes"]["港股"]
+    assert pending["pending_rescan"] is True
+    assert pending["subpool_coverage"]["direct_hits"] == []
+
+
+@pytest.mark.parametrize(
+    "row_signals",
+    [{"signals": "龙头已死"}, {"signals": [""]},
+     {"signals": ["龙头已死"], "labels": []}, {"signals": None}],
+    ids=["string", "blank", "conflict", "unreadable"],
+)
+def test_hourly_malformed_parent_signals_fail_closed(host, row_signals):
+    parent = open_subpool_board(host, "港股")
+    invalid = parent | row_signals
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    probe = subpool_board(host, "probe", invalid, "21:01")
+    assert (probe["scan_required"], probe["reason"]) == (True, "board_head_changed")
+    assert subpool_board(host, "board", invalid, "21:02")["candidates"] == []
+    exported = export_subpools(host, "21:03")
+    assert exported["board_acquisition"]["rows"][0]["signals"] is None
+
+    if row_signals == {"signals": None}:
+        return
+    launch = visual_launch(host, SUBPOOL_REPORT_DAY)
+    pool = visual_pool(host, launch, SUBPOOL_REPORT_DAY)
+    archive = json.loads(pool.read_bytes())
+    archive["board_observations"][-1]["rows"][0].update(row_signals)
+    pool.write_text(json.dumps(archive))
+    rejected = host.run_offline(
+        visual_export_command(
+            host, f"{SUBPOOL_DAY}T21:03+08:00", day=SUBPOOL_REPORT_DAY,
+            launched_at=f"{SUBPOOL_DAY}T16:00+08:00",
+        ),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert rejected.returncode != 0
+    assert "invalid visual board scope, rows or completeness" in rejected.stderr
+
+
+def complete_btc_subpool(host, parent, *, hour):
+    directory = subpool_directory(
+        host, parent, f"{hour}:03", [subpool_row("币种", 5, "凉", market="加密币")],
+    )
+    assert directory["pending_subpools"] == ["币种"]
+    hit = member(
+        "ONDO", market="加密币", instrument_type="crypto spot",
+        data_date=SUBPOOL_DAY, temperature="寒",
+        signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+    )
+    assert subpool_leaves(host, parent, f"{hour}:04", "币种", [hit])["complete"]
+
+
+@pytest.mark.parametrize(
+    ("withdrawal", "complete"),
+    [
+        ({"signals": [], "strength": None}, False),
+        ({"signals": ["龙头已死"], "labels": ["平转热"]}, True),
+        ({"signals": [""]}, False),
+    ],
+    ids=["flat-unreadable-strength", "full-conflict", "partial-malformed"],
+)
+def test_disqualifying_board_revokes_btc_epoch_and_preserves_sibling(
+    host, withdrawal, complete,
+):
+    from test_hourly_collection import control
+
+    from trend_v3.market_calendars import builtin_applicability
+    from trend_v3.paper_evidence import parent_class_entry_gap
+
+    btc = group(
+        "BTC", market="加密币", strength=0, temperature="平", version="v2",
+        data_date=SUBPOOL_DAY, signals=["龙头已死"],
+    )
+    hk = group(
+        "港股", market="HK", strength=17, temperature="凉", version="v2",
+        data_date=SUBPOOL_DAY,
+    )
+
+    def submit(action, clock, rows, *, complete=True, page="17:40"):
+        return host.skill(action, board(
+            f"{SUBPOOL_DAY}T{clock}", f"{SUBPOOL_DAY}T{page}+08:00", rows,
+            complete=complete,
+        ) | {"applicability": {"builtin": True}})
+
+    host.tick(f"{SUBPOOL_DAY}T16:00")
+    submit("board", "16:01", [row | {"version": "v1"} for row in (btc, hk)],
+           page="09:10")
+    host.tick(f"{SUBPOOL_DAY}T20:00")
+    assert submit("board", "20:01", [btc, hk])["candidates"] == ["BTC", "港股"]
+    complete_short_subpool(host, hk)
+    complete_btc_subpool(host, btc, hour="20")
+    before = export_subpools(host, "20:05")
+    assert before["classes"]["BTC"]["complete"]
+    assert [row["instrument_id"] for row in before["classes"]["BTC"][
+        "subpool_coverage"
+    ]["direct_hits"]] == ["ONDO"]
+    assert before["classes"]["港股"]["complete"]
+
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    invalid = btc | withdrawal
+    visible = [invalid, hk] if complete else [invalid]
+    result = submit("board", "21:01", visible, complete=complete)
+    assert result["candidates"] == []
+    revoked = export_subpools(host, "21:02")
+    assert revoked["board"]["complete"] is complete
+    exported = {row["name"]: row for row in revoked["board"]["rows"]}
+    assert exported["BTC"]["signals"] == ([] if "strength" in withdrawal else None)
+    assert revoked["classes"]["BTC"]["complete"] is False
+    assert revoked["classes"]["BTC"]["subpool_coverage"]["direct_hits"] == []
+    assert revoked["classes"]["港股"]["complete"] is True
+
+    if complete:
+        cutoff = f"{SUBPOOL_DAY}T21:02+08:00"
+        accepted = control().fresh_board(
+            revoked["board_acquisition"], SUBPOOL_REPORT_DAY,
+            visual_launch(host, SUBPOOL_REPORT_DAY), f"{SUBPOOL_DAY}T16:00+08:00",
+            cutoff,
+        )
+        assert accepted["status"] == "complete"
+        projection = {
+            "selection_mode": "threshold-v1", "date": SUBPOOL_REPORT_DAY,
+            "cutoff": cutoff, "board_version": accepted["board_version"],
+            "collection": builtin_applicability(SUBPOOL_REPORT_DAY) | {
+                "parent_board": {
+                    "state": "verified", "source": "fixture/board",
+                    "version": accepted["board_version"], "groups": accepted["rows"],
+                    "observed_at": accepted["observed_at"], "temperature_schema": 1,
+                },
+            },
+        }
+        assert parent_class_entry_gap(projection, {
+            "group": "BTC", "direction": "short", "market": "加密币",
+            "target_day": SUBPOOL_DAY,
+        }) == "parent_class_temperature_unverified"
+
+    host.tick(f"{SUBPOOL_DAY}T22:00")
+    probe = submit("probe", "22:01", [btc, hk])
+    assert probe["scan_required"] is True
+    reason = "board_head_changed" if complete else "incomplete_baseline"
+    assert probe["reason"] == reason
+    assert submit("board", "22:02", [btc, hk])["candidates"] == ["BTC"]
+    pending = export_subpools(host, "22:02")["classes"]["BTC"]
+    assert pending["complete"] is False
+    assert pending["subpool_coverage"]["direct_hits"] == []
+    complete_btc_subpool(host, btc, hour="22")
+    assert export_subpools(host, "22:05")["classes"]["BTC"]["complete"] is True
+
+
+def test_same_class_version_eligibility_crossing_survives_page_advances(host):
+    flat = group(
+        "BTC", market="加密币", strength=0, temperature="平", version="v2",
+        data_date=SUBPOOL_DAY, signals=[],
+    )
+    marked = flat | {"signals": ["龙头已死"]}
+    host.tick(f"{SUBPOOL_DAY}T16:00")
+    assert subpool_board(
+        host, "board", flat, "16:01", page="09:00",
+    )["candidates"] == []
+    host.tick(f"{SUBPOOL_DAY}T20:00")
+    selected = subpool_board(host, "board", marked, "20:01", page="09:50")
+    assert selected["publishable_classes"] == ["BTC"]
+    assert selected["candidates"] == ["BTC"]
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    assert subpool_board(
+        host, "board", marked, "21:01", page="10:50",
+    )["candidates"] == ["BTC"]
+    complete_btc_subpool(host, marked, hour="21")
+    host.tick(f"{SUBPOOL_DAY}T22:00")
+    assert subpool_board(
+        host, "board", marked, "22:01", page="11:50",
+    )["candidates"] == []
+    assert export_subpools(host, "22:02")["classes"]["BTC"]["complete"] is True
+
+
+@pytest.mark.parametrize(
+    "other_scope",
+    [{"directory_group": "其他币", "breadcrumb": "金融资产 > 其他币"}, {}],
+    ids=["other-directory", "absent-breadcrumb"],
+)
+def test_subpool_provenance_change_rebinds_manifest_and_leaves(host, other_scope):
+    parent = open_subpool_board(host, "BTC", market="加密币", strength=0)
+    original = {"directory_group": "加密币", "breadcrumb": "金融资产 > 加密币"}
+    names = ["币种", "加密股"]
+    rows = [subpool_row(name, 5, "凉", market="加密币") for name in names]
+    hit = member(
+        "ONDO", market="加密币", instrument_type="spot",
+        data_date=SUBPOOL_DAY, temperature="寒",
+        signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+    )
+    assert subpool_directory(
+        host, parent, "20:02", rows, **original,
+    )["pending_subpools"] == names
+    assert subpool_leaves(
+        host, parent, "20:03", "币种", [hit],
+    )["pending_subpools"] == ["加密股"]
+    assert subpool_directory(
+        host, parent, "20:04", rows, **original,
+    )["pending_subpools"] == ["加密股"]
+    conflict = subpool_directory(host, parent, "20:04", rows, **other_scope)
+    assert conflict["status"] == "unverified" and conflict["complete"] is False
+    replacement = subpool_directory(host, parent, "20:05", rows, **other_scope)
+    assert replacement["status"] == "subpools_pending" and not replacement["complete"]
+    assert replacement["pending_subpools"] == names
+
+    before = export_subpools(host, "20:04")["classes"]["BTC"]
+    assert before["subpool_coverage"]["completed_subpools"] == ["币种"]
+    assert before["subpool_coverage"]["breadcrumb"] == original["breadcrumb"]
+    assert len(before["subpool_coverage"]["direct_hits"]) == 1
+    after = export_subpools(host, "20:05")["classes"]["BTC"]
+    assert after["complete"] is False
+    assert after["subpool_coverage"]["direct_hits"] == []
+    assert after["subpool_coverage"].get("breadcrumb") == other_scope.get("breadcrumb")
+
+    assert subpool_leaves(
+        host, parent, "20:06", "币种", [hit],
+    )["pending_subpools"] == ["加密股"]
+    assert subpool_leaves(
+        host, parent, "20:07", "加密股", [hit | {"signals": []}],
+    )["complete"]
+    exported = export_subpools(host, "20:08")
+    final = exported["classes"]["BTC"]
+    assert final["complete"] is True
+    assert [row["instrument_id"] for row in final["subpool_coverage"][
+        "direct_hits"
+    ]] == ["ONDO"]
+    first_leaf, second_leaf, _ = exported["subpool_observations"]
+    for key in original:
+        assert first_leaf[key] == original[key]
+        assert second_leaf.get(key) == final["subpool_coverage"].get(key)
+        assert second_leaf.get(key) == other_scope.get(key)
+
+
+def test_partial_subpool_directory_change_requires_a_fresh_manifest(host):
+    parent = open_subpool_board(host, "BTC", market="加密币", strength=0)
+    scope_a = {"directory_group": "加密币", "breadcrumb": "金融资产 > 加密币"}
+    scope_b = {"directory_group": "其他币", "breadcrumb": "金融资产 > 其他币"}
+    rows = [subpool_row(name, 5, "凉", market="加密币") for name in ("S1", "S2")]
+    hit = member(
+        "ONDO", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
+        temperature="寒", signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+    )
+    assert subpool_directory(
+        host, parent, "20:02", rows, **scope_a,
+    )["pending_subpools"] == ["S1", "S2"]
+    assert subpool_leaves(host, parent, "20:03", "S1", [hit])["pending_subpools"] == [
+        "S2",
+    ]
+    conflict = subpool_directory(
+        host, parent, "20:02", rows[:1], complete=False, **scope_b,
+    )
+    assert conflict["status"] == "unverified" and conflict["complete"] is False
+    same = subpool_directory(
+        host, parent, "20:04", rows[:1], complete=False, **scope_a,
+    )
+    assert same["status"] == "partial" and same["pending_subpools"] == ["S2"]
+    before = export_subpools(host, "20:04")["classes"]["BTC"]["subpool_coverage"]
+    assert before["completed_subpools"] == ["S1"]
+    assert [row["instrument_id"] for row in before["direct_hits"]] == ["ONDO"]
+
+    replacement = subpool_directory(
+        host, parent, "20:05", rows[:1], complete=False, **scope_b,
+    )
+    assert replacement["status"] == "partial" and replacement["complete"] is False
+    assert replacement["pending_subpools"] == []
+    blocked = subpool_leaves(host, parent, "20:06", "S2", [hit])
+    assert blocked["status"] == "unverified" and blocked["complete"] is False
+    after = export_subpools(host, "20:06")["classes"]["BTC"]
+    assert after["complete"] is False
+    assert after["subpool_coverage"]["breadcrumb"] == scope_b["breadcrumb"]
+    assert after["subpool_coverage"]["direct_hits"] == []
+    assert subpool_directory(
+        host, parent, "20:07", rows, **scope_b,
+    )["pending_subpools"] == ["S1", "S2"]
+
+
+@pytest.mark.parametrize(
+    "invalid_scope",
+    [{"directory_group": "其他币", "breadcrumb": "金融资产 > 其他币"},
+     {"directory_group": 3}, {"breadcrumb": " "}],
+    ids=["different-directory", "non-text-group", "blank-breadcrumb"],
+)
+def test_subpool_leaf_explicit_provenance_must_match_manifest(host, invalid_scope):
+    parent = open_subpool_board(host, "BTC", market="加密币", strength=0)
+    location = {"directory_group": "加密币", "breadcrumb": "金融资产 > 加密币"}
+    assert subpool_directory(
+        host, parent, "20:02", [subpool_row("S1", 5, "凉", market="加密币")],
+        **location,
+    )["pending_subpools"] == ["S1"]
+    hit = member(
+        "ONDO", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
+        temperature="寒", signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+    )
+    leaf = {
+        "page": "subpool_components", "subpool": "S1",
+        "subpool_identity": ["加密币", "industry", "S1"],
+    }
+    rejected = host.skill("members", membership(
+        "BTC", f"{SUBPOOL_DAY}T20:03", [hit], **leaf, **invalid_scope,
+    ))
+    assert rejected["status"] == "unverified" and rejected["complete"] is False
+    before = export_subpools(host, "20:03")
+    assert "subpool_observations" not in before
+    accepted = host.skill("members", membership(
+        "BTC", f"{SUBPOOL_DAY}T20:04", [hit], **leaf, **location,
+    ))
+    assert accepted["status"] == "complete" and accepted["complete"] is True
+    [record] = export_subpools(host, "20:05")["subpool_observations"]
+    assert {key: record[key] for key in location} == location
+
+
+def test_offline_partial_subpool_directory_preserves_only_matching_completion(host):
+    parent = open_subpool_board(host, "BTC", market="加密币", strength=0)
+    scope_a = {"directory_group": "加密币", "breadcrumb": "金融资产 > 加密币"}
+    scope_b = {"directory_group": "其他币", "breadcrumb": "金融资产 > 其他币"}
+    assert subpool_directory(
+        host, parent, "20:02", [subpool_row("S1", 5, "凉", market="加密币")],
+        **scope_a,
+    )["pending_subpools"] == ["S1"]
+    hit = member(
+        "ONDO", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
+        temperature="寒", signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+    )
+    assert subpool_leaves(host, parent, "20:03", "S1", [hit])["complete"]
+
+    # Model a later partial read in the replay archive. The live collector
+    # stops accepting members after completion for the current board.
+    launch = visual_launch(host, SUBPOOL_REPORT_DAY)
+    path = visual_pool(host, launch, SUBPOOL_REPORT_DAY)
+    pool = json.loads(path.read_bytes())
+    [manifest] = pool["member_observations"]
+    for clock, location in (("20:04", scope_a), ("20:05", scope_b)):
+        pool["member_observations"].append(manifest | location | {
+            "observed_at": f"{SUBPOOL_DAY}T{clock}:00+08:00", "complete": False,
+            "tail_seen": False, "tail_evidence": None, "member_count": 2,
+            "source": f"frames/partial-directory-{clock}.png",
+        })
+    host.write_private(path, pool)
+    for clock in ("20:03", "20:04"):
+        original = export_subpools(host, clock)["classes"]["BTC"]
+        assert original["complete"] is True
+        assert original["subpool_coverage"]["breadcrumb"] == scope_a["breadcrumb"]
+        assert len(original["subpool_coverage"]["direct_hits"]) == 1
+
+    changed = export_subpools(host, "20:05")["classes"]["BTC"]
+    assert changed["complete"] is False and changed["pending_rescan"] is True
+    assert changed["subpool_coverage"]["breadcrumb"] == scope_b["breadcrumb"]
+    assert changed["subpool_coverage"]["direct_hits"] == []
+
+
+@pytest.mark.parametrize(
+    ("admission", "started"),
+    [("version", True), ("crossing", True), ("crossing", False)],
+    ids=["version-subpool", "crossing-subpool", "crossing-queued"],
+)
+def test_lagging_composite_pending_subpools_survive_same_version_page_advance(
+    host, admission, started,
+):
+    from trend_v3.market_calendars import builtin_applicability
+
+    calendar = builtin_applicability(SUBPOOL_REPORT_DAY)
+    scope = {
+        field: {"HK": calendar[field]["HK"]}
+        for field in ("targets", "target_evidence")
+    }
+    name = "老登资产代表"
+    row = group(
+        name, market=None, strength=80, temperature="平", version="v2",
+        data_date="2026-12-08", indicator=None, signals=["龙头已死"],
+    )
+    baseline = row | ({"version": "v1"} if admission == "version" else {"signals": []})
+    rows = [subpool_row(name, 80, "温") for name in ("S1", "S2")]
+
+    def submit(clock, page, parent):
+        return subpool_board(host, "board", parent, clock, calendar=scope, page=page)
+
+    def leaves(clock, subpool):
+        leaf = member(
+            "0700.HK", market="HK", instrument_type="stock", data_date=SUBPOOL_DAY,
+            temperature="热", signals=["温转热"],
+            detail_source="frames/0700-detail.png",
+        )
+        return subpool_leaves(
+            host, row, clock, subpool, [leaf], identity=["HK", "industry", subpool],
+        )
+
+    host.tick(f"{SUBPOOL_DAY}T16:00")
+    assert submit("16:01", "09:10", baseline)["candidates"] == []
+    host.tick(f"{SUBPOOL_DAY}T20:00")
+    assert submit("20:01", "17:40", row)["candidates"] == [name]
+    if started:
+        assert subpool_directory(
+            host, row, "20:02", rows,
+        )["pending_subpools"] == ["S1", "S2"]
+        assert leaves("20:03", "S1")["pending_subpools"] == ["S2"]
+
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    assert submit("21:01", "20:40", row)["candidates"] == [name]
+    if not started:
+        assert subpool_directory(
+            host, row, "21:02", rows,
+        )["pending_subpools"] == ["S1", "S2"]
+        assert leaves("21:03", "S1")["pending_subpools"] == ["S2"]
+    result = leaves("21:04", "S2")
+    assert result["status"] == "complete" and result["complete"] is True
+    host.tick(f"{SUBPOOL_DAY}T22:00")
+    assert submit("22:01", "21:40", row)["candidates"] == []
+    exported = export_subpools(host, "22:02")["classes"][name]
+    assert exported["complete"] is True
+    assert exported["subpool_coverage"]["completed_subpools"] == ["S1", "S2"]
+
+
+@pytest.mark.parametrize("advance", [False, True], ids=["same-slot", "next-slot"])
+def test_replacement_directory_rejects_replay_and_keeps_version_candidate(
+    host, advance,
+):
+    parent = open_subpool_board(host, "BTC", market="加密币", strength=0)
+    scope_a = {"directory_group": "加密币", "breadcrumb": "金融资产 > 加密币"}
+    scope_b = {"directory_group": "其他币", "breadcrumb": "金融资产 > 其他币"}
+    rows = [
+        subpool_row(name, 10, "凉", market="加密币", kind="crypto_group")
+        for name in ("S1", "S2")
+    ]
+    hit = member(
+        "ONDO", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
+        temperature="寒", signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+    )
+
+    def leaf(clock, name, value):
+        return subpool_leaves(
+            host, parent, clock, name, [value],
+            identity=["加密币", "crypto_group", name],
+        )
+
+    assert subpool_directory(
+        host, parent, "20:02", rows, **scope_a,
+    )["pending_subpools"] == ["S1", "S2"]
+    assert leaf("20:03", "S1", hit)["pending_subpools"] == ["S2"]
+    partial = subpool_directory(
+        host, parent, "20:05", rows[:1], complete=False, **scope_b,
+    )
+    assert partial["status"] == "partial" and partial["pending_subpools"] == []
+
+    if advance:
+        host.tick(f"{SUBPOOL_DAY}T21:00")
+        assert subpool_board(
+            host, "board", parent, "21:01", page="20:40",
+        )["candidates"] == ["BTC"]
+    else:
+        for clock in ("20:02", "20:05"):
+            replay = subpool_directory(host, parent, clock, rows, **scope_a)
+            assert replay == {"status": "unverified", "complete": False}
+
+    hour = "21" if advance else "20"
+    assert leaf(f"{hour}:06", "S2", hit) == {"status": "unverified", "complete": False}
+    assert subpool_directory(
+        host, parent, f"{hour}:07", rows, **scope_b,
+    )["pending_subpools"] == ["S1", "S2"]
+    assert leaf(f"{hour}:08", "S1", hit | {"signals": []})["pending_subpools"] == [
+        "S2",
+    ]
+    assert leaf(f"{hour}:09", "S2", hit | {"instrument_id": "NVDA"})["complete"]
+    before = export_subpools(host, "20:04")["classes"]["BTC"]["subpool_coverage"]
+    assert before["breadcrumb"] == scope_a["breadcrumb"]
+    assert [member["instrument_id"] for member in before["direct_hits"]] == ["ONDO"]
+    after = export_subpools(host, f"{hour}:10")["classes"]["BTC"]
+    assert after["complete"] is True
+    assert after["subpool_coverage"]["breadcrumb"] == scope_b["breadcrumb"]
+    assert [
+        member["instrument_id"] for member in after["subpool_coverage"]["direct_hits"]
+    ] == ["NVDA"]
+    host.tick(f"{SUBPOOL_DAY}T22:00")
+    assert subpool_board(
+        host, "board", parent, "22:01", page="21:40",
+    )["candidates"] == []
+
+
+@pytest.mark.parametrize("surface", ["live", "offline"])
+def test_partial_direct_read_supersedes_directory_without_mixing_members(host, surface):
+    parent = open_subpool_board(host, "BTC", market="加密币", strength=0)
+    directory = {"directory_group": "加密币", "breadcrumb": "金融资产 > 加密币"}
+    rows = [
+        subpool_row(name, 10, "凉", market="加密币", kind="crypto_group")
+        for name in ("S1", "S2")
+    ]
+    btc = member(
+        "BTC", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
+    )
+    assert subpool_directory(
+        host, parent, "20:01:30", [btc | {"instrument_id": "OLD"}], complete=False,
+    )["status"] == "partial"
+    assert subpool_directory(
+        host, parent, "20:02", rows, **directory,
+    )["pending_subpools"] == ["S1", "S2"]
+    leaf = btc | {
+        "instrument_id": "ONDO", "temperature": "寒", "signals": ["凉转寒"],
+        "detail_source": "frames/ondo-detail.png",
+    }
+    assert subpool_leaves(
+        host, parent, "20:03", "S1", [leaf], identity=["加密币", "crypto_group", "S1"],
+    )["pending_subpools"] == ["S2"]
+    direct = subpool_directory(host, parent, "20:04", [btc], complete=False)
+    assert direct["status"] == "partial" and direct["complete"] is False
+    if surface == "live":
+        assert subpool_leaves(
+            host, parent, "20:05", "S2", [leaf],
+            identity=["加密币", "crypto_group", "S2"],
+        ) == {"status": "unverified", "complete": False}
+        assert subpool_directory(
+            host, parent, "20:02", rows, **directory,
+        ) == {"status": "unverified", "complete": False}
+        assert subpool_directory(
+            host, parent, "20:03:30", [btc | {"instrument_id": "OLD"}],
+        ) == {"status": "unverified", "complete": False}
+
+    earlier = export_subpools(host, "20:03")["classes"]["BTC"]
+    assert earlier["subpool_coverage"]["completed_subpools"] == ["S1"]
+    assert [row["instrument_id"] for row in earlier["subpool_coverage"][
+        "direct_hits"
+    ]] == ["ONDO"]
+    after = export_subpools(host, "20:04")["classes"]["BTC"]
+    assert after["complete"] is False
+    assert [(row["instrument_id"], row["instrument_type"]) for row in after[
+        "members"
+    ]] == [("BTC", "spot")]
+    assert subpool_directory(host, parent, "20:06", [btc])["complete"]
+    final = export_subpools(host, "20:07")["classes"]["BTC"]
+    assert final["complete"] is True
+    assert [row["instrument_id"] for row in final["members"]] == ["BTC"]
+
+
+@pytest.mark.parametrize("partial_clock", ["20:03", "20:02"], ids=["later", "tie"])
+def test_partial_directory_supersedes_direct_completion_in_replay(host, partial_clock):
+    parent = open_subpool_board(host, "BTC", market="加密币", strength=0)
+    btc = member(
+        "BTC", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
+    )
+    assert subpool_directory(host, parent, "20:02", [btc])["complete"]
+
+    # A completed live candidate can no longer accept members. Replay can
+    # still encounter a partial or conflicting record in an older archive.
+    launch = visual_launch(host, SUBPOOL_REPORT_DAY)
+    path = visual_pool(host, launch, SUBPOOL_REPORT_DAY)
+    pool = json.loads(path.read_bytes())
+    [direct] = pool["member_observations"]
+    pool["member_observations"].append(direct | {
+        "subpool_directory": True, "direction": "short", "directory_group": "加密币",
+        "breadcrumb": "金融资产 > 加密币", "complete": False,
+        "observed_at": f"{SUBPOOL_DAY}T{partial_clock}:00+08:00",
+        "tail_seen": False, "tail_evidence": None, "member_count": 2,
+        "members": [
+            subpool_row("S1", 10, "凉", market="加密币") | {"instrument_id": "S1"},
+        ],
+    })
+    host.write_private(path, pool)
+    if partial_clock != "20:02":
+        before = export_subpools(host, "20:02")["classes"]["BTC"]
+        assert before["complete"] is True
+        assert [row["instrument_id"] for row in before["members"]] == ["BTC"]
+    after = export_subpools(host, "20:03")["classes"]["BTC"]
+    assert after["complete"] is False and after["pending_rescan"] is True
+    assert after["subpool_coverage"]["directory_group"] == "加密币"
+    assert after["subpool_coverage"]["direct_hits"] == []
+    assert [row["instrument_id"] for row in after["members"]] == ["S1"]
+
+
+def test_partial_subpool_directory_replaces_pending_option_series(host):
+    parent = open_subpool_board(host, "港股", strength=85, temperature="温")
+    series = member(
+        "SERIES", market="HK", instrument_type="option_series", data_date=SUBPOOL_DAY,
+        signals=["温转热"],
+    )
+    assert subpool_directory(
+        host, parent, "20:02", [series],
+    )["pending_series"] == ["SERIES"]
+    rows = [subpool_row("S1", 85, "温")]
+    partial = subpool_directory(host, parent, "20:04", rows, complete=False)
+    assert partial["status"] == "partial" and partial["complete"] is False
+    expiry = "2027年01月"
+    old_leaf = host.skill("members", membership(
+        "港股", f"{SUBPOOL_DAY}T20:05",
+        [member("HK.1", market="HK", instrument_type="option", data_date=SUBPOOL_DAY,
+                expiry_group=expiry)],
+        page="series_components", series="SERIES",
+        series_identity=["HK", "option_series", "SERIES"],
+        expiry_groups=[{"name": expiry, "count": 1}],
+    ))
+    assert old_leaf == {"status": "unverified", "complete": False}
+    assert subpool_directory(
+        host, parent, "20:06", rows,
+    )["pending_subpools"] == ["S1"]
+
+
+@pytest.mark.parametrize("state", ["withdrawn", "restored"])
+def test_parent_direction_cycle_keeps_superseded_direct_page_out_of_replay(host, state):
+    parent = group(
+        "BTC", market="加密币", strength=0, temperature="平", version="v2",
+        data_date=SUBPOOL_DAY, signals=["龙头已死"],
+    )
+    flat = parent | {"signals": []}
+    directory = {"directory_group": "加密币", "breadcrumb": "金融资产 > 加密币"}
+    rows = [subpool_row("S1", 10, "凉", market="加密币")]
+    old = member(
+        "OLD", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
+    )
+    host.tick(f"{SUBPOOL_DAY}T16:00")
+    subpool_board(host, "board", parent | {"version": "v1"}, "16:01", page="09:00")
+    host.tick(f"{SUBPOOL_DAY}T17:00")
+    assert subpool_board(
+        host, "board", parent, "17:01", page="16:40",
+    )["candidates"] == ["BTC"]
+    assert subpool_directory(host, parent, "17:02", [old])["complete"]
+    host.tick(f"{SUBPOOL_DAY}T18:00")
+    assert subpool_board(host, "board", flat, "18:01", page="17:40")["candidates"] == []
+    host.tick(f"{SUBPOOL_DAY}T19:00")
+    assert subpool_board(
+        host, "board", parent, "19:01", page="18:40",
+    )["candidates"] == ["BTC"]
+    first = export_subpools(host, "19:01")["classes"]["BTC"]
+    assert first["complete"] is True
+    assert [row["instrument_id"] for row in first["members"]] == ["OLD"]
+    partial = subpool_directory(
+        host, parent, "19:02", rows, complete=False, **directory,
+    )
+    assert partial["status"] == "partial" and partial["complete"] is False
+    superseded = export_subpools(host, "19:03")["classes"]["BTC"]
+    assert superseded["complete"] is False and superseded["pending_rescan"] is True
+    assert [row["instrument_id"] for row in superseded["members"]] == ["S1"]
+
+    host.tick(f"{SUBPOOL_DAY}T20:00")
+    assert subpool_board(host, "board", flat, "20:01", page="19:40")["candidates"] == []
+    if state == "withdrawn":
+        snapshot = export_subpools(host, "20:02")["classes"]["BTC"]
+        assert snapshot["complete"] is False and snapshot["pending_rescan"] is True
+        assert [row["instrument_id"] for row in snapshot["members"]] == ["S1"]
+        assert snapshot["subpool_coverage"]["direct_hits"] == []
+
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    assert subpool_board(
+        host, "board", parent, "21:01", page="20:40",
+    )["candidates"] == ["BTC"]
+    snapshot = export_subpools(host, "21:02")["classes"]["BTC"]
+    assert snapshot["complete"] is False and snapshot["pending_rescan"] is True
+    assert [row["instrument_id"] for row in snapshot["members"]] == ["S1"]
+    assert snapshot["subpool_coverage"]["direct_hits"] == []
+    assert subpool_directory(
+        host, parent, "21:03", rows, **directory,
+    )["pending_subpools"] == ["S1"]
+    hit = member(
+        "ONDO", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
+        temperature="寒", signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+    )
+    assert subpool_leaves(host, parent, "21:04", "S1", [hit])["complete"]
+    final = export_subpools(host, "21:05")["classes"]["BTC"]
+    assert final["complete"] is True
+    assert [row["instrument_id"] for row in final["subpool_coverage"][
+        "direct_hits"
+    ]] == ["ONDO"]
+
+
+def test_subpool_same_capture_correction_only_before_manifest_invalidation(host):
+    parent = open_subpool_board(host, "BTC", market="加密币", strength=0)
+    scope_a = {"directory_group": "加密币", "breadcrumb": "金融资产 > 加密币"}
+    scope_b = {"directory_group": "其他币", "breadcrumb": "金融资产 > 其他币"}
+    rows = [subpool_row(name, 10, "凉", market="加密币") for name in ("S1", "S2")]
+    partial = subpool_directory(
+        host, parent, "20:02", rows, **scope_a, tail_evidence=None,
+    )
+    assert partial["status"] == "partial" and partial["pending_subpools"] == []
+    corrected = subpool_directory(host, parent, "20:02", rows, **scope_a)
+    assert corrected["status"] == "subpools_pending"
+    assert corrected["pending_subpools"] == ["S1", "S2"]
+
+    replacement = subpool_directory(
+        host, parent, "20:05", rows, **scope_b, tail_evidence=None,
+    )
+    assert replacement["status"] == "partial" and replacement["pending_subpools"] == []
+    denied = {"status": "unverified", "complete": False}
+    assert subpool_directory(host, parent, "20:02", rows, **scope_a) == denied
+    assert subpool_directory(host, parent, "20:05", rows, **scope_a) == denied
+    assert subpool_directory(host, parent, "20:05", rows, **scope_b) == denied
+    fresh = subpool_directory(host, parent, "20:06", rows, **scope_b)
+    assert fresh["status"] == "subpools_pending"
+    assert fresh["pending_subpools"] == ["S1", "S2"]
+
+
+def test_btc_breadcrumb_directory_exports_direct_crypto_hits(host):
+    basis, day = "2026-12-10", "2026-12-11"
+    parent = group(
+        "BTC", market="加密币", strength=0, temperature="平", version="v2",
+        data_date=basis, signals=["龙头已死"],
+    )
+    applicability = {"applicability": {"builtin": True}}
+    host.tick(f"{basis}T16:00")
+    host.skill("board", board(
+        f"{basis}T16:01", f"{basis}T09:10+08:00", [parent | {"version": "v1"}],
+    ) | applicability)
+    host.tick(f"{day}T09:00")
+    selected = host.skill("board", board(
+        f"{day}T09:50", f"{day}T09:50+08:00", [parent],
+    ) | applicability)
+    assert selected["candidates"] == selected["publishable_classes"] == ["BTC"]
+    location = {"directory_group": "加密币", "breadcrumb": "金融资产 > 加密币"}
+    rows = [
+        subpool_row("代币化美股", 19, "凉", market="加密币", section_group="分类"),
+        subpool_row(
+            "实用代币", 20, "平", market="加密币", kind="crypto_group",
+            signals=["龙头已死"], section_group="分类",
+        ),
+        subpool_row("平温", 0, "平", market="加密币", section_group="分类"),
+        subpool_row("超门槛", 21, "寒", market="加密币", section_group="分类"),
+    ]
+    directory = dict(
+        subpool_directory=True, section_groups=[{"name": "分类", "count": 4}],
+    ) | location
+    invalid = host.skill("members", membership(
+        "BTC", f"{day}T09:51", rows, **(directory | {"directory_group": 1}),
+    ))
+    assert invalid["status"] == "unverified" and invalid["complete"] is False
+    result = host.skill("members", membership("BTC", f"{day}T09:52", rows, **directory))
+    assert result["pending_subpools"] == ["代币化美股", "实用代币"]
+    for clock, directory_row, codes in zip(
+        ["09:53", "09:54"], rows[:2], [("SOXL", "NVDA"), ("ONDO",)], strict=True,
+    ):
+        leaves = [
+            member(
+                code, market="加密币", instrument_type="crypto spot",
+                data_date=basis, temperature="冻" if code == "ONDO" else "寒",
+                signals=["凉转寒"], detail_source=f"frames/{code}-detail.png",
+            )
+            for code in codes
+        ]
+        name, kind = directory_row["name"], directory_row["instrument_type"]
+        result = host.skill("members", membership(
+            "BTC", f"{day}T{clock}", leaves,
+            page="subpool_components", subpool=name,
+            subpool_identity=["加密币", kind, name],
+        ))
+    assert result["complete"] is True
+    result = host.run_offline(
+        visual_export_command(
+            host, f"{day}T09:55+08:00", day=day, launched_at=f"{basis}T16:00+08:00",
+        ),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    exported = json.loads(result.stdout)
+    assert exported["board_acquisition"]["rows"][0]["signals"] == ["龙头已死"]
+    pool = visual_pool(host, visual_launch(host, day), day)
+    [observed] = json.loads(pool.read_bytes())["member_observations"]
+    scan = exported["classes"]["BTC"]
+    assert scan["complete"] is True
+    coverage = scan["subpool_coverage"]
+    for key, value in location.items():
+        assert observed[key] == coverage[key] == value
+    assert coverage["inverse_proxy_hits"] == []
+    assert {
+        (hit["instrument_id"], hit["market"], hit["proxy_mode"])
+        for hit in coverage["direct_hits"]
+    } == {(code, "加密币", "direct") for code in ("SOXL", "ONDO", "NVDA")}
+
+
 def test_hourly_subpool_hk_multi_group_zero_hit_completion(host):
     parent = open_subpool_board(host, "港股")
     sections = {

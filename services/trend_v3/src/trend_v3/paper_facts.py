@@ -29,7 +29,7 @@ from .paper_evidence import (
     native_signal,
     observation_signal,
     paper_report_projection,
-    parent_board_has_temperature,
+    parent_board_requires_entry_check,
     parent_class_entry_gap,
     product_for,
     quantity_decimal,
@@ -1017,7 +1017,7 @@ def produce(report, selection, info, evidence_root, broker, now, *, allow_late=F
     ):
         facts["report_gap"] = "board_unverified"
         return report, facts
-    check_parent = parent_board_has_temperature(report)
+    check_parent = parent_board_requires_entry_check(report)
     raw = RawEvidence(evidence_root, selection)
     for direction in SIGNALS:
         groups = report.get(direction, [])
