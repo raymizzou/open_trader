@@ -33,7 +33,12 @@ from trend_v3.paper_binance import BinanceDemoBroker, binance_route
 from trend_v3.paper_broker import CompositePaperBroker, futu_route
 from trend_v3.paper_cli import public_plan
 from trend_v3.paper_entry import PaperEntry
-from trend_v3.paper_facts import late_execution_terms, produce, retained_bridge
+from trend_v3.paper_facts import (
+    late_execution_terms,
+    produce,
+    retained_bridge,
+    verify_member_page_strength,
+)
 from trend_v3.paper_futu import BrokerUnavailable, FutuPaperBroker
 from trend_v3.paper_store import transaction
 
@@ -305,6 +310,81 @@ def test_retained_crypto_bridge_checks_visual_member_signals(tmp_path):
     source["sha256"] = sha256(path.read_bytes()).hexdigest()
     with pytest.raises(ValueError, match="daily observation evidence unverified"):
         retained_bridge(report, selection, info, evidence, for_paper=True)
+
+
+@pytest.mark.parametrize("frame_location", ["detail_source", "source", "scan", None])
+def test_retained_bridge_rechecks_frame_shared_by_strength_and_hourly_signal(
+    tmp_path, frame_location,
+):
+    group, code = "老登资产代表", "600887.SH"
+    root, _, _, revision, selection = frozen_bridge(
+        tmp_path, [(code, "CN", "qualified")], group_name=group, cutoff_at=NOW,
+    )
+    report = json.loads((revision / "reader-projection.json").read_bytes())
+    [row] = selection["daily_bridge"]["observations"]
+    evidence = root / "reports/_evidence"
+    frame = retain_visual_test_frame(root, "shared.png")
+    frame_ref = "frames/shared.png#class-row"
+    strength = {
+        "state": "verified", "class_page_source": frame_ref,
+        "class_page_strength": 87, "class_page_version": "component-v1",
+    }
+    component = strength | {
+        "report_date": DAY, "group": group, "direction": "long", "code": code,
+        "identity": row["identity"], "market": "CN", "instrument_type": "stock",
+        "data_date": DATA_DAY, "board_version": report["board_version"],
+    }
+    component_file = private_input(
+        revision, "component-observations.json", {"records": [component]},
+    )
+    component_path = f"{DAY}/{revision.name}/{component_file.name}"
+    row["class_page_evidence"] = strength | {
+        "evidence_source": f"{component_path}#records[0]",
+    }
+
+    member = {
+        "instrument_id": row["identity"], "code": code, "market": "CN",
+        "instrument_type": "stock", "data_date": DATA_DAY,
+        "signals": ["温转热"], "removed": False,
+    }
+    scan = {
+        "group": group, "version": ["class", "v1"], "row_date": DATA_DAY,
+        "complete": True, "observed_at": NOW.isoformat(),
+        "page_timestamp": NOW.isoformat(), "members": [member],
+    }
+    if frame_location == "scan":
+        scan["source"] = frame_ref
+    elif frame_location is not None:
+        member[frame_location] = frame_ref
+    visual = {
+        "member_observations": [scan],
+        "classes": {group: scan | {"status": "complete"}},
+    }
+    signal_file = private_input(revision, "visual-session.json", visual)
+    signal_path = f"{DAY}/{revision.name}/{signal_file.name}"
+    row["facts"] = {"labels": {
+        "value": ["温转热"],
+        "source": f"{signal_path}#$.member_observations[0].members[0]#signals",
+    }}
+    row["sources"] = [frame, {
+        "path": component_path,
+        "sha256": sha256(component_file.read_bytes()).hexdigest(),
+    }, {
+        "path": signal_path,
+        "sha256": sha256(signal_file.read_bytes()).hexdigest(),
+    }]
+    save_bridge_fixture(revision, report, selection)
+    info = json.loads((revision / "report-verification.json").read_bytes())
+    assert verify_member_page_strength(report, selection, row, evidence)
+    assert retained_bridge(report, selection, info, evidence, for_paper=True) == [row]
+
+    (evidence / frame["path"]).write_bytes(b"tampered frame")
+    if frame_location is None:
+        rows = retained_bridge(report, selection, info, evidence, for_paper=True)
+        assert rows == [row]
+    else:
+        with pytest.raises(ValueError, match="daily observation evidence unverified"):
+            retained_bridge(report, selection, info, evidence, for_paper=True)
 
 
 @pytest.mark.parametrize("gap", [

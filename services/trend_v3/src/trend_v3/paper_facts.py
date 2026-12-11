@@ -1271,18 +1271,30 @@ def certified_signal_frames(row, row_sources, originals, documents):
             continue
         file, _, locator = source.partition("#")
         location = locator.split("#", 1)[0].removeprefix("$.")
-        if not location.startswith("certified_intersections["):
+        hourly_match = hourly_member_location(location)
+        if hourly_match is None and not location.startswith("certified_intersections["):
             continue
         path = Path(file)
         if path not in row_sources:
             raise ValueError("own observation source is unavailable")
         if path not in documents:
             documents[path] = strict_json(originals[path])
-        record = location_value(documents[path], "$." + location)
-        frames.update(
-            Path(row["report_date"]) / record[key].split("#", 1)[0]
-            for key in CERTIFIED_FRAME_FIELDS
-        )
+        document = documents[path]
+        record = location_value(document, "$." + location)
+        if hourly_match is None:
+            frames.update(
+                Path(row["report_date"]) / record[key].split("#", 1)[0]
+                for key in CERTIFIED_FRAME_FIELDS
+            )
+        else:
+            bucket, scan_index = hourly_match.groups()
+            scan = location_value(document, f"$.{bucket}[{scan_index}]")
+            report_date = Path(row.get("report_date", path.parts[0]))
+            for ref in hourly_member_frame_refs(record, scan):
+                if isinstance(ref, str):
+                    frame = Path(ref.split("#", 1)[0])
+                    if frame.parts[:1] == ("frames",):
+                        frames.add(report_date / frame)
     return frames
 
 
@@ -1387,12 +1399,16 @@ def hourly_member_location(location):
     return HOURLY_MEMBER_LOCATION.fullmatch(location)
 
 
-def verify_hourly_member_frames(row, record, scan, path, row_sources):
+def hourly_member_frame_refs(record, scan):
     refs = [record[key] for key in ("source", "detail_source")
             if record.get(key) is not None]
     if not refs and scan.get("source") is not None:
         refs.append(scan["source"])
-    for ref in refs:
+    return refs
+
+
+def verify_hourly_member_frames(row, record, scan, path, row_sources):
+    for ref in hourly_member_frame_refs(record, scan):
         if not isinstance(ref, str):
             raise ValueError("own observation frame is unverified")
         frame = Path(ref.split("#", 1)[0])
