@@ -14048,6 +14048,58 @@ def test_historical_temperature_board_gates_openings_before_routes(tmp_path):
     assert {"code": "ABC", "reason": "parent_class_temperature_ineligible"} in skipped
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [{"signals": None}, {"signals": "龙头已死"},
+     {"signals": ["龙头已死"], "labels": ["平转热"]}],
+    ids=["unreadable", "string", "conflict"],
+)
+@pytest.mark.parametrize("stage", ["produce", "candidates"])
+def test_temperatureless_parent_signals_gate_both_paper_paths(tmp_path, invalid, stage):
+    report_data, _ = report("ABC")
+    [group] = report_data["long"]
+    parent = {"name": group["name"], "strength": 85, "row_date": DATA_DAY}
+    report_data.update(selection_mode="threshold-v1", cutoff=f"{DAY}T08:30+08:00")
+    report_data["collection"]["parent_board"] = {
+        "state": "verified", "complete": True, "source": "fixture parent board",
+        "data_date": DATA_DAY, "version": "v1", "row_count": 1, "groups": [parent],
+        "observed_at": f"{DAY}T08:00+08:00",
+    }
+    root, _, _ = daily_files(tmp_path, report_data)
+    evidence = root / "reports/_evidence"
+    edition = evidence / DAY / "v02"
+    selection = json.loads((edition / "selection-evidence.json").read_bytes())
+    info = json.loads((edition / "report-verification.json").read_bytes())
+    sdk = PlanningOpenD()
+    broker = FutuPaperBroker(paper_settings(), sdk=sdk)
+
+    def produce():
+        return paper_facts.produce(
+            report_data, selection, info, evidence, broker, PREOPEN,
+        )
+
+    for signals in ({}, {"signals": []}):
+        parent.update(signals)
+        clean, facts = produce()
+        allowed, _ = paper_evidence.candidates(clean, facts)
+        assert [row["code"] for row in allowed] == ["US.ABC"]
+
+    expected = "parent_class_temperature_unverified"
+    if stage == "produce":
+        parent.update(invalid)
+        sdk.calls.clear()
+        sdk.quote_calls.clear()
+        denied, gaps = produce()
+        assert gaps["gaps"] == {"/long/0/direct/0": expected}
+        assert sdk.calls == sdk.quote_calls == []
+    else:
+        denied, gaps = clean, facts
+        denied["collection"]["parent_board"]["groups"][0].update(invalid)
+    blocked, skipped = paper_evidence.candidates(denied, gaps)
+    assert blocked == []
+    assert {"code": "ABC", "reason": expected} in skipped
+
+
 def test_flat_leader_dead_btc_parent_allows_crypto_perpetual_candidates():
     from trend_v3.market_calendars import builtin_applicability
 

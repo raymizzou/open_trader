@@ -419,6 +419,21 @@ def parent_board_has_temperature(report):
     )
 
 
+def parent_board_requires_entry_check(report):
+    if parent_board_has_temperature(report):
+        return True
+    if report.get("selection_mode") != "threshold-v1":
+        return False
+    parent = (report.get("collection") or {}).get("parent_board")
+    if not isinstance(parent, dict):
+        return False
+    groups = parent.get("groups")
+    return isinstance(groups, list) and any(
+        isinstance(group, dict) and ("signals" in group or "labels" in group)
+        for group in groups
+    )
+
+
 def parent_class_entry_gap(report, row):
     """Return the first missing or ineligible parent fact for a threshold entry."""
     if report.get("selection_mode") != "threshold-v1":
@@ -1175,7 +1190,7 @@ def candidates(report, facts):
     rows, skipped = [], []
     daily = "daily_evidence_hash" in facts
     sections = ("direct",) if daily else ("direct", "searchable", "related")
-    check_parent = parent_board_has_temperature(report)
+    check_parent = parent_board_requires_entry_check(report)
     for direction in SIGNALS:
         groups = report.get(direction, [])
         verified_seats = set()

@@ -476,6 +476,15 @@ def verified_parent_direction(row):
     return None
 
 
+def row_disqualified_without_strength(row):
+    if not parse_row_signals(row)[0]:
+        return True
+    return "temperature" in row and not any(
+        parent_temperature_direction_ok(row["temperature"], direction, row)
+        for direction in ("long", "short")
+    )
+
+
 def latest_close_floor(
     pairs, group, report_day, observed, proofs, prior_proofs=None, *, proof_times=None,
 ):
@@ -737,9 +746,12 @@ def confirmed_ineligible_candidate(
         )
         or (
             row.get("indicator") != "flashing_yellow"
-            and update not in ("stale", "updating") and strength is not None
-            and not parent_temperature_eligible(
-                strength, row, require_temperature=require_temperature,
+            and update not in ("stale", "updating")
+            and (
+                (row_date is not None and row_disqualified_without_strength(row))
+                or (strength is not None and not parent_temperature_eligible(
+                    strength, row, require_temperature=require_temperature,
+                ))
             )
         )
         or (
@@ -869,6 +881,11 @@ def prune_page_map(entries, updated):
     }
 
 
+def canonical_board_signals(row):
+    valid, signals = parse_row_signals(row)
+    return {"signals": signals} if not valid or signals is not None else {}
+
+
 def class_roster_facts(rows):
     return {
         row["name"]: {
@@ -878,18 +895,22 @@ def class_roster_facts(rows):
         } | (
             {"temperature": board_temperature(row["temperature"])}
             if "temperature" in row else {}
-        ) | select_fields(row, ("signals", "labels"))
+        ) | canonical_board_signals(row)
         for row in rows
     }
 
 
 def class_changed_on_page(
-    current, previous, *, strength_crossing=True, require_temperature=False,
+    current, previous, *, same_page, strength_crossing=True,
+    require_temperature=False,
 ):
     temperature_changed = current.get("temperature") != previous.get("temperature")
     leader_dead_added = (
         current.get("temperature") == "平"
         and row_has_leader_dead(current) and not row_has_leader_dead(previous)
+    )
+    signals_recovered = (
+        not parse_row_signals(previous)[0] and parse_row_signals(current)[0]
     )
     current_direction = verified_parent_direction(current)
     previous_direction = verified_parent_direction(previous)
@@ -898,7 +919,8 @@ def class_changed_on_page(
         and current_direction != previous_direction
     )
     crossed = (
-        (strength_crossing or temperature_changed or leader_dead_added)
+        (strength_crossing or temperature_changed or leader_dead_added
+         or signals_recovered)
         and parent_temperature_eligible(
             current["strength"], current, require_temperature=require_temperature,
         )
@@ -909,6 +931,13 @@ def class_changed_on_page(
             or reversed_direction
         )
     )
+    if not same_page:
+        # Across pages, only an eligibility crossing adds evidence for the
+        # same explicit version. Existing version and calendar gates still apply.
+        return (
+            crossed and board_text(current["version"])
+            and current["version"] == previous["version"]
+        )
     return (
         (
             board_text(current["version"])
@@ -991,8 +1020,10 @@ def board_observation(state, args, board, observed):
             not board_text(row.get("source"))
             or row.get("indicator") == "flashing_yellow"
             or row_date is None
-            or strength_value(row.get("strength")) is None
-            or not parse_row_signals(row)[0]
+            or (
+                strength_value(row.get("strength")) is None
+                and not row_disqualified_without_strength(row)
+            )
         ):
             continue
         name = row["name"]
@@ -1131,6 +1162,7 @@ def board_observation(state, args, board, observed):
             "changed_classes": [],
         }
     previous_roster = scope.get("complete_roster", {})
+    prior_pending = scope["pending_candidates"]
     if current != previous:
         scope["prior_roster_versions"] = {
             name: facts.get("version")
@@ -1156,37 +1188,59 @@ def board_observation(state, args, board, observed):
         if composite_lags_target(row, latest_target)
     }
     lagging_changed = set()
-    if previous_roster.get("page_timestamp") == current:
-        changed.update(previous_roster.get(
-            "changed_classes", previous_roster.get("added_classes", []),
-        ))
-        previous_facts = previous_roster.get("rows", {})
+    previous_facts = previous_roster.get("rows", {})
+    prior_changed = previous_roster.get(
+        "changed_classes", previous_roster.get("added_classes", ()),
+    )
+    prior_lagging_changed = previous_roster.get("changed_lagging_classes", ())
+    same_page = previous_roster.get("page_timestamp") == current
+    if same_page:
+        changed.update(prior_changed)
+        lagging_changed.update(prior_lagging_changed)
         previous_names = previous_facts.keys() or set(previous_roster.get("names", []))
         # Keep every observed roster for comparison, but only a proven row
         # can establish a same-page change that authorizes a later drilldown.
         changed.update(publishable_facts.keys() - previous_names)
+        lagging_changed.update(
+            name for name, row in rows_by_name.items()
+            if name not in previous_names and row.get("market") is None
+            and board_text(row.get("source"))
+        )
+    elif prior_pending:
+        still_pending = set()
+        carried = set(prior_changed).union(prior_lagging_changed)
+        for name in carried.intersection(prior_pending, rows_by_name):
+            row = rows_by_name[name]
+            version = roster_facts[name]["version"]
+            direction = verified_parent_direction(row)
+            if (
+                direction is not None and board_text(version)
+                and version == old_versions.get(name)
+                and prior_completion_direction(
+                    scope, name, ["class", version], roster_facts[name]["row_date"],
+                ) != direction
+            ):
+                still_pending.add(name)
+        changed.update(still_pending.intersection(prior_changed))
+        lagging_changed.update(still_pending.intersection(prior_lagging_changed))
+    if previous_facts:
         changed.update(
             name for name, facts in roster_facts.items()
             if name in publishable_facts and name in previous_facts
             and class_changed_on_page(
                 facts, previous_facts[name],
+                same_page=same_page,
                 strength_crossing=name not in stale_composites,
                 require_temperature=require_temperature,
             )
         )
-        lagging_changed.update(previous_roster.get("changed_lagging_classes", []))
         lagging_changed.update(
             name for name, row in rows_by_name.items()
-            if row.get("market") is None and board_text(row.get("source"))
-            and (
-                name not in previous_names
-                or (
-                    name in previous_facts and class_changed_on_page(
-                        roster_facts[name], previous_facts[name],
-                        strength_crossing=False,
-                        require_temperature=require_temperature,
-                    )
-                )
+            if name in previous_facts and row.get("market") is None
+            and board_text(row.get("source")) and class_changed_on_page(
+                roster_facts[name], previous_facts[name],
+                same_page=same_page,
+                strength_crossing=False, require_temperature=require_temperature,
             )
         )
     changed.intersection_update(rows_by_name)
@@ -1290,9 +1344,14 @@ def board_observation(state, args, board, observed):
             )
             or (
                 row.get("indicator") != "flashing_yellow"
-                and (score := strength_value(row.get("strength"))) is not None
-                and not parent_temperature_eligible(
-                    score, row, require_temperature=require_temperature,
+                and (
+                    (row_date is not None and row_disqualified_without_strength(row))
+                    or (
+                        (score := strength_value(row.get("strength"))) is not None
+                        and not parent_temperature_eligible(
+                            score, row, require_temperature=require_temperature,
+                        )
+                    )
                 )
             )
         ):
@@ -1474,6 +1533,10 @@ def valid_subpool_directory_fields(proof):
     return all(
         key not in proof or board_text(proof[key]) for key in SUBPOOL_DIRECTORY_FIELDS
     )
+
+
+def subpool_directory_scope(record):
+    return select_fields(record, SUBPOOL_DIRECTORY_FIELDS)
 
 
 def subpool_row_identity(row, directory):
@@ -2029,13 +2092,17 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
     page_record = [page_stamp.isoformat(), subpool_close_pairs(candidate, facts)]
     if directory and scan_complete:
         specs = required_subpool_specs(facts, candidate["direction"])
-        if specs != progress.get("specs"):
+        directory_scope = subpool_directory_scope(payload)
+        if (
+            specs != progress.get("specs")
+            or directory_scope != progress.get("directory_scope", {})
+        ):
             if observed == latest_manifest:
                 return {"status": "unverified", "complete": False}
             progress = {
                 "version": candidate["version"], "row_date": row_date,
                 "member_targets": targets, "specs": specs,
-                "direction": candidate["direction"],
+                "direction": candidate["direction"], "directory_scope": directory_scope,
                 "completed": [], "subpool_records": {},
                 "observed_at": observed.isoformat(), "page_timestamp": page_record[0],
                 "manifest_member_dates": page_record[1],
@@ -2374,7 +2441,7 @@ COUNT_PROOF = (
 BOARD_PROOF = ("app", "page", "group", "header_count", *COUNT_PROOF)
 BOARD_ROW = (
     "name", "strength", "row_date", "version", "source", "market", "indicator",
-    "temperature", "signals", "labels",
+    "temperature",
 )
 
 
@@ -2392,12 +2459,10 @@ def board_roster(rows):
             name = row["name"].strip()
             if name in roster:
                 duplicates.add(name)
-            entry = select_fields(row, BOARD_ROW) | {"name": name}
-            valid_signals, signals = parse_row_signals(row)
-            if valid_signals and signals is not None:
-                entry["signals"] = signals
-                entry.pop("labels", None)
-            roster[name] = entry
+            roster[name] = (
+                select_fields(row, BOARD_ROW) | {"name": name}
+                | canonical_board_signals(row)
+            )
     for name in duplicates:
         del roster[name]
     return roster
@@ -2503,9 +2568,10 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
                 manifest_page_timestamp=manifest["page_timestamp"],
                 manifest_observed_at=manifest["observed_at"],
             )
+            record.update(manifest.get("directory_scope", {}))
         elif directory:
             record.update(subpool_directory=True, direction=candidate["direction"])
-            record.update(select_fields(payload, SUBPOOL_DIRECTORY_FIELDS))
+            record.update(subpool_directory_scope(payload))
             if group_counts(payload.get("section_groups")) is not None:
                 record["section_groups"] = payload["section_groups"]
             manifest = candidate.get("subpools")
@@ -2713,7 +2779,10 @@ def eligible_observations(
                 member_page == CLASS_COMPONENTS
                 and record.get("subpool_directory") is True
             )
-            if directory and not valid_subpool_directory_fields(record):
+            if (
+                (directory or member_page == SUBPOOL_COMPONENTS)
+                and not valid_subpool_directory_fields(record)
+            ):
                 raise ValueError("invalid visual subpool directory metadata")
             if member_page == SUBPOOL_COMPONENTS:
                 subpool_identity = record.get("subpool_identity")
@@ -2786,7 +2855,10 @@ def eligible_observations(
                 visual_scope(record) and isinstance(rows, list)
                 and list(roster.values()) == rows
                 and all(row.get("temperature") in (None, *TEMPERATURES) for row in rows)
-                and all(parse_row_signals(row)[0] for row in rows)
+                and all(
+                    row.get("signals") is None or parse_row_signals(row)[0]
+                    for row in rows
+                )
                 and (not record["complete"] or full_board_rows(record))
             ):
                 raise ValueError("invalid visual board scope, rows or completeness")
@@ -2889,8 +2961,6 @@ def project_visual_board(boards, report_day):
         page, at = record["page_timestamp"], record["observed_at"]
         first_pages.setdefault(page, at)
         for row in record["rows"]:
-            if not parse_row_signals(row)[0]:
-                continue
             name, row_date = row["name"], row.get("row_date")
             row_key = tuple(class_version_key(row, page))
             first_rows.setdefault((name, *row_key, row_date), at)
@@ -2898,7 +2968,10 @@ def project_visual_board(boards, report_day):
                 board_text(row.get("source"))
                 and row.get("indicator") != "flashing_yellow"
                 and row_date is not None
-                and strength_value(row.get("strength")) is not None
+                and (
+                    strength_value(row.get("strength")) is not None
+                    or row_disqualified_without_strength(row)
+                )
             ):
                 direction_history.setdefault(name, []).append((
                     at, page, record["complete"], verified_parent_direction(row),
@@ -2923,14 +2996,19 @@ def project_visual_board(boards, report_day):
             latest = record
             page, at = record["page_timestamp"], record["observed_at"]
             for row in record["rows"]:
-                if not parse_row_signals(row)[0]:
-                    continue
                 name, row_date = row["name"], row.get("row_date")
                 version = class_version_key(row, page)
                 existing = rows.get(name)
                 usable = (
                     row_date is not None
-                    and strength_value(row.get("strength")) is not None
+                    and (
+                        strength_value(row.get("strength")) is not None
+                        or (
+                            board_text(row.get("source"))
+                            and row.get("indicator") != "flashing_yellow"
+                            and row_disqualified_without_strength(row)
+                        )
+                    )
                 )
                 changed = existing is not None and (
                     version != existing["version_key"]
@@ -3062,6 +3140,7 @@ def subpool_scan_specs(scan, parent):
 def subpool_manifest_binding(
     scan, candidates, parent, specs, floor_valid, *, min_observed_at,
 ):
+    directory_scope = subpool_directory_scope(scan)
     manifest_at = scan["observed_at"]
     manifest_page = scan["page_timestamp"]
     anchor_at = scan.get("manifest_observed_at", manifest_at)
@@ -3075,6 +3154,7 @@ def subpool_manifest_binding(
         and entry["observed_at"] == anchor_at
         and entry["page_timestamp"] == anchor_page
         and instant(anchor_at) < instant(manifest_at)
+        and subpool_directory_scope(entry) == directory_scope
         and subpool_scan_specs(entry, parent) == specs and floor_valid(entry)
         for entry in candidates
     ):
@@ -3083,6 +3163,7 @@ def subpool_manifest_binding(
         entry["complete"]
         and instant(anchor_at) <= instant(entry["observed_at"]) <= instant(manifest_at)
         and (not entry.get("subpool_directory")
+             or subpool_directory_scope(entry) != directory_scope
              or subpool_scan_specs(entry, parent) != specs)
         for entry in candidates
     )
@@ -3094,6 +3175,7 @@ def project_subpool_coverage(
     manifest_current, floor_valid, min_observed_at,
 ):
     specs = subpool_scan_specs(scan, parent) if scan["complete"] else {}
+    directory_scope = subpool_directory_scope(scan)
     matched = {}
     binding = subpool_manifest_binding(
         scan, candidates, parent, specs, floor_valid, min_observed_at=min_observed_at,
@@ -3107,6 +3189,7 @@ def project_subpool_coverage(
                 and record["subpool_identity"] == spec["identity"]
                 and record["target_signal"] == spec["target_signal"]
                 and record["proxy_mode"] == spec["proxy_mode"]
+                and subpool_directory_scope(record) == directory_scope
                 and record.get("member_targets") == scan.get("member_targets")
                 and all(record[field] == scan[field]
                         for field in ("group", "version", "row_date"))
@@ -3132,7 +3215,7 @@ def project_subpool_coverage(
             "pending_subpools": pending, "direct_hits": direct_hits,
             "inverse_proxy_hits": inverse_hits,
             "zero_hit_complete": complete and not (direct_hits or inverse_hits),
-        } | select_fields(scan, SUBPOOL_DIRECTORY_FIELDS),
+        } | directory_scope,
     }
 
 
