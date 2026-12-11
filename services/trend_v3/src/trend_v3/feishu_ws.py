@@ -14,6 +14,7 @@ import struct
 import zlib
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
+from http.client import HTTPException
 from queue import Empty, Queue
 from threading import BoundedSemaphore, Condition, Event, Lock, Thread
 from time import monotonic
@@ -752,12 +753,15 @@ class FeishuWSWorker:
 def bootstrap_endpoint(notifier, *, request_json=request_json_https):
     base, app_id, secret, *_ = notifier._settings()
     origin = urlsplit(base).netloc
-    response = request_json(
-        f"https://{origin}/callback/ws/endpoint",
-        {"AppID": app_id, "AppSecret": secret},
-        {"locale": "zh_cn"},
-        5,
-    )
+    try:
+        response = request_json(
+            f"https://{origin}/callback/ws/endpoint",
+            {"AppID": app_id, "AppSecret": secret},
+            {"locale": "zh_cn"},
+            5,
+        )
+    except HTTPException:
+        raise NotificationError("Feishu WebSocket endpoint is unavailable") from None
     if not isinstance(response, dict) or response.get("code") not in (0, "0"):
         raise NotificationError("Feishu WebSocket endpoint is unavailable")
     data = response.get("data")

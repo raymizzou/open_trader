@@ -974,6 +974,7 @@ def test_scheduled_wave_waits_for_board_and_drilldown_at_cutoff(tmp_path):
     attempt = service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)
     assert attempt == {
         "wave_ready": False,
+        "openings_ready": False,
         "ready_classes": ["A股"],
         "waiting_classes": [],
         "pending_drill_classes": ["港股"],
@@ -992,6 +993,7 @@ def test_scheduled_wave_waits_for_board_and_drilldown_at_cutoff(tmp_path):
     )
     assert service.evaluate_wave_readiness(DAY, artifacts, None, cutoff) == {
         "wave_ready": True,
+        "openings_ready": True,
         "ready_classes": ["A股", "港股"],
         "waiting_classes": [],
         "pending_drill_classes": [],
@@ -1416,6 +1418,42 @@ def test_waiting_wave_hides_old_approval_and_refuses_old_signed_click(tmp_path):
     assert not binance_writes(broker)
 
 
+def test_verified_due_exit_does_not_unlock_opening_on_flashing_board(
+    tmp_path, monkeypatch
+):
+    from trend_v3 import paper_approval
+    from trend_v3.paper_approval import ApprovalWindowError
+
+    service, _, broker = _wave_report(tmp_path)
+    initial = service.inspect_report(DAY)
+    [opening] = initial["items"]
+    assert opening["state"] == "actionable"
+    monkeypatch.setattr(
+        paper_approval,
+        "retained_exits",
+        lambda *args: [{"code": "HK.TEST", "state": "due", "position": "fixture"}],
+    )
+    _wave_pool(
+        service,
+        board_observations=[
+            {"observed_at": NOW.isoformat(), "page_indicator": "flashing_yellow"}
+        ],
+    )
+
+    waiting = service.inspect_report(DAY)
+    assert waiting["wave_ready"] and waiting["ready_classes"] == ["A股"]
+    assert not waiting["openings_ready"]
+    [blocked] = [item for item in waiting["items"] if not item.get("is_exit")]
+    assert blocked["state"] == "blocked"
+    assert "approve_token" not in blocked and "deny_token" not in blocked
+    with pytest.raises(ApprovalWindowError):
+        service.decide(**request_for(opening, initial))
+
+    from test_paper_crypto_exec import binance_writes
+
+    assert not binance_writes(broker)
+
+
 def test_daily_host_withholds_execution_handoff_on_waiting_wave(
     tmp_path, delivery_host
 ):
@@ -1500,6 +1538,39 @@ def test_required_scan_follows_current_archived_parent_version_and_changes(
     }
     _wave_pool(service, board_observations=boards, member_observations=[scan, fresh])
     assert service.evaluate_wave_readiness(DAY, artifacts, None, NOW)["wave_ready"]
+
+
+def test_partial_archived_parent_reread_preserves_completed_scan(tmp_path):
+    from datetime import timedelta
+
+    from trend_v3.market_calendars import builtin_applicability
+
+    service, _, _ = _wave_report(tmp_path)
+    target = builtin_applicability(DAY)["targets"]["HK"]
+    parent = {
+        "name": "港股", "market": "HK", "row_date": target, "version": "a",
+        "strength": 85, "temperature": "热", "signals": [],
+    }
+    first = NOW - timedelta(minutes=12)
+    reread = NOW - timedelta(minutes=5)
+    boards = [
+        {"observed_at": first.isoformat(), "page_timestamp": first.isoformat(),
+         "rows": [parent]},
+        {"observed_at": reread.isoformat(), "page_timestamp": reread.isoformat(),
+         "rows": [{"name": "港股", "strength": None, "temperature": None,
+                   "signals": None, "row_date": None, "version": "a"}]},
+    ]
+    _wave_pool(service, board_observations=boards, member_observations=[{
+        "group": "港股", "row_date": target, "version": ["class", "a"],
+        "complete": True, "observed_at": (first + timedelta(minutes=2)).isoformat(),
+    }])
+    projection = {"collection": {"parent_board": {"groups": [parent]}}}
+    readiness = service.evaluate_wave_readiness(
+        DAY, (projection, {}, {"revision": "v02", "cutoff": NOW.isoformat()}),
+        None, NOW,
+    )
+    assert readiness["wave_ready"] and readiness["ready_classes"] == ["港股"]
+    assert readiness["pending_drill_classes"] == []
 
 
 @pytest.mark.parametrize("board_time", ["11/23 15:50", "11-23 15:50", "unstamped"])
@@ -1591,9 +1662,58 @@ def test_scheduled_inspection_retries_failed_display_for_same_plan(
     assert attempts == [DAY, DAY]
 
 
-def test_incomplete_exit_row_stays_unavailable_when_plan_is_formulated(tmp_path):
+def test_inspection_recovers_interrupted_display_pair(tmp_path, monkeypatch):
     from datetime import timedelta
 
+    from trend_v3 import paper_report
+
+    service, reader, _ = _wave_report(tmp_path)
+    _wave_pool(service)
+    initial = service.inspect_report(DAY)
+    assert initial["display_synced"]
+    correct_reader = reader.read_bytes()
+    previous_reader = correct_reader + b"\n"
+    manifest = service.evidence / DAY / initial["revision"] / "paper-display.json"
+    previous_manifest = manifest.read_bytes()
+    atomic = paper_report.atomic_private
+    atomic(reader, previous_reader)
+    later = NOW + timedelta(seconds=1)
+
+    def skip_reader(path, raw):
+        if path == reader:
+            raise OSError("fixture reader replacement interrupted")
+        atomic(path, raw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(paper_report, "atomic_private", skip_reader)
+        with pytest.raises(OSError, match="fixture reader replacement interrupted"):
+            service.refresh_report(DAY, now=later)
+    assert reader.read_bytes() == previous_reader
+    assert manifest.read_bytes() != previous_manifest
+    with pytest.raises(ValueError):
+        service.inspect_report(DAY, now=later, expected_reader=previous_reader)
+    assert reader.read_bytes() == previous_reader
+
+    original = manifest.with_name("reader-original.html")
+    frozen_bytes = original.read_bytes()
+    atomic(original, frozen_bytes + b"tampered")
+    with pytest.raises(ValueError, match="artifact digest does not match"):
+        service.inspect_report(DAY, now=later)
+    assert reader.read_bytes() == previous_reader
+    atomic(original, frozen_bytes)
+
+    recovered = service.inspect_report(DAY, now=later)
+    assert recovered["display_synced"] and recovered["plan_id"] == initial["plan_id"]
+    assert reader.read_bytes() == correct_reader
+    assert service.latest_report(DAY)[2]["revision"] == initial["revision"]
+
+
+@pytest.mark.parametrize("extra", [{}, {"state": "unrecognized"}])
+def test_incomplete_exit_row_stays_unavailable_when_plan_is_formulated(tmp_path, extra):
+    import json
+    from datetime import timedelta
+
+    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
     from test_paper_entry import update_selection
 
     from trend_v3.paper_exit import CAPTURED_SCHEMA
@@ -1607,7 +1727,7 @@ def test_incomplete_exit_row_stays_unavailable_when_plan_is_formulated(tmp_path)
         "release": info["source"]["commit"],
         "cutoff": info["cutoff"],
         "records": [],
-        "rows": [{"code": "HK.TEST", "position": "fixture-position"}],
+        "rows": [{"code": "HK.TEST", "position": "fixture-position"} | extra],
     }
     update_selection(service.evidence / DAY / info["revision"], selection)
     _wave_pool(service)
@@ -1617,3 +1737,14 @@ def test_incomplete_exit_row_stays_unavailable_when_plan_is_formulated(tmp_path)
     [exit_item] = [item for item in result["items"] if item.get("is_exit")]
     assert exit_item["code"] == "HK.TEST" and exit_item["state"] == "blocked"
     assert "approve_token" not in exit_item and "deny_token" not in exit_item
+
+    assert result["display_synced"]
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(result, now=NOW + timedelta(minutes=45)) == "om_1"
+    [message] = http.messages
+    [opening] = [item for item in result["items"] if not item.get("is_exit")]
+    assert {
+        button["value"]["item_id"]
+        for button in decision_buttons(json.loads(message["content"]))
+    } == {opening["item_id"]}

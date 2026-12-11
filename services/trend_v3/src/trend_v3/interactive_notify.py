@@ -8,6 +8,7 @@ import ssl
 import stat
 from contextlib import contextmanager
 from datetime import timedelta
+from http.client import HTTPException
 from inspect import signature
 from pathlib import Path
 from threading import Lock
@@ -24,7 +25,30 @@ FEISHU_BASE = "https://open.feishu.cn/open-apis"
 RECEIVE_ID_TYPES = {"open_id", "user_id", "union_id", "email", "chat_id"}
 RESPONSE_LIMIT = 1_000_000
 STAGE_KEY = "report_date=? AND revision=? AND plan_id=? AND window_stage=?"
-SELECT_STAGE = f"SELECT * FROM feishu_notifications WHERE {STAGE_KEY}"
+LEGACY_COLUMNS = (
+    "report_date, revision, plan_id, window_stage, status, pending_count, "
+    "items_summary, target_url, feishu_message_id, created_at, sent_at"
+)
+STAGE_COLUMNS = ("report_date", "revision", "plan_id", "window_stage")
+SELECT_STAGE = f"SELECT status FROM feishu_notifications WHERE {STAGE_KEY}"
+SELECT_PARTS = f"SELECT * FROM feishu_interactive_cards WHERE {STAGE_KEY}"
+CREATE_LEGACY = """
+    CREATE TABLE IF NOT EXISTS feishu_notifications (
+        report_date TEXT NOT NULL,
+        revision TEXT NOT NULL,
+        plan_id TEXT NOT NULL,
+        window_stage TEXT NOT NULL
+            CHECK(window_stage IN ('planning_only', 'execution')),
+        status TEXT NOT NULL,
+        pending_count INTEGER NOT NULL,
+        items_summary TEXT NOT NULL,
+        target_url TEXT NOT NULL,
+        feishu_message_id TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT,
+        PRIMARY KEY (report_date, revision, plan_id, window_stage)
+    )
+"""
 CARD_LIMIT = 24_000
 MESSAGE_LIMIT = 30_000
 LOGGER = logging.getLogger(__name__)
@@ -49,8 +73,11 @@ def request_json_https(url, body, headers, timeout, *, method="POST"):
     opener = build_opener(
         NoRedirect(), HTTPSHandler(context=ssl.create_default_context())
     )
-    with opener.open(request, timeout=timeout) as response:
-        raw = response.read(RESPONSE_LIMIT + 1)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(RESPONSE_LIMIT + 1)
+    except HTTPException:
+        raise NotificationError("Feishu HTTP response is unavailable") from None
     if len(raw) > RESPONSE_LIMIT:
         raise NotificationError("Feishu response exceeds the supported size")
     return json.loads(raw)
@@ -78,62 +105,204 @@ class InteractiveNotificationStore:
     def __init__(self, root):
         self.path = root / "reports/_evidence/.paper-entry/interactive.sqlite3"
 
-    def has_stage(self, key):
-        with readonly_store(self.path) as db:
-            if not self._table_exists(db):
-                return False
-            db.row_factory = sqlite3.Row
-            return self.reserved(db, key)
+    @staticmethod
+    def _table_exists(db, name):
+        return db is not None and db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)
+        ).fetchone() is not None
 
     @staticmethod
-    def reserved(db, key):
-        row = db.execute(SELECT_STAGE, key).fetchone()
-        return row is not None and (row["status"] != "sent" or _interactive(row))
-
-    @staticmethod
-    def _table_exists(db):
-        return (
-            db is not None
-            and db.execute(
-                "SELECT 1 FROM sqlite_schema "
-                "WHERE type='table' AND name='feishu_notifications'"
-            ).fetchone()
-            is not None
+    def _has_preview_columns(db):
+        return db is not None and any(
+            row[1] == "ready_classes_json"
+            for row in db.execute("PRAGMA table_info(feishu_notifications)")
         )
 
-    def rows(self, date):
+    @contextmanager
+    def _read(self):
         with readonly_store(self.path) as db:
-            if not self._table_exists(db):
-                return []
+            if not self._has_preview_columns(db):
+                if db is not None:
+                    db.row_factory = sqlite3.Row
+                yield db
+                return
+        # Repair the preview schema before looking up any live card or stage.
+        with self.transaction():
+            pass
+        with readonly_store(self.path) as db:
             db.row_factory = sqlite3.Row
-            return db.execute(
-                """SELECT * FROM feishu_notifications
-                   WHERE report_date=? AND status IN ('sent', 'unknown')
-                     AND feishu_message_id IS NOT NULL
-                   ORDER BY rowid DESC""",
-                (date,),
-            ).fetchall()
+            yield db
 
-    def has_new_classes(self, date, ready_classes, *, db=None):
-        if db is None:
-            with readonly_store(self.path) as opened:
-                if not self._table_exists(opened):
-                    return bool(ready_classes)
-                return self.has_new_classes(date, ready_classes, db=opened)
-        if "ready_classes_json" not in {
-            row[1] for row in db.execute("PRAGMA table_info(feishu_notifications)")
-        }:
-            return bool(ready_classes)
+    def _stage(self, db, key):
+        parts = (
+            db.execute(f"{SELECT_PARTS} ORDER BY part_index", key).fetchall()
+            if self._table_exists(db, "feishu_interactive_cards")
+            else []
+        )
+        if parts:
+            return False, [
+                row for row in parts
+                if row["status"] == "pending" and row["superseded_by"] is None
+            ]
+        stage = (
+            db.execute(SELECT_STAGE, key).fetchone()
+            if self._table_exists(db, "feishu_notifications")
+            else None
+        )
+        return stage is None or stage["status"] == "sent", []
+
+    def stage(self, key):
+        with self._read() as db:
+            return self._stage(db, key)
+
+    def has_new_classes(self, date, ready_classes):
+        with self._read() as db:
+            return (
+                self._new_classes(db, date, ready_classes)
+                if self._table_exists(db, "feishu_interactive_cards")
+                else bool(ready_classes)
+            )
+
+    def sent_parts(self, date, *, before=None):
+        with self._read() as db:
+            if not self._table_exists(db, "feishu_interactive_cards"):
+                return []
+            query = (
+                "SELECT * FROM feishu_interactive_cards "
+                "WHERE report_date=? AND status='sent' AND superseded_by IS NULL"
+            )
+            values = (date,)
+            if before is not None:
+                query += (
+                    " AND rowid < (SELECT MIN(rowid) FROM feishu_interactive_cards "
+                    f"WHERE {STAGE_KEY})"
+                )
+                values += before
+            return db.execute(f"{query} ORDER BY rowid DESC", values).fetchall()
+
+    @staticmethod
+    def _new_classes(db, date, ready_classes):
         seen = {
             group
             for (data,) in db.execute(
-                "SELECT ready_classes_json FROM feishu_notifications "
+                "SELECT DISTINCT ready_classes_json FROM feishu_interactive_cards "
                 "WHERE report_date=?",
                 (date,),
             )
-            for group in json.loads(data or "[]")
+            for group in json.loads(data)
         }
         return bool(ready_classes - seen)
+
+    def begin(self, key, rows, url, ready_classes, part_items, now):
+        with self.transaction() as db:
+            if not self._stage(db, key)[0] or (
+                not rows and not self._new_classes(db, key[0], ready_classes)
+            ):
+                return False
+            summary = encode([
+                {
+                    name: item.get(name)
+                    for name in ("code", "direction_label", "route_label", "quantity")
+                }
+                for item in rows
+            ])
+            db.execute(f"DELETE FROM feishu_notifications WHERE {STAGE_KEY}", key)
+            db.execute(
+                f"INSERT INTO feishu_notifications ({LEGACY_COLUMNS}) "
+                "VALUES (?, ?, ?, ?, 'unknown', ?, ?, ?, NULL, ?, NULL)",
+                (*key, len(rows), summary, url, now.isoformat()),
+            )
+            db.executemany(
+                "INSERT INTO feishu_interactive_cards VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, NULL)",
+                (
+                    (
+                        *key, index, len(part_items),
+                        "pending" if index else "unknown", encode(items),
+                        encode(sorted(ready_classes)), now.isoformat(),
+                    )
+                    for index, items in enumerate(part_items)
+                ),
+            )
+            return True
+
+    def reserve(self, key, index, now):
+        with self.transaction() as db:
+            return db.execute(
+                "UPDATE feishu_interactive_cards SET status='unknown', created_at=? "
+                f"WHERE {STAGE_KEY} AND part_index=? "
+                "AND status='pending' AND superseded_by IS NULL",
+                (now.isoformat(), *key, index),
+            ).rowcount == 1
+
+    def confirm(self, key, index, message_id, now):
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE feishu_interactive_cards "
+                f"SET status='sent', feishu_message_id=?, sent_at=? WHERE {STAGE_KEY} "
+                "AND part_index=? AND status='unknown'",
+                (message_id, now.isoformat(), *key, index),
+            )
+            if db.execute(
+                f"{SELECT_PARTS} AND status!='sent' LIMIT 1", key
+            ).fetchone() is None:
+                first = db.execute(f"{SELECT_PARTS} AND part_index=0", key).fetchone()
+                db.execute(
+                    "UPDATE feishu_notifications "
+                    "SET status='sent', feishu_message_id=?, sent_at=? "
+                    f"WHERE {STAGE_KEY}",
+                    (first["feishu_message_id"], now.isoformat(), *key),
+                )
+
+    def supersede(self, row, revision):
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE feishu_interactive_cards SET superseded_by=? "
+                f"WHERE {STAGE_KEY} AND (part_index=? OR status='pending')",
+                (revision, *_stage_key(row), row["part_index"]),
+            )
+
+    @staticmethod
+    def _migrate_preview(db):
+        # The preview sent in order and saved each confirmed ID before the next POST.
+        # Only the first unconfirmed part can have been attempted.
+        db.execute(
+            "ALTER TABLE feishu_notifications RENAME TO feishu_notifications_preview"
+        )
+        db.execute(CREATE_LEGACY)
+        db.execute(
+            f"INSERT INTO feishu_notifications ({LEGACY_COLUMNS}) "
+            f"SELECT {LEGACY_COLUMNS} FROM feishu_notifications_preview ORDER BY rowid"
+        )
+        preview = db.execute(
+            "SELECT * FROM feishu_notifications_preview ORDER BY rowid"
+        )
+        for row in map(dict, preview):
+            msg_type = row.get("msg_type")
+            if msg_type != "interactive" and (
+                msg_type is not None or row["ready_classes_json"] is None
+            ):
+                continue
+            parts = json.loads(row.get("part_items_json") or "[null]")
+            ids = json.loads(row.get("feishu_message_ids_json") or "[]")
+            if not ids and row["feishu_message_id"]:
+                ids = [row["feishu_message_id"]]
+            db.executemany(
+                "INSERT INTO feishu_interactive_cards VALUES (?, ?, ?, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, ?)",
+                (
+                    (
+                        *_stage_key(row), index, len(parts),
+                        "sent" if index < len(ids) else
+                        "unknown" if index == len(ids) else "pending",
+                        ids[index] if index < len(ids) else None,
+                        encode(items), row["ready_classes_json"] or "[]",
+                        row["superseded_by"], row["created_at"], row["sent_at"],
+                    )
+                    for index, items in enumerate(parts)
+                ),
+            )
+        db.execute("DROP TABLE feishu_notifications_preview")
 
     @contextmanager
     def transaction(self):
@@ -163,49 +332,30 @@ class InteractiveNotificationStore:
             connection = sqlite3.connect(self.path, timeout=25, isolation_level=None)
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                connection.row_factory = sqlite3.Row
+                connection.execute(CREATE_LEGACY)
                 connection.execute("""
-                    CREATE TABLE IF NOT EXISTS feishu_notifications (
+                    CREATE TABLE IF NOT EXISTS feishu_interactive_cards (
                         report_date TEXT NOT NULL,
                         revision TEXT NOT NULL,
                         plan_id TEXT NOT NULL,
-                        window_stage TEXT NOT NULL
-                            CHECK(window_stage IN ('planning_only', 'execution')),
+                        window_stage TEXT NOT NULL,
+                        part_index INTEGER NOT NULL,
+                        part_count INTEGER NOT NULL,
                         status TEXT NOT NULL,
-                        pending_count INTEGER NOT NULL,
-                        items_summary TEXT NOT NULL,
-                        target_url TEXT NOT NULL,
                         feishu_message_id TEXT,
+                        item_keys_json TEXT NOT NULL,
+                        ready_classes_json TEXT NOT NULL,
+                        superseded_by TEXT,
                         created_at TEXT NOT NULL,
                         sent_at TEXT,
-                        PRIMARY KEY (report_date, revision, plan_id, window_stage)
+                        PRIMARY KEY (
+                            report_date, revision, plan_id, window_stage, part_index
+                        )
                     )
                 """)
-                columns = {
-                    row[1]
-                    for row in connection.execute(
-                        "PRAGMA table_info(feishu_notifications)"
-                    )
-                }
-                for name in (
-                    "ready_classes_json",
-                    "superseded_by",
-                    "feishu_message_ids_json",
-                    "part_items_json",
-                ):
-                    if name not in columns:
-                        connection.execute(
-                            f"ALTER TABLE feishu_notifications ADD COLUMN {name} TEXT"
-                        )
-                if "msg_type" not in columns:
-                    connection.execute(
-                        "ALTER TABLE feishu_notifications ADD COLUMN "
-                        "msg_type TEXT NOT NULL DEFAULT 'text'"
-                    )
-                    connection.execute(
-                        "UPDATE feishu_notifications SET msg_type='interactive' "
-                        "WHERE ready_classes_json IS NOT NULL"
-                    )
-                connection.row_factory = sqlite3.Row
+                if self._has_preview_columns(connection):
+                    self._migrate_preview(connection)
                 yield connection
                 connection.commit()
             finally:
@@ -297,7 +447,10 @@ class FeishuReportNotifier:
             ):
                 raise NotificationError
             return token
-        except (AttributeError, OSError, TypeError, ValueError, NotificationError):
+        except (
+            AttributeError, HTTPException, OSError, TypeError, ValueError,
+            NotificationError,
+        ):
             raise NotificationError("Feishu tenant token is unavailable") from None
 
     @staticmethod
@@ -333,7 +486,10 @@ class FeishuReportNotifier:
             ):
                 raise NotificationError
             return message_id
-        except (AttributeError, OSError, TypeError, ValueError, NotificationError):
+        except (
+            AttributeError, HTTPException, OSError, TypeError, ValueError,
+            NotificationError,
+        ):
             raise NotificationError(
                 "Feishu did not confirm report notification"
             ) from None
@@ -353,7 +509,10 @@ class FeishuReportNotifier:
             )
             if response.get("code") not in (0, "0"):
                 raise NotificationError
-        except (AttributeError, OSError, TypeError, ValueError, NotificationError):
+        except (
+            AttributeError, HTTPException, OSError, TypeError, ValueError,
+            NotificationError,
+        ):
             raise NotificationError("Feishu did not confirm the card update") from None
 
     @staticmethod
@@ -385,198 +544,166 @@ class FeishuReportNotifier:
             stage, target_state = "execution", "actionable"
         else:
             return None
+        key = (date, revision, plan, stage)
+        fresh, pending_parts = self.store.stage(key)
+        if not fresh and not pending_parts:
+            return None
         items = inspection["items"]
         rows = [item for item in items if item["state"] == target_state]
-        ready_classes = set(inspection.get("ready_classes") or ())
-        if not rows and (
+        ready_classes = (
+            set(inspection.get("ready_classes") or ())
+            if inspection.get("openings_ready", True)
+            else set()
+        )
+        if fresh and not rows and (
             not ready_classes
             or items
             and all(
                 item["state"] in {"denied", "filled", "active", "queued_preopen"}
                 for item in items
             )
-        ):
-            return None
-        key = (date, revision, plan, stage)
-        if self.store.has_stage(key) or (
-            not rows and not self.store.has_new_classes(date, ready_classes)
+            or not self.store.has_new_classes(date, ready_classes)
         ):
             return None
         settings = self._delivery_settings()
         token = self._tenant_token(settings)
         url = report_url(self.config, self.signer, date, now=now)
-        cards, partitions = _partition_cards(
-            inspection,
-            report_link=url,
-            window_stage=stage,
-            max_card_bytes=CARD_LIMIT,
-        )
-        bodies = [
-            self._message_body(key, card, settings, part)
-            for part, card in enumerate(cards, 1)
-        ]
-        if any(len(encode(body).encode()) > MESSAGE_LIMIT for body in bodies):
-            raise NotificationError("Feishu message exceeds the supported size")
-        part_ids = [[_item_key(item) for item in part] for part in partitions]
-        summary = encode(
-            [
-                {
-                    name: item.get(name)
-                    for name in ("code", "direction_label", "route_label", "quantity")
-                }
-                for item in rows
+        membership = None
+        if fresh:
+            cards, partitions = _partition_cards(
+                inspection, report_link=url, window_stage=stage,
+                max_card_bytes=CARD_LIMIT,
+            )
+            membership = [[_item_key(item) for item in part] for part in partitions]
+            outgoing = [
+                (index, len(cards), member_keys, card)
+                for index, (member_keys, card) in enumerate(
+                    zip(membership, cards, strict=True)
+                )
             ]
-        )
-        with self.store.transaction() as db:
-            if self.store.reserved(db, key) or (
-                not rows and not self.store.has_new_classes(date, ready_classes, db=db)
-            ):
-                return None
-            # Only a confirmed legacy text row can be replaced here.
-            db.execute(f"DELETE FROM feishu_notifications WHERE {STAGE_KEY}", key)
-            db.execute(
-                """INSERT INTO feishu_notifications
-                   (report_date, revision, plan_id, window_stage, status, pending_count,
-                    items_summary, target_url, created_at, ready_classes_json, msg_type,
-                    part_items_json)
-                   VALUES (?, ?, ?, ?, 'unknown', ?, ?, ?, ?, ?, 'interactive', ?)""",
+        else:
+            outgoing = [
                 (
-                    *key,
-                    len(rows),
-                    summary,
-                    url,
-                    now.isoformat(),
-                    encode(sorted(ready_classes)),
-                    encode(part_ids),
-                ),
-            )
-        message_ids = []
-        for body in bodies:
-            message_ids.append(self._post_message(body, settings=settings, token=token))
-            if len(message_ids) < len(bodies):
-                self._record_send(key, message_ids, now, complete=False)
-        with self.card_updates:
-            self._record_send(key, message_ids, now, complete=True)
-            if self.inspect_report is not None:
-                try:
-                    latest = self.inspect_report(date, now=now)
-                    if self._key(latest) == key[:3]:
-                        updates = _cards_for_parts(latest, part_ids, url, stage)
-                        for message_id, before, after in zip(
-                            message_ids, cards, updates, strict=True
-                        ):
-                            if before != after:
-                                self._patch_message(
-                                    message_id, after, settings=settings, token=token
-                                )
-                except (NotificationError, OSError, ValueError, sqlite3.Error):
-                    LOGGER.warning(
-                        "Feishu initial card receipt sync is unavailable (%s)", date
-                    )
-            self._supersede(key, url, settings=settings, token=token)
-        return message_ids[0]
+                    part["part_index"],
+                    part["part_count"],
+                    keys := json.loads(part["item_keys_json"]),
+                    _card_for_part(
+                        inspection, keys, url, stage,
+                        part["part_index"], part["part_count"],
+                    ),
+                )
+                for part in pending_parts
+            ]
+        bodies = [
+            self._message_body(key, card, settings, index + 1)
+            for index, _, _, card in outgoing
+        ]
+        if any(
+            len(body["content"].encode()) > CARD_LIMIT
+            or len(encode(body).encode()) > MESSAGE_LIMIT
+            for body in bodies
+        ):
+            raise NotificationError("Feishu message exceeds the supported size")
+        if fresh and not self.store.begin(
+            key, rows, url, ready_classes, membership, now
+        ):
+            return None
 
-    def _record_send(self, key, message_ids, now, *, complete):
-        # Keep each confirmed part addressable, even when a later receipt is lost.
-        with self.store.transaction() as db:
-            db.execute(
-                "UPDATE feishu_notifications SET status=?, feishu_message_id=?, "
-                f"feishu_message_ids_json=?, sent_at=? WHERE {STAGE_KEY}",
-                (
-                    "sent" if complete else "unknown",
-                    message_ids[0],
-                    encode(message_ids),
-                    now.isoformat() if complete else None,
-                    *key,
-                ),
-            )
+        first_sent = None
+        for (index, count, keys, card), body in zip(outgoing, bodies, strict=True):
+            if not (fresh and index == 0) and not self.store.reserve(key, index, now):
+                continue
+            message_id = self._post_message(body, settings=settings, token=token)
+            first_sent = first_sent or message_id
+            with self.card_updates:
+                self.store.confirm(key, index, message_id, now)
+                self._sync_initial_part(
+                    key, index, count, keys, card, message_id, url, now,
+                    settings=settings, token=token,
+                )
+        if first_sent:
+            with self.card_updates:
+                self._supersede(key, url, settings=settings, token=token)
+        return first_sent
+
+    def _sync_initial_part(
+        self, key, index, count, keys, card, message_id, url, now, *, settings, token
+    ):
+        if self.inspect_report is None:
+            return
+        date, _, _, stage = key
+        try:
+            latest = self.inspect_report(date, now=now)
+            if self._key(latest) == key[:3]:
+                updated = _card_for_part(latest, keys, url, stage, index, count)
+                if card != updated:
+                    self._patch_message(
+                        message_id, updated, settings=settings, token=token
+                    )
+        except (NotificationError, OSError, ValueError, sqlite3.Error):
+            LOGGER.warning("Feishu initial card receipt sync is unavailable (%s)", date)
 
     def _supersede(self, key, url, *, settings, token):
         date, revision = key[:2]
-        for row in self.store.rows(date):
-            earlier_key = (date, row["revision"], row["plan_id"], row["window_stage"])
-            if (
-                earlier_key == key
-                or not _interactive(row)
-                or _column(row, "superseded_by")
-            ):
-                continue
+        for row in self.store.sent_parts(date, before=key):
             card = build_feishu_card(
                 {"report_date": date, "revision": row["revision"]},
                 report_link=url,
                 window_stage=row["window_stage"],
                 superseded_by=revision,
             )
-            complete = True
-            for message_id in _message_ids(row):
-                try:
-                    self._patch_message(
-                        message_id, card, settings=settings, token=token
-                    )
-                except NotificationError:
-                    complete = False
-            if complete:
-                with self.store.transaction() as db:
-                    db.execute(
-                        f"UPDATE feishu_notifications SET superseded_by=? "
-                        f"WHERE {STAGE_KEY}",
-                        (revision, *earlier_key),
-                    )
+            try:
+                self._patch_message(
+                    row["feishu_message_id"], card, settings=settings, token=token
+                )
+            except NotificationError:
+                continue
+            self.store.supersede(row, revision)
 
     def sync_latest_card(self, inspection, *, message_id=None, now):
         date = inspection["report_date"]
         with self.card_updates:
             if self.inspect_report is not None:
                 inspection = self.inspect_report(date, now=now)
-            _, revision, plan = self._key(inspection)
-            row = next(
+            key = self._key(inspection)
+            confirmed = [
+                row for row in self.store.sent_parts(date)
+                if _stage_key(row)[:3] == key
+            ]
+            target = next(
                 (
-                    row
-                    for row in self.store.rows(date)
-                    if row["revision"] == revision
-                    and row["plan_id"] == plan
-                    and _interactive(row)
-                    and not _column(row, "superseded_by")
-                    and (message_id is None or message_id in _message_ids(row))
+                    row for row in confirmed
+                    if message_id is None or row["feishu_message_id"] == message_id
                 ),
                 None,
             )
-            if row is None:
+            if target is None:
                 return False
-            message_ids = _message_ids(row)
+            stage = target["window_stage"]
             url = report_url(self.config, self.signer, date, now=now)
-            parts = _column(row, "part_items_json")
-            stage = row["window_stage"]
-            cards = (
-                _cards_for_parts(inspection, json.loads(parts), url, stage)
-                if parts
-                else [
-                    build_feishu_card(inspection, report_link=url, window_stage=stage)
-                ]
-            )
             settings = self._delivery_settings()
             token = self._tenant_token(settings)
-            for target, card in zip(
-                message_ids, cards[: len(message_ids)], strict=True
-            ):
-                if message_id is None or message_id == target:
-                    self._patch_message(target, card, settings=settings, token=token)
+            failed = False
+            for row in reversed(confirmed):
+                if row["window_stage"] != stage:
+                    continue
+                card = _card_for_part(
+                    inspection, json.loads(row["item_keys_json"]), url, stage,
+                    row["part_index"], row["part_count"],
+                )
+                try:
+                    self._patch_message(
+                        row["feishu_message_id"], card, settings=settings, token=token
+                    )
+                except NotificationError:
+                    failed = True
+            if failed:
+                raise NotificationError("Feishu did not confirm all card updates")
             return True
 
 
-def _column(row, name):
-    return row[name] if name in row.keys() else None
-
-
-def _interactive(row):
-    if "msg_type" in row.keys():
-        return row["msg_type"] == "interactive"
-    return _column(row, "ready_classes_json") is not None
-
-
-def _message_ids(row):
-    data = _column(row, "feishu_message_ids_json")
-    return json.loads(data) if data else [row["feishu_message_id"]]
+def _stage_key(row):
+    return tuple(row[column] for column in STAGE_COLUMNS)
 
 
 def _item_key(item):
@@ -600,19 +727,12 @@ def _part_card(inspection, items, url, stage, index, total):
     return card
 
 
-def _cards_for_parts(inspection, part_ids, url, stage):
-    indexed = {_item_key(item): item for item in inspection["items"]}
-    return [
-        _part_card(
-            inspection,
-            [indexed[key] for key in keys if key in indexed],
-            url,
-            stage,
-            index,
-            len(part_ids),
-        )
-        for index, keys in enumerate(part_ids, 1)
-    ]
+def _card_for_part(inspection, keys, url, stage, index, count):
+    items = inspection["items"]
+    if keys is not None:
+        indexed = {_item_key(item): item for item in items}
+        items = [indexed[key] for key in keys if key in indexed]
+    return _part_card(inspection, items, url, stage, index + 1, count)
 
 
 def _partition_cards(inspection, *, report_link, window_stage, max_card_bytes):

@@ -594,3 +594,164 @@ def test_legacy_text_stage_upgrades_only_confirmed_delivery(tmp_path, status):
     )
     assert notifier.notify_if_needed(pending, now=NOW) is None
     assert not http.patches
+
+
+def _four_part_inspection():
+    pending = inspection("actionable")
+    [item] = pending["items"]
+    pending["items"] = [
+        item | {
+            "item_id": "shared" if index in (0, 3) else f"item-{index}",
+            "group_name": f"fixture-group-{index}",
+            "approve_token": "A" * 6500,
+            "deny_token": "D" * 6500,
+        }
+        for index in range(4)
+    ]
+    return pending
+
+
+def test_multipart_poll_sends_only_parts_never_attempted(tmp_path):
+    from trend_v3.interactive_notify import NotificationError
+
+    class LoseSecondReceipt(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if not url.endswith("/internal") and len(self.messages) == 2:
+                raise OSError("fixture lost second receipt")
+            return response
+
+    http = LoseSecondReceipt()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    pending = _four_part_inspection()
+    with pytest.raises(NotificationError):
+        notifier.notify_if_needed(pending, now=NOW)
+    assert len(http.messages) == 2
+
+    restarted = make_notifier(tmp_path, http, request_json=http.request)
+    restarted.notify_if_needed(pending, now=NOW)
+    titles = [
+        json.loads(message["content"])["header"]["title"]["content"]
+        for message in http.messages
+    ]
+    assert len(titles) == 4
+    assert all(f"（{index}/4）" in title for index, title in enumerate(titles, 1))
+    assert len({message["uuid"] for message in http.messages}) == 4
+    assert restarted.notify_if_needed(pending, now=NOW) is None
+    with sqlite3.connect(restarted.store.path) as db:
+        assert db.execute(
+            "SELECT status, feishu_message_id FROM feishu_interactive_cards "
+            "ORDER BY part_index"
+        ).fetchall() == [("sent", "om_1"), ("unknown", None),
+                         ("sent", "om_3"), ("sent", "om_4")]
+        assert db.execute(
+            "SELECT status, feishu_message_id FROM feishu_notifications"
+        ).fetchall() == [("unknown", None)]
+
+
+def test_callback_card_sync_patches_all_confirmed_parts_with_shared_item(tmp_path):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    pending = _four_part_inspection()
+    assert notifier.notify_if_needed(pending, now=NOW) == "om_1"
+    assert len(http.messages) == 4
+    assert not notifier.sync_latest_card(pending, message_id="om_wrong", now=NOW)
+    assert not notifier.sync_latest_card(
+        pending | {"plan_id": "other-plan"}, message_id="om_1", now=NOW
+    )
+    assert not http.patches
+    decided = pending | {"items": [
+        item | {"state": "denied"} if item["item_id"] == "shared" else item
+        for item in pending["items"]
+    ]}
+    assert notifier.sync_latest_card(decided, message_id="om_1", now=NOW)
+    assert {message_id for message_id, _ in http.patches} == {
+        "om_1", "om_2", "om_3", "om_4",
+    }
+    assert all(
+        button["value"]["item_id"] != "shared"
+        for _, card in http.patches
+        for button in decision_buttons(card)
+    )
+
+
+def test_legacy_release_can_reserve_another_stage_after_interactive_send(tmp_path):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(inspection("actionable"), now=NOW) == "om_1"
+    with sqlite3.connect(notifier.store.path) as db:
+        db.execute(
+            "INSERT INTO feishu_notifications VALUES "
+            "(?, ?, ?, ?, 'unknown', ?, ?, ?, NULL, ?, NULL)",
+            (DAY, "v03", "legacy-plan", "execution", 1, "[]", "", NOW.isoformat()),
+        )
+        assert db.execute(
+            "SELECT status, feishu_message_id FROM feishu_notifications "
+            "ORDER BY revision"
+        ).fetchall() == [("sent", "om_1"), ("unknown", None)]
+
+
+def test_https_transport_classifies_truncated_protocol_response(monkeypatch):
+    from http.client import IncompleteRead
+    from types import SimpleNamespace
+
+    from trend_v3 import interactive_notify
+
+    class TruncatedResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, limit):
+            raise IncompleteRead(b"fixture partial JSON")
+
+    monkeypatch.setattr(
+        interactive_notify, "build_opener",
+        lambda *args: SimpleNamespace(open=lambda *args, **kwargs: TruncatedResponse()),
+    )
+    with pytest.raises(interactive_notify.NotificationError):
+        interactive_notify.request_json_https("https://example.invalid/", {}, {}, 10)
+
+
+def test_expanded_preview_schema_migrates_confirmed_and_uncertain_parts(tmp_path):
+    from trend_v3.interactive_notify import _item_key
+
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    pending = _four_part_inspection()
+    key = (DAY, pending["revision"], pending["plan_id"], "execution")
+    notifier.store.path.parent.mkdir(mode=0o700, parents=True)
+    notifier.store.path.touch(mode=0o600)
+    with sqlite3.connect(notifier.store.path) as db:
+        db.execute("""
+            CREATE TABLE feishu_notifications (
+                report_date TEXT, revision TEXT, plan_id TEXT, window_stage TEXT,
+                status TEXT, pending_count INTEGER, items_summary TEXT,
+                target_url TEXT, feishu_message_id TEXT, created_at TEXT, sent_at TEXT,
+                ready_classes_json TEXT, superseded_by TEXT,
+                feishu_message_ids_json TEXT, part_items_json TEXT, msg_type TEXT,
+                PRIMARY KEY (report_date, revision, plan_id, window_stage)
+            )
+        """)
+        db.execute(
+            "INSERT INTO feishu_notifications "
+            "VALUES (?, ?, ?, ?, 'unknown', 4, '[]', '', 'om_preview', ?, NULL, "
+            "'[]', NULL, ?, ?, 'interactive')",
+            (*key, NOW.isoformat(), json.dumps(["om_preview"]),
+             json.dumps([[_item_key(item)] for item in pending["items"]])),
+        )
+
+    assert notifier.sync_latest_card(pending, message_id="om_preview", now=NOW)
+    assert [target for target, _ in http.patches] == ["om_preview"]
+    assert notifier.notify_if_needed(pending, now=NOW) == "om_1"
+    assert len(http.messages) == 2
+    with sqlite3.connect(notifier.store.path) as db:
+        columns = db.execute("PRAGMA table_info(feishu_notifications)").fetchall()
+        assert len(columns) == 11
+        assert db.execute(
+            "SELECT status, feishu_message_id FROM feishu_interactive_cards "
+            "ORDER BY part_index"
+        ).fetchall() == [("sent", "om_preview"), ("unknown", None),
+                         ("sent", "om_1"), ("sent", "om_2")]

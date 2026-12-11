@@ -29,6 +29,7 @@ from .paper_authority import (
     HEX_SHA,
     REVISION,
     SESSION_ID,
+    ReportDisplayError,
     find_original_session,
     latest_report,
     observation_reason,
@@ -48,6 +49,7 @@ from .paper_entry import (
 )
 from .paper_evidence import (
     TAIPEI,
+    TEMPERATURES,
     bridge_projection,
     day,
     decimal,
@@ -56,8 +58,15 @@ from .paper_evidence import (
     parent_temperature_direction_ok,
     parse_row_signals,
     quantity_decimal,
+    text,
 )
-from .paper_exit import EXIT_ACTIONS, exit_reasons, matches_frozen_exit, retained_exits
+from .paper_exit import (
+    EXIT_ACTIONS,
+    exit_reasons,
+    matches_frozen_exit,
+    normalize_exit_rows,
+    retained_exits,
+)
 from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable
 from .paper_public import PAPER_REASONS
@@ -710,6 +719,16 @@ class ApprovalService:
 
     def inspect_report(self, report_date, *, now=None, expected_reader=None):
         now = now if now is not None else self.clock()
+        try:
+            return self._inspect_report(report_date, now, expected_reader)
+        except ReportDisplayError:
+            if expected_reader is not None:
+                raise
+            self.latest_report(report_date, source_only=True)
+            self.refresh_report(report_date, now=now)
+            return self._inspect_report(report_date, now, None)
+
+    def _inspect_report(self, report_date, now, expected_reader):
         with self._locked(report_date):
             artifacts = self.latest_report(report_date, expected_reader=expected_reader)
             current = self._current(report_date)
@@ -793,7 +812,7 @@ class ApprovalService:
                     state_text="等待行情核验",
                     reason=WAVE_REASON,
                     reason_text=WAVE_WAITING
-                    if not readiness["wave_ready"]
+                    if not readiness["wave_ready"] or not readiness["openings_ready"]
                     else CLASS_WAITING,
                 )
                 for key in ("approve_token", "deny_token", "issued_at", "expires_at"):
@@ -1694,26 +1713,34 @@ def _archived_parents(boards, start, end):
             if not isinstance(row, dict) or not isinstance(row.get("name"), str):
                 continue
             name = row["name"]
-            if row.get("version"):
-                version = ["class", row["version"]]
-            elif page is not None:
-                version = ["page", page.astimezone(TAIPEI).isoformat()]
-            else:
-                continue
-            signature = (
-                version,
-                row.get("row_date"),
-                decimal(row.get("strength")),
-                row.get("temperature"),
-                parse_row_signals(row),
-                row.get("market"),
-                row.get("indicator"),
-            )
-            if name not in facts or facts[name][0] != signature:
-                facts[name] = (signature, observed_at)
+            previous, changed_at = facts.get(name, ({}, observed_at))
+            updates = {}
+            if text(row.get("version")):
+                updates["version_key"] = ["class", row["version"]]
+            elif page is not None and previous.get("version_key", [None])[0] != "class":
+                updates["version_key"] = ["page", page.astimezone(TAIPEI).isoformat()]
+            if day(row.get("row_date")):
+                updates["row_date"] = row["row_date"]
+            if (strength := decimal(row.get("strength"))) is not None:
+                updates["strength"] = strength
+            if row.get("temperature") in TEMPERATURES:
+                updates["temperature"] = row["temperature"]
+            valid, signals = parse_row_signals(row)
+            if valid and signals is not None:
+                updates["signals"] = signals
+            for key in ("market", "indicator"):
+                if text(row.get(key)):
+                    updates[key] = row[key]
+            if any(
+                key in previous and previous[key] != value
+                for key, value in updates.items()
+            ):
+                changed_at = observed_at
+            facts[name] = (previous | updates, changed_at)
     return {
-        name: {"version_key": signature[0], "changed_at": changed_at}
-        for name, (signature, changed_at) in facts.items()
+        name: {"version_key": merged["version_key"], "changed_at": changed_at}
+        for name, (merged, changed_at) in facts.items()
+        if "version_key" in merged
     }
 
 
@@ -1721,33 +1748,11 @@ def _inspection_exits(artifacts, directory):
     projection, selection, info = artifacts
     try:
         rows = retained_exits(projection, selection, info, directory / info["revision"])
-        verified = True
     except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
         document = selection.get("held_exits")
-        rows = document.get("rows", ()) if isinstance(document, dict) else ()
-        verified = False
-    return (
-        [
-            row
-            if (
-                verified
-                and row.get("state") in ("due", "pending", "clear")
-                and "position" in row
-            )
-            else {
-                "code": row["code"],
-                "position": row.get("position"),
-                "state": "pending",
-                "reason": "exit_origin_or_order_unverified",
-            }
-            for row in rows
-            if isinstance(row, dict)
-            and isinstance(row.get("code"), str)
-            and row["code"]
-        ]
-        if isinstance(rows, (list, tuple))
-        else []
-    )
+        rows = document.get("rows") if isinstance(document, dict) else None
+        return normalize_exit_rows(rows, verified=False)
+    return normalize_exit_rows(rows)
 
 
 def _wave_exits(artifacts, directory):
@@ -1761,6 +1766,7 @@ def wave_readiness(report_date, artifacts, now, paths):
     """Evaluate frozen scheduled evidence without contacting a broker."""
     result = {
         "wave_ready": True,
+        "openings_ready": True,
         "ready_classes": [],
         "waiting_classes": [],
         "pending_drill_classes": [],
@@ -1836,23 +1842,23 @@ def wave_readiness(report_date, artifacts, now, paths):
         or any(row.get("indicator") == "flashing_yellow" for row in rows)
     )
     incomplete = bool(result["pending_drill_classes"] or pending)
-    still_collecting = incomplete and (
+    drill_waiting = incomplete and (
         cutoff is None or now - cutoff < timedelta(minutes=45)
     )
-    result["wave_ready"] = bool(
-        (due_exit or not board_waiting)
-        and not still_collecting
-        and (result["ready_classes"] or due_exit)
+    result["openings_ready"] = bool(
+        not board_waiting and not drill_waiting and result["ready_classes"]
     )
+    result["wave_ready"] = result["openings_ready"] or due_exit
     return result
 
 
 def wave_allows_class(readiness, name):
-    if not readiness or not (
-        readiness["pending_drill_classes"] or readiness["waiting_classes"]
-    ):
+    if not readiness:
         return True
-    return name in readiness["ready_classes"]
+    return readiness.get("openings_ready", True) and (
+        not (readiness["pending_drill_classes"] or readiness["waiting_classes"])
+        or name in readiness["ready_classes"]
+    )
 
 
 def wave_allows_line(readiness, projection, line):

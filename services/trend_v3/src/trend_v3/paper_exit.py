@@ -1107,6 +1107,27 @@ def danger_authorization(plan, line, row, info, launch):
     }
 
 
+def normalize_exit_rows(rows, *, verified=True):
+    if not isinstance(rows, (list, tuple)):
+        return []
+    return [
+        row
+        if (
+            verified
+            and row.get("state") in ("due", "pending", "clear")
+            and "position" in row
+        )
+        else {
+            "code": row["code"],
+            "position": row.get("position"),
+            "state": "pending",
+            "reason": "exit_origin_or_order_unverified",
+        }
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("code"), str) and row["code"]
+    ]
+
+
 def public_exits(rows, *, include_position=False):
     return [
         {

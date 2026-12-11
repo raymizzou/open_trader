@@ -106,7 +106,7 @@ def handoff_phase(home, root, owner, verification, at, *, frozen=None):
         return None
     report, selected, info = paper_report(root, day, PIN) if frozen is None else frozen
     rows = retained_bridge(report, selected, info, evidence, for_paper=True)
-    has_opening = rows is not None and any(
+    has_opening = (readiness or {}).get("openings_ready", True) and any(
         row["state"] == "qualified"
         and wave_allows_class(readiness, row["group"])
         and product_for(
@@ -115,7 +115,7 @@ def handoff_phase(home, root, owner, verification, at, *, frozen=None):
         and verify_member_page_strength(report, selected, row, evidence)
         and parent_class_entry_gap(report, row) is None
         and previous_close_gap(report, row, evidence, defer_broker_close=True) is None
-        for row in rows
+        for row in rows or ()
     )
     if at < midnight:
         return "planning" if has_opening else None

@@ -1,5 +1,7 @@
 """Private HTTP and in-card behavior through the real localhost server."""
 
+from http.client import IncompleteRead
+
 import pytest
 
 
@@ -488,7 +490,10 @@ def test_reconciled_reader_card_uses_one_order_for_both_observation_paths(tmp_pa
     assert 'data-action="approve"' not in positive(inspection | {"items": conflicting})
 
 
-def test_web_decision_patches_feishu_and_keeps_receipt_on_patch_failure(tmp_path):
+@pytest.mark.parametrize("failure", [OSError, IncompleteRead])
+def test_web_decision_patches_feishu_and_keeps_receipt_on_patch_failure(
+    tmp_path, failure
+):
     import json
 
     from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
@@ -501,7 +506,7 @@ def test_web_decision_patches_feishu_and_keeps_receipt_on_patch_failure(tmp_path
 
         def request(self, url, body, headers, timeout, *, method="POST"):
             if method == "PATCH" and self.fail:
-                raise OSError("fixture unavailable")
+                raise failure(b"fixture unavailable")
             return super().request(url, body, headers, timeout, method=method)
 
     service, _, broker = approval_case(

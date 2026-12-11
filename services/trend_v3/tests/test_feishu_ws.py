@@ -425,3 +425,18 @@ def test_unauthorized_operator_writes_bounded_private_diagnostic(tmp_path):
         assert log.stat().st_size <= 64 * 1024
         assert log.read_text().endswith(" unauthorized_open_id=ou_NewFixture\n")
     assert not binance_writes(broker)
+
+
+def test_websocket_bootstrap_classifies_truncated_protocol_response(tmp_path):
+    from http.client import IncompleteRead
+
+    from trend_v3.feishu_ws import bootstrap_endpoint
+    from trend_v3.interactive_notify import NotificationError
+
+    notifier = make_notifier(tmp_path, CardHTTP())
+
+    def truncated(*args):
+        raise IncompleteRead(b"fixture partial endpoint response")
+
+    with pytest.raises(NotificationError):
+        bootstrap_endpoint(notifier, request_json=truncated)
