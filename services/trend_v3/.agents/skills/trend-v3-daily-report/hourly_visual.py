@@ -593,6 +593,7 @@ def clear_completion(state, scope, name, *, retain_class_completion=False):
     ):
         state.get(index, {}).pop(name, None)
     scope.get("class_member_targets", {}).pop(name, None)
+    scope.get("member_watermarks", {}).pop(name, None)
     if not retain_class_completion:
         scope.get("class_completed_records", {}).pop(name, None)
         scope.get("class_completed_stamps", {}).pop(name, None)
@@ -1212,8 +1213,7 @@ def board_observation(state, args, board, observed):
             and board_text(row.get("source"))
         )
     elif prior_pending or pending_series or pending_subpools:
-        carried = set(prior_changed).union(prior_lagging_changed) & prior_pending.keys()
-        unfinished = carried.union(pending_series, pending_subpools)
+        unfinished = set(prior_pending).union(pending_series, pending_subpools)
         for name in unfinished.intersection(rows_by_name):
             row = rows_by_name[name]
             facts = roster_facts[name]
@@ -1231,14 +1231,14 @@ def board_observation(state, args, board, observed):
             key = ["class", version]
             in_flight = pending_series.get(name) or pending_subpools.get(name, {})
             if not pending_class_matches(in_flight, key, row_date):
-                if name not in carried or not pending_class_matches(
+                if name not in prior_pending or not pending_class_matches(
                     prior_pending[name], key, row_date,
                 ):
                     continue
                 direction = verified_parent_direction(row)
                 prior_direction = prior_completion_direction(scope, name, key, row_date)
                 if (
-                    direction is None or direction == prior_direction
+                    (direction is not None and direction == prior_direction)
                     or (prior_direction is None and class_completion_pages(
                         scope, name, key, row_date, row.get("market"),
                     ))
@@ -2060,6 +2060,33 @@ def subpool_close_pairs(candidate, facts):
     return [list(pair) for pair in sorted(pairs)]
 
 
+def member_watermark_scope(candidate):
+    return [
+        candidate["version"], candidate["row_date"], candidate.get("direction_since"),
+    ]
+
+
+def member_watermark(scope, name, candidate):
+    previous = scope.get("member_watermarks", {}).get(name, {})
+    if previous.get("scope") == member_watermark_scope(candidate):
+        return previous
+    return {}
+
+
+def record_member_watermark(
+    scope, name, candidate, observed, mode, page, *,
+    directory_scope=None, invalidated=False,
+):
+    previous_at = instant(member_watermark(scope, name, candidate).get("observed_at"))
+    if previous_at is None or observed >= previous_at:
+        scope.setdefault("member_watermarks", {})[name] = {
+            "scope": member_watermark_scope(candidate),
+            "observed_at": observed.isoformat(),
+            "mode": mode, "page": page, "directory_scope": directory_scope or {},
+            "invalidated": invalidated,
+        }
+
+
 def subpool_observation(state, scope, args, payload, candidate, page_stamp, observed):
     if candidate.get("parent_temperature_verified") is not True:
         return {"status": "unverified", "complete": False}
@@ -2077,6 +2104,19 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         return {"status": "unverified", "complete": False}
     tracker = scope.setdefault("pending_subpools", {})
     progress = candidate.get("subpools") or {}
+    manifest_scope = progress.get("directory_scope", {})
+    payload_scope = subpool_directory_scope(payload)
+    observation_scope = payload_scope if directory else payload_scope or manifest_scope
+    previous = member_watermark(scope, name, candidate)
+    previous_at = instant(previous.get("observed_at"))
+    if previous_at is not None and (
+        observed < previous_at
+        or (observed == previous_at and (
+            previous["mode"] == "direct" or previous["invalidated"]
+            or observation_scope != previous["directory_scope"]
+        ))
+    ):
+        return {"status": "unverified", "complete": False}
     if progress and not revalidate_pending_scan(
         progress, name, None, args.day, observed, candidate.get("target_evidence"),
         records_key="subpool_records",
@@ -2088,7 +2128,6 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
     latest_manifest = instant(
         progress.get("latest_observed_at") or progress.get("observed_at"),
     )
-    payload_scope = subpool_directory_scope(payload)
     scope_changed = payload_scope != progress.get("directory_scope", {})
     spec = None
     if directory:
@@ -2145,12 +2184,18 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         progress["required"] = list(specs)
         progress["latest_observed_at"] = observed.isoformat()
         candidate["subpools"] = tracker[name] = progress
-        candidate.pop("series", None)
-        scope.get("pending_series", {}).pop(name, None)
     elif not directory and scan_complete:
         progress["completed"].append(subpool)
         progress["subpool_records"][subpool] = page_record
         tracker[name] = progress
+    if board_text(payload.get("source")):
+        if directory:
+            candidate.pop("series", None)
+            scope.get("pending_series", {}).pop(name, None)
+        record_member_watermark(
+            scope, name, candidate, observed, "subpool", page,
+            directory_scope=observation_scope, invalidated=directory and not progress,
+        )
     pending = unfinished_drilldowns(progress)
     complete = scan_complete and not pending
     if complete:
@@ -2208,6 +2253,17 @@ def members_observation(state, args, payload, observed):
         return subpool_observation(
             state, scope, args, payload, candidate, page_stamp, observed,
         )
+    watermark = member_watermark(scope, name, candidate)
+    watermark_at = instant(watermark.get("observed_at"))
+    older_first_level = (
+        page == CLASS_COMPONENTS and watermark_at is not None
+        and observed < watermark_at
+    )
+    if watermark_at is not None and (
+        (watermark["mode"] == "subpool" and observed <= watermark_at)
+        or (older_first_level and watermark.get("page") != SERIES_COMPONENTS)
+    ):
+        return {"status": "unverified", "complete": False}
     series = payload.get("series")
     subpools = candidate.get("subpools")
     if page == CLASS_COMPONENTS and subpools and observed <= instant(
@@ -2267,6 +2323,12 @@ def members_observation(state, args, payload, observed):
         changes = []
     else:
         identities = required_option_series_identities(facts) if scan_complete else None
+        # A newer series leaf does not supersede its verified first-level manifest.
+        if older_first_level and (
+            observed != latest_manifest_read or not identities
+            or identities != parent_scan.get("identities")
+        ):
+            return {"status": "unverified", "complete": False}
         if identities is None:
             scan_complete = False
         if scan_complete:
@@ -2275,9 +2337,6 @@ def members_observation(state, args, payload, observed):
                 and identities != parent_scan.get("identities")
             ):
                 return {"status": "unverified", "complete": False}
-            if subpools:
-                scope.get("pending_subpools", {}).pop(name, None)
-                candidate.pop("subpools", None)
             if identities:
                 # An identical manifest continues the verified series scan.
                 # A changed roster supersedes that manifest's completion proof.
@@ -2305,6 +2364,16 @@ def members_observation(state, args, payload, observed):
         changes = member_changes(
             facts, scan_complete, previous, previous_complete,
             stale_facts, previous_stale,
+        )
+    if page in (CLASS_COMPONENTS, SERIES_COMPONENTS) and board_text(
+        payload.get("source"),
+    ):
+        if page == CLASS_COMPONENTS:
+            scope.get("pending_subpools", {}).pop(name, None)
+            candidate.pop("subpools", None)
+        invalidated = page == CLASS_COMPONENTS and not scan_complete and bool(subpools)
+        record_member_watermark(
+            scope, name, candidate, observed, "direct", page, invalidated=invalidated,
         )
     complete = scan_complete and not pending
     if complete:
@@ -3253,6 +3322,12 @@ def project_subpool_coverage(
     }
 
 
+def class_member_page_identity(record):
+    if record.get("subpool_directory"):
+        return "subpool", subpool_directory_scope(record)
+    return "direct", {}
+
+
 def project_visual_classes(
     scans, board, series_scans, *, subpool_scans=(), report_day=None,
     effective_proofs=None,
@@ -3316,14 +3391,18 @@ def project_visual_classes(
             (entry for entry in reversed(candidates) if entry["complete"]),
             candidates[-1],
         )
-        if scan["complete"] and scan.get("subpool_directory"):
-            directory_scope = subpool_directory_scope(scan)
+        ambiguous_completion = False
+        if scan["complete"]:
+            scan_at = instant(scan["observed_at"])
+            page_identity = class_member_page_identity(scan)
             if any(
-                instant(entry["observed_at"]) > instant(scan["observed_at"])
-                and not same_subpool_directory(entry, directory_scope)
+                instant(entry["observed_at"]) >= scan_at
+                and class_member_page_identity(entry) != page_identity
                 for entry in candidates
             ):
                 scan = candidates[-1]
+                # Only an equal-time conflict can leave the replacement complete.
+                ambiguous_completion = scan["complete"]
         result = select_fields(scan, (
             "complete", "version", "row_date", "page_timestamp", "observed_at",
             "source", "members", "stale_members",
@@ -3381,8 +3460,13 @@ def project_visual_classes(
             if pending or conflict:
                 result.update(complete=False, pending_series=pending)
         else:
+            direct_entries = []
+            for entry in reversed(candidates):
+                if entry.get("subpool_directory"):
+                    break
+                direct_entries.append(entry)
             merged = {}
-            for entry in candidates:
+            for entry in reversed(direct_entries):
                 for field in ("members", "stale_members"):
                     for row in entry[field]:
                         identity = tuple(row[key] for key in IDENTITY)
@@ -3391,6 +3475,8 @@ def project_visual_classes(
                 result[field] = [
                     row for bucket, row in merged.values() if bucket == field
                 ]
+        if ambiguous_completion:
+            result["complete"] = False
         if parent is None:
             historical[name] = result | {"status": "historical"}
         elif not matching:
