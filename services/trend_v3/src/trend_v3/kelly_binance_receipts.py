@@ -16,7 +16,11 @@ from .binance_demo_probe import (
     redact_payload,
 )
 from .kelly_ledger import _amount, _decimal_text, _timestamp
-from .kelly_paper_receipts import DOCUMENT_SCHEMA, RECEIPT_SCHEMA
+from .kelly_paper_receipts import (
+    DOCUMENT_SCHEMA,
+    RECEIPT_SCHEMA,
+    _receipt_opening_chain,
+)
 from .kelly_paper_source import (
     authorized_attempt,
     frozen_report,
@@ -61,9 +65,12 @@ def _natural(value):
 
 def _order_attempts(execution_db, root, report, account):
     openings = defaultdict(list)
+    history = defaultdict(dict)
     with read_execution(execution_db) as (db, schemas):
         snapshot = report_execution(db, schemas, report)
         for attempt in snapshot.attempts:
+            key = (attempt["economic_key"], attempt["item"])
+            history[key][attempt["number"]] = attempt
             if not attempt["order_id"] or attempt["state"] not in _ORDER_STATES:
                 continue
             plan = snapshot.plans[attempt["plan"]]
@@ -76,7 +83,7 @@ def _order_attempts(execution_db, root, report, account):
                 and line.get("action") not in EXIT_ACTIONS
             ):
                 authorized_attempt(attempt["token"], snapshot)
-                openings[attempt["plan"], attempt["item"]].append((attempt, line))
+                openings[key].append((attempt, line))
 
         tokens = set()
         for row in db.execute(
@@ -100,9 +107,12 @@ def _order_attempts(execution_db, root, report, account):
         exits = held_exit_attempts(db, schemas, root.resolve(), report, tokens)
 
     rounds = {}
-    for entries in openings.values():
+    for key, entries in openings.items():
+        entries.sort(key=lambda entry: entry[0]["number"])
+        if not _receipt_opening_chain(entries[-1][0], history[key], snapshot.plans):
+            raise ValueError("Binance opening attempts do not share a verified chain")
         anchor = None
-        for attempt, line in sorted(entries, key=lambda entry: entry[0]["number"]):
+        for attempt, line in entries:
             order_id = attempt["order_id"]
             if anchor is None and (quantity_decimal(attempt["filled"]) or 0) > 0:
                 anchor = order_id

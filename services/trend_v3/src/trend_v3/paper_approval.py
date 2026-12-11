@@ -1194,7 +1194,11 @@ class ApprovalService:
                 "reason": "ray_denied",
             }
         attempt = entry.attempt(store, line)
-        if attempt is not None:
+        approved_at = instant(approved["at"]) if approved is not None else None
+        if attempt is not None and not (
+            approved_at is not None and approved_at >= opens
+            and entry.first_not_submitted(attempt)
+        ):
             return result | self._receipt(attempt, line)
         if approved is not None and now < opens:
             return result | {
@@ -1204,13 +1208,23 @@ class ApprovalService:
         if approved is not None:
             decision = entry.decision(store, plan["id"], line) or {}
             reason = decision.get("reason")
-            if reason is None and instant(approved["at"]) < opens:
-                if now <= opens + OPEN_WAKE_SLACK:
+            if reason is None and approved_at is not None:
+                if approved_at < opens:
+                    if now <= opens + OPEN_WAKE_SLACK:
+                        return result | {
+                            "state": "queued_preopen",
+                            "state_text": "已同意 · 开盘报单处理中",
+                        }
+                    reason = "missed_open"
+                elif now >= late_deadline(line, approved_at):
+                    reason = "late_dispatch_deadline"
+                elif late_trade_date(line, approved_at) and late_trade_date(line, now):
                     return result | {
                         "state": "queued_preopen",
-                        "state_text": "已同意 · 开盘报单处理中",
+                        "state_text": "已同意 · 盘中报单处理中",
                     }
-                reason = "missed_open"
+            if reason is None and attempt is not None:
+                return result | self._receipt(attempt, line)
             reason = reason or "approval_evidence_unavailable"
             return result | {
                 "state": "blocked",

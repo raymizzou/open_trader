@@ -14572,7 +14572,7 @@ def test_preopen_hk_future_uses_its_own_verified_calendar(tmp_path):
 @pytest.mark.parametrize(
     "reservation", [
         "preopen", "at_wake_deadline", "missed_open", "active", "retry",
-        "expired_retry", "late", "expired_late",
+        "expired_retry", "late", "expired_late", "late_after_missed_open",
     ],
 )
 def test_wave_expansion_sizes_new_opening_after_carried_commitments(
@@ -14606,6 +14606,16 @@ def test_wave_expansion_sizes_new_opening_after_carried_commitments(
     elif reservation == "missed_open":
         at = OPEN + timedelta(minutes=3)
         assert not service.approved_openings(first["id"], now=at)
+    elif reservation == "late_after_missed_open":
+        at = OPEN + timedelta(seconds=3)
+        [missed] = service.submit(first["id"], now=at)
+        assert missed["reason"] == "missed_open"
+        at += timedelta(seconds=1)
+        reply = approval(
+            first, at, event_id="new-late-reply", late_timing_disclosed=True,
+        )
+        assert service.approve(first["id"], reply, now=at)
+        at += timedelta(seconds=1)
     elif reservation in {"late", "expired_late"}:
         at = approved_at + timedelta(seconds=1)
         if reservation == "expired_late":
@@ -14632,6 +14642,18 @@ def test_wave_expansion_sizes_new_opening_after_carried_commitments(
         if reservation == "expired_retry":
             at += paper_entry.RETRY_EXPIRY + timedelta(seconds=1)
     second = plan("AAA", "BBB", now=at, expand=True)
+    if reservation == "at_wake_deadline":
+        [opened] = service.submit(first["id"], now=at)
+        assert opened["state"] == "active", opened.get("reason")
+        assert second["id"] == first["id"]
+        assert [order[0] for order in broker.orders] == ["US.AAA"]
+        next_plan = plan("AAA", "BBB", now=at, expand=True)
+        assert next_plan["id"] != first["id"]
+        assert first["id"] in next_plan["carried_attempt_plans"][approved["item"]]
+        return
+    if reservation in {"late", "late_after_missed_open"}:
+        assert second["id"] == first["id"]
+        return
     assert second["id"] != first["id"]
     if reservation in {"active", "expired_retry", "missed_open", "expired_late"}:
         assert {line["code"] for line in second["lines"]} == {"US.AAA", "US.BBB"}
@@ -14639,6 +14661,9 @@ def test_wave_expansion_sizes_new_opening_after_carried_commitments(
             outcomes = service.submit(second["id"], now=at, item=approved["item"])
             assert [outcome["reason"] for outcome in outcomes] == ["missed_open"]
             assert not broker.orders
+        if reservation == "expired_late":
+            [unlocked] = [line for line in second["lines"] if line["code"] == "US.BBB"]
+            assert unlocked["notional"] == "2000"
         return
     assert second["lines"] == [approved]
     assert any(

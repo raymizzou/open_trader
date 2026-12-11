@@ -360,9 +360,12 @@ class PaperEntry:
                 and taipei_day == report_day + timedelta(days=1)
             ):
                 raise ValueError("report date must match the current scheduled report")
-            approvals, decisions, preserved = self._wave_commitments(
-                store, previous
+            commitments = self._wave_commitments(
+                store, previous, now
             ) if expanding else ({}, {}, [])
+            if commitments is None:
+                return previous
+            approvals, decisions, preserved = commitments
             saved_openings = {
                 self.economic_key(line): line
                 for line in preserved if line.get("action") not in EXIT_ACTIONS
@@ -523,19 +526,50 @@ class PaperEntry:
             self.freeze_positions(now)
         return plan
 
-    def _wave_commitments(self, store, previous):
+    def _wave_commitments(self, store, previous, now):
+        """Preserve settled commitments and defer an opening with dispatch due."""
         plan_id = previous["id"]
         approvals = self.approvals(store, plan_id)
         decisions = {
             row["item"]: row
             for row in store.execute("SELECT * FROM decisions WHERE plan=?", (plan_id,))
         }
-        preserved = [
-            dict(line)
-            for line in previous["lines"]
-            if line["item"] in approvals or line["item"] in decisions
-            or self.attempt(store, line) is not None
-        ]
+        preserved = []
+        for line in previous["lines"]:
+            item = line["item"]
+            approval = approvals.get(item)
+            attempt = self.attempt(store, line)
+            if approval is None and item not in decisions and attempt is None:
+                continue
+            preserved.append(dict(line))
+            if (
+                item in decisions or approval is None
+                or (quantity_decimal(approval["quantity"]) or 0) <= 0
+            ):
+                continue
+            opens, approved_at = instant(line["opens_at"]), instant(approval["at"])
+            if approved_at is None:
+                continue
+            if approved_at < opens:
+                if attempt is not None:
+                    continue
+                if now < opens:
+                    continue
+                if now <= opens + OPEN_WAKE_SLACK:
+                    return None
+                reason = "missed_open"
+            else:
+                if attempt is not None and not self.first_not_submitted(attempt):
+                    continue
+                if now < late_deadline(line, approved_at):
+                    if (
+                        late_trade_date(line, approved_at)
+                        and late_trade_date(line, now)
+                    ):
+                        return None
+                    continue
+                reason = "late_dispatch_deadline"
+            decisions[item] = {"state": "skipped", "reason": reason}
         return approvals, decisions, preserved
 
     def _carried_opening_reservations(
@@ -980,6 +1014,10 @@ class PaperEntry:
             result["items"] = selected
             if decision == "approve" and (late := set(opened).intersection(selected)):
                 result["late_items"] = [item for item in selected if item in late]
+                store.executemany(
+                    "DELETE FROM decisions WHERE plan=? AND item=?",
+                    [(plan_id, item) for item in result["late_items"]],
+                )
             return result
 
     @staticmethod

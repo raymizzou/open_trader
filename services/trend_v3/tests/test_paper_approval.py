@@ -1975,6 +1975,85 @@ def test_same_revision_wave_expands_without_losing_exit_state(
         assert service.inspect_report(DAY)["plan_id"] == expanded["plan_id"]
 
 
+@pytest.mark.parametrize("expired", [False, True], ids=["dispatch", "expired"])
+def test_wave_expansion_preserves_pending_intraday_dispatch(
+    tmp_path, monkeypatch, capsys, expired,
+):
+    import json
+    from datetime import timedelta
+
+    from test_paper_crypto_exec import binance_writes, fill_orders
+
+    from trend_v3 import paper_approval, paper_cli
+    from trend_v3.paper_entry import late_deadline
+
+    now = NOW
+    ready = ["Verified board group"]
+
+    def readiness(*_args):
+        return {
+            "wave_ready": True,
+            "openings_ready": True,
+            "ready_classes": ready.copy(),
+            "waiting_classes": [],
+            "pending_drill_classes": [] if len(ready) == 2 else ["Short crypto"],
+        }
+
+    monkeypatch.setattr(paper_approval, "wave_readiness", readiness)
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: now)
+    service, _, http = approval_case(tmp_path, eth=True, clock=lambda: now)
+    initial = service.inspect_report(DAY)
+    plan = service._current(DAY)[0]
+    [line] = plan["lines"]
+    assert line["code"] == "CC.BTCUSDT"
+    assert initial["plan_id"] == plan["id"]
+    fill_orders(http, {"BTCUSDT": (62101, line["quantity"], "198")})
+
+    now += timedelta(seconds=2)
+    reply = test_paper_entry.approval(
+        plan, now, owner=plan["owner"], session=plan["session"],
+        delivered_at=NOW.isoformat(), late_timing_disclosed=True,
+    )
+    with service._live(service._scope(DAY, plan), DAY, reply=reply) as entry:
+        decision = entry.record_reply(plan["id"], reply, now=now)
+        assert decision["late_items"] == [line["item"]]
+        ready.append("Short crypto")
+        now = late_deadline(line, now) if expired else now + timedelta(seconds=1)
+        during = service.inspect_report(DAY)
+
+        paper_cli.submit_late(
+            entry, plan, reply, decision, replies=list,
+            record=lambda _: pytest.fail("unexpected withdrawal"), seen=set(),
+        )
+        [receipt] = json.loads(capsys.readouterr().out)["results"]
+        writes = [
+            path for path, _ in binance_writes(http) if path == "/fapi/v1/order"
+        ]
+        if expired:
+            assert writes == []
+            assert during["plan_id"] != plan["id"]
+            items = {item["code"]: item for item in during["items"]}
+            assert items["CC.BTCUSDT"]["reason"] == "late_dispatch_deadline"
+            assert items["CC.ETHUSDT"]["state"] == "actionable"
+            return
+
+        assert receipt["state"] == "filled", receipt.get("reason")
+        assert writes == ["/fapi/v1/order"]
+        assert during["plan_id"] == plan["id"]
+        assert next(
+            item for item in during["items"] if item["code"] == "CC.BTCUSDT"
+        )["state"] == "queued_preopen"
+
+    expanded = service.inspect_report(DAY)
+    assert expanded["plan_id"] != plan["id"]
+    items = {item["code"]: item for item in expanded["items"]}
+    assert items["CC.ETHUSDT"]["state"] == "actionable"
+    retained = items["CC.BTCUSDT"]
+    assert (retained["state"], retained["order_id"], retained["filled"]) == (
+        "filled", "62101", line["quantity"],
+    )
+
+
 @pytest.mark.parametrize("complete", [True, False])
 def test_readable_board_replaces_archived_class_key_with_current_page_key(
     tmp_path, complete,

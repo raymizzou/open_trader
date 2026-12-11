@@ -219,6 +219,41 @@ class ReceiptTransport(DemoHTTP):
         monkeypatch.setattr(_FuturesDemoTransport, "_open", request)
 
 
+def test_collect_binance_and_sync_import_cross_plan_fills_in_one_round(
+    tmp_path, monkeypatch, capsys,
+):
+    opened, _, retry = crypto_exit.open_split_crypto(tmp_path, monkeypatch, capsys)
+    lookup = opened.http.responses["GET", "/fapi/v1/order"]
+    anchor = lookup({"origClientOrderId": opened.orders["BTCUSDT"]})
+    supplement = lookup({"origClientOrderId": retry["token"]})
+    assert anchor["status"] == "CANCELED"
+    fake = ReceiptTransport([
+        (anchor, NOW + timedelta(seconds=2), "0.03"),
+        (supplement, opened.clock.at - timedelta(seconds=1), "0.04"),
+    ])
+    fake.install(monkeypatch, clock=opened.clock)
+    package = tmp_path / "receipts"
+    package.mkdir(mode=0o700)
+    ledger = package / "kelly.sqlite"
+    audit(opened, capsys, "init", "--ledger", ledger)
+    summary = audit(
+        opened, capsys, "collect-binance", "--output-dir", package, "--credentials",
+        tmp_path / ".config/trend-v3/paper-entry/binance-demo.json",
+    )
+    assert (summary["orders"], summary["deals"]) == (2, 2)
+    manifest = Path(summary["manifest"])
+    for _ in range(2):
+        result = audit(
+            opened, capsys, "sync", "--ledger", ledger, "--receipts", manifest,
+        )
+        assert result["kelly"]["open_rounds"] == result["kelly"]["rounds"] == 1
+        entries = sql(ledger, "SELECT quantity FROM trade_events ORDER BY occurred_at")
+        assert entries == [("0.0008",), ("0.0011",)]
+        assert sum(Decimal(quantity) for (quantity,) in entries) == Decimal("0.0019")
+    [_, later] = json.loads(manifest.read_bytes())["orders"]
+    assert later["opening_order_id"] == str(anchor["orderId"])
+
+
 def test_collect_binance_builds_verified_package_and_distinguishes_unknown_vs_zero_costs(  # noqa: E501
     tmp_path,
     monkeypatch,

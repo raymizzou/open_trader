@@ -2250,12 +2250,8 @@ def test_safety_guards_tab_only_policy_unknown_no_replay_inventory_mismatch_and_
         broker.close()
 
 
-def test_cross_plan_crypto_retry_retains_origin_for_next_report(
-    tmp_path, monkeypatch, capsys,
-):
+def open_split_crypto(tmp_path, monkeypatch, capsys):
     from test_held_exit import expand_opening_report
-
-    from trend_v3.paper_authority import latest_report
 
     opened = open_crypto(
         tmp_path, monkeypatch, capsys, eth=False,
@@ -2304,7 +2300,16 @@ def test_cross_plan_crypto_retry_retains_origin_for_next_report(
             (expanded["id"],),
         ).fetchone()
         assert retry["reconciled"] is not None
+        return opened, expanded, dict(retry)
 
+
+def test_cross_plan_crypto_retry_retains_origin_for_next_report(
+    tmp_path, monkeypatch, capsys,
+):
+    from trend_v3.paper_authority import latest_report
+
+    opened, expanded, retry = open_split_crypto(tmp_path, monkeypatch, capsys)
+    token = opened.orders["BTCUSDT"]
     opened.clock.at += timedelta(days=1)
     [held] = stock_origins(opened.root, opened.clock.at)
     origin = held["origin"]
