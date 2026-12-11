@@ -6404,6 +6404,50 @@ def test_dated_projection_blocks_watch_eligible_when_parent_not_updated_or_flat(
     assert projected_asset()["watch_eligible"] is True
 
 
+@pytest.mark.parametrize(("short", "label", "keep_trend", "eligible"), [
+    (False, None, True, False),
+    (False, "凉转寒", True, False),
+    (True, "温转热", True, False),
+    (False, "温转热", True, True),
+    (True, "凉转寒", True, True),
+    (False, "温转热", False, True),
+    (True, "凉转寒", False, True),
+])
+def test_threshold_watch_eligibility_requires_verified_direction_label(
+    short, label, keep_trend, eligible,
+):
+    from test_hourly_collection import control
+
+    report, _ = test_paper_entry.report("ABC", short=short)
+    day, target = report["date"], report["board_date"]
+    report.update(selection_mode="threshold-v1", cutoff=f"{day}T08:30:00+08:00")
+    direction = "short" if short else "long"
+    [group] = report[direction]
+    [asset] = group["direct"]
+    collection = report["collection"]
+    collection["parent_board"] = {
+        "state": "verified", "source": "fixture parent", "version": "v1",
+        "observed_at": f"{day}T08:00:00+08:00", "temperature_schema": 1,
+        "groups": [{
+            "name": group["name"], "row_date": target, "market": "US",
+            "strength": 17 if short else 83, "temperature": "凉" if short else "温",
+        }],
+    }
+    prefix = f"/{direction}/0/direct/0"
+    evidence = collection["evidence"]
+    events = [label] if label is not None else []
+    asset["signal_events"] = evidence[f"{prefix}/signal_events"]["value"] = events
+    temperature = asset["trend"]
+    if not keep_trend:
+        del asset["trend"], evidence[f"{prefix}/trend"]
+
+    projected, _ = control().dated_projection(report)
+    [card] = projected[direction][0]["direct"]
+    assert card["_card_current"] is True and card["signal_events"] == events
+    assert card.get("trend") == (temperature if keep_trend else None)
+    assert card["watch_eligible"] is eligible
+
+
 def test_daily_reader_uses_cash_alias_for_calendar_only(tmp_path):
     from test_hourly_collection import control
     from test_market_calendars import alias_equity_calendar, run_calendar_override_cli

@@ -1362,6 +1362,226 @@ def observation_removed(record):
     return record.get("removed") is True or record.get("isRemoved") is True
 
 
+def hourly_member_identity(member, market):
+    source_market = member.get("market")
+    return (
+        identity(member.get("instrument_id")),
+        BRIDGE_MARKETS.get(source_market, source_market),
+        observation_product(member.get("instrument_type"), market),
+    )
+
+
+def active_window_contains(scan, active):
+    observed = instant(scan.get("observed_at"))
+    first = instant(active.get("first_observed_at"))
+    last = instant(active.get("observed_at"))
+    return (
+        (first is None or (observed is not None and observed >= first))
+        and (last is None or (observed is not None and observed <= last))
+    )
+
+
+def active_manifest_scans(document, scan, active, *, directory):
+    readings = document.get("member_observations")
+    if not isinstance(readings, list):
+        return []
+    return [
+        entry for entry in readings
+        if isinstance(entry, dict) and entry.get("complete") is True
+        and (entry.get("subpool_directory") is True) == directory
+        and entry.get("group") == scan["group"]
+        and entry.get("version") == active.get("version")
+        and entry.get("row_date") == active.get("row_date")
+        and (directory or active_window_contains(entry, active))
+    ]
+
+
+def resolved_manifest(candidates, active):
+    return next((
+        entry for entry in reversed(candidates)
+        if entry.get("observed_at") == active.get("observed_at")
+        and entry.get("page_timestamp") == active.get("page_timestamp")
+    ), active)
+
+
+def manifest_matches_leaf(scan, manifest_at, manifest_page, *, require_fields):
+    default_anchor = None if require_fields else manifest_at
+    default_page = None if require_fields else scan.get("page_timestamp")
+    if manifest_page is not None and scan.get(
+        "manifest_page_timestamp", default_page,
+    ) != manifest_page:
+        return False
+    if manifest_at is None:
+        return True
+    observed, anchor = instant(scan.get("observed_at")), instant(manifest_at)
+    return (
+        scan.get("manifest_observed_at", default_anchor) == manifest_at
+        and observed is not None and anchor is not None and observed >= anchor
+    )
+
+
+def resolved_subpool_hits(document, scan, active):
+    coverage = active.get("subpool_coverage")
+    name = scan.get("subpool")
+    if (
+        not isinstance(coverage, dict) or scan.get("complete") is not True
+        or scan.get("proxy_mode") != "direct"
+        or name not in (coverage.get("completed_subpools") or ())
+        or any(scan.get(key) != coverage.get(key) for key in (
+            "directory_group", "breadcrumb",
+        ))
+    ):
+        return None
+    candidates = active_manifest_scans(document, scan, active, directory=True)
+    manifest = resolved_manifest(candidates, active)
+    if not manifest_matches_leaf(
+        scan, manifest.get("manifest_observed_at", manifest.get("observed_at")),
+        manifest.get("manifest_page_timestamp", manifest.get("page_timestamp")),
+        require_fields=True,
+    ):
+        return None
+    members = active.get("members")
+    if isinstance(members, list):
+        directory_row = next((
+            member for member in members if isinstance(member, dict)
+            and not observation_removed(member) and member.get("name") == name
+        ), None)
+        if (
+            directory_row is None or directory_row.get("inverse_proxy") is True
+            or [directory_row.get(key) for key in (
+                "market", "instrument_type", "instrument_id",
+            )] != scan.get("subpool_identity")
+        ):
+            return None
+    return coverage.get("direct_hits")
+
+
+def is_option_manifest_member(member):
+    return isinstance(member, dict) and not observation_removed(member) and (
+        member.get("instrument_type") == "option_series"
+        or member.get("requires_series_drilldown") is True
+    )
+
+
+def hourly_option_series(members):
+    series = {}
+    for member in members:
+        if is_option_manifest_member(member) and {"温转热", "凉转寒"}.intersection(
+            member.get("signals") or (),
+        ):
+            name = member.get("name", member.get("instrument_id"))
+            if name in series:
+                raise ValueError("own observation option-series manifest is ambiguous")
+            series[name] = [member.get(key) for key in (
+                "market", "instrument_type", "instrument_id",
+            )]
+    return series
+
+
+def resolved_option_series_matches(document, scan, active):
+    identities = hourly_option_series(active["members"])
+    name = scan.get("series")
+    if name not in identities or scan.get("series_identity") != identities[name]:
+        return False
+    candidates = active_manifest_scans(document, scan, active, directory=False)
+    manifest = resolved_manifest(candidates, active)
+    manifest_at = manifest.get("observed_at")
+    manifest_page = manifest.get("page_timestamp")
+    observed_at = instant(manifest_at)
+    anchor_at = instant(manifest.get("manifest_observed_at"))
+    anchor_page = manifest.get("manifest_page_timestamp")
+    if anchor_at is not None and observed_at is not None and anchor_at < observed_at:
+        anchor_scans = [
+            entry for entry in candidates
+            if instant(entry.get("observed_at")) == anchor_at
+        ]
+        if any(
+            entry.get("observed_at") == manifest["manifest_observed_at"]
+            and entry.get("page_timestamp") == anchor_page
+            for entry in anchor_scans
+        ) and all(
+            hourly_option_series(entry["members"]) == identities
+            for entry in anchor_scans
+        ):
+            manifest_at, manifest_page = manifest["manifest_observed_at"], anchor_page
+    if any(
+        instant(entry.get("observed_at")) == observed_at
+        and hourly_option_series(entry["members"]) != identities
+        for entry in candidates
+    ):
+        return False
+    return manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=False)
+
+
+def resolved_series_matches(document, scan, active, product):
+    members, name = active.get("members"), scan.get("series")
+    if (
+        "subpool_coverage" in active or not isinstance(members, list)
+        or scan.get("complete") is not True
+        or name in (active.get("pending_series") or ())
+    ):
+        return False
+    series_identity = scan.get("series_identity")
+    if (
+        product == "option"
+        or (
+            isinstance(series_identity, list) and len(series_identity) == 3
+            and series_identity[1] == "option_series"
+        )
+        or any(is_option_manifest_member(member) for member in members)
+    ):
+        return resolved_option_series_matches(document, scan, active)
+    if text(name) and not any(
+        isinstance(member, dict) and not observation_removed(member)
+        and member.get("instrument_type") == "futures_series"
+        and (member.get("name") or member.get("instrument_id")) == name
+        for member in members
+    ):
+        return False
+    active_page = active.get("page_timestamp")
+    if active_page is not None and scan.get(
+        "manifest_page_timestamp", scan.get("page_timestamp"),
+    ) != active_page:
+        return False
+    if active.get("observed_at") is not None and "manifest_observed_at" in scan:
+        anchor = instant(scan["manifest_observed_at"])
+        active_at = instant(active["observed_at"])
+        observed = instant(scan.get("observed_at"))
+        return (
+            anchor is not None and active_at is not None and observed is not None
+            and anchor <= min(active_at, observed)
+        )
+    return True
+
+
+def resolved_hourly_member_matches(document, bucket, scan, active, row, record):
+    market = BRIDGE_MARKETS.get(row["market"], row["market"])
+    product = observation_product(row["instrument_type"], market)
+    if bucket == "series_observations":
+        return resolved_series_matches(document, scan, active, product)
+    if bucket == "subpool_observations":
+        candidates = resolved_subpool_hits(document, scan, active)
+    else:
+        if "subpool_coverage" in active or not active_window_contains(scan, active):
+            return False
+        if active.get("complete") is True and (
+            scan.get("complete") is not True
+            or scan.get("observed_at") != active.get("observed_at")
+            or scan.get("page_timestamp") != active.get("page_timestamp")
+        ):
+            return False
+        candidates = active.get("members")
+    expected_identity = (identity(row["identity"]), market, product)
+    return isinstance(candidates, list) and any(
+        isinstance(member, dict) and not observation_removed(member)
+        and hourly_member_identity(member, market) == expected_identity
+        and (member.get("code") or member.get("instrument_id")) == row["code"]
+        and member.get("data_date") == record.get("data_date")
+        and member.get("signals") == record.get("signals")
+        for member in candidates
+    )
+
+
 def verify_hourly_member_scope(document, match, row, record, cutoff):
     bucket, scan_index = match.groups()
     scan = location_value(document, f"$.{bucket}[{scan_index}]")
@@ -1378,17 +1598,20 @@ def verify_hourly_member_scope(document, match, row, record, cutoff):
     if cutoff is not None:
         observation_times(scan, OBSERVATION_CLOCKS, cutoff)
     classes = document.get("classes")
-    if not isinstance(classes, dict):
-        return
-    active = classes.get(row["group"])
-    if (
-        not isinstance(active, dict)
-        or active.get("status") not in ("complete", "partial")
-        or not scan.get("version") or day(scan.get("row_date")) is None
-        or scan["version"] != active.get("version")
-        or scan["row_date"] != active.get("row_date")
-    ):
-        raise ValueError("own observation class is inactive")
+    if isinstance(classes, dict):
+        active = classes.get(row["group"])
+        if (
+            not isinstance(active, dict)
+            or active.get("status") not in ("complete", "partial")
+            or not scan.get("version") or day(scan.get("row_date")) is None
+            or scan["version"] != active.get("version")
+            or scan["row_date"] != active.get("row_date")
+        ):
+            raise ValueError("own observation class is inactive")
+        if ("members" in active or "subpool_coverage" in active) and not (
+            resolved_hourly_member_matches(document, bucket, scan, active, row, record)
+        ):
+            raise ValueError("own observation member is not in the resolved class")
 
     scope = ("group", "version", "row_date")
     if bucket != "member_observations":
@@ -1413,13 +1636,11 @@ def verify_hourly_member_scope(document, match, row, record, cutoff):
             is_later = index > int(scan_index)
         if not is_later:
             continue
-        for member in (*later.get("members", ()), *later.get("stale_members", ())):
-            member_market = member.get("market")
-            if (
-                identity(member.get("instrument_id")),
-                BRIDGE_MARKETS.get(member_market, member_market),
-                observation_product(member.get("instrument_type"), market),
-            ) != (owner, market, product):
+        members = later.get("members", ())
+        stale_members = later.get("stale_members", ())
+        found_active = False
+        for member_index, member in enumerate((*members, *stale_members)):
+            if hourly_member_identity(member, market) != (owner, market, product):
                 continue
             if (
                 observation_removed(member)
@@ -1427,6 +1648,9 @@ def verify_hourly_member_scope(document, match, row, record, cutoff):
                 or member.get("data_date") != record.get("data_date")
             ):
                 raise ValueError("own observation member was superseded")
+            found_active |= member_index < len(members)
+        if later.get("complete") is True and not found_active:
+            raise ValueError("own observation member was superseded")
 
 
 def read_observation_source(

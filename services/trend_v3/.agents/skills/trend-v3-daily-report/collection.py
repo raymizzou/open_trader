@@ -1038,7 +1038,7 @@ def dated_projection(report):
                         asset.pop("_signal_pending", None)
                     opening_label = SIGNALS[direction][2]
                     if not fields_current or (
-                        threshold_mode and asset.get("trend") is None
+                        threshold_mode
                         and opening_label not in (asset.get("signal_events") or ())
                     ):
                         asset["watch_eligible"] = False
