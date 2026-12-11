@@ -2248,3 +2248,90 @@ def test_safety_guards_tab_only_policy_unknown_no_replay_inventory_mismatch_and_
         assert (sdk.calls, sdk.quote_calls) == before
     finally:
         broker.close()
+
+
+def test_cross_plan_crypto_retry_retains_origin_for_next_report(
+    tmp_path, monkeypatch, capsys,
+):
+    from test_held_exit import expand_opening_report
+
+    from trend_v3.paper_authority import latest_report
+
+    opened = open_crypto(
+        tmp_path, monkeypatch, capsys, eth=False,
+        partial=("BTCUSDT", "0.0008", "81.6"),
+    )
+    opened.clock.at += timedelta(seconds=3)
+    expanded = expand_opening_report(tmp_path, opened.root, opened.clock.at)
+    [opening] = expanded["lines"]
+    show_plan(tmp_path, expanded, opened.clock.at)
+    prior_lookup = opened.http.responses["GET", "/fapi/v1/order"]
+    fill_orders(opened.http, {"BTCUSDT": (62102, "0.0011", "112.2")})
+    submit = opened.http.responses["POST", "/fapi/v1/order"]
+    new_lookup = opened.http.responses["GET", "/fapi/v1/order"]
+    position_risk = opened.http.responses["GET", "/fapi/v2/positionRisk"]
+    [position] = opened.http.responses["GET", "/fapi/v2/account"]["positions"]
+
+    def fill_retry(params):
+        receipt = submit(params)
+        [risk] = position_risk({"symbol": params["symbol"]})
+        risk["positionAmt"] = position["positionAmt"] = "0.0019"
+        return receipt
+
+    def lookup(params):
+        return (
+            prior_lookup(params)
+            if params["origClientOrderId"] in opened.orders.values()
+            else new_lookup(params)
+        )
+
+    opened.http.responses["POST", "/fapi/v1/order"] = fill_retry
+    opened.http.responses["GET", "/fapi/v1/order"] = lookup
+    opened.clock.at += timedelta(seconds=1)
+    token = opened.orders["BTCUSDT"]
+    reply = f"模拟重试 {expanded['id']} {opening['item']} 0.0011 {token}"
+    tab_record(tmp_path, "user", reply, opened.clock.at)
+    assert tab_command("submit", expanded["id"], "--retry-item", opening["item"]) == 0
+    [receipt] = tab_results(capsys)
+    assert (receipt["state"], receipt["filled"]) == ("filled", "0.0019")
+    opened.clock.at += timedelta(seconds=1)
+    assert tab_command("reconcile", expanded["id"]) == 0
+    [receipt] = tab_results(capsys)
+    assert receipt["state"] == "filled"
+    with read_execution(opened.database) as (db, _):
+        retry = db.execute(
+            "SELECT token, reconciled FROM attempts WHERE plan=? AND number=2",
+            (expanded["id"],),
+        ).fetchone()
+        assert retry["reconciled"] is not None
+
+    opened.clock.at += timedelta(days=1)
+    [held] = stock_origins(opened.root, opened.clock.at)
+    origin = held["origin"]
+    assert held["quantity"] == "0.0019"
+    assert origin["attempt"] == token and origin["plan"] != expanded["id"]
+    assert origin["open_fills"][retry["token"]]["plan"] == expanded["id"]
+    evidence = prepare_exits(
+        opened.root, opened.clock.at, "v01",
+        [btc_exit_observation(opened, "危险信号")],
+    )
+    info = publish_fixture(tmp_path, evidence)
+    day = info["report_date"]
+    artifacts = latest_report(opened.root, day, RELEASE)
+    [row] = retained_exits(*artifacts, evidence[-1])
+    assert row["state"] == "due" and row["origin"] == origin
+    broker = paper_cli.build_broker(
+        tmp_path, paper_cli.settings(tmp_path), clock=lambda: opened.clock.at,
+    )
+    try:
+        service = PaperEntry(
+            opened.database, broker,
+            {"date": day, "kind": "scheduled", "owner": "next", "id": "next"},
+        )
+        plan = paper_cli.plan_report(
+            service, artifacts, opened.root / "reports/_evidence", opened.clock.at
+        )
+    finally:
+        broker.close()
+    [exit_line] = plan["lines"]
+    assert (exit_line["action"], exit_line["quantity"]) == ("exit-long", "0.0019")

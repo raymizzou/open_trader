@@ -11,6 +11,7 @@ from decimal import Decimal
 from hashlib import sha256
 from io import StringIO
 
+import pytest
 from test_paper_entry import (
     BRIDGE_SCHEMA,
     BRIDGE_SELECTION,
@@ -34,8 +35,9 @@ from test_paper_entry import (
     update_selection,
 )
 
+from trend_v3 import paper_entry
 from trend_v3.kelly_ledger import Fill, KellyLedger, RoundIdentity
-from trend_v3.paper_entry import PaperEntry
+from trend_v3.paper_entry import PaperEntry, fingerprint
 from trend_v3.paper_futu import FutuPaperBroker
 
 ACCOUNT = FutuPaperBroker.account_identity({"id": 1234, "trade_market": "US"})
@@ -71,6 +73,7 @@ class Replay:
         hidden=False,
         late=None,
         conflicting_bridge=False,
+        net_value="200000",
     ):
         self.folder = tmp_path.resolve() / "private"
         self.folder.mkdir(mode=0o700, parents=True)
@@ -87,6 +90,7 @@ class Replay:
             "sha256": sha256(self.document.read_bytes()).hexdigest(),
         }
         self.broker = ReceiptBroker()
+        self.broker.accounts["paper-us"]["net_value"] = net_value
         self.service = PaperEntry(
             self.execution,
             self.broker,
@@ -868,6 +872,97 @@ def test_cumulative_and_manual_replay(tmp_path):
     )
     assert retry.sync([confirmed])["kelly"]["open_rounds"] == 1
     assert retry.sql("SELECT quantity FROM trade_events") == [("20",)]
+
+
+@pytest.mark.parametrize(
+    "first_fill", [0, 40], ids=["retry-is-anchor", "retry-supplements-anchor"]
+)
+def test_receipt_import_follows_same_revision_opening_wave(
+    tmp_path, monkeypatch, first_fill
+):
+    case = Replay(
+        tmp_path, first_fill, holdings="cancelled" if first_fill else "rejected",
+        net_value="100000",
+    )
+    case.cli("init")
+    assert case.plan["lines"][0]["quantity"] == 100
+    at = OPEN + timedelta(seconds=2)
+    case.broker.reconciled = case.broker.reply
+    [prior] = case.service.reconcile(case.plan["id"], now=at)
+    data, facts = report("FIXTURE")
+    facts.update(
+        report_revision=2, report_version="v02", daily_evidence_hash=case.digest
+    )
+    candidates = paper_entry.candidates
+
+    def expanded_candidates(*args):
+        (row,), skipped = candidates(*args)
+        return [row | {"observation_paths": ["/long/0/direct/0"]}], skipped
+
+    with monkeypatch.context() as patch:
+        patch.setattr(paper_entry, "candidates", expanded_candidates)
+        expanded = case.service.plan(data, facts, now=at, expand_wave=True)
+    assert expanded["id"] != case.plan["id"]
+    [line] = expanded["lines"]
+    assert line == case.plan["lines"][0] | {"observation_paths": ["/long/0/direct/0"]}
+    assert case.plan["id"] in expanded["carried_attempt_plans"][line["item"]]
+
+    at += timedelta(seconds=1)
+    remaining = 100 - first_fill
+    reply = retry_reply(expanded, prior, at, remaining)
+    reply["delivered_at"] = at.isoformat()
+    assert case.service.approve(expanded["id"], reply, now=at)
+    case.broker.reply = {
+        "state": "filled",
+        "id": "fixture-wave-retry",
+        "filled": remaining,
+        "filled_notional": str(remaining * 10),
+    }
+    [retry] = case.service.submit(expanded["id"], now=at, retry=True)
+    assert retry["state"] == "filled"
+    retry_receipt = order(
+        "fixture-wave-retry", "buy", remaining, remaining, remaining * 10,
+        [deal("wave-retry-deal", at.isoformat(), remaining, 10)],
+        attempt=retry["attempt"],
+    )
+    receipts = [retry_receipt]
+    if first_fill:
+        first_receipt = opening(
+            case, first_fill, [deal("wave-first-deal", OPEN_TIME, first_fill, 10)],
+            state="cancelled",
+        )
+        receipts = [first_receipt, retry_receipt | {"opening_order_id": OPEN_ID}]
+        case.sync([retry_receipt], success=False)
+        assert case.sql("SELECT COUNT(*) FROM trade_events") == [(0,)]
+
+        # Rebind the carry to a different item while keeping the plan hash valid.
+        with closing(sqlite3.connect(case.execution)) as db, db:
+            (saved,) = db.execute(
+                "SELECT body FROM plans WHERE id = ?", (expanded["id"],)
+            ).fetchone()
+            unlinked = json.loads(saved)
+            unlinked["carried_attempt_plans"] = {"different-item": [case.plan["id"]]}
+            unlinked["content_hash"] = fingerprint({
+                key: value for key, value in unlinked.items()
+                if key not in {"id", "content_hash"}
+            })
+            db.execute(
+                "UPDATE plans SET body = ? WHERE id = ?",
+                (json.dumps(unlinked), expanded["id"]),
+            )
+        case.sync(receipts, success=False)
+        assert case.sql("SELECT COUNT(*) FROM trade_events") == [(0,)]
+        with closing(sqlite3.connect(case.execution)) as db, db:
+            db.execute(
+                "UPDATE plans SET body = ? WHERE id = ?", (saved, expanded["id"])
+            )
+
+    expected = [("40", "400"), ("60", "600")] if first_fill else [("100", "1000")]
+    for _ in range(2):
+        assert case.sync(receipts)["kelly"]["open_rounds"] == 1
+        assert case.sql(
+            "SELECT quantity, notional FROM trade_events ORDER BY occurred_at"
+        ) == expected
 
 
 def test_rejects_unverified_attribution(tmp_path):

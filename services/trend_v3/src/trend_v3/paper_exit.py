@@ -322,6 +322,33 @@ def _verified_prior_exit(token, snapshot, report, row, opening_token, cutoff):
     }
 
 
+def _opening_fill_chain(openings, load_plan):
+    """Check that successive fills belong to one unchanged opening line."""
+    from .paper_entry import carried_attempt_plan_ids, same_opening_approval_line
+
+    first, first_terms = openings[0]
+    root_plan = load_plan(first["plan"])
+    prior_plans = set()
+    for attempt, terms in openings:
+        plan_id = attempt["plan"]
+        plan = load_plan(plan_id)
+        if (
+            plan is None or attempt["economic_key"] != first["economic_key"]
+            or terms["item"] != first_terms["item"]
+            or not same_opening_approval_line(plan, terms, root_plan)
+        ):
+            return False
+        if (
+            prior_plans - {plan_id}
+            and not prior_plans <= (
+                {plan_id} | carried_attempt_plan_ids(plan, terms, load_plan)
+            )
+        ):
+            return False
+        prior_plans.add(plan_id)
+    return True
+
+
 def stock_origins(root, cutoff, *, flat_candidates=()):
     """Recover only single attributed economic origins from official execution."""
     from .kelly_paper_source import (
@@ -391,10 +418,9 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                             else opening_attempts
                         )
                         group.append((token, plan))
-                plans = {plan["id"]: plan for _, plan in opening_attempts}
-                if len(plans) != 1:
+                if not opening_attempts:
                     continue
-                (plan,) = plans.values()
+                plan = opening_attempts[0][1]
                 report = _plan_report(root, evidence, plan)
                 release = report.info["source"]["commit"]
                 snapshot = report_execution(db, schema, report)
@@ -406,6 +432,11 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                     key=lambda item: item[0]["number"],
                 )
                 opening, line, scope, _ = verified[0]
+                if not _opening_fill_chain(
+                    [(attempt, terms) for attempt, terms, _, _ in verified],
+                    snapshot.plans.get,
+                ):
+                    continue
                 if crypto and (
                     not _crypto_opening(line, scope, direction)
                     or step_size_for(line) is None
@@ -423,8 +454,7 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                         else attempt["filled"]
                     )
                     if (
-                        terms != line
-                        or account_scope != scope
+                        account_scope != scope
                         or line["direction"] != direction
                         or line.get("action") in EXIT_ACTIONS
                         or decimal(line["multiplier"]) != 1
@@ -442,6 +472,8 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                         "quantity": quantity_value(filled) if crypto else filled,
                         "notional": str(notional),
                     }
+                    if attempt["plan"] != opening["plan"]:
+                        open_fills[attempt["token"]]["plan"] = attempt["plan"]
                     opening_times.append(observed)
                     total_cost = (
                         decimal_sum((total_cost, notional))
@@ -494,7 +526,7 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
             row.update(
                 instrument_id=line["instrument_id"],
                 origin={
-                    "plan": plan["id"],
+                    "plan": opening["plan"],
                     "attempt": opening["token"],
                     "order": opening["order_id"],
                     "open_fills": open_fills,
@@ -692,9 +724,21 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
         fills = origin["open_fills"]
         if origin["attempt"] not in fills:
             return False
+        verified = sorted(
+            (authorized_attempt(token, snapshot) for token in fills),
+            key=lambda item: item[0]["number"],
+        )
+        if (
+            verified[0][0]["token"] != origin["attempt"]
+            or not _opening_fill_chain(
+                [(attempt, terms) for attempt, terms, _, _ in verified],
+                snapshot.plans.get,
+            )
+        ):
+            return False
         opening_times = []
-        for token, fill in fills.items():
-            attempt, terms, account, earliest = authorized_attempt(token, snapshot)
+        for attempt, _, account, earliest in verified:
+            fill = fills[attempt["token"]]
             settled = instant(attempt["reconciled"])
             observed = (attempt["filled"], fill["quantity"])
             if crypto:
@@ -702,8 +746,8 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
                 if observed[0] is None or observed[0] <= 0:
                     return False
             if (
-                attempt["plan"] != origin["plan"]
-                or terms != line or account != scope
+                attempt["plan"] != fill.get("plan", origin["plan"])
+                or account != scope
                 or attempt["state"] not in {"filled", "cancelled"}
                 or settled is None or not earliest <= settled <= cutoff
                 or observed[0] != observed[1]
@@ -1476,6 +1520,35 @@ def _unresolved_crypto_attempt(attempt):
     )
 
 
+def _stored_opening_fill_chain(store, openings, origin):
+    from .paper_entry import plan_identity_matches
+
+    plans = {}
+    for plan_id in {attempt["plan"] for attempt in openings}:
+        raw = store.execute("SELECT body FROM plans WHERE id=?", (plan_id,)).fetchone()
+        if raw is None:
+            return False
+        plan = strict_json(raw["body"])
+        if not plan_identity_matches(plan, plan_id, plan["date"]):
+            return False
+        plans[plan_id] = plan
+    fills = []
+    for attempt in sorted(openings, key=lambda row: row["number"]):
+        terms = next(
+            (line for line in plans[attempt["plan"]]["lines"]
+             if line["item"] == attempt["item"]),
+            None,
+        )
+        if terms is None:
+            return False
+        fills.append((attempt, terms))
+    first = fills[0][0]
+    return (
+        (first["token"], first["plan"]) == (origin["attempt"], origin["plan"])
+        and _opening_fill_chain(fills, plans.get)
+    )
+
+
 def same_round_available(store, line, *, reservation=None):
     """Check the durable opening, quantity and other unresolved local orders."""
     from .paper_entry import fingerprint
@@ -1508,10 +1581,11 @@ def same_round_available(store, line, *, reservation=None):
         if crypto
         else origin["open_fills"]
     )
+    openings = []
     for token, fill in fills.items():
         attempt = store.execute(
             "SELECT * FROM attempts WHERE token=? AND plan=?",
-            (token, fill.get("plan", origin["plan"]) if crypto else origin["plan"]),
+            (token, fill.get("plan", origin["plan"])),
         ).fetchone()
         if (
             not attempt
@@ -1525,6 +1599,14 @@ def same_round_available(store, line, *, reservation=None):
                 and instant(attempt["reconciled"]) != instant(fill["reconciled"])
             )
         ):
+            return False
+        if token in origin["open_fills"]:
+            openings.append(attempt)
+    if any(attempt["plan"] != origin["plan"] for attempt in openings):
+        try:
+            if not _stored_opening_fill_chain(store, openings, origin):
+                return False
+        except (AttributeError, KeyError, TypeError, ValueError):
             return False
     for attempt in store.execute(
         """SELECT attempts.*, plans.body FROM attempts

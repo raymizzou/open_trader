@@ -20,6 +20,7 @@ from .kelly_paper_source import authorized_attempt, opening_group
 from .paper_authority import HEX_DIGEST, private_bytes, strict_json
 from .paper_entry import fingerprint
 from .paper_evidence import BRIDGE_REPORT_SCHEMA, quantity_decimal, text
+from .paper_exit import _opening_fill_chain
 from .paper_futu import FutuPaperBroker
 
 RECEIPT_SCHEMA = "trend-v3-kelly-receipts-v1"
@@ -282,20 +283,41 @@ def _bind_order(order, snapshot):
     return attempt, line, earliest
 
 
+def _receipt_opening_chain(attempt, attempts, plans):
+    """Verify the consecutive attempt history through this receipt's order."""
+    last = attempt["number"]
+    if attempts.get(last) != attempt or last > len(attempts):
+        return False
+    openings = []
+    for number in range(1, last + 1):
+        row = attempts.get(number)
+        if row is None:
+            return False
+        lines = plans[row["plan"]]["lines"]
+        terms = next(
+            (line for line in lines if line["item"] == row["item"]), None,
+        )
+        if terms is None:
+            return False
+        openings.append((row, terms))
+    return _opening_fill_chain(openings, plans.get)
+
+
 def _round_events(db, report, snapshot, orders, anchor, observed_at, evidence_root):
     root = orders[anchor]
     attempt, line, _ = _bind_order(root, snapshot)
     earlier = {
         row["number"]: row
         for row in snapshot.attempts
-        if row["plan"] == attempt["plan"] and row["item"] == attempt["item"]
+        if row["economic_key"] == attempt["economic_key"]
+        and row["item"] == attempt["item"]
     }
     filled = {
         number: quantity_decimal(row["filled"])
         if root.broker == "Binance" else row["filled"]
         for number, row in earlier.items()
     }
-    if any(
+    if not _receipt_opening_chain(attempt, earlier, snapshot.plans) or any(
         filled[number] != 0
         or earlier[number]["state"] not in {"cancelled", "rejected"}
         for number in range(1, attempt["number"])
@@ -365,11 +387,10 @@ def _round_events(db, report, snapshot, orders, anchor, observed_at, evidence_ro
             ):
                 raise ValueError("official exit receipt does not match the opening")
         elif "attempt" in order.data:
-            other, other_line, earliest = _bind_order(order, snapshot)
+            other, _, earliest = _bind_order(order, snapshot)
             if (
-                other_line != line
-                or other["plan"] != attempt["plan"]
-                or other["number"] < attempt["number"]
+                other["number"] < attempt["number"]
+                or not _receipt_opening_chain(other, earlier, snapshot.plans)
                 or any(
                     filled[number] is None
                     or (

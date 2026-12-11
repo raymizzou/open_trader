@@ -548,11 +548,23 @@ class PaperEntry:
                 continue
             approval = approvals.get(item)
             attempt = self.attempt(store, line)
-            if attempt is None or (
-                self.first_not_submitted(attempt) and approval is not None
-                and instant(approval["at"]) >= instant(line["opens_at"])
-            ):
-                quantity = quantity_decimal(approval["quantity"]) if approval else None
+            if attempt is None or self.first_not_submitted(attempt):
+                approved_at = instant(approval["at"]) if approval else None
+                if approved_at is None:
+                    continue
+                opens = instant(line["opens_at"])
+                if approved_at < opens:
+                    if (
+                        attempt is not None or now > opens + OPEN_WAKE_SLACK
+                        or now >= opens + OPEN_DISPATCH_SLACK
+                    ):
+                        continue
+                elif not (
+                    late_trade_date(line, approved_at) and late_trade_date(line, now)
+                    and now < late_deadline(line, approved_at)
+                ):
+                    continue
+                quantity = quantity_decimal(approval["quantity"])
             else:
                 retry = self.authorized_retry(store, plan, line, attempt, now, True)
                 quantity = quantity_decimal(retry["quantity"]) if retry else None
@@ -1733,7 +1745,9 @@ class PaperEntry:
                 if items is not None and line["item"] not in items:
                     continue
                 attempt = self.attempt(store, line)
-                if attempt is None or attempt["plan"] != plan_id:
+                if attempt is None or attempt["plan"] not in self._attempt_plan_ids(
+                    store, plan, line
+                ):
                     continue
                 attempted_lines.append(line)
                 follow = attempt["state"] in {"active", "unknown"} or (
@@ -1803,8 +1817,8 @@ class PaperEntry:
                 self.attempt_outcome(store, line, attempt)
                 for line in plan["lines"]
                 if (attempt := self.attempt(store, line)) is not None
-                and attempt["plan"] == plan_id
                 and (items is None or line["item"] in items)
+                and attempt["plan"] in self._attempt_plan_ids(store, plan, line)
             ]
 
     def reconcile_attempt(self, store, line, attempt, now, response):

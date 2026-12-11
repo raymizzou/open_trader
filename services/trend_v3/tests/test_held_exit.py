@@ -259,8 +259,26 @@ def test_revised_reader_keeps_completed_exit_before_and_after_plan(
     assert len(sdk.writes) == 2
 
 
+def expand_opening_report(home, root, now):
+    from trend_v3 import paper_cli
+    from trend_v3.paper_authority import latest_report, scheduled_scope
+    from trend_v3.paper_entry import PaperEntry
+
+    scope = scheduled_scope(home, root, DAY, test_paper_entry.NATIVE_SESSION)
+    evidence = root / "reports/_evidence"
+    artifacts = latest_report(root, DAY, RELEASE)
+    broker = paper_cli.build_broker(home, paper_cli.settings(home), clock=lambda: now)
+    try:
+        service = PaperEntry(evidence / ".paper-entry/state.sqlite3", broker, scope)
+        return paper_cli.plan_report(
+            service, artifacts, evidence, now, expand_wave=True,
+        )
+    finally:
+        broker.close()
+
+
 def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
-               shares=100, entry_price="20"):
+               shares=100, entry_price="20", expansion=None):
     release_dir = home / ".config/trend-animals/skill-releases" / RELEASE
     release_dir.mkdir(parents=True)
     discipline = release_dir / "纪律.md"
@@ -318,8 +336,26 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
         sdk.history[0].update(order_status="CANCELLED_PART", dealt_qty=40)
         sdk.positions[0].update(qty=40, can_sell_qty=40, market_val="840")
         clock.at += timedelta(seconds=1)
+        if expansion == "before-reconcile":
+            expanded = expand_opening_report(home, root, clock.at)
+            assert expanded["id"] != plan["id"]
+            plan = expanded
+            tab_record(
+                home, "assistant", plan["display"], clock.at, phase="final_answer",
+            )
         assert call("reconcile", plan["id"]) == 0
-        (partial,) = json.loads(capsys.readouterr().out)["results"]
+        [partial] = json.loads(capsys.readouterr().out)["results"]
+        assert partial["state"] == "cancelled" and partial["remaining"] == 60
+        retry_prompt = partial["retry_reply"]
+        assert retry_prompt.startswith(f"模拟重试 {plan['id']} ")
+        if expansion == "after-reconcile":
+            expanded = expand_opening_report(home, root, clock.at)
+            assert expanded["id"] != plan["id"]
+            retry_prompt = retry_prompt.replace(plan["id"], expanded["id"], 1)
+            plan = expanded
+            tab_record(
+                home, "assistant", plan["display"], clock.at, phase="final_answer",
+            )
         record = sdk.place_order
 
         def place(**params):
@@ -329,7 +365,7 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
 
         monkeypatch.setattr(sdk, "place_order", place)
         clock.at += timedelta(seconds=1)
-        tab_record(home, "user", partial["retry_reply"], clock.at)
+        tab_record(home, "user", retry_prompt, clock.at)
         assert call("submit", plan["id"], "--retry-item", plan["lines"][0]["item"]) == 0
         capsys.readouterr()
         sdk.history.append(
@@ -2890,3 +2926,82 @@ def test_first_render_keeps_completed_exit_with_prefilled_holdings(
             kelly=kelly,
         )
         assert simulation(with_observations) == baseline
+
+
+@pytest.mark.parametrize("expansion", ["after-reconcile", "before-reconcile"])
+def test_cross_plan_stock_retry_retains_origin_for_next_report(
+    tmp_path, monkeypatch, capsys, expansion,
+):
+    from copy import deepcopy
+
+    from test_paper_crypto_exit import prepare_exits, publish_fixture
+
+    from trend_v3 import paper_cli
+    from trend_v3.paper_authority import latest_report
+    from trend_v3.paper_entry import PaperEntry
+    from trend_v3.paper_store import transaction
+
+    root, _, sdk, clock, _ = open_stock(
+        tmp_path, monkeypatch, capsys, retry_opening=True, expansion=expansion
+    )
+    assert [order["qty"] for order in sdk.writes] == [100, 60]
+    clock.at = OPEN + timedelta(days=1, minutes=5)
+    [held] = paper_exit.stock_origins(root, clock.at)
+    origin = held["origin"]
+    assert held["quantity"] == "100"
+    fills = origin["open_fills"]
+    assert sorted(fill["quantity"] for fill in fills.values()) == [40, 60]
+    assert origin["open_fills"][origin["attempt"]].get("plan", origin["plan"]) == (
+        origin["plan"]
+    )
+    [retry_token] = sorted(set(fills) - {origin["attempt"]})
+    carried = fills[retry_token]
+    assert carried["plan"] != origin["plan"] and carried["quantity"] == 60
+
+    day = clock.at.date().isoformat()
+    single_day = sdk.request_trading_days
+
+    def calendar(**query):
+        if query["start"] == query["end"]:
+            return single_day(**query)
+        return 0, [{"time": DAY, "trade_date_type": "WHOLE"}]
+
+    monkeypatch.setattr(sdk, "request_trading_days", calendar)
+    evidence = prepare_exits(
+        root, clock.at, "v01",
+        [{
+            "code": "US.ABC", "market": "US", "instrument_type": "stock",
+            "instrument_id": held["instrument_id"], "labels": ["危险信号"],
+            "temperature": "热",
+        }],
+        calendar_sdk=sdk,
+    )
+    publish_fixture(tmp_path, evidence)
+    artifacts = latest_report(root, day, RELEASE)
+    [row] = paper_exit.retained_exits(*artifacts, evidence[-1])
+    assert row["state"] == "due" and row["origin"] == origin, (row, evidence[0])
+    mismatched = deepcopy(row)
+    mismatched["origin"]["open_fills"][retry_token]["plan"] = origin["plan"]
+    assert not paper_exit.retained_right_side(root, mismatched, clock.at, recorded=True)
+    sdk.snapshot_time = f"{DAY} 16:00:00"
+    broker = FutuPaperBroker(
+        test_paper_entry.paper_settings(), sdk=sdk, clock=lambda: clock.at,
+    )
+    try:
+        evidence_root = root / "reports/_evidence"
+        service = PaperEntry(
+            evidence_root / ".paper-entry/state.sqlite3", broker,
+            test_paper_entry.session() | {"date": day},
+        )
+        plan = paper_cli.plan_report(service, artifacts, evidence_root, clock.at)
+        with transaction(service.database) as store:
+            stored, _ = service.current(store, plan["id"])
+            [terms] = stored["lines"]
+            assert paper_exit.same_round_available(store, terms)
+            assert not paper_exit.same_round_available(
+                store, terms | {"origin": mismatched["origin"]},
+            )
+    finally:
+        broker.close()
+    [line] = plan["lines"]
+    assert (line["action"], line["quantity"]) == ("exit-long", 100)

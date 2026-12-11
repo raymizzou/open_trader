@@ -14569,7 +14569,12 @@ def test_preopen_hk_future_uses_its_own_verified_calendar(tmp_path):
     )
 
 
-@pytest.mark.parametrize("reservation", ["preopen", "active", "retry", "expired_retry"])
+@pytest.mark.parametrize(
+    "reservation", [
+        "preopen", "at_wake_deadline", "missed_open", "active", "retry",
+        "expired_retry", "late", "expired_late",
+    ],
+)
 def test_wave_expansion_sizes_new_opening_after_carried_commitments(
     tmp_path, reservation
 ):
@@ -14588,8 +14593,23 @@ def test_wave_expansion_sizes_new_opening_after_carried_commitments(
     first = plan("AAA", now=PREOPEN)
     [approved] = first["lines"]
     assert approved["notional"] == "2000"
-    assert service.approve(first["id"], approval(first), now=PREOPEN)
+    approved_at = OPEN + timedelta(seconds=1) if reservation in {
+        "late", "expired_late",
+    } else PREOPEN
+    assert service.approve(
+        first["id"], approval(first, approved_at, late_timing_disclosed=True),
+        now=approved_at,
+    )
     at = PREOPEN + timedelta(minutes=1)
+    if reservation == "at_wake_deadline":
+        at = OPEN + paper_entry.OPEN_WAKE_SLACK
+    elif reservation == "missed_open":
+        at = OPEN + timedelta(minutes=3)
+        assert not service.approved_openings(first["id"], now=at)
+    elif reservation in {"late", "expired_late"}:
+        at = approved_at + timedelta(seconds=1)
+        if reservation == "expired_late":
+            at = paper_entry.late_deadline(approved, approved_at)
     if reservation == "active":
         [active] = service.submit(first["id"], now=OPEN)
         assert active["state"] == "active"
@@ -14613,8 +14633,12 @@ def test_wave_expansion_sizes_new_opening_after_carried_commitments(
             at += paper_entry.RETRY_EXPIRY + timedelta(seconds=1)
     second = plan("AAA", "BBB", now=at, expand=True)
     assert second["id"] != first["id"]
-    if reservation in {"active", "expired_retry"}:
+    if reservation in {"active", "expired_retry", "missed_open", "expired_late"}:
         assert {line["code"] for line in second["lines"]} == {"US.AAA", "US.BBB"}
+        if reservation == "missed_open":
+            outcomes = service.submit(second["id"], now=at, item=approved["item"])
+            assert [outcome["reason"] for outcome in outcomes] == ["missed_open"]
+            assert not broker.orders
         return
     assert second["lines"] == [approved]
     assert any(
