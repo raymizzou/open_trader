@@ -927,7 +927,8 @@ def dated_projection(report):
                         ("local_strength", "同品种强度"),
                         ("signal_events", "特殊信号"),
                     ):
-                        proof = evidence_for(proofs, prefix + "/" + field)
+                        field_path = prefix + "/" + field
+                        proof = evidence_for(proofs, field_path)
                         field_day = valid_date(proof.get("data_date"))
                         field_verified = field in asset and field_proof_matches(
                             asset, field, proof, target
@@ -991,8 +992,22 @@ def dated_projection(report):
                                     )
                                 )
                             )
-                            if field in ("trend", "signal_events") or (
-                                supplied and not missing_strength
+                            missing_trend = (
+                                field == "trend"
+                                and asset.get(field) is None
+                                and (
+                                    not isinstance(proofs, dict)
+                                    or field_path not in proofs
+                                    or field_evidence_matches(
+                                        asset, field, proof, target,
+                                        states=("verified", "withdrawn"),
+                                    )
+                                )
+                            )
+                            if field == "signal_events" or (
+                                field == "trend" and not missing_trend
+                            ) or (
+                                supplied and not (missing_strength or missing_trend)
                             ):
                                 fields_current = False
                             if evidence_bearing and not display_verified:
@@ -1011,6 +1026,8 @@ def dated_projection(report):
                                     split = asset.get("strength_evidence")
                                     if isinstance(split, dict):
                                         split.pop(field, None)
+                            if missing_trend:
+                                continue
                             pending.append(
                                 f"{asset['code']} {field}：目标 {target or '待核'}，"
                                 f"实际 {field_day or actual or '待核'}"

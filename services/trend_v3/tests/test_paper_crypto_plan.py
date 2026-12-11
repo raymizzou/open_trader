@@ -33,7 +33,7 @@ from trend_v3.paper_binance import BinanceDemoBroker, binance_route
 from trend_v3.paper_broker import CompositePaperBroker, futu_route
 from trend_v3.paper_cli import public_plan
 from trend_v3.paper_entry import PaperEntry
-from trend_v3.paper_facts import late_execution_terms, produce
+from trend_v3.paper_facts import late_execution_terms, produce, retained_bridge
 from trend_v3.paper_futu import BrokerUnavailable, FutuPaperBroker
 from trend_v3.paper_store import transaction
 
@@ -225,6 +225,78 @@ def test_t1_crypto_long_and_short_produce_formal_perpetual_plan_lines(tmp_path):
     assert sdk.calls == []
 
 
+def test_short_crypto_bridge_plans_with_opening_label_and_no_temperatures(tmp_path):
+    fixture = crypto_bridge(tmp_path, btc=False, eth=True)
+    _, _, revision, report, selection, native = fixture
+    [row] = selection["daily_bridge"]["observations"]
+    [record] = native["data"]
+    [asset] = report["short"][0]["direct"]
+    location, _ = row["facts"]["labels"]["source"].rsplit("#", 1)
+    row["facts"]["membership"] = {
+        "value": row["market"],
+        "source": f"{location}#asset",
+    }
+    row["observation_route"] = "contract_short"
+    del row["facts"]["previous"], row["facts"]["current"], asset["trend"]
+    del record["trendTemperaturePrev"], record["trendTemperatureCurr"]
+    save_crypto_bridge(revision, report, selection, native)
+
+    sdk, http = PlanningOpenD(), demo_http()
+    plan = public_plan(
+        bridge_plan(fixture, composite(sdk, http), tmp_path / "paper.sqlite")
+    )
+    [line] = plan["lines"]
+    assert (line["code"], line["direction"], line["signal"], line["quantity"]) == (
+        "CC.ETHUSDT", "short", "凉转寒", "0.066",
+    )
+    assert not plan["manual"] and not plan["skipped"]
+    assert all(method == "GET" for method, *_ in http.calls)
+    assert sdk.quote_calls == sdk.calls == sdk.writes == []
+
+
+def test_retained_crypto_bridge_checks_visual_member_signals(tmp_path):
+    root, _, revision, report, selection, _ = crypto_bridge(
+        tmp_path, btc=False, eth=True,
+    )
+    [row] = selection["daily_bridge"]["observations"]
+    [asset] = report["short"][0]["direct"]
+    row["identity"] = asset["instrument_id"] = row["code"]
+    del asset["trend"]
+    member = {
+        "instrument_id": "ETH",
+        "market": "加密币",
+        "instrument_type": "crypto spot",
+        "data_date": DATA_DAY,
+        "observed_at": NOW.isoformat(),
+        "signals": ["凉转寒"],
+        "removed": False,
+        "detail_source": "frames/ETH-detail.png",
+    }
+    visual = {"member_observations": [{"group": row["group"], "members": [member]}]}
+    source_path = f"{DAY}/{revision.name}/visual-session.json"
+    path = private_input(revision, "visual-session.json", visual)
+    source = {"path": source_path, "sha256": sha256(path.read_bytes()).hexdigest()}
+    row["sources"] = [source]
+    row["facts"] = {
+        "labels": {
+            "value": ["凉转寒"],
+            "source": f"{source_path}#$.member_observations[0].members[0]#signals",
+        },
+    }
+    save_bridge_fixture(revision, report, selection)
+    info = json.loads((revision / "report-verification.json").read_bytes())
+    evidence = root / "reports/_evidence"
+    assert retained_bridge(report, selection, info, evidence, for_paper=True) == [row]
+
+    member["signals"] = ["龙头已死"]
+    path = private_input(revision, "visual-session.json", visual)
+    with pytest.raises(ValueError, match="daily observation evidence unverified"):
+        retained_bridge(report, selection, info, evidence, for_paper=True)
+    source["sha256"] = sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="daily observation evidence unverified"):
+        retained_bridge(report, selection, info, evidence, for_paper=True)
+
+
 @pytest.mark.parametrize(
     ("gap", "reason"),
     [
@@ -237,8 +309,7 @@ def test_t1_crypto_long_and_short_produce_formal_perpetual_plan_lines(tmp_path):
         ("intraday-update", "platform_close_unverified"),
         ("stale-parent", "parent_market_data_unverified"),
         ("parent-updating", "parent_market_data_unverified"),
-        ("forged-qualified-short-without-previous", None),
-        ("unknown-missing-short-previous", "observation_unverified"),
+        ("forged-qualified-short-without-opening-label", None),
         ("unknown", "observation_unverified"),
         ("currency", "currency_unverified"),
         ("lumped-usd", "crypto_route_unverified"),
@@ -281,12 +352,7 @@ def test_crypto_freshness_currency_and_field_gaps_fail_closed(tmp_path, gap, rea
     elif gap == "parent-updating":
         parent["indicator"] = "flashing_yellow"
     elif short:
-        del row["facts"]["previous"]
-        del record["trendTemperaturePrev"]
-        if gap == "unknown-missing-short-previous":
-            row.update(
-                state="unknown", report_action="none", missing_fields=["previous"]
-            )
+        row["facts"]["labels"]["value"] = record["tickerLabels"] = ["龙头已死"]
     elif gap == "unknown":
         row.update(state="unknown", report_action="none", missing_fields=["labels"])
     elif gap == "currency":

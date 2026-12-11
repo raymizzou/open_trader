@@ -28,6 +28,7 @@ from .paper_evidence import (
     member_page_strength_eligible,
     native_signal,
     observation_signal,
+    opening_field_proofs_match,
     paper_report_projection,
     parent_board_requires_entry_check,
     parent_class_entry_gap,
@@ -36,6 +37,7 @@ from .paper_evidence import (
     quantity_value,
     receipt,
     same_raw_identity,
+    signal_source_fields,
     step_size_for,
     target,
     text,
@@ -214,9 +216,9 @@ class RawEvidence:
         return value[field]
 
     def signal(self, selected):
-        fields = ("trendTemperaturePrev", "trendTemperatureCurr", "tickerLabels")
-        info = ("previous", "current", "labels")
-        for key, raw_field in zip(info, fields, strict=True):
+        for key, raw_field in signal_source_fields(
+            selected, selected.get("field_refs") or {},
+        ):
             if self.read(selected, raw_field) != selected.get(key):
                 raise FactsMissing("raw_signal_unverified")
 
@@ -1330,16 +1332,12 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
                     raise ValueError("observation source digest mismatch")
                 row_sources[path] = source
             if row["state"] == "qualified":
-                for field in ("current", "labels"):
-                    read_observation_source(
-                        row, field, row_sources, originals, documents, info,
-                        for_paper=for_paper,
-                    )
-                if "previous" in row["facts"]:
-                    read_observation_source(
-                        row, "previous", row_sources, originals, documents, info,
-                        for_paper=for_paper,
-                    )
+                for field in ("labels", "current", "previous"):
+                    if field == "labels" or field in row["facts"]:
+                        read_observation_source(
+                            row, field, row_sources, originals, documents, info,
+                            for_paper=for_paper,
+                        )
         return rows
     except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
         raise ValueError("daily observation evidence unverified") from None
@@ -1370,7 +1368,7 @@ def read_observation_source(
         observation_times(record, OBSERVATION_CLOCKS, instant(info["cutoff"]))
     subject = record.get("tmId", record.get("identity", record.get("instrument_id")))
     market = record.get("asset", record.get("market"))
-    code = record.get("tickerSymbol", record.get("code"))
+    code = record.get("tickerSymbol", record.get("code", record.get("instrument_id")))
     quote_day = record.get("asOfDate", record.get("data_date"))
     if (
         identity(subject) != identity(row["identity"])
@@ -1402,7 +1400,7 @@ def read_observation_source(
     fields = {
         "previous": ("trendTemperaturePrev", "previous"),
         "current": ("trendTemperatureCurr", "temperature", "current"),
-        "labels": ("tickerLabels", "labels"),
+        "labels": ("tickerLabels", "labels", "signals"),
         "etfLeverage": ("etfLeverage", "leverage"),
         "brokerContract": ("brokerContract",),
     }[field]
@@ -1582,9 +1580,11 @@ def previous_close_gap(
     ):
         return "parent_market_data_unverified"
     checked = set()
-    fields = ("current", "labels", "previous") if (
-        crypto and "previous" in row["facts"]
-    ) else ("current", "labels")
+    fields = ["labels"]
+    if "current" in row["facts"]:
+        fields.append("current")
+    if crypto and "previous" in row["facts"]:
+        fields.append("previous")
     for name in fields:
         source, locator = row["facts"][name]["source"].split("#", 1)
         if (source, locator.split("#", 1)[0]) in checked:
@@ -1790,28 +1790,24 @@ def record_facts(
         asset,
         group,
         when,
-        evidence.get(path + "/trend"),
+        evidence.get(f"{path}/signal_events") or evidence.get(f"{path}/trend"),
         entry=entry,
     )
-    if not receipt(signal, owner, market, kind, when) or any(
-        not field(evidence, path, name, asset.get(name), owner, market, kind, when)
-        or evidence[path + "/" + name]["version"] != signal["version"]
-        for name in ("trend", "signal_events")
-    ):
+    if not receipt(signal, owner, market, kind, when):
         raise FactsMissing("signal_unverified")
     event = SIGNALS[direction][2]
     observation = signal["value"]
-    actual = (observation["previous"], observation["current"])
+    actual = (observation.get("previous"), observation.get("current"))
     labels, events = observation["labels"], asset.get("signal_events")
     if (
-        any(value not in TEMPERATURES for value in actual)
-        or asset.get("trend") != actual[1]
+        any(value is not None and value not in TEMPERATURES for value in actual)
+        or not opening_field_proofs_match(
+            asset, observation, evidence, path, when, signal["version"],
+        )
         or not isinstance(labels, list)
         or not all(text(label) for label in labels)
         or not isinstance(events, list)
-        # Check the transition independently so missing labels cannot certify no-entry.
-        or observation_signal(direction, *actual, [event]) != entry
-        or (event in labels) != entry
+        or observation_signal(direction, *actual, labels) != entry
         or (event in events) != entry
     ):
         raise FactsMissing("signal_unverified")

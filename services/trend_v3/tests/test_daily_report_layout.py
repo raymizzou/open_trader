@@ -6463,6 +6463,15 @@ def test_daily_reader_uses_cash_alias_for_calendar_only(tmp_path):
     assert card["trend"] is None and card["watch_eligible"] is False
     trend["market"] = "CN"
 
+    removed_trend = asset.pop("trend")
+    evidence = collection["evidence"]
+    trend_path = "/long/1/searchable/0/trend"
+    del evidence[trend_path]
+    card = project()
+    assert card.get("trend") is None and card["watch_eligible"] is True
+    asset["trend"] = removed_trend
+    evidence[trend_path] = trend
+
     note = api.reader_class_date_note(report, parent, earlier)
     assert note == "更新日期 2026-12-07 · 待更新"
     proof_entry = collection["target_evidence"]["cn_equity"]

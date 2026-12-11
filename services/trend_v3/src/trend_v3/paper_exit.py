@@ -23,6 +23,7 @@ from .paper_evidence import (
     instant,
     native_signal,
     observation_signal,
+    opening_field_proofs_match,
     paper_report_projection,
     product_for,
     quantity_decimal,
@@ -602,16 +603,21 @@ def right_side_opening(report, line, group, evidence):
             and group_row["name"] == group
             and identity(asset.get("instrument_id")) == line["instrument_id"]
         ]
+        field_evidence = projection["collection"]["evidence"]
+        when = day(line["signal_date"])
         signal = native_signal(
-            selection, asset, group_row, day(line["signal_date"]),
-            projection["collection"]["evidence"].get(path + "/trend"),
+            selection, asset, group_row, when,
+            field_evidence.get(f"{path}/signal_events")
+            or field_evidence.get(f"{path}/trend"),
         )
-        if signal is None:
+        if signal is None or not opening_field_proofs_match(
+            asset, signal["value"], field_evidence, path, when, signal["version"],
+        ):
             return False
         observation = direct_selection(selection, asset, group_row)
         RawEvidence(evidence, selection).signal(observation)
         return observation_signal(
-            "long", observation["previous"], observation["current"],
+            "long", observation.get("previous"), observation.get("current"),
             observation["labels"],
         )
     except (KeyError, IndexError, OSError, TypeError, ValueError):
