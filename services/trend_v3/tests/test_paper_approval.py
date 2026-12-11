@@ -1092,7 +1092,10 @@ def test_qualifying_subpools_must_complete_before_frozen_cutoff(tmp_path):
     }
     pool = f"visual-evidence-pool-{NATIVE_LAUNCH}.json"
     artifacts = (
-        {"collection": {"parent_board": {"groups": [parent]}}},
+        {
+            "board_version": cutoff.isoformat(),
+            "collection": {"parent_board": {"groups": [parent]}},
+        },
         {},
         {"revision": "v02", "cutoff": cutoff.isoformat()},
     )
@@ -1176,7 +1179,10 @@ def test_required_series_scan_is_bound_to_the_member_manifest(tmp_path):
     }
     pool = f"visual-evidence-pool-{NATIVE_LAUNCH}.json"
     artifacts = (
-        {"collection": {"parent_board": {"groups": [parent]}}},
+        {
+            "board_version": cutoff.isoformat(),
+            "collection": {"parent_board": {"groups": [parent]}},
+        },
         {},
         {"revision": "v02", "cutoff": cutoff.isoformat()},
     )
@@ -1338,3 +1344,276 @@ def test_archived_flashing_board_waits_until_green_observation(tmp_path):
 
     archive(20, "unrecognized")
     assert "page_indicator" not in read_json(pool)["board_observations"][-1]
+
+
+def _wave_report(home, *, unfinished=False):
+    from test_paper_crypto_plan import save_crypto_bridge
+    from test_paper_entry import DATA_DAY
+
+    from trend_v3.market_calendars import builtin_applicability
+
+    root, _, revision, report, selection, native = crypto_bridge(home)
+    targets = builtin_applicability(DAY)["targets"]
+    parent = report["collection"]["parent_board"]["groups"]
+    parent.append(
+        {"name": "A股", "market": "CN", "row_date": targets["CN"], "strength": 50}
+    )
+    if unfinished:
+        parent[0].update(
+            market="加密币",
+            row_date=targets["加密币"],
+            temperature="热",
+            strength=80,
+        )
+        report["long"][0]["direct_partial_note"] = "等待末页"
+    report["board_version"] = f"{DATA_DAY}T17:00:00+08:00"
+    report["collection"]["parent_board"]["version"] = report["board_version"]
+    if unfinished:
+        report["collection"]["targets"]["加密币"] = targets["加密币"]
+        report["collection"]["target_evidence"]["加密币"] = report["collection"][
+            "target_evidence"
+        ]["CRYPTO"]
+    save_crypto_bridge(revision, report, selection, native)
+    return approval_case(home, root=root)
+
+
+def _wave_pool(service, **observations):
+    from test_paper_entry import NATIVE_LAUNCH, private_input
+
+    return private_input(
+        service.evidence / DAY,
+        f"visual-evidence-pool-{NATIVE_LAUNCH}.json",
+        {"member_observations": [], **observations},
+    )
+
+
+def test_waiting_wave_hides_old_approval_and_refuses_old_signed_click(tmp_path):
+    from trend_v3.paper_approval import ApprovalWindowError
+
+    service, _, broker = approval_case(tmp_path)
+    initial = service.inspect_report(DAY)
+    [item] = initial["items"]
+    value = request_for(item, initial)
+    assert item["state"] == "actionable"
+    _wave_pool(
+        service,
+        board_observations=[
+            {
+                "observed_at": NOW.isoformat(),
+                "page_indicator": "flashing_yellow",
+            }
+        ],
+    )
+    waiting = service.inspect_report(DAY)
+    assert not waiting["wave_ready"]
+    [blocked] = waiting["items"]
+    assert blocked["state"] == "blocked" and blocked["reason"] == "wave_not_ready"
+    assert "approve_token" not in blocked and "deny_token" not in blocked
+    with pytest.raises(ApprovalWindowError):
+        service.decide(**value)
+    from test_paper_crypto_exec import binance_writes
+
+    assert not binance_writes(broker)
+
+
+def test_daily_host_withholds_execution_handoff_on_waiting_wave(
+    tmp_path, delivery_host
+):
+    from trend_v3.paper_authority import scheduled_launch
+
+    service, _, _ = _wave_report(tmp_path)
+    root = service.config.data_root
+    artifacts = service.latest_report(DAY)
+    owner = scheduled_launch(tmp_path, root, DAY)
+    assert (
+        delivery_host.handoff_phase(
+            tmp_path, root, owner, artifacts[2], NOW, frozen=artifacts
+        )
+        == "execution"
+    )
+    _wave_pool(
+        service,
+        board_observations=[
+            {
+                "observed_at": NOW.isoformat(),
+                "page_indicator": "flashing_yellow",
+            }
+        ],
+    )
+    assert (
+        delivery_host.handoff_phase(
+            tmp_path, root, owner, artifacts[2], NOW, frozen=artifacts
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("new_version", [False, True])
+def test_required_scan_follows_current_archived_parent_version_and_changes(
+    tmp_path, new_version
+):
+    from datetime import timedelta
+
+    from trend_v3.market_calendars import builtin_applicability
+
+    service, _, _ = _wave_report(tmp_path)
+    target = builtin_applicability(DAY)["targets"]["HK"]
+    parent = {
+        "name": "港股",
+        "market": "HK",
+        "row_date": target,
+        "strength": 80,
+        "temperature": "热",
+    }
+    older = parent | {"source": "fixture/old", "version": "a"}
+    changed = parent | {
+        "source": "fixture/new",
+        "version": "b" if new_version else "a",
+        "strength": 85,
+    }
+    first_at = NOW - timedelta(minutes=12)
+    second_at = NOW - timedelta(minutes=5)
+    boards = [
+        {"observed_at": at.isoformat(), "page_timestamp": at.isoformat(), "rows": [row]}
+        for at, row in ((first_at, older), (second_at, changed))
+    ]
+    scan = {
+        "group": "港股",
+        "row_date": target,
+        "version": ["class", "a"],
+        "observed_at": (first_at + timedelta(minutes=2)).isoformat(),
+        "complete": True,
+    }
+    projection = {
+        "collection": {"parent_board": {"groups": [parent]}},
+        "board_version": second_at.isoformat(),
+    }
+    artifacts = (projection, {}, {"revision": "v02", "cutoff": NOW.isoformat()})
+    _wave_pool(service, board_observations=boards, member_observations=[scan])
+    inspection = service.evaluate_wave_readiness(DAY, artifacts, None, NOW)
+    assert not inspection["wave_ready"] and inspection["pending_drill_classes"] == [
+        "港股"
+    ]
+    fresh = scan | {
+        "observed_at": NOW.isoformat(),
+        "version": ["class", changed["version"]],
+    }
+    _wave_pool(service, board_observations=boards, member_observations=[scan, fresh])
+    assert service.evaluate_wave_readiness(DAY, artifacts, None, NOW)["wave_ready"]
+
+
+@pytest.mark.parametrize("board_time", ["11/23 15:50", "11-23 15:50", "unstamped"])
+def test_unsettled_display_timestamp_holds_wave(tmp_path, board_time):
+    service, _, _ = _wave_report(tmp_path)
+    projection, selection, info = service.latest_report(DAY)
+    projection["board_version"] = board_time
+    _wave_pool(service)
+    assert not service.evaluate_wave_readiness(
+        DAY, (projection, selection, info), None, NOW
+    )["wave_ready"]
+
+
+def test_pending_held_exit_holds_wave_until_fallback(tmp_path):
+    from datetime import timedelta
+
+    from trend_v3.paper_exit import SCHEMA
+
+    service, _, _ = _wave_report(tmp_path)
+    projection, selection, info = service.latest_report(DAY)
+    selection["held_exits"] = {
+        "schema": SCHEMA,
+        "date": DAY,
+        "revision": info["revision"],
+        "release": info["source"]["commit"],
+        "cutoff": info["cutoff"],
+        "rows": [{"state": "pending", "code": "HK.TEST"}],
+    }
+    _wave_pool(service)
+    artifacts = (projection, selection, info)
+    result = service.evaluate_wave_readiness(DAY, artifacts, None, NOW)
+    assert not result["wave_ready"] and result["pending_exit_codes"] == ["HK.TEST"]
+    assert service.evaluate_wave_readiness(
+        DAY, artifacts, None, NOW + timedelta(minutes=45)
+    )["wave_ready"]
+
+
+def test_fallback_excludes_pending_class_lines_from_its_plan(tmp_path):
+    import json
+    import sqlite3
+    from datetime import timedelta
+
+    service, _, _ = _wave_report(tmp_path, unfinished=True)
+    _wave_pool(service)
+    result = service.inspect_report(DAY, now=NOW + timedelta(minutes=45))
+    assert result["wave_ready"] and result["pending_drill_classes"]
+    [blocked] = result["items"]
+    assert blocked["state"] == "blocked" and blocked["reason"] == "wave_not_ready"
+    with sqlite3.connect(service.database) as db:
+        [body] = db.execute(
+            "SELECT body FROM plans WHERE id=?", (result["plan_id"],)
+        ).fetchone()
+    assert json.loads(body)["lines"] == []
+
+
+def test_malformed_plan_exit_row_does_not_crash_wave_inspection(tmp_path):
+    service, _, _ = _wave_report(tmp_path)
+    artifacts = service.latest_report(DAY)
+    _wave_pool(service)
+    assert service.evaluate_wave_readiness(DAY, artifacts, {"held_exits": [{}]}, NOW)[
+        "wave_ready"
+    ]
+
+
+def test_scheduled_inspection_retries_failed_display_for_same_plan(
+    tmp_path, monkeypatch
+):
+    service, reader, _ = _wave_report(tmp_path)
+    _wave_pool(service)
+    original = reader.read_bytes()
+    refresh = service.refresh_report
+    attempts = []
+
+    def interrupted_once(report_date, *, now):
+        attempts.append(report_date)
+        if len(attempts) == 1:
+            raise OSError("fixture display disk write failed")
+        return refresh(report_date, now=now)
+
+    monkeypatch.setattr(service, "refresh_report", interrupted_once)
+    failed = service.inspect_report(DAY)
+    assert failed["display_synced"] is False and reader.read_bytes() == original
+    recovered = service.inspect_report(DAY)
+    assert (
+        recovered["display_synced"] is True
+        and recovered["plan_id"] == failed["plan_id"]
+    )
+    assert reader.read_bytes() != original
+    assert attempts == [DAY, DAY]
+
+
+def test_incomplete_exit_row_stays_unavailable_when_plan_is_formulated(tmp_path):
+    from datetime import timedelta
+
+    from test_paper_entry import update_selection
+
+    from trend_v3.paper_exit import CAPTURED_SCHEMA
+
+    service, _, _ = _wave_report(tmp_path)
+    _, selection, info = service.latest_report(DAY)
+    selection["held_exits"] = {
+        "schema": CAPTURED_SCHEMA,
+        "date": DAY,
+        "revision": info["revision"],
+        "release": info["source"]["commit"],
+        "cutoff": info["cutoff"],
+        "records": [],
+        "rows": [{"code": "HK.TEST", "position": "fixture-position"}],
+    }
+    update_selection(service.evidence / DAY / info["revision"], selection)
+    _wave_pool(service)
+
+    result = service.inspect_report(DAY, now=NOW + timedelta(minutes=45))
+    assert result["wave_ready"]
+    [exit_item] = [item for item in result["items"] if item.get("is_exit")]
+    assert exit_item["code"] == "HK.TEST" and exit_item["state"] == "blocked"
+    assert "approve_token" not in exit_item and "deny_token" not in exit_item

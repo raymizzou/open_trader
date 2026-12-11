@@ -256,7 +256,14 @@ class OfflineBroker:
 
 
 def plan_report(
-    service, artifacts, evidence_dir, now, *, clock=None, was_delivered=None
+    service,
+    artifacts,
+    evidence_dir,
+    now,
+    *,
+    clock=None,
+    was_delivered=None,
+    readiness=None,
 ):
     report, selection, info = artifacts
     report, facts = produce(
@@ -272,8 +279,13 @@ def plan_report(
         directory = evidence_dir / info["report_date"] / info["revision"]
         facts["held_exits"] = retained_exits(artifacts[0], selection, info, directory)
         facts["report_context"] = {
-            "release": info["source"]["commit"], "cutoff": info["cutoff"],
+            "release": info["source"]["commit"],
+            "cutoff": info["cutoff"],
         }
+    if readiness is not None:
+        from .paper_approval import limit_wave_candidates
+
+        report = limit_wave_candidates(report, facts, readiness)
     return public_plan(
         service.plan(
             report, facts, now=clock() if clock else now, was_delivered=was_delivered
@@ -646,11 +658,16 @@ def run_daily_once(args):
             return False
 
     artifacts = None
+    readiness = None
     state = root / "reports/_evidence/.paper-entry"
 
     def verify_handoff(token, info, *, fresh):
         return verify_host_handoff(
-            home, scope, info, token, fresh=fresh,
+            home,
+            scope,
+            info,
+            token,
+            fresh=fresh,
             execution=args.command == "scheduled-danger",
         )
 
@@ -668,6 +685,25 @@ def run_daily_once(args):
             verify_handoff(args.handoff, artifacts[2], fresh=True)
             retained_bridge(*artifacts, root / "reports/_evidence", for_paper=True)
             plan, _ = handoff_plan(state / "state.sqlite3", scope, artifacts[2])
+            if args.command == "plan":
+                from .paper_approval import (
+                    WAVE_WAITING,
+                    wave_allows_line,
+                    wave_pool_paths,
+                    wave_readiness,
+                )
+
+                paths = wave_pool_paths(state.parent, report_day, scope["launch"])
+                if paths:
+                    readiness = wave_readiness(report_day, artifacts, now, paths)
+                    if not readiness["wave_ready"] or (
+                        plan is not None
+                        and any(
+                            not wave_allows_line(readiness, artifacts[0], line)
+                            for line in plan["lines"]
+                        )
+                    ):
+                        raise ValueError(WAVE_WAITING)
             if args.command == "scheduled-danger" and (
                 report_day != today.isoformat()
                 or instant(artifacts[2].get("cutoff")) is None
@@ -758,6 +794,7 @@ def run_daily_once(args):
                 root / "reports/_evidence",
                 now,
                 clock=utc_now,
+                readiness=readiness,
                 was_delivered=lambda plan, created: plan_was_delivered(
                     home, root, scope, plan, created, utc_now()
                 ),

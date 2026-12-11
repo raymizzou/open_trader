@@ -305,3 +305,123 @@ def test_worker_reconnects_and_stops_with_configured_endpoint(tmp_path):
     finally:
         worker.stop()
     assert stopped.is_set() and not worker.is_alive()
+
+
+@pytest.mark.parametrize("delay", [1, 89])
+def test_preopen_click_keeps_receipt_time_when_ack_is_followed_by_open(tmp_path, delay):
+    import sqlite3
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from test_paper_crypto_exec import FilledOpenD
+
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    clicked = opens - timedelta(seconds=1)
+    clock = SimpleNamespace(now=clicked)
+    sdk = FilledOpenD()
+    service, _, _ = approval_case(
+        tmp_path,
+        stock=True,
+        sdk=sdk,
+        cutoff=clicked,
+        clock=lambda: clock.now,
+    )
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    inspection = service.inspect_report(DAY)
+    item = next(row for row in inspection["items"] if row["code"] == "US.ABC")
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+
+    def advance(ack):
+        assert ack_toast(ack)["type"] == "info"
+        clock.now = opens + timedelta(seconds=delay)
+
+    with FeishuCardActionHandler(service, notifier) as handler:
+        handler.handle(action_frame(request_for(item, inspection)), advance)
+        assert handler.wait_idle()
+    with sqlite3.connect(service.database) as database:
+        approval = database.execute(
+            "SELECT at FROM approvals WHERE plan=? AND item=?",
+            (inspection["plan_id"], item["item_id"]),
+        ).fetchone()
+    if delay == 1:
+        assert approval and datetime.fromisoformat(approval[0]) == clicked
+        assert len(sdk.writes) == 1
+    else:
+        assert approval is None and sdk.writes == []
+
+
+def test_decision_worker_survives_an_unexpected_job_error(tmp_path):
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+
+    service, _, broker = approval_case(
+        tmp_path,
+        prepare=lambda http: fill_orders(http, {"BTCUSDT": (62101, "0.0022", "198")}),
+    )
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    inspection = service.inspect_report(DAY)
+    [item] = inspection["items"]
+    action = action_frame(request_for(item, inspection))
+    factory = service.broker_factory
+
+    def interrupted():
+        raise RuntimeError("fixture transport adapter failed unexpectedly")
+
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    with FeishuCardActionHandler(service, notifier) as handler:
+        service.broker_factory = interrupted
+        handler.handle(action, lambda ack: ack_toast(ack))
+        assert handler.wait_idle()
+        assert not binance_writes(broker)
+        service.broker_factory = factory
+        handler.handle(action, lambda ack: ack_toast(ack))
+        assert handler.wait_idle()
+    assert sum(path == "/fapi/v1/order" for path, _ in binance_writes(broker)) == 1
+
+
+def test_callback_without_running_consumer_rejects_acceptance(tmp_path):
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+
+    service, _, broker = approval_case(tmp_path)
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    inspection = service.inspect_report(DAY)
+    [item] = inspection["items"]
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    handler = FeishuCardActionHandler(service, notifier)
+    replies = []
+    handler.handle(action_frame(request_for(item, inspection)), replies.append)
+    assert ack_toast(replies[0]) == {
+        "type": "error",
+        "content": "审批后台未就绪，请稍后重试",
+    }
+    assert handler.wait_idle(timeout=0) and not binance_writes(broker)
+
+
+def test_unauthorized_operator_writes_bounded_private_diagnostic(tmp_path):
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+
+    service, _, broker = approval_case(tmp_path)
+    inspection = service.inspect_report(DAY)
+    [item] = inspection["items"]
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    directory = service.config.hmac_secret_path.parent
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log = directory / "feishu-auth.log"
+    replies = []
+    with FeishuCardActionHandler(service, notifier) as handler:
+        action = action_frame(request_for(item, inspection), operator="ou_NewFixture")
+        handler.handle(action, replies.append)
+        assert ack_toast(replies[-1])["type"] == "error"
+        first = log.read_text()
+        assert first.endswith(" unauthorized_open_id=ou_NewFixture\n")
+        assert first.count("\n") == 1 and log.stat().st_mode & 0o777 == 0o600
+        log.write_text("x" * (64 * 1024))
+        handler.handle(action, replies.append)
+        assert log.stat().st_size <= 64 * 1024
+        assert log.read_text().endswith(" unauthorized_open_id=ou_NewFixture\n")
+    assert not binance_writes(broker)

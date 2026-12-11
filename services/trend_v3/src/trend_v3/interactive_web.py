@@ -861,7 +861,9 @@ class Supervisor:
 def serve(service, *, startup_pin):
     config = service.config
     notifier = (
-        FeishuReportNotifier(config, service.signer)
+        FeishuReportNotifier(
+            config, service.signer, inspect_report=service.inspect_report
+        )
         if config.external_base_url is not None
         and config.feishu_alert_config_path.exists()
         else None

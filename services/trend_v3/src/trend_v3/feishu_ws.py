@@ -1,12 +1,15 @@
 """Receive Feishu card decisions over an outbound TLS WebSocket."""
 
 import base64
+import fcntl
 import hashlib
 import logging
 import os
+import re
 import socket
 import sqlite3
 import ssl
+import stat
 import struct
 import zlib
 from dataclasses import dataclass, replace
@@ -18,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .interactive_notify import RESPONSE_LIMIT, NotificationError, request_json_https
 from .paper_approval import DECISION_FIELDS
-from .paper_authority import strict_json
+from .paper_authority import require_private_dir, strict_json
 from .paper_entry import encode
 from .paper_futu import BrokerUnavailable
 
@@ -470,7 +473,8 @@ class FeishuCardActionHandler:
             )
             if callback is not None:
                 operator, message_id, value = callback
-                self._validate(operator, message_id, value)
+                received_at = self.service.clock()
+                self._validate(operator, message_id, value, received_at)
         except (
             AttributeError,
             KeyError,
@@ -485,6 +489,14 @@ class FeishuCardActionHandler:
             return
         if callback is None:
             self._ack(frame, start, send)
+            return
+        if not self.worker.is_alive():
+            self._ack(
+                frame,
+                start,
+                send,
+                {"type": "error", "content": "审批后台未就绪，请稍后重试"},
+            )
             return
         if self.stopping.is_set() or not self.slots.acquire(blocking=False):
             self._ack(
@@ -503,7 +515,7 @@ class FeishuCardActionHandler:
         except BaseException:
             self._complete()
             raise
-        self.jobs.put_nowait((value, message_id))
+        self.jobs.put_nowait((value, message_id, received_at))
 
     @staticmethod
     def _callback(payload, kind):
@@ -526,13 +538,16 @@ class FeishuCardActionHandler:
             )
         return None
 
-    def _validate(self, operator, message_id, value):
+    def _validate(self, operator, message_id, value, received_at):
         if (
             not isinstance(operator, str)
             or operator not in self.service.config.allowed_feishu_open_ids
         ):
-            open_id = operator[:256] if isinstance(operator, str) else None
-            LOGGER.warning("Ignoring unauthorised Feishu card operator %r", open_id)
+            LOGGER.warning("Ignoring unauthorised Feishu card operator")
+            if isinstance(operator, str) and re.fullmatch(
+                r"[A-Za-z0-9_-]{1,256}", operator
+            ):
+                self._record_operator(operator, received_at)
             raise _CallbackError("未授权飞书操作者，已拒绝执行")
         if (
             not isinstance(message_id, str)
@@ -545,9 +560,39 @@ class FeishuCardActionHandler:
         ):
             raise _CallbackError("互动审批请求无效")
         try:
-            self.service.validate_decision(**value, now=self.service.clock())
+            self.service.validate_decision(**value, now=received_at)
         except ValueError as error:
             raise _CallbackError(str(error)) from None
+
+    def _record_operator(self, open_id, received_at):
+        directory = self.service.config.hmac_secret_path.parent
+        log = directory / "feishu-auth.log"
+        line = f"{received_at.isoformat()} unauthorized_open_id={open_id}\n".encode()
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            require_private_dir(directory)
+            if directory.resolve() != directory:
+                raise PermissionError("Feishu auth log directory must be canonical")
+            fd = os.open(
+                log,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o600,
+            )
+            with os.fdopen(fd, "ab") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+                info = os.fstat(stream.fileno())
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1
+                    or info.st_mode & 0o077
+                ):
+                    raise PermissionError("Feishu auth log must be private")
+                if info.st_size + len(line) > 64 * 1024:
+                    stream.truncate(0)
+                stream.write(line)
+        except (OSError, ValueError):
+            LOGGER.warning("Private Feishu operator diagnostic is unavailable")
 
     def _complete(self):
         with self.idle:
@@ -558,18 +603,23 @@ class FeishuCardActionHandler:
     def _execute(self):
         while not self.stopping.is_set() or not self.jobs.empty():
             try:
-                value, message_id = self.jobs.get(timeout=0.25)
+                value, message_id, received_at = self.jobs.get(timeout=0.25)
             except Empty:
                 continue
             try:
-                self._decide(value, message_id)
+                self._decide(value, message_id, received_at)
+            except Exception:
+                LOGGER.warning(
+                    "Unexpected Feishu decision job failure (%s)", value["report_date"]
+                )
             finally:
+                self.jobs.task_done()
                 self._complete()
 
-    def _decide(self, value, message_id):
+    def _decide(self, value, message_id, received_at):
         date = value["report_date"]
         try:
-            self.service.decide(**value, now=self.service.clock())
+            self.service.decide(**value, now=received_at)
         except (BrokerUnavailable, OSError, ValueError, sqlite3.Error):
             LOGGER.warning("Feishu card decision could not complete (%s)", date)
         try:

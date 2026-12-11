@@ -41,7 +41,7 @@ T 日正式日报的原定时交互 tab 在每次修订交付核验后使用此�
 
 默认绑定本机 IPv4 环回地址的 `8765` 端口。`bind_host` 可设为环回或 Tailscale 地址，`bind_port` 可指定端口。`release_pin` 可指定完整发布 SHA，默认读主机的 `daily_release.py`。HMAC 密钥缺失时生成私有 `0600` 文件。券商配置必须明确为 `SIMULATE`。飞书提醒沿用私有 `feishu_app` 配置，配置包含 `receive_id_type`、`receive_id` 和私有 `0600` 的 `env_file`。环境文件可用 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET`，并支持已安装探针使用的 `OPEN_TRADER_FEISHU_*` 字段。
 
-在飞书开放平台为同一个应用启用机器人，选择通过长连接接收回调，并添加卡片动作回调。守护进程主动建立出站 TLS WebSocket。`allowed_feishu_open_ids` 为大小写敏感的应用内操作者名单。空名单拒绝所有卡片审批。首次配置时可由操作者点击一次已送达的审批按钮，再从主机私有守护进程日志核实该应用中的操作者 ID，并加入已授权名单。链接仍使用私网 HTTPS。卡片携带限时签名，回调再核验操作者、报告日、修订、计划和项目。
+在飞书开放平台为同一个应用启用机器人，选择通过长连接接收回调，并添加卡片动作回调。守护进程主动建立出站 TLS WebSocket。`allowed_feishu_open_ids` 为大小写敏感的应用内操作者名单。空名单拒绝所有卡片审批。首次配置时可由操作者点击一次已送达的审批按钮，再从主机私有日志 `~/.config/trend-v3/interactive-report/feishu-auth.log`（权限 `0600`）核实该应用中的操作者 ID。更新 `allowed_feishu_open_ids` 后重启 `com.ray.trend-v3-interactive`，让守护进程读取新名单。链接仍使用私网 HTTPS。卡片携带限时签名，回调再核验操作者、报告日、修订、计划和项目。
 
 从已授权的不可变发布路径选择主机的 Python 3.12 环境。运行以下命令前设置 `PYTHONPATH` 为同版服务的 `src`。
 

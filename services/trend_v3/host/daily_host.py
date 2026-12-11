@@ -60,6 +60,11 @@ def report_day_edition(verification, day):
 
 def handoff_phase(home, root, owner, verification, at, *, frozen=None):
     """Classify verified facts separately from the current notification window."""
+    from trend_v3.paper_approval import (
+        wave_allows_class,
+        wave_pool_paths,
+        wave_readiness,
+    )
     from trend_v3.paper_authority import latest_report as paper_report
     from trend_v3.paper_evidence import (
         BRIDGE_MARKETS,
@@ -79,6 +84,14 @@ def handoff_phase(home, root, owner, verification, at, *, frozen=None):
     next_day = midnight + timedelta(days=1)
     start = midnight - timedelta(hours=8)
     cutoff = instant(verification.get("cutoff"))
+    evidence = root / "reports/_evidence"
+    readiness = None
+    if paths := wave_pool_paths(evidence, day, owner.get("launch")):
+        if frozen is None:
+            frozen = paper_report(root, day, PIN)
+        readiness = wave_readiness(day, frozen, at, paths)
+        if not readiness["wave_ready"]:
+            return None
     if report_day_edition(verification, day):
         if midnight <= at < next_day and (
             "cutoff" not in verification or cutoff <= at
@@ -92,10 +105,10 @@ def handoff_phase(home, root, owner, verification, at, *, frozen=None):
     ):
         return None
     report, selected, info = paper_report(root, day, PIN) if frozen is None else frozen
-    evidence = root / "reports/_evidence"
     rows = retained_bridge(report, selected, info, evidence, for_paper=True)
     has_opening = rows is not None and any(
         row["state"] == "qualified"
+        and wave_allows_class(readiness, row["group"])
         and product_for(
             row["instrument_type"], BRIDGE_MARKETS.get(row["market"], row["market"]),
         ) != "option"

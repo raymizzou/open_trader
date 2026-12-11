@@ -468,3 +468,129 @@ def test_superseded_card_links_to_current_report_without_new_items(tmp_path):
     [button] = link["actions"]
     assert button["text"]["content"] == "查看完整互动日报 HTML"
     assert urlsplit(button["url"]).path == f"/reports/{DAY}"
+
+
+def test_card_post_reconciles_web_decision_committed_before_send_returns(tmp_path):
+    from test_paper_approval import approval_case, request_for
+
+    service, _, _ = approval_case(tmp_path)
+    pending = service.inspect_report(DAY)
+    [item] = pending["items"]
+
+    class DecisionDuringPost(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if body.get("msg_type") == "interactive":
+                service.decide(**request_for(item, pending, "deny"))
+                assert not notifier.sync_latest_card(
+                    service.inspect_report(DAY), now=NOW
+                )
+            return response
+
+    http = DecisionDuringPost()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    notifier.inspect_report = service.inspect_report
+    assert notifier.notify_if_needed(pending, now=NOW) == "om_1"
+    [(message_id, card)] = http.patches
+    assert message_id == "om_1" and not decision_buttons(card)
+    assert "已拒绝" in json.dumps(card, ensure_ascii=False)
+
+    assert notifier.sync_latest_card(pending, now=NOW)
+    assert not decision_buttons(http.patches[-1][1])
+
+
+def test_large_plan_keeps_items_on_their_original_cards_and_retires_each_part(tmp_path):
+    from trend_v3.paper_entry import encode
+
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    pending = inspection("actionable")
+    [template] = pending["items"]
+    pending["items"] = [
+        template
+        | {
+            "item_id": f"item-{index}",
+            "code": f"US.TEST{index}",
+            "approve_token": "A" * 640,
+            "deny_token": "D" * 640,
+        }
+        for index in range(20)
+    ]
+    assert notifier.notify_if_needed(pending, now=NOW) == "om_1"
+    assert len(http.messages) > 1
+    expected = {}
+    for index, message in enumerate(http.messages, 1):
+        assert len(message["content"].encode()) <= 24_000
+        assert len(encode(message).encode()) <= 30_000
+        card = json.loads(message["content"])
+        title = card["header"]["title"]["content"]
+        assert f"（{index}/{len(http.messages)}）" in title
+        expected[f"om_{index}"] = {
+            button["value"]["item_id"] for button in decision_buttons(card)
+        }
+    assert sum(map(len, expected.values())) == 20
+    assert len({message["uuid"] for message in http.messages}) == len(expected)
+
+    first, *rest = pending["items"]
+    updated = pending | {"items": [first | {"state": "denied"}, *rest]}
+    assert notifier.sync_latest_card(updated, message_id="om_1", now=NOW)
+    for message_id, card in http.patches:
+        assert {b["value"]["item_id"] for b in decision_buttons(card)} == (
+            expected[message_id] - {first["item_id"]}
+        )
+    assert notifier.sync_latest_card(updated, now=NOW)
+    assert {key for key, _ in http.patches} == set(expected)
+    http.patches.clear()
+    assert (
+        notifier.notify_if_needed(
+            updated | {"revision": "v03", "items": [rest[-1]]},
+            now=NOW,
+        )
+        == f"om_{len(expected) + 1}"
+    )
+    assert {key for key, _ in http.patches} == set(expected)
+    assert all(not decision_buttons(card) for _, card in http.patches)
+
+
+@pytest.mark.parametrize("status", ["sent", "unknown"])
+def test_legacy_text_stage_upgrades_only_confirmed_delivery(tmp_path, status):
+    from uuid import NAMESPACE_URL, uuid5
+
+    from trend_v3.paper_entry import encode
+
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    pending = inspection("actionable")
+    key = (DAY, pending["revision"], pending["plan_id"], "execution")
+    notifier.store.path.parent.mkdir(mode=0o700, parents=True)
+    notifier.store.path.touch(mode=0o600)
+    with sqlite3.connect(notifier.store.path) as db:
+        db.execute("""
+            CREATE TABLE feishu_notifications (
+                report_date TEXT, revision TEXT, plan_id TEXT, window_stage TEXT,
+                status TEXT, pending_count INTEGER, items_summary TEXT,
+                target_url TEXT, feishu_message_id TEXT, created_at TEXT, sent_at TEXT,
+                PRIMARY KEY (report_date, revision, plan_id, window_stage)
+            )
+        """)
+        db.execute(
+            "INSERT INTO feishu_notifications "
+            "VALUES (?, ?, ?, ?, ?, 1, '', '', ?, '', '')",
+            (*key, status, "om_legacy" if status == "sent" else None),
+        )
+    assert not notifier.sync_latest_card(pending, now=NOW)
+    message_id = notifier.notify_if_needed(pending, now=NOW)
+    if status == "unknown":
+        assert message_id is None and not http.messages
+        return
+    assert message_id == "om_1"
+    [message] = http.messages
+    assert message["msg_type"] == "interactive"
+    assert message["uuid"] != str(
+        uuid5(
+            NAMESPACE_URL,
+            encode([*key, "fixture-app", "chat_id", "fixture-chat"]),
+        )
+    )
+    assert notifier.notify_if_needed(pending, now=NOW) is None
+    assert not http.patches
