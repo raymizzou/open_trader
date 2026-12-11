@@ -1,0 +1,13 @@
+{
+  "skills": {
+    "post-close-cleanup": {
+      "commit": "9a8dc14128111269ca4c5f82f2574daade4c5904",
+      "computedHash": "18caded8b16d5c8cb929c4239faa3672f4a4581cb8fa162481ae772018139c92",
+      "ref": "v0.2.0",
+      "skillPath": "skills/post-close-cleanup/SKILL.md",
+      "source": "raymizzou/agent_harness",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
