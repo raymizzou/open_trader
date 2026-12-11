@@ -33,6 +33,7 @@ from .paper_exit import (
     EXIT_ACTIONS,
     TRIM_BELOW_MINIMUM,
     discipline_for_release,
+    normalize_exit_rows,
     placed_exit_codes,
     plan_exit_line,
     public_exits,
@@ -149,6 +150,26 @@ def plan_identity_matches(plan, plan_id, report_day):
             key: value for key, value in plan.items()
             if key not in {"id", "content_hash"}
         })
+    )
+
+
+def same_opening_approval_line(plan, line, source):
+    """Bind inherited authority to the same frozen edition, owner and terms."""
+    return (
+        source is not None
+        and all(
+            plan[key] == source[key]
+            for key in ("date", "owner", "session", "revision",
+                        "report_version", "report_hash")
+        )
+        and plan.get("account_scope", {}).get(line["account"])
+        == source.get("account_scope", {}).get(line["account"])
+        and any(
+            {key: value for key, value in prior.items() if key != "observation_paths"}
+            == {key: value for key, value in line.items() if key != "observation_paths"}
+            for prior in source["lines"]
+            if prior["item"] == line["item"]
+        )
     )
 
 
@@ -275,8 +296,10 @@ class PaperEntry:
         self.recheck_late = recheck_late
         self.late_authorizations = set()
 
-    def plan(self, report, facts, *, now, was_delivered=None):
+    def plan(self, report, facts, *, now, was_delivered=None, expand_wave=False):
         rows, skipped = candidates(report, facts)
+        skipped.extend(facts.get("wave_withheld", ()))
+        held_exits = normalize_exit_rows(facts.get("held_exits"))
         if report.get("date") != self.session["date"]:
             raise ValueError("report date must match the current scheduled report")
         report_day = day(report["date"])
@@ -302,9 +325,17 @@ class PaperEntry:
                 [report, facts]
             )
             revision = facts.get("report_revision")
+            expanding = (
+                expand_wave and previous is not None and superseded is None
+                and previous["revision"] == revision
+                and previous["report_hash"] == report_hash
+            )
             if previous is not None:
                 self.check_revision(previous, revision, report_hash)
-                if previous["report_hash"] == report_hash and previous["lines"]:
+                if (
+                    not expanding and previous["report_hash"] == report_hash
+                    and previous["lines"]
+                ):
                     still_open_to_confirmation = scheduled and any(
                         late_trade_date(line, now) for line in previous["lines"]
                     )
@@ -317,11 +348,29 @@ class PaperEntry:
                         return previous
             exit_only = not same_taipei_day and not previous_close and not eligible
             if exit_only and not (
-                scheduled and facts.get("held_exits") and report_day is not None
+                scheduled and held_exits and report_day is not None
                 and taipei_day == report_day + timedelta(days=1)
             ):
                 raise ValueError("report date must match the current scheduled report")
+            approvals, decisions, preserved = self._wave_commitments(
+                store, previous
+            ) if expanding else ({}, {}, [])
+            saved_openings = {
+                self.economic_key(line): line
+                for line in preserved if line.get("action") not in EXIT_ACTIONS
+            }
+            if saved_openings:
+                new_openings = []
+                for row in eligible:
+                    if (line := saved_openings.get(self.economic_key(row))) is None:
+                        new_openings.append(row)
+                    elif paths := row.get("observation_paths"):
+                        line["observation_paths"] = sorted(
+                            set(line.get("observation_paths", ())).union(paths)
+                        )
+                eligible = new_openings
             lines = self.size_candidates(store, eligible, skipped, now)
+            lines.extend(saved_openings.values())
             content = {
                 "date": report.get("date"),
                 "report_version": facts.get("report_version"),
@@ -339,10 +388,17 @@ class PaperEntry:
                 content["observations"] = observation_status(
                     facts["daily_bridge_routes"], lines, skipped, content["manual"]
                 )
-            if facts.get("held_exits"):
-                exit_lines = []
+            saved_exit_lines = [
+                line for line in preserved if line.get("action") in EXIT_ACTIONS
+            ]
+            saved_positions = {
+                (line["code"], line["position_key"]) for line in saved_exit_lines
+            }
+            if held_exits or saved_positions:
                 exits = []
-                for row in facts["held_exits"]:
+                for row in held_exits:
+                    if (row["code"], row.get("position")) in saved_positions:
+                        continue
                     if row["state"] == "due":
                         line, skip_reason = plan_exit_line(
                             self.broker, row, report["date"], now,
@@ -364,15 +420,21 @@ class PaperEntry:
                         ):
                             row = row | {"state": "clear"}
                         elif line is not None and same_round_available(store, line):
-                            exit_lines.append(line)
+                            lines.append(line)
                             if row.get("product") == "crypto":
                                 row = row | {"order_quantity": line["quantity"]}
                         else:
                             row = row | {"state": "pending"}
                     exits.append(row)
-                lines.extend(exit_lines)
-                content["held_exits"] = public_exits(exits, include_position=True)
+                saved_exits = [
+                    row for row in (previous or {}).get("held_exits", ())
+                    if (row["code"], row.get("position")) in saved_positions
+                ]
+                content["held_exits"] = [
+                    *public_exits(exits, include_position=True), *saved_exits,
+                ]
                 content["report_context"] = facts["report_context"]
+            lines.extend(saved_exit_lines)
             if exit_only and not lines:
                 raise ValueError("report date must match the current scheduled report")
             scope = getattr(self.broker, "account_scope", dict)()
@@ -381,6 +443,32 @@ class PaperEntry:
                  for line in lines if line["account"] in scope}
                 if lines else scope
             )
+            if preserved:
+                frozen_scope = previous.get("account_scope", {})
+                for alias in {line["account"] for line in preserved}:
+                    if (
+                        alias in content["account_scope"]
+                        and content["account_scope"][alias] != frozen_scope.get(alias)
+                    ):
+                        raise BrokerUnavailable(
+                            "paper account scope changed during expansion"
+                        )
+                    if alias in frozen_scope:
+                        content["account_scope"][alias] = frozen_scope[alias]
+                approval_sources = {}
+                for line in preserved:
+                    approval = approvals.get(line["item"])
+                    if (
+                        approval is not None
+                        and quantity_decimal(approval["quantity"]) > 0
+                        and instant(approval["at"]) < instant(line["opens_at"])
+                        and (proof := self.opening_event(
+                            store, previous, line, approval["at"]
+                        )) is not None
+                    ):
+                        approval_sources[line["item"]] = proof[1]
+                if approval_sources:
+                    content["opening_approval_plans"] = approval_sources
             content_hash = fingerprint(content)
             if previous and previous["content_hash"] == content_hash:
                 return previous
@@ -393,6 +481,10 @@ class PaperEntry:
                 "INSERT OR IGNORE INTO plans VALUES (?, ?, ?, ?)",
                 (plan["id"], plan["date"], encode(plan), now.isoformat()),
             )
+            if preserved:
+                self._copy_wave_commitments(
+                    store, plan["id"], preserved, approvals, decisions
+                )
             store.execute(
                 "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
                 (plan["date"], plan["id"]),
@@ -405,6 +497,41 @@ class PaperEntry:
         else:
             self.freeze_positions(now)
         return plan
+
+    def _wave_commitments(self, store, previous):
+        plan_id = previous["id"]
+        approvals = self.approvals(store, plan_id)
+        decisions = {
+            row["item"]: row
+            for row in store.execute("SELECT * FROM decisions WHERE plan=?", (plan_id,))
+        }
+        preserved = [
+            dict(line)
+            for line in previous["lines"]
+            if line["item"] in approvals or line["item"] in decisions
+            or self.attempt(store, line) is not None
+        ]
+        return approvals, decisions, preserved
+
+    @staticmethod
+    def _copy_wave_commitments(store, plan_id, lines, approvals, decisions):
+        items = {line["item"] for line in lines}
+        store.executemany(
+            "INSERT OR IGNORE INTO approvals (plan, item, quantity, at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                (plan_id, item, row["quantity"], row["at"])
+                for item, row in approvals.items() if item in items
+            ),
+        )
+        store.executemany(
+            "INSERT OR IGNORE INTO decisions (plan, item, state, reason) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                (plan_id, item, row["state"], row["reason"])
+                for item, row in decisions.items() if item in items
+            ),
+        )
 
     def manual_candidates(self, preflight):
         candidates = {}
@@ -1027,11 +1154,12 @@ class PaperEntry:
                 number = 1
                 if late_reply is None:
                     mode = "opening"
-                    event_id = self.opening_event(store, plan_id, line, approved["at"])
-                    if event_id is None:
+                    proof = self.opening_event(store, plan, line, approved["at"])
+                    if proof is None:
                         return self.outcome(
                             line, "skipped", reason="approval_evidence_unavailable"
                         )
+                    event_id = proof[0]
             try:
                 quantity = broker_quantity(line, quantity)
             except ValueError:
@@ -1165,18 +1293,27 @@ class PaperEntry:
             now=now, mode="danger", late_reply=None, verify_policy=verify_policy,
         )
 
-    def opening_event(self, store, plan_id, line, approved_at):
-        for row in store.execute("SELECT * FROM replies WHERE plan=?", (plan_id,)):
-            reply = json.loads(row["body"])
-            if (
-                reply["decision"] == "approve"
-                and instant(reply["at"]) == instant(approved_at)
-                and any(
-                    item["item"] == line["item"] and self.valid_selection(item, line)
-                    for item in reply["items"]
-                )
-            ):
-                return row["event_id"]
+    def opening_event(self, store, plan, line, approved_at):
+        sources = [plan["id"]]
+        inherited = plan.get("opening_approval_plans", {}).get(line["item"])
+        if inherited is not None:
+            source, _ = self.stored_plan(store, inherited)
+            if same_opening_approval_line(plan, line, source):
+                sources.append(inherited)
+        for source_id in sources:
+            rows = store.execute("SELECT * FROM replies WHERE plan=?", (source_id,))
+            for row in rows:
+                reply = json.loads(row["body"])
+                if (
+                    reply["decision"] == "approve"
+                    and instant(reply["at"]) == instant(approved_at)
+                    and any(
+                        item["item"] == line["item"]
+                        and self.valid_selection(item, line)
+                        for item in reply["items"]
+                    )
+                ):
+                    return row["event_id"], source_id
         return None
 
     def execution_blocker(

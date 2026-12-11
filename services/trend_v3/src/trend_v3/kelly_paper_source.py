@@ -15,6 +15,7 @@ from .paper_entry import (
     late_deadline,
     late_trade_date,
     line_quantity,
+    same_opening_approval_line,
 )
 from .paper_evidence import (
     board_seat_verified,
@@ -490,8 +491,21 @@ def authorized_attempt(token, snapshot):
     approval = snapshot.approvals[(plan["id"], line["item"])]
     dispatch = snapshot.dispatches.get(token)
     late = number == 1 and dispatch is not None and dispatch["mode"] == "late"
+    approval_plans = {plan["id"]: plan}
     if number == 1:
-        proof, lower, upper = approval, instant(plan["created"]), opens
+        inherited = plan.get("opening_approval_plans", {}).get(line["item"])
+        source = snapshot.plans.get(inherited)
+        if (
+            dispatch is not None and dispatch["mode"] == "opening"
+            and same_opening_approval_line(plan, line, source)
+            and (earlier := snapshot.approvals.get((inherited, line["item"])))
+            is not None
+            and earlier["quantity"] == approval["quantity"]
+            and instant(earlier["at"]) == instant(approval["at"])
+        ):
+            approval_plans[inherited] = source
+        proof, upper = approval, opens
+        lower = min(instant(p["created"]) for p in approval_plans.values())
         earliest = opens
         if late:
             at, sent = instant(proof["at"]), instant(dispatch["submitted_at"])
@@ -542,7 +556,7 @@ def authorized_attempt(token, snapshot):
         and 0 < approved <= planned
         and approved == quantity_decimal(attempt["quantity"])
         and any(
-            key == plan["id"]
+            key in approval_plans
             and event_id == reply.get("event_id")
             and reply.get("plan") == key
             and reply.get("owner") == plan["owner"]
@@ -553,7 +567,10 @@ def authorized_attempt(token, snapshot):
             and reply.get("decision") == decision
             and (not late or reply.get("late_timing_disclosed") is True)
             and instant(reply.get("at")) == at
-            and instant(plan["created"]) <= instant(reply.get("delivered_at")) <= at
+            and (
+                instant(approval_plans[key]["created"])
+                <= instant(reply.get("delivered_at")) <= at
+            )
             and (number == 1 or event_id == proof["event_id"])
             and (dispatch is None or event_id == dispatch["event_id"])
             and any(

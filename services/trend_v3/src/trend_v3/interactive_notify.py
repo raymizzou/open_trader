@@ -155,6 +155,16 @@ class InteractiveNotificationStore:
         with self._read() as db:
             return self._stage(db, key)
 
+    def has_confirmed_stage(self, key):
+        with self._read() as db:
+            return self._table_exists(db, "feishu_interactive_cards") and (
+                db.execute(
+                    f"{SELECT_PARTS} AND status='sent' "
+                    "AND superseded_by IS NULL LIMIT 1",
+                    key,
+                ).fetchone() is not None
+            )
+
     def has_new_classes(self, date, ready_classes):
         with self._read() as db:
             return (
@@ -547,6 +557,15 @@ class FeishuReportNotifier:
         key = (date, revision, plan, stage)
         fresh, pending_parts = self.store.stage(key)
         if not fresh and not pending_parts:
+            with self.card_updates:
+                if (
+                    self.store.has_confirmed_stage(key)
+                    and self.store.sent_parts(date, before=key)
+                ):
+                    url = report_url(self.config, self.signer, date, now=now)
+                    settings = self._delivery_settings()
+                    token = self._tenant_token(settings)
+                    self._supersede(key, url, settings=settings, token=token)
             return None
         items = inspection["items"]
         rows = [item for item in items if item["state"] == target_state]
@@ -614,16 +633,15 @@ class FeishuReportNotifier:
             if not (fresh and index == 0) and not self.store.reserve(key, index, now):
                 continue
             message_id = self._post_message(body, settings=settings, token=token)
-            first_sent = first_sent or message_id
             with self.card_updates:
                 self.store.confirm(key, index, message_id, now)
+                if first_sent is None:
+                    self._supersede(key, url, settings=settings, token=token)
+                    first_sent = message_id
                 self._sync_initial_part(
                     key, index, count, keys, card, message_id, url, now,
                     settings=settings, token=token,
                 )
-        if first_sent:
-            with self.card_updates:
-                self._supersede(key, url, settings=settings, token=token)
         return first_sent
 
     def _sync_initial_part(

@@ -276,8 +276,11 @@ def plan_report(
         allow_late=service.session["kind"] == "scheduled",
     )
     if "held_exits" in selection and service.session["kind"] == "scheduled":
-        directory = evidence_dir / info["report_date"] / info["revision"]
-        facts["held_exits"] = retained_exits(artifacts[0], selection, info, directory)
+        from .paper_approval import _inspection_exits
+
+        facts["held_exits"] = _inspection_exits(
+            artifacts, evidence_dir / info["report_date"]
+        )
         facts["report_context"] = {
             "release": info["source"]["commit"],
             "cutoff": info["cutoff"],

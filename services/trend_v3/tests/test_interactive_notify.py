@@ -755,3 +755,46 @@ def test_expanded_preview_schema_migrates_confirmed_and_uncertain_parts(tmp_path
             "ORDER BY part_index"
         ).fetchall() == [("sent", "om_preview"), ("unknown", None),
                          ("sent", "om_1"), ("sent", "om_2")]
+
+
+@pytest.mark.parametrize("patch_unavailable", [False, True])
+def test_replacement_retires_prior_card_despite_unknown_final_part(
+    tmp_path, patch_unavailable
+):
+    from trend_v3.interactive_notify import NotificationError
+
+    class InterruptedReplacement(CardHTTP):
+        fail_patch = patch_unavailable
+
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if not url.endswith("/internal") and len(self.messages) == 3:
+                raise OSError("fixture lost final receipt")
+            return response
+
+        def request(self, url, body, headers, timeout, *, method="POST"):
+            if method == "PATCH" and self.fail_patch:
+                raise OSError("fixture retirement temporarily unavailable")
+            return super().request(url, body, headers, timeout, method=method)
+
+    http = InterruptedReplacement()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    prior = inspection("actionable") | {"revision": "v01"}
+    assert notifier.notify_if_needed(prior, now=NOW) == "om_1"
+    replacement = _four_part_inspection()
+    replacement["items"] = replacement["items"][:2]
+    with pytest.raises(NotificationError):
+        notifier.notify_if_needed(replacement, now=NOW)
+    assert len(http.messages) == 3
+    if patch_unavailable:
+        assert not http.patches
+    else:
+        assert [message for message, _ in http.patches] == ["om_1"]
+    http.fail_patch = False
+    restarted = make_notifier(tmp_path, http, request_json=http.request)
+    assert restarted.notify_if_needed(replacement, now=NOW) is None
+    [(target, card)] = http.patches
+    assert target == "om_1" and not decision_buttons(card)
+    assert len(http.messages) == 3
+    assert restarted.notify_if_needed(replacement, now=NOW) is None
+    assert len(http.patches) == 1

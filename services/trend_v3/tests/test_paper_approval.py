@@ -1748,3 +1748,258 @@ def test_incomplete_exit_row_stays_unavailable_when_plan_is_formulated(tmp_path,
         button["value"]["item_id"]
         for button in decision_buttons(json.loads(message["content"]))
     } == {opening["item_id"]}
+
+
+@pytest.mark.parametrize(
+    "exit_state", ["actionable", "filled", "denied", "queued_preopen"]
+)
+def test_same_revision_wave_expands_without_losing_exit_state(
+    tmp_path, monkeypatch, capsys, exit_state,
+):
+    from datetime import timedelta
+    from hashlib import sha256
+
+    from test_interactive_notify import CardHTTP, make_notifier
+    from test_paper_crypto_exec import binance_writes
+    from test_paper_crypto_exit import (
+        btc_exit_observation,
+        fill_reduction,
+        open_crypto,
+        prepare_exits,
+        publish_fixture,
+    )
+    from test_paper_entry import frozen_bridge, private_input
+
+    from trend_v3 import paper_cli, paper_entry
+    from trend_v3.market_calendars import builtin_applicability
+    from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+    from trend_v3.paper_authority import read_json
+    from trend_v3.paper_futu import FutuPaperBroker
+
+    cutoff = NOW.replace(hour=1, minute=0)
+    opened = open_crypto(
+        tmp_path, monkeypatch, capsys, eth=False,
+        start_at=cutoff - timedelta(minutes=10),
+    )
+    opened.clock.at = cutoff
+    evidence = prepare_exits(
+        opened.root, cutoff, "v03", [btc_exit_observation(opened)]
+    )
+    _, exit_selection, info, directory = evidence
+
+    input_home = tmp_path / "candidate-fixture"
+    input_home.mkdir()
+    _, _, _, candidate, selection = frozen_bridge(
+        input_home, [("ABC", "US", "qualified")], cutoff_at=cutoff
+    )
+    # Bind the independent stock candidate's provenance to the exit report.
+    native = "bridge-fixture-native.json"
+    document = read_json(candidate / native)
+    [record] = document["data"]
+    record.update(asset="HK", tickerSymbol="00005")
+    native_hash = sha256(private_input(directory, native, document).read_bytes())
+    projection = read_json(candidate / "reader-projection.json")
+    [group] = projection["long"]
+    group["name"] = "港股"
+    [asset] = group["direct"]
+    asset.update(market="HK", currency="HKD", code="00005")
+
+    targets = builtin_applicability(DAY)["targets"]
+    projection["board_version"] = cutoff.isoformat()
+    collection = projection["collection"]
+    collection["targets"]["CRYPTO"] = evidence[0]["collection"]["targets"]["CRYPTO"]
+    collection["target_evidence"]["CRYPTO"] = evidence[0]["collection"][
+        "target_evidence"
+    ]["CRYPTO"]
+    parent = collection["parent_board"]["groups"][0]
+    collection["targets"]["HK"] = collection["targets"]["US"]
+    collection["target_evidence"]["HK"] = collection["target_evidence"]["US"]
+    collection["parent_board"]["version"] = projection["board_version"]
+    parent.update(name="港股", market="HK", row_date=targets["HK"], temperature="热")
+    collection["parent_board"]["groups"].append({
+        "name": "A股", "market": "CN", "row_date": targets["CN"],
+        "strength": 85, "temperature": "热",
+    })
+    selection["revision"] = "v03"
+    bridge = selection["daily_bridge"]
+    bridge["revision"] = "v03"
+    [observation] = bridge["observations"]
+    observation.update(market="HK", currency="HKD", code="00005", group="港股")
+    [source] = observation["sources"]
+    source["sha256"] = native_hash.hexdigest()
+    source["path"] = source["path"].replace("/v02/", "/v03/")
+    for fact in observation["facts"].values():
+        fact["source"] = fact["source"].replace("/v02/", "/v03/")
+    selection["held_exits"] = exit_selection["held_exits"]
+    publish_fixture(tmp_path, evidence)
+    test_paper_entry.save_bridge_fixture(directory, projection, selection)
+
+    settings_path = tmp_path / ".config/trend-v3/paper-entry/settings.json"
+    settings = read_json(settings_path)
+    settings["accounts"]["paper-us"].update(trade_market="HK", currency="HKD")
+    private_input(settings_path.parent, settings_path.name, settings)
+    sdk = PlanningOpenD(market="HK", lot=100)
+    monkeypatch.setattr(
+        paper_cli, "FutuPaperBroker",
+        lambda settings, **options: FutuPaperBroker(settings, sdk=sdk, **options),
+    )
+
+    if exit_state == "queued_preopen":
+        plan_exit_line = paper_entry.plan_exit_line
+        opens = cutoff.replace(hour=9, minute=30)
+
+        def exit_opening(*args, **kwargs):
+            line, reason = plan_exit_line(*args, **kwargs)
+            return (line | {"opens_at": opens.isoformat()} if line else None), reason
+
+        monkeypatch.setattr(paper_entry, "plan_exit_line", exit_opening)
+
+    service = ApprovalService(
+        ApprovalConfig(home=tmp_path, data_root=opened.root, release_pin=RELEASE),
+        ActionSigner(b"test-key" * 4),
+        clock=lambda: opened.clock.at,
+    )
+    _wave_pool(service)
+    opened.http.calls.clear()
+    initial = service.inspect_report(DAY)
+    assert initial["wave_ready"] and not initial["openings_ready"]
+    assert initial["pending_drill_classes"] == ["A股"]
+    [exit_item] = [item for item in initial["items"] if item.get("is_exit")]
+    assert exit_item["state"] == "actionable"
+    if exit_state in {"filled", "queued_preopen"}:
+        fill_reduction(opened.http, order_id=62103, remaining="0.0013")
+    if exit_state != "actionable":
+        opened.clock.at = cutoff + timedelta(minutes=10)
+        initial = service.inspect_report(DAY)
+        [exit_item] = [item for item in initial["items"] if item.get("is_exit")]
+        action = "deny" if exit_state == "denied" else "approve"
+        receipt = service.decide(**request_for(exit_item, initial, action))
+        assert receipt["item"]["state"] == exit_state
+
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    send_initial = exit_state == "actionable"
+    if send_initial:
+        assert notifier.notify_if_needed(initial, now=cutoff) == "om_1"
+
+    opened.clock.at = cutoff + timedelta(minutes=45)
+    expanded = service.inspect_report(DAY)
+    assert expanded["openings_ready"] and expanded["revision"] == initial["revision"]
+    assert expanded["plan_id"] != initial["plan_id"]
+    [opening] = [item for item in expanded["items"] if not item.get("is_exit")]
+    [retained] = [item for item in expanded["items"] if item.get("is_exit")]
+    assert (opening["code"], opening["state"]) == (
+        "HK.00005", "actionable"
+    ), opening.get("reason")
+    assert retained["item_id"] == exit_item["item_id"]
+    assert retained["state"] == exit_state
+    assert retained["quantity"] == exit_item["quantity"]
+    if send_initial:
+        assert notifier.notify_if_needed(expanded, now=opened.clock.at) == "om_2"
+        [(target, previous_card)] = http.patches
+        assert target == "om_1" and "已被" in str(previous_card)
+    if exit_state == "filled":
+        assert retained["order_id"] == "62103"
+    if exit_state == "queued_preopen":
+        assert service.next_opening_wake(DAY) == opens
+        opened.clock.at = opens
+        results = service.dispatch_due_openings(DAY)
+        [result] = results
+        assert result["state"] == "filled", result.get("reason")
+        assert not service.dispatch_due_openings(DAY)
+
+        from trend_v3.kelly_paper_source import (
+            authorized_attempt,
+            execution_snapshot,
+            frozen_report,
+        )
+
+        report = frozen_report(opened.root, DAY, "v03", RELEASE)
+        snapshot = execution_snapshot(service.database, report)
+        [attempt] = [
+            attempt for attempt in snapshot.attempts
+            if attempt["plan"] == expanded["plan_id"]
+        ]
+        verified, line, _, _ = authorized_attempt(attempt["token"], snapshot)
+        assert verified["order_id"] == "62103" and line["item"] == exit_item["item_id"]
+    writes = [
+        path for path, _ in binance_writes(opened.http) if path == "/fapi/v1/order"
+    ]
+    assert len(writes) == int(exit_state in {"filled", "queued_preopen"})
+    with monkeypatch.context() as patch:
+        def unexpected_plan(*args, **kwargs):
+            pytest.fail("unchanged readiness incorrectly replanned")
+
+        patch.setattr(service, "_plan_for_inspection", unexpected_plan)
+        assert service.inspect_report(DAY)["plan_id"] == expanded["plan_id"]
+
+
+def test_complete_board_replaces_archived_class_key_with_current_page_key(tmp_path):
+    from datetime import UTC, timedelta
+
+    from trend_v3.market_calendars import builtin_applicability
+
+    service, _, _ = _wave_report(tmp_path)
+    target = builtin_applicability(DAY)["targets"]["HK"]
+    parent = {
+        "name": "港股", "market": "HK", "row_date": target, "version": "a",
+        "source": "fixture/tile", "strength": 85, "temperature": "热", "signals": [],
+    }
+    first = NOW - timedelta(minutes=12)
+    current = NOW - timedelta(minutes=5)
+    # The collector's page version contains the original UTC offset.
+    page = current.astimezone(UTC).isoformat()
+    boards = [
+        {"observed_at": first.isoformat(), "page_timestamp": first.isoformat(),
+         "complete": True, "rows": [parent]},
+        {"observed_at": current.isoformat(), "page_timestamp": page,
+         "page_time_iso": current.isoformat(), "complete": True,
+         "rows": [parent | {"source": None}]},
+    ]
+    old_scan = {
+        "group": "港股", "row_date": target, "version": ["class", "a"],
+        "complete": True, "observed_at": (first + timedelta(minutes=1)).isoformat(),
+    }
+    projection = {"collection": {"parent_board": {"groups": [parent]}}}
+    artifacts = (projection, {}, {"revision": "v02", "cutoff": NOW.isoformat()})
+    _wave_pool(service, board_observations=boards, member_observations=[old_scan])
+    waiting = service.evaluate_wave_readiness(DAY, artifacts, None, NOW)
+    assert not waiting["wave_ready"] and waiting["pending_drill_classes"] == ["港股"]
+    new_scan = old_scan | {"version": ["page", page], "observed_at": NOW.isoformat()}
+    _wave_pool(
+        service, board_observations=boards, member_observations=[old_scan, new_scan]
+    )
+    ready = service.evaluate_wave_readiness(DAY, artifacts, None, NOW)
+    assert ready["wave_ready"] and ready["ready_classes"] == ["港股"]
+
+
+@pytest.mark.parametrize("route", ["cli", "entry"])
+def test_original_tab_and_direct_planner_hold_malformed_exit(tmp_path, route):
+    from test_paper_entry import update_selection
+
+    from trend_v3 import paper_cli
+    from trend_v3.paper_exit import CAPTURED_SCHEMA
+    from trend_v3.paper_facts import produce
+
+    service, _, _ = _wave_report(tmp_path)
+    _, selection, info = service.latest_report(DAY)
+    selection["held_exits"] = {
+        "schema": CAPTURED_SCHEMA, "date": DAY, "revision": info["revision"],
+        "release": info["source"]["commit"], "cutoff": info["cutoff"], "records": [],
+        "rows": [{"code": "HK.TEST", "position": "fixture-position"}],
+    }
+    update_selection(service.evidence / DAY / info["revision"], selection)
+    artifacts = service.latest_report(DAY)
+    service.database.parent.mkdir(mode=0o700)
+    with service._live(service._scope(DAY), DAY) as entry:
+        if route == "cli":
+            paper_cli.plan_report(entry, artifacts, service.evidence, NOW)
+            plan = service._current(DAY)[0]
+        else:
+            report, facts = produce(*artifacts, service.evidence, entry.broker, NOW)
+            facts["held_exits"] = selection["held_exits"]["rows"]
+            plan = entry.plan(report, facts, now=NOW)
+    [exit_row] = plan["held_exits"]
+    assert (exit_row["code"], exit_row["state"]) == ("HK.TEST", "pending")
+    assert exit_row["reason"] == "exit_origin_or_order_unverified"
+    assert [line["code"] for line in plan["lines"]] == ["CC.BTCUSDT"]

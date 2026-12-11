@@ -668,7 +668,7 @@ class ApprovalService:
                     item.pop(key, None)
         return result
 
-    def _plan(self, service, artifacts, now, readiness=None):
+    def _plan(self, service, artifacts, now, readiness=None, *, expand_wave=False):
         projection, selection, info = artifacts
         report, facts = produce(
             projection,
@@ -705,7 +705,7 @@ class ApprovalService:
                 "cutoff": info["cutoff"],
             }
         report = limit_wave_candidates(report, facts, readiness)
-        return service.plan(report, facts, now=now)
+        return service.plan(report, facts, now=now, expand_wave=expand_wave)
 
     def evaluate_wave_readiness(self, report_date, artifacts, plan, now):
         try:
@@ -746,13 +746,17 @@ class ApprovalService:
                     "unavailable_reason": "等待行情核验",
                     **readiness,
                 }
+            expand_wave = matched and _wave_openings_unlocked(
+                plan, artifacts[0], readiness
+            )
             today = now.astimezone(TAIPEI).date()
             next_day = day(report_date) + timedelta(days=1)
             if today > next_day:
                 if not matched:
                     plan = None
             elif readiness["wave_ready"] and (
-                scope["id"] is None or not matched or self._retry_planning(plan)
+                scope["id"] is None or not matched or expand_wave
+                or self._retry_planning(plan)
             ):
                 try:
                     if scope["id"] is None:
@@ -763,7 +767,8 @@ class ApprovalService:
                             | readiness
                         )
                     plan = self._plan_for_inspection(
-                        scope, artifacts, plan, matched, now, readiness
+                        scope, artifacts, plan, matched, now, readiness,
+                        expand_wave=expand_wave,
                     )
                 except ValueError as error:
                     if (
@@ -845,11 +850,15 @@ class ApprovalService:
                 self.synced_plans[date] = identity
             return True
 
-    def _plan_for_inspection(self, scope, artifacts, plan, matched, now, readiness):
+    def _plan_for_inspection(
+        self, scope, artifacts, plan, matched, now, readiness, *, expand_wave=False
+    ):
         report_date = scope["date"]
         try:
             with self._live(scope, report_date) as service:
-                return self._plan(service, artifacts, now, readiness)
+                return self._plan(
+                    service, artifacts, now, readiness, expand_wave=expand_wave
+                )
         except (BrokerUnavailable, OSError):
             if matched:
                 return plan
@@ -1709,23 +1718,39 @@ def _archived_parents(boards, start, end):
     for observed_at, board in boards:
         raw = board.get("page_time_iso") or board.get("page_timestamp")
         page = _board_time(raw, start, end)
+        page_timestamp = board.get("page_timestamp")
+        page_key = (
+            page_timestamp if instant(page_timestamp) is not None
+            else page.astimezone(TAIPEI).isoformat() if page is not None
+            else None
+        )
         for row in board.get("rows", ()):
             if not isinstance(row, dict) or not isinstance(row.get("name"), str):
                 continue
             name = row["name"]
             previous, changed_at = facts.get(name, ({}, observed_at))
             updates = {}
-            if text(row.get("version")):
-                updates["version_key"] = ["class", row["version"]]
-            elif page is not None and previous.get("version_key", [None])[0] != "class":
-                updates["version_key"] = ["page", page.astimezone(TAIPEI).isoformat()]
-            if day(row.get("row_date")):
-                updates["row_date"] = row["row_date"]
-            if (strength := decimal(row.get("strength"))) is not None:
-                updates["strength"] = strength
-            if row.get("temperature") in TEMPERATURES:
-                updates["temperature"] = row["temperature"]
+            row_date = day(row.get("row_date"))
+            strength = decimal(row.get("strength"))
+            temperature = row.get("temperature")
             valid, signals = parse_row_signals(row)
+            complete = board.get("complete")
+            usable = complete is True or (
+                complete is None and row_date is not None and strength is not None
+                and temperature in TEMPERATURES and valid and signals is not None
+            )
+            if text(row.get("version")) and (
+                "source" not in row or text(row.get("source"))
+            ):
+                updates["version_key"] = ["class", row["version"]]
+            elif page_key is not None and (usable or "version_key" not in previous):
+                updates["version_key"] = ["page", page_key]
+            if row_date is not None:
+                updates["row_date"] = row["row_date"]
+            if strength is not None:
+                updates["strength"] = strength
+            if temperature in TEMPERATURES:
+                updates["temperature"] = temperature
             if valid and signals is not None:
                 updates["signals"] = signals
             for key in ("market", "indicator"):
@@ -1881,6 +1906,48 @@ def wave_allows_line(readiness, projection, line):
     )
 
 
+def _wave_openings_unlocked(plan, projection, readiness):
+    if not readiness["openings_ready"]:
+        return False
+    withheld = [
+        row for row in (*plan.get("skipped", ()), *plan.get("observations", ()))
+        if row.get("reason") == WAVE_REASON
+    ]
+    if any(
+        row.get("group") and wave_allows_class(readiness, row["group"])
+        for row in withheld
+    ):
+        return True
+    if withheld or "observations" in plan:
+        paths = {path for row in withheld for path in row.get("observation_paths", ())}
+        return any(
+            path in paths and wave_allows_class(readiness, group["name"])
+            for path, _, group, _, _ in bridge_projection(projection)
+        )
+
+    # Older non-bridge plans dropped withheld rows before recording observations.
+    skipped = plan.get("skipped", ())
+    if (
+        not readiness["ready_classes"] or not plan.get("held_exits")
+        or any(not row.get("code") for row in skipped)
+    ):
+        return False
+    covered_codes = {
+        row["code"] for row in (*skipped, *plan.get("manual", ())) if row.get("code")
+    }
+    covered_instruments = {
+        (line["direction"], line.get("instrument_id"))
+        for line in plan["lines"] if line.get("action") not in EXIT_ACTIONS
+    }
+    return any(
+        wave_allows_class(readiness, group["name"])
+        and bool(asset.get("watch_eligible") or asset.get("eligible"))
+        and asset["code"] not in covered_codes
+        and (direction, asset.get("instrument_id")) not in covered_instruments
+        for _, direction, group, _, asset in bridge_projection(projection)
+    )
+
+
 def limit_wave_candidates(report, facts, readiness):
     if wave_allows_class(readiness, None):
         return report
@@ -1890,6 +1957,11 @@ def limit_wave_candidates(report, facts, readiness):
                 route["reason"] = WAVE_REASON
                 route.pop("manual", None)
         return report
+    facts["wave_withheld"] = [
+        {"code": asset["code"], "observation_paths": [path], "reason": WAVE_REASON}
+        for path, _, group, _, asset in bridge_projection(report)
+        if not wave_allows_class(readiness, group["name"])
+    ]
     return report | {
         direction: [
             group
