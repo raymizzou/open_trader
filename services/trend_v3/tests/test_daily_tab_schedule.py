@@ -7733,6 +7733,178 @@ def export_subpools(host, cutoff):
     return json.loads(result.stdout)
 
 
+@pytest.mark.parametrize(
+    ("parent_strength", "leaf_strength", "kind", "inverse"),
+    [(20, 20, "industry", False), (80, 80, "industry", False),
+     (20, 80, "etf_group", True)],
+    ids=["short", "long", "inverse"],
+)
+def test_flat_leader_dead_selects_parent_and_subpool(
+    host, parent_strength, leaf_strength, kind, inverse,
+):
+    parent = group(
+        "港股", market="HK", strength=parent_strength, temperature="平",
+        version="v2", data_date=SUBPOOL_DAY, signals=[],
+    )
+    host.tick(f"{SUBPOOL_DAY}T16:00")
+    subpool_board(host, "board", parent | {"version": "v1"}, "16:01", page="09:10")
+    host.tick(f"{SUBPOOL_DAY}T20:00")
+    assert subpool_board(host, "board", parent, "20:01")["candidates"] == []
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    marked = parent | {"signals": ["龙头已死"]}
+    assert subpool_board(host, "board", marked, "21:01")["candidates"] == ["港股"]
+    flat = subpool_row("无信号", leaf_strength, "平", kind=kind, inverse_proxy=inverse)
+    tagged = flat | {
+        "name": "有信号", "signals": ["龙头已死"], "labels": [" 龙头已死 "],
+    }
+    opposite = tagged | {"name": "错误方向", "strength": 100 - leaf_strength}
+    result = subpool_directory(host, marked, "21:02", [flat, tagged, opposite])
+    assert result["pending_subpools"] == ["有信号"]
+
+
+def test_flat_leader_dead_probe_and_partial_board_restart_direction_epoch(host):
+    flat = group(
+        "港股", market="HK", strength=20, temperature="平", version="v2",
+        data_date=SUBPOOL_DAY, signals=[],
+    )
+    active = flat | {"signals": ["龙头已死"]}
+    host.tick(f"{SUBPOOL_DAY}T16:00")
+    subpool_board(host, "board", flat | {"version": "v1"}, "16:01", page="09:10")
+    host.tick(f"{SUBPOOL_DAY}T20:00")
+    assert subpool_board(host, "board", flat, "20:01")["candidates"] == []
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    absent = {key: value for key, value in flat.items() if key != "signals"}
+    for row in (absent, active):
+        probe = subpool_board(host, "probe", row, "21:01")
+        assert (probe["scan_required"], probe["reason"]) == (True, "board_head_changed")
+    assert subpool_board(host, "board", active, "21:02")["candidates"] == ["港股"]
+    assert subpool_directory(host, active, "21:03", [
+        subpool_row("冷门行业", 10, "凉"),
+    ])["pending_subpools"] == ["冷门行业"]
+    hit = member(
+        "0700.HK", market="HK", instrument_type="stock", data_date=SUBPOOL_DAY,
+        temperature="寒", signals=["凉转寒"], detail_source="frames/0700-detail.png",
+    )
+    assert subpool_leaves(host, active, "21:04", "冷门行业", [hit])["complete"]
+    assert export_subpools(host, "21:05")["classes"]["港股"]["complete"]
+
+    host.tick(f"{SUBPOOL_DAY}T22:00")
+    equivalent = absent | {"labels": [" 龙头已死 ", "龙头已死"]}
+    assert subpool_board(host, "probe", equivalent, "22:01")["status"] == "unchanged"
+    probe = subpool_board(host, "probe", flat, "22:02")
+    assert (probe["scan_required"], probe["reason"]) == (True, "board_head_changed")
+    submit_partial_subpool_board(host, flat, "22:03")
+    revoked = export_subpools(host, "22:04")
+    assert revoked["board"]["complete"] is False
+    assert revoked["board_acquisition"]["rows"][0]["signals"] == []
+    assert not revoked["classes"]["港股"]["complete"]
+    assert revoked["classes"]["港股"]["subpool_coverage"]["direct_hits"] == []
+
+    host.tick(f"{SUBPOOL_DAY}T23:00")
+    assert subpool_board(host, "board", active, "23:01")["candidates"] == ["港股"]
+    pending = export_subpools(host, "23:02")["classes"]["港股"]
+    assert pending["pending_rescan"] is True
+    assert pending["subpool_coverage"]["direct_hits"] == []
+
+
+@pytest.mark.parametrize(
+    "row_signals",
+    [{"signals": "龙头已死"}, {"signals": [""]},
+     {"signals": ["龙头已死"], "labels": []}],
+    ids=["string", "blank", "conflict"],
+)
+def test_hourly_malformed_parent_signals_fail_closed(host, row_signals):
+    parent = open_subpool_board(host, "港股")
+    invalid = parent | row_signals
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    probe = subpool_board(host, "probe", invalid, "21:01")
+    assert (probe["scan_required"], probe["reason"]) == (True, "board_head_changed")
+    host.skill(
+        "board",
+        board(f"{SUBPOOL_DAY}T21:02", f"{SUBPOOL_DAY}T17:40+08:00", [invalid])
+        | {"applicability": {"builtin": True}},
+        expected_error="invalid visual board scope, rows or completeness",
+    )
+    exported = export_subpools(host, "21:03")
+    assert "signals" not in exported["board_acquisition"]["rows"][0]
+
+
+def test_btc_breadcrumb_directory_exports_direct_crypto_hits(host):
+    basis, day = "2026-12-10", "2026-12-11"
+    parent = group(
+        "BTC", market="加密币", strength=0, temperature="平", version="v2",
+        data_date=basis, signals=["龙头已死"],
+    )
+    applicability = {"applicability": {"builtin": True}}
+    host.tick(f"{basis}T16:00")
+    host.skill("board", board(
+        f"{basis}T16:01", f"{basis}T09:10+08:00", [parent | {"version": "v1"}],
+    ) | applicability)
+    host.tick(f"{day}T09:00")
+    selected = host.skill("board", board(
+        f"{day}T09:50", f"{day}T09:50+08:00", [parent],
+    ) | applicability)
+    assert selected["candidates"] == selected["publishable_classes"] == ["BTC"]
+    location = {"directory_group": "加密币", "breadcrumb": "金融资产 > 加密币"}
+    rows = [
+        subpool_row("代币化美股", 19, "凉", market="加密币", section_group="分类"),
+        subpool_row(
+            "实用代币", 20, "平", market="加密币", kind="crypto_group",
+            signals=["龙头已死"], section_group="分类",
+        ),
+        subpool_row("平温", 0, "平", market="加密币", section_group="分类"),
+        subpool_row("超门槛", 21, "寒", market="加密币", section_group="分类"),
+    ]
+    directory = dict(
+        subpool_directory=True, section_groups=[{"name": "分类", "count": 4}],
+    ) | location
+    invalid = host.skill("members", membership(
+        "BTC", f"{day}T09:51", rows, **(directory | {"directory_group": 1}),
+    ))
+    assert invalid["status"] == "unverified" and invalid["complete"] is False
+    result = host.skill("members", membership("BTC", f"{day}T09:52", rows, **directory))
+    assert result["pending_subpools"] == ["代币化美股", "实用代币"]
+    for clock, directory_row, codes in zip(
+        ["09:53", "09:54"], rows[:2], [("SOXL", "NVDA"), ("ONDO",)], strict=True,
+    ):
+        leaves = [
+            member(
+                code, market="加密币", instrument_type="crypto spot",
+                data_date=basis, temperature="冻" if code == "ONDO" else "寒",
+                signals=["凉转寒"], detail_source=f"frames/{code}-detail.png",
+            )
+            for code in codes
+        ]
+        name, kind = directory_row["name"], directory_row["instrument_type"]
+        result = host.skill("members", membership(
+            "BTC", f"{day}T{clock}", leaves,
+            page="subpool_components", subpool=name,
+            subpool_identity=["加密币", kind, name],
+        ))
+    assert result["complete"] is True
+    result = host.run_offline(
+        visual_export_command(
+            host, f"{day}T09:55+08:00", day=day, launched_at=f"{basis}T16:00+08:00",
+        ),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    exported = json.loads(result.stdout)
+    assert exported["board_acquisition"]["rows"][0]["signals"] == ["龙头已死"]
+    pool = visual_pool(host, visual_launch(host, day), day)
+    [observed] = json.loads(pool.read_bytes())["member_observations"]
+    scan = exported["classes"]["BTC"]
+    assert scan["complete"] is True
+    coverage = scan["subpool_coverage"]
+    for key, value in location.items():
+        assert observed[key] == coverage[key] == value
+    assert coverage["inverse_proxy_hits"] == []
+    assert {
+        (hit["instrument_id"], hit["market"], hit["proxy_mode"])
+        for hit in coverage["direct_hits"]
+    } == {(code, "加密币", "direct") for code in ("SOXL", "ONDO", "NVDA")}
+
+
 def test_hourly_subpool_hk_multi_group_zero_hit_completion(host):
     parent = open_subpool_board(host, "港股")
     sections = {

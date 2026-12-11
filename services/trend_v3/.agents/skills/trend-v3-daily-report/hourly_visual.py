@@ -42,8 +42,10 @@ from trend_v3.paper_authority import (  # noqa: E402
     strict_json,
 )
 from trend_v3.paper_evidence import (  # noqa: E402
-    PARENT_DIRECTION_TEMPERATURES,
     TEMPERATURES,
+    parent_temperature_direction_ok,
+    parse_row_signals,
+    row_has_leader_dead,
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -461,9 +463,10 @@ def parent_temperature_eligible(strength, row, *, require_temperature=False):
     if not threshold_strength(strength):
         return False
     if "temperature" not in row and not require_temperature:
-        return True
-    direction = strength_direction(strength)
-    return row.get("temperature") in PARENT_DIRECTION_TEMPERATURES[direction]
+        return parse_row_signals(row)[0]
+    return parent_temperature_direction_ok(
+        row.get("temperature"), strength_direction(strength), row,
+    )
 
 
 def verified_parent_direction(row):
@@ -755,12 +758,17 @@ def publishable_fact_signature(row, current):
     ]
     if "temperature" in row:
         facts.append(row["temperature"])
+    _, signals = parse_row_signals(row)
+    if signals is not None:
+        facts.append({"signals": signals})
     return facts
 
 
 def publishable_fact_matches(prior, current):
     if not (
-        isinstance(prior, list) and len(prior) == len(current) and len(prior) in (4, 5)
+        isinstance(prior, list)
+        and len(prior) == len(current)
+        and len(prior) in (4, 5, 6)
     ):
         return False
     old_strength = strength_value(prior[0])
@@ -784,6 +792,7 @@ def publishable_board_facts(board, raw_rows, report_day, current, updated, obser
         and board_text(row.get("name")) and names.count(row["name"]) == 1
         and board_text(row.get("source"))
         and strength_value(row.get("strength")) is not None
+        and parse_row_signals(row)[0]
         and today and row.get("indicator") != "flashing_yellow"
         and applicable_class(board, row, report_day, observed)
         and row["row_date"] <= updated.date().isoformat()
@@ -869,7 +878,7 @@ def class_roster_facts(rows):
         } | (
             {"temperature": board_temperature(row["temperature"])}
             if "temperature" in row else {}
-        )
+        ) | select_fields(row, ("signals", "labels"))
         for row in rows
     }
 
@@ -878,6 +887,10 @@ def class_changed_on_page(
     current, previous, *, strength_crossing=True, require_temperature=False,
 ):
     temperature_changed = current.get("temperature") != previous.get("temperature")
+    leader_dead_added = (
+        current.get("temperature") == "平"
+        and row_has_leader_dead(current) and not row_has_leader_dead(previous)
+    )
     current_direction = verified_parent_direction(current)
     previous_direction = verified_parent_direction(previous)
     reversed_direction = (
@@ -885,7 +898,7 @@ def class_changed_on_page(
         and current_direction != previous_direction
     )
     crossed = (
-        (strength_crossing or temperature_changed)
+        (strength_crossing or temperature_changed or leader_dead_added)
         and parent_temperature_eligible(
             current["strength"], current, require_temperature=require_temperature,
         )
@@ -979,6 +992,7 @@ def board_observation(state, args, board, observed):
             or row.get("indicator") == "flashing_yellow"
             or row_date is None
             or strength_value(row.get("strength")) is None
+            or not parse_row_signals(row)[0]
         ):
             continue
         name = row["name"]
@@ -1391,7 +1405,8 @@ FIELDS = ("temperature", "strength", "signals")
 MEMBER_METADATA = ("name", "requires_series_drilldown", "expiry_group")
 CLASS_COMPONENTS = "class_components"
 SERIES_COMPONENTS = "series_components"
-SUBPOOL_TYPES = frozenset({"industry", "etf_group", "futures_series"})
+SUBPOOL_TYPES = frozenset({"industry", "etf_group", "futures_series", "crypto_group"})
+SUBPOOL_DIRECTORY_FIELDS = ("directory_group", "breadcrumb")
 SUBPOOL_COMPONENTS = "subpool_components"
 TARGET_SIGNAL = {"long": "温转热", "short": "凉转寒"}
 SUBPOOL_METADATA = (
@@ -1455,6 +1470,12 @@ def is_subpool_directory(proof):
     )
 
 
+def valid_subpool_directory_fields(proof):
+    return all(
+        key not in proof or board_text(proof[key]) for key in SUBPOOL_DIRECTORY_FIELDS
+    )
+
+
 def subpool_row_identity(row, directory):
     if not isinstance(row, dict):
         return None
@@ -1477,12 +1498,18 @@ def subpool_row_fact(row, *, directory, spec):
         return None
     fact = {"removed": removed, "source": source}
     if not removed:
-        temperature, signals = row.get("temperature"), row.get("signals")
+        temperature = row.get("temperature")
         strength = strength_value(row.get("strength"))
+        if directory:
+            valid_signals, signals = parse_row_signals(row)
+        else:
+            signals = row.get("signals")
+            valid_signals = isinstance(signals, list) and all(
+                board_text(signal) for signal in signals
+            )
         if not (
             board_text(temperature) and temperature in TEMPERATURES
-            and strength is not None and isinstance(signals, list)
-            and all(board_text(signal) for signal in signals)
+            and strength is not None and valid_signals and signals is not None
         ):
             return None
         fact.update(temperature=temperature, strength=strength,
@@ -1736,10 +1763,7 @@ def required_subpool_specs(facts, direction):
             if identity[1] != "etf_group" or direction != "short":
                 continue
             target_direction, mode = "long", "inverse_long"
-        if (
-            parent_temperature_eligible(fact["strength"], fact)
-            and fact["temperature"] in PARENT_DIRECTION_TEMPERATURES[target_direction]
-        ):
+        if verified_parent_direction(fact) == target_direction:
             specs[fact["name"]] = {
                 "identity": list(identity), "proxy_mode": mode,
                 "target_signal": TARGET_SIGNAL[target_direction],
@@ -1957,6 +1981,9 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
     ]:
         return {"status": "unverified", "complete": False}
     name, page = payload["group"], payload["page"]
+    directory = page == CLASS_COMPONENTS
+    if directory and not valid_subpool_directory_fields(payload):
+        return {"status": "unverified", "complete": False}
     tracker = scope.setdefault("pending_subpools", {})
     progress = candidate.get("subpools") or {}
     if progress and not revalidate_pending_scan(
@@ -1967,7 +1994,6 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         candidate.pop("subpools", None)
         progress = {}
     subpool = payload.get("subpool")
-    directory = page == CLASS_COMPONENTS
     latest_manifest = instant(
         progress.get("latest_observed_at") or progress.get("observed_at"),
     )
@@ -2348,7 +2374,7 @@ COUNT_PROOF = (
 BOARD_PROOF = ("app", "page", "group", "header_count", *COUNT_PROOF)
 BOARD_ROW = (
     "name", "strength", "row_date", "version", "source", "market", "indicator",
-    "temperature",
+    "temperature", "signals", "labels",
 )
 
 
@@ -2366,7 +2392,12 @@ def board_roster(rows):
             name = row["name"].strip()
             if name in roster:
                 duplicates.add(name)
-            roster[name] = select_fields(row, BOARD_ROW) | {"name": name}
+            entry = select_fields(row, BOARD_ROW) | {"name": name}
+            valid_signals, signals = parse_row_signals(row)
+            if valid_signals and signals is not None:
+                entry["signals"] = signals
+                entry.pop("labels", None)
+            roster[name] = entry
     for name in duplicates:
         del roster[name]
     return roster
@@ -2474,6 +2505,7 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
             )
         elif directory:
             record.update(subpool_directory=True, direction=candidate["direction"])
+            record.update(select_fields(payload, SUBPOOL_DIRECTORY_FIELDS))
             if group_counts(payload.get("section_groups")) is not None:
                 record["section_groups"] = payload["section_groups"]
             manifest = candidate.get("subpools")
@@ -2681,6 +2713,8 @@ def eligible_observations(
                 member_page == CLASS_COMPONENTS
                 and record.get("subpool_directory") is True
             )
+            if directory and not valid_subpool_directory_fields(record):
+                raise ValueError("invalid visual subpool directory metadata")
             if member_page == SUBPOOL_COMPONENTS:
                 subpool_identity = record.get("subpool_identity")
                 target_signal, proxy_mode = (
@@ -2752,6 +2786,7 @@ def eligible_observations(
                 visual_scope(record) and isinstance(rows, list)
                 and list(roster.values()) == rows
                 and all(row.get("temperature") in (None, *TEMPERATURES) for row in rows)
+                and all(parse_row_signals(row)[0] for row in rows)
                 and (not record["complete"] or full_board_rows(record))
             ):
                 raise ValueError("invalid visual board scope, rows or completeness")
@@ -2803,6 +2838,12 @@ def same_board_temperature(row, old):
     )
 
 
+def same_board_signals(row, old):
+    valid, signals = parse_row_signals(row)
+    old_valid, old_signals = parse_row_signals(old)
+    return valid and old_valid and signals == old_signals
+
+
 def same_page_board_subset(record, baseline):
     if record.get("header_count") not in (None, baseline.get("header_count")):
         return False
@@ -2819,6 +2860,7 @@ def same_page_board_subset(record, baseline):
             or (board_text(row.get("market")) and row["market"] != old.get("market"))
             or ("indicator" in row and row["indicator"] != old.get("indicator"))
             or not same_board_temperature(row, old)
+            or not same_board_signals(row, old)
         ):
             return False
         strength = strength_value(row.get("strength"))
@@ -2847,6 +2889,8 @@ def project_visual_board(boards, report_day):
         page, at = record["page_timestamp"], record["observed_at"]
         first_pages.setdefault(page, at)
         for row in record["rows"]:
+            if not parse_row_signals(row)[0]:
+                continue
             name, row_date = row["name"], row.get("row_date")
             row_key = tuple(class_version_key(row, page))
             first_rows.setdefault((name, *row_key, row_date), at)
@@ -2879,6 +2923,8 @@ def project_visual_board(boards, report_day):
             latest = record
             page, at = record["page_timestamp"], record["observed_at"]
             for row in record["rows"]:
+                if not parse_row_signals(row)[0]:
+                    continue
                 name, row_date = row["name"], row.get("row_date")
                 version = class_version_key(row, page)
                 existing = rows.get(name)
@@ -3086,7 +3132,7 @@ def project_subpool_coverage(
             "pending_subpools": pending, "direct_hits": direct_hits,
             "inverse_proxy_hits": inverse_hits,
             "zero_hit_complete": complete and not (direct_hits or inverse_hits),
-        },
+        } | select_fields(scan, SUBPOOL_DIRECTORY_FIELDS),
     }
 
 
@@ -3270,6 +3316,7 @@ def matches_board_head(rows, baseline_rows, current):
             and Decimal(strength) == Decimal(old_strength)
             and indicator in (None, "green") and indicator == old.get("indicator")
             and same_board_temperature(row, old)
+            and same_board_signals(row, old)
             and class_version_key(row, current) == class_version_key(old, current)
             and (
                 not board_text(row.get("market")) or row["market"] == old.get("market")
