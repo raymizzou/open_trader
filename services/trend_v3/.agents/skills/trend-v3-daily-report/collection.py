@@ -25,6 +25,7 @@ from trend_v3.market_calendars import (  # noqa: E402
     valid_date,
 )
 from trend_v3.paper_evidence import (  # noqa: E402
+    SIGNALS,
     TEMPERATURES,
     parent_class_entry_gap,
     parse_row_signals,
@@ -831,7 +832,8 @@ def dated_projection(report):
     result = deepcopy(report)
     collection = report.get("collection") or {}
     evidence_bearing = "collection" in report
-    gate_parent = evidence_bearing and report.get("selection_mode") == "threshold-v1"
+    threshold_mode = report.get("selection_mode") == "threshold-v1"
+    gate_parent = evidence_bearing and threshold_mode
     basis = (report_date(report["date"]) - timedelta(days=1)).isoformat()
     targets = collection.get("targets")
     targets = targets if isinstance(targets, dict) else {}
@@ -1034,7 +1036,11 @@ def dated_projection(report):
                             )
                     if not evidence_bearing:
                         asset.pop("_signal_pending", None)
-                    if not fields_current:
+                    opening_label = SIGNALS[direction][2]
+                    if not fields_current or (
+                        threshold_mode and asset.get("trend") is None
+                        and opening_label not in (asset.get("signal_events") or ())
+                    ):
                         asset["watch_eligible"] = False
                     if not actual or not target or actual != target:
                         asset["watch_eligible"] = False

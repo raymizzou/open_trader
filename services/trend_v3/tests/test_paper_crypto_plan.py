@@ -297,6 +297,93 @@ def test_retained_crypto_bridge_checks_visual_member_signals(tmp_path):
         retained_bridge(report, selection, info, evidence, for_paper=True)
 
 
+@pytest.mark.parametrize("gap", [
+    None, "removed", "isRemoved", "product", "group", "directory", "proxy",
+    "target-signal", "scan-after-cutoff", "pending-class", "old-version", "wrong-date",
+    "later-removed", "later-signals", "later-date", "subpool-later", "series-later",
+    "other-manifest", "older-capture",
+])
+def test_retained_visual_bridge_checks_member_and_active_scan(tmp_path, gap):
+    root, _, revision, report, selection, _ = crypto_bridge(
+        tmp_path, btc=False, eth=True,
+    )
+    [row] = selection["daily_bridge"]["observations"]
+    member = {
+        "instrument_id": row["identity"], "code": row["code"], "market": "CC",
+        "instrument_type": "platform_asset", "data_date": DATA_DAY,
+        "signals": ["凉转寒"], "removed": False,
+    }
+    group_name = row["group"]
+    earlier = (NOW - timedelta(minutes=2)).isoformat()
+    later = (NOW - timedelta(minutes=1)).isoformat()
+    scan = {
+        "group": group_name, "version": ["class", "v2"], "row_date": DATA_DAY,
+        "observed_at": earlier, "members": [member],
+    }
+    active = {"status": "partial", "version": scan["version"], "row_date": DATA_DAY}
+    bucket = "member_observations"
+    if gap in {"subpool-later", "other-manifest"}:
+        bucket = "subpool_observations"
+        scan.update(subpool="Spot", manifest_observed_at=earlier)
+    elif gap == "series-later":
+        bucket = "series_observations"
+        scan.update(series="Weeklies", manifest_observed_at=earlier)
+    visual = {bucket: [scan], "classes": {group_name: active}}
+    if gap in {"removed", "isRemoved"}:
+        member[gap] = True
+    elif gap == "product":
+        member["instrument_type"] = "future"
+    elif gap == "group":
+        scan["group"] = "Other class"
+    elif gap == "directory":
+        scan["subpool_directory"] = True
+    elif gap == "proxy":
+        scan["proxy_mode"] = "inverse_long"
+    elif gap == "target-signal":
+        scan["target_signal"] = "温转热"
+    elif gap == "scan-after-cutoff":
+        scan["observed_at"] = (NOW + timedelta(minutes=1)).isoformat()
+    elif gap == "pending-class":
+        active["status"] = "pending_rescan"
+    elif gap == "old-version":
+        active["version"] = ["class", "v3"]
+    elif gap == "wrong-date":
+        active["row_date"] = DAY
+    elif gap is not None:
+        replacement = member | {"removed": True}
+        if gap == "later-signals":
+            replacement = member | {"signals": []}
+        elif gap == "later-date":
+            replacement = member | {"data_date": DAY}
+        newer = scan | {"observed_at": later, "members": [replacement]}
+        if gap == "other-manifest":
+            newer["manifest_observed_at"] = later
+        elif gap == "older-capture":
+            newer["observed_at"] = (NOW - timedelta(minutes=3)).isoformat()
+        visual[bucket].append(newer)
+
+    source_path = f"{DAY}/{revision.name}/visual-session.json"
+    path = private_input(revision, "visual-session.json", visual)
+    row["sources"] = [{
+        "path": source_path, "sha256": sha256(path.read_bytes()).hexdigest(),
+    }]
+    row["facts"] = {
+        "labels": {
+            "value": ["凉转寒"],
+            "source": f"{source_path}#$.{bucket}[0].members[0]#signals",
+        },
+    }
+    save_bridge_fixture(revision, report, selection)
+    info = json.loads((revision / "report-verification.json").read_bytes())
+    evidence = root / "reports/_evidence"
+    if gap in {None, "other-manifest", "older-capture"}:
+        rows = retained_bridge(report, selection, info, evidence, for_paper=True)
+        assert rows == [row]
+    else:
+        with pytest.raises(ValueError, match="daily observation evidence unverified"):
+            retained_bridge(report, selection, info, evidence, for_paper=True)
+
+
 @pytest.mark.parametrize(
     ("gap", "reason"),
     [

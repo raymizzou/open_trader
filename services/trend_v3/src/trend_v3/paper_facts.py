@@ -70,6 +70,10 @@ CRYPTO_ROUTE_SOURCE = (
 OPEND_ROUTE_SOURCE = "OpenD route, product, quote, lot and simulation account readback"
 LOCATION = re.compile(r"\$(?:\.[A-Za-z_][A-Za-z0-9_]*|\[[0-9]+\])*")
 PATH_PARTS = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]*)|\[([0-9]+)\]")
+HOURLY_MEMBER_LOCATION = re.compile(
+    r"\$\.(member_observations|subpool_observations|series_observations)"
+    r"\[([0-9]+)\]\.members\[[0-9]+\]"
+)
 SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9.-]{0,30}", re.IGNORECASE | re.ASCII)
 HSI_HOURS = "(09:15-12:00),(13:00-16:30),(17:00-03:00)"
 HSI_MORNING = (time(9, 15), time(12))
@@ -1343,6 +1347,88 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
         raise ValueError("daily observation evidence unverified") from None
 
 
+def observation_product(kind, market):
+    if not text(kind):
+        return None
+    product = product_for(kind, market)
+    if product in ("platform_asset", "crypto_tradfi") and (
+        BRIDGE_MARKETS.get(market, market) == "CRYPTO"
+    ):
+        return "crypto"
+    return "future" if product == "futures" else product
+
+
+def observation_removed(record):
+    return record.get("removed") is True or record.get("isRemoved") is True
+
+
+def verify_hourly_member_scope(document, match, row, record, cutoff):
+    bucket, scan_index = match.groups()
+    scan = location_value(document, f"$.{bucket}[{scan_index}]")
+    if (
+        scan.get("group") != row.get("group")
+        or scan.get("subpool_directory") is True
+        or scan.get("proxy_mode") not in (None, "direct")
+        or (
+            "target_signal" in scan
+            and scan["target_signal"] != SIGNALS[row["direction"]][2]
+        )
+    ):
+        raise ValueError("own observation scan is unverified")
+    if cutoff is not None:
+        observation_times(scan, OBSERVATION_CLOCKS, cutoff)
+    classes = document.get("classes")
+    if not isinstance(classes, dict):
+        return
+    active = classes.get(row["group"])
+    if (
+        not isinstance(active, dict)
+        or active.get("status") not in ("complete", "partial")
+        or not scan.get("version") or day(scan.get("row_date")) is None
+        or scan["version"] != active.get("version")
+        or scan["row_date"] != active.get("row_date")
+    ):
+        raise ValueError("own observation class is inactive")
+
+    scope = ("group", "version", "row_date")
+    if bucket != "member_observations":
+        scope += (
+            "subpool" if bucket == "subpool_observations" else "series",
+            "manifest_observed_at", "manifest_page_timestamp",
+        )
+    source_time = instant(scan.get("observed_at"))
+    market = BRIDGE_MARKETS.get(row["market"], row["market"])
+    product = observation_product(row["instrument_type"], market)
+    owner = identity(row["identity"])
+    for index, later in enumerate(document[bucket]):
+        if any(later.get(key) != scan.get(key) for key in scope):
+            continue
+        later_time = instant(later.get("observed_at"))
+        if (
+            source_time is not None and later_time is not None
+            and later_time != source_time
+        ):
+            is_later = later_time > source_time
+        else:
+            is_later = index > int(scan_index)
+        if not is_later:
+            continue
+        for member in (*later.get("members", ()), *later.get("stale_members", ())):
+            member_market = member.get("market")
+            if (
+                identity(member.get("instrument_id")),
+                BRIDGE_MARKETS.get(member_market, member_market),
+                observation_product(member.get("instrument_type"), market),
+            ) != (owner, market, product):
+                continue
+            if (
+                observation_removed(member)
+                or member.get("signals") != record.get("signals")
+                or member.get("data_date") != record.get("data_date")
+            ):
+                raise ValueError("own observation member was superseded")
+
+
 def read_observation_source(
     row, field, row_sources, originals, documents, info=None, *, for_paper=False,
 ):
@@ -1363,9 +1449,11 @@ def read_observation_source(
         raise ValueError("a frame cannot supply a structured field directly")
     if path not in documents:
         documents[path] = strict_json(originals[path])
-    record = location_value(documents[path], location)
-    if for_paper and info is not None:
-        observation_times(record, OBSERVATION_CLOCKS, instant(info["cutoff"]))
+    document = documents[path]
+    record = location_value(document, location)
+    cutoff = instant(info["cutoff"]) if for_paper and info is not None else None
+    if cutoff is not None:
+        observation_times(record, OBSERVATION_CLOCKS, cutoff)
     subject = record.get("tmId", record.get("identity", record.get("instrument_id")))
     market = record.get("asset", record.get("market"))
     code = record.get("tickerSymbol", record.get("code", record.get("instrument_id")))
@@ -1378,8 +1466,16 @@ def read_observation_source(
         or quote_day != row["target_day"]
         or record.get("state", "verified") != "verified"
         or record.get("verified") is False
+        or observation_removed(record)
+        or (
+            "instrument_type" in record
+            and observation_product(record["instrument_type"], row["market"])
+            != observation_product(row["instrument_type"], row["market"])
+        )
     ):
         raise ValueError("own observation identity is unverified")
+    if match := HOURLY_MEMBER_LOCATION.fullmatch(location):
+        verify_hourly_member_scope(document, match, row, record, cutoff)
     if location.startswith("$.certified_intersections["):
         observed = instant(record.get("observed_at"))
         if (
@@ -1387,7 +1483,6 @@ def read_observation_source(
             or observed is None
             or info is None
             or observed > instant(info["cutoff"])
-            or record.get("removed") is True
         ):
             raise ValueError("the visual intersection is outside the report scope")
         for kind in CERTIFIED_FRAME_FIELDS:

@@ -6469,6 +6469,12 @@ def test_daily_reader_uses_cash_alias_for_calendar_only(tmp_path):
     del evidence[trend_path]
     card = project()
     assert card.get("trend") is None and card["watch_eligible"] is True
+    signal = evidence["/long/1/searchable/0/signal_events"]
+    for events in ([], ["凉转寒"]):
+        asset["signal_events"] = signal["value"] = events
+        card = project()
+        assert card["signal_events"] == events and card["watch_eligible"] is False
+    asset["signal_events"] = signal["value"] = ["温转热"]
     asset["trend"] = removed_trend
     evidence[trend_path] = trend
 

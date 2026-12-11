@@ -1489,8 +1489,9 @@ SUBPOOL_TYPES = frozenset({"industry", "etf_group", "futures_series", "crypto_gr
 SUBPOOL_DIRECTORY_FIELDS = ("directory_group", "breadcrumb")
 SUBPOOL_COMPONENTS = "subpool_components"
 TARGET_SIGNAL = {"long": "温转热", "short": "凉转寒"}
+MEMBER_RISK_FLAGS = ("inverse_proxy", "leveraged")
 SUBPOOL_METADATA = (
-    "section_group", "inverse_proxy", "leveraged", "code", "detail_source",
+    "section_group", *MEMBER_RISK_FLAGS, "code", "detail_source",
     "date_verified_by", "hit", "proxy_mode",
 )
 
@@ -1560,10 +1561,14 @@ def valid_subpool_directory_fields(proof):
 
 def direct_class_needs_direction(proof):
     members = proof.get("members")
-    return any(key in proof for key in SUBPOOL_DIRECTORY_FIELDS) or any(
-        isinstance(row, dict) and row.get("removed") is False
-        and row.get("data_date") is None
-        for row in (members if isinstance(members, list) else ())
+    return (
+        (proof.get("subpool_directory") is False and "section_groups" in proof)
+        or any(key in proof for key in SUBPOOL_DIRECTORY_FIELDS)
+        or any(
+            isinstance(row, dict) and row.get("removed") is False
+            and row.get("data_date") is None
+            for row in (members if isinstance(members, list) else ())
+        )
     )
 
 
@@ -1594,6 +1599,11 @@ def subpool_row_identity(row, directory):
     return None
 
 
+def member_risk_flags(row):
+    flags = select_fields(row, MEMBER_RISK_FLAGS)
+    return flags if all(type(value) is bool for value in flags.values()) else None
+
+
 def subpool_row_fact(row, *, directory, spec):
     removed, source = row.get("removed"), row.get("source")
     if type(removed) is not bool or not board_text(source):
@@ -1610,17 +1620,16 @@ def subpool_row_fact(row, *, directory, spec):
                 board_text(signal) for signal in signals
             )
         if not (
-            board_text(temperature) and temperature in TEMPERATURES
+            (temperature in TEMPERATURES or (temperature is None and not directory))
             and strength is not None and valid_signals and signals is not None
         ):
             return None
         fact.update(temperature=temperature, strength=strength,
                     signals=sorted(set(signals)))
-    for flag in ("inverse_proxy", "leveraged"):
-        if flag in row:
-            if type(row[flag]) is not bool:
-                return None
-            fact[flag] = row[flag]
+    flags = member_risk_flags(row)
+    if flags is None:
+        return None
+    fact.update(flags)
     if board_text(row.get("name")):
         fact["name"] = row["name"].strip()
     if directory:
@@ -1720,7 +1729,7 @@ def verified_members(
     page=CLASS_COMPONENTS, legacy_series=False, member_targets=None,
     strict_member_targets=False, page_stamp=None,
     calendar_proofs=None, report_day=None, directory=False, subpool_spec=None,
-    class_direction=None,
+    class_direction=None, legacy_unnamed_futures=False,
 ):
     members = proof.get("members")
     observed = instant(proof.get("observed_at"))
@@ -1776,6 +1785,14 @@ def verified_members(
         data_date = valid_date(raw_date)
         if (
             not board_text(row.get("source")) or type(row.get("removed")) is not bool
+            or (
+                is_subpool_type(row["instrument_type"])
+                and not (
+                    legacy_unnamed_futures
+                    and row["instrument_type"] == "futures_series"
+                    and "name" not in row
+                )
+            )
             or (raw_date is not None and data_date is None)
             or (
                 data_date is not None
@@ -1788,16 +1805,25 @@ def verified_members(
         if row["removed"]:
             fact = {"removed": True}
         else:
+            temperature = row.get("temperature")
+            series_manifest = (
+                row["instrument_type"] == "option_series"
+                or row.get("requires_series_drilldown") is True
+            )
             strength = strength_value(row.get("strength"))
             signals = row.get("signals")
             if not (
-                board_text(row.get("temperature")) and strength is not None
+                (
+                    temperature in TEMPERATURES
+                    or (temperature is None and not series_manifest)
+                )
+                and strength is not None
                 and isinstance(signals, list)
                 and all(board_text(signal) for signal in signals)
             ):
                 continue
             fact = {
-                "temperature": row["temperature"], "strength": strength,
+                "temperature": temperature, "strength": strength,
                 "signals": sorted(set(signals)), "removed": False,
             }
             if (
@@ -1810,6 +1836,11 @@ def verified_members(
                     field: row[field] for field in ("code", "detail_source")
                     if board_text(row.get(field))
                 })
+        if page == CLASS_COMPONENTS:
+            flags = member_risk_flags(row)
+            if flags is None:
+                continue
+            fact.update(flags)
         if board_text(row.get("name")):
             fact["name"] = row["name"]
         if row.get("requires_series_drilldown") is True:
@@ -2798,6 +2829,7 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
                 record["section_groups"] = payload["section_groups"]
             member_fields += (
                 "section_group", "date_verified_by", "code", "detail_source",
+                *MEMBER_RISK_FLAGS,
             )
         rows = []
         for row in result["members"] + result["stale_members"]:
@@ -3055,6 +3087,11 @@ def eligible_observations(
                 calendar_proofs=record.get("target_evidence"), report_day=report_day,
                 directory=directory, subpool_spec=subpool_spec,
                 class_direction=class_direction,
+                # Old pools used this type for unnamed outright futures.
+                legacy_unnamed_futures=(
+                    member_page == CLASS_COMPONENTS
+                    and "subpool_directory" not in record
+                ),
             )
             if legacy_series:
                 record = record | {"complete": False}
