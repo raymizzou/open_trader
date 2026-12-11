@@ -123,6 +123,16 @@ def save_crypto_bridge(revision, report, selection, native):
     save_bridge_fixture(revision, report, selection)
 
 
+def retain_visual_test_frame(root, filename):
+    directory = root / "reports/_evidence" / DAY / "frames"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    path = private_input(directory, filename, {"fixture_frame": filename})
+    return {
+        "path": f"{DAY}/frames/{filename}",
+        "sha256": sha256(path.read_bytes()).hexdigest(),
+    }
+
+
 def market_rules(base, step, minimum, notional, maximum="120"):
     row = symbol_info(symbol=f"{base}USDT", baseAsset=base)
     row["quantityPrecision"] = len(step.partition(".")[2])
@@ -276,7 +286,7 @@ def test_retained_crypto_bridge_checks_visual_member_signals(tmp_path):
     source_path = f"{DAY}/{revision.name}/visual-session.json"
     path = private_input(revision, "visual-session.json", visual)
     source = {"path": source_path, "sha256": sha256(path.read_bytes()).hexdigest()}
-    row["sources"] = [source]
+    row["sources"] = [source, retain_visual_test_frame(root, "ETH-detail.png")]
     row["facts"] = {
         "labels": {
             "value": ["凉转寒"],
@@ -510,6 +520,145 @@ def test_retained_visual_bridge_respects_resolved_membership(tmp_path, case, all
     row["facts"] = {"labels": {
         "value": ["温转热"], "source": f"{source}#$.{bucket}[0].members[0]#signals",
     }}
+    save_bridge_fixture(revision, report, selection)
+    info = json.loads((revision / "report-verification.json").read_bytes())
+    evidence = root / "reports/_evidence"
+    if allowed:
+        rows = retained_bridge(report, selection, info, evidence, for_paper=True)
+        assert rows == [row]
+    else:
+        with pytest.raises(ValueError, match="daily observation evidence unverified"):
+            retained_bridge(report, selection, info, evidence, for_paper=True)
+
+
+@pytest.mark.parametrize(("field", "bucket", "gap", "allowed"), [
+    ("current", "member_observations", None, True),
+    ("current", "member_observations", "changed-value", False),
+    ("current", "member_observations", "missing-frame", False),
+    ("current", "subpool_observations", None, True),
+    ("current", "series_observations", None, True),
+    ("current", "member_observations", "same-time", True),
+    ("current", "subpool_observations", "same-time", True),
+    ("current", "series_observations", "same-time", True),
+    ("current", "member_observations", "same-time-before-base", False),
+    ("current", "subpool_observations", "wrong-manifest", False),
+    ("current", "series_observations", "wrong-manifest", False),
+    ("eligibility", "member_observations", None, True),
+    ("eligibility", "member_observations", "old-source", False),
+    ("eligibility", "member_observations", "changed-value", False),
+    ("eligibility", "member_observations", "inverse-proxy", False),
+    ("eligibility", "member_observations", "missing-frame", False),
+    ("eligibility", "member_observations", "missing-scan-frame", False),
+    ("eligibility", "member_observations", "scan-frame", True),
+    ("labels", "member_observations", "partial-label", False),
+    ("labels", "member_observations", "missing-label-frame", False),
+])
+def test_retained_bridge_checks_supplementary_visual_member_facts(
+    tmp_path, field, bucket, gap, allowed,
+):
+    code = "SOXL" if field == "eligibility" else "NVDA"
+    root, _, _, revision, selection = frozen_bridge(
+        tmp_path, [(code, "US", "qualified")], cutoff_at=NOW,
+    )
+    report = json.loads((revision / "reader-projection.json").read_bytes())
+    report["short"] = report.pop("long")
+    [row] = selection["daily_bridge"]["observations"]
+    [asset] = report["short"][0]["direct"]
+    product = "etf" if field == "eligibility" else "stock"
+    if bucket == "series_observations":
+        product = "option"
+    row.update(direction="short", projection_path="/short/0/direct/0")
+    asset["instrument_type"] = row["instrument_type"] = product
+    del asset["trend"]
+    start, first, later, last = (
+        (NOW - timedelta(minutes=minutes)).isoformat() for minutes in (4, 3, 2, 1)
+    )
+    if gap in {"same-time", "same-time-before-base"}:
+        later = first
+    member = {
+        "instrument_id": row["identity"], "code": code, "market": "US",
+        "instrument_type": product, "data_date": DATA_DAY,
+        "signals": ["凉转寒"], "removed": False,
+    }
+    base = {
+        "group": row["group"], "version": ["class", "v2"], "row_date": DATA_DAY,
+        "complete": True, "observed_at": first, "page_timestamp": first,
+        "members": [member],
+    }
+    active = base | {"status": "complete", "first_observed_at": first}
+    visual = {"classes": {row["group"]: active}, bucket: [base]}
+    if bucket == "subpool_observations":
+        l2 = {"name": "S1", "market": "US", "instrument_type": "industry",
+              "instrument_id": "s1", "removed": False}
+        directory = {"directory_group": "Industries", "breadcrumb": "US > Industries"}
+        active.update(
+            observed_at=start, page_timestamp=start, first_observed_at=start,
+            members=[l2], subpool_coverage={
+                "completed_subpools": ["S1"], "direct_hits": [member], **directory,
+            },
+        )
+        visual["member_observations"] = [active | {"subpool_directory": True}]
+        base.update(
+            subpool="S1", subpool_identity=["US", "industry", "s1"],
+            manifest_observed_at=start, manifest_page_timestamp=start,
+            proxy_mode="direct", target_signal="凉转寒", **directory,
+        )
+    elif bucket == "series_observations":
+        l2 = {"name": "S1", "market": "US", "instrument_type": "option_series",
+              "instrument_id": "s1", "removed": False, "signals": ["凉转寒"]}
+        active.update(
+            observed_at=start, page_timestamp=start, first_observed_at=start,
+            members=[l2],
+        )
+        visual["member_observations"] = [active.copy()]
+        base.update(
+            series="S1", series_identity=["US", "option_series", "s1"],
+            manifest_observed_at=start, manifest_page_timestamp=start,
+        )
+
+    native_field, value = ("temperature", "冻") if field == "current" else (
+        "leveraged", False,
+    )
+    supplement = member | {native_field: value}
+    partial = base | {
+        "complete": False, "observed_at": later, "page_timestamp": later,
+        "members": [supplement],
+    }
+    visual[bucket].append(partial)
+    if gap == "same-time-before-base":
+        visual[bucket].reverse()
+    frame = retain_visual_test_frame(root, "later-detail.png")
+    if gap in {"scan-frame", "missing-scan-frame"}:
+        partial["source"] = "frames/later-detail.png#page"
+    else:
+        supplement["detail_source"] = "frames/later-detail.png#row"
+    if gap == "changed-value":
+        replacement = member | {native_field: "寒" if field == "current" else True}
+        visual[bucket].append(partial | {"observed_at": last, "members": [replacement]})
+    elif gap == "inverse-proxy":
+        replacement = member | {"inverse_proxy": True}
+        visual[bucket].append(partial | {"observed_at": last, "members": [replacement]})
+    elif gap == "wrong-manifest":
+        partial["manifest_page_timestamp"] = first
+    elif gap == "missing-label-frame":
+        member["detail_source"] = "frames/base-detail.png"
+
+    path = private_input(revision, "visual-session.json", visual)
+    source = f"{DAY}/{revision.name}/{path.name}"
+    row["sources"] = [{"path": source, "sha256": sha256(path.read_bytes()).hexdigest()}]
+    if gap not in {"missing-frame", "missing-scan-frame"}:
+        row["sources"].append(frame)
+    base_index = 1 if gap in {"partial-label", "same-time-before-base"} else 0
+    row["facts"] = {"labels": {
+        "value": ["凉转寒"],
+        "source": f"{source}#$.{bucket}[{base_index}].members[0]#signals",
+    }}
+    if field != "labels":
+        index = 0 if gap in {"old-source", "same-time-before-base"} else 1
+        row["facts"][field] = {
+            "value": value if field == "current" else True,
+            "source": f"{source}#$.{bucket}[{index}].members[0]",
+        }
     save_bridge_fixture(revision, report, selection)
     info = json.loads((revision / "report-verification.json").read_bytes())
     evidence = root / "reports/_evidence"

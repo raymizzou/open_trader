@@ -1336,12 +1336,22 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
                     raise ValueError("observation source digest mismatch")
                 row_sources[path] = source
             if row["state"] == "qualified":
-                for field in ("labels", "current", "previous"):
-                    if field == "labels" or field in row["facts"]:
-                        read_observation_source(
-                            row, field, row_sources, originals, documents, info,
-                            for_paper=for_paper,
-                        )
+                facts = row["facts"]
+                fields = ("labels", "current", "previous")
+                eligibility = facts.get("eligibility")
+                if isinstance(eligibility, dict) and isinstance(
+                    source := eligibility.get("source"), str,
+                ):
+                    _, _, locator = source.partition("#")
+                    if hourly_member_location(locator.partition("#")[0]):
+                        fields += ("eligibility",)
+                for field in fields:
+                    if field != "labels" and field not in facts:
+                        continue
+                    read_observation_source(
+                        row, field, row_sources, originals, documents, info,
+                        for_paper=for_paper,
+                    )
         return rows
     except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
         raise ValueError("daily observation evidence unverified") from None
@@ -1369,6 +1379,28 @@ def hourly_member_identity(member, market):
         BRIDGE_MARKETS.get(source_market, source_market),
         observation_product(member.get("instrument_type"), market),
     )
+
+
+def hourly_member_location(location):
+    if location and not location.startswith(("$", "/")):
+        location = "$." + location
+    return HOURLY_MEMBER_LOCATION.fullmatch(location)
+
+
+def verify_hourly_member_frames(row, record, scan, path, row_sources):
+    refs = [record[key] for key in ("source", "detail_source")
+            if record.get(key) is not None]
+    if not refs and scan.get("source") is not None:
+        refs.append(scan["source"])
+    for ref in refs:
+        if not isinstance(ref, str):
+            raise ValueError("own observation frame is unverified")
+        frame = Path(ref.split("#", 1)[0])
+        if (
+            frame.parts[:1] != ("frames",)
+            or Path(row.get("report_date", path.parts[0])) / frame not in row_sources
+        ):
+            raise ValueError("own observation frame is unavailable")
 
 
 def active_window_contains(scan, active):
@@ -1420,11 +1452,12 @@ def manifest_matches_leaf(scan, manifest_at, manifest_page, *, require_fields):
     )
 
 
-def resolved_subpool_hits(document, scan, active):
+def resolved_subpool_hits(document, scan, active, *, supplementary=False):
     coverage = active.get("subpool_coverage")
     name = scan.get("subpool")
     if (
-        not isinstance(coverage, dict) or scan.get("complete") is not True
+        not isinstance(coverage, dict)
+        or (not supplementary and scan.get("complete") is not True)
         or scan.get("proxy_mode") != "direct"
         or name not in (coverage.get("completed_subpools") or ())
         or any(scan.get(key) != coverage.get(key) for key in (
@@ -1448,9 +1481,12 @@ def resolved_subpool_hits(document, scan, active):
         ), None)
         if (
             directory_row is None or directory_row.get("inverse_proxy") is True
-            or [directory_row.get(key) for key in (
-                "market", "instrument_type", "instrument_id",
-            )] != scan.get("subpool_identity")
+            or (
+                (not supplementary or "subpool_identity" in scan)
+                and [directory_row.get(key) for key in (
+                    "market", "instrument_type", "instrument_id",
+                )] != scan.get("subpool_identity")
+            )
         ):
             return None
     return coverage.get("direct_hits")
@@ -1513,11 +1549,11 @@ def resolved_option_series_matches(document, scan, active):
     return manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=False)
 
 
-def resolved_series_matches(document, scan, active, product):
+def resolved_series_matches(document, scan, active, product, *, supplementary=False):
     members, name = active.get("members"), scan.get("series")
     if (
         "subpool_coverage" in active or not isinstance(members, list)
-        or scan.get("complete") is not True
+        or (not supplementary and scan.get("complete") is not True)
         or name in (active.get("pending_series") or ())
     ):
         return False
@@ -1554,17 +1590,35 @@ def resolved_series_matches(document, scan, active, product):
     return True
 
 
-def resolved_hourly_member_matches(document, bucket, scan, active, row, record):
+def matches_resolved_member(member, expected_identity, row, record):
+    return (
+        isinstance(member, dict) and not observation_removed(member)
+        and hourly_member_identity(member, expected_identity[1]) == expected_identity
+        and (member.get("code") or member.get("instrument_id")) == row["code"]
+        and member.get("data_date") == record.get("data_date")
+        and member.get("signals") == record.get("signals")
+    )
+
+
+def resolved_hourly_member_matches(
+    document, bucket, scan, active, row, record, *, supplementary=False,
+):
     market = BRIDGE_MARKETS.get(row["market"], row["market"])
     product = observation_product(row["instrument_type"], market)
     if bucket == "series_observations":
-        return resolved_series_matches(document, scan, active, product)
+        return resolved_series_matches(
+            document, scan, active, product, supplementary=supplementary,
+        )
     if bucket == "subpool_observations":
-        candidates = resolved_subpool_hits(document, scan, active)
+        candidates = resolved_subpool_hits(
+            document, scan, active, supplementary=supplementary,
+        )
     else:
-        if "subpool_coverage" in active or not active_window_contains(scan, active):
+        if "subpool_coverage" in active or (
+            not supplementary and not active_window_contains(scan, active)
+        ):
             return False
-        if active.get("complete") is True and (
+        if not supplementary and active.get("complete") is True and (
             scan.get("complete") is not True
             or scan.get("observed_at") != active.get("observed_at")
             or scan.get("page_timestamp") != active.get("page_timestamp")
@@ -1573,17 +1627,65 @@ def resolved_hourly_member_matches(document, bucket, scan, active, row, record):
         candidates = active.get("members")
     expected_identity = (identity(row["identity"]), market, product)
     return isinstance(candidates, list) and any(
-        isinstance(member, dict) and not observation_removed(member)
-        and hourly_member_identity(member, market) == expected_identity
-        and (member.get("code") or member.get("instrument_id")) == row["code"]
-        and member.get("data_date") == record.get("data_date")
-        and member.get("signals") == record.get("signals")
+        matches_resolved_member(member, expected_identity, row, record)
         for member in candidates
     )
 
 
-def verify_hourly_member_scope(document, match, row, record, cutoff):
-    bucket, scan_index = match.groups()
+def hourly_scan_scope(bucket):
+    scope = ("group", "version", "row_date")
+    if bucket != "member_observations":
+        scope += (
+            "subpool" if bucket == "subpool_observations" else "series",
+            "manifest_observed_at", "manifest_page_timestamp",
+        )
+    return scope
+
+
+def hourly_scan_is_later(observed, index, base_at, base_index):
+    if observed is not None and base_at is not None and observed != base_at:
+        return observed > base_at
+    return index > base_index
+
+
+def resolved_hourly_supplement_matches(
+    document, bucket, scan_index, scan, active, row, record,
+):
+    observed = instant(scan.get("observed_at"))
+    if scan.get("complete") is True or observed is None or not (
+        resolved_hourly_member_matches(
+            document, bucket, scan, active, row, record, supplementary=True,
+        )
+    ):
+        return False
+    if bucket == "member_observations":
+        first = instant(active.get("first_observed_at", active.get("observed_at")))
+        if active.get("complete") is not True or (
+            first is not None and observed < first
+        ):
+            return False
+
+    scope = hourly_scan_scope(bucket)
+    market = BRIDGE_MARKETS.get(row["market"], row["market"])
+    product = observation_product(row["instrument_type"], market)
+    expected_identity = (identity(row["identity"]), market, product)
+    return any(
+        base.get("complete") is True
+        and all(base.get(key) == scan.get(key) for key in scope)
+        and (base_at := instant(base.get("observed_at"))) is not None
+        and hourly_scan_is_later(observed, scan_index, base_at, base_index)
+        and resolved_hourly_member_matches(document, bucket, base, active, row, record)
+        and any(
+            matches_resolved_member(member, expected_identity, row, record)
+            for member in base.get("members", ())
+        )
+        for base_index, base in enumerate(document[bucket])
+    )
+
+
+def verify_hourly_member_scope(document, match, row, record, cutoff, *, field="labels"):
+    bucket, locator_index = match.groups()
+    scan_index = int(locator_index)
     scan = location_value(document, f"$.{bucket}[{scan_index}]")
     if (
         scan.get("group") != row.get("group")
@@ -1610,15 +1712,14 @@ def verify_hourly_member_scope(document, match, row, record, cutoff):
             raise ValueError("own observation class is inactive")
         if ("members" in active or "subpool_coverage" in active) and not (
             resolved_hourly_member_matches(document, bucket, scan, active, row, record)
+            or (field in ("current", "previous", "eligibility")
+                and resolved_hourly_supplement_matches(
+                    document, bucket, scan_index, scan, active, row, record,
+                ))
         ):
             raise ValueError("own observation member is not in the resolved class")
 
-    scope = ("group", "version", "row_date")
-    if bucket != "member_observations":
-        scope += (
-            "subpool" if bucket == "subpool_observations" else "series",
-            "manifest_observed_at", "manifest_page_timestamp",
-        )
+    scope = hourly_scan_scope(bucket)
     source_time = instant(scan.get("observed_at"))
     market = BRIDGE_MARKETS.get(row["market"], row["market"])
     product = observation_product(row["instrument_type"], market)
@@ -1627,14 +1728,7 @@ def verify_hourly_member_scope(document, match, row, record, cutoff):
         if any(later.get(key) != scan.get(key) for key in scope):
             continue
         later_time = instant(later.get("observed_at"))
-        if (
-            source_time is not None and later_time is not None
-            and later_time != source_time
-        ):
-            is_later = later_time > source_time
-        else:
-            is_later = index > int(scan_index)
-        if not is_later:
+        if not hourly_scan_is_later(later_time, index, source_time, scan_index):
             continue
         members = later.get("members", ())
         stale_members = later.get("stale_members", ())
@@ -1646,6 +1740,16 @@ def verify_hourly_member_scope(document, match, row, record, cutoff):
                 observation_removed(member)
                 or member.get("signals") != record.get("signals")
                 or member.get("data_date") != record.get("data_date")
+                or (
+                    field == "current" and member.get("temperature") is not None
+                    and member["temperature"] != record.get("temperature")
+                )
+                or (
+                    field == "eligibility" and (
+                        member.get("leveraged") is True
+                        or member.get("inverse_proxy") is True
+                    )
+                )
             ):
                 raise ValueError("own observation member was superseded")
             found_active |= member_index < len(members)
@@ -1698,8 +1802,19 @@ def read_observation_source(
         )
     ):
         raise ValueError("own observation identity is unverified")
-    if match := HOURLY_MEMBER_LOCATION.fullmatch(location):
-        verify_hourly_member_scope(document, match, row, record, cutoff)
+    if match := hourly_member_location(location):
+        bucket, scan_index = match.groups()
+        scan = location_value(document, f"$.{bucket}[{scan_index}]")
+        verify_hourly_member_frames(row, record, scan, path, row_sources)
+        verify_hourly_member_scope(document, match, row, record, cutoff, field=field)
+        if field == "eligibility":
+            if proof.get("value") is not True or (
+                observation_product(row["instrument_type"], row["market"]) == "etf"
+                and (record.get("leveraged") is not False
+                     or record.get("inverse_proxy") is True)
+            ):
+                raise ValueError("own observation eligibility is unverified")
+            return True
     if location.startswith("$.certified_intersections["):
         observed = instant(record.get("observed_at"))
         if (
