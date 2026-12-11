@@ -7,7 +7,7 @@ import sqlite3
 import ssl
 import stat
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 from http.client import HTTPException
 from inspect import Parameter, signature
@@ -17,6 +17,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 from uuid import NAMESPACE_URL, uuid5
 
+from .paper_approval import ActionSigner
 from .paper_authority import private_bytes, read_json, require_private_dir
 from .paper_entry import encode
 from .paper_evidence import TAIPEI, day
@@ -204,7 +205,7 @@ class InteractiveNotificationStore:
             group
             for (data,) in db.execute(
                 "SELECT DISTINCT ready_classes_json FROM feishu_interactive_cards "
-                "WHERE report_date=?",
+                "WHERE report_date=? AND status!='pending'",
                 (date,),
             )
             for group in json.loads(data)
@@ -529,12 +530,7 @@ class FeishuReportNotifier:
                 encode(["interactive", *key, app_id, id_type, receive_id, part]),
             )
         )
-        return {
-            "receive_id": receive_id,
-            "msg_type": "interactive",
-            "uuid": nonce,
-            "content": encode(card),
-        }
+        return _interactive_message(encode(card), receive_id, nonce)
 
     def _post_message(self, body, *, settings, token):
         base, _, _, id_type, _ = settings
@@ -585,11 +581,8 @@ class FeishuReportNotifier:
     def _patch_confirmed_part(
         self, key, index, message_id, card, digest, *, settings, token,
     ):
-        try:
-            self._patch_message(message_id, card, settings=settings, token=token)
-        except NotificationError:
-            self.store.record_state(key, index, message_id, None)
-            raise
+        self.store.record_state(key, index, message_id, None)
+        self._patch_message(message_id, card, settings=settings, token=token)
         self.store.record_state(key, index, message_id, digest)
 
     @staticmethod
@@ -604,6 +597,25 @@ class FeishuReportNotifier:
             raise NotificationError(
                 "Feishu notification configuration is unavailable"
             ) from None
+
+    def _notice_contents(self, inspection, target_state, fresh):
+        items = inspection["items"]
+        rows = [item for item in items if item["state"] == target_state]
+        ready_classes = (
+            set(inspection.get("ready_classes") or ())
+            if inspection.get("openings_ready", True)
+            else set()
+        )
+        if fresh and not rows and (
+            not ready_classes
+            or items and all(
+                item["state"] in {"denied", "filled", "active", "queued_preopen"}
+                for item in items
+            )
+            or not self.store.has_new_classes(inspection["report_date"], ready_classes)
+        ):
+            return None
+        return rows, ready_classes
 
     def notify_if_needed(self, inspection, *, now):
         if (
@@ -642,25 +654,33 @@ class FeishuReportNotifier:
             or inspection.get("display_synced") is False
         ):
             return None
-        items = inspection["items"]
-        rows = [item for item in items if item["state"] == target_state]
-        ready_classes = (
-            set(inspection.get("ready_classes") or ())
-            if inspection.get("openings_ready", True)
-            else set()
-        )
-        if fresh and not rows and (
-            not ready_classes
-            or items
-            and all(
-                item["state"] in {"denied", "filled", "active", "queued_preopen"}
-                for item in items
-            )
-            or not self.store.has_new_classes(date, ready_classes)
-        ):
+        notice = self._notice_contents(inspection, target_state, fresh)
+        if notice is None:
             return None
         settings = self._delivery_settings()
         token = self._tenant_token(settings)
+        now = self._current_now(now)
+        if not _posting_window_open(report_day, stage, now):
+            if report_day < now.astimezone(TAIPEI).date():
+                self._retire_prior_cards(key, inspection, now)
+            return None
+        if self.inspect_report is not None:
+            fresh, pending_parts = self.store.stage(key)
+            if not fresh:
+                inspection = self._sync_confirmed_parts(key, inspection, now)
+                if inspection is None or not pending_parts:
+                    return None
+            inspection = self._inspection_for_update(date, inspection, now)
+            if (
+                inspection is None or self._key(inspection) != key[:3]
+                or inspection.get("wave_ready") is False
+                or inspection.get("display_synced") is False
+            ):
+                return None
+            notice = self._notice_contents(inspection, target_state, fresh)
+            if notice is None:
+                return None
+        rows, ready_classes = notice
         url = report_url(self.config, self.signer, date, now=now)
         membership = None
         if fresh:
@@ -816,7 +836,7 @@ class FeishuReportNotifier:
                     key, index, message_id, card, digest,
                     settings=settings, token=token,
                 )
-            except NotificationError:
+            except (NotificationError, OSError, sqlite3.Error):
                 LOGGER.warning(
                     "Feishu maintenance card sync is unavailable (%s)", key[0],
                 )
@@ -908,7 +928,7 @@ class FeishuReportNotifier:
                         _stage_key(row), index, row["feishu_message_id"], card, digest,
                         settings=settings, token=token,
                     )
-                except NotificationError:
+                except (NotificationError, OSError, sqlite3.Error):
                     failed = True
                     continue
             if failed:
@@ -933,6 +953,15 @@ def _check_message_size(body):
         or len(encode(body).encode()) > MESSAGE_LIMIT
     ):
         raise NotificationError("Feishu message exceeds the supported size")
+
+
+def _interactive_message(content, receive_id, nonce):
+    return {
+        "receive_id": receive_id,
+        "msg_type": "interactive",
+        "uuid": nonce,
+        "content": content,
+    }
 
 
 def _item_key(item):
@@ -992,37 +1021,88 @@ def _changed_card_parts(inspection, stage, confirmed):
     return updates
 
 
+def _card_fits(card, max_card_bytes):
+    content = encode(card)
+    if len(content.encode()) > max_card_bytes:
+        return False
+    if max_card_bytes < CARD_LIMIT:
+        return True
+    envelope = _interactive_message(content, "x" * 64, "x" * 36)
+    return len(encode(envelope).encode()) <= MESSAGE_LIMIT
+
+
+def _actionable_headroom(inspection):
+    # The card carries the entire signed token, including the encoded payload.
+    # Use a dummy key to measure its width without creating usable buttons.
+    signer = ActionSigner(bytes(32))
+    at = datetime.fromisoformat("2026-12-31T23:59:59.999999+08:00")
+    full_timestamp = at.isoformat()
+    projected = []
+    for item in inspection["items"]:
+        if not item.get("item_id"):
+            projected.append(item)
+            continue
+        plan_id = item.get("plan_id") or inspection.get("plan_id") or "p" * 64
+        candidate = item | {
+            "state": "actionable",
+            "state_text": item.get("state_text") or "待确认模拟盘计划",
+            "plan_id": plan_id,
+            "issued_at": max(item.get("issued_at") or "", full_timestamp, key=len),
+            "expires_at": max(item.get("expires_at") or "", full_timestamp, key=len),
+        }
+        for action in ("approve", "deny"):
+            token = signer.sign_decision(
+                report_date=inspection["report_date"], revision=inspection["revision"],
+                item_id=item["item_id"], plan_id=plan_id, action=action,
+                issued_at=at, expires_at=at,
+            )
+            field = f"{action}_token"
+            candidate[field] = max(item.get(field) or "", "f" * len(token), key=len)
+        projected.append(candidate)
+    return inspection | {"wave_ready": True, "items": projected}
+
+
 def _partition_cards(inspection, *, report_link, window_stage, max_card_bytes):
     items = inspection["items"]
-    single = _part_card(inspection, items, report_link, window_stage, 1, 1)
-    if len(encode(single).encode()) <= max_card_bytes:
-        return [single], [items]
+    sizing = (
+        None if window_stage == "planning_only" else _actionable_headroom(inspection)
+    )
+    sizing_link = report_link + "x" * 16
+
+    def fits(start, end, bound):
+        actual = _part_card(
+            inspection, items[start:end], report_link, window_stage, bound, bound,
+        )
+        if not _card_fits(actual, max_card_bytes):
+            return False
+        if sizing is None:
+            return True
+        projected = _part_card(
+            sizing, sizing["items"][start:end], sizing_link, window_stage, bound, bound,
+        )
+        return _card_fits(projected, max_card_bytes)
+
+    if fits(0, len(items), 1):
+        return [_part_card(inspection, items, report_link, window_stage, 1, 1)], [items]
     if not items:
         raise NotificationError("Feishu card header exceeds the supported size")
-    parts, current = [], []
+    parts = []
+    start = 0
     # A title with the maximum possible part count bounds every final suffix.
     bound = max(len(items), 2)
-    for item in items:
-        candidate = [*current, item]
-        card = _part_card(
-            inspection, candidate, report_link, window_stage, bound, bound
-        )
-        if len(encode(card).encode()) > max_card_bytes:
-            if not current:
+    for end in range(1, len(items) + 1):
+        if not fits(start, end, bound):
+            if end - 1 == start or not fits(end - 1, end, bound):
                 raise NotificationError(
                     "One Feishu report item exceeds the supported size"
                 )
-            parts.append(current)
-            current = [item]
-        else:
-            current = candidate
-    parts.append(current)
+            parts.append(items[start:end - 1])
+            start = end - 1
+    parts.append(items[start:])
     cards = [
         _part_card(inspection, part, report_link, window_stage, index, len(parts))
         for index, part in enumerate(parts, 1)
     ]
-    if any(len(encode(card).encode()) > max_card_bytes for card in cards):
-        raise NotificationError("One Feishu report item exceeds the supported size")
     return cards, parts
 
 
