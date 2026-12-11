@@ -4,6 +4,11 @@
 
 # Changelog
 
+## 2026-12-11 — Trend V3 私网互动日报（#651）
+
+- 在日报原候选卡片和模拟盘持仓区显示模拟委托预检、同意或拒绝操作及订单回执。盘前批准在开盘时提交，盘中批准即时复核，重复点击沿用原决定。
+- 从本机已核实的日报生成 Tailscale 私网互动页。飞书在 T−1 晚间预检和台北 T 日午夜解锁时分别发送待确认项目和签名链接。
+
 ## 2026-12-11 — 接入 `agent_harness@v0.2.0` 关单交互式本地清理技能（#643 第一阶段）
 
 - 通过 `npx skills@1.10.1` 安装并锁定 `raymizzou/agent_harness@v0.2.0` 的 `post-close-cleanup` 技能（提交 `.agents/skills/post-close-cleanup/`、`.claude/skills/post-close-cleanup` 相对软链与 `skills-lock.json`），同时对齐 `AGENTS.md` 与 `docs/operations/agent-verification.md` 关单清理约定：工单关闭时由任务 Main 先只读盘点本票工作树与临时副本并在对话中询问确认，确认且实时复核工单已 `CLOSED` 后再执行无 `--force` 的 `git worktree remove`（保留分支、软链不追删外部目标）并在原工单回写单条本机清理记录。

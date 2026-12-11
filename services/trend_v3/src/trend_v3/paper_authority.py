@@ -5,7 +5,7 @@ import os
 import re
 import stat
 import subprocess
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
 
@@ -207,8 +207,12 @@ def session_records(home, session, root):
     paths = list(session_dir.glob(f"**/*{session}.jsonl"))
     if len(paths) != 1:
         raise ValueError("native scheduled tab or original launch prompt is unverified")
+    yield from _session_records_at(paths[0], codex_dir, session, root)
+
+
+def _session_records_at(path, codex_dir, session, root):
     with _open_owned(
-        paths[0], limit=SESSION_TRANSCRIPT_MAX_BYTES, transcript_root=codex_dir,
+        path, limit=SESSION_TRANSCRIPT_MAX_BYTES, transcript_root=codex_dir,
         size_error=TRANSCRIPT_SIZE_ERROR,
     ) as stream:
         records = _transcript_records(stream)
@@ -227,9 +231,14 @@ def session_records(home, session, root):
 
 
 def original_prompt(home, session, root, launch, report_day):
+    with closing(session_records(home, session, root)) as records:
+        return _matches_original_prompt(records, launch, report_day)
+
+
+def _matches_original_prompt(records, launch, report_day):
     marker = f"Original immutable host launch ID: {launch}."
     expected = f"Initialize the scheduled daily session for {report_day} (Asia/Taipei)."
-    for record in session_records(home, session, root):
+    for record in records:
         item = record.get("payload", {})
         if record.get("type") != "response_item" or item.get("role") != "user":
             continue
@@ -238,6 +247,31 @@ def original_prompt(home, session, root, launch, report_day):
             continue
         return marker in content and expected in content
     return False
+
+
+def find_original_session(home, root, launch, report_day):
+    """Find a unique scheduled prompt without rewalking the session archive."""
+    codex_dir = home / ".codex"
+    paths = {}
+    for path in (codex_dir / "sessions").glob("**/*.jsonl"):
+        session = path.stem[-36:]
+        if SESSION_ID.fullmatch(session):
+            paths[session] = None if session in paths else path
+    found = None
+    for session, path in paths.items():
+        if path is None:
+            continue
+        try:
+            records = _session_records_at(path, codex_dir, session, root)
+            with closing(records):
+                if not _matches_original_prompt(records, launch, report_day):
+                    continue
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if found is not None:
+            return None
+        found = session
+    return found
 
 
 def observation_reason(plan, row):
