@@ -370,6 +370,79 @@ def test_ready_empty_wave_sends_once_and_new_card_retires_prior_buttons(tmp_path
     assert not decision_buttons(prior)
 
 
+def test_maintenance_restores_buttons_on_same_card_and_dedupes_steady_state(tmp_path):
+    from datetime import timedelta
+
+    ready = inspection("actionable") | {"wave_ready": True}
+    [first] = ready["items"]
+    ready["items"].append(first | {"code": "US.ABC", "item_id": "fixture-stock"})
+    waiting = ready | {
+        "wave_ready": False,
+        "items": [
+            item | {"state": "blocked", "reason_text": "等待行情核验"}
+            for item in ready["items"]
+        ],
+    }
+    current = ready
+
+    class ChangesDuringPost(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            nonlocal current
+            result = super().post(url, body, headers, timeout)
+            if "content" in body:
+                assert len(decision_buttons(json.loads(body["content"]))) == 4
+                current = waiting
+            return result
+
+    http = ChangesDuringPost()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=lambda *args, **kwargs: current,
+    )
+    assert notifier.notify_if_needed(ready, now=NOW) == "om_1"
+    [(target, blocked)] = http.patches
+    assert target == "om_1" and not decision_buttons(blocked)
+    current = ready
+    assert notifier.notify_if_needed(current, now=NOW + timedelta(seconds=1)) is None
+    assert len(http.messages) == 1 and len(http.patches) == 2
+    target, restored = http.patches[-1]
+    assert target == "om_1" and len(decision_buttons(restored)) == 4
+    current = ready | {
+        "items": [
+            item | {"issued_at": "fresh issued", "expires_at": "fresh expiry",
+                    "approve_token": "fresh approve", "deny_token": "fresh deny"}
+            for item in ready["items"]
+        ],
+    }
+    assert notifier.notify_if_needed(current, now=NOW + timedelta(seconds=2)) is None
+    assert len(http.messages) == 1 and len(http.patches) == 2
+
+
+def test_migrates_digest_on_existing_parts_without_changing_legacy_table(tmp_path):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    ready = inspection("actionable")
+    assert notifier.notify_if_needed(ready, now=NOW) == "om_1"
+    with sqlite3.connect(notifier.store.path) as db:
+        legacy = db.execute("PRAGMA table_info(feishu_notifications)").fetchall()
+        db.execute("ALTER TABLE feishu_interactive_cards DROP COLUMN rendered_state")
+
+    assert notifier.notify_if_needed(ready, now=NOW) is None
+    assert notifier.notify_if_needed(ready, now=NOW) is None
+    assert len(http.messages) == len(http.patches) == 1
+    assert len(decision_buttons(http.patches[0][1])) == 2
+    with sqlite3.connect(notifier.store.path) as db:
+        current = db.execute("PRAGMA table_info(feishu_notifications)").fetchall()
+        assert current == legacy
+        assert [row[1] for row in legacy] == [
+            "report_date", "revision", "plan_id", "window_stage", "status",
+            "pending_count", "items_summary", "target_url", "feishu_message_id",
+            "created_at", "sent_at",
+        ]
+        [(digest,)] = db.execute("SELECT rendered_state FROM feishu_interactive_cards")
+        assert len(digest) == 64
+
+
 def test_card_sync_shows_exit_trigger_and_committed_receipt(tmp_path):
     http = CardHTTP()
     notifier = make_notifier(tmp_path, http, request_json=http.request)

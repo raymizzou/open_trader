@@ -328,7 +328,7 @@ class PaperEntry:
 
     def expand_plan(
         self, lookup, *, now, was_delivered=None, edition=None, commit_guard=None,
-        expansion_needed=None,
+        expansion_needed=None, expand_wave=True,
     ):
         """Prepare outside the writer lock and commit against the checked ledger."""
         if not self.database.exists():
@@ -356,7 +356,8 @@ class PaperEntry:
                 try:
                     report, facts = lookup(now)
                     plan, commitments = self._prepare_plan(
-                        observed, report, facts, now, was_delivered, expand_wave=True,
+                        observed, report, facts, now, was_delivered,
+                        expand_wave=expand_wave,
                     )
                 except ValueError:
                     if observed.execute("PRAGMA data_version").fetchone()[0] != version:
@@ -375,8 +376,9 @@ class PaperEntry:
                         current, inherited = self._planning_base(store)
                         if self.clock:
                             commit_now = max(commit_now, self.clock())
-                        expanding = not inherited and current is not None and (
-                            current["revision"] == facts.get("report_revision")
+                        expanding = (
+                            expand_wave and not inherited and current is not None
+                            and current["revision"] == facts.get("report_revision")
                             and current["report_hash"] == plan["report_hash"]
                         )
                         if expanding:
@@ -1082,7 +1084,7 @@ class PaperEntry:
             if decision in {"approve", "retry"} and self.allow_wave is not None:
                 lines = [items[item] for item in selected if item in items]
                 if not self.allow_wave(plan, lines):
-                    raise ValueError(WAVE_WAITING)
+                    return None
             result = {"decision": decision, "items": selected, "recorded": True}
             if decision == "retry":
                 return (

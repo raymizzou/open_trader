@@ -135,7 +135,9 @@ def test_inspect_report_marks_t_minus_1_evening_as_night_planning_only_and_rejec
 
     root, _, evening, _, _ = previous_close_bridge(tmp_path)
     sdk = BridgeOpenD()
-    service, _, http = approval_case(tmp_path, root=root, sdk=sdk)
+    service, _, http = approval_case(
+        tmp_path, root=root, sdk=sdk, clock=lambda: evening,
+    )
     from trend_v3.paper_futu import FutuPaperBroker
 
     service.broker_factory = lambda: FutuPaperBroker(
@@ -2054,7 +2056,7 @@ def test_wave_expansion_preserves_pending_intraday_dispatch(
     )
 
 
-def cli_wave_case(home, monkeypatch, capsys, *, at=None):
+def cli_wave_case(home, monkeypatch, capsys, *, at=None, make_plan=True):
     import json
     from datetime import timedelta
     from types import SimpleNamespace
@@ -2099,10 +2101,12 @@ def cli_wave_case(home, monkeypatch, capsys, *, at=None):
         }
 
     monkeypatch.setattr(paper_approval, "wave_readiness", readiness)
-    initial = service.inspect_report(DAY)
-    plan = service._current(DAY)[0]
-    assert initial["plan_id"] == plan["id"]
-    assert {line["code"] for line in plan["lines"]} == {"US.ABC", "CC.BTCUSDT"}
+    plan = None
+    if make_plan:
+        initial = service.inspect_report(DAY)
+        plan = service._current(DAY)[0]
+        assert initial["plan_id"] == plan["id"]
+        assert {line["code"] for line in plan["lines"]} == {"US.ABC", "CC.BTCUSDT"}
 
     def cli(*args):
         return paper_cli.main(
@@ -2112,6 +2116,112 @@ def cli_wave_case(home, monkeypatch, capsys, *, at=None):
     return SimpleNamespace(
         service=service, clock=clock, wave=wave, plan=plan, cli=cli, sdk=sdk,
     )
+
+
+def test_daemon_rechecks_wave_before_dispatching_approved_opening(
+    tmp_path, monkeypatch, capsys,
+):
+    from trend_v3.paper_store import readonly_store
+
+    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    initial = case.service.inspect_report(DAY)
+    [stock] = [item for item in initial["items"] if item["code"] == "US.ABC"]
+    approved = case.service.decide(**request_for(stock, initial))
+    assert approved["item"]["state"] == "queued_preopen"
+    case.wave.ready = False
+    case.clock.now = test_paper_entry.OPEN
+    [outcome] = case.service.dispatch_due_openings(DAY)
+    assert outcome["reason"] == "wave_not_ready"
+    assert not case.sdk.writes
+    with readonly_store(case.service.database) as store:
+        assert store.execute("SELECT count(*) FROM attempts").fetchone() == (0,)
+        assert store.execute("SELECT count(*) FROM decisions").fetchone() == (0,)
+    case.wave.ready = True
+    [outcome] = case.service.dispatch_due_openings(DAY)
+    assert outcome["state"] == "filled"
+    assert [order["code"] for order in case.sdk.writes] == ["US.ABC"]
+
+
+@pytest.mark.parametrize("command", ["cycle", "submit"])
+def test_cli_rejects_unrelated_waiting_reply_without_skipping_approved_opening(
+    tmp_path, monkeypatch, capsys, command,
+):
+    from datetime import timedelta
+
+    from trend_v3.paper_cli import public_plan
+    from trend_v3.paper_store import readonly_store
+
+    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case.wave.classes.append("Short crypto")
+    case.service.inspect_report(DAY)
+    plan = case.service._current(DAY)[0]
+    by_code = {line["code"]: line["item"] for line in plan["lines"]}
+    case.clock.now += timedelta(seconds=1)
+    test_paper_entry.show_plan(tmp_path, public_plan(plan), case.clock.now)
+    case.clock.now += timedelta(seconds=1)
+    test_paper_entry.tab_record(
+        tmp_path, "user", f"模拟批准 {plan['id']} {by_code['US.ABC']}", case.clock.now,
+    )
+    assert case.cli("approve", plan["id"]) == 0
+    capsys.readouterr()
+    case.wave.classes.remove("Short crypto")
+    case.clock.now += timedelta(seconds=1)
+    test_paper_entry.tab_record(
+        tmp_path, "user",
+        f"模拟批准 {plan['id']} {by_code['CC.ETHUSDT']}", case.clock.now,
+    )
+    case.clock.now = test_paper_entry.OPEN
+    assert case.cli(command, plan["id"]) == 0
+    assert [order["code"] for order in case.sdk.writes] == ["US.ABC"]
+    with readonly_store(case.service.database) as store:
+        assert store.execute("SELECT item FROM approvals").fetchall() == [
+            (by_code["US.ABC"],),
+        ]
+        assert store.execute("SELECT count(*) FROM replies").fetchone() == (1,)
+        assert store.execute("SELECT item, state FROM attempts").fetchall() == [
+            (by_code["US.ABC"], "filled"),
+        ]
+
+
+@pytest.mark.parametrize("entrypoint", ["cli", "cli-revision", "inspection"])
+def test_initial_wave_lookup_does_not_publish_a_waiting_plan(
+    tmp_path, monkeypatch, capsys, entrypoint,
+):
+    from trend_v3 import paper_approval, paper_cli
+    from trend_v3.paper_store import readonly_store
+
+    case = cli_wave_case(tmp_path, monkeypatch, capsys, make_plan=False)
+    module = paper_approval if entrypoint == "inspection" else paper_cli
+    produce = module.produce
+
+    def lookup(*args, **kwargs):
+        result = produce(*args, **kwargs)
+        if entrypoint == "cli-revision":
+            new_hk_wave_edition(tmp_path, case.service, case.clock.now)
+        else:
+            case.wave.ready = False
+        return result
+
+    monkeypatch.setattr(module, "produce", lookup)
+    if entrypoint != "inspection":
+        with pytest.raises(SystemExit) as stopped:
+            case.cli("plan", "--handoff", "fixture-handoff")
+        assert stopped.value.code == 2
+        output = capsys.readouterr()
+        expected = (
+            "daily report revision changed during planning"
+            if entrypoint == "cli-revision" else "当前波次"
+        )
+        assert expected in output.err
+        assert output.out == ""
+    else:
+        pending = case.service.inspect_report(DAY)
+        assert pending["wave_ready"] is False
+        assert pending["plan_id"] is None and pending["items"] == []
+        assert pending["unavailable_reason"] == "等待行情核验"
+    with readonly_store(case.service.database) as store:
+        if store is not None:
+            assert store.execute("SELECT count(*) FROM plans").fetchone() == (0,)
 
 
 def new_hk_wave_edition(home, service, at):
