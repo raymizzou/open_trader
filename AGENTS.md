@@ -384,9 +384,11 @@ Main follows the locked
 [`post-close-cleanup`](.agents/skills/post-close-cleanup/SKILL.md) skill and
 [post-closure local cleanup](docs/operations/agent-verification.md#post-closure-local-cleanup):
 run a read-only preview of this ticket's local worktrees and temporary copies,
-ask Ray in chat whether to clean the eligible items, and remove them only after
-explicit chat confirmation and a live check that the GitHub issue is `CLOSED`.
-Never delete dirty work.
+ask Ray in chat whether to clean the eligible items when at least one exists,
+and remove them only after explicit chat confirmation, verified issue acceptance,
+and a live check that the GitHub issue is `CLOSED`. All other worktree cleanup
+still requires GitHub merge, user confirmation, and a clean worktree. Never
+delete dirty work.
 At handoff acceptance, the owning Main must immediately close eligible task-owned
 worker/reviewer panes and verify both session exit and pane absence. Save work,
 settle commands and complete assigned/exclusive duties or transfer them to a

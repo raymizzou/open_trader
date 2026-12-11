@@ -713,8 +713,9 @@ until the stopping condition above.
 Ending a session is separate from deleting a worktree or branch. Follow
 [post-closure local cleanup](#post-closure-local-cleanup) and the locked
 [`post-close-cleanup`](../../.agents/skills/post-close-cleanup/SKILL.md) skill at
-issue close time; deletion always requires a clean worktree and explicit user
-confirmation in chat under [AGENTS.md](../../AGENTS.md#delivery-boundaries).
+issue close time; outside close-time cleanup, worktree deletion still requires
+GitHub merge, explicit user confirmation in chat, and a clean worktree under
+[AGENTS.md](../../AGENTS.md#delivery-boundaries).
 Never delete dirty work. These rules do not authorize closing existing sessions
 as part of documentation work.
 
@@ -725,24 +726,31 @@ uses [`post-close-cleanup`](../../.agents/skills/post-close-cleanup/SKILL.md)
 in two interactive steps. Cleanup never runs automatically in the background:
 
 1. **Read-only preview and chat prompt**: Inspect only paths owned by the current
-   ticket. List eligible paths with their sizes and total reclaimable space, list
-   any ticket-owned paths retained under the safety rules below, and ask Ray in
-   chat whether to remove the eligible paths. Do not delete anything before
-   confirmation.
+   ticket. If no eligible paths exist, state that briefly and stop without asking.
+   When at least one eligible path exists, list eligible paths with their sizes
+   and total reclaimable space, list any ticket-owned paths retained under the
+   safety rules below, and ask Ray in chat whether to remove the eligible paths.
+   Do not delete anything before confirmation.
 2. **Confirmed cleanup and issue record**: After Ray explicitly confirms in chat,
-   re-query GitHub to verify the issue is still **CLOSED** (stop without deleting
-   if the issue is `OPEN` or was reopened). Remove only the confirmed eligible
-   paths, record the disk free-space change, and post or update one concise
-   per-host cleanup comment on the closed issue unless Ray asks to skip writeback.
+   re-query GitHub to verify the issue is still **CLOSED** and check the existing
+   issue acceptance record so premature closure (for example via a PR keyword
+   while criteria remain unresolved) never triggers deletion. Stop without
+   deleting if the issue is `OPEN`, was reopened, or still has unresolved
+   acceptance items. Remove only the confirmed eligible paths, record the disk
+   free-space change, and post or update one concise per-host cleanup comment on
+   the closed issue unless Ray asks to skip writeback.
 
 An eligible path is either:
 
 - A clean, unused, non-shared, unambiguous disposable Git worktree for this ticket
   with no dirty/untracked files, no protected or uniquely needed ignored files,
   and `HEAD` already merged into the remote target branch (such as `origin/main`).
-  If standard rebuildable gitignored caches (for example `.venv` or `__pycache__`)
-  block removal, unlink symlinks without touching external symlink targets before
-  running `git worktree remove <path>` without `--force`. Never delete a branch or ref.
+  Inspect gitignored files separately (for example `git status --ignored`),
+  because plain `git status --porcelain` omits ignored reports (such as
+  `reports/*.html`) and local databases. If only standard rebuildable gitignored
+  caches (for example `.venv` or `__pycache__`) block removal, unlink symlinks
+  without touching external symlink targets before running
+  `git worktree remove <path>` without `--force`. Never delete a branch or ref.
 - A task-owned temporary copy or build/test output directory for this ticket that
   contains no nested `.git`, is not in use or shared, and holds no sole required
   evidence (such as final `.html` reports, archives, databases, or handoffs).
