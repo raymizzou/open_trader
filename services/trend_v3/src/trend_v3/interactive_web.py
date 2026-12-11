@@ -37,6 +37,7 @@ from .paper_approval import (
     ApprovalService,
     ApprovalStaleError,
     ApprovalWindowError,
+    dispatch_mutated,
     is_allowed_client_ip,
     load_or_create_hmac_secret,
     read_release_pin,
@@ -708,7 +709,7 @@ class Supervisor:
         self.ws_worker = ws_worker
         self.stopping = Event()
         self.maintenance_wake = Event()
-        self.card_updates = SimpleQueue()
+        self.report_updates = SimpleQueue()
         self.maintenance_errors = set()
 
     def stop(self):
@@ -743,6 +744,7 @@ class Supervisor:
             if self.ws_worker is not None:
                 self.ws_worker.stop()
             worker.join()
+            self._flush_dispatch_updates()
 
     def _dispatch(self, now):
         wake = None
@@ -751,12 +753,12 @@ class Supervisor:
                 due = self.service.next_opening_wake(date, now=self.service.clock())
                 if due is not None and due <= self.service.clock():
                     outcomes = self.service.dispatch_due_openings(
-                        date, now=self.service.clock()
+                        date, now=self.service.clock(), refresh=False,
                     )
-                    due = self.service.next_opening_wake(date, now=self.service.clock())
-                    if outcomes and self.notifier is not None:
-                        self.card_updates.put(date)
+                    if dispatch_mutated(outcomes):
+                        self.report_updates.put(date)
                         self.maintenance_wake.set()
+                    due = self.service.next_opening_wake(date, now=self.service.clock())
             except (
                 BrokerUnavailable,
                 OSError,
@@ -798,12 +800,8 @@ class Supervisor:
     def _maintain(self):
         while not self.stopping.is_set():
             self.maintenance_wake.clear()
+            self._flush_dispatch_updates()
             changed_days = set()
-            while True:
-                try:
-                    changed_days.add(self.card_updates.get_nowait())
-                except Empty:
-                    break
             now = self.service.clock()
             active_days = report_days(self.service, now)
             today = now.astimezone(TAIPEI).date()
@@ -856,6 +854,23 @@ class Supervisor:
                     at.date() + timedelta(days=1), time(0), TAIPEI
                 )
             self.maintenance_wake.wait(min(10, (boundary - at).total_seconds()))
+
+    def _flush_dispatch_updates(self):
+        changed_days = set()
+        while True:
+            try:
+                changed_days.add(self.report_updates.get_nowait())
+            except Empty:
+                break
+        for date in sorted(changed_days):
+            now = self.service.clock()
+            try:
+                self.service.refresh_report(date, now=now)
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                self._log_once("报单后日报更新", date)
+            else:
+                self.maintenance_errors.discard(("报单后日报更新", date))
+            self._sync_card(date, now)
 
 
 def serve(service, *, startup_pin):

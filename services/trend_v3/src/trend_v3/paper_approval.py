@@ -41,8 +41,6 @@ from .paper_authority import (
 )
 from .paper_entry import (
     OPEN_WAKE_SLACK,
-    WAVE_REASON,
-    WAVE_WAITING,
     PaperEntry,
     encode,
     late_deadline,
@@ -71,7 +69,7 @@ from .paper_exit import (
 )
 from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable
-from .paper_public import PAPER_REASONS
+from .paper_public import PAPER_REASONS, WAVE_REASON, WAVE_WAITING
 from .paper_report import refresh_report
 from .paper_store import day_owner_lock, readonly_store
 
@@ -750,8 +748,8 @@ class ApprovalService:
             return self._inspect_report(report_date, now, None)
 
     def _inspect_report(
-        self, report_date, now, expected_reader, *, allow_expansion=True,
-        allow_planning=True,
+        self, report_date, now, expected_reader, *, planning_budget=2,
+        last_planning_state=None, missed_state=None,
     ):
         planning = False
         with self._locked(report_date):
@@ -771,17 +769,24 @@ class ApprovalService:
                     "unavailable_reason": "等待行情核验",
                     **readiness,
                 }
-            expand_wave = allow_expansion and matched and _wave_openings_unlocked(
+            expand_wave = matched and _wave_openings_unlocked(
                 plan, artifacts[0], readiness
             )
             today = now.astimezone(TAIPEI).date()
             next_day = day(report_date) + timedelta(days=1)
-            if today > next_day or not allow_planning:
-                if not matched:
-                    plan = None
-            elif readiness["wave_ready"] and (
-                scope["id"] is None or not matched or expand_wave
-                or (allow_expansion and self._retry_planning(plan))
+            info = artifacts[2]
+            planning_state = (
+                info["revision"], info["projection_sha256"], info["selection_sha256"],
+                readiness,
+            )
+            missed_open = today > next_day or planning_state == missed_state
+            if (
+                not missed_open and planning_budget
+                and planning_state != last_planning_state and readiness["wave_ready"]
+                and (
+                    scope["id"] is None or not matched or expand_wave
+                    or self._retry_planning(plan)
+                )
             ):
                 try:
                     if scope["id"] is None:
@@ -806,15 +811,16 @@ class ApprovalService:
                         != "report date must match the current scheduled report"
                     ):
                         raise
-                    if not matched:
-                        plan = None
-            if not planning and plan is None:
+                    missed_open = True
+            if not planning and not matched:
                 return {
                     "report_date": report_date,
                     "revision": artifacts[2]["revision"],
                     "plan_id": None,
                     "items": [],
-                    "unavailable_reason": "已错过本次开盘",
+                    "unavailable_reason": (
+                        "已错过本次开盘" if missed_open else "日报交易计划生成中"
+                    ),
                     **readiness,
                 }
             if not planning:
@@ -825,7 +831,7 @@ class ApprovalService:
         if planning:
             try:
                 self._plan_for_inspection(
-                    scope, artifacts, plan, matched, now, readiness, expected_reader,
+                    scope, artifacts, matched, now, readiness, expected_reader,
                     expand_wave=expand_wave,
                 )
             except ValueError as error:
@@ -836,11 +842,13 @@ class ApprovalService:
                     != "report date must match the current scheduled report"
                 ):
                     raise
+                missed_state = planning_state
             if self.live_clock:
                 now = max(now, self.live_clock())
             return self._inspect_report(
-                report_date, now, expected_reader, allow_expansion=False,
-                allow_planning=expand_wave,
+                report_date, now, expected_reader,
+                planning_budget=planning_budget - 1,
+                last_planning_state=planning_state, missed_state=missed_state,
             )
         if paths and readiness["wave_ready"]:
             inspection["display_synced"] = self._sync_plan_display(inspection, now)
@@ -849,14 +857,7 @@ class ApprovalService:
     @staticmethod
     def _restrict_wave_items(inspection, readiness):
         for item in inspection["items"]:
-            if item.get("state") in {
-                "denied",
-                "queued_preopen",
-                "active",
-                "filled",
-                "unknown",
-                "failed",
-            }:
+            if item.get("state") not in {"actionable", "night_planning_only"}:
                 continue
             if not readiness["wave_ready"] or (
                 not item.get("is_exit")
@@ -901,11 +902,15 @@ class ApprovalService:
             return True
 
     def _plan_for_inspection(
-        self, scope, artifacts, baseline, matched, now, readiness, expected_reader,
+        self, scope, artifacts, matched, now, readiness, expected_reader,
         *, expand_wave,
     ):
         report_date = scope["date"]
         binding = ("revision", "source", "projection_sha256", "selection_sha256")
+        info = artifacts[2]
+        digest = sha256(
+            (info["projection_sha256"] + info["selection_sha256"]).encode()
+        ).hexdigest()
 
         @contextmanager
         def guard(at, proposed):
@@ -943,8 +948,7 @@ class ApprovalService:
             service.expand_plan(
                 lambda at: self._planning_inputs(service, artifacts, at, readiness),
                 now=now,
-                edition=(baseline["revision"], baseline["report_hash"])
-                if expand_wave else None,
+                edition=(int(info["revision"][1:]), digest),
                 commit_guard=guard,
                 expansion_needed=expansion_needed if expand_wave else None,
                 expand_wave=expand_wave,
@@ -1496,6 +1500,7 @@ class ApprovalService:
                 if action == "approve" and now >= opens
                 else nullcontext(self._entry(scope, report_date, reply=reply))
             )
+            outcomes = []
             with entry_context as entry:
                 recorded = entry.record_reply(plan_id, reply, now=now)
                 if not recorded or not recorded["recorded"]:
@@ -1515,7 +1520,12 @@ class ApprovalService:
                         entry.reconcile(
                             plan_id, now=call_now, items={item_id}, pending_only=True
                         )
-            if action == "approve" and now < opens:
+            if action == "approve" and preopen and (
+                now < opens or any(
+                    row["state"] == "skipped" and row.get("reason") == WAVE_REASON
+                    for row in outcomes
+                )
+            ):
                 self.wake_event.set()
             result = self._decision_result(artifacts, plan, item_id, now)
         self.refresh_report(report_date, now=now)
@@ -1557,7 +1567,7 @@ class ApprovalService:
         entry = self._entry(scope, report_day)
         return min(entry.approved_openings(plan["id"], now=now), default=None)
 
-    def dispatch_due_openings(self, report_day, *, now=None):
+    def dispatch_due_openings(self, report_day, *, now=None, refresh=True):
         now = now if now is not None else self.clock()
         with self._locked(report_day):
             if self.live_clock:
@@ -1604,7 +1614,7 @@ class ApprovalService:
                         entry.reconcile(
                             plan["id"], now=now, items=pending, pending_only=True
                         )
-        if due:
+        if refresh and dispatch_mutated(outcomes):
             self.refresh_report(report_day, now=now)
         return outcomes
 
@@ -1665,6 +1675,14 @@ class ApprovalService:
         if changed:
             self.refresh_report(report_day, now=now)
         return changed
+
+
+def dispatch_mutated(outcomes):
+    return any(
+        row["state"] != "pending"
+        and (row["state"], row.get("reason")) != ("skipped", WAVE_REASON)
+        for row in outcomes
+    )
 
 
 def _threshold_direction(row):

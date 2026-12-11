@@ -571,7 +571,6 @@ class FeishuReportNotifier:
             self.config.external_base_url is None
             or inspection.get("plan_id") is None
             or inspection.get("unavailable_reason")
-            or inspection.get("display_synced") is False
         ):
             return None
         date, revision, plan = self._key(inspection)
@@ -585,10 +584,14 @@ class FeishuReportNotifier:
             return None
         key = (date, revision, plan, stage)
         fresh, pending_parts = self.store.stage(key)
-        if not fresh and not pending_parts:
-            self._sync_confirmed_parts(key, inspection, now)
-            return None
-        if inspection.get("wave_ready") is False:
+        if not fresh:
+            inspection = self._sync_confirmed_parts(key, inspection, now)
+            if inspection is None or not pending_parts:
+                return None
+        if (
+            inspection.get("wave_ready") is False
+            or inspection.get("display_synced") is False
+        ):
             return None
         items = inspection["items"]
         rows = [item for item in items if item["state"] == target_state]
@@ -672,7 +675,22 @@ class FeishuReportNotifier:
         with self.card_updates:
             confirmed = self.store.confirmed_parts(key)
             if not confirmed:
-                return
+                return inspection
+            if self.inspect_report is not None:
+                try:
+                    latest = self.inspect_report(key[0], now=now)
+                    if (
+                        latest.get("plan_id") is None
+                        or latest.get("unavailable_reason")
+                        or self._key(latest) != key[:3]
+                    ):
+                        return None
+                except Exception:
+                    LOGGER.warning(
+                        "Feishu maintenance inspection is unavailable (%s)", key[0],
+                    )
+                    return None
+                inspection = latest
             updates = []
             for row in confirmed:
                 keys = json.loads(row["item_keys_json"])
@@ -682,7 +700,7 @@ class FeishuReportNotifier:
                 if row["rendered_state"] != digest:
                     updates.append((row, keys, digest))
             if not updates and not self.store.sent_parts(key[0], before=key):
-                return
+                return inspection
             url = report_url(self.config, self.signer, key[0], now=now)
             settings = self._delivery_settings()
             token = self._tenant_token(settings)
@@ -701,6 +719,7 @@ class FeishuReportNotifier:
                     )
                     continue
                 self.store.record_state(key, index, message_id, digest)
+        return inspection
 
     def _sync_initial_part(
         self, key, index, count, keys, digest, message_id, url, now, *, settings, token

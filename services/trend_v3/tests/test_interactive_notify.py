@@ -885,3 +885,74 @@ def test_replacement_retires_prior_card_despite_unknown_final_part(
     assert len(http.messages) == 3
     assert restarted.notify_if_needed(replacement, now=NOW) is None
     assert len(http.patches) == 1
+
+
+@pytest.mark.parametrize("refresh", ["denied", "failed", "unavailable", "new-edition"])
+def test_maintenance_cannot_restore_buttons_after_synchronized_denial(
+    tmp_path, refresh,
+):
+    ready = inspection("actionable")
+    denied = inspection("denied")
+    current = ready
+    http = CardHTTP()
+
+    def inspect_latest(date, *, now):
+        if current is None:
+            raise RuntimeError("fixture inspection failed")
+        return current
+
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request, inspect_report=inspect_latest,
+    )
+    assert notifier.notify_if_needed(current, now=NOW) == "om_1"
+    stale_poll = current
+    current = denied
+    assert notifier.sync_latest_card(current, message_id="om_1", now=NOW)
+    assert len(http.patches) == 1 and not decision_buttons(http.patches[-1][1])
+
+    current = {
+        "denied": denied,
+        "failed": None,
+        "unavailable": ready | {"unavailable_reason": "fixture unavailable"},
+        "new-edition": ready | {"revision": "v03"},
+    }[refresh]
+    assert notifier.notify_if_needed(stale_poll, now=NOW) is None
+    assert len(http.messages) == 1 and len(http.patches) == 1
+    assert not decision_buttons(http.patches[-1][1])
+
+
+@pytest.mark.parametrize("suppression", ["wave_ready", "display_synced"])
+def test_suppressed_multipart_poll_still_patches_confirmed_part(tmp_path, suppression):
+    from trend_v3.interactive_notify import NotificationError
+
+    class LoseSecondReceipt(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if not url.endswith("/internal") and len(self.messages) == 2:
+                raise OSError("fixture lost second receipt")
+            return response
+
+    http = LoseSecondReceipt()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    ready = _four_part_inspection()
+    with pytest.raises(NotificationError):
+        notifier.notify_if_needed(ready, now=NOW)
+    assert len(decision_buttons(json.loads(http.messages[0]["content"]))) == 2
+    suppressed = ready | {
+        suppression: False,
+        "items": [
+            item | {"state": "blocked", "reason_text": "等待行情核验"}
+            for item in ready["items"]
+        ],
+    }
+    assert notifier.notify_if_needed(suppressed, now=NOW) is None
+    assert len(http.messages) == 2
+    [(target, card)] = http.patches
+    assert target == "om_1" and not decision_buttons(card)
+    with sqlite3.connect(notifier.store.path) as db:
+        assert db.execute(
+            "SELECT status, feishu_message_id FROM feishu_interactive_cards "
+            "ORDER BY part_index"
+        ).fetchall() == [
+            ("sent", "om_1"), ("unknown", None), ("pending", None), ("pending", None),
+        ]

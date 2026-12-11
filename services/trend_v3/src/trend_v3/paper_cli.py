@@ -45,8 +45,6 @@ from .paper_entry import (
     LATE_DISPATCH_SLACK,
     OPEN_DISPATCH_SLACK,
     OPEN_WAKE_SLACK,
-    WAVE_REASON,
-    WAVE_WAITING,
     PaperEntry,
     encode,
     late_deadline,
@@ -60,6 +58,7 @@ from .paper_exit import (
 )
 from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable, FutuPaperBroker
+from .paper_public import WAVE_REASON, WAVE_WAITING
 from .paper_report import prepare_report_evidence, refresh_report
 from .paper_store import day_owner_lock, handoff_plan
 
@@ -304,7 +303,7 @@ def plan_report(
             wave_readiness,
         )
 
-        def live_wave(at, plan):
+        def live_wave(at):
             if clock:
                 at = max(at, clock())
             latest = latest_report(
@@ -320,15 +319,22 @@ def plan_report(
             if not paths and readiness is None:
                 return None
             live = wave_readiness(service.session["date"], latest, at, paths)
-            if not paths or not live["wave_ready"] or any(
-                not wave_allows_line(live, latest[0], line) for line in plan["lines"]
-            ):
+            if not paths or not live["wave_ready"]:
                 raise ValueError(WAVE_WAITING)
             return live
 
+        def check_wave_lines(plan, live):
+            if live is not None and any(
+                not wave_allows_line(live, artifacts[0], line) for line in plan["lines"]
+            ):
+                raise ValueError(WAVE_WAITING)
+
         @contextmanager
         def guard(at, proposed):
-            yield live_wave(at, proposed) == readiness
+            live = live_wave(at)
+            if live == readiness:
+                check_wave_lines(proposed, live)
+            yield live == readiness
 
         def expansion_needed(current):
             return _wave_openings_unlocked(current, artifacts[0], readiness)
@@ -337,19 +343,37 @@ def plan_report(
         digest = sha256(
             (info["projection_sha256"] + info["selection_sha256"]).encode()
         ).hexdigest()
-        plan = service.expand_plan(
-            lookup, now=clock() if clock else now, was_delivered=was_delivered,
-            edition=(int(info["revision"][1:]), digest) if expand_wave else None,
-            commit_guard=guard,
-            expansion_needed=(
-                expansion_needed if expand_wave and readiness is not None else None
-            ),
-            expand_wave=expand_wave,
-        )
-        if plan is None:
-            raise ValueError("matching host planning notice is unavailable")
-        live_wave(now, plan)
-        return public_plan(plan)
+        edition = (int(info["revision"][1:]), digest)
+        for _ in range(2):
+            plan = service.expand_plan(
+                lookup, now=clock() if clock else now, was_delivered=was_delivered,
+                edition=edition, commit_guard=guard,
+                expansion_needed=(
+                    expansion_needed if expand_wave and readiness is not None else None
+                ),
+                expand_wave=expand_wave,
+            )
+            live = live_wave(now)
+            matches_edition = plan is not None and (
+                plan["revision"], plan["report_hash"]
+            ) == edition
+            if not matches_edition:
+                if live != readiness and readiness is not None:
+                    readiness = live
+                    continue
+                raise ValueError("matching host planning notice is unavailable")
+            check_wave_lines(plan, live)
+            if (
+                live != readiness and readiness is not None
+                and _wave_openings_unlocked(plan, artifacts[0], live)
+            ):
+                readiness = live
+                expand_wave = True
+                continue
+            return public_plan(plan)
+        if matches_edition:
+            return public_plan(plan)
+        raise ValueError(WAVE_WAITING)
     report, facts = lookup(now)
     return public_plan(
         service.plan(

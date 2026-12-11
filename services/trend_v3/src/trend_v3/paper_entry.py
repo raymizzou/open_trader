@@ -44,6 +44,7 @@ from .paper_exit import (
     verified_crypto_flat_at,
 )
 from .paper_futu import BrokerUnavailable, MissedOpening, OrderPreflightRejected
+from .paper_public import WAVE_REASON
 from .paper_risk import (
     Portfolio,
     PortfolioUnknown,
@@ -73,8 +74,6 @@ OPEN_DISPATCH_SLACK = timedelta(seconds=30)
 LATE_DISPATCH_SLACK = timedelta(seconds=30)
 CRYPTO_DISPATCH_SLACK = timedelta(seconds=120)
 RETRY_EXPIRY = timedelta(minutes=1)
-WAVE_REASON = "wave_not_ready"
-WAVE_WAITING = "当前波次大类或持仓信号采集未完成，待收齐后解锁审批"
 RETRYABLE = {"rejected", "cancelled"}
 
 
@@ -104,6 +103,12 @@ def encode(value):
 
 def fingerprint(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
+
+
+def _planning_edition(report, facts):
+    return facts.get("report_revision"), (
+        facts.get("daily_evidence_hash") or fingerprint([report, facts])
+    )
 
 
 def canonical_reply(reply):
@@ -331,6 +336,16 @@ class PaperEntry:
         expansion_needed=None, expand_wave=True,
     ):
         """Prepare outside the writer lock and commit against the checked ledger."""
+        target_edition = edition
+
+        def matching_saved_plan(store):
+            saved, inherited = self._planning_base(store)
+            if saved is not None and not inherited and (
+                saved["revision"], saved["report_hash"]
+            ) == target_edition:
+                return saved
+            return None
+
         if not self.database.exists():
             with transaction(self.database):
                 pass
@@ -342,10 +357,13 @@ class PaperEntry:
                 (version,) = observed.execute("PRAGMA data_version").fetchone()
                 now = max(now, self.clock()) if self.clock else now
                 previous, inherited = self._planning_base(observed)
-                if not inherited and previous is not None and edition is not None:
+                if (
+                    expand_wave and not inherited and previous is not None
+                    and edition is not None
+                ):
                     prior_version = (previous["revision"], previous["report_hash"])
                     if prior_version != edition:
-                        return previous
+                        return None
                     if self._wave_commitments(observed, previous, now) is None:
                         return previous
                 if (
@@ -355,6 +373,8 @@ class PaperEntry:
                     return previous
                 try:
                     report, facts = lookup(now)
+                    if expand_wave and edition is None:
+                        target_edition = _planning_edition(report, facts)
                     plan, commitments = self._prepare_plan(
                         observed, report, facts, now, was_delivered,
                         expand_wave=expand_wave,
@@ -371,7 +391,7 @@ class PaperEntry:
                 )
                 with guard as valid:
                     if not valid or not verified:
-                        return self._planning_base(observed)[0]
+                        return matching_saved_plan(observed)
                     with transaction(self.database) as store:
                         current, inherited = self._planning_base(store)
                         if self.clock:
@@ -399,7 +419,7 @@ class PaperEntry:
                         self._save_plan(store, plan, commitments, commit_now)
                 break
             else:
-                return self._planning_base(observed)[0]
+                return matching_saved_plan(observed)
         self._freeze_plan_positions(plan, commit_now)
         return plan
 
@@ -441,10 +461,7 @@ class PaperEntry:
             else:
                 skipped.append(candidate_gap(row, "missed_open"))
         previous, inherited = self._planning_base(store)
-        report_hash = facts.get("daily_evidence_hash") or fingerprint(
-            [report, facts]
-        )
-        revision = facts.get("report_revision")
+        revision, report_hash = _planning_edition(report, facts)
         expanding = (
             expand_wave and previous is not None and not inherited
             and previous["revision"] == revision
@@ -1466,6 +1483,8 @@ class PaperEntry:
                     return self.outcome(line, "skipped", reason=expired_reason)
                 return self.finalize(store, plan_id, line, expired_reason)
             if self.allow_wave is not None and not self.allow_wave(plan, (line,)):
+                if mode == "late":
+                    return self.finalize(store, plan_id, line, WAVE_REASON)
                 return self.outcome(line, "skipped", reason=WAVE_REASON)
             previous_fills = self.previous_fills(store, line) if attempt else 0
             execution_line = line
@@ -1852,7 +1871,7 @@ class PaperEntry:
                 # Reservation ended before the broker call. Preserve the reason
                 # as a decision without claiming that an order was attempted.
                 store.execute("DELETE FROM attempts WHERE token=?", (token,))
-                if retry or result[3] == WAVE_REASON:
+                if retry or (mode == "opening" and result[3] == WAVE_REASON):
                     return self.outcome(line, "skipped", reason=result[3])
                 return self.finalize(store, plan_id, line, result[3], state=result[0])
             state, order_id, filled, reason = result
