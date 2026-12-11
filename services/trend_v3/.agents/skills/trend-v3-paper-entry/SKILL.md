@@ -1,6 +1,6 @@
 ---
 name: trend-v3-paper-entry
-description: Plan and submit approved Trend V3 paper entries from the original scheduled tab using Futu SIMULATE or configured Binance Demo USDT perpetuals, manage verified held-stock long exits, and guide manual crypto fallback in Futu App.
+description: Plan and submit approved Trend V3 paper entries from the original scheduled tab using Futu SIMULATE or configured Binance Demo USDT perpetuals, use the private interactive report for signed simulation approvals, manage verified held-stock long exits, and guide manual crypto fallback in Futu App.
 ---
 
 # Trend V3 模拟盘开仓与持仓退出
@@ -14,6 +14,42 @@ T 日正式日报的原定时交互 tab 在每次修订交付核验后使用此�
 配置 Binance Demo USDT 本位永续路由后，符合条件的 `CC.*` 永续项目进入自动计划和确认卡。原 tab 在 7×24 计划窗口内收到明确确认后，即时复核，报单前核实或设置 1x 杠杆，再提交模拟市价单。确认的报单时限为回复后 120 秒，最迟至项目的 `closes_at`。临近其他市场开盘时，先处理其已批准的定时报单，再在有效时限内提交永续项目。成交回执按原委托对账，已核实持仓在日报「加密货币」分区展示。下文的 30 秒报单时限适用于其他受支持市场。未配置该路由，或加密现货候选被列入手工开仓时，由 Ray 按下文「加密模拟盘手工开仓」在 Futu App 操作并回原 tab 说明结果。
 
 做空首次观察信号为前温度「凉」、当前「寒」或「冻」，并带当期精确「凉转寒」标签；两种初始仓位均为 2%。新版开仓资格由已认证的正式日报裁定。规划和报单前均核验实际借券、合约、模拟账户及资金条件。
+
+## 私网互动日报
+
+按本机已核实的日报 HTML 和同版冻结证据打开互动页。T−1 晚间在原候选卡片和模拟盘持仓区查看预检。台北 T 日 00:00 后，仍在交易窗口且符合纪律的项目显示【同意】和【拒绝】。同意盘前项目后由守护进程在开盘时提交模拟委托。在有效盘中窗口同意则即时复核并提交。项目决定写入原模拟账本，卡片显示成交、挂单、待核或拒绝结果。飞书在晚间预检和午夜解锁各发一次待确认项目摘要及私网链接。链接和签名按私有授权资料处理。
+
+互动页使用本机已核实的报告，无需等待 iCloud 上传。原 tab 命令继续使用下文的主机交接流程。浏览器增强仅在内存中生成，报告归档仍由日报流程和既有持仓刷新维护。
+
+把下列示例保存到 `~/.config/trend-v3/interactive-report/settings.json`，文件权限为 `0600`。替换示例 URL 和登录名。路径字段可用绝对路径或 `~/`。按需启用身份头，仅在服务绑定环回地址且 Tailscale Serve 是可信入口时使用。使用 Tailscale Serve 的私网 HTTPS 地址，保持 Funnel 关闭。
+
+```json
+{
+  "environment": "SIMULATE",
+  "external_base_url": "https://report.example.invalid",
+  "trust_tailscale_serve_headers": true,
+  "allowed_tailscale_users": ["operator@example.invalid"],
+  "hmac_secret_path": "~/.config/trend-v3/interactive-report/hmac.key",
+  "data_root": "~/.local/share/trend-animals",
+  "paper_settings_path": "~/.config/trend-v3/paper-entry/settings.json",
+  "feishu_alert_config_path": "~/.config/trend-animals/wechat-alert.json",
+  "grant_ttl_seconds": 259200,
+  "action_ttl_seconds": 172800
+}
+```
+
+默认绑定本机 IPv4 环回地址的 `8765` 端口。`bind_host` 可设为环回或 Tailscale 地址，`bind_port` 可指定端口。`release_pin` 可指定完整发布 SHA，默认读主机的 `daily_release.py`。HMAC 密钥缺失时生成私有 `0600` 文件。券商配置必须明确为 `SIMULATE`。飞书提醒沿用私有 `feishu_app` 配置，配置包含 `receive_id_type`、`receive_id` 和私有 `0600` 的 `env_file`。环境文件可用 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET`，并支持已安装探针使用的 `OPEN_TRADER_FEISHU_*` 字段。
+
+从已授权的不可变发布路径选择主机的 Python 3.12 环境。运行以下命令前设置 `PYTHONPATH` 为同版服务的 `src`。
+
+```sh
+python3.12 -m trend_v3.interactive_web inspect YYYY-MM-DD
+python3.12 -m trend_v3.interactive_web url YYYY-MM-DD
+python3.12 -m trend_v3.interactive_web render-launchd-plist
+python3.12 -m trend_v3.interactive_web serve
+```
+
+`inspect` 读回当前项目及券商预检结果。`url` 输出限时私网访问链接。`render-launchd-plist` 输出候选配置，经单独批准后交给 launchd。守护进程由本技能的 `scripts/interactive_daemon.py` 启动，读取已安装的发布标识和服务目录。发布标识变更时结束现有处理并退出，由 launchd 从新快照重启。
 
 ## 盘前计划
 
