@@ -245,13 +245,31 @@ class InteractiveNotificationStore:
             )
             return True
 
-    def reserve(self, key, index, now):
+    @staticmethod
+    def _merged_ready_classes(db, match, params, ready_classes):
+        if not ready_classes:
+            return None
+        row = db.execute(
+            f"SELECT ready_classes_json FROM feishu_interactive_cards WHERE {match}",
+            params,
+        ).fetchone()
+        if row is None:
+            return None
+        previous = set(json.loads(row["ready_classes_json"] or "[]"))
+        return encode(sorted(previous | set(ready_classes)))
+
+    def reserve(self, key, index, now, *, ready_classes=()):
+        match = (
+            f"{STAGE_KEY} AND part_index=? "
+            "AND status='pending' AND superseded_by IS NULL"
+        )
+        params = (*key, index)
         with self.transaction() as db:
+            announced = self._merged_ready_classes(db, match, params, ready_classes)
             return db.execute(
-                "UPDATE feishu_interactive_cards SET status='unknown', created_at=? "
-                f"WHERE {STAGE_KEY} AND part_index=? "
-                "AND status='pending' AND superseded_by IS NULL",
-                (now.isoformat(), *key, index),
+                "UPDATE feishu_interactive_cards SET status='unknown', created_at=?, "
+                f"ready_classes_json=COALESCE(?, ready_classes_json) WHERE {match}",
+                (now.isoformat(), announced, *params),
             ).rowcount == 1
 
     def defer_unposted(self, key, index):
@@ -265,15 +283,15 @@ class InteractiveNotificationStore:
             )
 
     def confirm(self, key, index, message_id, now, rendered_state, *, ready_classes):
+        match = f"{STAGE_KEY} AND part_index=? AND status='unknown'"
+        params = (*key, index)
         with self.transaction() as db:
+            announced = self._merged_ready_classes(db, match, params, ready_classes)
             db.execute(
                 "UPDATE feishu_interactive_cards "
                 "SET status='sent', feishu_message_id=?, sent_at=?, rendered_state=?, "
-                "ready_classes_json=? "
-                f"WHERE {STAGE_KEY} "
-                "AND part_index=? AND status='unknown'",
-                (message_id, now.isoformat(), rendered_state,
-                 encode(sorted(ready_classes)), *key, index),
+                f"ready_classes_json=COALESCE(?, ready_classes_json) WHERE {match}",
+                (message_id, now.isoformat(), rendered_state, announced, *params),
             )
             if db.execute(
                 f"{SELECT_PARTS} AND status!='sent' LIMIT 1", key
@@ -296,14 +314,8 @@ class InteractiveNotificationStore:
         params = (*key, index, message_id)
         with self.transaction() as db:
             announced = None
-            if rendered_state is not None and ready_classes:
-                row = db.execute(
-                    f"SELECT ready_classes_json FROM feishu_interactive_cards "
-                    f"WHERE {match}", params,
-                ).fetchone()
-                if row is not None:
-                    previous = set(json.loads(row["ready_classes_json"] or "[]"))
-                    announced = encode(sorted(previous | set(ready_classes)))
+            if rendered_state is not None:
+                announced = self._merged_ready_classes(db, match, params, ready_classes)
             db.execute(
                 "UPDATE feishu_interactive_cards SET rendered_state=?, "
                 f"ready_classes_json=COALESCE(?, ready_classes_json) WHERE {match}",
@@ -786,13 +798,16 @@ class FeishuReportNotifier:
             rendered_state = _part_rendered_state(
                 part_inspection, keys, stage, index, count,
             )
+            part_ready_classes = _ready_classes(part_inspection)
             now = self._current_now(now)
             if not _posting_window_open(report_day, stage, now):
                 if already_reserved:
                     self.store.defer_unposted(key, index)
                 break
             if not already_reserved:
-                if not self.store.reserve(key, index, now):
+                if not self.store.reserve(
+                    key, index, now, ready_classes=part_ready_classes,
+                ):
                     continue
                 now = self._current_now(now)
                 if not _posting_window_open(report_day, stage, now):
@@ -803,7 +818,7 @@ class FeishuReportNotifier:
                 now = self._current_now(now)
                 self.store.confirm(
                     key, index, message_id, now, rendered_state,
-                    ready_classes=_ready_classes(part_inspection),
+                    ready_classes=part_ready_classes,
                 )
                 if first_sent is None:
                     self._supersede(key, part_url, settings=settings, token=token)
@@ -1118,7 +1133,19 @@ def _card_fits(card, max_card_bytes):
     return len(encode(envelope).encode()) <= MESSAGE_LIMIT
 
 
-def _actionable_headroom(inspection, *, max_card_bytes=CARD_LIMIT):
+def _card_headroom(inspection, *, window_stage, max_card_bytes=CARD_LIMIT):
+    canonical = ("A股", "港股", "美股", "加密货币", "大宗商品", "中国国债期货")
+    class_pool = list(dict.fromkeys([
+        *(inspection.get("ready_classes") or ()),
+        *(inspection.get("waiting_classes") or ()),
+        *(inspection.get("pending_drill_classes") or ()),
+        *(item["group_name"] for item in inspection["items"] if item.get("group_name")),
+        *(canonical if max_card_bytes >= CARD_LIMIT else ()),
+    ]))
+    sizing = inspection | {"ready_classes": class_pool, "waiting_classes": class_pool}
+    if window_stage == "planning_only":
+        return sizing
+
     # The card carries the entire signed token, including the encoded payload.
     # Use a dummy key to measure its width without creating usable buttons.
     signer = ActionSigner(bytes(32))
@@ -1146,25 +1173,13 @@ def _actionable_headroom(inspection, *, max_card_bytes=CARD_LIMIT):
             field = f"{action}_token"
             candidate[field] = max(item.get(field) or "", "f" * len(token), key=len)
         projected.append(candidate)
-    canonical = ("A股", "港股", "美股", "加密货币", "大宗商品", "中国国债期货")
-    class_pool = list(dict.fromkeys([
-        *(inspection.get("ready_classes") or ()),
-        *(inspection.get("waiting_classes") or ()),
-        *(inspection.get("pending_drill_classes") or ()),
-        *(item["group_name"] for item in inspection["items"] if item.get("group_name")),
-        *(canonical if max_card_bytes >= CARD_LIMIT else ()),
-    ]))
-    return inspection | {
-        "wave_ready": True, "items": projected,
-        "ready_classes": class_pool, "waiting_classes": class_pool,
-    }
+    return sizing | {"wave_ready": True, "items": projected}
 
 
 def _partition_cards(inspection, *, report_link, window_stage, max_card_bytes):
     items = inspection["items"]
-    sizing = (
-        None if window_stage == "planning_only"
-        else _actionable_headroom(inspection, max_card_bytes=max_card_bytes)
+    sizing = _card_headroom(
+        inspection, window_stage=window_stage, max_card_bytes=max_card_bytes,
     )
     sizing_link = report_link + "x" * 16
 
@@ -1174,8 +1189,6 @@ def _partition_cards(inspection, *, report_link, window_stage, max_card_bytes):
         )
         if not _card_fits(actual, max_card_bytes):
             return False
-        if sizing is None:
-            return True
         projected = _part_card(
             sizing, sizing["items"][start:end], sizing_link, window_stage, bound, bound,
         )

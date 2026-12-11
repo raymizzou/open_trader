@@ -1689,3 +1689,112 @@ def test_partition_leaves_room_for_waiting_class_header(tmp_path):
         "**待更新大类**：港股" in encode(card) and len(encode(card).encode()) <= 24_000
         for _, card in http.patches
     )
+
+
+@pytest.mark.parametrize("delivery", ["lost-receipt", "confirmed"])
+def test_multipart_reservation_preserves_refreshed_and_previously_seen_classes(
+    tmp_path, delivery,
+):
+    from trend_v3.interactive_notify import NotificationError
+
+    initial = _four_part_inspection() | {"ready_classes": ["美股"]}
+    refreshed = initial | {
+        "ready_classes": ["美股", "港股"] if delivery == "lost-receipt" else ["港股"],
+    }
+    current = initial
+    inspections_after_first = 0
+
+    class PartDelivery(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if (
+                "content" in body and len(self.messages) == 2
+                and delivery == "lost-receipt"
+            ):
+                raise OSError("fixture second POST was received but lost its response")
+            return response
+
+    http = PartDelivery()
+
+    def inspect_latest(date, *, now):
+        nonlocal current, inspections_after_first
+        if len(http.messages) == 1:
+            inspections_after_first += 1
+            # The first confirmation sees the original classes.
+            if inspections_after_first == 2:
+                current = refreshed
+        return current
+
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request, inspect_report=inspect_latest,
+    )
+    if delivery == "lost-receipt":
+        with pytest.raises(NotificationError):
+            notifier.notify_if_needed(initial, now=NOW)
+        assert len(http.messages) == 2
+    else:
+        assert notifier.notify_if_needed(initial, now=NOW) == "om_1"
+        assert len(http.messages) == 4
+
+    assert "港股" not in http.messages[0]["content"]
+    assert "港股" in http.messages[1]["content"]
+    if delivery == "lost-receipt":
+        current = initial | {
+            "revision": "v03", "plan_id": "no-signal-revision", "items": [],
+            "ready_classes": ["美股", "港股"],
+        }
+        assert notifier.notify_if_needed(current, now=NOW) is None
+        assert notifier.notify_if_needed(current, now=NOW) is None
+        assert len(http.messages) == 2
+    with sqlite3.connect(notifier.store.path) as db:
+        status, classes = db.execute(
+            "SELECT status, ready_classes_json FROM feishu_interactive_cards "
+            "WHERE revision=? AND part_index=?", ("v02", 1),
+        ).fetchone()
+    assert status == ("unknown" if delivery == "lost-receipt" else "sent")
+    assert set(json.loads(classes)) == {"美股", "港股"}
+
+
+def test_evening_partition_leaves_room_for_waiting_class_header(tmp_path):
+    from datetime import timedelta
+
+    from trend_v3.paper_entry import encode
+
+    now = datetime.fromisoformat(f"{DAY}T20:00:00+08:00") - timedelta(days=1)
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    ready = inspection("night_planning_only") | {
+        "ready_classes": [
+            "A股", "港股", "美股", "加密货币", "大宗商品", "中国国债期货",
+        ],
+    }
+    [template] = ready["items"]
+    ready["items"] = [
+        template | {
+            "item_id": f"fixture-{index}",
+            "code": f"US.TEST{index}",
+            "name": "N" * 5634,
+        }
+        for index in range(4)
+    ]
+    waiting = ready | {
+        "ready_classes": [name for name in ready["ready_classes"] if name != "港股"],
+        "waiting_classes": ["港股"],
+    }
+    assert notifier.notify_if_needed(ready, now=now) == "om_1"
+    initial_messages = len(http.messages)
+    assert all(
+        not decision_buttons(json.loads(message["content"]))
+        for message in http.messages
+    )
+    assert notifier.notify_if_needed(waiting, now=now) is None
+    assert len(http.patches) == initial_messages
+    assert len(http.messages) == initial_messages and initial_messages > 1
+    assert {target for target, _ in http.patches} == {
+        f"om_{index}" for index in range(1, initial_messages + 1)
+    }
+    assert all(
+        "**待更新大类**：港股" in encode(card) and len(encode(card).encode()) <= 24_000
+        and not decision_buttons(card)
+        for _, card in http.patches
+    )
