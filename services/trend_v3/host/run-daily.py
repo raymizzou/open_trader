@@ -204,8 +204,10 @@ def hourly_prompt(home, day, launch, at, *, opening=False):
         "generate.py held-exit-targets；独立于母榜阈值、类更新与 08:00；"
         "无持仓跳过，只补未解决标的，"
         "复用同版已核实原件；旧日期仍 pending，登录暂停则停手。"
-        "本轮已有可核实且适用报告日的事实时，立即按同版 Skill 的正常 "
-        "generate.py publish-report 正式入口发布完整日报。首次发布不等第二个页面版次；"
+        "先完成本时段返回的 candidates 下钻与 held-exit-targets 核查。"
+        "本轮已有可核实且适用报告日的事实时，按同版 Skill 的正常 "
+        "generate.py publish-report 正式入口发布完整日报，本时段只调用一次。"
+        "首次发布不等第二个页面版次；"
         "缺少成分或日历只在受影响项待核。后续仅实质事实或有效性变化出新版本，"
         "重复观察、采集时刻变化和重启沿用原版。保留未被推翻事实的原件和观察时间。"
         "本版截至采用本轮真实截至，不以页面更新时间替代。"
@@ -218,7 +220,9 @@ def hourly_prompt(home, day, launch, at, *, opening=False):
         "可在同一原 tab 用同版 plan 生成并展示 T 日待确认计划；"
         "T−1 日 16:00–23:59 只允许规划，不运行 scheduled-danger 或执行命令。"
         "从 T 日 00:00 起按同版 Skill 等独立执行交接。"
-        "开仓须 T 日原 tab 新确认与有效市场窗口，旧回复不可跨日授权。"
+        "开仓、平仓与止盈均须用户明确确认并遵守有效市场窗口。"
+        "原 tab 路径须 T 日原 tab 新确认，也可在 T 日互动日报或飞书卡片确认。"
+        "旧回复不可跨日授权。"
     )
 
 

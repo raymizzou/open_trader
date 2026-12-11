@@ -13,7 +13,7 @@ import stat
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 from sqlite3 import Row
@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import paper_cli
+from .market_calendars import builtin_applicability
 from .paper_authority import (
     HEX_SHA,
     REVISION,
@@ -51,9 +52,10 @@ from .paper_evidence import (
     decimal,
     format_quantity,
     instant,
+    parent_temperature_direction_ok,
     quantity_decimal,
 )
-from .paper_exit import EXIT_ACTIONS, matches_frozen_exit, retained_exits
+from .paper_exit import EXIT_ACTIONS, exit_reasons, matches_frozen_exit, retained_exits
 from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable
 from .paper_public import PAPER_REASONS
@@ -66,6 +68,16 @@ TAILSCALE_NETWORKS = (
     ipaddress.ip_network("100.64.0.0/10"),
     ipaddress.ip_network("fd7a:115c:a1e0::/48"),
 )
+DECISION_FIELDS = {
+    "report_date",
+    "revision",
+    "plan_id",
+    "item_id",
+    "action",
+    "signature",
+    "issued_at",
+    "expires_at",
+}
 UNAVAILABLE_REASONS = {
     "account_or_size_unverified",
     "broker_disconnected",
@@ -144,6 +156,7 @@ class ApprovalConfig:
     allowed_tailscale_users: tuple[str, ...] = ()
     grant_ttl_seconds: int = 259200
     action_ttl_seconds: int = 172800
+    allowed_feishu_open_ids: tuple[str, ...] = ()
 
     def __post_init__(self):
         if self.environment != "SIMULATE":
@@ -187,6 +200,15 @@ class ApprovalConfig:
         object.__setattr__(
             self, "allowed_tailscale_users", tuple(login.lower() for login in users)
         )
+        operators = self.allowed_feishu_open_ids
+        if not isinstance(operators, (tuple, list)) or any(
+            not isinstance(operator, str)
+            or not operator
+            or any(char.isspace() for char in operator)
+            for operator in operators
+        ):
+            raise ValueError("invalid Feishu operator allowlist")
+        object.__setattr__(self, "allowed_feishu_open_ids", tuple(operators))
         for seconds in (self.grant_ttl_seconds, self.action_ttl_seconds):
             if type(seconds) is not int or seconds <= 0:
                 raise ValueError("invalid interactive credential lifetime")
@@ -672,27 +694,156 @@ class ApprovalService:
             }
         return service.plan(report, facts, now=now)
 
+    def evaluate_wave_readiness(self, report_date, artifacts, plan, now):
+        launch = None
+        if launch is None:
+            try:
+                launch = scheduled_launch(
+                    self.config.home, self.config.data_root, report_date
+                ).get("launch")
+            except FileNotFoundError:
+                pass
+        paths = self._wave_pool_paths(report_date, launch)
+        return self._wave_readiness(report_date, artifacts, plan, now, paths)
+
+    def _wave_pool_paths(self, report_date, launch):
+        pattern = (
+            f"visual-evidence-pool-{launch}.json"
+            if launch
+            else "visual-evidence-pool-*.json"
+        )
+        return sorted((self.evidence / report_date).glob(pattern))
+
+    def _wave_readiness(self, report_date, artifacts, plan, now, paths):
+        projection, selection, verification = artifacts
+        directory = self.evidence / report_date
+        result = {
+            "wave_ready": True,
+            "ready_classes": [],
+            "waiting_classes": [],
+            "pending_drill_classes": [],
+        }
+        if not paths:
+            return result
+        pools = [read_json(path) for path in paths]
+        cutoff = instant(verification.get("cutoff"))
+        parent = (projection.get("collection") or {}).get("parent_board") or {}
+        rows = parent.get("groups", ())
+        targets = builtin_applicability(report_date)["targets"]
+        groups = {
+            (direction, group["name"]): group
+            for direction in ("long", "short")
+            for group in projection.get(direction, ())
+        }
+        for row in rows:
+            market, name = row.get("market"), row["name"]
+            if market not in targets:
+                continue
+            if (
+                not targets[market]
+                or row.get("row_date") != targets[market]
+                or (row.get("indicator") == "flashing_yellow")
+            ):
+                result["waiting_classes"].append(name)
+                continue
+            direction = _threshold_direction(row)
+            if direction and not _drill_complete(
+                row, direction, groups.get((direction, name), {}), pools, cutoff
+            ):
+                result["pending_drill_classes"].append(name)
+            else:
+                result["ready_classes"].append(name)
+        midnight = datetime.combine(day(report_date), time(0), TAIPEI)
+        due_exit = False
+        if now >= midnight:
+            exits = plan.get("held_exits", ()) if plan is not None else ()
+            due_exit = any(row["state"] == "due" for row in exits)
+            if not due_exit:
+                try:
+                    due_exit = any(
+                        row["state"] == "due"
+                        for row in retained_exits(
+                            projection,
+                            selection,
+                            verification,
+                            directory / verification["revision"],
+                        )
+                    )
+                except (
+                    AttributeError,
+                    IndexError,
+                    KeyError,
+                    OSError,
+                    TypeError,
+                    ValueError,
+                ):
+                    due_exit = False
+        _, page_indicator = max(
+            (
+                (observed_at, board.get("page_indicator"))
+                for pool in pools
+                for board in pool.get("board_observations", ())
+                if cutoff is not None
+                and (observed_at := instant(board.get("observed_at"))) is not None
+                and observed_at <= cutoff
+            ),
+            key=lambda observation: observation[0],
+            default=(None, None),
+        )
+        board_version = instant(projection.get("board_version"))
+        window_start = midnight - timedelta(hours=8)
+        board_waiting = (
+            page_indicator == "flashing_yellow"
+            or (board_version is not None and board_version < window_start)
+            or any(row.get("indicator") == "flashing_yellow" for row in rows)
+        )
+        drill_waiting = result["pending_drill_classes"] and (
+            cutoff is None or now - cutoff < timedelta(minutes=45)
+        )
+        result["wave_ready"] = bool(
+            (due_exit or not board_waiting)
+            and not drill_waiting
+            and (result["ready_classes"] or due_exit)
+        )
+        return result
+
     def inspect_report(self, report_date, *, now=None, expected_reader=None):
         now = now if now is not None else self.clock()
         with self._locked(report_date):
             artifacts = self.latest_report(report_date, expected_reader=expected_reader)
             current = self._current(report_date)
             plan = current[0] if current else None
+            previous_plan_id = plan["id"] if plan else None
             scope = self._scope(report_date, plan)
             matched = plan is not None and self.check_plan(plan, report_date)
+            paths = self._wave_pool_paths(report_date, scope["launch"])
+            readiness = self._wave_readiness(
+                report_date, artifacts, plan if matched else None, now, paths
+            )
+            if not readiness["wave_ready"] and not matched:
+                return {
+                    "report_date": report_date,
+                    "revision": artifacts[2]["revision"],
+                    "plan_id": None,
+                    "items": [],
+                    "unavailable_reason": "等待行情核验",
+                    **readiness,
+                }
             today = now.astimezone(TAIPEI).date()
             next_day = day(report_date) + timedelta(days=1)
             if today > next_day:
                 if not matched:
                     plan = None
-            elif scope["id"] is None or not matched or self._retry_planning(plan):
+            elif readiness["wave_ready"] and (
+                scope["id"] is None or not matched or self._retry_planning(plan)
+            ):
                 try:
                     if scope["id"] is None:
-                        return self._unbound_preview(
-                            scope,
-                            artifacts,
-                            plan if matched else None,
-                            now,
+                        return (
+                            self._unbound_preview(
+                                scope, artifacts, plan if matched else None, now
+                            )
+                            | readiness
                         )
                     plan = self._plan_for_inspection(
                         scope, artifacts, plan, matched, now
@@ -713,10 +864,14 @@ class ApprovalService:
                     "plan_id": None,
                     "items": [],
                     "unavailable_reason": "已错过本次开盘",
+                    **readiness,
                 }
             if plan["report_version"] != artifacts[2]["revision"]:
                 raise ApprovalStaleError("日报或模拟盘计划已更新")
-            return self._inspection(artifacts, plan, now)
+            inspection = self._inspection(artifacts, plan, now) | readiness
+        if paths and readiness["wave_ready"] and previous_plan_id != plan["id"]:
+            self.refresh_report(report_date, now=now)
+        return inspection
 
     def _plan_for_inspection(self, scope, artifacts, plan, matched, now):
         report_date = scope["date"]
@@ -745,6 +900,42 @@ class ApprovalService:
         now=None,
     ):
         now = now if now is not None else self.clock()
+        signed = self.validate_decision(
+            report_date=report_date,
+            revision=revision,
+            plan_id=plan_id,
+            item_id=item_id,
+            action=action,
+            signature=signature,
+            issued_at=issued_at,
+            expires_at=expires_at,
+            now=now,
+        )
+        return self._decide_current(
+            report_date,
+            revision,
+            plan_id,
+            item_id,
+            action,
+            delivered=instant(signed["issued_at"]),
+            expiry=instant(signed["expires_at"]),
+            now=now,
+        )
+
+    def validate_decision(
+        self,
+        *,
+        report_date,
+        revision,
+        plan_id,
+        item_id,
+        action,
+        signature,
+        issued_at,
+        expires_at,
+        now,
+    ):
+        """Check the signed decision and execution date without reading the ledger."""
         signed = self.signer.verify_decision(
             signature,
             report_date=report_date,
@@ -764,16 +955,7 @@ class ApprovalService:
             raise ApprovalAuthError("互动审批授权无效或已过期")
         if now.astimezone(TAIPEI).date() < day(report_date):
             raise ApprovalWindowError("T−1 晚间仅预检，审批于台北时间 00:00 解锁")
-        return self._decide_current(
-            report_date,
-            revision,
-            plan_id,
-            item_id,
-            action,
-            delivered=instant(signed["issued_at"]),
-            expiry=instant(signed["expires_at"]),
-            now=now,
-        )
+        return signed
 
     def _retry_planning(self, plan):
         if plan["lines"] or not any(
@@ -919,6 +1101,24 @@ class ApprovalService:
             if row["state"] == "clear":
                 continue
             code = row["code"]
+            line = (
+                exits.pop((row.get("position"), code), None)
+                if row["state"] == "due"
+                else None
+            )
+            details = line or {}
+            reasons = row.get("reasons") or details.get("reasons") or row.get("labels")
+            if not reasons and isinstance(row.get("proof", {}).get("labels"), list):
+                reasons = exit_reasons(row)
+            reasons = (
+                reasons
+                or row.get("signals")
+                or details.get("signal")
+                or {
+                    "trim-third": "1/3 止盈",
+                    "full-close": "退出信号",
+                }.get(details.get("exit_kind"))
+            )
             item = {
                 "code": code,
                 "name": code,
@@ -926,12 +1126,18 @@ class ApprovalService:
                 "plan_id": plan["id"],
                 "observation_paths": [],
                 "position_quantity": row.get("position_quantity", row.get("quantity")),
+                "group_name": (
+                    details.get("group")
+                    or row.get("group")
+                    or (row.get("origin") or {}).get("group")
+                    or "在仓持仓"
+                ),
+                "exit_trigger": (
+                    "、".join(reasons)
+                    if isinstance(reasons, (list, tuple))
+                    else reasons
+                ),
             }
-            line = (
-                exits.pop((row.get("position"), code), None)
-                if row["state"] == "due"
-                else None
-            )
             if line is not None:
                 status = self._line_item(entry, store, plan, line, approvals, now)
                 status["position_quantity"] = (
@@ -1304,16 +1510,18 @@ class ApprovalService:
                 pending[row["plan"]][row["item"]] = (
                     row["state"],
                     row["filled"],
+                    row["filled_notional"],
                     row["reason"],
                     row["reconciled"],
                 )
             return pending
 
     def reconcile_active_orders(self, report_day, *, now=None):
+        """Refresh and report whether a tracked receipt changed."""
         now = now if now is not None else self.clock()
         before = self._pending_receipts(report_day)
         if not before:
-            return []
+            return False
         with readonly_store(self.database) as store:
             plans = [
                 json.loads(row[0])
@@ -1322,7 +1530,6 @@ class ApprovalService:
                     (report_day,),
                 )
             ]
-        outcomes = []
         for plan in plans:
             if plan["id"] not in before:
                 continue
@@ -1335,14 +1542,128 @@ class ApprovalService:
                 "author": "Ray",
             }
             with self._live(scope, report_day) as entry:
-                outcomes.extend(
-                    entry.reconcile(
-                        plan["id"],
-                        now=now,
-                        items=set(before[plan["id"]]),
-                        pending_only=True,
-                    )
+                entry.reconcile(
+                    plan["id"],
+                    now=now,
+                    items=set(before[plan["id"]]),
+                    pending_only=True,
                 )
-        if self._pending_receipts(report_day) != before:
+        changed = self._pending_receipts(report_day) != before
+        if changed:
             self.refresh_report(report_day, now=now)
-        return outcomes
+        return changed
+
+
+def _threshold_direction(row):
+    strength = decimal(row.get("strength"))
+    if strength is None:
+        return None
+    for direction, reaches_threshold in (
+        ("long", strength >= 80),
+        ("short", strength <= 20),
+    ):
+        if reaches_threshold and parent_temperature_direction_ok(
+            row.get("temperature"), direction, row
+        ):
+            return direction
+    return None
+
+
+def _cutoff_readings(records, parent, cutoff):
+    return sorted(
+        (
+            record
+            for record in records
+            if record.get("group") == parent["name"]
+            and record.get("row_date", parent["row_date"]) == parent["row_date"]
+            and (
+                "version_key" not in parent
+                or record.get("version") == parent["version_key"]
+            )
+            and (at := instant(record.get("observed_at"))) is not None
+            and cutoff is not None
+            and at <= cutoff
+        ),
+        key=lambda record: instant(record["observed_at"]),
+    )
+
+
+def _drill_identity(row):
+    return [row.get(key) for key in ("market", "instrument_type", "instrument_id")]
+
+
+def _required_children(manifest, direction, kind):
+    required = {}
+    for row in manifest.get("members", ()):
+        if row.get("removed"):
+            continue
+        instrument = row.get("instrument_type")
+        identity = _drill_identity(row)
+        if kind == "series":
+            if (
+                instrument == "option_series" or row.get("requires_series_drilldown")
+            ) and {"温转热", "凉转寒"}.intersection(row.get("signals") or ()):
+                required[row.get("name", row.get("instrument_id"))] = identity
+            continue
+        target = direction
+        if row.get("inverse_proxy"):
+            target = (
+                "long" if direction == "short" and instrument == "etf_group" else None
+            )
+        if target and _threshold_direction(row) == target:
+            required[row["name"]] = identity
+    return required
+
+
+def _children_complete(pool, scan, parent, cutoff, direction):
+    kind = "subpool" if scan.get("subpool_directory") else "series"
+    required = _required_children(scan, direction, kind)
+    if not required:
+        return True
+    manifest_at = scan.get("manifest_observed_at", scan["observed_at"])
+    manifest_page = scan.get("manifest_page_timestamp", scan.get("page_timestamp"))
+    covered = {}
+    for leaf in _cutoff_readings(pool.get(f"{kind}_observations", ()), parent, cutoff):
+        name = leaf.get(kind)
+        if (
+            name in required
+            and leaf.get("version") == scan.get("version")
+            and leaf.get("manifest_observed_at") == manifest_at
+            and leaf.get("manifest_page_timestamp") == manifest_page
+            and leaf.get("member_targets") == scan.get("member_targets")
+            and (
+                not all(required[name])
+                or leaf.get(f"{kind}_identity") == required[name]
+            )
+        ):
+            covered[name] = leaf.get("complete") is True
+    return all(covered.get(name) for name in required)
+
+
+def _drill_complete(parent, direction, group, pools, cutoff):
+    if group.get("direct_partial_note"):
+        return False
+    scans = [
+        (scan, pool)
+        for pool in pools
+        for scan in _cutoff_readings(
+            pool.get("member_observations", ()), parent, cutoff
+        )
+    ]
+    if scans:
+        scan, pool = max(scans, key=lambda pair: instant(pair[0]["observed_at"]))
+        return scan.get("complete") is True and _children_complete(
+            pool, scan, parent, cutoff, direction
+        )
+    note = group.get("coverage_note") or ""
+    return bool(
+        (group.get("coverage") or {}).get("state") == "complete"
+        or group.get("direct")
+        or (
+            not any(marker in note for marker in ("待核", "待完成"))
+            and any(
+                marker in note for marker in ("无方向标签命中", "信号零命中", "未见")
+            )
+        )
+        or group.get("searchable")
+    )

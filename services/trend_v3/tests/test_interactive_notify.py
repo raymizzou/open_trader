@@ -1,10 +1,11 @@
-"""Feishu text notifications against a private ledger and fake HTTP."""
+"""Feishu interactive notifications against a private ledger and fake HTTP."""
 
 import json
 import sqlite3
 from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from test_paper_crypto_plan import NOW
 from test_paper_entry import DAY, private_input
 
@@ -24,7 +25,7 @@ class FeishuHTTP:
         return {"code": 0, "data": {"message_id": f"om_{len(self.messages)}"}}
 
 
-def make_notifier(home, http):
+def make_notifier(home, http, **transport):
     from trend_v3.interactive_notify import FeishuReportNotifier
     from trend_v3.paper_approval import ActionSigner, ApprovalConfig
 
@@ -49,7 +50,9 @@ def make_notifier(home, http):
         },
     )
     signer = ActionSigner(b"fixture-notification-key" * 2)
-    return FeishuReportNotifier(config, signer, post_json=http.post)
+    return FeishuReportNotifier(
+        config, signer, **(transport or {"post_json": http.post})
+    )
 
 
 def inspection(state):
@@ -60,6 +63,14 @@ def inspection(state):
         "items": [
             {
                 "code": "CC.BTCUSDT",
+                "group_name": "加密币",
+                "name": "Bitcoin",
+                "plan_id": "fixture-plan",
+                "item_id": "fixture-item",
+                "approve_token": "fixture-approve",
+                "deny_token": "fixture-deny",
+                "issued_at": NOW.isoformat(),
+                "expires_at": NOW.replace(day=25).isoformat(),
                 "direction_label": "做多 1x",
                 "quantity": "0.0022",
                 "route_label": "Binance Demo USDS-M 1x",
@@ -78,11 +89,34 @@ def test_notifier_sends_feishu_app_link_on_first_pending_plan_and_dedupes_same_s
     assert notifier.notify_if_needed(state, now=NOW) == "om_1"
     assert make_notifier(tmp_path, http).notify_if_needed(state, now=NOW) is None
     [message] = http.messages
-    assert (message["receive_id"], message["msg_type"]) == ("fixture-chat", "text")
-    lines = json.loads(message["content"])["text"].splitlines()
-    assert lines[0] == f"{DAY} v02 · 待确认模拟盘计划"
-    assert lines[1] == "CC.BTCUSDT · 做多 1x · Binance Demo USDS-M 1x · 0.0022"
-    link = urlsplit(lines[-1])
+    assert (message["receive_id"], message["msg_type"]) == (
+        "fixture-chat",
+        "interactive",
+    )
+    card = json.loads(message["content"])
+    assert card["config"]["update_multi"] is True
+    assert card["header"]["title"]["content"] == f"{DAY} v02 · 待确认模拟盘交易计划"
+    text = "\n".join(
+        row["content"] for row in card["elements"] if row["tag"] == "markdown"
+    )
+    assert "开仓计划" in text and "CC.BTCUSDT" in text and "0.0022" in text
+    assert "Binance Demo USDS-M 1x" in text
+    approve, deny = decision_buttons(card)
+    assert approve["value"] == {
+        "report_date": DAY,
+        "revision": "v02",
+        "plan_id": "fixture-plan",
+        "item_id": "fixture-item",
+        "action": "approve",
+        "signature": "fixture-approve",
+        "issued_at": NOW.isoformat(),
+        "expires_at": NOW.replace(day=25).isoformat(),
+    }
+    assert deny["value"] == approve["value"] | {
+        "action": "deny",
+        "signature": "fixture-deny",
+    }
+    link = urlsplit(card["elements"][-1]["actions"][0]["url"])
     assert (link.netloc, link.path) == ("report.example.invalid", f"/reports/{DAY}")
     token = parse_qs(link.query)["grant"][0]
     assert notifier.signer.verify_grant(token, now=NOW, report_date=DAY)
@@ -109,9 +143,13 @@ def test_notifier_sends_once_again_when_t_day_midnight_unlocks_execution_stage(
     )
     assert notifier.notify_if_needed(inspection("actionable"), now=midnight) == "om_2"
     assert notifier.notify_if_needed(inspection("actionable"), now=NOW) is None
-    first, second = [json.loads(row["content"])["text"] for row in http.messages]
-    assert "T−1 晚间预检提醒（待 00:00 解锁）" in first
-    assert "待确认模拟盘计划" in second
+    first, second = [json.loads(row["content"]) for row in http.messages]
+    assert (
+        "T−1 晚间交易计划预检（待 00:00 解锁）" in first["header"]["title"]["content"]
+    )
+    assert not decision_buttons(first)
+    assert "待确认模拟盘交易计划" in second["header"]["title"]["content"]
+    assert len(decision_buttons(second)) == 2
     with sqlite3.connect(notifier.store.path) as db:
         assert db.execute(
             "SELECT window_stage FROM feishu_notifications ORDER BY created_at",
@@ -259,3 +297,174 @@ def test_feishu_concurrent_token_prefetch_reserves_only_one_message(tmp_path):
         ]
         assert {attempt.result(timeout=5) for attempt in attempts} == {"om_1", None}
     assert len(http.messages) == 1
+
+
+def decision_buttons(card):
+    return [
+        button
+        for element in card["elements"]
+        if element["tag"] == "action"
+        for button in element["actions"]
+        if "value" in button
+    ]
+
+
+class CardHTTP(FeishuHTTP):
+    def __init__(self):
+        super().__init__()
+        self.patches = []
+
+    def request(self, url, body, headers, timeout, *, method="POST"):
+        if method == "POST":
+            return self.post(url, body, headers, timeout)
+        assert method == "PATCH" and timeout == 10
+        assert headers == {"Authorization": "Bearer fixture-token"}
+        assert "/im/v1/messages/" in url
+        self.patches.append((url.rsplit("/", 1)[-1], json.loads(body["content"])))
+        return {"code": 0}
+
+
+def test_ready_empty_wave_sends_once_and_new_card_retires_prior_buttons(tmp_path):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    first = inspection("actionable") | {"ready_classes": ["A股"], "wave_ready": False}
+    assert notifier.notify_if_needed(first, now=NOW) is None
+    assert not notifier.store.path.exists()
+    assert notifier.notify_if_needed(first | {"wave_ready": True}, now=NOW) == "om_1"
+
+    revision = first | {
+        "revision": "v03",
+        "plan_id": None,
+        "items": [],
+        "wave_ready": True,
+        "ready_classes": ["A股", "中国国债期货"],
+        "waiting_classes": ["美股"],
+    }
+    assert notifier.notify_if_needed(revision, now=NOW) == "om_2"
+    assert notifier.notify_if_needed(revision | {"revision": "v04"}, now=NOW) is None
+    newest = json.loads(http.messages[-1]["content"])
+    text = "\n".join(
+        row["content"] for row in newest["elements"] if row["tag"] == "markdown"
+    )
+    assert "中国国债期货" in text and "美股" in text and "均无触发" in text
+    [(message_id, prior)] = http.patches
+    assert message_id == "om_1"
+    assert prior["header"]["template"] == "grey"
+    assert prior["header"]["title"]["content"] == (
+        f"Trend V3 交易计划已更新（本卡已被 v03 替代） · {DAY} v02"
+    )
+    assert not decision_buttons(prior)
+
+
+def test_card_sync_shows_exit_trigger_and_committed_receipt(tmp_path):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    opening = inspection("actionable")
+    assert not notifier.sync_latest_card(opening, now=NOW)
+    assert not notifier.store.path.exists()
+    closing = opening["items"][0] | {
+        "is_exit": True,
+        "code": "CC.ETHUSDT",
+        "name": "Ether",
+        "direction_label": "1/3 止盈（平多）",
+        "exit_trigger": "开香槟",
+        "item_id": "fixture-exit",
+        "position_quantity": "0.0066",
+    }
+    original = opening | {"items": [*opening["items"], closing]}
+    assert notifier.notify_if_needed(original, now=NOW) == "om_1"
+    card = json.loads(http.messages[-1]["content"])
+    assert [button["value"]["item_id"] for button in decision_buttons(card)] == [
+        "fixture-item",
+        "fixture-item",
+        "fixture-exit",
+        "fixture-exit",
+    ]
+    updated = original | {
+        "items": [
+            opening["items"][0],
+            closing
+            | {
+                "state": "filled",
+                "state_text": "全部成交",
+                "order_id": "fixture-order",
+                "filled": "0.0022",
+                "avg_fill_price": "2800",
+            },
+        ]
+    }
+    assert notifier.sync_latest_card(updated, now=NOW)
+    [(message_id, card)] = http.patches
+    assert message_id == "om_1"
+    text = "\n".join(
+        row["content"] for row in card["elements"] if row["tag"] == "markdown"
+    )
+    for value in (
+        "平仓 / 止盈计划",
+        "在仓 0.0066",
+        "触发：开香槟",
+        "全部成交",
+        "fixture-order",
+        "成交均价 2800",
+    ):
+        assert value in text
+    assert {button["value"]["item_id"] for button in decision_buttons(card)} == {
+        "fixture-item"
+    }
+
+
+@pytest.mark.parametrize(
+    ("state", "receipt"),
+    [
+        ("filled", "全部成交"),
+        ("queued_preopen", "已入盘前队列"),
+        ("active", "已提交"),
+        ("denied", "已拒绝"),
+        ("blocked", "暂不可下单"),
+    ],
+)
+def test_card_sync_keeps_existing_item_without_empty_wave_note(
+    tmp_path, state, receipt
+):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    original = inspection("actionable")
+    assert notifier.notify_if_needed(original, now=NOW) == "om_1"
+    [item] = original["items"]
+    updated = original | {"items": [item | {"state": state, "state_text": receipt}]}
+    assert notifier.sync_latest_card(updated, now=NOW)
+
+    [(message_id, card)] = http.patches
+    assert message_id == "om_1" and not decision_buttons(card)
+    body = json.dumps(card["elements"], ensure_ascii=False)
+    assert receipt in body and "无触发开仓或平仓/止盈信号" not in body
+
+
+def test_superseded_card_links_to_current_report_without_new_items(tmp_path):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    original = inspection("actionable")
+    assert notifier.notify_if_needed(original, now=NOW) == "om_1"
+
+    [item] = original["items"]
+    latest = original | {
+        "revision": "v05",
+        "ready_classes": ["新版大类"],
+        "items": [item | {"code": "CC.NEWUSDT", "name": "新版标的"}],
+    }
+    assert notifier.notify_if_needed(latest, now=NOW) == "om_2"
+    assert "CC.NEWUSDT" in http.messages[-1]["content"]
+    [(message_id, card)] = http.patches
+    assert message_id == "om_1" and not decision_buttons(card)
+    message, divider, link = card["elements"]
+    assert message == {
+        "tag": "markdown",
+        "content": (
+            f"本卡片（{DAY} v02）已由新版 v05 更新替代，"
+            "旧审批按钮已收起，请以最新卡片或互动日报为准。"
+        ),
+    }
+    assert divider == {"tag": "hr"}
+    [button] = link["actions"]
+    assert button["text"]["content"] == "查看完整互动日报 HTML"
+    assert urlsplit(button["url"]).path == f"/reports/{DAY}"

@@ -9723,7 +9723,8 @@ def test_evening_delivery_hands_off_planning_only(
     for at in (execution + timedelta(minutes=3), execution + timedelta(minutes=4)):
         delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
     assert len(boundary.wakes) == 2
-    assert "scheduled-danger" in boundary.wakes[-1]
+    assert "plan --handoff " in boundary.wakes[-1]
+    assert "paper_cli scheduled-danger --handoff" not in boundary.wakes[-1]
     assert sdk.writes == []
     assert json.loads(notice_path.read_bytes())["phase"] == "execution"
     assert run_daily_plan(
@@ -9819,7 +9820,7 @@ def test_midnight_planning_card_cannot_complete_execution_handoff(
     attempts = []
     rejected_command = {
         "lost_not_sent_plan": "plan",
-        "lost_not_sent_execution": "scheduled-danger",
+        "lost_not_sent_execution": "plan",
     }.get(delivery)
     first_unsent = (
         rejected_command is not None or delivery in {"not_sent", "split_not_sent"}
@@ -9842,7 +9843,8 @@ def test_midnight_planning_card_cannot_complete_execution_handoff(
     request = scan(at(3))
     assert (request["phase"], request["status"]) == ("execution", "requested")
     [notice_text] = attempts
-    assert "scheduled-danger" in notice_text
+    assert "plan --handoff " in notice_text
+    assert "paper_cli scheduled-danger --handoff" not in notice_text
     expected_outcome = (
         "not_sent" if first_unsent else "unknown" if delivery == "unknown" else "sent"
     )
@@ -10486,7 +10488,8 @@ def test_futures_only_evening_handoff_defers_dated_broker_close(
         return
     planning, execution = boundary.wakes
     assert "planning-only" in planning and "scheduled-danger" not in planning
-    assert "scheduled-danger" in execution
+    assert "plan --handoff " in execution
+    assert "paper_cli scheduled-danger --handoff" not in execution
 
     assert previous_close_gap(report, retained, evidence) == "platform_close_unverified"
     routes = preflight_observations(
@@ -10772,7 +10775,8 @@ def test_evening_boot_sync_recovers_report_without_early_order_authority(
     result = json.loads(capsys.readouterr().out)
     assert target.read_bytes() == old and target.stat().st_ino == first
     assert len(boundary.wakes) == 2
-    assert "scheduled-danger" in boundary.wakes[-1]
+    assert "plan --handoff " in boundary.wakes[-1]
+    assert "paper_cli scheduled-danger --handoff" not in boundary.wakes[-1]
     notice = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())
     assert notice["phase"] == "execution"
     assert result["uploaded"] is True and result["day"] == DAY
@@ -10800,7 +10804,8 @@ def test_evening_boot_sync_recovers_report_without_early_order_authority(
         assert "additional_deliveries" not in explicit
     monkeypatch.setattr(sys, "argv", ["daily_host.py", "--boot"])
     assert len(boundary.wakes) == 2
-    assert "scheduled-danger" in boundary.wakes[-1]
+    assert "plan --handoff " in boundary.wakes[-1]
+    assert "paper_cli scheduled-danger --handoff" not in boundary.wakes[-1]
     notice = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())
     assert notice["phase"] == "execution"
     # A foreign destination remains untouched on restart.

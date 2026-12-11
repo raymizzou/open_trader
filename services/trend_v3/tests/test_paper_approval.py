@@ -1,5 +1,6 @@
 """Offline contracts for interactive approvals over retained report evidence."""
 
+import pytest
 import test_paper_entry
 from test_paper_binance import demo_broker
 from test_paper_crypto_exec import demo_execution_http
@@ -325,6 +326,7 @@ def test_decide_held_exit_supports_crypto_trim_third_full_close_and_surfaces_blo
         inspection = service.inspect_report(DAY)
         [item] = inspection["items"]
         assert item["is_exit"] and item["position_quantity"] == position
+        assert item["group_name"] and "开香槟" in item["exit_trigger"]
         if trim_qty is None:
             assert item["state"] == "blocked"
             assert "碎单保护" in item["reason_text"]
@@ -351,6 +353,7 @@ def test_decide_held_exit_supports_crypto_trim_third_full_close_and_surfaces_blo
         inspection = service.inspect_report(DAY)
         [item] = inspection["items"]
         assert (item["direction_label"], item["quantity"]) == ("平多（全平）", "0.0013")
+        assert item["exit_trigger"] == "危险信号"
         fill_reduction(opened.http, order_id=62104, remaining="0")
         assert (
             service.decide(**request_for(item, inspection))["item"]["order_id"]
@@ -915,3 +918,423 @@ def test_verified_launch_scans_once_then_dispatches_without_rescanning_archive(
     assert [order["code"] for order in sdk.writes] == ["US.ABC"]
     assert service.next_opening_wake(DAY) is None
     assert scans == []
+
+
+def test_feishu_operator_allowlist_preserves_case_and_fails_on_whitespace(tmp_path):
+    from trend_v3.paper_approval import ApprovalConfig
+
+    assert ApprovalConfig(home=tmp_path).allowed_feishu_open_ids == ()
+    allowlist = ApprovalConfig(home=tmp_path, allowed_feishu_open_ids=["ou_TestA"])
+    assert allowlist.allowed_feishu_open_ids == ("ou_TestA",)
+    for invalid in ("ou_TestA", [" "], ["ou_ Test"], ["ou_Test\n"], [None], [""]):
+        with pytest.raises(ValueError, match="invalid Feishu operator allowlist"):
+            ApprovalConfig(home=tmp_path, allowed_feishu_open_ids=invalid)
+
+
+def test_scheduled_wave_waits_for_board_and_drilldown_at_cutoff(tmp_path):
+    from datetime import datetime, timedelta
+
+    from test_paper_entry import DATA_DAY, NATIVE_LAUNCH, private_input
+
+    from trend_v3.market_calendars import builtin_applicability
+
+    service, _, _ = approval_case(tmp_path)
+    cutoff = datetime.fromisoformat(f"{DATA_DAY}T18:00:00+08:00")
+    china, hong_kong = (
+        builtin_applicability(DAY)["targets"][market] for market in ("CN", "HK")
+    )
+    ready = {"name": "A股", "market": "CN", "row_date": china, "strength": 50}
+    drill = {
+        "name": "港股",
+        "market": "HK",
+        "row_date": hong_kong,
+        "strength": 80,
+        "temperature": "平",
+        "signals": ["龙头已死"],
+    }
+    projection = {
+        "board_version": cutoff.isoformat(),
+        "collection": {"parent_board": {"groups": [ready, drill]}},
+        "long": [{"name": "港股", "coverage_note": "待完成", "direct": []}],
+    }
+    info = {"report_date": DAY, "revision": "v02", "cutoff": cutoff.isoformat()}
+    artifacts = (projection, {}, info)
+    assert service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)["wave_ready"]
+    name = f"visual-evidence-pool-{NATIVE_LAUNCH}.json"
+    scan = {"group": "港股", "row_date": hong_kong, "complete": True}
+    private_input(
+        service.evidence / DAY,
+        name,
+        {
+            "member_observations": [
+                scan | {"observed_at": (cutoff + timedelta(minutes=1)).isoformat()},
+            ]
+        },
+    )
+    attempt = service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)
+    assert attempt == {
+        "wave_ready": False,
+        "ready_classes": ["A股"],
+        "waiting_classes": [],
+        "pending_drill_classes": ["港股"],
+    }
+    assert service.evaluate_wave_readiness(
+        DAY, artifacts, None, cutoff + timedelta(minutes=45)
+    )["wave_ready"]
+    private_input(
+        service.evidence / DAY,
+        name,
+        {
+            "member_observations": [
+                scan | {"observed_at": cutoff.isoformat()},
+            ]
+        },
+    )
+    assert service.evaluate_wave_readiness(DAY, artifacts, None, cutoff) == {
+        "wave_ready": True,
+        "ready_classes": ["A股", "港股"],
+        "waiting_classes": [],
+        "pending_drill_classes": [],
+    }
+    projection["board_version"] = f"{DATA_DAY}T15:50:00+08:00"
+    assert not service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)[
+        "wave_ready"
+    ]
+    projection["board_version"] = cutoff.isoformat()
+    ready["indicator"] = "flashing_yellow"
+    result = service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)
+    assert not result["wave_ready"] and result["waiting_classes"] == ["A股"]
+
+
+def test_incomplete_scheduled_wave_does_not_persist_a_plan(tmp_path):
+    from test_paper_entry import NATIVE_LAUNCH, private_input
+
+    service, _, http = approval_case(tmp_path)
+    private_input(
+        service.evidence / DAY,
+        f"visual-evidence-pool-{NATIVE_LAUNCH}.json",
+        {
+            "member_observations": [],
+        },
+    )
+    result = service.inspect_report(DAY)
+    assert result["wave_ready"] is False and result["plan_id"] is None
+    assert not service.database.exists() and not http.calls
+
+
+def test_ready_scheduled_plan_refreshes_display_and_preserves_frozen_reader(tmp_path):
+    from test_paper_crypto_plan import save_crypto_bridge
+    from test_paper_entry import DATA_DAY, NATIVE_LAUNCH, private_input
+
+    from trend_v3.market_calendars import builtin_applicability
+
+    root, _, revision, report, selection, native = crypto_bridge(tmp_path)
+    report["collection"]["parent_board"]["groups"].append(
+        {
+            "name": "A股",
+            "market": "CN",
+            "row_date": builtin_applicability(DAY)["targets"]["CN"],
+            "strength": 50,
+        }
+    )
+    report["board_version"] = f"{DATA_DAY}T17:00:00+08:00"
+    save_crypto_bridge(revision, report, selection, native)
+    service, reader, _ = approval_case(tmp_path, root=root)
+    original = reader.read_bytes()
+    pool = f"visual-evidence-pool-{NATIVE_LAUNCH}.json"
+    private_input(service.evidence / DAY, pool, {"member_observations": []})
+    inspection = service.inspect_report(DAY)
+    assert inspection["wave_ready"] and inspection["ready_classes"] == ["A股"]
+    assert inspection["plan_id"]
+    assert (revision / "paper-display.json").is_file()
+    assert reader.read_bytes() != original
+    assert (revision / "reader-original.html").read_bytes() == original
+    assert service.inspect_report(DAY)["plan_id"] == inspection["plan_id"]
+
+
+def test_qualifying_subpools_must_complete_before_frozen_cutoff(tmp_path):
+    from datetime import datetime, timedelta
+
+    from test_paper_entry import DATA_DAY, NATIVE_LAUNCH, private_input
+
+    from trend_v3.market_calendars import builtin_applicability
+
+    service, _, _ = approval_case(tmp_path)
+    cutoff = datetime.fromisoformat(f"{DATA_DAY}T18:00:00+08:00")
+    target = builtin_applicability(DAY)["targets"]["HK"]
+    parent = {
+        "name": "港股",
+        "market": "HK",
+        "row_date": target,
+        "strength": 20,
+        "temperature": "凉",
+        "version_key": "fixture-version",
+    }
+    base = {
+        "group": "港股",
+        "row_date": target,
+        "version": "fixture-version",
+        "observed_at": (cutoff - timedelta(minutes=5)).isoformat(),
+        "complete": True,
+    }
+    manifest = base | {
+        "subpool_directory": True,
+        "page_timestamp": base["observed_at"],
+        "members": [
+            {"name": "消费", "strength": 10, "temperature": "凉"},
+            {"name": "科技", "strength": 20, "temperature": "寒"},
+            {"name": "零售", "strength": 21, "temperature": "冻"},
+        ],
+    }
+    leaf = base | {
+        "manifest_observed_at": manifest["observed_at"],
+        "manifest_page_timestamp": manifest["page_timestamp"],
+    }
+    pool = f"visual-evidence-pool-{NATIVE_LAUNCH}.json"
+    artifacts = (
+        {"collection": {"parent_board": {"groups": [parent]}}},
+        {},
+        {"revision": "v02", "cutoff": cutoff.isoformat()},
+    )
+    private_input(
+        service.evidence / DAY,
+        pool,
+        {
+            "member_observations": [manifest],
+            "subpool_observations": [
+                leaf | {"subpool": "消费"},
+                leaf
+                | {
+                    "subpool": "科技",
+                    "observed_at": (cutoff + timedelta(minutes=1)).isoformat(),
+                },
+            ],
+        },
+    )
+    waiting = service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)
+    assert not waiting["wave_ready"] and waiting["pending_drill_classes"] == ["港股"]
+    private_input(
+        service.evidence / DAY,
+        pool,
+        {
+            "member_observations": [manifest],
+            "subpool_observations": [
+                leaf | {"subpool": "消费"},
+                leaf | {"subpool": "科技"},
+            ],
+        },
+    )
+    ready = service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)
+    assert ready["wave_ready"] and ready["ready_classes"] == ["港股"]
+
+
+def test_required_series_scan_is_bound_to_the_member_manifest(tmp_path):
+    from datetime import datetime, timedelta
+
+    from test_paper_entry import DATA_DAY, NATIVE_LAUNCH, private_input
+
+    from trend_v3.market_calendars import builtin_applicability
+
+    service, _, _ = approval_case(tmp_path)
+    cutoff = datetime.fromisoformat(f"{DATA_DAY}T18:00:00+08:00")
+    target = builtin_applicability(DAY)["targets"]["HK"]
+    parent = {
+        "name": "港股期权",
+        "market": "HK",
+        "row_date": target,
+        "strength": 80,
+        "temperature": "热",
+    }
+    manifest_at = (cutoff - timedelta(minutes=5)).isoformat()
+    manifest = {
+        "group": "港股期权",
+        "row_date": target,
+        "version": "series-fixture",
+        "page_timestamp": manifest_at,
+        "observed_at": manifest_at,
+        "complete": True,
+        "members": [
+            {
+                "name": "期权组",
+                "market": "HK",
+                "instrument_type": "option_series",
+                "instrument_id": "series-fixture",
+                "signals": ["温转热"],
+            }
+        ],
+    }
+    leaf = {
+        "group": "港股期权",
+        "row_date": target,
+        "version": "series-fixture",
+        "observed_at": cutoff.isoformat(),
+        "manifest_observed_at": manifest_at,
+        "manifest_page_timestamp": manifest_at,
+        "series": "期权组",
+        "series_identity": ["HK", "option_series", "series-fixture"],
+        "complete": True,
+    }
+    pool = f"visual-evidence-pool-{NATIVE_LAUNCH}.json"
+    artifacts = (
+        {"collection": {"parent_board": {"groups": [parent]}}},
+        {},
+        {"revision": "v02", "cutoff": cutoff.isoformat()},
+    )
+    for leaves, expected in (
+        ([], False),
+        ([leaf | {"manifest_observed_at": cutoff.isoformat()}], False),
+        ([leaf], True),
+    ):
+        private_input(
+            service.evidence / DAY,
+            pool,
+            {
+                "member_observations": [manifest],
+                "series_observations": leaves,
+            },
+        )
+        result = service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)
+        assert result["wave_ready"] is expected
+
+
+@pytest.mark.parametrize("latest_indicator", ["green", "flashing_yellow"])
+def test_wave_uses_latest_board_indicator_at_frozen_cutoff(tmp_path, latest_indicator):
+    from datetime import datetime, timedelta
+
+    from test_paper_entry import DATA_DAY, NATIVE_LAUNCH, private_input
+
+    from trend_v3.market_calendars import builtin_applicability
+
+    service, _, _ = approval_case(tmp_path)
+    cutoff = datetime.fromisoformat(f"{DATA_DAY}T18:00:00+08:00")
+    parent = {
+        "name": "A股",
+        "market": "CN",
+        "row_date": builtin_applicability(DAY)["targets"]["CN"],
+        "strength": 50,
+        "indicator": "green",
+    }
+    projection = {
+        "board_version": cutoff.isoformat(),
+        "collection": {"parent_board": {"groups": [parent]}},
+    }
+    info = {"report_date": DAY, "revision": "v02", "cutoff": cutoff.isoformat()}
+    other_indicator = "flashing_yellow" if latest_indicator == "green" else "green"
+    private_input(
+        service.evidence / DAY,
+        f"visual-evidence-pool-{NATIVE_LAUNCH}.json",
+        {
+            "board_observations": [
+                {"observed_at": cutoff.isoformat(), "page_indicator": latest_indicator},
+                {
+                    "observed_at": (cutoff - timedelta(minutes=1)).isoformat(),
+                    "page_indicator": other_indicator,
+                },
+                {
+                    "observed_at": (cutoff + timedelta(minutes=1)).isoformat(),
+                    "page_indicator": other_indicator,
+                },
+            ]
+        },
+    )
+
+    report = service.evaluate_wave_readiness(DAY, (projection, {}, info), None, cutoff)
+    assert report["ready_classes"] == ["A股"]
+    assert report["wave_ready"] is (latest_indicator == "green")
+
+
+def test_malformed_held_exit_evidence_cannot_unlock_waiting_wave(tmp_path):
+    from test_paper_entry import NATIVE_LAUNCH, private_input
+
+    service, _, _ = approval_case(tmp_path)
+    info = {"report_date": DAY, "revision": "v02", "cutoff": NOW.isoformat()}
+    private_input(
+        service.evidence / DAY,
+        f"visual-evidence-pool-{NATIVE_LAUNCH}.json",
+        {"member_observations": []},
+    )
+    artifacts = ({}, {"held_exits": {}}, info)
+
+    report = service.evaluate_wave_readiness(DAY, artifacts, None, NOW)
+    assert report["wave_ready"] is False
+
+
+def test_archived_flashing_board_waits_until_green_observation(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from test_daily_tab_schedule import board, group
+    from test_paper_crypto_plan import save_crypto_bridge
+    from test_paper_entry import DATA_DAY, NATIVE_LAUNCH, private_input
+
+    from trend_v3.market_calendars import builtin_applicability
+    from trend_v3.paper_authority import read_json
+
+    root, _, revision, report, selection, native = crypto_bridge(tmp_path)
+    target = builtin_applicability(DAY)["targets"]["CN"]
+    parent = group("A股", strength=50, market="CN", data_date=target)
+    report["collection"]["parent_board"]["groups"].append(parent)
+    report["board_version"] = f"{DATA_DAY}T17:00:00+08:00"
+    save_crypto_bridge(revision, report, selection, native)
+    service, _, broker = approval_case(tmp_path, root=root)
+    skill = (
+        Path(__file__).resolve().parents[1]
+        / ".agents/skills/trend-v3-daily-report/hourly_visual.py"
+    )
+    pool = service.evidence / DAY / f"visual-evidence-pool-{NATIVE_LAUNCH}.json"
+
+    def archive(hour, indicator, *, complete=True):
+        source = private_input(
+            service.evidence / DAY,
+            "board-input.json",
+            board(
+                f"{DATA_DAY}T{hour:02}:01:00",
+                f"{DATA_DAY}T{hour:02}:00:00+08:00",
+                [parent],
+                complete=complete,
+                indicator=indicator,
+            ),
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(skill),
+                "--state",
+                str(service.evidence / ".hourly-visual.json"),
+                "--slot",
+                f"{DATA_DAY}T{hour:02}:00+08:00",
+                "--day",
+                DAY,
+                "--launch",
+                NATIVE_LAUNCH,
+                "board",
+                str(source),
+            ],
+            env=os.environ | {"HOME": str(tmp_path)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+
+    archive(17, "flashing_yellow", complete=False)
+    waiting = service.inspect_report(DAY)
+    assert waiting["ready_classes"] == ["A股"]
+    assert waiting["wave_ready"] is False and waiting["plan_id"] is None
+    assert not service.database.exists() and not broker.calls
+    flashing = read_json(pool)["board_observations"][-1]
+    assert flashing["page_indicator"] == "flashing_yellow"
+
+    archive(18, "green")
+    ready = service.inspect_report(DAY)
+    assert ready["wave_ready"] is True and ready["ready_classes"] == ["A股"]
+    assert ready["plan_id"]
+    assert read_json(pool)["board_observations"][-1]["page_indicator"] == "green"
+
+    archive(19, None)
+    assert read_json(pool)["board_observations"][-1]["page_indicator"] is None
+
+    archive(20, "unrecognized")
+    assert "page_indicator" not in read_json(pool)["board_observations"][-1]

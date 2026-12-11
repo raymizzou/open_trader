@@ -613,7 +613,8 @@ def test_scheduled_danger_exit_sells_once_without_reply(
         instrument_id="exact-CN-699998.SH",
     )
     (notice,) = boundary.wakes
-    assert f"scheduled-danger --handoff {token}" in notice
+    assert f"plan --handoff {token}" in notice
+    assert "paper_cli scheduled-danger --handoff" not in notice
     assert call("plan", "--handoff", token) == 0
     plan = json.loads(capsys.readouterr().out)
     (line,) = plan["lines"]
@@ -846,8 +847,11 @@ def test_evening_report_with_only_held_exit_gets_midnight_execution_handoff(
     assert sdk.writes == writes and sdk.quote_calls == quotes
     if proof == "due":
         [notice] = boundary.wakes
-        assert "scheduled-danger" in notice
-        assert "Openings still require an explicit original-tab user decision" in notice
+        assert "plan --handoff " in notice
+        assert "paper_cli scheduled-danger --handoff" not in notice
+        assert (
+            "All opening, closing, and take-profit items require an explicit" in notice
+        )
         request = json.loads(path.read_bytes())
         assert request["status"] == "requested"
         if outcome == "displayed":

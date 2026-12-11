@@ -1,15 +1,15 @@
 ---
 name: trend-v3-paper-entry
-description: Plan and submit approved Trend V3 paper entries from the original scheduled tab using Futu SIMULATE or configured Binance Demo USDT perpetuals, use the private interactive report for signed simulation approvals, manage verified held-stock long exits, and guide manual crypto fallback in Futu App.
+description: Plan and submit approved Trend V3 paper entries from the original scheduled tab using Futu SIMULATE or configured Binance Demo USDT perpetuals, use the private interactive report or Feishu cards for signed simulation approvals, manage verified held-stock long exits, and guide manual crypto fallback in Futu App.
 ---
 
 # Trend V3 模拟盘开仓与持仓退出
 
 T 日正式日报的原定时交互 tab 在每次修订交付核验后使用此入口。T−1 16:00 后已可信启动的同一原 tab，在主机 `planning-only` 通知后可只生成并展示 T 日待确认计划。原件须证明真实观察不晚于本版截至，父类与标的各自日期匹配已核实的市场日历；休市不按自然日猜测。报告日、行情日、平台更新时间、观察时间及截至分别核验。观察时间不证明平台已完成收盘批；显式盘中、更新中或未来更新时间按原件拒绝该项。缺少某个时钟字段时沿用已支持的原始行情、平台标记或等效独立证明，不填造时刻。缺日历、旧父类、未来观察或同版原件不符时按原因待核。
 
-夜间通知不运行 `scheduled-danger`、批准或执行命令。上传、旧确认、重扫及夜间时钟不授予订单权限。T−1 16:00 至午夜仅规划。从 T 日 00:00 起可沿用有效晚版和同一计划，仍需独立执行交接。夜间同版规划不重复发送，已知未完成交接沿既有同步节流恢复，未知发送不盲重发。盘前按各市场开盘时间核对前一适用交易日、父类与标的原件。开仓须 T 日原 tab 新确认，支持的市场窗口及原执行核验同时成立。用与日报相同的不可变发布版本和原 Codex 会话 UUID。按主机规划通知传 `plan --handoff TOKEN`。程序核对当前修订、通知、上传回执、本机启动回执、原启动消息与 native 终端身份。只在该 tab 回报。手工读取和历史报告不走正式入口。
+夜间通知不运行 `scheduled-danger`、批准或执行命令。上传、旧确认、重扫及夜间时钟不授予订单权限。T−1 16:00 至午夜仅规划。从 T 日 00:00 起可沿用有效晚版和同一计划，仍需独立执行交接。夜间同版规划不重复发送，已知未完成交接沿既有同步节流恢复，未知发送不盲重发。盘前按各市场开盘时间核对前一适用交易日、父类与标的原件。开仓、平仓与止盈均须 T 日在私网互动日报、飞书卡片或原 tab 得到用户明确批准，并通过市场窗口与原执行核验。用与日报相同的不可变发布版本和原 Codex 会话 UUID。按主机规划通知传 `plan --handoff TOKEN`。程序核对当前修订、通知、上传回执、本机启动回执、原启动消息与 native 终端身份。只在该 tab 回报。手工读取和历史报告不走正式入口。
 
-开仓以原定时 tab 中实际收到的明确用户回复为授权。全部记录在案且可归属的 V3 模拟股票多头（含普通回调开仓），以当期标的自身的「危险信号」、原始温度「平」或明确「右侧结束」任一条件按独立策略授权退出。会话记录证明回复来自该 tab；本期采用 tab 级信任。交付计划后，需确认的项目等用户本人回复。禁止代发授权、用引述代替授权或从其他 tab 接收授权。
+当期标的自身的「危险信号」、原始温度「平」或明确「右侧结束」可生成可归属模拟股票多头的平仓候选。计划中的所有开仓、平仓与止盈由用户逐项决定。使用原 tab 时，以该会话实际收到的明确回复为凭据。禁止代发授权、用引述代替授权或从其他 tab 接收授权。
 
 配置 Binance Demo USDT 本位永续路由后，符合条件的 `CC.*` 永续项目进入自动计划和确认卡。原 tab 在 7×24 计划窗口内收到明确确认后，即时复核，报单前核实或设置 1x 杠杆，再提交模拟市价单。确认的报单时限为回复后 120 秒，最迟至项目的 `closes_at`。临近其他市场开盘时，先处理其已批准的定时报单，再在有效时限内提交永续项目。成交回执按原委托对账，已核实持仓在日报「加密货币」分区展示。下文的 30 秒报单时限适用于其他受支持市场。未配置该路由，或加密现货候选被列入手工开仓时，由 Ray 按下文「加密模拟盘手工开仓」在 Futu App 操作并回原 tab 说明结果。
 
@@ -17,9 +17,9 @@ T 日正式日报的原定时交互 tab 在每次修订交付核验后使用此�
 
 ## 私网互动日报
 
-按本机已核实的日报 HTML 和同版冻结证据打开互动页。T−1 晚间在原候选卡片和模拟盘持仓区查看预检。台北 T 日 00:00 后，仍在交易窗口且符合纪律的项目显示【同意】和【拒绝】。同意盘前项目后由守护进程在开盘时提交模拟委托。在有效盘中窗口同意则即时复核并提交。项目决定写入原模拟账本，卡片显示成交、挂单、待核或拒绝结果。飞书在晚间预检和午夜解锁各发一次待确认项目摘要及私网链接。链接和签名按私有授权资料处理。
+按本机已核实的日报 HTML 和同版冻结证据打开互动页。T−1 晚间在原候选卡片和模拟盘持仓区查看预检。台北 T 日 00:00 后，仍在交易窗口且符合纪律的项目显示【同意】和【拒绝】。同意盘前项目后由守护进程在开盘时提交模拟委托。在有效盘中窗口同意则即时复核并提交。项目决定写入原模拟账本，卡片显示成交、挂单、待核或拒绝结果。定时视觉日报按大类证据就绪情况更新 HTML，并发送包含开仓、平仓和止盈计划及私网链接的飞书互动卡片。晚间卡片只展示计划。台北 T 日 00:00 后的在窗项目可在飞书或私网互动日报同意或拒绝，两个入口使用同一模拟账本和原委托回执。新版卡片送达后，服务收起旧卡审批按钮。链接和签名按私有授权资料处理。
 
-互动页使用本机已核实的报告，无需等待 iCloud 上传。原 tab 命令继续使用下文的主机交接流程。浏览器增强仅在内存中生成，报告归档仍由日报流程和既有持仓刷新维护。
+互动页使用本机已核实的报告，无需等待 iCloud 上传。原 tab 命令继续使用下文的主机交接流程。浏览器在对应项目上显示审批按钮。定时视觉日报新计划形成后，服务从冻结原件和当前模拟账本刷新同版 HTML，原件归档由日报流程维护。
 
 把下列示例保存到 `~/.config/trend-v3/interactive-report/settings.json`，文件权限为 `0600`。替换示例 URL 和登录名。路径字段可用绝对路径或 `~/`。按需启用身份头，仅在服务绑定环回地址且 Tailscale Serve 是可信入口时使用。使用 Tailscale Serve 的私网 HTTPS 地址，保持 Funnel 关闭。
 
@@ -29,6 +29,7 @@ T 日正式日报的原定时交互 tab 在每次修订交付核验后使用此�
   "external_base_url": "https://report.example.invalid",
   "trust_tailscale_serve_headers": true,
   "allowed_tailscale_users": ["operator@example.invalid"],
+  "allowed_feishu_open_ids": [],
   "hmac_secret_path": "~/.config/trend-v3/interactive-report/hmac.key",
   "data_root": "~/.local/share/trend-animals",
   "paper_settings_path": "~/.config/trend-v3/paper-entry/settings.json",
@@ -40,16 +41,19 @@ T 日正式日报的原定时交互 tab 在每次修订交付核验后使用此�
 
 默认绑定本机 IPv4 环回地址的 `8765` 端口。`bind_host` 可设为环回或 Tailscale 地址，`bind_port` 可指定端口。`release_pin` 可指定完整发布 SHA，默认读主机的 `daily_release.py`。HMAC 密钥缺失时生成私有 `0600` 文件。券商配置必须明确为 `SIMULATE`。飞书提醒沿用私有 `feishu_app` 配置，配置包含 `receive_id_type`、`receive_id` 和私有 `0600` 的 `env_file`。环境文件可用 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET`，并支持已安装探针使用的 `OPEN_TRADER_FEISHU_*` 字段。
 
+在飞书开放平台为同一个应用启用机器人，选择通过长连接接收回调，并添加卡片动作回调。守护进程主动建立出站 TLS WebSocket。`allowed_feishu_open_ids` 为大小写敏感的应用内操作者名单。空名单拒绝所有卡片审批。首次配置时可由操作者点击一次已送达的审批按钮，再从主机私有守护进程日志核实该应用中的操作者 ID，并加入已授权名单。链接仍使用私网 HTTPS。卡片携带限时签名，回调再核验操作者、报告日、修订、计划和项目。
+
 从已授权的不可变发布路径选择主机的 Python 3.12 环境。运行以下命令前设置 `PYTHONPATH` 为同版服务的 `src`。
 
 ```sh
 python3.12 -m trend_v3.interactive_web inspect YYYY-MM-DD
 python3.12 -m trend_v3.interactive_web url YYYY-MM-DD
+python3.12 -m trend_v3.interactive_web feishu-check
 python3.12 -m trend_v3.interactive_web render-launchd-plist
 python3.12 -m trend_v3.interactive_web serve
 ```
 
-`inspect` 读回当前项目及券商预检结果。`url` 输出限时私网访问链接。`render-launchd-plist` 输出候选配置，经单独批准后交给 launchd。守护进程由本技能的 `scripts/interactive_daemon.py` 启动，读取已安装的发布标识和服务目录。发布标识变更时结束现有处理并退出，由 launchd 从新快照重启。
+`inspect` 读回当前项目及券商预检结果。`url` 输出限时私网访问链接。`feishu-check` 核实飞书长连接入口返回的地址，并报告授权操作者数量。`render-launchd-plist` 输出候选配置，经单独批准后交给 launchd。守护进程由本技能的 `scripts/interactive_daemon.py` 启动，读取已安装的发布标识和服务目录。发布标识变更时结束现有处理并退出，由 launchd 从新快照重启。
 
 ## 盘前计划
 
@@ -63,9 +67,9 @@ python3.12 -m trend_v3.interactive_web serve
 
 ## 已持股票模拟多头清仓
 
-同版 `plan --handoff TOKEN` 从当前已认证、已上传的报告读退出证明，定位原开仓计划、成交轮次、来源大类与纪律版本。旧开仓按原版认证证据回查，证据不足则退出待核。退出使用独立平多项目，与当期新开仓编号同卡展示；明确标出理由、模拟市场、市价卖出及可确认全量。原定时 tab 可无人值守执行当前认证报告中已归属模拟股票多头的明确「危险信号」、当期标的原始温度恰为「平」或明确「右侧结束」的退出。温度须绑定同标的适用行情日及官方详情或精确市场行的原件摘要，无需前一日为「温」。来源大类是否在当期入选不影响核验。同一原成交轮次只退出一次，平温单独触发时显示实证理由。明确「右侧结束」也独立纳入常设退出策略。开仓（包括混合计划）、做空和手工加密仍沿用各自授权。
+同版 `plan --handoff TOKEN` 从当前已认证、已上传的报告读退出证明，定位原开仓计划、成交轮次、来源大类与纪律版本。旧开仓按原版认证证据回查，证据不足则退出待核。退出使用独立平多项目，与当期新开仓编号同卡展示；明确标出理由、模拟市场、市价卖出及可确认全量。当前认证报告中已归属模拟股票多头的「危险信号」、当期原始温度为「平」或明确「右侧结束」纳入待确认退出计划。温度须绑定同标的适用行情日及官方详情或精确市场行的原件摘要，无需前一日为「温」。来源大类是否在当期入选不影响核验。同一原成交轮次只退出一次，平温单独触发时显示实证理由。明确「右侧结束」也独立纳入常设退出策略。开仓（包括混合计划）、做空和手工加密仍沿用各自授权。
 
-仅按 T 日执行交接通知在原 tab 用同版 `scheduled-danger --handoff TOKEN` 执行策略退出。盘前在受监督句柄中等市场开放。在首个适用的正常交易时段按券商核实的可交易条件提交。收盘或适用日已过时仅保留待核及已有委托对账。策略授权以当前冻结报告、信号证明、固定发布、原持仓回合和退出委托为凭据。命令尝试后立即读回原委托。仍在途或待核时用 `reconcile` 继续读原计划，重启或更新报告也只对账已有或未知委托。明确回复仍通过原 tab 的 `cycle` 处理。执行前复核适用授权、当期版次、原计划、同一 SIMULATE 账户、归属余额和券商精确可卖数。仅在同市场可交易时段、正常且未停牌、没有限制、未结或未知委托、实证可全量卖出时提交一笔 DAY/RTH MARKET SELL。到账余额高于或低于可归属量、可卖数不明、证据失效或错过有效提交窗口时待核，保留退出理由。过期策略授权不重放。所有退出均须满足当期证据及常设策略；失效授权不得重放。禁止自动补单、卖出他人仓位、借券或以开空替代平多。普通读取、同步、状态和历史演练均不发委托。沪深市场在已核实可用市价卖出的情况下，按券商实证可卖全量提交。最佳买价显示的数量可能小于委托量，成交和剩余以实际回执核对。当前场所或券商已知限制时保留待核。流程沿用现有行情权限。
+T 日执行交接在原 tab 运行同版 `plan --handoff TOKEN` 并展示计划。平仓与止盈等待用户明确决定。原 tab 的明确回复由 `cycle` 处理，飞书和私网互动日报的明确决定由同一守护进程核验和登记。获准的盘前项目等到市场开放，在适用的正常交易时段按券商核实的条件提交。收盘或适用日已过时，保留待核原因并继续对账已有委托。提交后读回原委托。在途或待核项目用 `reconcile` 继续核对原计划，重启或更新报告也只对账已有或未知委托。执行前复核适用授权、当期版次、原计划、同一 SIMULATE 账户、归属余额和券商精确可卖数。仅在同市场可交易时段、正常且未停牌、没有限制、未结或未知委托、实证可全量卖出时提交一笔 DAY/RTH MARKET SELL。到账余额高于或低于可归属量、可卖数不明、证据失效或错过有效提交窗口时待核，保留退出理由。过期策略授权不重放。所有退出均须满足当期证据及常设策略；失效授权不得重放。禁止自动补单、卖出他人仓位、借券或以开空替代平多。普通读取、同步、状态和历史演练均不发委托。沪深市场在已核实可用市价卖出的情况下，按券商实证可卖全量提交。最佳买价显示的数量可能小于委托量，成交和剩余以实际回执核对。当前场所或券商已知限制时保留待核。流程沿用现有行情权限。
 
 按原委托身份跟踪实收、部分成交、剩余、拒绝、取消与待核。新版日报的已平仓行按同版 [持仓显示契约](holdings.md)核实原账户、头寸及开仓回合、全量退出与当前仍归零；无当期计划或当期没有新退出委托也保留已完成的原回合事实。不得按代码或零数量推定平仓，部分、UNKNOWN 和重开回合保留各自状态。重连、重启、重复批准及刷新均不重报。未知或未结时只对账，已受理订单只用原委托继续追踪。已确认拒绝或取消的清仓保留未成交数量，由原 tab 核对实际结果。本入口没有清仓重试命令。实证归零后仍按同版 [模拟回执与费用入口](../../../kelly_paper_receipts.md) 核实原开仓与清仓成交、最终归零及全部费用，再给原大类和纪律版本记录一次净结果。原账本没有开仓行时，先用原开仓报告与匹配的执行凭据定位回合。原纪律版本从原报告发布 SHA 的受信目录读取并留存摘要。旧纪录缺原版纪律、同版证据或明确的单一开仓归属时保留待核。部分或费用未核实不计已结算样本，净零须有真实结算证明。新版日报的凯利平多样本从正式执行累计成交金额及已核实归零证明计算费前结果，不等待费用；按原大类与纪律版本归属，一轮仅计一次，后续费用不重算费前结果。净结算仍须独立核实，不以费前结果冒充。母榜汇总只纳入已核实的当期纪律版本，旧版认证显示保留原口径。
 
@@ -86,7 +90,6 @@ python3.12 -m trend_v3.interactive_web serve
 
 ```sh
 PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli --session "$session_id" --report-date "$report_day" plan --handoff "$token"
-PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli --session "$session_id" --report-date "$report_day" scheduled-danger --handoff "$token"
 PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli --session "$session_id" --report-date "$report_day" approve "$plan"
 PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli --session "$session_id" --report-date "$report_day" cycle "$plan"
 PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.paper_cli --session "$session_id" --report-date "$report_day" status

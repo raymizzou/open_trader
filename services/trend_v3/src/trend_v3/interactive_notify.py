@@ -1,4 +1,4 @@
-"""Send a private report link once for each Feishu approval stage."""
+"""Deliver and update Feishu cards for the private Trend V3 report."""
 
 import json
 import os
@@ -7,8 +7,10 @@ import ssl
 import stat
 from contextlib import contextmanager
 from datetime import timedelta
+from inspect import signature
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from threading import Lock
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 from uuid import NAMESPACE_URL, uuid5
 
@@ -33,11 +35,11 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def post_json_https(url, body, headers, timeout):
+def request_json_https(url, body, headers, timeout, *, method="POST"):
     request = Request(
         url,
         data=encode(body).encode(),
-        method="POST",
+        method=method,
         headers={"Content-Type": "application/json"} | headers,
     )
     opener = build_opener(
@@ -48,6 +50,9 @@ def post_json_https(url, body, headers, timeout):
     if len(raw) > RESPONSE_LIMIT:
         raise NotificationError("Feishu response exceeds the supported size")
     return json.loads(raw)
+
+
+post_json_https = request_json_https
 
 
 def report_url(config, signer, report_date, *, now):
@@ -71,15 +76,54 @@ class InteractiveNotificationStore:
 
     def has_stage(self, key):
         with readonly_store(self.path) as db:
-            if (
-                db is None
-                or not db.execute(
-                    "SELECT 1 FROM sqlite_schema "
-                    "WHERE type='table' AND name='feishu_notifications'"
-                ).fetchone()
-            ):
+            if not self._table_exists(db):
                 return False
             return db.execute(SELECT_STAGE, key).fetchone() is not None
+
+    @staticmethod
+    def _table_exists(db):
+        return (
+            db is not None
+            and db.execute(
+                "SELECT 1 FROM sqlite_schema "
+                "WHERE type='table' AND name='feishu_notifications'"
+            ).fetchone()
+            is not None
+        )
+
+    def rows(self, date):
+        with readonly_store(self.path) as db:
+            if not self._table_exists(db):
+                return []
+            db.row_factory = sqlite3.Row
+            return db.execute(
+                """SELECT * FROM feishu_notifications
+                   WHERE report_date=? AND status='sent'
+                     AND feishu_message_id IS NOT NULL
+                   ORDER BY rowid DESC""",
+                (date,),
+            ).fetchall()
+
+    def has_new_classes(self, date, ready_classes, *, db=None):
+        if db is None:
+            with readonly_store(self.path) as opened:
+                if not self._table_exists(opened):
+                    return bool(ready_classes)
+                return self.has_new_classes(date, ready_classes, db=opened)
+        if "ready_classes_json" not in {
+            row[1] for row in db.execute("PRAGMA table_info(feishu_notifications)")
+        }:
+            return bool(ready_classes)
+        seen = {
+            group
+            for (data,) in db.execute(
+                "SELECT ready_classes_json FROM feishu_notifications "
+                "WHERE report_date=?",
+                (date,),
+            )
+            for group in json.loads(data or "[]")
+        }
+        return bool(ready_classes - seen)
 
     @contextmanager
     def transaction(self):
@@ -126,6 +170,18 @@ class InteractiveNotificationStore:
                         PRIMARY KEY (report_date, revision, plan_id, window_stage)
                     )
                 """)
+                columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(feishu_notifications)"
+                    )
+                }
+                for name in ("ready_classes_json", "superseded_by"):
+                    if name not in columns:
+                        connection.execute(
+                            f"ALTER TABLE feishu_notifications ADD COLUMN {name} TEXT"
+                        )
+                connection.row_factory = sqlite3.Row
                 yield connection
                 connection.commit()
             finally:
@@ -135,11 +191,25 @@ class InteractiveNotificationStore:
 
 
 class FeishuReportNotifier:
-    def __init__(self, config, signer, *, post_json=post_json_https):
+    def __init__(self, config, signer, *, post_json=None, request_json=None):
         self.config = config
         self.signer = signer
         self.store = InteractiveNotificationStore(config.data_root)
-        self.post_json = post_json
+        self.request_json = request_json or request_json_https
+        self.card_updates = Lock()
+        if request_json is None and post_json is not None:
+            try:
+                signature(post_json).bind(None, None, None, None, method="PATCH")
+            except (TypeError, ValueError):
+
+                def request(url, body, headers, timeout, *, method="POST"):
+                    if method != "POST":
+                        raise NotificationError("Feishu PATCH transport is unavailable")
+                    return post_json(url, body, headers, timeout)
+
+                self.request_json = request
+            else:
+                self.request_json = post_json
 
     def _settings(self):
         config = read_json(self.config.feishu_alert_config_path)
@@ -186,7 +256,7 @@ class FeishuReportNotifier:
     def _tenant_token(self, settings):
         base, app_id, secret, _, _ = settings
         try:
-            auth = self.post_json(
+            auth = self.request_json(
                 f"{base}/auth/v3/tenant_access_token/internal",
                 {"app_id": app_id, "app_secret": secret},
                 {},
@@ -203,19 +273,19 @@ class FeishuReportNotifier:
         except (AttributeError, OSError, TypeError, ValueError, NotificationError):
             raise NotificationError("Feishu tenant token is unavailable") from None
 
-    def _post_message(self, key, message, *, settings, token):
+    def _post_message(self, key, card, *, settings, token):
         base, app_id, _, id_type, receive_id = settings
         try:
             nonce = str(
                 uuid5(NAMESPACE_URL, encode([*key, app_id, id_type, receive_id]))
             )
-            response = self.post_json(
+            response = self.request_json(
                 f"{base}/im/v1/messages?{urlencode({'receive_id_type': id_type})}",
                 {
                     "receive_id": receive_id,
-                    "msg_type": "text",
+                    "msg_type": "interactive",
                     "uuid": nonce,
-                    "content": encode({"text": message}),
+                    "content": encode(card),
                 },
                 {"Authorization": f"Bearer {token}"},
                 10,
@@ -233,65 +303,355 @@ class FeishuReportNotifier:
                 "Feishu did not confirm report notification"
             ) from None
 
-    def notify_if_needed(self, inspection, *, now):
-        if self.config.external_base_url is None:
-            return None
-        date, revision, plan = (
-            inspection[name] for name in ("report_date", "revision", "plan_id")
-        )
-        today = now.astimezone(TAIPEI).date()
-        report_day = day(date)
-        if (
-            report_day == today + timedelta(days=1)
-            and now.astimezone(TAIPEI).hour >= 16
-        ):
-            stage, target_state = "planning_only", "night_planning_only"
-            label = "T−1 晚间预检提醒（待 00:00 解锁）"
-        elif report_day == today:
-            stage, target_state = "execution", "actionable"
-            label = "待确认模拟盘计划"
-        else:
-            return None
-        rows = [item for item in inspection["items"] if item["state"] == target_state]
-        if not rows:
-            return None
-        summary = "\n".join(
-            " · ".join(
-                str(item[name])
-                for name in ("code", "direction_label", "route_label", "quantity")
-            )
-            for item in rows
-        )
-        key = (date, revision, plan, stage)
-        if self.store.has_stage(key):
-            return None
+    def _patch_message(self, message_id, card, *, settings, token):
+        base = settings[0]
         try:
-            settings = self._settings()
+            response = self.request_json(
+                f"{base}/im/v1/messages/{quote(message_id, safe='')}",
+                {"content": encode(card)},
+                {"Authorization": f"Bearer {token}"},
+                10,
+                method="PATCH",
+            )
+            if response.get("code") not in (0, "0"):
+                raise NotificationError
+        except (AttributeError, OSError, TypeError, ValueError, NotificationError):
+            raise NotificationError("Feishu did not confirm the card update") from None
+
+    @staticmethod
+    def _key(inspection):
+        date, revision = (inspection[name] for name in ("report_date", "revision"))
+        return date, revision, inspection["plan_id"] or f"noplan-{revision}"
+
+    def _delivery_settings(self):
+        try:
+            return self._settings()
         except (AttributeError, OSError, TypeError, ValueError):
             raise NotificationError(
                 "Feishu notification configuration is unavailable"
             ) from None
+
+    def notify_if_needed(self, inspection, *, now):
+        if (
+            self.config.external_base_url is None
+            or inspection.get("wave_ready") is False
+        ):
+            return None
+        date, revision, plan = self._key(inspection)
+        local = now.astimezone(TAIPEI)
+        report_day = day(date)
+        if report_day == local.date() + timedelta(days=1) and local.hour >= 16:
+            stage, target_state = "planning_only", "night_planning_only"
+        elif report_day == local.date():
+            stage, target_state = "execution", "actionable"
+        else:
+            return None
+        items = inspection["items"]
+        rows = [item for item in items if item["state"] == target_state]
+        ready_classes = set(inspection.get("ready_classes") or ())
+        if not rows and (
+            not ready_classes
+            or items
+            and all(
+                item["state"] in {"denied", "filled", "active", "queued_preopen"}
+                for item in items
+            )
+        ):
+            return None
+        key = (date, revision, plan, stage)
+        if self.store.has_stage(key) or (
+            not rows and not self.store.has_new_classes(date, ready_classes)
+        ):
+            return None
+        settings = self._delivery_settings()
         token = self._tenant_token(settings)
         url = report_url(self.config, self.signer, date, now=now)
-        with self.store.transaction() as db:
-            if db.execute(SELECT_STAGE, key).fetchone():
-                return None
-            # Retain the reservation if the process loses the remote receipt.
-            db.execute(
-                "INSERT INTO feishu_notifications "
-                "VALUES (?, ?, ?, ?, 'unknown', ?, ?, ?, NULL, ?, NULL)",
-                (*key, len(rows), summary, url, now.isoformat()),
-            )
-        message_id = self._post_message(
-            key,
-            f"{date} {revision} · {label}\n{summary}\n{url}",
-            settings=settings,
-            token=token,
+        card = build_feishu_card(inspection, report_link=url, window_stage=stage)
+        summary = encode(
+            [
+                {
+                    name: item.get(name)
+                    for name in ("code", "direction_label", "route_label", "quantity")
+                }
+                for item in rows
+            ]
         )
         with self.store.transaction() as db:
+            if db.execute(SELECT_STAGE, key).fetchone() or (
+                not rows and not self.store.has_new_classes(date, ready_classes, db=db)
+            ):
+                return None
+            # An unconfirmed send keeps its original reservation across restarts.
             db.execute(
-                "UPDATE feishu_notifications "
-                f"SET status='sent', feishu_message_id=?, sent_at=? WHERE {STAGE_KEY}",
-                (message_id, now.isoformat(), *key),
+                """INSERT INTO feishu_notifications
+                   (report_date, revision, plan_id, window_stage, status, pending_count,
+                    items_summary, target_url, created_at, ready_classes_json)
+                   VALUES (?, ?, ?, ?, 'unknown', ?, ?, ?, ?, ?)""",
+                (
+                    *key,
+                    len(rows),
+                    summary,
+                    url,
+                    now.isoformat(),
+                    encode(sorted(ready_classes)),
+                ),
             )
+        message_id = self._post_message(key, card, settings=settings, token=token)
+        with self.card_updates:
+            with self.store.transaction() as db:
+                db.execute(
+                    "UPDATE feishu_notifications SET "
+                    f"status='sent', feishu_message_id=?, sent_at=? WHERE {STAGE_KEY}",
+                    (message_id, now.isoformat(), *key),
+                )
+            self._supersede(key, url, settings=settings, token=token)
         return message_id
+
+    def _supersede(self, key, url, *, settings, token):
+        date, revision = key[:2]
+        earlier = [
+            row
+            for row in self.store.rows(date)
+            if (date, row["revision"], row["plan_id"], row["window_stage"]) != key
+            and not row["superseded_by"]
+        ]
+        for row in earlier:
+            card = build_feishu_card(
+                {"report_date": date, "revision": row["revision"]},
+                report_link=url,
+                window_stage=row["window_stage"],
+                superseded_by=revision,
+            )
+            message_id = row["feishu_message_id"]
+            try:
+                self._patch_message(message_id, card, settings=settings, token=token)
+            except NotificationError:
+                continue
+            with self.store.transaction() as db:
+                db.execute(
+                    f"UPDATE feishu_notifications SET superseded_by=? "
+                    f"WHERE {STAGE_KEY}",
+                    (
+                        revision,
+                        date,
+                        row["revision"],
+                        row["plan_id"],
+                        row["window_stage"],
+                    ),
+                )
+
+    def sync_latest_card(self, inspection, *, message_id=None, now):
+        date, revision, plan = self._key(inspection)
+        with self.card_updates:
+            rows = [
+                row
+                for row in self.store.rows(date)
+                if row["revision"] == revision
+                and not ("superseded_by" in row.keys() and row["superseded_by"])
+            ]
+            if message_id is not None:
+                rows = [row for row in rows if row["feishu_message_id"] == message_id]
+            exact = next((row for row in rows if row["plan_id"] == plan), None)
+            if message_id is not None and exact is None:
+                return False
+            row = exact or next(iter(rows), None)
+            if row is None:
+                return False
+            settings = self._delivery_settings()
+            card = build_feishu_card(
+                inspection,
+                report_link=report_url(self.config, self.signer, date, now=now),
+                window_stage=row["window_stage"],
+            )
+            self._patch_message(
+                row["feishu_message_id"],
+                card,
+                settings=settings,
+                token=self._tenant_token(settings),
+            )
+            return True
+
+
+def _button(label, style, **target):
+    return {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": label},
+        "type": style,
+        **target,
+    }
+
+
+def _item_lines(item):
+    def value(key):
+        raw = item.get(key)
+        if raw is None:
+            return ""
+        return str(raw).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    tag = "【平仓/止盈】" if item.get("is_exit") else "【开仓】"
+    identity = value("code")
+    if item.get("name") and item["name"] != item.get("code"):
+        identity += f"（{value('name')}）"
+    yield " · ".join(
+        filter(
+            None,
+            (
+                tag + value("group_name"),
+                identity,
+                value("direction_label"),
+                value("route_label"),
+            ),
+        )
+    )
+    terms = [
+        f"{label}{value(field)}{suffix}"
+        for field, label, suffix in (
+            ("quantity", "数量 ", f" {value('unit')}"),
+            ("position_quantity", "在仓 ", ""),
+            ("exit_trigger", "触发：", ""),
+            ("reference_price", "参考价 ", ""),
+            ("notional", "名义额 ", f" {value('currency')}"),
+        )
+        if item.get(field) is not None
+    ]
+    if terms:
+        yield " · ".join(terms)
+    if item.get("opens_at") and item.get("closes_at"):
+        yield f"{value('opens_at')} ~ {value('closes_at')} {value('timezone')}"
+    yield " · ".join(
+        filter(
+            None,
+            (
+                f"**{value('state_text') or value('state')}**",
+                *(
+                    f"{label} {value(field)}"
+                    for field, label in (
+                        ("order_id", "订单"),
+                        ("filled", "已成交"),
+                        ("avg_fill_price", "成交均价"),
+                    )
+                    if item.get(field) is not None
+                ),
+                value("reason_text"),
+            ),
+        )
+    )
+
+
+def decision_timing(item):
+    if item.get("route_label") == "Binance Demo USDS-M 1x":
+        return (
+            "7×24 窗口内点【同意】将即时核验 1x 杠杆并提交 "
+            "U 本位模拟市价单；窗口截止后确认失效。"
+        )
+    return (
+        "开盘前点【同意】入盘前队列待开盘自动报单；"
+        "开盘后在同一交易日窗口内点【同意】将即时复核并提交模拟市价单。"
+    )
+
+
+def build_feishu_card(inspection, *, report_link, window_stage, superseded_by=None):
+    date, revision = (inspection[name] for name in ("report_date", "revision"))
+    if superseded_by:
+        title = (
+            f"Trend V3 交易计划已更新（本卡已被 {superseded_by} 替代）"
+            f" · {date} {revision}"
+        )
+        template = "grey"
+        elements = [
+            {
+                "tag": "markdown",
+                "content": (
+                    f"本卡片（{date} {revision}）已由新版 {superseded_by} 更新替代，"
+                    "旧审批按钮已收起，请以最新卡片或互动日报为准。"
+                ),
+            }
+        ]
+    else:
+        items = inspection["items"]
+        planning_only = window_stage == "planning_only"
+        if planning_only:
+            title = f"{date} {revision} · T−1 晚间交易计划预检（待 00:00 解锁）"
+            template = "wathet"
+        elif any(item["state"] == "actionable" for item in items):
+            title = f"{date} {revision} · 待确认模拟盘交易计划"
+            template = "blue"
+        else:
+            title = f"{date} {revision} · 模拟盘交易计划状态"
+            template = "green"
+        elements = []
+        if ready := inspection.get("ready_classes"):
+            elements.append(
+                {"tag": "markdown", "content": "**本次就绪大类**：" + "、".join(ready)}
+            )
+        waiting = dict.fromkeys(
+            [
+                *(inspection.get("waiting_classes") or ()),
+                *(inspection.get("pending_drill_classes") or ()),
+            ]
+        )
+        if waiting:
+            elements.append(
+                {"tag": "markdown", "content": "**待更新大类**：" + "、".join(waiting)}
+            )
+        for is_exit, label in ((False, "开仓计划"), (True, "平仓 / 止盈计划")):
+            group = [item for item in items if bool(item.get("is_exit")) == is_exit]
+            if not group:
+                continue
+            elements.append({"tag": "markdown", "content": f"**{label}**"})
+            for item in group:
+                lines = list(_item_lines(item))
+                actionable = item["state"] == "actionable" and not planning_only
+                if actionable:
+                    lines.extend(
+                        (decision_timing(item), f"签名到期 {item['expires_at']}")
+                    )
+                elements.append({"tag": "markdown", "content": "\n".join(lines)})
+                if actionable:
+                    value = {"report_date": date, "revision": revision} | {
+                        key: item[key]
+                        for key in ("plan_id", "item_id", "issued_at", "expires_at")
+                    }
+                    elements.append(
+                        {
+                            "tag": "action",
+                            "actions": [
+                                _button(
+                                    label,
+                                    style,
+                                    value=value
+                                    | {"action": action, "signature": item[token]},
+                                )
+                                for action, label, style, token in (
+                                    ("approve", "【同意】", "primary", "approve_token"),
+                                    ("deny", "【拒绝】", "danger", "deny_token"),
+                                )
+                            ],
+                        }
+                    )
+        if not items:
+            elements.append(
+                {
+                    "tag": "markdown",
+                    "content": "本批已采集大类均无触发开仓或平仓/止盈信号。",
+                }
+            )
+    elements.extend(
+        [
+            {"tag": "hr"},
+            {
+                "tag": "action",
+                "actions": [
+                    _button("查看完整互动日报 HTML", "default", url=report_link),
+                ],
+            },
+        ]
+    )
+    return {
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": template,
+        },
+        "elements": elements,
+    }

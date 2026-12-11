@@ -2545,7 +2545,7 @@ COUNT_PROOF = (
     "removed_count", "removed_evidence", "tail_reconciled", "reconciliation_evidence",
     "non_instrument_count", "non_instrument_evidence",
 )
-BOARD_PROOF = ("app", "page", "group", "header_count", *COUNT_PROOF)
+BOARD_PROOF = ("app", "page", "group", "header_count", "page_indicator", *COUNT_PROOF)
 BOARD_ROW = (
     "name", "strength", "row_date", "version", "source", "market", "indicator",
     "temperature",
@@ -2610,6 +2610,8 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
             "rows": list(board_roster(payload.get("rows")).values()),
             "complete": status != "partial",
         }
+        if record.get("page_indicator") not in (None, "green", "flashing_yellow"):
+            del record["page_indicator"]
         if targets := declared_member_targets(payload, args.day, observed):
             record["member_targets"] = targets
             if proofs := calendar_evidence_for_targets(payload, targets):

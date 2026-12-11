@@ -274,9 +274,10 @@ def transcript_handoffs(home, root, session, binding, midnight, checked_at):
             or not message or not message.startswith(header)
         ):
             continue
-        if (
-            message.removeprefix(header).startswith("planning-only.")
-            or (midnight <= at and execution_command in message)
+        if message.removeprefix(header).startswith("planning-only."):
+            return True
+        if midnight <= at and (
+            f"plan --handoff {token}" in message or execution_command in message
         ):
             return True
     return False
@@ -584,14 +585,11 @@ def check_handoff(
             f"Trend V3 host delivery {day} {revision} {token}. "
             "Open the pinned daily report skill's "
             "original-tab handoff section. Verify the latest revision and host "
-            f"receipt, then run paper_cli plan --handoff {token}. In this original "
-            f"tab start paper_cli scheduled-danger --handoff {token} as a supervised "
-            "command for authenticated danger signals, a current instrument "
-            "temperature of 平, "
-            "or an explicit right-side-end on attributed simulated stock longs. "
-            "Then show the exact plan display by itself in a "
-            "final reply. Openings still require an explicit original-tab "
-            "user decision."
+            f"receipt, then run paper_cli --report-date {day} plan --handoff {token}. "
+            "Show the exact plan display by itself in a final reply. "
+            "All opening, closing, and take-profit items require an explicit user "
+            "decision in the interactive report, Feishu card, or this original tab. "
+            "Do not run scheduled-danger or unattended exit commands."
         )
         if phase == "planning":
             message = (
