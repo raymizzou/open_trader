@@ -14675,9 +14675,11 @@ def test_wave_expansion_sizes_new_opening_after_carried_commitments(
         assert [order[0] for order in broker.orders] == ["US.AAA"]
 
 
-def dispatch_wave_fixture(tmp_path):
+def dispatch_wave_fixture(tmp_path, *, clock=None):
     service = make_service(tmp_path)
-    planner = paper_entry.PaperEntry(service.database, service.broker, service.session)
+    planner = paper_entry.PaperEntry(
+        service.database, service.broker, service.session, clock=clock,
+    )
 
     def plan(*codes, now, expand=False):
         data, facts = report(*codes)
@@ -14687,6 +14689,79 @@ def dispatch_wave_fixture(tmp_path):
         return planner.plan(data, facts, now=now, expand_wave=expand)
 
     return service, plan
+
+
+@pytest.mark.parametrize("changes_again", [False, True])
+def test_wave_planner_rechecks_broker_cash_after_concurrent_opening(
+    tmp_path, monkeypatch, changes_again,
+):
+    now = OPEN - timedelta(seconds=1)
+    service, plan = dispatch_wave_fixture(tmp_path, clock=lambda: now)
+    account = service.broker.accounts["paper-us"]
+    account["available"] = "2000"
+    first = plan("AAA", now=PREOPEN)
+    assert service.approve(first["id"], approval(first), now=PREOPEN)
+    service.broker.reply = {
+        "state": "filled", "id": "wave-opening", "filled": 100,
+        "filled_notional": "2000",
+    }
+    lookup_started = Event()
+    dispatch_finished = Event()
+    snapshot = service.broker.snapshot
+    calls = []
+
+    def planning_snapshot():
+        nonlocal now
+        data = snapshot()
+        if current_thread().name.startswith("wave-planner"):
+            calls.append(data["paper-us"]["available"])
+            if len(calls) == 1:
+                now = OPEN
+                lookup_started.set()
+                finished = dispatch_finished.wait(timeout=5)
+                now = OPEN + timedelta(seconds=3)
+                assert finished, "SQLite planning blocked opening dispatch"
+            elif len(calls) == 2 and changes_again:
+                with paper_entry.transaction(service.database) as store:
+                    store.execute(
+                        "UPDATE attempts SET reconciled=? WHERE order_id=?",
+                        (now.isoformat(), "wave-opening"),
+                    )
+        return data
+
+    def dispatch():
+        try:
+            [outcome] = service.submit(first["id"], now=now)
+            assert outcome["state"] == "filled", outcome.get("reason")
+            account["available"] = "0"
+            return outcome
+        finally:
+            dispatch_finished.set()
+
+    monkeypatch.setattr(service.broker, "snapshot", planning_snapshot)
+    with (
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="wave-planner") as pool,
+        ThreadPoolExecutor(max_workers=1) as dispatcher,
+    ):
+        expansion = pool.submit(plan, "AAA", "BBB", now=now, expand=True)
+        assert lookup_started.wait(timeout=8)
+        filled = dispatcher.submit(dispatch).result(timeout=12)
+        expanded = expansion.result(timeout=8)
+    assert calls[:2] == ["2000", "0"]
+    if changes_again:
+        assert expanded["id"] == first["id"]
+        assert len(calls) == 2
+    else:
+        assert expanded["id"] != first["id"]
+        assert any(
+            row.get("code") == "US.BBB"
+            and row["reason"] == "account_or_size_unverified"
+            for row in expanded["skipped"]
+        )
+    assert {line["code"] for line in expanded["lines"]} == {"US.AAA"}
+    [retained] = service.submit(expanded["id"], now=now)
+    assert retained["attempt"] == filled["attempt"]
+    assert [order[0] for order in service.broker.orders] == ["US.AAA"]
 
 
 def reject_and_reconcile_for_retry(service, plan):

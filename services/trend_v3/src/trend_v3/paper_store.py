@@ -106,7 +106,7 @@ def day_owner_lock(root, report_day, *, exclusive=False):
 
 
 @contextmanager
-def readonly_store(path):
+def readonly_store(path, *, snapshot=True):
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -120,7 +120,8 @@ def readonly_store(path):
         raise PermissionError("paper state must be owned by the caller and private")
     database = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)
     try:
-        database.execute("BEGIN")
+        if snapshot:
+            database.execute("BEGIN")
         yield database
     finally:
         database.close()

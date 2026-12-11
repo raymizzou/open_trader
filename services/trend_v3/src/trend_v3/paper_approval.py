@@ -668,7 +668,7 @@ class ApprovalService:
                     item.pop(key, None)
         return result
 
-    def _plan(self, service, artifacts, now, readiness=None, *, expand_wave=False):
+    def _planning_inputs(self, service, artifacts, now, readiness):
         projection, selection, info = artifacts
         report, facts = produce(
             projection,
@@ -704,8 +704,12 @@ class ApprovalService:
                 "release": info["source"]["commit"],
                 "cutoff": info["cutoff"],
             }
-        report = limit_wave_candidates(report, facts, readiness)
-        return service.plan(report, facts, now=now, expand_wave=expand_wave)
+        return limit_wave_candidates(report, facts, readiness), facts
+
+    def _plan(self, service, artifacts, now, readiness=None):
+        return service.plan(
+            *self._planning_inputs(service, artifacts, now, readiness), now=now,
+        )
 
     def evaluate_wave_readiness(self, report_date, artifacts, plan, now):
         try:
@@ -728,7 +732,10 @@ class ApprovalService:
             self.refresh_report(report_date, now=now)
             return self._inspect_report(report_date, now, None)
 
-    def _inspect_report(self, report_date, now, expected_reader):
+    def _inspect_report(
+        self, report_date, now, expected_reader, *, allow_planning=True,
+    ):
+        expansion = None
         with self._locked(report_date):
             artifacts = self.latest_report(report_date, expected_reader=expected_reader)
             current = self._current(report_date)
@@ -754,6 +761,9 @@ class ApprovalService:
             if today > next_day:
                 if not matched:
                     plan = None
+            elif not allow_planning:
+                if not matched:
+                    plan = None
             elif readiness["wave_ready"] and (
                 scope["id"] is None or not matched or expand_wave
                 or self._retry_planning(plan)
@@ -766,10 +776,16 @@ class ApprovalService:
                             )
                             | readiness
                         )
-                    plan = self._plan_for_inspection(
-                        scope, artifacts, plan, matched, now, readiness,
-                        expand_wave=expand_wave,
-                    )
+                    if expand_wave:
+                        if self.live_clock:
+                            now = max(now, self.live_clock())
+                        projected = self._entry(scope, report_date)
+                        if not projected.wave_dispatch_pending(plan, now):
+                            expansion = plan
+                    else:
+                        plan = self._plan_for_inspection(
+                            scope, artifacts, plan, matched, now, readiness,
+                        )
                 except ValueError as error:
                     if (
                         today != next_day
@@ -790,8 +806,27 @@ class ApprovalService:
                 }
             if plan["report_version"] != artifacts[2]["revision"]:
                 raise ApprovalStaleError("日报或模拟盘计划已更新")
-            inspection = self._inspection(artifacts, plan, now) | readiness
-            self._restrict_wave_items(inspection, readiness)
+            if expansion is None:
+                inspection = self._inspection(artifacts, plan, now) | readiness
+                self._restrict_wave_items(inspection, readiness)
+        if expansion is not None:
+            try:
+                self._expand_for_inspection(
+                    scope, artifacts, expansion, now, readiness, expected_reader,
+                )
+            except ValueError as error:
+                live_now = max(now, self.live_clock()) if self.live_clock else now
+                if (
+                    live_now.astimezone(TAIPEI).date() != next_day
+                    or str(error)
+                    != "report date must match the current scheduled report"
+                ):
+                    raise
+            if self.live_clock:
+                now = max(now, self.live_clock())
+            return self._inspect_report(
+                report_date, now, expected_reader, allow_planning=False,
+            )
         if paths and readiness["wave_ready"]:
             inspection["display_synced"] = self._sync_plan_display(inspection, now)
         return inspection
@@ -850,15 +885,51 @@ class ApprovalService:
                 self.synced_plans[date] = identity
             return True
 
-    def _plan_for_inspection(
-        self, scope, artifacts, plan, matched, now, readiness, *, expand_wave=False
+    def _expand_for_inspection(
+        self, scope, artifacts, baseline, now, readiness, expected_reader,
     ):
+        report_date = scope["date"]
+        binding = ("revision", "source", "projection_sha256", "selection_sha256")
+
+        @contextmanager
+        def guard(at):
+            with self._locked(report_date):
+                if self.live_clock:
+                    at = max(at, self.live_clock())
+                latest = self.latest_report(
+                    report_date, expected_reader=expected_reader,
+                )
+                current = self._current(report_date)
+                plan = current[0] if current else None
+                live_scope = self._scope(report_date, plan)
+                paths = wave_pool_paths(
+                    self.evidence, report_date, live_scope["launch"],
+                )
+                live = wave_readiness(report_date, latest, at, paths)
+                yield (
+                    plan is not None
+                    and scope == live_scope
+                    and all(latest[2][key] == artifacts[2][key] for key in binding)
+                    and live == readiness
+                    and _wave_openings_unlocked(plan, latest[0], live)
+                )
+
+        try:
+            with self._live(scope, report_date) as service:
+                service.expand_plan(
+                    lambda at: self._planning_inputs(service, artifacts, at, readiness),
+                    now=now, edition=(baseline["revision"], baseline["report_hash"]),
+                    commit_guard=guard,
+                )
+        except (BrokerUnavailable, OSError):
+            # Inspection can project the current verified plan without broker reads.
+            pass
+
+    def _plan_for_inspection(self, scope, artifacts, plan, matched, now, readiness):
         report_date = scope["date"]
         try:
             with self._live(scope, report_date) as service:
-                return self._plan(
-                    service, artifacts, now, readiness, expand_wave=expand_wave
-                )
+                return self._plan(service, artifacts, now, readiness)
         except (BrokerUnavailable, OSError):
             if matched:
                 return plan

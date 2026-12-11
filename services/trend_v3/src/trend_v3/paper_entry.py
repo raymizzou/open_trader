@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+from contextlib import nullcontext
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
+from sqlite3 import Row
 from zoneinfo import ZoneInfo
 
 from .paper_broker import (
@@ -61,6 +63,7 @@ from .paper_store import (
     prior_owner_matches,
     project_holdings,
     project_verified_holdings,
+    readonly_store,
     save_exit_receipt,
     transaction,
 )
@@ -305,6 +308,101 @@ class PaperEntry:
         self.late_authorizations = set()
 
     def plan(self, report, facts, *, now, was_delivered=None, expand_wave=False):
+        if expand_wave:
+            return self.expand_plan(
+                lambda _: (report, facts), now=now, was_delivered=was_delivered,
+            )
+        with transaction(self.database) as store:
+            plan, commitments = self._prepare_plan(
+                store, report, facts, now, was_delivered, expand_wave=False,
+            )
+            if commitments is None:
+                return plan
+            self._save_plan(store, plan, commitments, now)
+        self._freeze_plan_positions(plan, now)
+        return plan
+
+    def expand_plan(
+        self, lookup, *, now, was_delivered=None, edition=None, commit_guard=None,
+    ):
+        """Prepare outside the writer lock and commit against the checked ledger."""
+        if not self.database.exists():
+            with transaction(self.database):
+                pass
+        # Autocommit reads leave SQLite's writer available during broker calls.
+        # A second connection checks the observed data version with the writer held.
+        with readonly_store(self.database, snapshot=False) as observed:
+            observed.row_factory = Row
+            for _ in range(2):
+                (version,) = observed.execute("PRAGMA data_version").fetchone()
+                now = max(now, self.clock()) if self.clock else now
+                previous, inherited = self._planning_base(observed)
+                if not inherited and previous is not None and edition is not None:
+                    prior_version = (previous["revision"], previous["report_hash"])
+                    if prior_version != edition:
+                        return previous
+                    if self._wave_commitments(observed, previous, now) is None:
+                        return previous
+                try:
+                    report, facts = lookup(now)
+                    plan, commitments = self._prepare_plan(
+                        observed, report, facts, now, was_delivered, expand_wave=True,
+                    )
+                except ValueError:
+                    if observed.execute("PRAGMA data_version").fetchone()[0] != version:
+                        continue
+                    raise
+                if self.check_plan and not self.check_plan(plan):
+                    return self._planning_base(observed)[0]
+                commit_now = max(now, self.clock()) if self.clock else now
+                guard = commit_guard(commit_now) if commit_guard else nullcontext(True)
+                with guard as valid:
+                    if not valid:
+                        return self._planning_base(observed)[0]
+                    with transaction(self.database) as store:
+                        current, inherited = self._planning_base(store)
+                        if self.clock:
+                            commit_now = max(commit_now, self.clock())
+                        expanding = not inherited and current is not None and (
+                            current["revision"] == facts.get("report_revision")
+                            and current["report_hash"] == plan["report_hash"]
+                        )
+                        if expanding:
+                            live = self._wave_commitments(store, current, commit_now)
+                            if live is None:
+                                return current
+                            if commitments is not None and live[1] != commitments[1]:
+                                continue
+                        (live_version,) = observed.execute(
+                            "PRAGMA data_version"
+                        ).fetchone()
+                        if live_version != version:
+                            continue
+                        if commitments is None:
+                            return plan
+                        self._save_plan(store, plan, commitments, commit_now)
+                break
+            else:
+                return self._planning_base(observed)[0]
+        self._freeze_plan_positions(plan, commit_now)
+        return plan
+
+    def wave_dispatch_pending(self, plan, now):
+        with readonly_store(self.database) as store:
+            if store is None:
+                return False
+            store.row_factory = Row
+            current, _ = self.current(store, plan["id"])
+            return (
+                current is not None
+                and self._wave_commitments(store, current, now) is None
+            )
+
+    def _planning_base(self, store):
+        inherited = self.supersedable_prior_plan(store)
+        return (inherited[0], True) if inherited else (self.latest_plan(store), False)
+
+    def _prepare_plan(self, store, report, facts, now, was_delivered, *, expand_wave):
         rows, skipped = candidates(report, facts)
         skipped.extend(facts.get("wave_withheld", ()))
         held_exits = normalize_exit_rows(facts.get("held_exits"))
@@ -326,197 +424,202 @@ class PaperEntry:
                 eligible.append(row)
             else:
                 skipped.append(candidate_gap(row, "missed_open"))
-        with transaction(self.database) as store:
-            superseded = self.supersedable_prior_plan(store)
-            previous = superseded[0] if superseded else self.latest_plan(store)
-            report_hash = facts.get("daily_evidence_hash") or fingerprint(
-                [report, facts]
-            )
-            revision = facts.get("report_revision")
-            expanding = (
-                expand_wave and previous is not None and superseded is None
-                and previous["revision"] == revision
-                and previous["report_hash"] == report_hash
-            )
-            if previous is not None:
-                self.check_revision(previous, revision, report_hash)
-                if (
-                    not expanding and previous["report_hash"] == report_hash
-                    and previous["lines"]
-                ):
-                    still_open_to_confirmation = scheduled and any(
-                        late_trade_date(line, now) for line in previous["lines"]
-                    )
-                    _, created = self.stored_plan(store, previous["id"])
-                    if still_open_to_confirmation or previous_close or (
-                        same_taipei_day
-                        and was_delivered is not None
-                        and was_delivered(previous, created)
-                    ):
-                        return previous
-            exit_only = not same_taipei_day and not previous_close and not eligible
-            if exit_only and not (
-                scheduled and held_exits and report_day is not None
-                and taipei_day == report_day + timedelta(days=1)
+        previous, inherited = self._planning_base(store)
+        report_hash = facts.get("daily_evidence_hash") or fingerprint(
+            [report, facts]
+        )
+        revision = facts.get("report_revision")
+        expanding = (
+            expand_wave and previous is not None and not inherited
+            and previous["revision"] == revision
+            and previous["report_hash"] == report_hash
+        )
+        if previous is not None:
+            self.check_revision(previous, revision, report_hash)
+            if (
+                not expanding and previous["report_hash"] == report_hash
+                and previous["lines"]
             ):
-                raise ValueError("report date must match the current scheduled report")
-            commitments = self._wave_commitments(
-                store, previous, now
-            ) if expanding else ({}, {}, [])
-            if commitments is None:
-                return previous
-            approvals, decisions, preserved = commitments
-            saved_openings = {
-                self.economic_key(line): line
-                for line in preserved if line.get("action") not in EXIT_ACTIONS
-            }
-            if saved_openings:
-                new_openings = []
-                for row in eligible:
-                    if (line := saved_openings.get(self.economic_key(row))) is None:
-                        new_openings.append(row)
-                    elif paths := row.get("observation_paths"):
-                        line["observation_paths"] = sorted(
-                            set(line.get("observation_paths", ())).union(paths)
-                        )
-                eligible = new_openings
-            reservations = self._carried_opening_reservations(
-                store, previous, saved_openings.values(), approvals, decisions, now
-            )
-            lines = self.size_candidates(
-                store, eligible, skipped, now, reservations=reservations
-            )
-            lines.extend(saved_openings.values())
-            content = {
-                "date": report.get("date"),
-                "report_version": facts.get("report_version"),
-                "revision": revision,
-                "report_hash": report_hash,
-                "lines": lines,
-                "skipped": skipped,
-                "owner": self.session["owner"],
-                "session": self.session["id"],
-                "display_reason_version": 1,
-            }
-            if "daily_bridge_routes" in facts:
-                content["manual"] = self.manual_candidates(facts["daily_bridge_routes"])
-                content["report_context"] = facts["report_context"]
-                content["observations"] = observation_status(
-                    facts["daily_bridge_routes"], lines, skipped, content["manual"]
+                still_open_to_confirmation = scheduled and any(
+                    late_trade_date(line, now) for line in previous["lines"]
                 )
-            saved_exit_lines = [
-                line for line in preserved if line.get("action") in EXIT_ACTIONS
+                _, created = self.stored_plan(store, previous["id"])
+                if still_open_to_confirmation or previous_close or (
+                    same_taipei_day
+                    and was_delivered is not None
+                    and was_delivered(previous, created)
+                ):
+                    return previous, None
+        exit_only = not same_taipei_day and not previous_close and not eligible
+        if exit_only and not (
+            scheduled and held_exits and report_day is not None
+            and taipei_day == report_day + timedelta(days=1)
+        ):
+            raise ValueError("report date must match the current scheduled report")
+        commitments = self._wave_commitments(
+            store, previous, now
+        ) if expanding else ({}, {}, [])
+        if commitments is None:
+            return previous, None
+        approvals, decisions, preserved = commitments
+        saved_openings = {
+            self.economic_key(line): line
+            for line in preserved if line.get("action") not in EXIT_ACTIONS
+        }
+        if saved_openings:
+            new_openings = []
+            for row in eligible:
+                if (line := saved_openings.get(self.economic_key(row))) is None:
+                    new_openings.append(row)
+                elif paths := row.get("observation_paths"):
+                    line["observation_paths"] = sorted(
+                        set(line.get("observation_paths", ())).union(paths)
+                    )
+            eligible = new_openings
+        reservations = self._carried_opening_reservations(
+            store, previous, saved_openings.values(), approvals, decisions, now
+        )
+        lines = self.size_candidates(
+            store, eligible, skipped, now, reservations=reservations
+        )
+        lines.extend(saved_openings.values())
+        content = {
+            "date": report.get("date"),
+            "report_version": facts.get("report_version"),
+            "revision": revision,
+            "report_hash": report_hash,
+            "lines": lines,
+            "skipped": skipped,
+            "owner": self.session["owner"],
+            "session": self.session["id"],
+            "display_reason_version": 1,
+        }
+        if "daily_bridge_routes" in facts:
+            content["manual"] = self.manual_candidates(facts["daily_bridge_routes"])
+            content["report_context"] = facts["report_context"]
+            content["observations"] = observation_status(
+                facts["daily_bridge_routes"], lines, skipped, content["manual"]
+            )
+        saved_exit_lines = [
+            line for line in preserved if line.get("action") in EXIT_ACTIONS
+        ]
+        saved_positions = {
+            (line["code"], line["position_key"]) for line in saved_exit_lines
+        }
+        if held_exits or saved_positions:
+            exits = []
+            for row in held_exits:
+                if (row["code"], row.get("position")) in saved_positions:
+                    continue
+                if row["state"] == "due":
+                    line, skip_reason = plan_exit_line(
+                        self.broker, row, report["date"], now,
+                        report_version=facts.get("report_version"),
+                    )
+                    if (
+                        exit_only and line is not None
+                        and not late_trade_date(line, now)
+                    ):
+                        line = None
+                    if skip_reason == TRIM_BELOW_MINIMUM:
+                        row = row | {"state": "skipped", "reason": skip_reason}
+                        skipped.append({"code": row["code"], "reason": skip_reason})
+                    elif (
+                        line is not None
+                        and line.get("exit_kind") == "trim-third"
+                        and (previous_trim := self.attempt(store, line)) is not None
+                        and previous_trim["state"] != "skipped"
+                    ):
+                        row = row | {"state": "clear"}
+                    elif line is not None and same_round_available(store, line):
+                        lines.append(line)
+                        if row.get("product") == "crypto":
+                            row = row | {"order_quantity": line["quantity"]}
+                    else:
+                        row = row | {"state": "pending"}
+                exits.append(row)
+            saved_exits = [
+                row for row in (previous or {}).get("held_exits", ())
+                if (row["code"], row.get("position")) in saved_positions
             ]
-            saved_positions = {
-                (line["code"], line["position_key"]) for line in saved_exit_lines
-            }
-            if held_exits or saved_positions:
-                exits = []
-                for row in held_exits:
-                    if (row["code"], row.get("position")) in saved_positions:
-                        continue
-                    if row["state"] == "due":
-                        line, skip_reason = plan_exit_line(
-                            self.broker, row, report["date"], now,
-                            report_version=facts.get("report_version"),
-                        )
-                        if (
-                            exit_only and line is not None
-                            and not late_trade_date(line, now)
-                        ):
-                            line = None
-                        if skip_reason == TRIM_BELOW_MINIMUM:
-                            row = row | {"state": "skipped", "reason": skip_reason}
-                            skipped.append({"code": row["code"], "reason": skip_reason})
-                        elif (
-                            line is not None
-                            and line.get("exit_kind") == "trim-third"
-                            and (previous_trim := self.attempt(store, line)) is not None
-                            and previous_trim["state"] != "skipped"
-                        ):
-                            row = row | {"state": "clear"}
-                        elif line is not None and same_round_available(store, line):
-                            lines.append(line)
-                            if row.get("product") == "crypto":
-                                row = row | {"order_quantity": line["quantity"]}
-                        else:
-                            row = row | {"state": "pending"}
-                    exits.append(row)
-                saved_exits = [
-                    row for row in (previous or {}).get("held_exits", ())
-                    if (row["code"], row.get("position")) in saved_positions
-                ]
-                content["held_exits"] = [
-                    *public_exits(exits, include_position=True), *saved_exits,
-                ]
-                content["report_context"] = facts["report_context"]
-            lines.extend(saved_exit_lines)
-            if exit_only and not lines:
-                raise ValueError("report date must match the current scheduled report")
-            scope = getattr(self.broker, "account_scope", dict)()
-            content["account_scope"] = (
-                {line["account"]: scope[line["account"]]
-                 for line in lines if line["account"] in scope}
-                if lines else scope
+            content["held_exits"] = [
+                *public_exits(exits, include_position=True), *saved_exits,
+            ]
+            content["report_context"] = facts["report_context"]
+        lines.extend(saved_exit_lines)
+        if exit_only and not lines:
+            raise ValueError("report date must match the current scheduled report")
+        scope = getattr(self.broker, "account_scope", dict)()
+        content["account_scope"] = (
+            {line["account"]: scope[line["account"]]
+             for line in lines if line["account"] in scope}
+            if lines else scope
+        )
+        if preserved:
+            frozen_scope = previous.get("account_scope", {})
+            for alias in {line["account"] for line in preserved}:
+                if (
+                    alias in content["account_scope"]
+                    and content["account_scope"][alias] != frozen_scope.get(alias)
+                ):
+                    raise BrokerUnavailable(
+                        "paper account scope changed during expansion"
+                    )
+                if alias in frozen_scope:
+                    content["account_scope"][alias] = frozen_scope[alias]
+            carried_plans = {}
+            for line in saved_openings.values():
+                if (attempt := self.attempt(store, line)) is None:
+                    continue
+                sources = self._attempt_plan_ids(store, previous, line)
+                if (
+                    attempt["plan"] in sources
+                    and same_opening_approval_line(content, line, previous)
+                ):
+                    carried_plans[line["item"]] = sorted(sources)
+            if carried_plans:
+                content["carried_attempt_plans"] = carried_plans
+            approval_sources = {}
+            for line in preserved:
+                approval = approvals.get(line["item"])
+                if (
+                    approval is not None
+                    and quantity_decimal(approval["quantity"]) > 0
+                    and instant(approval["at"]) < instant(line["opens_at"])
+                    and (proof := self.opening_event(
+                        store, previous, line, approval["at"]
+                    )) is not None
+                ):
+                    approval_sources[line["item"]] = proof[1]
+            if approval_sources:
+                content["opening_approval_plans"] = approval_sources
+        content_hash = fingerprint(content)
+        if previous and previous["content_hash"] == content_hash:
+            return previous, None
+        plan = {
+            "id": fingerprint([content_hash, previous["id"] if previous else None]),
+            "content_hash": content_hash,
+            **content,
+        }
+        return plan, (approvals, decisions, preserved)
+
+    def _save_plan(self, store, plan, commitments, now):
+        store.execute(
+            "INSERT OR IGNORE INTO plans VALUES (?, ?, ?, ?)",
+            (plan["id"], plan["date"], encode(plan), now.isoformat()),
+        )
+        approvals, decisions, preserved = commitments
+        if preserved:
+            self._copy_wave_commitments(
+                store, plan["id"], preserved, approvals, decisions
             )
-            if preserved:
-                frozen_scope = previous.get("account_scope", {})
-                for alias in {line["account"] for line in preserved}:
-                    if (
-                        alias in content["account_scope"]
-                        and content["account_scope"][alias] != frozen_scope.get(alias)
-                    ):
-                        raise BrokerUnavailable(
-                            "paper account scope changed during expansion"
-                        )
-                    if alias in frozen_scope:
-                        content["account_scope"][alias] = frozen_scope[alias]
-                carried_plans = {}
-                for line in saved_openings.values():
-                    if (attempt := self.attempt(store, line)) is None:
-                        continue
-                    sources = self._attempt_plan_ids(store, previous, line)
-                    if (
-                        attempt["plan"] in sources
-                        and same_opening_approval_line(content, line, previous)
-                    ):
-                        carried_plans[line["item"]] = sorted(sources)
-                if carried_plans:
-                    content["carried_attempt_plans"] = carried_plans
-                approval_sources = {}
-                for line in preserved:
-                    approval = approvals.get(line["item"])
-                    if (
-                        approval is not None
-                        and quantity_decimal(approval["quantity"]) > 0
-                        and instant(approval["at"]) < instant(line["opens_at"])
-                        and (proof := self.opening_event(
-                            store, previous, line, approval["at"]
-                        )) is not None
-                    ):
-                        approval_sources[line["item"]] = proof[1]
-                if approval_sources:
-                    content["opening_approval_plans"] = approval_sources
-            content_hash = fingerprint(content)
-            if previous and previous["content_hash"] == content_hash:
-                return previous
-            plan = {
-                "id": fingerprint([content_hash, previous["id"] if previous else None]),
-                "content_hash": content_hash,
-                **content,
-            }
-            store.execute(
-                "INSERT OR IGNORE INTO plans VALUES (?, ?, ?, ?)",
-                (plan["id"], plan["date"], encode(plan), now.isoformat()),
-            )
-            if preserved:
-                self._copy_wave_commitments(
-                    store, plan["id"], preserved, approvals, decisions
-                )
-            store.execute(
-                "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
-                (plan["date"], plan["id"]),
-            )
+        store.execute(
+            "INSERT OR REPLACE INTO current_plan VALUES (?, ?)",
+            (plan["date"], plan["id"]),
+        )
+
+    def _freeze_plan_positions(self, plan, now):
+        lines = plan["lines"]
         if lines and attempt_route_reader(self.broker) is not None:
             active_routes = {
                 self.frozen_route_key(plan, line) for line in lines
@@ -524,7 +627,6 @@ class PaperEntry:
             self.freeze_positions(now, routes=active_routes)
         else:
             self.freeze_positions(now)
-        return plan
 
     def _wave_commitments(self, store, previous, now):
         """Preserve settled commitments and defer an opening with dispatch due."""

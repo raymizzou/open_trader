@@ -2054,6 +2054,104 @@ def test_wave_expansion_preserves_pending_intraday_dispatch(
     )
 
 
+@pytest.mark.parametrize("start", ["before-open", "at-open", "finish-in-wake"])
+def test_wave_lookup_does_not_take_the_opening_dispatch_window(
+    tmp_path, monkeypatch, start,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+    from threading import Event, current_thread
+    from types import SimpleNamespace
+
+    from test_paper_crypto_exec import FilledOpenD
+
+    from trend_v3 import paper_approval
+
+    opens = test_paper_entry.OPEN
+    clock = SimpleNamespace(now=opens - timedelta(seconds=20))
+    sdk = FilledOpenD()
+    service, _, _ = approval_case(
+        tmp_path, eth=True, stock=True, sdk=sdk, cutoff=clock.now,
+        clock=lambda: clock.now,
+    )
+    ready = ["Verified board group"]
+
+    def readiness(*_args):
+        return {
+            "wave_ready": True,
+            "openings_ready": True,
+            "ready_classes": ready.copy(),
+            "waiting_classes": [],
+            "pending_drill_classes": [] if len(ready) == 2 else ["Short crypto"],
+        }
+
+    monkeypatch.setattr(paper_approval, "wave_readiness", readiness)
+    initial = service.inspect_report(DAY)
+    stock = next(item for item in initial["items"] if item["code"] == "US.ABC")
+    assert service.decide(**request_for(stock, initial))["item"]["state"] == (
+        "queued_preopen"
+    )
+    ready.append("Short crypto")
+    clock.now = opens if start == "at-open" else opens - timedelta(seconds=1)
+    lookup_started = Event()
+    inspection_ready = Event()
+    dispatch_finished = Event()
+    lookups = []
+    produce = paper_approval.produce
+
+    def lookup(*args, **kwargs):
+        if current_thread().name.startswith("wave-inspection"):
+            lookups.append(clock.now)
+            if len(lookups) == 1:
+                if start == "finish-in-wake":
+                    clock.now = opens + timedelta(seconds=1)
+                else:
+                    clock.now = opens
+                    lookup_started.set()
+                    inspection_ready.set()
+                    finished = dispatch_finished.wait(timeout=5)
+                    clock.now = opens + timedelta(seconds=3)
+                    assert finished, "broker planning blocked opening dispatch"
+        return produce(*args, **kwargs)
+
+    def inspect():
+        try:
+            return service.inspect_report(DAY)
+        finally:
+            inspection_ready.set()
+
+    def dispatch():
+        try:
+            return service.dispatch_due_openings(DAY)
+        finally:
+            dispatch_finished.set()
+
+    monkeypatch.setattr(paper_approval, "produce", lookup)
+    with ThreadPoolExecutor(
+        max_workers=2, thread_name_prefix="wave-inspection",
+    ) as pool:
+        inspection = pool.submit(inspect)
+        assert inspection_ready.wait(timeout=8)
+        if start == "finish-in-wake" or not lookup_started.is_set():
+            result = inspection.result(timeout=8)
+            assert result["plan_id"] == initial["plan_id"]
+        opening = pool.submit(dispatch)
+        [outcome] = opening.result(timeout=8)
+        assert outcome["state"] == "filled", outcome.get("reason")
+        result = inspection.result(timeout=8)
+
+    if start == "at-open":
+        assert not lookups
+    if start == "before-open":
+        assert result["plan_id"] != initial["plan_id"]
+    expanded = service.inspect_report(DAY)
+    assert expanded["plan_id"] != initial["plan_id"]
+    items = {item["code"]: item for item in expanded["items"]}
+    assert items["US.ABC"]["order_id"] == "paper-a"
+    assert items["CC.ETHUSDT"]["state"] == "actionable"
+    assert [order["code"] for order in sdk.writes] == ["US.ABC"]
+
+
 @pytest.mark.parametrize("complete", [True, False])
 def test_readable_board_replaces_archived_class_key_with_current_page_key(
     tmp_path, complete,

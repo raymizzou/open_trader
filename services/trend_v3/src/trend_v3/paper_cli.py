@@ -266,34 +266,71 @@ def plan_report(
     readiness=None,
     expand_wave=False,
 ):
-    report, selection, info = artifacts
-    report, facts = produce(
-        report,
-        selection,
-        info,
-        evidence_dir,
-        service.broker,
-        now,
-        allow_late=service.session["kind"] == "scheduled",
-    )
-    if "held_exits" in selection and service.session["kind"] == "scheduled":
-        from .paper_approval import _inspection_exits
-
-        facts["held_exits"] = _inspection_exits(
-            artifacts, evidence_dir / info["report_date"]
+    def lookup(at):
+        report, selection, info = artifacts
+        report, facts = produce(
+            report,
+            selection,
+            info,
+            evidence_dir,
+            service.broker,
+            at,
+            allow_late=service.session["kind"] == "scheduled",
         )
-        facts["report_context"] = {
-            "release": info["source"]["commit"],
-            "cutoff": info["cutoff"],
-        }
-    if readiness is not None:
-        from .paper_approval import limit_wave_candidates
+        if "held_exits" in selection and service.session["kind"] == "scheduled":
+            from .paper_approval import _inspection_exits
 
-        report = limit_wave_candidates(report, facts, readiness)
+            facts["held_exits"] = _inspection_exits(
+                artifacts, evidence_dir / info["report_date"]
+            )
+            facts["report_context"] = {
+                "release": info["source"]["commit"],
+                "cutoff": info["cutoff"],
+            }
+        if readiness is not None:
+            from .paper_approval import limit_wave_candidates
+
+            report = limit_wave_candidates(report, facts, readiness)
+        return report, facts
+
+    if expand_wave:
+        from .paper_approval import wave_pool_paths, wave_readiness
+
+        @contextmanager
+        def guard(at):
+            if readiness is None:
+                yield True
+            else:
+                if clock:
+                    at = max(at, clock())
+                paths = wave_pool_paths(
+                    evidence_dir, service.session["date"], service.session["launch"],
+                )
+                latest = latest_report(
+                    evidence_dir.parents[1], service.session["date"],
+                    artifacts[2]["source"]["commit"], source_only=True,
+                )
+                keys = ("revision", "source", "projection_sha256", "selection_sha256")
+                same_report = all(latest[2][key] == artifacts[2][key] for key in keys)
+                yield wave_readiness(
+                    service.session["date"], latest, at, paths,
+                ) == readiness and same_report
+
+        info = artifacts[2]
+        digest = sha256(
+            (info["projection_sha256"] + info["selection_sha256"]).encode()
+        ).hexdigest()
+        return public_plan(
+            service.expand_plan(
+                lookup, now=clock() if clock else now, was_delivered=was_delivered,
+                edition=(int(info["revision"][1:]), digest),
+                commit_guard=guard,
+            )
+        )
+    report, facts = lookup(now)
     return public_plan(
         service.plan(
-            report, facts, now=clock() if clock else now,
-            was_delivered=was_delivered, expand_wave=expand_wave,
+            report, facts, now=clock() if clock else now, was_delivered=was_delivered,
         )
     )
 
