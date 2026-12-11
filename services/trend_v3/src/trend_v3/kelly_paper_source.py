@@ -11,6 +11,7 @@ from pathlib import Path
 from .paper_authority import latest_report, read_json, require_private_dir, strict_json
 from .paper_entry import (
     PaperEntry,
+    carried_attempt_plan_ids,
     fingerprint,
     late_deadline,
     late_trade_date,
@@ -520,10 +521,14 @@ def authorized_attempt(token, snapshot):
         elif dispatch is not None and dispatch["mode"] != "opening":
             raise ValueError("opening dispatch mode is unverified")
     else:
+        approval_plans.update({
+            source_id: snapshot.plans[source_id]
+            for source_id in carried_attempt_plan_ids(plan, line, snapshot.plans.get)
+        })
         (previous,) = [
             row
             for row in snapshot.attempts
-            if row["plan"] == plan["id"]
+            if row["plan"] in approval_plans
             and row["economic_key"] == economic_key
             and row["number"] == number - 1
             and row["item"] == attempt["item"]

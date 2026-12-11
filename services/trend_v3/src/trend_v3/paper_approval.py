@@ -1713,11 +1713,77 @@ def _board_time(raw, start, end):
     return None
 
 
+def _board_page(board, start, end):
+    return _board_time(board.get("page_timestamp"), start, end) or _board_time(
+        board.get("page_time_iso"), start, end
+    )
+
+
+def _archived_class_key(row, page_key):
+    if text(row.get("version")) and ("source" not in row or text(row.get("source"))):
+        return ["class", row["version"]]
+    return ["page", page_key] if page_key is not None else None
+
+
+def _archived_strength(row):
+    raw = str(row.get("strength")).removesuffix(" / 100")
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", raw):
+        if (strength := decimal(raw)) is not None and strength <= 100:
+            return strength
+    return None
+
+
+def _same_page_archived_subset(board, baseline):
+    if (
+        board.get("header_count") not in (None, baseline.get("header_count"))
+        or board.get("removed_count") not in (None, baseline.get("removed_count") or 0)
+    ):
+        return False
+    previous_rows = {
+        row["name"]: row
+        for row in baseline.get("rows", ())
+        if isinstance(row, dict) and text(row.get("name"))
+    }
+    page = baseline.get("page_timestamp")
+    for row in board.get("rows", ()):
+        old = (
+            previous_rows.get(row["name"])
+            if isinstance(row, dict) and text(row.get("name")) else None
+        )
+        if old is None:
+            return False
+        strength = _archived_strength(row)
+        valid, signals = parse_row_signals(row)
+        old_valid, old_signals = parse_row_signals(old)
+        if (
+            _archived_class_key(row, page) != _archived_class_key(old, page)
+            or row.get("row_date") not in (None, old.get("row_date"))
+            or (text(row.get("market")) and row["market"] != old.get("market"))
+            or ("indicator" in row and row["indicator"] != old.get("indicator"))
+            or ("temperature" in row) != ("temperature" in old)
+            or row.get("temperature") != old.get("temperature")
+            or not (valid and old_valid and signals == old_signals)
+            or (strength is not None and strength != _archived_strength(old))
+        ):
+            return False
+    return True
+
+
 def _archived_parents(boards, start, end):
     facts = {}
+    baseline = None
     for observed_at, board in boards:
-        raw = board.get("page_time_iso") or board.get("page_timestamp")
-        page = _board_time(raw, start, end)
+        page = _board_page(board, start, end)
+        if board.get("complete") is True:
+            baseline = board
+        elif (
+            baseline is not None and page is not None
+            and page == _board_page(baseline, start, end)
+            and _same_page_archived_subset(board, baseline)
+        ):
+            continue
+        else:
+            baseline = None
         page_timestamp = board.get("page_timestamp")
         page_key = (
             page_timestamp if instant(page_timestamp) is not None
@@ -1729,22 +1795,32 @@ def _archived_parents(boards, start, end):
                 continue
             name = row["name"]
             previous, changed_at = facts.get(name, ({}, observed_at))
-            updates = {}
             row_date = day(row.get("row_date"))
-            strength = decimal(row.get("strength"))
+            strength = _archived_strength(row)
             temperature = row.get("temperature")
             valid, signals = parse_row_signals(row)
-            complete = board.get("complete")
-            usable = complete is True or (
-                complete is None and row_date is not None and strength is not None
-                and temperature in TEMPERATURES and valid and signals is not None
+            disqualified = (
+                not valid
+                and any(row.get(field) is not None for field in ("signals", "labels"))
+            ) or (
+                temperature in TEMPERATURES and not any(
+                    parent_temperature_direction_ok(temperature, side, row)
+                    for side in ("long", "short")
+                )
             )
-            if text(row.get("version")) and (
-                "source" not in row or text(row.get("source"))
-            ):
-                updates["version_key"] = ["class", row["version"]]
-            elif page_key is not None and (usable or "version_key" not in previous):
-                updates["version_key"] = ["page", page_key]
+            usable = board.get("complete") is True or (
+                row_date is not None and (
+                    strength is not None or (
+                        text(row.get("source"))
+                        and row.get("indicator") != "flashing_yellow" and disqualified
+                    )
+                )
+            )
+            if not usable and previous:
+                continue
+            updates = {}
+            if version_key := _archived_class_key(row, page_key):
+                updates["version_key"] = version_key
             if row_date is not None:
                 updates["row_date"] = row["row_date"]
             if strength is not None:
@@ -1813,7 +1889,7 @@ def wave_readiness(report_date, artifacts, now, paths):
             and (observed := instant(board.get("observed_at"))) is not None
             and observed <= cutoff
         ),
-        key=lambda item: item[0],
+        key=lambda item: (_board_page(item[1], start, end) or item[0], item[0]),
     )
     latest = boards[-1][1] if boards else {}
     parents = _archived_parents(boards, start, end)

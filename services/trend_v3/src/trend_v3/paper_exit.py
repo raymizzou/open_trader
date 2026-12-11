@@ -29,6 +29,7 @@ from .paper_evidence import (
     quantity_value,
     step_size_for,
     target,
+    text,
 )
 from .paper_public import FLAT_REASON
 
@@ -1107,6 +1108,54 @@ def danger_authorization(plan, line, row, info, launch):
     }
 
 
+def _usable_exit_proof(proof):
+    return (
+        isinstance(proof, dict) and isinstance(proof.get("labels"), list)
+        and all(text(label) for label in proof["labels"])
+    )
+
+
+def _complete_due_exit(row):
+    from .paper_facts import EQUITIES
+
+    origin, proof = row.get("origin"), row.get("proof")
+    position = quantity_decimal(row.get("quantity"))
+    if not (
+        isinstance(origin, dict)
+        and all(text(origin.get(key)) for key in (
+            "account", "account_identity", "attempt", "currency",
+            "economic_instrument", "plan",
+        ))
+        and isinstance(origin.get("account_scope"), dict)
+        and isinstance(origin.get("open_fills"), dict)
+        and origin["attempt"] in origin["open_fills"]
+        and all(
+            isinstance(fill, dict) and text(fill.get("order"))
+            and (quantity_decimal(fill.get("quantity")) or 0) > 0
+            and (decimal(fill.get("notional")) or 0) > 0
+            for fill in origin["open_fills"].values()
+        )
+        and (decimal(origin.get("average_entry")) or 0) > 0
+        and _usable_exit_proof(proof) and day(proof.get("data_date")) is not None
+        and position is not None and position > 0
+        and identity(row.get("instrument_id")) is not None and text(row.get("market"))
+    ):
+        return False
+    if row.get("product") == "crypto":
+        return (
+            (row.get("action"), row.get("direction"))
+            in (("exit-long", "long"), ("exit-short", "short"))
+            and row.get("exit_kind") in ("trim-third", "full-close")
+            and (quantity_decimal(origin.get("step_size")) or 0) > 0
+        )
+    exchange, _, symbol = row["code"].partition(".")
+    return (
+        exchange in EQUITIES and text(symbol)
+        and position == position.to_integral_value()
+        and type(origin.get("lot")) is int and origin["lot"] > 0
+    )
+
+
 def normalize_exit_rows(rows, *, verified=True):
     if not isinstance(rows, (list, tuple)):
         return []
@@ -1115,11 +1164,18 @@ def normalize_exit_rows(rows, *, verified=True):
         if (
             verified
             and row.get("state") in ("due", "pending", "clear")
-            and "position" in row
+            and text(row.get("position"))
+            and (
+                row.get("product") != "crypto"
+                or row.get("direction") in ("long", "short")
+            )
+            and (row["state"] != "due" or _complete_due_exit(row))
         )
         else {
             "code": row["code"],
-            "position": row.get("position"),
+            "position": (
+                row["position"] if isinstance(row.get("position"), str) else None
+            ),
             "state": "pending",
             "reason": "exit_origin_or_order_unverified",
         }
@@ -1134,7 +1190,13 @@ def public_exits(rows, *, include_position=False):
             "code": row["code"],
             "state": row["state"],
             **({"position": row["position"]} if include_position else {}),
-            "labels": exit_reasons(row) if "proof" in row else [],
+            "labels": (
+                exit_reasons(row)
+                if _usable_exit_proof(row.get("proof")) and (
+                    row.get("product") != "crypto"
+                    or row.get("direction") in ("long", "short")
+                ) else []
+            ),
             "quantity": (
                 row.get("order_quantity") if row.get("product") == "crypto"
                 else row.get("quantity")
@@ -1144,7 +1206,8 @@ def public_exits(rows, *, include_position=False):
                 "product": "crypto", "currency": "USDT", "direction": row["direction"],
                 "position_quantity": row.get("quantity"),
                 **{key: row[key] for key in ("action", "exit_kind") if key in row},
-            } if row.get("product") == "crypto" else {}),
+            } if row.get("product") == "crypto"
+                 and row.get("direction") in ("long", "short") else {}),
         }
         for row in rows
         if row["state"] != "clear"
@@ -1311,11 +1374,11 @@ def _stock_exit_line(broker, row, report_day, now):
     from .paper_facts import EQUITIES, FactsMissing, quotes, session_time
     from .paper_futu import BrokerUnavailable
 
-    origin = row["origin"]
-    exchange = row["code"].split(".")[0]
-    if exchange not in EQUITIES:
-        return None
     try:
+        origin = row["origin"]
+        exchange = row["code"].split(".")[0]
+        if exchange not in EQUITIES:
+            return None
         account = broker.planning_account(
             exchange,
             "stock",

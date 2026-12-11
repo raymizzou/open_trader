@@ -14567,3 +14567,128 @@ def test_preopen_hk_future_uses_its_own_verified_calendar(tmp_path):
         )
         == "parent_market_data_unverified"
     )
+
+
+@pytest.mark.parametrize("reservation", ["preopen", "active", "retry", "expired_retry"])
+def test_wave_expansion_sizes_new_opening_after_carried_commitments(
+    tmp_path, reservation
+):
+    service = make_service(tmp_path)
+    broker = service.broker
+    account = broker.accounts["paper-us"]
+    account["available"] = "4000" if reservation == "active" else "2000"
+
+    def plan(*codes, now, expand=False):
+        data, facts = report(*codes)
+        facts.update(
+            report_revision=2, report_version="v02", daily_evidence_hash="a" * 64,
+        )
+        return service.plan(data, facts, now=now, expand_wave=expand)
+
+    first = plan("AAA", now=PREOPEN)
+    [approved] = first["lines"]
+    assert approved["notional"] == "2000"
+    assert service.approve(first["id"], approval(first), now=PREOPEN)
+    at = PREOPEN + timedelta(minutes=1)
+    if reservation == "active":
+        [active] = service.submit(first["id"], now=OPEN)
+        assert active["state"] == "active"
+        account["available"] = "2000"
+        account["orders"] = [{
+            "id": broker.reply["id"], "token": active["attempt"], "code": "US.AAA",
+            "currency": "USD", "quantity": 100, "notional": "2000", "state": "active",
+        }]
+        at = OPEN + timedelta(seconds=1)
+    elif reservation in {"retry", "expired_retry"}:
+        broker.reply = broker.reconciled = {
+            "state": "rejected", "id": "rejected-1", "filled": 0,
+        }
+        [rejected] = service.submit(first["id"], now=OPEN)
+        at = OPEN + timedelta(seconds=2)
+        service.reconcile(first["id"], now=at - timedelta(seconds=1))
+        assert service.approve(
+            first["id"], retry_reply(first, rejected, at, 100), now=at,
+        )
+        if reservation == "expired_retry":
+            at += paper_entry.RETRY_EXPIRY + timedelta(seconds=1)
+    second = plan("AAA", "BBB", now=at, expand=True)
+    assert second["id"] != first["id"]
+    if reservation in {"active", "expired_retry"}:
+        assert {line["code"] for line in second["lines"]} == {"US.AAA", "US.BBB"}
+        return
+    assert second["lines"] == [approved]
+    assert any(
+        gap.get("code") == "US.BBB" and gap["reason"] == "account_or_size_unverified"
+        for gap in second["skipped"]
+    ), second["skipped"]
+    if reservation == "preopen":
+        assert service.submit(second["id"], now=OPEN)[0]["state"] == "active"
+        assert [order[0] for order in broker.orders] == ["US.AAA"]
+
+
+@pytest.mark.parametrize("retry_on_predecessor", [False, True])
+def test_wave_expansion_allows_exact_carried_reconciled_opening_retry(
+    tmp_path, retry_on_predecessor
+):
+    from trend_v3.kelly_paper_source import (
+        FrozenReport,
+        authorized_attempt,
+        execution_snapshot,
+    )
+
+    service = make_service(tmp_path)
+    broker = service.broker
+    broker.account_scope = lambda: {
+        "paper-us": {"identity": "fixture-us-account", "currency": "USD"}
+    }
+    frozen = FrozenReport({}, {}, {
+        "report_date": DAY, "revision": "v02",
+        "projection_sha256": "a" * 64, "selection_sha256": "b" * 64,
+    })
+
+    def plan(*codes, now, expand=False):
+        data, facts = report(*codes)
+        facts.update(
+            report_revision=2, report_version="v02", daily_evidence_hash=frozen.digest,
+        )
+        return service.plan(data, facts, now=now, expand_wave=expand)
+
+    first = plan("AAA", now=PREOPEN)
+    [line] = first["lines"]
+    assert service.approve(first["id"], approval(first), now=PREOPEN)
+    broker.reply = broker.reconciled = {
+        "state": "rejected", "id": "rejected-1", "filled": 0,
+    }
+    [rejected] = service.submit(first["id"], now=OPEN)
+    assert rejected["state"] == "rejected" and rejected["remaining"] == 100
+    at = OPEN + timedelta(seconds=1)
+    service.reconcile(first["id"], now=at)
+    at += timedelta(seconds=1)
+    if retry_on_predecessor:
+        assert service.approve(
+            first["id"], retry_reply(first, rejected, at, 100), now=at,
+        )
+    expanded = plan("AAA", "BBB", now=at, expand=True)
+    expanded = plan("AAA", "BBB", "CCC", now=at, expand=True)
+    assert expanded["id"] != first["id"] and line in expanded["lines"]
+    assert len(broker.orders) == 1
+    at += timedelta(seconds=1)
+    if not retry_on_predecessor:
+        reply = retry_reply(expanded | {"lines": [line]}, rejected, at, 100)
+        reply["delivered_at"] = at.isoformat()
+        assert not service.approve(
+            expanded["id"],
+            reply | {"items": [reply["items"][0] | {"quantity": 99}]},
+            now=at,
+        )
+        assert service.approve(expanded["id"], reply, now=at)
+    broker.reply = {
+        "state": "filled", "id": "retry-2", "filled": 100, "filled_notional": "2000",
+    }
+    [filled] = service.submit(expanded["id"], now=at, retry=True, item=line["item"])
+    assert filled["state"] == "filled" and len(broker.orders) == 2
+    service.submit(expanded["id"], now=at, retry=True, item=line["item"])
+    assert len(broker.orders) == 2
+    snapshot = execution_snapshot(service.database, frozen)
+    attempt, terms, _, _ = authorized_attempt(filled["attempt"], snapshot)
+    assert attempt["order_id"] == "retry-2" and terms["item"] == line["item"]

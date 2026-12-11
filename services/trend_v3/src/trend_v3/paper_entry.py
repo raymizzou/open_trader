@@ -173,6 +173,14 @@ def same_opening_approval_line(plan, line, source):
     )
 
 
+def carried_attempt_plan_ids(plan, line, load_plan):
+    return {
+        source_id
+        for source_id in plan.get("carried_attempt_plans", {}).get(line["item"], ())
+        if same_opening_approval_line(plan, line, load_plan(source_id))
+    }
+
+
 def late_trade_date(line, at):
     if line["product"] == "crypto":
         return (
@@ -369,7 +377,12 @@ class PaperEntry:
                             set(line.get("observation_paths", ())).union(paths)
                         )
                 eligible = new_openings
-            lines = self.size_candidates(store, eligible, skipped, now)
+            reservations = self._carried_opening_reservations(
+                store, previous, saved_openings.values(), approvals, decisions, now
+            )
+            lines = self.size_candidates(
+                store, eligible, skipped, now, reservations=reservations
+            )
             lines.extend(saved_openings.values())
             content = {
                 "date": report.get("date"),
@@ -455,6 +468,18 @@ class PaperEntry:
                         )
                     if alias in frozen_scope:
                         content["account_scope"][alias] = frozen_scope[alias]
+                carried_plans = {}
+                for line in saved_openings.values():
+                    if (attempt := self.attempt(store, line)) is None:
+                        continue
+                    sources = self._attempt_plan_ids(store, previous, line)
+                    if (
+                        attempt["plan"] in sources
+                        and same_opening_approval_line(content, line, previous)
+                    ):
+                        carried_plans[line["item"]] = sorted(sources)
+                if carried_plans:
+                    content["carried_attempt_plans"] = carried_plans
                 approval_sources = {}
                 for line in preserved:
                     approval = approvals.get(line["item"])
@@ -512,6 +537,28 @@ class PaperEntry:
             or self.attempt(store, line) is not None
         ]
         return approvals, decisions, preserved
+
+    def _carried_opening_reservations(
+        self, store, plan, lines, approvals, decisions, now
+    ):
+        reservations = []
+        for line in lines:
+            item = line["item"]
+            if item in decisions or now >= instant(line["closes_at"]):
+                continue
+            approval = approvals.get(item)
+            attempt = self.attempt(store, line)
+            if attempt is None or (
+                self.first_not_submitted(attempt) and approval is not None
+                and instant(approval["at"]) >= instant(line["opens_at"])
+            ):
+                quantity = quantity_decimal(approval["quantity"]) if approval else None
+            else:
+                retry = self.authorized_retry(store, plan, line, attempt, now, True)
+                quantity = quantity_decimal(retry["quantity"]) if retry else None
+            if quantity is not None and quantity > 0:
+                reservations.append((line, quantity))
+        return reservations
 
     @staticmethod
     def _copy_wave_commitments(store, plan_id, lines, approvals, decisions):
@@ -609,19 +656,29 @@ class PaperEntry:
             return None
         return plan, instant(row["created"])
 
-    def size_candidates(self, store, rows, skipped, now):
+    def size_candidates(self, store, rows, skipped, now, *, reservations=()):
         if not rows:
             return []
+        accounts = {row["account"] for row in rows} | {
+            line["account"] for line, _ in reservations
+        }
         try:
             if hasattr(self.broker, "snapshot_for"):
-                portfolios, gaps = self.route_portfolios(store, rows, now)
+                portfolios, gaps = self.route_portfolios(store, accounts, now)
             else:
                 portfolio = self.portfolio(store, now)
-                portfolios = {row["account"]: portfolio for row in rows}
+                portfolios = dict.fromkeys(accounts, portfolio)
                 gaps = {}
         except PortfolioUnknown as error:
             skipped.extend(candidate_gap(row, str(error)) for row in rows)
             return []
+
+        for line, quantity in reservations:
+            if (portfolio := portfolios.get(line["account"])) is not None:
+                try:
+                    portfolio.reserve(line, quantity)
+                except PortfolioUnknown as error:
+                    gaps.update(dict.fromkeys(portfolio.accounts, str(error)))
 
         closed = placed_exit_codes(store, self.session["date"])
         lines = []
@@ -672,8 +729,7 @@ class PaperEntry:
             portfolio.reserve(row, quantity)
         return lines
 
-    def route_portfolios(self, store, rows, now):
-        required = {row["account"] for row in rows}
+    def route_portfolios(self, store, required, now):
         try:
             known = set(self.broker.account_scope())
             groups = self.broker.route_groups(known)
@@ -967,8 +1023,8 @@ class PaperEntry:
         step = step_size_for(line)
         if (
             attempt is None
-            or attempt["plan"] != plan["id"]
             or attempt["state"] not in RETRYABLE
+            or attempt["plan"] not in self._attempt_plan_ids(store, plan, line)
             or attempt["reconciled"] is None
             or instant(attempt["reconciled"]) >= at
             or selected.get("after_attempt") != attempt["token"]
@@ -1371,22 +1427,47 @@ class PaperEntry:
         )
         return self.outcome(line, state, reason=reason)
 
+    def _attempt_plan_ids(self, store, plan, line):
+        def load_plan(source_id):
+            source, _ = self.stored_plan(store, source_id)
+            if source is not None and plan_identity_matches(
+                source, source_id, plan["date"]
+            ):
+                return source
+            return None
+
+        return {plan["id"]} | carried_attempt_plan_ids(plan, line, load_plan)
+
     def authorized_retry(self, store, plan, line, attempt, now, retry):
         if (
-            line.get("action") in EXIT_ACTIONS
-            or not retry
-            or attempt["plan"] != plan["id"]
+            line.get("action") in EXIT_ACTIONS or not retry
             or attempt["state"] not in RETRYABLE
         ):
             return None
+        plans = self._attempt_plan_ids(store, plan, line)
+        if attempt["plan"] not in plans:
+            return None
         approved = store.execute(
-            "SELECT * FROM retries WHERE token = ?",
+            "SELECT retries.*, replies.plan FROM retries JOIN replies USING (event_id) "
+            "WHERE retries.token=?",
             (attempt["token"],),
         ).fetchone()
-        if approved is not None:
-            at = instant(approved["at"])
-            if at <= now <= at + RETRY_EXPIRY and now < instant(line["closes_at"]):
-                return approved
+        if approved is None or approved["plan"] not in plans:
+            return None
+        at = instant(approved["at"])
+        reconciled = instant(attempt["reconciled"])
+        quantity = quantity_decimal(approved["quantity"])
+        planned = quantity_decimal(attempt["quantity"])
+        filled = quantity_decimal(attempt["filled"])
+        if (
+            at is not None and reconciled is not None and reconciled < at
+            and at <= now <= at + RETRY_EXPIRY and now < instant(line["closes_at"])
+            and planned is not None and filled is not None
+            and quantity is not None
+            and 0 <= filled < planned
+            and quantity == decimal_difference(planned, filled)
+        ):
+            return approved
         return None
 
     def prepare_order(self, line, *, deadline=None):

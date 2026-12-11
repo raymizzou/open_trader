@@ -155,11 +155,11 @@ def demo_http(*, net="10000", btc_mark="90000", btc_min_notional="50"):
     return http
 
 
-def composite(sdk, http):
+def composite(sdk, http, *, clock=None):
     return CompositePaperBroker(
         [
             futu_route(FutuPaperBroker(paper_settings(), sdk=sdk)),
-            binance_route(demo_broker(http)),
+            binance_route(demo_broker(http, clock=clock)),
         ]
     )
 

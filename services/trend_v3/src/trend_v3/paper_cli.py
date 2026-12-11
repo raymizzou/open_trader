@@ -264,6 +264,7 @@ def plan_report(
     clock=None,
     was_delivered=None,
     readiness=None,
+    expand_wave=False,
 ):
     report, selection, info = artifacts
     report, facts = produce(
@@ -291,7 +292,8 @@ def plan_report(
         report = limit_wave_candidates(report, facts, readiness)
     return public_plan(
         service.plan(
-            report, facts, now=clock() if clock else now, was_delivered=was_delivered
+            report, facts, now=clock() if clock else now,
+            was_delivered=was_delivered, expand_wave=expand_wave,
         )
     )
 
@@ -662,6 +664,7 @@ def run_daily_once(args):
 
     artifacts = None
     readiness = None
+    expand_wave = False
     state = root / "reports/_evidence/.paper-entry"
 
     def verify_handoff(token, info, *, fresh):
@@ -691,6 +694,7 @@ def run_daily_once(args):
             if args.command == "plan":
                 from .paper_approval import (
                     WAVE_WAITING,
+                    _wave_openings_unlocked,
                     wave_allows_line,
                     wave_pool_paths,
                     wave_readiness,
@@ -707,6 +711,9 @@ def run_daily_once(args):
                         )
                     ):
                         raise ValueError(WAVE_WAITING)
+                    expand_wave = plan is not None and _wave_openings_unlocked(
+                        plan, artifacts[0], readiness
+                    )
             if args.command == "scheduled-danger" and (
                 report_day != today.isoformat()
                 or instant(artifacts[2].get("cutoff")) is None
@@ -715,7 +722,7 @@ def run_daily_once(args):
                 or not check_plan(plan)
             ):
                 raise ValueError("matching host planning notice is unavailable")
-            if args.command == "plan" and plan is not None:
+            if args.command == "plan" and plan is not None and not expand_wave:
                 emit(public_plan(plan))
                 return 0
     if args.command == "status":
@@ -798,6 +805,7 @@ def run_daily_once(args):
                 now,
                 clock=utc_now,
                 readiness=readiness,
+                expand_wave=expand_wave,
                 was_delivered=lambda plan, created: plan_was_delivered(
                     home, root, scope, plan, created, utc_now()
                 ),

@@ -1431,7 +1431,22 @@ def test_verified_due_exit_does_not_unlock_opening_on_flashing_board(
     monkeypatch.setattr(
         paper_approval,
         "retained_exits",
-        lambda *args: [{"code": "HK.TEST", "state": "due", "position": "fixture"}],
+        lambda *args: [{
+            "code": "HK.TEST", "market": "HK", "state": "due", "position": "fixture",
+            "instrument_id": "fixture-hk", "quantity": "100",
+            "proof": {"data_date": "2026-11-23", "labels": ["危险信号"]},
+            "origin": {
+                "attempt": "fixture-attempt", "plan": "fixture-plan",
+                "account": "fixture-account", "account_identity": "fixture-identity",
+                "account_scope": {"identity": "fixture-identity"}, "currency": "HKD",
+                "economic_instrument": "HK.TEST", "lot": 100, "average_entry": "20",
+                "open_fills": {
+                    "fixture-attempt": {
+                        "order": "1", "quantity": 100, "notional": "2000",
+                    },
+                },
+            },
+        }],
     )
     _wave_pool(
         service,
@@ -1708,7 +1723,10 @@ def test_inspection_recovers_interrupted_display_pair(tmp_path, monkeypatch):
     assert service.latest_report(DAY)[2]["revision"] == initial["revision"]
 
 
-@pytest.mark.parametrize("extra", [{}, {"state": "unrecognized"}])
+@pytest.mark.parametrize(
+    "extra", [{}, {"state": "unrecognized"}, {"state": "due"},
+              {"state": "pending", "product": "crypto"}],
+)
 def test_incomplete_exit_row_stays_unavailable_when_plan_is_formulated(tmp_path, extra):
     import json
     from datetime import timedelta
@@ -1730,6 +1748,11 @@ def test_incomplete_exit_row_stays_unavailable_when_plan_is_formulated(tmp_path,
         "rows": [{"code": "HK.TEST", "position": "fixture-position"} | extra],
     }
     update_selection(service.evidence / DAY / info["revision"], selection)
+    _wave_pool(service, board_observations=[{
+        "observed_at": NOW.isoformat(), "page_indicator": "flashing_yellow",
+    }])
+    waiting = service.inspect_report(DAY)
+    assert not waiting["wave_ready"]
     _wave_pool(service)
 
     result = service.inspect_report(DAY, now=NOW + timedelta(minutes=45))
@@ -1751,7 +1774,7 @@ def test_incomplete_exit_row_stays_unavailable_when_plan_is_formulated(tmp_path,
 
 
 @pytest.mark.parametrize(
-    "exit_state", ["actionable", "filled", "denied", "queued_preopen"]
+    "exit_state", ["actionable", "filled", "denied", "queued_preopen", "cli"]
 )
 def test_same_revision_wave_expands_without_losing_exit_state(
     tmp_path, monkeypatch, capsys, exit_state,
@@ -1768,7 +1791,7 @@ def test_same_revision_wave_expands_without_losing_exit_state(
         prepare_exits,
         publish_fixture,
     )
-    from test_paper_entry import frozen_bridge, private_input
+    from test_paper_entry import NATIVE_SESSION, frozen_bridge, private_input
 
     from trend_v3 import paper_cli, paper_entry
     from trend_v3.market_calendars import builtin_applicability
@@ -1776,6 +1799,9 @@ def test_same_revision_wave_expands_without_losing_exit_state(
     from trend_v3.paper_authority import read_json
     from trend_v3.paper_futu import FutuPaperBroker
 
+    original_tab = exit_state == "cli"
+    if original_tab:
+        exit_state = "actionable"
     cutoff = NOW.replace(hour=1, minute=0)
     opened = open_crypto(
         tmp_path, monkeypatch, capsys, eth=False,
@@ -1883,6 +1909,21 @@ def test_same_revision_wave_expands_without_losing_exit_state(
         assert notifier.notify_if_needed(initial, now=cutoff) == "om_1"
 
     opened.clock.at = cutoff + timedelta(minutes=45)
+    if original_tab:
+        def verify_handoff(home, scope, info, token, *, fresh, execution):
+            assert home == tmp_path and info["revision"] == "v03"
+            assert token == "fixture-handoff" and fresh and not execution
+
+        monkeypatch.setattr(paper_cli, "verify_host_handoff", verify_handoff)
+        assert paper_cli.main([
+            "--session", NATIVE_SESSION, "--report-date", DAY,
+            "plan", "--handoff", "fixture-handoff",
+        ]) == 0
+        import json
+
+        shown = json.loads(capsys.readouterr().out)
+        assert shown["id"] != initial["plan_id"]
+        assert {line["code"] for line in shown["lines"]} == {"HK.00005", "CC.BTCUSDT"}
     expanded = service.inspect_report(DAY)
     assert expanded["openings_ready"] and expanded["revision"] == initial["revision"]
     assert expanded["plan_id"] != initial["plan_id"]
@@ -1934,7 +1975,10 @@ def test_same_revision_wave_expands_without_losing_exit_state(
         assert service.inspect_report(DAY)["plan_id"] == expanded["plan_id"]
 
 
-def test_complete_board_replaces_archived_class_key_with_current_page_key(tmp_path):
+@pytest.mark.parametrize("complete", [True, False])
+def test_readable_board_replaces_archived_class_key_with_current_page_key(
+    tmp_path, complete,
+):
     from datetime import UTC, timedelta
 
     from trend_v3.market_calendars import builtin_applicability
@@ -1953,8 +1997,8 @@ def test_complete_board_replaces_archived_class_key_with_current_page_key(tmp_pa
         {"observed_at": first.isoformat(), "page_timestamp": first.isoformat(),
          "complete": True, "rows": [parent]},
         {"observed_at": current.isoformat(), "page_timestamp": page,
-         "page_time_iso": current.isoformat(), "complete": True,
-         "rows": [parent | {"source": None}]},
+         "page_time_iso": current.isoformat(), "complete": complete,
+         "rows": [{key: value for key, value in parent.items() if key != "version"}]},
     ]
     old_scan = {
         "group": "港股", "row_date": target, "version": ["class", "a"],
@@ -1971,6 +2015,27 @@ def test_complete_board_replaces_archived_class_key_with_current_page_key(tmp_pa
     )
     ready = service.evaluate_wave_readiness(DAY, artifacts, None, NOW)
     assert ready["wave_ready"] and ready["ready_classes"] == ["港股"]
+
+    if complete:
+        # An unchanged subset of the baseline keeps its exact archived page key.
+        same_page = boards[-1] | {
+            "complete": False,
+            "observed_at": NOW.isoformat(),
+            "page_timestamp": current.isoformat(),
+        }
+        _wave_pool(
+            service, board_observations=[*boards, same_page],
+            member_observations=[old_scan, new_scan],
+        )
+        assert service.evaluate_wave_readiness(DAY, artifacts, None, NOW)["wave_ready"]
+
+    # A delayed partial observation from the older page cannot replace the newer row.
+    late_old = boards[0] | {"observed_at": NOW.isoformat(), "complete": False}
+    _wave_pool(
+        service, board_observations=[*boards, late_old],
+        member_observations=[old_scan, new_scan],
+    )
+    assert service.evaluate_wave_readiness(DAY, artifacts, None, NOW)["wave_ready"]
 
 
 @pytest.mark.parametrize("route", ["cli", "entry"])
