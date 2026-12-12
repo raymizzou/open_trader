@@ -45,7 +45,7 @@ from test_paper_entry import (
     report as paper_report_fixture,
 )
 
-from trend_v3 import paper_cli
+from trend_v3 import paper_binance, paper_cli
 from trend_v3.paper_authority import scheduled_scope
 from trend_v3.paper_broker import CompositePaperBroker
 from trend_v3.paper_entry import PaperEntry, late_deadline
@@ -834,7 +834,7 @@ def test_partial_fill_retry_preflights_remaining_quantity_and_separates_prefligh
             )
 
 
-@pytest.mark.parametrize("case", ["mixed", "weekend"])
+@pytest.mark.parametrize("case", ["mixed", "weekend", "weekend-deadline"])
 def test_mixed_plan_dispatches_crypto_immediately_without_waiting_for_us_open_and_isolates_opend(  # noqa: E501
     tmp_path, monkeypatch, capsys, case
 ):
@@ -908,6 +908,13 @@ def test_mixed_plan_dispatches_crypto_immediately_without_waiting_for_us_open_an
     broker = composite(sdk, http, clock=lambda: clock.at)
     projection, facts = saturday_btc_facts(tmp_path, broker, saturday)
     monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
+    # A fallback to wall time must see an expired window on any test date.
+    wall_at = saturday + timedelta(days=1)
+    monkeypatch.setattr(
+        paper_binance,
+        "datetime",
+        SimpleNamespace(now=lambda tz: wall_at.astimezone(tz)),
+    )
     service = PaperEntry(
         database,
         broker,
@@ -926,6 +933,18 @@ def test_mixed_plan_dispatches_crypto_immediately_without_waiting_for_us_open_an
         late_timing_disclosed=True,
         event_id="weekend-approval",
     )
+    if case == "weekend-deadline":
+        [line] = plan["lines"]
+        deadline = late_deadline(line, clock.at)
+        risk_path = ("GET", "/fapi/v2/positionRisk")
+        position_risk = http.responses[risk_path]
+
+        def delayed_preparation_risk(params):
+            clock.at = deadline
+            return position_risk(params)
+
+        http.responses[risk_path] = delayed_preparation_risk
+
     assert (
         paper_cli.run_action(
             SimpleNamespace(command="cycle", retry_item=None),
@@ -936,6 +955,18 @@ def test_mixed_plan_dispatches_crypto_immediately_without_waiting_for_us_open_an
         )
         == 0
     )
+    if case == "weekend-deadline":
+        [outcome] = tab_results(capsys)
+        assert (outcome["code"], outcome["state"], outcome["reason"]) == (
+            "CC.BTCUSDT",
+            "skipped",
+            "late_dispatch_deadline",
+        )
+        assert clock.at == deadline
+        assert binance_writes(http) == []
+        assert sdk.connections == 0
+        return
+
     [btc] = service.reconcile(plan["id"], now=clock.at)
     assert (btc["state"], btc["reconciled"]) == ("filled", True)
     assert sdk.connections == 0
