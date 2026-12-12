@@ -21,7 +21,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 from urllib.parse import urlsplit
 
 WECHAT_APP = "/Applications/WeChat.app"
@@ -132,6 +132,9 @@ for pidStr in CommandLine.arguments.dropFirst(2) {
 """
 
 
+QuickReloginOutcome = bool | Literal["security_challenge"]
+
+
 QUICK_RELOGIN_SWIFT = """import AppKit
 import ApplicationServices
 import Foundation
@@ -140,6 +143,7 @@ let args = CommandLine.arguments
 guard args.count >= 4, let wid = UInt32(args[2]), CGPreflightPostEventAccess(),
       ["enter_wechat", "switch_to_qr"].contains(args[1]) else { exit(1) }
 let allowedPIDs = Set(args.dropFirst(3).compactMap { Int32($0) })
+let securityChallengeExit: Int32 = 3
 let challengeMarkers = [
     "滑块", "安全验证", "短信", "辅助验证", "好友验证", "限制登录", "封禁",
     "账号异常", "冻结", "验证码", "security verification", "captcha",
@@ -176,9 +180,9 @@ func loginWindow() -> (Int32, CGRect)? {
         }
         return allowedPIDs.contains(pid)
     }
-    guard !officialWindows.contains(where: {
+    if officialWindows.contains(where: {
         isChallenge($0[kCGWindowName as String] as? String ?? "")
-    }) else { return nil }
+    }) { exit(securityChallengeExit) }
     for window in officialWindows {
         guard let pid = window[kCGWindowOwnerPID as String] as? Int32,
               let title = window[kCGWindowName as String] as? String,
@@ -243,7 +247,7 @@ func buttons(in window: AXUIElement, bounds: CGRect) -> [(AXUIElement, [String])
         guard visited <= 256 else { return nil }
         let labels = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute]
             .compactMap { attribute(element, $0) as? String }
-        guard !labels.contains(where: isChallenge) else { return nil }
+        if labels.contains(where: isChallenge) { exit(securityChallengeExit) }
         if let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
             pending.append(contentsOf: children)
         }
@@ -913,7 +917,9 @@ def _is_quick_relogin_screen(lines: list[str]) -> bool:
     )
 
 
-def _default_quick_relogin_action(action: str, wid: int, pids: set[int]) -> bool:
+def _default_quick_relogin_action(
+    action: str, wid: int, pids: set[int],
+) -> QuickReloginOutcome:
     if sys.platform != "darwin" or not pids:
         return False
     try:
@@ -927,6 +933,8 @@ def _default_quick_relogin_action(action: str, wid: int, pids: set[int]) -> bool
         )
     except (OSError, subprocess.SubprocessError):
         return False
+    if result.returncode == 3:
+        return "security_challenge"
     return result.returncode == 0
 
 
@@ -1217,7 +1225,9 @@ def capture_qr(
     qr_decoder: Callable[[Path], list[str]] | None = None,
     screen_text_reader: Callable[[Path], list[str]] | None = None,
     restart_runner: Callable[[set[int]], None] | None = None,
-    quick_relogin_runner: Callable[[str, int, set[int]], bool] | None = None,
+    quick_relogin_runner: (
+        Callable[[str, int, set[int]], QuickReloginOutcome] | None
+    ) = None,
     quick_relogin_timeout: float = 6.0,
     monotonic: Callable[[], float] | None = None,
     sleep: Callable[[float], None] | None = None,
@@ -1656,10 +1666,6 @@ def capture_qr(
                                                             next_login_action = (
                                                                 "switch_to_qr"
                                                             )
-                                                        current_routine_login = (
-                                                            switch_attempted
-                                                            and not refresh_pending
-                                                        )
                                                     elif _has_routine_login_text(
                                                         ocr_lines
                                                     ):
@@ -1774,6 +1780,15 @@ def capture_qr(
                                 acted = quick_relogin(
                                     next_login_action, wid, roots or family
                                 )
+                                if acted == "security_challenge":
+                                    if owns_output:
+                                        target_path.unlink(missing_ok=True)
+                                    return CaptureResult(
+                                        status="security_challenge",
+                                        window_id=wid,
+                                        restarts=restarts,
+                                        reason="security_challenge_detected",
+                                    )
                                 if next_login_action == "enter_wechat":
                                     wait = (
                                         max(0.0, quick_relogin_timeout) if acted else 0
@@ -1782,10 +1797,11 @@ def capture_qr(
                                         deadline, clock() + wait,
                                     )
                                     continue
+                                if acted is not True:
+                                    break
                                 switch_attempted = True
-                                if acted:
-                                    refresh_pending = False
-                                    continue
+                                refresh_pending = False
+                                continue
                             if fast_restart:
                                 break
                 now = clock()

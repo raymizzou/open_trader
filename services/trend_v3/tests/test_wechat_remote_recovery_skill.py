@@ -2401,6 +2401,11 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
         case_dir.mkdir(mode=0o700)
         out_case = case_dir / "qr.png"
         case_stage_dirs: list[Path] = []
+        actions: list[str] = []
+
+        def fail_quick_action(action: str, _wid: int, _pids: set[int]) -> bool:
+            actions.append(action)
+            return False
 
         def case_capture(_wid: int, stage: Path, mode: str = setup) -> None:
             assert not stage.name.startswith(".")
@@ -2447,8 +2452,8 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
         else:
             res_case = capture_wechat_qr.capture_qr(
                 output_path=out_case,
-                max_restarts=0,
-                login_window_timeout=0.0,
+                max_restarts=2 if setup == "quick" else 0,
+                login_window_timeout=2.0 if setup == "quick" else 0.0,
                 ps_runner=ps,
                 screen_capture_preflight=lambda: True,
                 window_list_provider=lambda: login_win,
@@ -2456,7 +2461,7 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
                 qr_decoder=lambda _p: [],
                 screen_text_reader=lambda _p, lines=ocr_map[setup]: lines,
                 restart_runner=lambda _pids: pytest.fail("must not restart"),
-                quick_relogin_runner=lambda *_: False,
+                quick_relogin_runner=fail_quick_action,
                 monotonic=fake_monotonic,
                 sleep=fake_sleep,
             )
@@ -2466,6 +2471,8 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
             assert res_case.restarts == 0
             assert res_case.output_path is None
 
+        if setup == "quick":
+            assert actions == ["enter_wechat", "switch_to_qr"]
         assert len(case_stage_dirs) == (2 if setup == "quick" else 1)
         assert all(not path.exists() for path in case_stage_dirs)
         assert list(case_dir.iterdir()) == []
@@ -3824,6 +3831,8 @@ def test_capture_qr_resolves_quick_relogin_directly_or_switches_to_qr(
         ("direct", "Switch Account", "already_logged_in"),
         ("qr", "切换账号", "qr_ready"),
         ("challenge", "切换账号", "security_challenge"),
+        ("ax-challenge", "切换账号", "security_challenge"),
+        ("ax-challenge-after-enter", "切换账号", "security_challenge"),
     ):
         clock[0] = 0.0
         stage = "l1"
@@ -3837,10 +3846,14 @@ def test_capture_qr_resolves_quick_relogin_directly_or_switches_to_qr(
                 ]
             return login_win
 
-        def act(action: str, wid: int, pids: set[int]) -> bool:
+        def act(action: str, wid: int, pids: set[int]) -> bool | str:
             nonlocal stage
             assert (wid, pids) == (98, {101})
             actions.append((action, fake_monotonic()))
+            if scenario == "ax-challenge" or (
+                scenario == "ax-challenge-after-enter" and action == "switch_to_qr"
+            ):
+                return "security_challenge"
             if action == "switch_to_qr":
                 stage = "qr"
             elif scenario == "direct":
@@ -3885,7 +3898,10 @@ def test_capture_qr_resolves_quick_relogin_directly_or_switches_to_qr(
             assert out.read_bytes() == png
             assert stat.S_IMODE(out.stat().st_mode) == 0o600
         else:
-            assert actions == [("enter_wechat", 0.0)]
+            expected_actions = [("enter_wechat", 0.0)]
+            if scenario == "ax-challenge-after-enter":
+                expected_actions.append(("switch_to_qr", 2.0))
+            assert actions == expected_actions
             assert result.output_path is None
             assert not out.exists()
         if scenario == "direct":
@@ -3947,6 +3963,24 @@ def test_capture_qr_resolves_quick_relogin_directly_or_switches_to_qr(
     )
     assert res_alone.status == "unknown_login_state"
     assert res_alone.restarts == 0
+
+
+def test_default_quick_relogin_action_preserves_ax_challenge(
+    skill_scripts, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import capture_wechat_qr
+
+    def run(argv, **_kwargs):
+        assert argv == ["/usr/bin/swift", "-", "enter_wechat", "98", "101"]
+        return subprocess.CompletedProcess(argv, 3)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture_wechat_qr.sys, "platform", "darwin")
+        patch.setattr(capture_wechat_qr.subprocess, "run", run)
+        outcome = capture_wechat_qr._default_quick_relogin_action(
+            "enter_wechat", 98, {101},
+        )
+    assert outcome == "security_challenge"
 
 
 def test_wechat_processes_prefix_guard_and_transient_retry(

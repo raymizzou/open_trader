@@ -33,7 +33,8 @@ HERDR_STARTUP_SECONDS = 12
 OPEN_TREND_PRO_TIMEOUT = 20.0
 CONFIRMED_NOT_SENT = frozenset({
     "original tab busy", "Herdr focus unknown", "original tab activity changed",
-    "notice was not sent",
+    "notice was not sent", "existing tab; launch skipped",
+    "dispatch already in progress; launch skipped",
 })
 RESUME_ERROR = (
     "interrupted replacement cannot be safely resumed; inspect tabs and state"
@@ -221,7 +222,8 @@ def hourly_prompt(
     if refresh:
         gate = (
             "先在此命令后加 status。hard_stop: true 时立即停止微信操作。"
-            "若仍为 login_security 且没有 hard_stop: true，执行一次 08:00 登录码刷新。"
+            "若仍为 login_security 且没有 hard_stop: true，"
+            "本轮可执行一次早间登录码刷新。"
             "若已是 ready，按本时段正常观察。"
         )
     elif opening and at.hour == 16 and recovery_allowed:
@@ -322,7 +324,8 @@ def reverify_prompt(home, day, launch, at, token):
         "主机已检测到官方「趋势动物Pro」窗口，小时视觉暂停仍有效。"
         "先只读检查「趋势动物Pro」当前画面。复验期间禁止操作微信主窗口、登录及安全验证。"
         "如有登录或安全验证提示，保持零点击，记录观测时点、现场来源及 "
-        "blocker: login_security，明确安全挑战附 hard_stop: true。运行以下命令后立即停止。\n"
+        "blocker: login_security，明确安全挑战附 hard_stop: true。"
+        "运行以下命令后立即停止。\n"
         f"{verification} <blocker.json>\n"
         "确认小程序已登录且没有验证提示后，如当前在首页或其他页面，"
         "可在小程序内导航至「大类资产 → 金融资产」。"
@@ -1928,15 +1931,27 @@ def dispatch_reverify(home, root, launch, day, at, visual, probe, path, state):
 def dispatch_hourly(home, root, day, at, prompt_builder):
     from trend_v3.paper_authority import scheduled_launch
 
+    if at.hour != 16:
+        try:
+            launch = scheduled_launch(home, root, day)
+        except FileNotFoundError:
+            pass
+        else:
+            notice = prompt_builder(home, day, launch["launch"], at)
+            return notify_original(home, root, launch, notice)
+    return run(
+        home, day, f"trend507-{day}", False, observation_at=at,
+        prompt_builder=prompt_builder,
+    )
+
+
+def mark_recovery_tab_busy(path, state, reservation, outcome_key):
+    reservation[outcome_key] = "tab_busy"
     try:
-        launch = scheduled_launch(home, root, day)
-    except FileNotFoundError:
-        return run(
-            home, day, f"trend507-{day}", False, observation_at=at,
-            prompt_builder=prompt_builder,
-        )
-    notice = prompt_builder(home, day, launch["launch"], at)
-    return notify_original(home, root, launch, notice)
+        daily_wechat_probe.write_probe_state(path, state)
+    except (OSError, ValueError, RecursionError):
+        # The durable reservation may still be dispatched. Do not assume it cleared.
+        pass
 
 
 def dispatch_reserved_recovery(
@@ -1946,13 +1961,13 @@ def dispatch_reserved_recovery(
         daily_wechat_probe.write_probe_state(path, state)
     except (OSError, ValueError, RecursionError):
         return None
-    result = dispatch_hourly(home, root, day, at, prompt_builder)
+    try:
+        result = dispatch_hourly(home, root, day, at, prompt_builder)
+    except HerdrNotExecuted:
+        mark_recovery_tab_busy(path, state, reservation, outcome_key)
+        raise
     if result in CONFIRMED_NOT_SENT:
-        reservation[outcome_key] = "tab_busy"
-        try:
-            daily_wechat_probe.write_probe_state(path, state)
-        except (OSError, ValueError, RecursionError):
-            pass
+        mark_recovery_tab_busy(path, state, reservation, outcome_key)
     return result
 
 
@@ -2009,10 +2024,22 @@ def scheduled(home, now):
 
         probe_path = state / daily_wechat_probe.PROBE_STATE
         probe, probe_state = observe_wechat(home, probe_path, visual, day, at)
-        if at.hour == 16:
-            return run(home, day, f"trend507-{day}", False, observation_at=at)
+        opening = at.hour == 16
+        unavailable = probe.status in daily_wechat_probe.UNAVAILABLE
+        inconclusive = probe.status == "probe_unavailable"
+        login_blocked = visual.get("login_blocked") is True
+        incident = (probe_state or {}).get("active_incident") or {}
+        observation_only = partial(hourly_prompt, recovery_allowed=False)
+        prompt_builder = hourly_prompt
+        if (
+            (probe_state is None and (unavailable or inconclusive))
+            or (inconclusive and incident.get("recovery_outcome") == "dispatched")
+        ):
+            prompt_builder = observation_only
+        if opening and (login_blocked or not unavailable):
+            return dispatch_hourly(home, root, day, at, prompt_builder)
 
-        if visual.get("login_blocked") is True:
+        if login_blocked:
             if probe_state is None:
                 return "visual checks paused"
             if daily_wechat_probe.can_auto_reverify(
@@ -2033,21 +2060,16 @@ def scheduled(home, now):
                 ) or "visual checks paused"
             return "visual checks paused"
 
-        if probe.status not in daily_wechat_probe.UNAVAILABLE:
-            incident = (probe_state or {}).get("active_incident") or {}
-            builder = hourly_prompt
-            if (
-                probe.status == "probe_unavailable"
-                and incident.get("recovery_outcome") == "dispatched"
-            ):
-                builder = partial(hourly_prompt, recovery_allowed=False)
-            return dispatch_hourly(home, root, day, at, builder)
+        if not unavailable:
+            return dispatch_hourly(home, root, day, at, prompt_builder)
         if daily_wechat_probe.can_dispatch_incident_recovery(probe_state):
             result = dispatch_incident_recovery(
                 home, root, day, at, probe_path, probe_state,
             )
             if result is not None:
                 return result
+        if opening:
+            return dispatch_hourly(home, root, day, at, observation_only)
         if at.hour == 8:
             fallback = partial(available_evidence_prompt, probe_status=probe.status)
             return dispatch_hourly(home, root, day, at, fallback)

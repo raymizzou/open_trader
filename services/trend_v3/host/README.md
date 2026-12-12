@@ -221,8 +221,9 @@ outside the original hour.
 
 At 08:00, a confirmed unavailable window with a routine login blocker can
 trigger one expired-QR refresh per report day and blocker timestamp, including
-one-time startup of a missing original. The tab uses the same-release WeChat
-recovery skill. It confirms QR cleanup and the visible board before unpausing,
+one-time startup of a missing original. If the original is busy at 08:00, the
+host retries at the next eligible daytime hour before 16:00. The tab uses the
+same-release WeChat recovery skill. It confirms QR cleanup and the visible board before unpausing,
 or uses frozen verified evidence for publication with zero Trend Animals API
 calls. At 16:00, the new original may also retry a routine blocker once after
 reading `status`. A recorded `hard_stop: true` suppresses automatic WeChat

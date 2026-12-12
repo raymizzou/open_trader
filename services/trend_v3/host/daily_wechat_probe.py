@@ -715,18 +715,17 @@ def reverify_cooldown_elapsed(blocked_at, now):
 def can_dispatch_morning_refresh(visual, state, probe, day, now):
     blocked_at = visual.get("blocked_at")
     if (
-        now.hour != 8
-        or visual.get("login_hard_stop") is True
+        visual.get("login_hard_stop") is True
         or probe.status not in UNAVAILABLE
         or not reverify_cooldown_elapsed(blocked_at, now)
     ):
         return False
     refresh = state.get("morning_refresh")
-    return not (
-        refresh is not None
-        and (refresh.get("day"), refresh.get("blocked_at")) == (day, blocked_at)
-        and refresh.get("outcome") == "dispatched"
-    )
+    if refresh is not None and (
+        refresh.get("day"), refresh.get("blocked_at")
+    ) == (day, blocked_at):
+        return refresh.get("outcome") == "tab_busy" and 8 <= now.hour < 16
+    return now.hour == 8
 
 
 def can_auto_reverify(visual, state, probe, day, now):
