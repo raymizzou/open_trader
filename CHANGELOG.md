@@ -4,6 +4,10 @@
 
 # Changelog
 
+## 2026-12-12 — Trend V3 互动守护进程技能命令对齐
+
+- `trend-v3-paper-entry` 技能的 `interactive_web` 命令统一使用 `PYTHONPATH="$service_dir/src" "$trend_python"`，使 `render-launchd-plist` 生成的 launchd 候选配置使用已安装 Futu SDK 的 Python 3.12 解释器。
+
 ## 2026-12-12 — Trend V3 周末加密委托测试
 
 - 周末加密委托测试显式隔离真实系统时钟，避免测试随运行日期发生漂移；新增截止时刻拒绝下单且不连接 OpenD 的边界覆盖。
