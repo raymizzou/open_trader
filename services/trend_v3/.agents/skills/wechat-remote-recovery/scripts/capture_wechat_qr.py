@@ -50,6 +50,7 @@ SECURITY_CHALLENGE_MARKERS = (
     "安全验证",
     "短信",
     "辅助验证",
+    "好友验证",
     "限制登录",
     "封禁",
     "账号异常",
@@ -58,6 +59,10 @@ SECURITY_CHALLENGE_MARKERS = (
     "security verification",
     "captcha",
     "sms verification",
+    "slider verification",
+    "friend verification",
+    "account frozen",
+    "account banned",
 )
 ROUTINE_LOGIN_MARKERS = (
     "为了你的账号安全",
@@ -124,6 +129,197 @@ for pidStr in CommandLine.arguments.dropFirst(2) {
         _ = app.terminate()
     }
 }
+"""
+
+
+QUICK_RELOGIN_SWIFT = """import AppKit
+import ApplicationServices
+import Foundation
+
+let args = CommandLine.arguments
+guard args.count >= 4, let wid = UInt32(args[2]), CGPreflightPostEventAccess(),
+      ["enter_wechat", "switch_to_qr"].contains(args[1]) else { exit(1) }
+let allowedPIDs = Set(args.dropFirst(3).compactMap { Int32($0) })
+let challengeMarkers = [
+    "滑块", "安全验证", "短信", "辅助验证", "好友验证", "限制登录", "封禁",
+    "账号异常", "冻结", "验证码", "security verification", "captcha",
+    "sms verification", "slider verification", "friend verification",
+    "account frozen", "account banned"
+]
+
+func isChallenge(_ text: String) -> Bool {
+    challengeMarkers.contains { text.localizedCaseInsensitiveContains($0) }
+}
+
+func pumpRunLoop() {
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
+}
+
+func officialApp(pid: Int32) -> NSRunningApplication? {
+    guard allowedPIDs.contains(pid),
+          let app = NSRunningApplication(processIdentifier: pid),
+          app.bundleIdentifier == "com.tencent.xinWeChat",
+          app.bundleURL?.standardizedFileURL.path == "/Applications/WeChat.app",
+          app.executableURL?.standardizedFileURL.path ==
+              "/Applications/WeChat.app/Contents/MacOS/WeChat"
+    else { return nil }
+    return app
+}
+
+func loginWindow() -> (Int32, CGRect)? {
+    guard let windows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+    ) as? [[String: Any]] else { return nil }
+    let officialWindows = windows.filter {
+        guard let pid = $0[kCGWindowOwnerPID as String] as? Int32 else {
+            return false
+        }
+        return allowedPIDs.contains(pid)
+    }
+    guard !officialWindows.contains(where: {
+        isChallenge($0[kCGWindowName as String] as? String ?? "")
+    }) else { return nil }
+    for window in officialWindows {
+        guard let pid = window[kCGWindowOwnerPID as String] as? Int32,
+              let title = window[kCGWindowName as String] as? String,
+              let layer = window[kCGWindowLayer as String] as? Int,
+              let rawBounds = window[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: rawBounds)
+        else { continue }
+        if window[kCGWindowNumber as String] as? UInt32 == wid {
+            guard officialApp(pid: pid) != nil, layer == 0,
+                  ["微信", "WeChat"].contains(title),
+                  bounds.width >= 150, bounds.height >= 150,
+                  bounds.width < 700 || bounds.height < 500
+            else { return nil }
+            return (pid, bounds)
+        }
+        if layer >= 0 && bounds.width >= 100 && bounds.height >= 80 {
+            return nil
+        }
+    }
+    return nil
+}
+
+func topmostWindowAt(_ point: CGPoint) -> UInt32? {
+    guard let windows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+    ) as? [[String: Any]] else { return nil }
+    return windows.first {
+        guard let alpha = $0[kCGWindowAlpha as String] as? Double, alpha > 0,
+              let layer = $0[kCGWindowLayer as String] as? Int, layer >= 0,
+              let rawBounds = $0[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: rawBounds)
+        else { return false }
+        return bounds.contains(point)
+    }?[kCGWindowNumber as String] as? UInt32
+}
+
+func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, name as CFString, &value)
+        == .success else { return nil }
+    return value
+}
+
+func boundsOf(_ element: AXUIElement) -> CGRect? {
+    guard let position = attribute(element, kAXPositionAttribute),
+          let size = attribute(element, kAXSizeAttribute),
+          CFGetTypeID(position) == AXValueGetTypeID(),
+          CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+    var point = CGPoint.zero
+    var extent = CGSize.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
+          AXValueGetValue(size as! AXValue, .cgSize, &extent) else { return nil }
+    return CGRect(origin: point, size: extent)
+}
+
+func buttons(in window: AXUIElement, bounds: CGRect) -> [(AXUIElement, [String])]? {
+    var pending = [window]
+    var matches: [(AXUIElement, [String])] = []
+    var visited = 0
+    while let element = pending.popLast() {
+        visited += 1
+        guard visited <= 256 else { return nil }
+        let labels = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute]
+            .compactMap { attribute(element, $0) as? String }
+        guard !labels.contains(where: isChallenge) else { return nil }
+        if let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
+            pending.append(contentsOf: children)
+        }
+        guard labels.contains(where: {
+            ["进入微信", "切换账号", "switch account", "取消", "cancel"]
+                .contains($0.lowercased())
+        }), let role = attribute(element, kAXRoleAttribute) as? String,
+            [kAXButtonRole, kAXStaticTextRole].contains(role),
+            let frame = boundsOf(element), !frame.isEmpty, bounds.contains(frame)
+        else { continue }
+        var actions: CFArray?
+        if AXUIElementCopyActionNames(element, &actions) == .success,
+           (actions as? [String])?.contains(kAXPressAction) == true {
+            matches.append((element, labels.map { $0.lowercased() }))
+        }
+    }
+    return matches
+}
+
+enum PressResult {
+    case pressed, missing, blocked
+}
+
+func press(_ labels: [String], pid: Int32, bounds: CGRect) -> PressResult {
+    guard let (currentPID, currentBounds) = loginWindow(),
+          currentPID == pid, currentBounds == bounds,
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    else { return .blocked }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.25)
+    guard let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement]
+    else { return .blocked }
+    let matching = windows.filter { boundsOf($0) == bounds }
+    guard matching.count == 1, let window = matching.first,
+          let controls = buttons(in: window, bounds: bounds)
+    else { return .blocked }
+    let targets = controls.filter {
+        $0.1.contains { labels.contains($0) }
+    }
+    guard targets.count <= 1 else { return .blocked }
+    guard let target = targets.first?.0 else { return .missing }
+    guard let (verifiedPID, verifiedBounds) = loginWindow(),
+          verifiedPID == pid, verifiedBounds == bounds,
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+          let frame = boundsOf(target), !frame.isEmpty, bounds.contains(frame),
+          topmostWindowAt(CGPoint(x: frame.midX, y: frame.midY)) == wid
+    else { return .blocked }
+    return AXUIElementPerformAction(target, kAXPressAction as CFString) == .success
+        ? .pressed : .blocked
+}
+
+guard let (pid, bounds) = loginWindow(), let app = officialApp(pid: pid)
+else { exit(1) }
+_ = app.activate(options: [])
+pumpRunLoop()
+
+if args[1] == "enter_wechat" {
+    exit(press(["进入微信"], pid: pid, bounds: bounds) == .pressed ? 0 : 1)
+}
+let switchLabels = ["切换账号", "switch account"]
+switch press(switchLabels, pid: pid, bounds: bounds) {
+case .pressed: exit(0)
+case .blocked: exit(1)
+case .missing: break
+}
+guard press(["取消", "cancel"], pid: pid, bounds: bounds) == .pressed
+else { exit(1) }
+for _ in 0..<8 {
+    pumpRunLoop()
+    switch press(switchLabels, pid: pid, bounds: bounds) {
+    case .pressed: exit(0)
+    case .blocked: exit(1)
+    case .missing: continue
+    }
+}
+exit(1)
 """
 
 
@@ -717,6 +913,23 @@ def _is_quick_relogin_screen(lines: list[str]) -> bool:
     )
 
 
+def _default_quick_relogin_action(action: str, wid: int, pids: set[int]) -> bool:
+    if sys.platform != "darwin" or not pids:
+        return False
+    try:
+        result = subprocess.run(
+            ["/usr/bin/swift", "-", action, str(wid), *map(str, sorted(pids))],
+            input=QUICK_RELOGIN_SWIFT,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=10.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def _default_terminate_wechat_app(mode: str, pids: set[int]) -> None:
     if mode not in {"graceful", "force"}:
         raise ValueError(f"Unsupported terminate mode: {mode!r}")
@@ -1004,6 +1217,8 @@ def capture_qr(
     qr_decoder: Callable[[Path], list[str]] | None = None,
     screen_text_reader: Callable[[Path], list[str]] | None = None,
     restart_runner: Callable[[set[int]], None] | None = None,
+    quick_relogin_runner: Callable[[str, int, set[int]], bool] | None = None,
+    quick_relogin_timeout: float = 6.0,
     monotonic: Callable[[], float] | None = None,
     sleep: Callable[[float], None] | None = None,
 ) -> CaptureResult:
@@ -1037,7 +1252,9 @@ def capture_qr(
         )
 
     get_windows = window_list_provider or macos_windows
+    classify_windows = _classify_frontmost_wechat_window
     capture = capture_runner or _default_capture_window
+    quick_relogin = quick_relogin_runner or _default_quick_relogin_action
     restarter = restart_runner or (
         lambda pids: _default_restart_wechat(pids, monotonic=clock, sleep=sleeper)
     )
@@ -1049,7 +1266,7 @@ def capture_qr(
         vision_warmed_up = False
         warmup_compensated = False
         refresh_pending = refresh
-        stale_qr_fingerprints: set[str] = set()
+        stale_fingerprints: set[str] = set()
         restart_limit = 1 if refresh else max_restarts
         final_non_ready_reason = "qr_decode_failed"
 
@@ -1101,6 +1318,8 @@ def capture_qr(
             last_login_wid: int | None = None
             last_non_ready_status = "qr_not_ready"
             last_non_ready_reason = "login_window_not_found"
+            quick_relogin_deadline: float | None = None
+            switch_attempted = False
             while True:
                 current_routine_login = False
                 if not family:
@@ -1121,7 +1340,7 @@ def capture_qr(
                             restarts=restarts,
                             reason="window_probe_failed",
                         )
-                    kind, classified_win = _classify_frontmost_wechat_window(
+                    kind, classified_win = classify_windows(
                         windows, family
                     )
                     early_result = _non_login_window_result(
@@ -1171,6 +1390,7 @@ def capture_qr(
                             promote_path: Path | None = None
                             ready_qr_host: str | None = None
                             fast_restart = False
+                            next_login_action = None
                             try:
                                 try:
                                     with _stage_capture_path(
@@ -1272,7 +1492,7 @@ def capture_qr(
                                                             ),
                                                         )
                                                     fresh_kind, fresh_win = (
-                                                        _classify_frontmost_wechat_window(
+                                                        classify_windows(
                                                             fresh_windows, family
                                                         )
                                                     )
@@ -1332,12 +1552,20 @@ def capture_qr(
                                                     )
                                                     has_stale_qr = any(
                                                         _qr_fingerprint(p)
-                                                        in stale_qr_fingerprints
+                                                        in stale_fingerprints
                                                         for p in valid
                                                     )
+                                                    if (
+                                                        valid
+                                                        and not is_quick_relogin
+                                                        and not has_stale_qr
+                                                        and quick_relogin_deadline
+                                                        is not None
+                                                    ):
+                                                        refresh_pending = False
                                                     if valid and is_quick_relogin:
                                                         if refresh_pending:
-                                                            stale_qr_fingerprints.update(
+                                                            stale_fingerprints.update(
                                                                 _qr_fingerprint(p)
                                                                 for p in valid
                                                             )
@@ -1351,7 +1579,7 @@ def capture_qr(
                                                             "relogin_and_qr"
                                                         )
                                                     elif refresh_pending and valid:
-                                                        stale_qr_fingerprints.update(
+                                                        stale_fingerprints.update(
                                                             _qr_fingerprint(p)
                                                             for p in valid
                                                         )
@@ -1392,22 +1620,45 @@ def capture_qr(
                                                             "qr_unchanged_after_"
                                                             "refresh"
                                                         )
-                                                    elif is_quick_relogin:
-                                                        if owns_output:
-                                                            target_path.unlink(
-                                                                missing_ok=True
+                                                    elif is_quick_relogin or (
+                                                        quick_relogin_deadline
+                                                        is not None
+                                                        and any(
+                                                            line.strip().casefold()
+                                                            in (
+                                                                "切换账号",
+                                                                "switch account",
+                                                                "取消",
+                                                                "cancel",
                                                             )
-                                                        return CaptureResult(
-                                                            status=(
-                                                                "quick_relogin_"
-                                                                "available"
-                                                            ),
-                                                            window_id=wid,
-                                                            restarts=restarts,
-                                                            reason=(
-                                                                "quick_relogin_"
-                                                                "prompt_detected"
-                                                            ),
+                                                            for line in ocr_lines
+                                                        )
+                                                    ):
+                                                        last_login_wid = wid
+                                                        last_non_ready_status = (
+                                                            "qr_not_ready"
+                                                        )
+                                                        last_non_ready_reason = (
+                                                            "quick_relogin_incomplete"
+                                                        )
+                                                        if (
+                                                            quick_relogin_deadline
+                                                            is None
+                                                        ):
+                                                            next_login_action = (
+                                                                "enter_wechat"
+                                                            )
+                                                        elif (
+                                                            not switch_attempted
+                                                            and clock()
+                                                            >= quick_relogin_deadline
+                                                        ):
+                                                            next_login_action = (
+                                                                "switch_to_qr"
+                                                            )
+                                                        current_routine_login = (
+                                                            switch_attempted
+                                                            and not refresh_pending
                                                         )
                                                     elif _has_routine_login_text(
                                                         ocr_lines
@@ -1424,12 +1675,9 @@ def capture_qr(
                                                                 "refresh_baseline_"
                                                                 "qr_not_found"
                                                             )
-                                                        elif (
-                                                            not refresh
-                                                            and (
-                                                                _is_routine_relogin_popup(
-                                                                    ocr_lines
-                                                                )
+                                                        elif not refresh and (
+                                                            _is_routine_relogin_popup(
+                                                                ocr_lines
                                                             )
                                                         ):
                                                             current_routine_login = (
@@ -1522,12 +1770,31 @@ def capture_qr(
                                     _remove_promote_file(
                                         promote_path, unwinding=True
                                     )
+                            if next_login_action is not None:
+                                acted = quick_relogin(
+                                    next_login_action, wid, roots or family
+                                )
+                                if next_login_action == "enter_wechat":
+                                    wait = (
+                                        max(0.0, quick_relogin_timeout) if acted else 0
+                                    )
+                                    quick_relogin_deadline = min(
+                                        deadline, clock() + wait,
+                                    )
+                                    continue
+                                switch_attempted = True
+                                if acted:
+                                    refresh_pending = False
+                                    continue
                             if fast_restart:
                                 break
                 now = clock()
                 if now >= deadline:
                     break
-                step = min(max(0.05, poll_interval), deadline - now)
+                next_check = deadline
+                if quick_relogin_deadline is not None and now < quick_relogin_deadline:
+                    next_check = quick_relogin_deadline
+                step = min(max(0.05, poll_interval), next_check - now)
                 sleeper(step)
 
             if not (current_routine_login and last_login_wid is not None):
