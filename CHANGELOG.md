@@ -4,6 +4,11 @@
 
 # Changelog
 
+## 2026-12-12 — Trend V3 日报微信恢复
+
+- 定时日报遇微信离线或常规登录提示时先尝试恢复。直登未完成时切换到扫码登录，并核实小程序窗口和二维码清理。
+- 每次故障只自动唤醒一次。08:00 可刷新失效登录码，16:00 新日报可重试常规阻断。遇安全挑战保留暂停。未恢复时可用冻结证据刊发日报，零趋势动物 API。
+
 ## 2026-12-12 — Trend V3 互动守护进程技能命令对齐
 
 - `trend-v3-paper-entry` 技能的 `interactive_web` 命令统一使用 `PYTHONPATH="$service_dir/src" "$trend_python"`，使 `render-launchd-plist` 生成的 launchd 候选配置使用已安装 Futu SDK 的 Python 3.12 解释器。

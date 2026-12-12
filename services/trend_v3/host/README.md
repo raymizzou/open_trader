@@ -201,22 +201,33 @@ The 16:00 startup can still create the next original. That tab reads the visual
 state before accessing the mini-program.
 
 The scheduler checks the official WeChat process and exact `趋势动物Pro` window
-title before notifying an original. The probe reads existing Screen Recording
-permission and returns unavailable if it cannot verify window state. In that
-case the usual visual pause and dispatch rules apply. A confirmed absence
-skips the ordinary hourly wake. At 08:00, an existing original can use frozen,
-verified evidence and run `held-exit-targets` without opening WeChat. If its
-launch receipt is missing, the normal one-time startup rules apply.
+title. It uses the current Screen Recording permission and treats an
+inconclusive probe separately from a confirmed outage. A confirmed outage
+gets one recovery wake per incident, including a one-time original tab
+startup if its launch receipt is missing. The host records the reservation
+before dispatch. A confirmed busy tab can retry at the next eligible hour,
+and an uncertain send retains its reservation. At 08:00, if recovery has
+already been dispatched or the probe ledger is unavailable, the original can
+publish from frozen evidence and run `held-exit-targets` without opening WeChat.
 
-When the visual state records a login or security blocker, automatic
-reverification requires a visible window, at least 30 elapsed minutes and a
-later whole-hour slot. Only the verified original receives the single-use
-grant, which expires 55 minutes after issuance. If access is still blocked,
-another wake requires a changed window, a confirmed absence followed by
-visibility, or a different report day. A busy original can be retried at the
-next eligible hour. The tab reads the current screen first. Recovery requires
-verified financial-board evidence and preserves existing completed observations.
-Manual recovery can use the current observation outside its original hour.
+When the visual state records a login blocker, the visible-window reverify
+path takes priority. It requires at least 30 elapsed minutes and a later
+whole-hour slot. Only the verified original receives a single-use grant
+that expires after 55 minutes. During reverification, the tab first reads
+the current screen without clicking and leaves the login flow untouched.
+Recovery requires current financial-assets board evidence and preserves
+completed observations. Manual recovery can still use a current observation
+outside the original hour.
+
+At 08:00, a confirmed unavailable window with a routine login blocker can
+trigger one expired-QR refresh per report day and blocker timestamp, including
+one-time startup of a missing original. If the original is busy at 08:00, the
+host retries at the next eligible daytime hour before 16:00. The tab uses the
+same-release WeChat recovery skill. It confirms QR cleanup and the visible board before unpausing,
+or uses frozen verified evidence for publication with zero Trend Animals API
+calls. At 16:00, the new original may also retry a routine blocker once after
+reading `status`. A recorded `hard_stop: true` suppresses automatic WeChat
+login recovery.
 
 The optional owner-only `~/.config/trend-animals/wechat-alert.json` selects one
 alert sink. Keep this file and any referenced environment file private

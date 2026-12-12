@@ -142,7 +142,7 @@ def test_skill_document_contract() -> None:
         "http://weixin.qq.com/x/",
         "NSRunningApplication.terminate()",
         "forceTerminate()",
-        "quick_relogin_available",
+        "进入微信",
         "切换账号",
         "30s",
         "TMPDIR",
@@ -2389,7 +2389,7 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
     assert list(ok_dir.iterdir()) == [out_ok]
     assert stat.S_IMODE(out_ok.stat().st_mode) == 0o600
 
-    # (b) Failure, quick_relogin_available, security_challenge, and KeyboardInterrupt
+    # (b) Capture failures, failed quick relogin, challenges, and interruption
     #     all clean up the private stage dir completely.
     for label, setup in (
         ("capture_unavailable", "unavailable"),
@@ -2401,6 +2401,11 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
         case_dir.mkdir(mode=0o700)
         out_case = case_dir / "qr.png"
         case_stage_dirs: list[Path] = []
+        actions: list[str] = []
+
+        def fail_quick_action(action: str, _wid: int, _pids: set[int]) -> bool:
+            actions.append(action)
+            return False
 
         def case_capture(_wid: int, stage: Path, mode: str = setup) -> None:
             assert not stage.name.startswith(".")
@@ -2424,7 +2429,7 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
 
         expected_outcomes = {
             "unavailable": ("qr_not_ready", "capture_frame_unavailable"),
-            "quick": ("quick_relogin_available", "quick_relogin_prompt_detected"),
+            "quick": ("qr_not_ready", "quick_relogin_incomplete"),
             "challenge": ("security_challenge", "security_challenge_detected"),
         }
 
@@ -2447,8 +2452,8 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
         else:
             res_case = capture_wechat_qr.capture_qr(
                 output_path=out_case,
-                max_restarts=0,
-                login_window_timeout=0.0,
+                max_restarts=2 if setup == "quick" else 0,
+                login_window_timeout=2.0 if setup == "quick" else 0.0,
                 ps_runner=ps,
                 screen_capture_preflight=lambda: True,
                 window_list_provider=lambda: login_win,
@@ -2456,6 +2461,7 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
                 qr_decoder=lambda _p: [],
                 screen_text_reader=lambda _p, lines=ocr_map[setup]: lines,
                 restart_runner=lambda _pids: pytest.fail("must not restart"),
+                quick_relogin_runner=fail_quick_action,
                 monotonic=fake_monotonic,
                 sleep=fake_sleep,
             )
@@ -2465,8 +2471,10 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
             assert res_case.restarts == 0
             assert res_case.output_path is None
 
-        assert len(case_stage_dirs) == 1
-        assert not case_stage_dirs[0].exists()
+        if setup == "quick":
+            assert actions == ["enter_wechat", "switch_to_qr"]
+        assert len(case_stage_dirs) == (2 if setup == "quick" else 1)
+        assert all(not path.exists() for path in case_stage_dirs)
         assert list(case_dir.iterdir()) == []
 
     # (c) Denied stage cleanup after a frame is produced must NOT be swallowed:
@@ -2883,7 +2891,16 @@ def test_capture_qr_refresh_forces_bounded_restart_without_bypassing_guards(
     assert res_ocr_sec.status == "security_challenge"
     assert res_ocr_sec.restarts == 0
 
-    # (d) L1 quick relogin prompt returns quick_relogin_available with 0 restarts.
+    # (d) Switching from L1 in refresh mode produces a fresh QR without a restart.
+    switched = False
+    actions = []
+
+    def switch_from_l1(action: str, _wid: int, _pids: set[int]) -> bool:
+        nonlocal switched
+        actions.append(action)
+        switched = action == "switch_to_qr"
+        return switched
+
     res_l1 = capture_wechat_qr.capture_qr(
         output_path=tmp_path / "l1.png",
         max_restarts=2,
@@ -2893,13 +2910,20 @@ def test_capture_qr_refresh_forces_bounded_restart_without_bypassing_guards(
         screen_capture_preflight=lambda: True,
         window_list_provider=lambda: login_win,
         capture_runner=lambda _wid, p: p.write_bytes(b"\x89PNG\r\n\x1a\nl1"),
-        qr_decoder=lambda _p: [],
-        screen_text_reader=lambda _p: ["进入微信", "切换账号", "仅传输文件"],
+        qr_decoder=lambda _p: (
+            ["http://weixin.qq.com/x/FreshSwitchedToken123"] if switched else []
+        ),
+        screen_text_reader=lambda _p: (
+            ["扫码登录"] if switched else ["进入微信", "切换账号", "仅传输文件"]
+        ),
+        quick_relogin_runner=switch_from_l1,
         restart_runner=lambda _pids: pytest.fail("must not restart on L1 prompt"),
         monotonic=fake_monotonic,
         sleep=fake_sleep,
     )
-    assert res_l1.status == "quick_relogin_available"
+    assert res_l1.status == "qr_ready"
+    assert res_l1.qr_verified is True
+    assert actions == ["enter_wechat", "switch_to_qr"]
     assert res_l1.restarts == 0
 
     # (e) Unrecognized screen stops with unknown_login_state and 0 restarts.
@@ -3771,7 +3795,7 @@ def test_capture_qr_ignores_small_system_overlay_and_recovers_routine_relogin_po
     assert out_cold_popup.read_bytes() == fresh_bytes
 
 
-def test_capture_qr_detects_quick_relogin_without_restart(
+def test_capture_qr_resolves_quick_relogin_directly_or_switches_to_qr(
     tmp_path: Path,
     skill_scripts,
     monkeypatch: pytest.MonkeyPatch,
@@ -3801,52 +3825,91 @@ def test_capture_qr_detects_quick_relogin_without_restart(
         }
     ]
 
-    # (a) L1 quick relogin prompt ("进入微信" + "切换账号") returns
-    #     quick_relogin_available with 0 restarts.
-    for lines in (
-        ["Alice", "进入微信", "切换账号", "仅传输文件"],
-        ["Alice", "进入微信", "Switch Account", "仅传输文件"],
+    png = b"\x89PNG\r\n\x1a\nfake"
+    for scenario, switch_label, expected_status in (
+        ("direct", "切换账号", "already_logged_in"),
+        ("direct", "Switch Account", "already_logged_in"),
+        ("qr", "切换账号", "qr_ready"),
+        ("challenge", "切换账号", "security_challenge"),
+        ("ax-challenge", "切换账号", "security_challenge"),
+        ("ax-challenge-after-enter", "切换账号", "security_challenge"),
     ):
-        res_quick = capture_wechat_qr.capture_qr(
-            output_path=None,
+        clock[0] = 0.0
+        stage = "l1"
+        actions = []
+        out = tmp_path / f"{scenario}-{switch_label}.png"
+
+        def windows():
+            if stage == "main":
+                return [
+                    dict(login_win[0], window_number=99, width=880, height=697)
+                ]
+            return login_win
+
+        def act(action: str, wid: int, pids: set[int]) -> bool | str:
+            nonlocal stage
+            assert (wid, pids) == (98, {101})
+            actions.append((action, fake_monotonic()))
+            if scenario == "ax-challenge" or (
+                scenario == "ax-challenge-after-enter" and action == "switch_to_qr"
+            ):
+                return "security_challenge"
+            if action == "switch_to_qr":
+                stage = "qr"
+            elif scenario == "direct":
+                stage = "main"
+            elif scenario == "challenge":
+                stage = "challenge"
+            return True
+
+        def read_screen(_path: Path) -> list[str]:
+            if stage == "challenge":
+                return ["安全验证 请拖动滑块"]
+            if stage == "qr":
+                return ["扫码登录"]
+            return ["Alice", "进入微信", switch_label, "仅传输文件"]
+
+        result = capture_wechat_qr.capture_qr(
+            output_path=out,
             max_restarts=2,
             login_window_timeout=5.0,
             poll_interval=1.0,
             ps_runner=ps,
             screen_capture_preflight=lambda: True,
-            window_list_provider=lambda: login_win,
-            capture_runner=lambda _wid, p: p.write_bytes(b"\x89PNG\r\n\x1a\nfake"),
-            qr_decoder=lambda _p: [],
-            screen_text_reader=lambda _p, ocr=lines: ocr,
-            restart_runner=lambda _pids: pytest.fail(
-                "must not restart L1 quick relogin"
+            window_list_provider=windows,
+            capture_runner=lambda _wid, p: p.write_bytes(png),
+            qr_decoder=lambda _p: (
+                ["http://weixin.qq.com/x/SwitchedToken12345"] if stage == "qr" else []
             ),
+            screen_text_reader=read_screen,
+            restart_runner=lambda _pids: pytest.fail("must not restart"),
+            quick_relogin_runner=act,
+            quick_relogin_timeout=2.0,
             monotonic=fake_monotonic,
             sleep=fake_sleep,
         )
-        assert res_quick.status == "quick_relogin_available"
-        assert res_quick.window_id == 98
-        assert res_quick.restarts == 0
-        assert res_quick.output_path is None
-        assert res_quick.reason == "quick_relogin_prompt_detected"
-
-    # (b) CLI exits 1 on quick_relogin_available so shell `&& deliver_qr.py` stops.
-    monkeypatch.setattr(
-        capture_wechat_qr,
-        "capture_qr",
-        lambda **_kwargs: capture_wechat_qr.CaptureResult(
-            status="quick_relogin_available",
-            window_id=98,
-            restarts=0,
-            reason="quick_relogin_prompt_detected",
-        ),
-    )
-    cli_code = capture_wechat_qr.main(["capture", "--max-restarts", "2"])
-    assert cli_code == 1
-    cli_payload = json.loads(capsys.readouterr().out)
-    assert cli_payload["status"] == "quick_relogin_available"
-    assert cli_payload["output_path"] is None
-    monkeypatch.undo()
+        assert result.status == expected_status
+        assert result.restarts == 0
+        if scenario == "qr":
+            assert actions == [("enter_wechat", 0.0), ("switch_to_qr", 2.0)]
+            assert result.qr_verified is True
+            assert result.qr_host == "weixin.qq.com"
+            assert result.output_path == str(out)
+            assert out.read_bytes() == png
+            assert stat.S_IMODE(out.stat().st_mode) == 0o600
+        else:
+            expected_actions = [("enter_wechat", 0.0)]
+            if scenario == "ax-challenge-after-enter":
+                expected_actions.append(("switch_to_qr", 2.0))
+            assert actions == expected_actions
+            assert result.output_path is None
+            assert not out.exists()
+        if scenario == "direct":
+            assert result.window_id == 99
+            with monkeypatch.context() as patch:
+                patch.setattr(capture_wechat_qr, "capture_qr", lambda **_: result)
+                assert capture_wechat_qr.main(["capture"]) == 0
+            assert json.loads(capsys.readouterr().out)["status"] == expected_status
 
     # (c) Routine L2 re-login ("为了你的账号安全，请重新登录。", "进入微信")
     #     still triggers restart.
@@ -3900,6 +3963,24 @@ def test_capture_qr_detects_quick_relogin_without_restart(
     )
     assert res_alone.status == "unknown_login_state"
     assert res_alone.restarts == 0
+
+
+def test_default_quick_relogin_action_preserves_ax_challenge(
+    skill_scripts, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import capture_wechat_qr
+
+    def run(argv, **_kwargs):
+        assert argv == ["/usr/bin/swift", "-", "enter_wechat", "98", "101"]
+        return subprocess.CompletedProcess(argv, 3)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture_wechat_qr.sys, "platform", "darwin")
+        patch.setattr(capture_wechat_qr.subprocess, "run", run)
+        outcome = capture_wechat_qr._default_quick_relogin_action(
+            "enter_wechat", 98, {101},
+        )
+    assert outcome == "security_challenge"
 
 
 def test_wechat_processes_prefix_guard_and_transient_retry(

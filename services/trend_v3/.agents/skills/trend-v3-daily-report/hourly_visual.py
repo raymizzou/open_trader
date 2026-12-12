@@ -2607,12 +2607,50 @@ def finish_probe_recovery(path, probe_state, status, *, verified):
     if status == "recovered":
         probe_state["active_incident"] = None
         probe_state.pop("last_reopen_blocked_at", None)
+        probe_state.pop("morning_refresh", None)
     if verified:
         probe_state["reverify"].update(
             token=None,
             outcome="still_blocked" if status == "login_security" else status,
         )
     save(path, probe_state)
+
+
+def verified_remote_recovery(payload):
+    remote = payload.get("remote_recovery")
+    return (
+        isinstance(remote, dict)
+        and remote.get("window_visible") is True
+        and remote.get("mode") in ("direct", "qr")
+        and (remote["mode"] == "direct" or remote.get("qr_cleanup_verified") is True)
+    )
+
+
+def login_blocker(payload):
+    return payload.get("blocker") == "login_security" and board_text(
+        payload.get("source")
+    )
+
+
+def set_login_hard_stop(state, payload):
+    if payload.get("hard_stop") is True:
+        state["login_hard_stop"] = True
+    else:
+        state.pop("login_hard_stop", None)
+
+
+def record_login_blocker(state, payload, slot, observed):
+    if state.get("login_blocked"):
+        blocked_at = instant(state.get("blocked_at"))
+        if (
+            payload.get("refresh_blocker") is not True
+            or blocked_at is None
+            or observed <= blocked_at
+        ):
+            return
+    state.update(login_blocked=True, blocked_at=observed.isoformat(), slot=slot)
+    set_login_hard_stop(state, payload)
+    state.pop("active", None)
 
 
 def apply_observation(
@@ -2626,18 +2664,31 @@ def apply_observation(
             return empty | {"status": status}
         if args.reverify_token is not None and not host_reverify_verified:
             return empty | {"status": "recovery_unverified"}
-        if (
-            host_reverify_verified and payload.get("blocker") == "login_security"
-            and board_text(payload.get("source"))
-        ):
-            return empty | {"status": "login_security"}
         observed_hour = observed.replace(minute=0, second=0, microsecond=0)
+        if login_blocker(payload) and (
+            host_reverify_verified or payload.get("refresh_blocker") is True
+        ):
+            if latest is None or observed_hour >= latest:
+                record_login_blocker(
+                    state, payload, observed_hour.isoformat(timespec="minutes"),
+                    observed,
+                )
+                if (
+                    host_reverify_verified
+                    and payload.get("refresh_blocker") is not True
+                ):
+                    set_login_hard_stop(state, payload)
+            return empty | {"status": "login_security"}
         updated = page_time(payload)
         blocked_at = instant(state.get("blocked_at"))
         if not (
             blocked_at is not None and blocked_at < observed
             and (latest is None or observed_hour >= latest)
-            and (payload.get("manual_confirmation") is True or host_reverify_verified)
+            and (
+                payload.get("manual_confirmation") is True
+                or host_reverify_verified
+                or verified_remote_recovery(payload)
+            )
             and visual_scope(payload)
             and updated is not None and updated <= observed
         ):
@@ -2647,19 +2698,22 @@ def apply_observation(
         )
         state.pop("active", None)
         state.pop("blocked_at", None)
+        state.pop("login_hard_stop", None)
         record_verified_visual(state, observed)
         return empty | {"status": "recovered"}
     if latest and slot < latest:
         return empty | {"status": "stale_slot"}
+    if login_blocker(payload):
+        already_blocked = state.get("login_blocked")
+        record_login_blocker(state, payload, args.slot, observed)
+        if already_blocked:
+            return empty | {"status": "login_security"}
+        return empty | {"status": "login_security", "notice": LOGIN_NOTICE}
     if state.get("login_blocked"):
         return empty | {"status": "login_security"}
     if slot != latest:
         state["slot"] = args.slot
         state.pop("active", None)
-    if payload.get("blocker") == "login_security" and board_text(payload.get("source")):
-        state.update(login_blocked=True, blocked_at=observed.isoformat())
-        state.pop("active", None)
-        return empty | {"status": "login_security", "notice": LOGIN_NOTICE}
     if args.action == "board":
         if state.get("active") and state["active"].get("launch") == args.launch:
             return empty | {"status": "board_already_observed"}
@@ -3996,15 +4050,14 @@ def probe_observation(state, args, payload, slot, observed, launched_at):
     latest = instant(state.get("slot"))
     if latest and slot < latest:
         return empty | {"status": "stale_slot"}
+    if login_blocker(payload):
+        already_blocked = state.get("login_blocked")
+        record_login_blocker(state, payload, args.slot, observed)
+        if already_blocked:
+            return empty | {"status": "login_security"}
+        return empty | {"status": "login_security", "notice": LOGIN_NOTICE}
     if state.get("login_blocked"):
         return empty | {"status": "login_security"}
-    if payload.get("blocker") == "login_security" and board_text(payload.get("source")):
-        if slot != latest:
-            close_probe_slot(state, args.slot)
-        else:
-            state.pop("active", None)
-        state.update(login_blocked=True, blocked_at=observed.isoformat())
-        return empty | {"status": "login_security", "notice": LOGIN_NOTICE}
     active = state.get("active", {})
     if (instant(active.get("slot")), active.get("launch")) == (slot, args.launch):
         return empty | {"status": "board_already_observed"}
@@ -4195,9 +4248,11 @@ def main():
             raise ValueError("host launch receipt does not match this hourly command")
         if args.action == "status":
             state = read_json(args.state) if args.state.exists() else {}
-            print(json.dumps({
-                "status": "login_security" if state.get("login_blocked") else "ready"
-            }))
+            blocked = state.get("login_blocked")
+            status = {"status": "login_security" if blocked else "ready"}
+            if blocked and state.get("login_hard_stop") is True:
+                status["hard_stop"] = True
+            print(json.dumps(status))
             return 0
         if args.input is None:
             raise ValueError("visual evidence path is required")
