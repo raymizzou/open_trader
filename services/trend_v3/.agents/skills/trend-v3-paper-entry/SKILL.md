@@ -43,17 +43,17 @@ T 日正式日报的原定时交互 tab 在每次修订交付核验后使用此�
 
 在飞书开放平台为同一个应用启用机器人，选择通过长连接接收回调，并添加卡片动作回调。守护进程主动建立出站 TLS WebSocket。`allowed_feishu_open_ids` 为大小写敏感的应用内操作者名单。空名单拒绝所有卡片审批。首次配置时可由操作者点击一次已送达的审批按钮，再从主机私有日志 `~/.config/trend-v3/interactive-report/feishu-auth.log`（权限 `0600`）核实该应用中的操作者 ID。更新 `allowed_feishu_open_ids` 后重启 `com.ray.trend-v3-interactive`，让守护进程读取新名单。链接仍使用私网 HTTPS。卡片携带限时签名，回调再核验操作者、报告日、修订、计划和项目。
 
-从已授权的不可变发布路径选择主机的 Python 3.12 环境。运行以下命令前设置 `PYTHONPATH` 为同版服务的 `src`。
+将 `service_dir` 设为已授权的不可变发布中的 `services/trend_v3` 目录，将 `trend_python` 设为主机上已安装 Futu SDK 的 Python 3.12 解释器路径。
 
 ```sh
-python3.12 -m trend_v3.interactive_web inspect YYYY-MM-DD
-python3.12 -m trend_v3.interactive_web url YYYY-MM-DD
-python3.12 -m trend_v3.interactive_web feishu-check
-python3.12 -m trend_v3.interactive_web render-launchd-plist
-python3.12 -m trend_v3.interactive_web serve
+PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.interactive_web inspect YYYY-MM-DD
+PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.interactive_web url YYYY-MM-DD
+PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.interactive_web feishu-check
+PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.interactive_web render-launchd-plist
+PYTHONPATH="$service_dir/src" "$trend_python" -m trend_v3.interactive_web serve
 ```
 
-`inspect` 读回当前项目及券商预检结果。`url` 输出限时私网访问链接。`feishu-check` 核实飞书长连接入口返回的地址，并报告授权操作者数量。`render-launchd-plist` 输出候选配置，经单独批准后交给 launchd。守护进程由本技能的 `scripts/interactive_daemon.py` 启动，读取已安装的发布标识和服务目录。发布标识变更时结束现有处理并退出，由 launchd 从新快照重启。
+`inspect` 读回当前项目及券商预检结果。`url` 输出限时私网访问链接。`feishu-check` 核实飞书长连接入口返回的地址，并报告授权操作者数量。`render-launchd-plist` 将调用它的解释器（`sys.executable`）写入 `com.ray.trend-v3-interactive` 候选 plist 的 `ProgramArguments`。须用已安装 Futu SDK 的 `"$trend_python"` 生成候选配置，否则 launchd 使用缺少 `futu` 的解释器时，`FutuPaperBroker` 将不可用。候选配置经单独批准后交给 launchd。守护进程由本技能的 `scripts/interactive_daemon.py` 启动，读取已安装的发布标识和服务目录。发布标识变更时结束现有处理并退出，由 launchd 从新快照重启。
 
 ## 盘前计划
 
