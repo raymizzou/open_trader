@@ -25,6 +25,7 @@ from trend_v3.market_calendars import (  # noqa: E402
     valid_date,
 )
 from trend_v3.paper_evidence import (  # noqa: E402
+    SIGNALS,
     TEMPERATURES,
     parent_class_entry_gap,
     parse_row_signals,
@@ -831,7 +832,8 @@ def dated_projection(report):
     result = deepcopy(report)
     collection = report.get("collection") or {}
     evidence_bearing = "collection" in report
-    gate_parent = evidence_bearing and report.get("selection_mode") == "threshold-v1"
+    threshold_mode = report.get("selection_mode") == "threshold-v1"
+    gate_parent = evidence_bearing and threshold_mode
     basis = (report_date(report["date"]) - timedelta(days=1)).isoformat()
     targets = collection.get("targets")
     targets = targets if isinstance(targets, dict) else {}
@@ -927,7 +929,8 @@ def dated_projection(report):
                         ("local_strength", "同品种强度"),
                         ("signal_events", "特殊信号"),
                     ):
-                        proof = evidence_for(proofs, prefix + "/" + field)
+                        field_path = prefix + "/" + field
+                        proof = evidence_for(proofs, field_path)
                         field_day = valid_date(proof.get("data_date"))
                         field_verified = field in asset and field_proof_matches(
                             asset, field, proof, target
@@ -991,8 +994,22 @@ def dated_projection(report):
                                     )
                                 )
                             )
-                            if field in ("trend", "signal_events") or (
-                                supplied and not missing_strength
+                            missing_trend = (
+                                field == "trend"
+                                and asset.get(field) is None
+                                and (
+                                    not isinstance(proofs, dict)
+                                    or field_path not in proofs
+                                    or field_evidence_matches(
+                                        asset, field, proof, target,
+                                        states=("verified", "withdrawn"),
+                                    )
+                                )
+                            )
+                            if field == "signal_events" or (
+                                field == "trend" and not missing_trend
+                            ) or (
+                                supplied and not (missing_strength or missing_trend)
                             ):
                                 fields_current = False
                             if evidence_bearing and not display_verified:
@@ -1011,13 +1028,19 @@ def dated_projection(report):
                                     split = asset.get("strength_evidence")
                                     if isinstance(split, dict):
                                         split.pop(field, None)
+                            if missing_trend:
+                                continue
                             pending.append(
                                 f"{asset['code']} {field}：目标 {target or '待核'}，"
                                 f"实际 {field_day or actual or '待核'}"
                             )
                     if not evidence_bearing:
                         asset.pop("_signal_pending", None)
-                    if not fields_current:
+                    opening_label = SIGNALS[direction][2]
+                    if not fields_current or (
+                        threshold_mode
+                        and opening_label not in (asset.get("signal_events") or ())
+                    ):
                         asset["watch_eligible"] = False
                     if not actual or not target or actual != target:
                         asset["watch_eligible"] = False

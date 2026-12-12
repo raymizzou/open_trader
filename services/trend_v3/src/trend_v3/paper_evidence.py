@@ -18,11 +18,8 @@ PARENT_DIRECTION_TEMPERATURES = {
     "short": ("凉", "寒", "冻"),
 }
 LEADER_DEAD_SIGNAL = "龙头已死"
-EXTREME_TEMPERATURE = {"long": "沸", "short": "冻"}
-
 BOARD_SEATS = (1, 2)
 TAIPEI = ZoneInfo("Asia/Taipei")
-SOURCE_FIELDS = ("trendTemperaturePrev", "trendTemperatureCurr", "tickerLabels")
 INTEGER_PRODUCTS = {"stock", "etf", "future"}
 REPORT_SCHEMA = "trend-v3-paper-evidence/v1"
 BRIDGE_REPORT_SCHEMA = "trend-v3-paper-evidence/v2"
@@ -144,7 +141,6 @@ def bridge_observations(report, selection, info):
         collection = report.get("collection") or {}
         market_day = collection.get("targets", {}).get(asset.get("market"))
         expected = target(collection, asset.get("market"), report_day)
-        before, after, event = SIGNALS[direction]
         own_facts = row["facts"]
         previous = own_facts.get("previous", {}).get("value")
         current = own_facts.get("current", {}).get("value")
@@ -168,10 +164,9 @@ def bridge_observations(report, selection, info):
             or day(row.get("actual_day")) != date
             or (asset.get("data_date") is not None and day(asset["data_date"]) != date)
             or asset.get("lookup") in {"pending", "miss"}
-            or current not in (after, EXTREME_TEMPERATURE[direction])
-            or (previous != before and not (previous is None and direction == "long"))
-            or not isinstance(labels, list)
-            or event not in labels
+            or ("previous" in own_facts and previous not in TEMPERATURES)
+            or ("current" in own_facts and current not in TEMPERATURES)
+            or not observation_signal(direction, previous, current, labels)
             or not row["sources"]
         ):
             raise ValueError("daily observation evidence unverified")
@@ -198,12 +193,13 @@ def a_share_symbol(market, raw_code, *, explicit=False):
 
 
 def observation_signal(direction, previous, current, labels):
-    """Match a first observation signal; labels must describe this observation."""
-    before, after, event = SIGNALS[direction]
+    """Match the opening label and validate any supplied temperature values."""
+    _, _, event = SIGNALS[direction]
     return (
-        previous == before
-        and current in (after, EXTREME_TEMPERATURE[direction])
+        (previous is None or previous in TEMPERATURES)
+        and (current is None or current in TEMPERATURES)
         and isinstance(labels, list)
+        and all(text(item) for item in labels)
         and event in labels
     )
 
@@ -584,6 +580,23 @@ def field(evidence, prefix, name, value, owner, market, kind, expected):
     )
 
 
+def opening_field_proofs_match(asset, observation, evidence, prefix, when, version):
+    trend = asset.get("trend")
+    current = observation.get("current")
+    fields = ["signal_events"]
+    if trend is not None or current is not None or f"{prefix}/trend" in evidence:
+        if trend != current:
+            return False
+        fields.append("trend")
+    owner = identity(asset.get("instrument_id"))
+    market, kind = asset.get("market"), asset.get("instrument_type")
+    return all(
+        field(evidence, prefix, name, asset.get(name), owner, market, kind, when)
+        and evidence[f"{prefix}/{name}"]["version"] == version
+        for name in fields
+    )
+
+
 def tradable_contract(route, owner, raw_code, market, report_day):
     month, root = route.get("delivery_month"), route.get("contract_root")
     if not text(month) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}", month):
@@ -765,6 +778,16 @@ def paper_report_projection(report, selection, binding):
     return result
 
 
+def signal_source_fields(row, refs):
+    yield "labels", "tickerLabels"
+    for key, raw_field in (
+        ("previous", "trendTemperaturePrev"),
+        ("current", "trendTemperatureCurr"),
+    ):
+        if row.get(key) is not None or raw_field in refs:
+            yield key, raw_field
+
+
 def native_signal(selection, asset, group, when, proof, *, entry=True):
     """Read the existing selection-evidence row and its field references."""
     matching = [
@@ -801,7 +824,7 @@ def native_signal(selection, asset, group, when, proof, *, entry=True):
         "tickerSymbol": row["code"],
         "asOfDate": when.isoformat(),
     }
-    for field in SOURCE_FIELDS:
+    for _, field in signal_source_fields(row, refs):
         record = records.get(refs.get(field), {})
         if (
             not isinstance(record, dict)
@@ -907,7 +930,8 @@ def read_candidate(
     selection = facts.get("selection")
     signal = (
         native_signal(
-            selection, asset, group, expected, evidence.get(f"{prefix}/trend")
+            selection, asset, group, expected,
+            evidence.get(f"{prefix}/signal_events") or evidence.get(f"{prefix}/trend"),
         )
         if selection is not None
         else supplement.get("signal")
@@ -924,13 +948,10 @@ def read_candidate(
             direction, observation.get("previous"), observation.get("current"),
             observation.get("labels"),
         )
-        or asset.get("trend") != observation.get("current")
         or not isinstance(events, list)
         or event not in events
-        or not all(
-            field(evidence, prefix, name, asset[name], owner, market, kind, expected)
-            and evidence[f"{prefix}/{name}"]["version"] == signal["version"]
-            for name in ("trend", "signal_events")
+        or not opening_field_proofs_match(
+            asset, observation, evidence, prefix, expected, signal["version"],
         )
     ):
         return None, "signal_unverified"

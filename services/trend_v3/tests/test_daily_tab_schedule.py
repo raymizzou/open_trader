@@ -1048,7 +1048,10 @@ def evening_visual_scans(host):
     ))["complete"] is True
 
 
-def test_hourly_option_series_requires_contract_scan_before_completion(host):
+@pytest.mark.parametrize("temperature", ["热", None])
+def test_hourly_option_series_requires_contract_scan_before_completion(
+    host, temperature,
+):
     host.tick("2026-12-07T16:00:00")
     group_name = "股指期权"
     series = "深证100ETF认沽"
@@ -1090,7 +1093,7 @@ def test_hourly_option_series_requires_contract_scan_before_completion(host):
     contracts = [
         member(
             code, name=name, data_date="2026-12-07", instrument_type="option",
-            strength=99, temperature="热", signals=[label], expiry_group=expiry,
+            strength=99, temperature=temperature, signals=[label], expiry_group=expiry,
         )
         for code, name, label, expiry in (
             ("90007852", "深证100ETF沽3月4100", "温转热", "2027年03月"),
@@ -8563,6 +8566,111 @@ def test_btc_breadcrumb_directory_exports_direct_crypto_hits(host):
     } == {(code, "加密币", "direct") for code in ("SOXL", "ONDO", "NVDA")}
 
 
+@pytest.mark.parametrize("gap", [
+    None, "hit-date", "hit-detail", "pre-close", "section-count", "invalid-breadcrumb",
+])
+def test_btc_expanded_class_components_bind_undated_non_hits_to_close(host, gap):
+    basis, day = "2026-12-10", "2026-12-11"
+    parent = group(
+        "BTC", market="加密币", strength=0, temperature="平", version="v2",
+        data_date=basis, signals=["龙头已死"],
+    )
+    applicability = {"applicability": {"builtin": True}}
+    host.tick(f"{basis}T16:00")
+    host.skill("board", board(
+        f"{basis}T16:01", f"{basis}T09:10+08:00", [parent | {"version": "v1"}],
+    ) | applicability)
+    host.tick(f"{day}T09:00")
+    selected = host.skill("board", board(
+        f"{day}T09:50", f"{day}T09:50+08:00", [parent],
+    ) | applicability)
+    assert selected["candidates"] == ["BTC"]
+
+    hits = {"NVDA": "凉", "SOXL": "寒", "ONDO": "冻"} | {
+        f"HIT-{i}": "平" for i in range(6)
+    }
+    rows = [
+        member(
+            code, data_date=basis, market="加密币", instrument_type="crypto spot",
+            temperature=temperature, signals=["凉转寒"],
+            detail_source=f"frames/{code}-detail.png", section_group="标的组0",
+        ) | {"code": code}
+        for code, temperature in hits.items()
+    ]
+    rows.extend(
+        member(
+            f"NON-HIT-{i}", data_date=None, market="加密币",
+            instrument_type="crypto spot", section_group=f"标的组{1 + i // 12}",
+        )
+        for i in range(84)
+    )
+    counts = [{"name": "标的组0", "count": 9}]
+    counts.extend({"name": f"标的组{i}", "count": 12} for i in range(1, 8))
+    location = {"directory_group": "加密币", "breadcrumb": "金融资产 > 加密币"}
+    page_stamp = f"{day}T09:50:00+08:00"
+    displayed = "12/11 09:50"
+    if gap == "hit-date":
+        rows[0]["data_date"] = None
+    elif gap == "hit-detail":
+        del rows[0]["detail_source"]
+    elif gap == "pre-close":
+        page_stamp = f"{basis}T23:59:00+08:00"
+        displayed = "12/10 23:59"
+    elif gap == "section-count":
+        counts[0]["count"] += 1
+    elif gap == "invalid-breadcrumb":
+        location["breadcrumb"] = ["金融资产", "加密币"]
+    live = host.skill("members", membership(
+        "BTC", f"{day}T09:51", rows, class_version="v2",
+        page_timestamp=displayed, page_time_iso=page_stamp, section_groups=counts,
+        subpool_directory=False, **location,
+    ))
+    if gap == "invalid-breadcrumb":
+        assert live["complete"] is False
+        assert not live.get("members")
+        return
+    expected_status = "partial" if gap else "complete"
+    assert live["status"] == expected_status and live["complete"] is (gap is None)
+    assert "pending_subpools" not in live
+
+    result = host.run_offline(
+        visual_export_command(
+            host, f"{day}T09:52+08:00", day=day, launched_at=f"{basis}T16:00+08:00",
+        ),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    visual = json.loads(result.stdout)
+    exported = visual["classes"]["BTC"]
+    assert exported["complete"] is (gap is None)
+    if gap:
+        return
+
+    pool = visual_pool(host, visual_launch(host, day), day)
+    [archived] = json.loads(pool.read_bytes())["member_observations"]
+    [exported_observation] = visual["member_observations"]
+    for reading in (live, archived, exported, exported_observation):
+        members = reading["members"]
+        assert len(members) == 93
+        found = {
+            row["instrument_id"]: row for row in members if "凉转寒" in row["signals"]
+        }
+        assert {code: row["temperature"] for code, row in found.items()} == hits
+        for code, row in found.items():
+            assert row["data_date"] == basis and row["code"] == code
+            assert row["detail_source"] == f"frames/{code}-detail.png"
+            assert row["section_group"] == "标的组0"
+            assert "date_verified_by" not in row
+        assert all(
+            row["data_date"] is None and row["date_verified_by"] == "page_close_floor"
+            for row in members if row["instrument_id"] not in hits
+        )
+    assert {key: archived[key] for key in location} == location
+    assert archived["section_groups"] == counts
+    assert {key: exported_observation[key] for key in location} == location
+    assert exported_observation["section_groups"] == counts
+
+
 def test_hourly_subpool_hk_multi_group_zero_hit_completion(host):
     parent = open_subpool_board(host, "港股")
     sections = {
@@ -8921,7 +9029,10 @@ def test_hourly_subpool_rejects_unverified_parent_temperature_board(host):
     assert subpool_directory(host, parent, "20:04", [flat])["complete"] is True
 
 
-def test_hourly_subpool_dateless_leaf_rejected_without_close_floor_and_bad_flags(host):
+@pytest.mark.parametrize("temperature", ["温", None])
+def test_hourly_subpool_dateless_leaf_rejected_without_close_floor_and_bad_flags(
+    host, temperature,
+):
     parent = open_subpool_board(host, "美股", market="US", strength=15)
     name = "US_TECH"
     assert subpool_directory(
@@ -8934,7 +9045,9 @@ def test_hourly_subpool_dateless_leaf_rejected_without_close_floor_and_bad_flags
     assert pending["complete"] is False
     assert pending["subpool_coverage"]["zero_hit_complete"] is False
 
-    dated = stock | {"data_date": SUBPOOL_DAY, "leveraged": False}
+    dated = stock | {
+        "data_date": SUBPOOL_DAY, "leveraged": False, "temperature": temperature,
+    }
     for clock, flag in (("20:05", "leveraged"), ("20:06", "inverse_proxy")):
         invalid = subpool_leaves(host, parent, clock, name, [dated | {flag: "yes"}])
         assert invalid["status"] == "partial" and invalid["complete"] is False
@@ -8942,9 +9055,51 @@ def test_hourly_subpool_dateless_leaf_rejected_without_close_floor_and_bad_flags
     assert result["status"] == "complete" and result["complete"] is True
     [row] = result["members"]
     assert row["data_date"] == SUBPOOL_DAY and "date_verified_by" not in row
+    assert row.get("temperature") == temperature
     completed = export_subpools(host, "20:08")["classes"]["美股"]
     assert completed["complete"] is True
     assert completed["subpool_coverage"]["zero_hit_complete"] is True
+
+
+@pytest.mark.parametrize("case", [
+    "flags", "bad-leveraged", "bad-inverse", "omitted-temperature", "bad-temperature",
+    "masquerading-subpool", "grouped-hit-without-detail",
+])
+def test_hourly_direct_class_members_validate_leaf_fields(host, case):
+    parent = open_subpool_board(host, "港股")
+    row = member(
+        "0700.HK", market="HK", instrument_type="ETF", data_date=SUBPOOL_DAY,
+        temperature="凉", signals=["凉转寒"], leveraged=True, inverse_proxy=False,
+    )
+    metadata = {"subpool_directory": False}
+    if case == "bad-leveraged":
+        row["leveraged"] = 1
+    elif case == "bad-inverse":
+        row["inverse_proxy"] = "false"
+    elif case == "omitted-temperature":
+        del row["temperature"]
+    elif case == "bad-temperature":
+        row["temperature"] = "未确认"
+    elif case == "masquerading-subpool":
+        row["instrument_type"] = "industry"
+    elif case == "grouped-hit-without-detail":
+        row["section_group"] = "行业"
+        metadata["section_groups"] = [{"name": "行业", "count": 1}]
+
+    live = subpool_directory(host, parent, "20:02", [row], **metadata)
+    visual = export_subpools(host, "20:03")
+    [scan] = visual["member_observations"]
+    exported = visual["classes"][parent["name"]]
+    if case in {"flags", "omitted-temperature"}:
+        for reading in (live, scan, exported):
+            assert reading["complete"] is True
+            [hit] = reading["members"]
+            assert hit["leveraged"] is True and hit["inverse_proxy"] is False
+            assert hit.get("temperature") == row.get("temperature")
+    else:
+        assert live["status"] == "partial"
+        for reading in (live, scan, exported):
+            assert reading["complete"] is False and reading["members"] == []
 
 
 def test_hourly_subpool_directory_rejects_older_or_same_time_over_option_series(host):

@@ -1489,8 +1489,9 @@ SUBPOOL_TYPES = frozenset({"industry", "etf_group", "futures_series", "crypto_gr
 SUBPOOL_DIRECTORY_FIELDS = ("directory_group", "breadcrumb")
 SUBPOOL_COMPONENTS = "subpool_components"
 TARGET_SIGNAL = {"long": "温转热", "short": "凉转寒"}
+MEMBER_RISK_FLAGS = ("inverse_proxy", "leveraged")
 SUBPOOL_METADATA = (
-    "section_group", "inverse_proxy", "leveraged", "code", "detail_source",
+    "section_group", *MEMBER_RISK_FLAGS, "code", "detail_source",
     "date_verified_by", "hit", "proxy_mode",
 )
 
@@ -1539,6 +1540,8 @@ def is_subpool_type(kind):
 
 
 def is_subpool_directory(proof):
+    if proof.get("subpool_directory") is False:
+        return False
     members = proof.get("members")
     return (
         proof.get("page") == CLASS_COMPONENTS and isinstance(members, list)
@@ -1553,6 +1556,19 @@ def is_subpool_directory(proof):
 def valid_subpool_directory_fields(proof):
     return all(
         key not in proof or board_text(proof[key]) for key in SUBPOOL_DIRECTORY_FIELDS
+    )
+
+
+def direct_class_needs_direction(proof):
+    members = proof.get("members")
+    return (
+        (proof.get("subpool_directory") is False and "section_groups" in proof)
+        or any(key in proof for key in SUBPOOL_DIRECTORY_FIELDS)
+        or any(
+            isinstance(row, dict) and row.get("removed") is False
+            and row.get("data_date") is None
+            for row in (members if isinstance(members, list) else ())
+        )
     )
 
 
@@ -1583,6 +1599,11 @@ def subpool_row_identity(row, directory):
     return None
 
 
+def member_risk_flags(row):
+    flags = select_fields(row, MEMBER_RISK_FLAGS)
+    return flags if all(type(value) is bool for value in flags.values()) else None
+
+
 def subpool_row_fact(row, *, directory, spec):
     removed, source = row.get("removed"), row.get("source")
     if type(removed) is not bool or not board_text(source):
@@ -1599,17 +1620,16 @@ def subpool_row_fact(row, *, directory, spec):
                 board_text(signal) for signal in signals
             )
         if not (
-            board_text(temperature) and temperature in TEMPERATURES
+            (temperature in TEMPERATURES or (temperature is None and not directory))
             and strength is not None and valid_signals and signals is not None
         ):
             return None
         fact.update(temperature=temperature, strength=strength,
                     signals=sorted(set(signals)))
-    for flag in ("inverse_proxy", "leveraged"):
-        if flag in row:
-            if type(row[flag]) is not bool:
-                return None
-            fact[flag] = row[flag]
+    flags = member_risk_flags(row)
+    if flags is None:
+        return None
+    fact.update(flags)
     if board_text(row.get("name")):
         fact["name"] = row["name"].strip()
     if directory:
@@ -1709,6 +1729,7 @@ def verified_members(
     page=CLASS_COMPONENTS, legacy_series=False, member_targets=None,
     strict_member_targets=False, page_stamp=None,
     calendar_proofs=None, report_day=None, directory=False, subpool_spec=None,
+    class_direction=None, legacy_unnamed_futures=False,
 ):
     members = proof.get("members")
     observed = instant(proof.get("observed_at"))
@@ -1731,6 +1752,18 @@ def verified_members(
             calendar_proofs=calendar_proofs, directory=directory, spec=subpool_spec,
         )
     page_date = page_stamp.date().isoformat() if page_stamp is not None else None
+    section_counts = None
+    require_hit_detail = False
+    if page == CLASS_COMPONENTS:
+        if not valid_subpool_directory_fields(proof):
+            return {}, {}, False
+        require_hit_detail = direct_class_needs_direction(proof)
+        if require_hit_detail and class_direction not in TARGET_SIGNAL:
+            return {}, {}, False
+        if "section_groups" in proof:
+            section_counts = group_counts(proof["section_groups"])
+            if section_counts is None:
+                return {}, {}, False
     check_expiry = page == SERIES_COMPONENTS and not legacy_series
     expiry_counts = expiry_group_counts(proof) if check_expiry else {}
     if expiry_counts is None:
@@ -1748,33 +1781,75 @@ def verified_members(
         if identity in seen:
             conflicting.add(identity)
         seen.add(identity)
-        data_date = valid_date(row.get("data_date"))
+        raw_date = row.get("data_date")
+        data_date = valid_date(raw_date)
         if (
-            not board_text(row.get("source")) or data_date is None
-            or data_date > max_date or type(row.get("removed")) is not bool
-            or (page_date is not None and data_date > page_date)
+            not board_text(row.get("source")) or type(row.get("removed")) is not bool
+            or (
+                is_subpool_type(row["instrument_type"])
+                and not (
+                    legacy_unnamed_futures
+                    and row["instrument_type"] == "futures_series"
+                    and "name" not in row
+                )
+            )
+            or (raw_date is not None and data_date is None)
+            or (
+                data_date is not None
+                and data_date > min(max_date, page_date or max_date)
+            )
+            or (data_date is None and (page != CLASS_COMPONENTS or row["removed"]))
             or (page == SERIES_COMPONENTS and row["instrument_type"] != "option")
         ):
             continue
         if row["removed"]:
             fact = {"removed": True}
         else:
+            temperature = row.get("temperature")
+            series_manifest = (
+                row["instrument_type"] == "option_series"
+                or row.get("requires_series_drilldown") is True
+            )
             strength = strength_value(row.get("strength"))
             signals = row.get("signals")
             if not (
-                board_text(row.get("temperature")) and strength is not None
+                (
+                    temperature in TEMPERATURES
+                    or (temperature is None and not series_manifest)
+                )
+                and strength is not None
                 and isinstance(signals, list)
                 and all(board_text(signal) for signal in signals)
             ):
                 continue
             fact = {
-                "temperature": row["temperature"], "strength": strength,
+                "temperature": temperature, "strength": strength,
                 "signals": sorted(set(signals)), "removed": False,
             }
+            if (
+                require_hit_detail and TARGET_SIGNAL[class_direction] in signals
+                and not (data_date is not None and board_text(row.get("detail_source")))
+            ):
+                continue
+            if page == CLASS_COMPONENTS:
+                fact.update({
+                    field: row[field] for field in ("code", "detail_source")
+                    if board_text(row.get(field))
+                })
+        if page == CLASS_COMPONENTS:
+            flags = member_risk_flags(row)
+            if flags is None:
+                continue
+            fact.update(flags)
         if board_text(row.get("name")):
             fact["name"] = row["name"]
         if row.get("requires_series_drilldown") is True:
             fact["requires_series_drilldown"] = True
+        if section_counts is not None:
+            section = row.get("section_group")
+            if not board_text(section) or section not in section_counts:
+                continue
+            fact["section_group"] = section
         if check_expiry:
             expiry = row.get("expiry_group")
             if not board_text(expiry) or expiry not in expiry_counts:
@@ -1783,7 +1858,31 @@ def verified_members(
         expected = None if strict_member_targets else row_date
         if member_targets is not None:
             expected = member_target_for_market(member_targets, row["market"], expected)
-        if data_date == expected:
+        if data_date is None:
+            if (
+                row["instrument_type"] == "option_series"
+                or row.get("requires_series_drilldown") is True
+                or expected is None or page_date is None or expected > page_date
+            ):
+                continue
+            calendar = close_floor_proof(
+                calendar_proofs, row["market"], expected, report_day, observed,
+            )
+            floor = market_component_floor(
+                row["market"], expected, group=proof.get("group"), proof=calendar,
+            )
+            if cash_calendar_market(row["market"]) == "CRYPTO" and (
+                calendar and calendar.get("kind") == "continuous"
+            ):
+                # A verified continuous crypto day closes at Taipei midnight.
+                floor = datetime.fromisoformat(expected).replace(tzinfo=TAIPEI)
+                floor += timedelta(days=1)
+            if floor is None or page_stamp < floor:
+                continue
+            facts[identity] = dict(
+                fact, data_date=None, date_verified_by="page_close_floor",
+            )
+        elif data_date == expected:
             calendar = close_floor_proof(
                 calendar_proofs, row["market"], data_date, report_day, observed,
             )
@@ -1803,12 +1902,21 @@ def verified_members(
         facts.pop(identity, None)
         stale_facts.pop(identity, None)
     scanned_count = len(facts) + len(stale_facts)
+    expected_count = proof.get("member_count")
+    if section_counts is not None and "member_count" not in proof:
+        expected_count = sum(section_counts.values())
     complete = (
         not conflicting and scanned_count == len(members)
         and count_reconciled(
-            proof, proof.get("member_count"), scanned_count, allow_zero_visible=True,
+            proof, expected_count, scanned_count, allow_zero_visible=True,
         )
     )
+    if section_counts is not None:
+        actual = Counter(
+            fact["section_group"]
+            for rows in (facts, stale_facts) for fact in rows.values()
+        )
+        complete = complete and actual == Counter(section_counts)
     if check_expiry:
         actual = Counter(
             fact["expiry_group"]
@@ -2256,6 +2364,8 @@ def members_observation(state, args, payload, observed):
         return subpool_observation(
             state, scope, args, payload, candidate, page_stamp, observed,
         )
+    if page == CLASS_COMPONENTS and not valid_subpool_directory_fields(payload):
+        return {"status": "unverified", "complete": False}
     watermark = member_watermark(scope, name, candidate)
     watermark_at = instant(watermark.get("observed_at"))
     older_first_level = (
@@ -2298,6 +2408,17 @@ def members_observation(state, args, payload, observed):
     elif latest_manifest_read is not None and observed < latest_manifest_read:
         return {"status": "unverified", "complete": False}
     member_targets = candidate.get("member_targets")
+    class_direction = None
+    if (
+        page == CLASS_COMPONENTS and direct_class_needs_direction(payload)
+        and candidate.get("parent_temperature_verified") is True
+        and candidate.get("epoch_scope") == [
+            candidate.get("direction"), candidate["version"], candidate["row_date"],
+        ]
+        and (direction_since := instant(candidate.get("direction_since"))) is not None
+        and observed >= direction_since
+    ):
+        class_direction = candidate.get("direction")
     facts, stale_facts, scan_complete = verified_members(
         payload, candidate["row_date"], observed.date().isoformat(),
         page=SERIES_COMPONENTS if page == SERIES_COMPONENTS else CLASS_COMPONENTS,
@@ -2307,9 +2428,12 @@ def members_observation(state, args, payload, observed):
         ),
         page_stamp=page_stamp,
         calendar_proofs=candidate.get("target_evidence"), report_day=args.day,
+        class_direction=class_direction,
     )
     member_dates = {
-        (market, fact.get("data_date", candidate["row_date"]))
+        (market, fact.get("data_date") or member_target_for_market(
+            member_targets or {}, market, candidate["row_date"],
+        ))
         for (market, _, _), fact in facts.items()
     }
     pairs = (
@@ -2387,7 +2511,10 @@ def members_observation(state, args, payload, observed):
             ]
             if page == SERIES_COMPONENTS else [page_record]
         )
-        complete_member_scan(state, scope, name, candidate, page_records)
+        complete_member_scan(
+            state, scope, name, candidate, page_records, direction=class_direction,
+            manifest_observed_at=observed.isoformat() if class_direction else None,
+        )
     status = (
         "complete" if complete else "series_pending" if scan_complete else "partial"
     )
@@ -2694,6 +2821,16 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         member_fields = (*IDENTITY, *FIELDS, *MEMBER_METADATA, "data_date", "removed")
         if directory or is_subpool:
             member_fields += (*SUBPOOL_METADATA, "source")
+        elif not is_series:
+            record.update(subpool_directory_scope(payload))
+            if payload.get("subpool_directory") is False:
+                record["subpool_directory"] = False
+            if group_counts(payload.get("section_groups")) is not None:
+                record["section_groups"] = payload["section_groups"]
+            member_fields += (
+                "section_group", "date_verified_by", "code", "detail_source",
+                *MEMBER_RISK_FLAGS,
+            )
         rows = []
         for row in result["members"] + result["stale_members"]:
             normalized = select_fields(row, member_fields)
@@ -2724,7 +2861,7 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         eligible_observations(
             pool["member_observations"], start, end, cutoff=None,
             member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
-            board_markets=board_markets,
+            board_markets=board_markets, board_records=boards,
         )
         eligible_observations(
             pool.get("series_observations", []), start, end, cutoff=None,
@@ -2792,10 +2929,11 @@ def pool_board_markets(boards):
 
 def eligible_observations(
     records, launched, end, cutoff, *,
-    member_page=None, stale_watermarks=None, board_markets=None,
+    member_page=None, stale_watermarks=None, board_markets=None, board_records=(),
 ):
     eligible = []
     report_day = end.date().isoformat()
+    parents_at = {}
     for record in records:
         if not isinstance(record, dict):
             raise ValueError("invalid visual evidence observation")
@@ -2886,11 +3024,32 @@ def eligible_observations(
                 member_page == CLASS_COMPONENTS
                 and record.get("subpool_directory") is True
             )
-            if (
-                (directory or member_page == SUBPOOL_COMPONENTS)
-                and not valid_subpool_directory_fields(record)
+            if member_page != SERIES_COMPONENTS and not valid_subpool_directory_fields(
+                record,
             ):
                 raise ValueError("invalid visual subpool directory metadata")
+            class_direction = None
+            if member_page == CLASS_COMPONENTS and not directory and (
+                direct_class_needs_direction(record)
+            ):
+                if at not in parents_at:
+                    board, _ = project_visual_board([
+                        reading for reading in board_records
+                        if instant(reading["observed_at"]) <= at
+                    ], report_day)
+                    parents_at[at] = {
+                        row["name"]: row for row in (board or {}).get("rows", [])
+                    }
+                parent = parents_at[at].get(record["group"])
+                if (
+                    parent and parent.get("direction_since")
+                    and parent["version_key"] == version
+                    and parent["row_date"] == row_date
+                ):
+                    class_direction = verified_parent_direction(parent)
+                if class_direction is None and members:
+                    # A conflicting parent observation withdraws this scan's scope.
+                    continue
             if member_page == SUBPOOL_COMPONENTS:
                 subpool_identity = record.get("subpool_identity")
                 target_signal, proxy_mode = (
@@ -2927,6 +3086,12 @@ def eligible_observations(
                 page_stamp=page,
                 calendar_proofs=record.get("target_evidence"), report_day=report_day,
                 directory=directory, subpool_spec=subpool_spec,
+                class_direction=class_direction,
+                # Old pools used this type for unnamed outright futures.
+                legacy_unnamed_futures=(
+                    member_page == CLASS_COMPONENTS
+                    and "subpool_directory" not in record
+                ),
             )
             if legacy_series:
                 record = record | {"complete": False}
@@ -2946,6 +3111,8 @@ def eligible_observations(
                     for row in members
                 }
                 record = record | ({"subpool_directory": True} if directory else {})
+                if class_direction is not None:
+                    record["direction"] = class_direction
                 for field, rows in (("members", facts), ("stale_members", stale)):
                     record[field] = [
                         dict(
@@ -3208,7 +3375,9 @@ def project_visual_board(boards, report_day):
 
 
 def scan_meets_close_floor(scan, market, report_day, proofs, proof_times):
-    if scan.get("subpool_directory") or scan["page"] == SUBPOOL_COMPONENTS:
+    if scan.get("subpool_directory") or scan["page"] == SUBPOOL_COMPONENTS or (
+        scan["page"] == CLASS_COMPONENTS and direct_class_needs_direction(scan)
+    ):
         pairs = subpool_close_pairs(scan | {"market": market}, {
             tuple(row[field] for field in IDENTITY): row for row in scan["members"]
         })
@@ -3394,6 +3563,7 @@ def project_visual_classes(
             scan for scan in active_readings
             if (
                 not scan.get("subpool_directory")
+                and not direct_class_needs_direction(scan)
                 or (
                     parent_direction is not None
                     and direction_since is not None
@@ -3569,7 +3739,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     member_scans = eligible_observations(
         pool["member_observations"], start, end, observed,
         member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
-        board_markets=board_markets,
+        board_markets=board_markets, board_records=all_boards,
     )
     series_scans = eligible_observations(
         pool.get("series_observations", []), start, end, observed,
@@ -3947,7 +4117,7 @@ def export_visual_evidence(args):
     scans = eligible_observations(
         pool["member_observations"], launched, end, cutoff,
         member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
-        board_markets=board_markets,
+        board_markets=board_markets, board_records=all_boards,
     )
     series_scans = eligible_observations(
         pool.get("series_observations", []), launched, end, cutoff,
@@ -3972,6 +4142,8 @@ def export_visual_evidence(args):
         ),
         "classes": classes, "historical_classes": historical,
     }
+    if scans:
+        result["member_observations"] = scans
     if series_scans:
         result["series_observations"] = series_scans
     if subpool_scans:

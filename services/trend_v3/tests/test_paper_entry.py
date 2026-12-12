@@ -4210,7 +4210,9 @@ def test_original_second_seat_outside_threshold_keeps_its_verified_candidate(
      ("凉", "寒", ["凉转寒"], False, True),
      ("凉", "冻", [], False, False),
      ("凉", "冻", ["寒转冻"], False, False),
-     ("寒", "冻", ["凉转寒"], False, False),
+     ("寒", "冻", ["凉转寒"], False, True),
+     (None, None, ["凉转寒"], False, True),
+     ("平", "凉", ["凉转寒"], False, True),
      ("凉", "冻", ["凉转寒"], True, False)],
 )
 def test_short_cooling_observation_signal(
@@ -4236,6 +4238,13 @@ def test_short_cooling_observation_signal(
     record = raw["record"]
     record.update(trendTemperaturePrev=previous, trendTemperatureCurr=current,
                   tickerLabels=labels)
+    if previous is None:
+        del row["previous"], row["field_refs"]["trendTemperaturePrev"]
+        del record["trendTemperaturePrev"]
+    if current is None:
+        del asset["trend"], evidence["/short/0/direct/0/trend"]
+        del row["current"], row["field_refs"]["trendTemperatureCurr"]
+        del record["trendTemperatureCurr"]
     if stale:
         row["data_day"] = record["asOfDate"] = "2026-11-20"
     upstream.write_text(json.dumps({"data": [record]}))
@@ -5573,8 +5582,14 @@ def test_parent_class_temperature_and_strength_gate_blocks_flat_or_mismatched_en
 
 def test_long_observation_signal_includes_boiling():
     assert paper_evidence.observation_signal("long", "温", "沸", ["温转热"])
-    assert not paper_evidence.observation_signal("long", "平", "沸", ["温转热"])
+    assert paper_evidence.observation_signal("long", "平", "沸", ["温转热"])
+    assert paper_evidence.observation_signal("long", None, None, ["温转热"])
+    assert paper_evidence.observation_signal("short", None, None, ["凉转寒"])
     assert not paper_evidence.observation_signal("long", "温", "沸", ["开香槟"])
+    assert not paper_evidence.observation_signal("long", None, None, [])
+    assert not paper_evidence.observation_signal("long", 123, "热", ["温转热"])
+    assert not paper_evidence.observation_signal("long", "温", True, ["温转热"])
+    assert not paper_evidence.observation_signal("long", "温", "热", ["温转热", ""])
 
 
 def test_dec8_bridge_qualifies_all_verified_laodeng_hits(tmp_path):
