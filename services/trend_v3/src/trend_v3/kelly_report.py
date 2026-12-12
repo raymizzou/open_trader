@@ -1017,17 +1017,20 @@ def _gross_held_exits(root, as_of, *, execution=None):
                         continue
                     # Frozen origin carries the opening observation time. Repeated
                     # reconciliation can advance the mutable attempt's read time.
-                    recheck = max([as_of, *[
-                        instant(row[0]) for row in db.execute(
-                            "SELECT reconciled FROM attempts WHERE plan=?",
-                            (origin["plan"],)
-                        ) if instant(row[0]) is not None
-                    ]])
+                    fills = origin["open_fills"]
+                    recheck = as_of
+                    for opening_token, fill in fills.items():
+                        row = db.execute(
+                            "SELECT reconciled FROM attempts WHERE plan=? AND token=?",
+                            (fill.get("plan", origin["plan"]), opening_token),
+                        ).fetchone()
+                        reconciled = instant(row[0]) if row is not None else None
+                        if reconciled is not None:
+                            recheck = max(recheck, reconciled)
                     if not retained_right_side(
                         root, line, recheck, recorded=True, execution=(db, schema),
                     ):
                         continue
-                    fills = origin["open_fills"]
                     quantity = sum(fill["quantity"] for fill in fills.values())
                     base = sum(decimal(fill["notional"]) for fill in fills.values())
                     if quantity != line["quantity"] or base <= 0:

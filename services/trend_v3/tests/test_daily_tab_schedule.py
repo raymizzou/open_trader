@@ -3160,18 +3160,14 @@ def test_late_board_and_sync_status_are_reported_separately(host):
     assert "独立最终回复逐字显示正式计划卡" in placement
     receipt = host.config / "daily-state/2026-12-02.paper-handoff.json"
     token = json.loads(receipt.read_bytes())["token"]
-    plan_command = f"paper_cli plan --handoff {token}"
-    policy_command = f"paper_cli scheduled-danger --handoff {token}"
-    assert instruction.index(plan_command) < instruction.index(policy_command)
+    assert f"paper_cli --report-date 2026-12-02 plan --handoff {token}" in instruction
+    assert "paper_cli scheduled-danger --handoff" not in instruction
     assert (
-        "for authenticated danger signals, a current instrument temperature of 平, "
-        "or an explicit right-side-end on attributed simulated stock longs"
-        in instruction
+        "show the exact plan display by itself in a final reply" in instruction.lower()
     )
-    assert "show the exact plan display by itself in a final reply" in instruction
     assert (
-        "Openings still require an explicit original-tab user decision"
-    ) in instruction
+        "All opening, closing, and take-profit items require an explicit" in instruction
+    )
 
 
 def test_unreadable_pause_state_blocks_recovery(host):

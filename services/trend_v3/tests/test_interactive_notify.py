@@ -1,10 +1,11 @@
-"""Feishu text notifications against a private ledger and fake HTTP."""
+"""Feishu interactive notifications against a private ledger and fake HTTP."""
 
 import json
 import sqlite3
 from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from test_paper_crypto_plan import NOW
 from test_paper_entry import DAY, private_input
 
@@ -24,7 +25,7 @@ class FeishuHTTP:
         return {"code": 0, "data": {"message_id": f"om_{len(self.messages)}"}}
 
 
-def make_notifier(home, http):
+def make_notifier(home, http, **transport):
     from trend_v3.interactive_notify import FeishuReportNotifier
     from trend_v3.paper_approval import ActionSigner, ApprovalConfig
 
@@ -49,7 +50,9 @@ def make_notifier(home, http):
         },
     )
     signer = ActionSigner(b"fixture-notification-key" * 2)
-    return FeishuReportNotifier(config, signer, post_json=http.post)
+    return FeishuReportNotifier(
+        config, signer, **(transport or {"post_json": http.post})
+    )
 
 
 def inspection(state):
@@ -60,6 +63,14 @@ def inspection(state):
         "items": [
             {
                 "code": "CC.BTCUSDT",
+                "group_name": "加密币",
+                "name": "Bitcoin",
+                "plan_id": "fixture-plan",
+                "item_id": "fixture-item",
+                "approve_token": "fixture-approve",
+                "deny_token": "fixture-deny",
+                "issued_at": NOW.isoformat(),
+                "expires_at": NOW.replace(day=25).isoformat(),
                 "direction_label": "做多 1x",
                 "quantity": "0.0022",
                 "route_label": "Binance Demo USDS-M 1x",
@@ -78,11 +89,34 @@ def test_notifier_sends_feishu_app_link_on_first_pending_plan_and_dedupes_same_s
     assert notifier.notify_if_needed(state, now=NOW) == "om_1"
     assert make_notifier(tmp_path, http).notify_if_needed(state, now=NOW) is None
     [message] = http.messages
-    assert (message["receive_id"], message["msg_type"]) == ("fixture-chat", "text")
-    lines = json.loads(message["content"])["text"].splitlines()
-    assert lines[0] == f"{DAY} v02 · 待确认模拟盘计划"
-    assert lines[1] == "CC.BTCUSDT · 做多 1x · Binance Demo USDS-M 1x · 0.0022"
-    link = urlsplit(lines[-1])
+    assert (message["receive_id"], message["msg_type"]) == (
+        "fixture-chat",
+        "interactive",
+    )
+    card = json.loads(message["content"])
+    assert card["config"]["update_multi"] is True
+    assert card["header"]["title"]["content"] == f"{DAY} v02 · 待确认模拟盘交易计划"
+    text = "\n".join(
+        row["content"] for row in card["elements"] if row["tag"] == "markdown"
+    )
+    assert "开仓计划" in text and "CC.BTCUSDT" in text and "0.0022" in text
+    assert "Binance Demo USDS-M 1x" in text
+    approve, deny = decision_buttons(card)
+    assert approve["value"] == {
+        "report_date": DAY,
+        "revision": "v02",
+        "plan_id": "fixture-plan",
+        "item_id": "fixture-item",
+        "action": "approve",
+        "signature": "fixture-approve",
+        "issued_at": NOW.isoformat(),
+        "expires_at": NOW.replace(day=25).isoformat(),
+    }
+    assert deny["value"] == approve["value"] | {
+        "action": "deny",
+        "signature": "fixture-deny",
+    }
+    link = urlsplit(card["elements"][-1]["actions"][0]["url"])
     assert (link.netloc, link.path) == ("report.example.invalid", f"/reports/{DAY}")
     token = parse_qs(link.query)["grant"][0]
     assert notifier.signer.verify_grant(token, now=NOW, report_date=DAY)
@@ -109,9 +143,13 @@ def test_notifier_sends_once_again_when_t_day_midnight_unlocks_execution_stage(
     )
     assert notifier.notify_if_needed(inspection("actionable"), now=midnight) == "om_2"
     assert notifier.notify_if_needed(inspection("actionable"), now=NOW) is None
-    first, second = [json.loads(row["content"])["text"] for row in http.messages]
-    assert "T−1 晚间预检提醒（待 00:00 解锁）" in first
-    assert "待确认模拟盘计划" in second
+    first, second = [json.loads(row["content"]) for row in http.messages]
+    assert (
+        "T−1 晚间交易计划预检（待 00:00 解锁）" in first["header"]["title"]["content"]
+    )
+    assert not decision_buttons(first)
+    assert "待确认模拟盘交易计划" in second["header"]["title"]["content"]
+    assert len(decision_buttons(second)) == 2
     with sqlite3.connect(notifier.store.path) as db:
         assert db.execute(
             "SELECT window_stage FROM feishu_notifications ORDER BY created_at",
@@ -259,3 +297,1504 @@ def test_feishu_concurrent_token_prefetch_reserves_only_one_message(tmp_path):
         ]
         assert {attempt.result(timeout=5) for attempt in attempts} == {"om_1", None}
     assert len(http.messages) == 1
+
+
+def decision_buttons(card):
+    return [
+        button
+        for element in card["elements"]
+        if element["tag"] == "action"
+        for button in element["actions"]
+        if "value" in button
+    ]
+
+
+class CardHTTP(FeishuHTTP):
+    def __init__(self):
+        super().__init__()
+        self.patches = []
+
+    def request(self, url, body, headers, timeout, *, method="POST"):
+        if method == "POST":
+            return self.post(url, body, headers, timeout)
+        assert method == "PATCH" and timeout == 10
+        assert headers == {"Authorization": "Bearer fixture-token"}
+        assert "/im/v1/messages/" in url
+        self.patches.append((url.rsplit("/", 1)[-1], json.loads(body["content"])))
+        return {"code": 0}
+
+
+@pytest.mark.parametrize(
+    "updates", [{"plan_id": None}, {"unavailable_reason": "blocked"}],
+)
+def test_notifier_skips_ready_wave_without_usable_plan(tmp_path, updates):
+    http = FeishuHTTP()
+    notifier = make_notifier(tmp_path, http)
+    waiting = inspection("actionable") | {
+        "items": [], "wave_ready": True, "ready_classes": ["美股"],
+    } | updates
+    assert notifier.notify_if_needed(waiting, now=NOW) is None
+    assert http.messages == []
+    assert not notifier.store.path.exists()
+
+
+def test_ready_empty_wave_sends_once_and_new_card_retires_prior_buttons(tmp_path):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    first = inspection("actionable") | {"ready_classes": ["A股"], "wave_ready": False}
+    assert notifier.notify_if_needed(first, now=NOW) is None
+    assert not notifier.store.path.exists()
+    assert notifier.notify_if_needed(first | {"wave_ready": True}, now=NOW) == "om_1"
+
+    revision = first | {
+        "revision": "v03",
+        "plan_id": "fixture-plan-v03",
+        "items": [],
+        "wave_ready": True,
+        "ready_classes": ["A股", "中国国债期货"],
+        "waiting_classes": ["美股"],
+    }
+    assert notifier.notify_if_needed(revision, now=NOW) == "om_2"
+    assert notifier.notify_if_needed(revision | {"revision": "v04"}, now=NOW) is None
+    newest = json.loads(http.messages[-1]["content"])
+    text = "\n".join(
+        row["content"] for row in newest["elements"] if row["tag"] == "markdown"
+    )
+    assert "中国国债期货" in text and "美股" in text and "均无触发" in text
+    [(message_id, prior), (newer_id, newer)] = http.patches
+    assert message_id == "om_1"
+    assert prior["header"]["template"] == "grey"
+    assert prior["header"]["title"]["content"] == (
+        f"Trend V3 交易计划已更新（本卡已被 v03 替代） · {DAY} v02"
+    )
+    assert not decision_buttons(prior)
+    assert newer_id == "om_2" and not decision_buttons(newer)
+    assert newer["header"]["title"]["content"] == (
+        f"Trend V3 交易计划已更新（本卡已被 v04 替代） · {DAY} v03"
+    )
+
+
+def test_maintenance_restores_buttons_on_same_card_and_dedupes_steady_state(tmp_path):
+    from datetime import timedelta
+
+    ready = inspection("actionable") | {"wave_ready": True}
+    [first] = ready["items"]
+    ready["items"].append(first | {"code": "US.ABC", "item_id": "fixture-stock"})
+    waiting = ready | {
+        "wave_ready": False,
+        "items": [
+            item | {"state": "blocked", "reason_text": "等待行情核验"}
+            for item in ready["items"]
+        ],
+    }
+    current = ready
+
+    class ChangesDuringPost(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            nonlocal current
+            result = super().post(url, body, headers, timeout)
+            if "content" in body:
+                assert len(decision_buttons(json.loads(body["content"]))) == 4
+                current = waiting
+            return result
+
+    http = ChangesDuringPost()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=lambda *args, **kwargs: current,
+    )
+    assert notifier.notify_if_needed(ready, now=NOW) == "om_1"
+    [(target, blocked)] = http.patches
+    assert target == "om_1" and not decision_buttons(blocked)
+    current = ready
+    assert notifier.notify_if_needed(current, now=NOW + timedelta(seconds=1)) is None
+    assert len(http.messages) == 1 and len(http.patches) == 2
+    target, restored = http.patches[-1]
+    assert target == "om_1" and len(decision_buttons(restored)) == 4
+    current = ready | {
+        "items": [
+            item | {"issued_at": "fresh issued", "expires_at": "fresh expiry",
+                    "approve_token": "fresh approve", "deny_token": "fresh deny"}
+            for item in ready["items"]
+        ],
+    }
+    assert notifier.notify_if_needed(current, now=NOW + timedelta(seconds=2)) is None
+    assert len(http.messages) == 1 and len(http.patches) == 2
+
+
+@pytest.mark.parametrize("legacy_digest", ["missing-column", "digest-only"])
+def test_migrates_digest_on_existing_parts_without_changing_legacy_table(
+    tmp_path, legacy_digest,
+):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    ready = inspection("actionable")
+    assert notifier.notify_if_needed(ready, now=NOW) == "om_1"
+    with sqlite3.connect(notifier.store.path) as db:
+        legacy = db.execute("PRAGMA table_info(feishu_notifications)").fetchall()
+        if legacy_digest == "missing-column":
+            db.execute(
+                "ALTER TABLE feishu_interactive_cards DROP COLUMN rendered_state"
+            )
+        else:
+            db.execute(
+                "UPDATE feishu_interactive_cards "
+                "SET rendered_state=substr(rendered_state, 1, 64)"
+            )
+
+    assert notifier.notify_if_needed(ready, now=NOW) is None
+    assert notifier.notify_if_needed(ready, now=NOW) is None
+    assert len(http.messages) == len(http.patches) == 1
+    assert len(decision_buttons(http.patches[0][1])) == 2
+    with sqlite3.connect(notifier.store.path) as db:
+        current = db.execute("PRAGMA table_info(feishu_notifications)").fetchall()
+        assert current == legacy
+        assert [row[1] for row in legacy] == [
+            "report_date", "revision", "plan_id", "window_stage", "status",
+            "pending_count", "items_summary", "target_url", "feishu_message_id",
+            "created_at", "sent_at",
+        ]
+        [(rendered_state,)] = db.execute(
+            "SELECT rendered_state FROM feishu_interactive_cards"
+        )
+        digest, _, expires = rendered_state.partition("@")
+        assert len(digest) == 64 and expires == ready["items"][0]["expires_at"]
+
+
+def test_card_sync_shows_exit_trigger_and_committed_receipt(tmp_path):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    opening = inspection("actionable")
+    assert not notifier.sync_latest_card(opening, now=NOW)
+    assert not notifier.store.path.exists()
+    closing = opening["items"][0] | {
+        "is_exit": True,
+        "code": "CC.ETHUSDT",
+        "name": "Ether",
+        "direction_label": "1/3 止盈（平多）",
+        "exit_trigger": "开香槟",
+        "item_id": "fixture-exit",
+        "position_quantity": "0.0066",
+    }
+    original = opening | {"items": [*opening["items"], closing]}
+    assert notifier.notify_if_needed(original, now=NOW) == "om_1"
+    card = json.loads(http.messages[-1]["content"])
+    assert [button["value"]["item_id"] for button in decision_buttons(card)] == [
+        "fixture-item",
+        "fixture-item",
+        "fixture-exit",
+        "fixture-exit",
+    ]
+    updated = original | {
+        "items": [
+            opening["items"][0],
+            closing
+            | {
+                "state": "filled",
+                "state_text": "全部成交",
+                "order_id": "fixture-order",
+                "filled": "0.0022",
+                "avg_fill_price": "2800",
+            },
+        ]
+    }
+    assert notifier.sync_latest_card(updated, now=NOW)
+    [(message_id, card)] = http.patches
+    assert message_id == "om_1"
+    text = "\n".join(
+        row["content"] for row in card["elements"] if row["tag"] == "markdown"
+    )
+    for value in (
+        "平仓 / 止盈计划",
+        "在仓 0.0066",
+        "触发：开香槟",
+        "全部成交",
+        "fixture-order",
+        "成交均价 2800",
+    ):
+        assert value in text
+    assert {button["value"]["item_id"] for button in decision_buttons(card)} == {
+        "fixture-item"
+    }
+
+
+@pytest.mark.parametrize(
+    ("state", "receipt"),
+    [
+        ("filled", "全部成交"),
+        ("queued_preopen", "已入盘前队列"),
+        ("active", "已提交"),
+        ("denied", "已拒绝"),
+        ("blocked", "暂不可下单"),
+    ],
+)
+def test_card_sync_keeps_existing_item_without_empty_wave_note(
+    tmp_path, state, receipt
+):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    original = inspection("actionable")
+    assert notifier.notify_if_needed(original, now=NOW) == "om_1"
+    [item] = original["items"]
+    updated = original | {"items": [item | {"state": state, "state_text": receipt}]}
+    assert notifier.sync_latest_card(updated, now=NOW)
+
+    [(message_id, card)] = http.patches
+    assert message_id == "om_1" and not decision_buttons(card)
+    body = json.dumps(card["elements"], ensure_ascii=False)
+    assert receipt in body and "无触发开仓或平仓/止盈信号" not in body
+
+
+def test_superseded_card_links_to_current_report_without_new_items(tmp_path):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    original = inspection("actionable")
+    assert notifier.notify_if_needed(original, now=NOW) == "om_1"
+
+    [item] = original["items"]
+    latest = original | {
+        "revision": "v05",
+        "ready_classes": ["新版大类"],
+        "items": [item | {"code": "CC.NEWUSDT", "name": "新版标的"}],
+    }
+    assert notifier.notify_if_needed(latest, now=NOW) == "om_2"
+    assert "CC.NEWUSDT" in http.messages[-1]["content"]
+    [(message_id, card)] = http.patches
+    assert message_id == "om_1" and not decision_buttons(card)
+    message, divider, link = card["elements"]
+    assert message == {
+        "tag": "markdown",
+        "content": (
+            f"本卡片（{DAY} v02）已由新版 v05 更新替代，"
+            "旧审批按钮已收起，请以最新卡片或互动日报为准。"
+        ),
+    }
+    assert divider == {"tag": "hr"}
+    [button] = link["actions"]
+    assert button["text"]["content"] == "查看完整互动日报 HTML"
+    assert urlsplit(button["url"]).path == f"/reports/{DAY}"
+
+
+def test_card_post_reconciles_web_decision_committed_before_send_returns(tmp_path):
+    from test_paper_approval import approval_case, request_for
+
+    service, _, _ = approval_case(tmp_path)
+    pending = service.inspect_report(DAY)
+    [item] = pending["items"]
+
+    class DecisionDuringPost(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if body.get("msg_type") == "interactive":
+                service.decide(**request_for(item, pending, "deny"))
+                assert not notifier.sync_latest_card(
+                    service.inspect_report(DAY), now=NOW
+                )
+            return response
+
+    http = DecisionDuringPost()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    notifier.inspect_report = service.inspect_report
+    assert notifier.notify_if_needed(pending, now=NOW) == "om_1"
+    [(message_id, card)] = http.patches
+    assert message_id == "om_1" and not decision_buttons(card)
+    assert "已拒绝" in json.dumps(card, ensure_ascii=False)
+
+    assert notifier.sync_latest_card(pending, now=NOW)
+    assert not decision_buttons(http.patches[-1][1])
+
+
+def test_large_plan_keeps_items_on_their_original_cards_and_retires_each_part(tmp_path):
+    from trend_v3.paper_entry import encode
+
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    pending = inspection("actionable")
+    [template] = pending["items"]
+    pending["items"] = [
+        template
+        | {
+            "item_id": f"item-{index}",
+            "code": f"US.TEST{index}",
+            "approve_token": "A" * 640,
+            "deny_token": "D" * 640,
+        }
+        for index in range(20)
+    ]
+    assert notifier.notify_if_needed(pending, now=NOW) == "om_1"
+    assert len(http.messages) > 1
+    expected = {}
+    for index, message in enumerate(http.messages, 1):
+        assert len(message["content"].encode()) <= 24_000
+        assert len(encode(message).encode()) <= 30_000
+        card = json.loads(message["content"])
+        title = card["header"]["title"]["content"]
+        assert f"（{index}/{len(http.messages)}）" in title
+        expected[f"om_{index}"] = {
+            button["value"]["item_id"] for button in decision_buttons(card)
+        }
+    assert sum(map(len, expected.values())) == 20
+    assert len({message["uuid"] for message in http.messages}) == len(expected)
+
+    first, *rest = pending["items"]
+    updated = pending | {"items": [first | {"state": "denied"}, *rest]}
+    assert notifier.sync_latest_card(updated, message_id="om_1", now=NOW)
+    for message_id, card in http.patches:
+        assert {b["value"]["item_id"] for b in decision_buttons(card)} == (
+            expected[message_id] - {first["item_id"]}
+        )
+    assert notifier.sync_latest_card(updated, now=NOW)
+    assert [key for key, _ in http.patches] == ["om_1"]
+    http.patches.clear()
+    assert (
+        notifier.notify_if_needed(
+            updated | {"revision": "v03", "items": [rest[-1]]},
+            now=NOW,
+        )
+        == f"om_{len(expected) + 1}"
+    )
+    assert {key for key, _ in http.patches} == set(expected)
+    assert all(not decision_buttons(card) for _, card in http.patches)
+
+
+@pytest.mark.parametrize("status", ["sent", "unknown"])
+def test_legacy_text_stage_upgrades_only_confirmed_delivery(tmp_path, status):
+    from uuid import NAMESPACE_URL, uuid5
+
+    from trend_v3.paper_entry import encode
+
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    pending = inspection("actionable")
+    key = (DAY, pending["revision"], pending["plan_id"], "execution")
+    notifier.store.path.parent.mkdir(mode=0o700, parents=True)
+    notifier.store.path.touch(mode=0o600)
+    with sqlite3.connect(notifier.store.path) as db:
+        db.execute("""
+            CREATE TABLE feishu_notifications (
+                report_date TEXT, revision TEXT, plan_id TEXT, window_stage TEXT,
+                status TEXT, pending_count INTEGER, items_summary TEXT,
+                target_url TEXT, feishu_message_id TEXT, created_at TEXT, sent_at TEXT,
+                PRIMARY KEY (report_date, revision, plan_id, window_stage)
+            )
+        """)
+        db.execute(
+            "INSERT INTO feishu_notifications "
+            "VALUES (?, ?, ?, ?, ?, 1, '', '', ?, '', '')",
+            (*key, status, "om_legacy" if status == "sent" else None),
+        )
+    assert not notifier.sync_latest_card(pending, now=NOW)
+    message_id = notifier.notify_if_needed(pending, now=NOW)
+    if status == "unknown":
+        assert message_id is None and not http.messages
+        return
+    assert message_id == "om_1"
+    [message] = http.messages
+    assert message["msg_type"] == "interactive"
+    assert message["uuid"] != str(
+        uuid5(
+            NAMESPACE_URL,
+            encode([*key, "fixture-app", "chat_id", "fixture-chat"]),
+        )
+    )
+    assert notifier.notify_if_needed(pending, now=NOW) is None
+    assert not http.patches
+
+
+def _four_part_inspection():
+    pending = inspection("actionable")
+    [item] = pending["items"]
+    pending["items"] = [
+        item | {
+            "item_id": "shared" if index in (0, 3) else f"item-{index}",
+            "group_name": f"fixture-group-{index}",
+            "approve_token": "A" * 6500,
+            "deny_token": "D" * 6500,
+        }
+        for index in range(4)
+    ]
+    return pending
+
+
+def test_multipart_poll_sends_only_parts_never_attempted(tmp_path):
+    from trend_v3.interactive_notify import NotificationError
+
+    class LoseSecondReceipt(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if not url.endswith("/internal") and len(self.messages) == 2:
+                raise OSError("fixture lost second receipt")
+            return response
+
+    http = LoseSecondReceipt()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    pending = _four_part_inspection()
+    with pytest.raises(NotificationError):
+        notifier.notify_if_needed(pending, now=NOW)
+    assert len(http.messages) == 2
+
+    restarted = make_notifier(tmp_path, http, request_json=http.request)
+    restarted.notify_if_needed(pending, now=NOW)
+    titles = [
+        json.loads(message["content"])["header"]["title"]["content"]
+        for message in http.messages
+    ]
+    assert len(titles) == 4
+    assert all(f"（{index}/4）" in title for index, title in enumerate(titles, 1))
+    assert len({message["uuid"] for message in http.messages}) == 4
+    assert restarted.notify_if_needed(pending, now=NOW) is None
+    with sqlite3.connect(restarted.store.path) as db:
+        assert db.execute(
+            "SELECT status, feishu_message_id FROM feishu_interactive_cards "
+            "ORDER BY part_index"
+        ).fetchall() == [("sent", "om_1"), ("unknown", None),
+                         ("sent", "om_3"), ("sent", "om_4")]
+        assert db.execute(
+            "SELECT status, feishu_message_id FROM feishu_notifications"
+        ).fetchall() == [("unknown", None)]
+
+
+def test_callback_card_sync_patches_all_confirmed_parts_with_shared_item(tmp_path):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    pending = _four_part_inspection()
+    assert notifier.notify_if_needed(pending, now=NOW) == "om_1"
+    assert len(http.messages) == 4
+    assert not notifier.sync_latest_card(pending, message_id="om_wrong", now=NOW)
+    assert not notifier.sync_latest_card(
+        pending | {"plan_id": "other-plan"}, message_id="om_1", now=NOW
+    )
+    assert not http.patches
+    decided = pending | {"items": [
+        item | {"state": "denied"} if item["item_id"] == "shared" else item
+        for item in pending["items"]
+    ]}
+    assert notifier.sync_latest_card(decided, message_id="om_1", now=NOW)
+    assert {message_id for message_id, _ in http.patches} == {"om_1", "om_4"}
+    assert all(
+        button["value"]["item_id"] != "shared"
+        for _, card in http.patches
+        for button in decision_buttons(card)
+    )
+
+
+def test_legacy_release_can_reserve_another_stage_after_interactive_send(tmp_path):
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(inspection("actionable"), now=NOW) == "om_1"
+    with sqlite3.connect(notifier.store.path) as db:
+        db.execute(
+            "INSERT INTO feishu_notifications VALUES "
+            "(?, ?, ?, ?, 'unknown', ?, ?, ?, NULL, ?, NULL)",
+            (DAY, "v03", "legacy-plan", "execution", 1, "[]", "", NOW.isoformat()),
+        )
+        assert db.execute(
+            "SELECT status, feishu_message_id FROM feishu_notifications "
+            "ORDER BY revision"
+        ).fetchall() == [("sent", "om_1"), ("unknown", None)]
+
+
+def test_https_transport_classifies_truncated_protocol_response(monkeypatch):
+    from http.client import IncompleteRead
+    from types import SimpleNamespace
+
+    from trend_v3 import interactive_notify
+
+    class TruncatedResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, limit):
+            raise IncompleteRead(b"fixture partial JSON")
+
+    monkeypatch.setattr(
+        interactive_notify, "build_opener",
+        lambda *args: SimpleNamespace(open=lambda *args, **kwargs: TruncatedResponse()),
+    )
+    with pytest.raises(interactive_notify.NotificationError):
+        interactive_notify.request_json_https("https://example.invalid/", {}, {}, 10)
+
+
+def test_expanded_preview_schema_migrates_confirmed_and_uncertain_parts(tmp_path):
+    from trend_v3.interactive_notify import _item_key
+
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    pending = _four_part_inspection()
+    key = (DAY, pending["revision"], pending["plan_id"], "execution")
+    notifier.store.path.parent.mkdir(mode=0o700, parents=True)
+    notifier.store.path.touch(mode=0o600)
+    with sqlite3.connect(notifier.store.path) as db:
+        db.execute("""
+            CREATE TABLE feishu_notifications (
+                report_date TEXT, revision TEXT, plan_id TEXT, window_stage TEXT,
+                status TEXT, pending_count INTEGER, items_summary TEXT,
+                target_url TEXT, feishu_message_id TEXT, created_at TEXT, sent_at TEXT,
+                ready_classes_json TEXT, superseded_by TEXT,
+                feishu_message_ids_json TEXT, part_items_json TEXT, msg_type TEXT,
+                PRIMARY KEY (report_date, revision, plan_id, window_stage)
+            )
+        """)
+        db.execute(
+            "INSERT INTO feishu_notifications "
+            "VALUES (?, ?, ?, ?, 'unknown', 4, '[]', '', 'om_preview', ?, NULL, "
+            "'[]', NULL, ?, ?, 'interactive')",
+            (*key, NOW.isoformat(), json.dumps(["om_preview"]),
+             json.dumps([[_item_key(item)] for item in pending["items"]])),
+        )
+
+    assert notifier.sync_latest_card(pending, message_id="om_preview", now=NOW)
+    assert [target for target, _ in http.patches] == ["om_preview"]
+    assert notifier.notify_if_needed(pending, now=NOW) == "om_1"
+    assert len(http.messages) == 2
+    with sqlite3.connect(notifier.store.path) as db:
+        columns = db.execute("PRAGMA table_info(feishu_notifications)").fetchall()
+        assert len(columns) == 11
+        assert db.execute(
+            "SELECT status, feishu_message_id FROM feishu_interactive_cards "
+            "ORDER BY part_index"
+        ).fetchall() == [("sent", "om_preview"), ("unknown", None),
+                         ("sent", "om_1"), ("sent", "om_2")]
+
+
+@pytest.mark.parametrize("patch_unavailable", [False, True])
+def test_replacement_retires_prior_card_despite_unknown_final_part(
+    tmp_path, patch_unavailable
+):
+    from trend_v3.interactive_notify import NotificationError
+
+    class InterruptedReplacement(CardHTTP):
+        fail_patch = patch_unavailable
+
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if not url.endswith("/internal") and len(self.messages) == 3:
+                raise OSError("fixture lost final receipt")
+            return response
+
+        def request(self, url, body, headers, timeout, *, method="POST"):
+            if method == "PATCH" and self.fail_patch:
+                raise OSError("fixture retirement temporarily unavailable")
+            return super().request(url, body, headers, timeout, method=method)
+
+    http = InterruptedReplacement()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    prior = inspection("actionable") | {"revision": "v01"}
+    assert notifier.notify_if_needed(prior, now=NOW) == "om_1"
+    replacement = _four_part_inspection()
+    replacement["items"] = replacement["items"][:2]
+    with pytest.raises(NotificationError):
+        notifier.notify_if_needed(replacement, now=NOW)
+    assert len(http.messages) == 3
+    if patch_unavailable:
+        assert not http.patches
+    else:
+        assert [message for message, _ in http.patches] == ["om_1"]
+    http.fail_patch = False
+    restarted = make_notifier(tmp_path, http, request_json=http.request)
+    assert restarted.notify_if_needed(replacement, now=NOW) is None
+    [(target, card)] = http.patches
+    assert target == "om_1" and not decision_buttons(card)
+    assert len(http.messages) == 3
+    assert restarted.notify_if_needed(replacement, now=NOW) is None
+    assert len(http.patches) == 1
+
+
+@pytest.mark.parametrize("refresh", ["denied", "failed", "unavailable", "new-edition"])
+def test_maintenance_cannot_restore_buttons_after_synchronized_denial(
+    tmp_path, refresh,
+):
+    ready = inspection("actionable")
+    denied = inspection("denied")
+    current = ready
+    http = CardHTTP()
+
+    def inspect_latest(date, *, now):
+        if current is None:
+            raise RuntimeError("fixture inspection failed")
+        return current
+
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request, inspect_report=inspect_latest,
+    )
+    assert notifier.notify_if_needed(current, now=NOW) == "om_1"
+    stale_poll = current
+    current = denied
+    assert notifier.sync_latest_card(current, message_id="om_1", now=NOW)
+    assert len(http.patches) == 1 and not decision_buttons(http.patches[-1][1])
+
+    current = {
+        "denied": denied,
+        "failed": None,
+        "unavailable": ready | {"unavailable_reason": "fixture unavailable"},
+        "new-edition": ready | {"revision": "v03"},
+    }[refresh]
+    assert notifier.notify_if_needed(stale_poll, now=NOW) is None
+    assert len(http.messages) == 1
+    if refresh == "new-edition":
+        assert len(http.patches) == 2
+        assert http.patches[-1][0] == "om_1"
+        assert http.patches[-1][1]["header"]["template"] == "grey"
+    else:
+        assert len(http.patches) == 1
+    assert not decision_buttons(http.patches[-1][1])
+
+
+@pytest.mark.parametrize("suppression", ["wave_ready", "display_synced"])
+def test_suppressed_multipart_poll_still_patches_confirmed_part(tmp_path, suppression):
+    from trend_v3.interactive_notify import NotificationError
+
+    class LoseSecondReceipt(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if not url.endswith("/internal") and len(self.messages) == 2:
+                raise OSError("fixture lost second receipt")
+            return response
+
+    http = LoseSecondReceipt()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    ready = _four_part_inspection()
+    with pytest.raises(NotificationError):
+        notifier.notify_if_needed(ready, now=NOW)
+    assert len(decision_buttons(json.loads(http.messages[0]["content"]))) == 2
+    suppressed = ready | {
+        suppression: False,
+        "items": [
+            item | {"state": "blocked", "reason_text": "等待行情核验"}
+            for item in ready["items"]
+        ],
+    }
+    assert notifier.notify_if_needed(suppressed, now=NOW) is None
+    assert len(http.messages) == 2
+    [(target, card)] = http.patches
+    assert target == "om_1" and not decision_buttons(card)
+    with sqlite3.connect(notifier.store.path) as db:
+        assert db.execute(
+            "SELECT status, feishu_message_id FROM feishu_interactive_cards "
+            "ORDER BY part_index"
+        ).fetchall() == [
+            ("sent", "om_1"), ("unknown", None), ("pending", None), ("pending", None),
+        ]
+
+
+@pytest.mark.parametrize("clock_source", ["bound", "optional-now"])
+def test_delayed_feishu_poll_keeps_midnight_expired_buttons_removed(
+    tmp_path, clock_source,
+):
+    from datetime import timedelta
+
+    late = NOW.replace(hour=23, minute=59, second=59)
+    closed_at = late + timedelta(seconds=1)
+    current_time = late
+    ready = inspection("actionable")
+    closed = inspection("blocked")
+
+    class Report:
+        def clock(self):
+            return current_time
+
+        def inspect(self, date, *, now):
+            return ready if now < closed_at else closed
+
+    def inspect_optional(date, *, now=None):
+        at = current_time if now is None else now
+        return ready if at < closed_at else closed
+
+    http = CardHTTP()
+    inspect_report = Report().inspect if clock_source == "bound" else inspect_optional
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request, inspect_report=inspect_report,
+    )
+    assert notifier.notify_if_needed(ready, now=late) == "om_1"
+    assert len(decision_buttons(json.loads(http.messages[0]["content"]))) == 2
+
+    # The older poll is delayed until the current receipt has updated the card.
+    current_time = closed_at
+    assert notifier.sync_latest_card(closed, now=closed_at)
+    assert len(http.patches) == 1 and not decision_buttons(http.patches[-1][1])
+    assert notifier.notify_if_needed(ready, now=late) is None
+    assert len(http.messages) == 1 and len(http.patches) == 1
+    assert not decision_buttons(http.patches[-1][1])
+
+
+def test_next_day_maintenance_patches_execution_card_without_posting(tmp_path):
+    from datetime import timedelta
+
+    late = NOW.replace(hour=23, minute=59, second=59)
+    closed_at = late + timedelta(seconds=1)
+    ready = inspection("actionable")
+    closed = inspection("blocked")
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(ready, now=late) == "om_1"
+    assert notifier.notify_if_needed(closed, now=closed_at) is None
+    assert len(http.messages) == 1
+    [(message_id, updated)] = http.patches
+    assert message_id == "om_1" and not decision_buttons(updated)
+
+    new_plan = ready | {"plan_id": "never-posted", "ready_classes": ["Short crypto"]}
+    assert notifier.notify_if_needed(new_plan, now=closed_at) is None
+    assert len(http.messages) == 1
+
+
+@pytest.mark.parametrize("revision", ["v02", "v03"])
+def test_next_day_maintenance_retires_card_when_plan_was_replaced(tmp_path, revision):
+    from datetime import timedelta
+
+    late = NOW.replace(hour=23, minute=59, second=59)
+    after_midnight = late + timedelta(seconds=1)
+    old = inspection("actionable")
+    [item] = old["items"]
+    replacement = old | {
+        "revision": revision,
+        "plan_id": "replacement-plan",
+        "items": [item | {"code": "US.ABC", "plan_id": "replacement-plan"}],
+    }
+    current = old
+    http = CardHTTP()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=lambda date, *, now: current,
+    )
+    assert notifier.notify_if_needed(old, now=late) == "om_1"
+    assert len(decision_buttons(json.loads(http.messages[0]["content"]))) == 2
+
+    current = replacement
+    assert notifier.notify_if_needed(replacement, now=after_midnight) is None
+    assert notifier.notify_if_needed(replacement, now=after_midnight) is None
+    assert len(http.messages) == 1
+    [(message_id, retired)] = http.patches
+    assert message_id == "om_1" and not decision_buttons(retired)
+    assert retired["header"]["template"] == "grey"
+    assert notifier.store.sent_parts(DAY) == []
+
+
+def test_confirmed_card_dedupes_unchanged_receipt_updates(tmp_path):
+    from datetime import timedelta
+
+    class CountingCardHTTP(CardHTTP):
+        token_requests = 0
+
+        def post(self, url, body, headers, timeout):
+            if url.endswith("/internal"):
+                self.token_requests += 1
+            return super().post(url, body, headers, timeout)
+
+    http = CountingCardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    ready = inspection("actionable")
+    assert notifier.notify_if_needed(ready, now=NOW) == "om_1"
+    [item] = ready["items"]
+    filled = ready | {"items": [item | {
+        "state": "filled", "order_id": "filled-once", "filled": "0.0022",
+        "avg_fill_price": "90001",
+    }]}
+    assert notifier.sync_latest_card(filled, now=NOW)
+    token_count = http.token_requests
+    for retry in range(1, 4):
+        assert notifier.sync_latest_card(filled, now=NOW + timedelta(seconds=retry))
+    assert len(http.messages) == 1
+    assert [target for target, _ in http.patches] == ["om_1"]
+    assert http.token_requests == token_count
+    assert not decision_buttons(http.patches[0][1])
+
+
+@pytest.mark.parametrize("sync", ["maintenance", "initial", "callback"])
+def test_lost_patch_response_reconciles_confirmed_card(tmp_path, sync):
+    from trend_v3.interactive_notify import NotificationError
+
+    ready = inspection("actionable") | {"wave_ready": True}
+    [item] = ready["items"]
+    ready["items"].append(item | {"code": "US.ABC", "item_id": "stock"})
+    waiting = ready | {
+        "wave_ready": False,
+        "items": [item | {"state": "blocked"} for item in ready["items"]],
+    }
+    current = ready
+
+    class LostPatchReceipt(CardHTTP):
+        lose_next_patch = True
+
+        def request(self, url, body, headers, timeout, *, method="POST"):
+            nonlocal current
+            response = super().request(url, body, headers, timeout, method=method)
+            if method == "POST" and "content" in body and sync == "initial":
+                current = waiting
+            if method == "PATCH" and self.lose_next_patch:
+                self.lose_next_patch = False
+                raise OSError("fixture response lost after applying the update")
+            return response
+
+    http = LostPatchReceipt()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=lambda date, *, now: current,
+    )
+    assert notifier.notify_if_needed(ready, now=NOW) == "om_1"
+    current = waiting
+    if sync == "maintenance":
+        assert notifier.notify_if_needed(waiting, now=NOW) is None
+    elif sync == "callback":
+        with pytest.raises(NotificationError):
+            notifier.sync_latest_card(waiting, now=NOW)
+    assert len(http.patches) == 1 and not decision_buttons(http.patches[0][1])
+
+    current = ready
+    if sync == "callback":
+        assert notifier.sync_latest_card(ready, now=NOW)
+    else:
+        assert notifier.notify_if_needed(ready, now=NOW) is None
+    assert len(http.messages) == 1
+    assert [target for target, _ in http.patches] == ["om_1", "om_1"]
+    assert len(decision_buttons(http.patches[-1][1])) == 4
+    assert notifier.notify_if_needed(ready, now=NOW) is None
+    assert len(http.patches) == 2
+
+
+@pytest.mark.parametrize("stage", ["execution", "planning_only"])
+@pytest.mark.parametrize("crossing", ["token", "post"])
+def test_multipart_posts_stop_at_taipei_cutoff(tmp_path, stage, crossing):
+    from datetime import timedelta
+
+    from trend_v3.interactive_notify import build_feishu_cards
+
+    midnight = datetime.fromisoformat(f"{DAY}T00:00:00+08:00")
+    cutoff = midnight + timedelta(days=stage == "execution")
+    start = cutoff - timedelta(seconds=1)
+    after_cutoff = cutoff + timedelta(seconds=1)
+    now = start
+    ready = _four_part_inspection()
+    if stage == "planning_only":
+        ready["items"] = [
+            item | {"state": "night_planning_only", "name": "N" * 13000}
+            for item in ready["items"]
+        ]
+    closed = ready | {
+        "items": [item | {"state": "blocked"} for item in ready["items"]],
+    }
+    assert len(build_feishu_cards(
+        ready, report_link="https://report.example.invalid", window_stage=stage,
+    )) == 4
+    started = []
+
+    class CrossesCutoff(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            nonlocal now
+            result = super().post(url, body, headers, timeout)
+            is_card = "content" in body
+            if is_card:
+                started.append(now)
+            if (crossing == "post") == is_card:
+                now = after_cutoff
+            return result
+
+    http = CrossesCutoff()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request, clock=lambda: now,
+        inspect_report=lambda date, *, now: ready if now < cutoff else closed,
+    )
+    if crossing == "token":
+        assert notifier.notify_if_needed(ready, now=start) is None
+        assert not started and not notifier.store.path.exists()
+    else:
+        assert notifier.notify_if_needed(ready, now=start) == "om_1"
+        assert started == [start]
+        with sqlite3.connect(notifier.store.path) as db:
+            assert db.execute(
+                "SELECT status, feishu_message_id, sent_at "
+                "FROM feishu_interactive_cards ORDER BY part_index"
+            ).fetchall() == [
+                ("sent", "om_1", after_cutoff.isoformat()),
+                ("pending", None, None),
+                ("pending", None, None),
+                ("pending", None, None),
+            ]
+        if stage == "execution":
+            assert len(decision_buttons(json.loads(http.messages[0]["content"]))) == 2
+            [(target, reconciled)] = http.patches
+            assert target == "om_1" and not decision_buttons(reconciled)
+
+
+@pytest.mark.parametrize("reservation", ["begin", "reserve"])
+def test_cutoff_after_reservation_leaves_unsent_part_pending(
+    tmp_path, monkeypatch, reservation,
+):
+    from datetime import timedelta
+
+    start = NOW.replace(hour=23, minute=59, second=59)
+    now = start
+    http = CardHTTP()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request, clock=lambda: now,
+    )
+    reserve_part = getattr(notifier.store, reservation)
+
+    def reserve_at_cutoff(*args, **kwargs):
+        nonlocal now
+        reserved = reserve_part(*args, **kwargs)
+        if reserved:
+            now = start + timedelta(seconds=1)
+        return reserved
+
+    monkeypatch.setattr(notifier.store, reservation, reserve_at_cutoff)
+    result = notifier.notify_if_needed(_four_part_inspection(), now=start)
+    sent_first = reservation == "reserve"
+    assert result == ("om_1" if sent_first else None)
+    assert len(http.messages) == int(sent_first)
+    with sqlite3.connect(notifier.store.path) as db:
+        expected = ([("sent", "om_1")] if sent_first else [])
+        assert db.execute(
+            "SELECT status, feishu_message_id FROM feishu_interactive_cards "
+            "ORDER BY part_index"
+        ).fetchall() == expected + [("pending", None)] * (4 - int(sent_first))
+
+
+def test_multipart_delivery_refreshes_unsent_part_after_decision(tmp_path):
+    ready = _four_part_inspection()
+    current = ready
+
+    class DecisionAfterFirstPart(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            nonlocal current
+            result = super().post(url, body, headers, timeout)
+            if "content" in body and len(self.messages) == 1:
+                current = ready | {
+                    "items": [
+                        item | {"state": "denied"}
+                        if item["item_id"] == "item-1" else item
+                        for item in ready["items"]
+                    ],
+                }
+            return result
+
+    http = DecisionAfterFirstPart()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=lambda date, *, now: current,
+    )
+    assert notifier.notify_if_needed(ready, now=NOW) == "om_1"
+    assert len(http.messages) == 4
+    cards = [json.loads(message["content"]) for message in http.messages]
+    assert [len(decision_buttons(card)) for card in cards] == [2, 0, 2, 2]
+    assert not http.patches
+
+
+@pytest.mark.parametrize("reservation", ["deferred", "unknown"])
+def test_only_attempted_planning_notice_covers_next_stage_classes(
+    tmp_path, monkeypatch, reservation,
+):
+    from datetime import timedelta
+
+    from trend_v3.interactive_notify import NotificationError
+
+    midnight = datetime.fromisoformat(f"{DAY}T00:00:00+08:00")
+    now = midnight - timedelta(seconds=1)
+    empty = inspection("actionable") | {"items": [], "ready_classes": ["美股"]}
+
+    class LosePlanningPost(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if "content" in body and reservation == "unknown":
+                raise OSError("fixture planning POST has no receipt")
+            return response
+
+    http = LosePlanningPost()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request, clock=lambda: now,
+    )
+    if reservation == "deferred":
+        begin = notifier.store.begin
+
+        def begin_at_midnight(*args, **kwargs):
+            nonlocal now
+            result = begin(*args, **kwargs)
+            now = midnight
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(notifier.store, "begin", begin_at_midnight)
+            assert notifier.notify_if_needed(empty, now=now) is None
+        assert not http.messages
+        assert notifier.notify_if_needed(empty, now=midnight) == "om_1"
+        card = json.loads(http.messages[0]["content"])
+        assert "均无触发" in json.dumps(card, ensure_ascii=False)
+        assert not decision_buttons(card)
+    else:
+        with pytest.raises(NotificationError):
+            notifier.notify_if_needed(empty, now=now)
+        now = midnight
+        assert notifier.notify_if_needed(empty, now=midnight) is None
+    assert notifier.notify_if_needed(empty, now=midnight) is None
+    assert len(http.messages) == 1
+    assert not http.patches
+
+
+@pytest.mark.parametrize("token_format", ["hex", "signed"])
+def test_card_partition_leaves_room_for_restored_approval_buttons(
+    tmp_path, token_format,
+):
+    from datetime import timedelta
+
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    ready = inspection("actionable") | {"plan_id": "1" * 64, "wave_ready": True}
+    [template] = ready["items"]
+    issued = NOW.replace(microsecond=123456)
+    expiry = NOW.replace(day=25, microsecond=654321)
+    ready["items"] = []
+    for index in range(16):
+        item = template | {
+            "plan_id": ready["plan_id"],
+            "item_id": f"{index:024x}",
+            "code": f"US.TEST{index}",
+            "name": "Fixture instrument " * 24,
+            "state_text": "待确认模拟盘计划",
+            "approve_token": "a" * 64,
+            "deny_token": "b" * 64,
+            "issued_at": issued.isoformat(),
+            "expires_at": expiry.isoformat(),
+        }
+        if token_format == "signed":
+            for action in ("approve", "deny"):
+                item[f"{action}_token"] = notifier.signer.sign_decision(
+                    report_date=DAY, revision=ready["revision"],
+                    plan_id=ready["plan_id"], item_id=item["item_id"], action=action,
+                    issued_at=issued, expires_at=expiry,
+                )
+        ready["items"].append(item)
+    token_fields = {"approve_token", "deny_token", "issued_at", "expires_at"}
+    first, *waiting = ready["items"]
+    blocked = [
+        {key: value for key, value in item.items() if key not in token_fields}
+        | {"state": "blocked", "state_text": "等待行情核验"}
+        for item in waiting
+    ]
+    initially = ready | {"items": [first, *blocked]}
+    assert notifier.notify_if_needed(initially, now=NOW) == "om_1"
+    sent = [json.loads(message["content"]) for message in http.messages]
+    assert sum(len(decision_buttons(card)) for card in sent) == 2
+
+    assert notifier.notify_if_needed(ready, now=NOW + timedelta(microseconds=1)) is None
+    cards = dict(zip((f"om_{index}" for index in range(1, len(sent) + 1)), sent))
+    cards.update(http.patches)
+    restored = [
+        button["value"]["item_id"]
+        for card in cards.values()
+        for button in decision_buttons(card)
+    ]
+    expected = sorted(item["item_id"] for item in ready["items"])
+    assert sorted(restored) == sorted(expected * 2)
+    assert len(http.messages) == len(sent)
+
+
+def test_card_partition_accounts_for_escaped_post_envelope(tmp_path):
+    from trend_v3.paper_entry import encode
+
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    report = inspection("actionable")
+    [item] = report["items"]
+    report["items"] = [
+        item | {
+            "item_id": f"item-{index}", "code": f"US.TEST{index}", "name": '"' * 2160,
+        }
+        for index in range(4)
+    ]
+    assert notifier.notify_if_needed(report, now=NOW) == "om_1"
+    assert len(http.messages) > 1
+    assert all(len(encode(message).encode()) <= 30_000 for message in http.messages)
+    cards = [json.loads(message["content"]) for message in http.messages]
+    assert sum(len(decision_buttons(card)) for card in cards) == 8
+
+
+@pytest.mark.parametrize("sync", ["maintenance", "callback", "initial"])
+@pytest.mark.parametrize("write_error", [sqlite3.OperationalError, OSError])
+def test_confirmed_patch_survives_failed_digest_commit(
+    tmp_path, monkeypatch, sync, write_error,
+):
+    from trend_v3.interactive_notify import NotificationError
+
+    ready = inspection("actionable")
+    [item] = ready["items"]
+    ready["items"].append(item | {"code": "US.ABC", "item_id": "stock"})
+    waiting = ready | {
+        "wave_ready": False,
+        "items": [item | {"state": "blocked"} for item in ready["items"]],
+    }
+    live = ready
+    storage_outage = True
+
+    class WaitingDuringPost(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            nonlocal live
+            response = super().post(url, body, headers, timeout)
+            if "content" in body and sync == "initial":
+                live = waiting
+            return response
+
+    http = WaitingDuringPost()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=lambda date, *, now: live,
+    )
+    record = notifier.store.record_state
+
+    def fail_after_patch(key, index, message_id, rendered_state, **kwargs):
+        if storage_outage and rendered_state is not None and http.patches:
+            raise write_error("fixture digest write unavailable")
+        return record(key, index, message_id, rendered_state, **kwargs)
+
+    monkeypatch.setattr(notifier.store, "record_state", fail_after_patch)
+    assert notifier.notify_if_needed(ready, now=NOW) == "om_1"
+    live = waiting
+    if sync == "maintenance":
+        assert notifier.notify_if_needed(waiting, now=NOW) is None
+    elif sync == "callback":
+        with pytest.raises(NotificationError):
+            notifier.sync_latest_card(waiting, now=NOW)
+    assert len(http.patches) == 1 and not decision_buttons(http.patches[0][1])
+    with sqlite3.connect(notifier.store.path) as db:
+        assert db.execute(
+            "SELECT status, rendered_state FROM feishu_interactive_cards",
+        ).fetchone() == ("sent", None)
+
+    storage_outage = False
+    live = ready
+    assert notifier.notify_if_needed(ready, now=NOW) is None
+    assert len(http.messages) == 1
+    assert [target for target, _ in http.patches] == ["om_1", "om_1"]
+    assert len(decision_buttons(http.patches[-1][1])) == 4
+
+
+@pytest.mark.parametrize("other_actionable", [False, True])
+def test_first_post_reflects_decision_committed_during_token_fetch(
+    tmp_path, other_actionable,
+):
+    from test_paper_approval import approval_case, request_for
+
+    service, _, _ = approval_case(tmp_path, eth=other_actionable)
+    pending = service.inspect_report(DAY)
+    item = next(item for item in pending["items"] if item["code"] == "CC.BTCUSDT")
+    assert item["state"] == "actionable"
+
+    class DenyDuringToken(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if url.endswith("/internal"):
+                result = service.decide(**request_for(item, pending, "deny"))
+                assert result["item"]["state"] == "denied"
+            return response
+
+    http = DenyDuringToken()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=service.inspect_report,
+    )
+    if other_actionable:
+        assert notifier.notify_if_needed(pending, now=NOW) == "om_1"
+        [message] = http.messages
+        card = json.loads(message["content"])
+        remaining = next(
+            item for item in pending["items"] if item["code"] == "CC.ETHUSDT"
+        )
+        assert [button["value"]["item_id"] for button in decision_buttons(card)] == [
+            remaining["item_id"], remaining["item_id"],
+        ]
+        assert "已拒绝" in json.dumps(card, ensure_ascii=False)
+    else:
+        assert notifier.notify_if_needed(pending, now=NOW) is None
+        assert not http.messages and not notifier.store.path.exists()
+    assert not http.patches
+
+
+@pytest.mark.parametrize(
+    "suppression",
+    ["notice", "wave", "display", "notice-after-token", "wave-after-token",
+     "display-after-token"],
+)
+def test_suppressed_replacement_still_retires_prior_card(tmp_path, suppression):
+    old = inspection("actionable")
+    [item] = old["items"]
+    old["items"] = [
+        item | {"item_id": f"prior-{index}", "code": f"US.TEST{index}"}
+        for index in range(3)
+    ]
+    replacement = old | {
+        "revision": "v02" if "wave" in suppression else "v03",
+        "plan_id": "replacement-plan",
+        "items": [item | {"plan_id": "replacement-plan"} for item in old["items"]],
+    }
+    if suppression.startswith("notice"):
+        suppressed = replacement | {"items": []}
+    elif suppression.startswith("wave"):
+        suppressed = replacement | {"wave_ready": False}
+    else:
+        suppressed = replacement | {"display_synced": False}
+    current = old
+
+    class ReplacementDuringToken(CardHTTP):
+        token_requests = 0
+
+        def post(self, url, body, headers, timeout):
+            nonlocal current
+            response = super().post(url, body, headers, timeout)
+            if url.endswith("/internal"):
+                self.token_requests += 1
+                if current is replacement:
+                    current = suppressed
+            return response
+
+    http = ReplacementDuringToken()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=lambda date, *, now: current,
+    )
+    assert notifier.notify_if_needed(old, now=NOW) == "om_1"
+    assert len(decision_buttons(json.loads(http.messages[0]["content"]))) == 6
+
+    current = replacement if suppression.endswith("after-token") else suppressed
+    assert notifier.notify_if_needed(current, now=NOW) is None
+    tokens_after_retirement = http.token_requests
+    assert notifier.notify_if_needed(suppressed, now=NOW) is None
+    assert http.token_requests == tokens_after_retirement
+    assert len(http.messages) == 1
+    [(message_id, retired)] = http.patches
+    assert message_id == "om_1"
+    assert retired["header"]["template"] == "grey"
+    assert not decision_buttons(retired)
+
+
+@pytest.mark.parametrize("sync", ["maintenance", "callback"])
+def test_confirmed_card_refreshes_still_actionable_buttons_at_expiry(tmp_path, sync):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from test_paper_approval import approval_case
+
+    now = NOW
+    service, _, _ = approval_case(tmp_path, clock=lambda: now)
+    service.config = replace(service.config, action_ttl_seconds=900)
+    initial = service.inspect_report(DAY)
+    http = CardHTTP()
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request,
+        inspect_report=service.inspect_report,
+    )
+    assert notifier.notify_if_needed(initial, now=NOW) == "om_1"
+    old = decision_buttons(json.loads(http.messages[0]["content"]))[0]["value"]
+
+    def reconcile():
+        if sync == "callback":
+            assert notifier.sync_latest_card(initial, now=now)
+        else:
+            assert notifier.notify_if_needed(initial, now=now) is None
+
+    now = NOW + timedelta(seconds=899)
+    reconcile()
+    assert not http.patches
+
+    now = NOW + timedelta(seconds=900)
+    reconcile()
+    [(target, renewed)] = http.patches
+    assert target == "om_1" and len(decision_buttons(renewed)) == 2
+    fresh = decision_buttons(renewed)[0]["value"]
+    for button, valid in ((old, False), (fresh, True)):
+        verified = service.signer.verify_decision(
+            button["signature"], report_date=DAY, revision=button["revision"],
+            plan_id=button["plan_id"], item_id=button["item_id"],
+            action=button["action"], now=now,
+        )
+        assert (verified is not None) is valid
+    assert datetime.fromisoformat(fresh["expires_at"]) == now + timedelta(seconds=900)
+    now += timedelta(seconds=1)
+    reconcile()
+    assert len(http.messages) == len(http.patches) == 1
+
+
+@pytest.mark.parametrize("patch_confirmed", [True, False])
+def test_only_confirmed_class_patch_deduplicates_next_no_signal_notice(
+    tmp_path, patch_confirmed,
+):
+    class ClassPatch(CardHTTP):
+        def request(self, url, body, headers, timeout, *, method="POST"):
+            response = super().request(url, body, headers, timeout, method=method)
+            if method == "PATCH" and not patch_confirmed and len(self.patches) == 1:
+                raise OSError("fixture class PATCH has no receipt")
+            return response
+
+    http = ClassPatch()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    initial = inspection("actionable") | {"items": [], "ready_classes": ["A股"]}
+    updated = initial | {"ready_classes": ["A股", "中国国债期货"]}
+    assert notifier.notify_if_needed(initial, now=NOW) == "om_1"
+    assert notifier.notify_if_needed(updated, now=NOW) is None
+    [(target, card)] = http.patches
+    assert target == "om_1" and "中国国债期货" in json.dumps(card, ensure_ascii=False)
+
+    next_edition = updated | {"revision": "v03", "plan_id": "new-edition-plan"}
+    result = notifier.notify_if_needed(next_edition, now=NOW)
+    assert result == (None if patch_confirmed else "om_2")
+    assert len(http.messages) == (1 if patch_confirmed else 2)
+    with sqlite3.connect(notifier.store.path) as db:
+        [(classes,)] = db.execute(
+            "SELECT ready_classes_json FROM feishu_interactive_cards WHERE revision=?",
+            ("v02",),
+        ).fetchall()
+    expected = ["A股", "中国国债期货"] if patch_confirmed else ["A股"]
+    assert json.loads(classes) == expected
+
+
+def test_partition_leaves_room_for_waiting_class_header(tmp_path):
+    from trend_v3.paper_entry import encode
+
+    now = NOW.replace(microsecond=123456)
+    expiry = now.replace(day=25)
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    ready = inspection("actionable") | {
+        "plan_id": "1" * 64,
+        "ready_classes": [
+            "A股", "港股", "美股", "加密货币", "大宗商品", "中国国债期货",
+        ],
+    }
+    [template] = ready["items"]
+    ready["items"] = []
+    for index in range(4):
+        item = template | {
+            "plan_id": ready["plan_id"], "item_id": f"{index:024x}",
+            "name": "N" * 3778, "state_text": "待确认模拟盘计划",
+            "issued_at": now.isoformat(), "expires_at": expiry.isoformat(),
+        }
+        for action in ("approve", "deny"):
+            item[f"{action}_token"] = notifier.signer.sign_decision(
+                report_date=DAY, revision=ready["revision"], plan_id=ready["plan_id"],
+                item_id=item["item_id"], action=action, issued_at=now,
+                expires_at=expiry,
+            )
+        ready["items"].append(item)
+    waiting = ready | {
+        "ready_classes": [name for name in ready["ready_classes"] if name != "港股"],
+        "waiting_classes": ["港股"],
+    }
+    assert notifier.notify_if_needed(ready, now=now) == "om_1"
+    initial_messages = len(http.messages)
+    assert notifier.notify_if_needed(waiting, now=now) is None
+    assert len(http.patches) == initial_messages
+    assert len(http.messages) == initial_messages and initial_messages > 1
+    assert sum(len(decision_buttons(card)) for _, card in http.patches) == 8
+    assert all(
+        "**待更新大类**：港股" in encode(card) and len(encode(card).encode()) <= 24_000
+        for _, card in http.patches
+    )
+
+
+@pytest.mark.parametrize("delivery", ["lost-receipt", "confirmed"])
+def test_multipart_reservation_preserves_refreshed_and_previously_seen_classes(
+    tmp_path, delivery,
+):
+    from trend_v3.interactive_notify import NotificationError
+
+    initial = _four_part_inspection() | {"ready_classes": ["美股"]}
+    refreshed = initial | {
+        "ready_classes": ["美股", "港股"] if delivery == "lost-receipt" else ["港股"],
+    }
+    current = initial
+    inspections_after_first = 0
+
+    class PartDelivery(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if (
+                "content" in body and len(self.messages) == 2
+                and delivery == "lost-receipt"
+            ):
+                raise OSError("fixture second POST was received but lost its response")
+            return response
+
+    http = PartDelivery()
+
+    def inspect_latest(date, *, now):
+        nonlocal current, inspections_after_first
+        if len(http.messages) == 1:
+            inspections_after_first += 1
+            # The first confirmation sees the original classes.
+            if inspections_after_first == 2:
+                current = refreshed
+        return current
+
+    notifier = make_notifier(
+        tmp_path, http, request_json=http.request, inspect_report=inspect_latest,
+    )
+    if delivery == "lost-receipt":
+        with pytest.raises(NotificationError):
+            notifier.notify_if_needed(initial, now=NOW)
+        assert len(http.messages) == 2
+    else:
+        assert notifier.notify_if_needed(initial, now=NOW) == "om_1"
+        assert len(http.messages) == 4
+
+    assert "港股" not in http.messages[0]["content"]
+    assert "港股" in http.messages[1]["content"]
+    if delivery == "lost-receipt":
+        current = initial | {
+            "revision": "v03", "plan_id": "no-signal-revision", "items": [],
+            "ready_classes": ["美股", "港股"],
+        }
+        assert notifier.notify_if_needed(current, now=NOW) is None
+        assert notifier.notify_if_needed(current, now=NOW) is None
+        assert len(http.messages) == 2
+    with sqlite3.connect(notifier.store.path) as db:
+        status, classes = db.execute(
+            "SELECT status, ready_classes_json FROM feishu_interactive_cards "
+            "WHERE revision=? AND part_index=?", ("v02", 1),
+        ).fetchone()
+    assert status == ("unknown" if delivery == "lost-receipt" else "sent")
+    assert set(json.loads(classes)) == {"美股", "港股"}
+
+
+def test_evening_partition_leaves_room_for_waiting_class_header(tmp_path):
+    from datetime import timedelta
+
+    from trend_v3.paper_entry import encode
+
+    now = datetime.fromisoformat(f"{DAY}T20:00:00+08:00") - timedelta(days=1)
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    ready = inspection("night_planning_only") | {
+        "ready_classes": [
+            "A股", "港股", "美股", "加密货币", "大宗商品", "中国国债期货",
+        ],
+    }
+    [template] = ready["items"]
+    ready["items"] = [
+        template | {
+            "item_id": f"fixture-{index}",
+            "code": f"US.TEST{index}",
+            "name": "N" * 5634,
+        }
+        for index in range(4)
+    ]
+    waiting = ready | {
+        "ready_classes": [name for name in ready["ready_classes"] if name != "港股"],
+        "waiting_classes": ["港股"],
+    }
+    assert notifier.notify_if_needed(ready, now=now) == "om_1"
+    initial_messages = len(http.messages)
+    assert all(
+        not decision_buttons(json.loads(message["content"]))
+        for message in http.messages
+    )
+    assert notifier.notify_if_needed(waiting, now=now) is None
+    assert len(http.patches) == initial_messages
+    assert len(http.messages) == initial_messages and initial_messages > 1
+    assert {target for target, _ in http.patches} == {
+        f"om_{index}" for index in range(1, initial_messages + 1)
+    }
+    assert all(
+        "**待更新大类**：港股" in encode(card) and len(encode(card).encode()) <= 24_000
+        and not decision_buttons(card)
+        for _, card in http.patches
+    )

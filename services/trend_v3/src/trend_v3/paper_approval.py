@@ -13,21 +13,23 @@ import stat
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 from sqlite3 import Row
 from tempfile import TemporaryDirectory
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import paper_cli
+from .market_calendars import builtin_applicability
 from .paper_authority import (
     HEX_SHA,
     REVISION,
     SESSION_ID,
+    ReportDisplayError,
     find_original_session,
     latest_report,
     observation_reason,
@@ -41,22 +43,33 @@ from .paper_entry import (
     OPEN_WAKE_SLACK,
     PaperEntry,
     encode,
+    late_deadline,
     late_trade_date,
     plan_identity_matches,
 )
 from .paper_evidence import (
     TAIPEI,
+    TEMPERATURES,
     bridge_projection,
     day,
     decimal,
     format_quantity,
     instant,
+    parent_temperature_direction_ok,
+    parse_row_signals,
     quantity_decimal,
+    text,
 )
-from .paper_exit import EXIT_ACTIONS, matches_frozen_exit, retained_exits
+from .paper_exit import (
+    EXIT_ACTIONS,
+    exit_reasons,
+    matches_frozen_exit,
+    normalize_exit_rows,
+    retained_exits,
+)
 from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable
-from .paper_public import PAPER_REASONS
+from .paper_public import PAPER_REASONS, WAVE_REASON, WAVE_WAITING
 from .paper_report import refresh_report
 from .paper_store import day_owner_lock, readonly_store
 
@@ -66,6 +79,17 @@ TAILSCALE_NETWORKS = (
     ipaddress.ip_network("100.64.0.0/10"),
     ipaddress.ip_network("fd7a:115c:a1e0::/48"),
 )
+DECISION_FIELDS = {
+    "report_date",
+    "revision",
+    "plan_id",
+    "item_id",
+    "action",
+    "signature",
+    "issued_at",
+    "expires_at",
+}
+CLASS_WAITING = "当前大类下钻尚未完成，暂不生成委托"
 UNAVAILABLE_REASONS = {
     "account_or_size_unverified",
     "broker_disconnected",
@@ -144,6 +168,7 @@ class ApprovalConfig:
     allowed_tailscale_users: tuple[str, ...] = ()
     grant_ttl_seconds: int = 259200
     action_ttl_seconds: int = 172800
+    allowed_feishu_open_ids: tuple[str, ...] = ()
 
     def __post_init__(self):
         if self.environment != "SIMULATE":
@@ -187,6 +212,15 @@ class ApprovalConfig:
         object.__setattr__(
             self, "allowed_tailscale_users", tuple(login.lower() for login in users)
         )
+        operators = self.allowed_feishu_open_ids
+        if not isinstance(operators, (tuple, list)) or any(
+            not isinstance(operator, str)
+            or not operator
+            or any(char.isspace() for char in operator)
+            for operator in operators
+        ):
+            raise ValueError("invalid Feishu operator allowlist")
+        object.__setattr__(self, "allowed_feishu_open_ids", tuple(operators))
         for seconds in (self.grant_ttl_seconds, self.action_ttl_seconds):
             if type(seconds) is not int or seconds <= 0:
                 raise ValueError("invalid interactive credential lifetime")
@@ -358,6 +392,9 @@ class ApprovalService:
         self.wake_event = Event()
         self.locks = defaultdict(RLock)
         self.refresh_locks = defaultdict(RLock)
+        self.synced_plans = {}
+        self.display_cache_lock = Lock()
+        self.display_generations = defaultdict(int)
         self.launch_sessions: dict[tuple[str, str, str], str] = {}
 
     def _broker(self):
@@ -383,6 +420,22 @@ class ApprovalService:
 
     def _entry(self, scope, report_date, broker=None, *, reply=None, database=None):
         broker = broker if broker is not None else paper_cli.OfflineBroker()
+        saw_pool = False
+
+        def allow_wave(plan, lines):
+            nonlocal saw_pool
+            paths = wave_pool_paths(self.evidence, report_date, scope.get("launch"))
+            saw_pool |= bool(paths)
+            if not paths:
+                return not saw_pool
+            try:
+                artifacts = self.latest_report(report_date, source_only=True)
+                now = (self.live_clock or self.clock)()
+                live = wave_readiness(report_date, artifacts, now, paths)
+                return wave_allows_plan(plan, lines, artifacts, live)
+            except (KeyError, OSError, TypeError, ValueError):
+                return False
+
         return PaperEntry(
             database if database is not None else self.database,
             broker,
@@ -393,6 +446,7 @@ class ApprovalService:
             clock=self.live_clock,
             check_plan=lambda plan: self.check_plan(plan, report_date),
             recheck_late=lambda line, now: late_execution_terms(broker, line, now),
+            allow_wave=allow_wave if database is None else None,
         )
 
     def _release_for_report(self, report_date):
@@ -631,7 +685,7 @@ class ApprovalService:
                     item.pop(key, None)
         return result
 
-    def _plan(self, service, artifacts, now):
+    def _planning_inputs(self, service, artifacts, now, readiness):
         projection, selection, info = artifacts
         report, facts = produce(
             projection,
@@ -653,16 +707,13 @@ class ApprovalService:
                     route.pop("manual", None)
                     route["reason"] = "broker_disconnected"
         if "held_exits" in selection:
-            facts["held_exits"] = retained_exits(
-                projection,
-                selection,
-                info,
-                self.evidence / info["report_date"] / info["revision"],
+            facts["held_exits"] = _inspection_exits(
+                artifacts, self.evidence / info["report_date"]
             )
             if offline:
                 facts["held_exits"] = [
                     row | {"state": "pending", "reason": "broker_disconnected"}
-                    if row["state"] == "due"
+                    if row.get("state") == "due"
                     else row
                     for row in facts["held_exits"]
                 ]
@@ -670,33 +721,91 @@ class ApprovalService:
                 "release": info["source"]["commit"],
                 "cutoff": info["cutoff"],
             }
-        return service.plan(report, facts, now=now)
+        return limit_wave_candidates(report, facts, readiness), facts
+
+    def _plan(self, service, artifacts, now, readiness=None):
+        return service.plan(
+            *self._planning_inputs(service, artifacts, now, readiness), now=now,
+        )
+
+    def evaluate_wave_readiness(self, report_date, artifacts, plan, now):
+        try:
+            launch = scheduled_launch(
+                self.config.home, self.config.data_root, report_date
+            ).get("launch")
+        except FileNotFoundError:
+            launch = None
+        paths = wave_pool_paths(self.evidence, report_date, launch)
+        return wave_readiness(report_date, artifacts, now, paths)
 
     def inspect_report(self, report_date, *, now=None, expected_reader=None):
         now = now if now is not None else self.clock()
+        try:
+            return self._inspect_report(report_date, now, expected_reader)
+        except ReportDisplayError:
+            if expected_reader is not None:
+                raise
+            self.latest_report(report_date, source_only=True)
+            self.refresh_report(report_date, now=now)
+            return self._inspect_report(report_date, now, None)
+
+    def _inspect_report(
+        self, report_date, now, expected_reader, *, planning_budget=2,
+        last_planning_state=None, missed_state=None,
+    ):
+        planning = False
         with self._locked(report_date):
             artifacts = self.latest_report(report_date, expected_reader=expected_reader)
             current = self._current(report_date)
             plan = current[0] if current else None
             scope = self._scope(report_date, plan)
             matched = plan is not None and self.check_plan(plan, report_date)
+            paths = wave_pool_paths(self.evidence, report_date, scope["launch"])
+            readiness = wave_readiness(report_date, artifacts, now, paths)
+            if not readiness["wave_ready"] and not matched:
+                return {
+                    "report_date": report_date,
+                    "revision": artifacts[2]["revision"],
+                    "plan_id": None,
+                    "items": [],
+                    "unavailable_reason": "等待行情核验",
+                    **readiness,
+                }
+            expand_wave = matched and _wave_openings_unlocked(
+                plan, artifacts[0], readiness
+            )
             today = now.astimezone(TAIPEI).date()
             next_day = day(report_date) + timedelta(days=1)
-            if today > next_day:
-                if not matched:
-                    plan = None
-            elif scope["id"] is None or not matched or self._retry_planning(plan):
+            info = artifacts[2]
+            planning_state = (
+                info["revision"], info["projection_sha256"], info["selection_sha256"],
+                readiness,
+            )
+            missed_open = today > next_day or planning_state == missed_state
+            if (
+                not missed_open and planning_budget
+                and planning_state != last_planning_state and readiness["wave_ready"]
+                and (
+                    scope["id"] is None or not matched or expand_wave
+                    or self._retry_planning(plan)
+                )
+            ):
                 try:
                     if scope["id"] is None:
-                        return self._unbound_preview(
-                            scope,
-                            artifacts,
-                            plan if matched else None,
-                            now,
+                        return (
+                            self._unbound_preview(
+                                scope, artifacts, plan if matched else None, now
+                            )
+                            | readiness
                         )
-                    plan = self._plan_for_inspection(
-                        scope, artifacts, plan, matched, now
-                    )
+                    if expand_wave:
+                        if self.live_clock:
+                            now = max(now, self.live_clock())
+                        projected = self._entry(scope, report_date)
+                        if not projected.wave_dispatch_pending(plan, now):
+                            planning = True
+                    else:
+                        planning = True
                 except ValueError as error:
                     if (
                         today != next_day
@@ -704,32 +813,153 @@ class ApprovalService:
                         != "report date must match the current scheduled report"
                     ):
                         raise
-                    if not matched:
-                        plan = None
-            if plan is None:
+                    missed_open = True
+            if not planning and not matched:
                 return {
                     "report_date": report_date,
                     "revision": artifacts[2]["revision"],
                     "plan_id": None,
                     "items": [],
-                    "unavailable_reason": "已错过本次开盘",
+                    "unavailable_reason": (
+                        "已错过本次开盘" if missed_open else "日报交易计划生成中"
+                    ),
+                    **readiness,
                 }
-            if plan["report_version"] != artifacts[2]["revision"]:
-                raise ApprovalStaleError("日报或模拟盘计划已更新")
-            return self._inspection(artifacts, plan, now)
+            if not planning:
+                if plan["report_version"] != artifacts[2]["revision"]:
+                    raise ApprovalStaleError("日报或模拟盘计划已更新")
+                inspection = self._inspection(artifacts, plan, now) | readiness
+                self._restrict_wave_items(inspection, readiness)
+        if planning:
+            try:
+                self._plan_for_inspection(
+                    scope, artifacts, matched, now, readiness, expected_reader,
+                    expand_wave=expand_wave,
+                )
+            except ValueError as error:
+                live_now = max(now, self.live_clock()) if self.live_clock else now
+                if (
+                    live_now.astimezone(TAIPEI).date() != next_day
+                    or str(error)
+                    != "report date must match the current scheduled report"
+                ):
+                    raise
+                missed_state = planning_state
+            if self.live_clock:
+                now = max(now, self.live_clock())
+            return self._inspect_report(
+                report_date, now, expected_reader,
+                planning_budget=planning_budget - 1,
+                last_planning_state=planning_state, missed_state=missed_state,
+            )
+        if paths and readiness["wave_ready"]:
+            inspection["display_synced"] = self._sync_plan_display(inspection, now)
+        return inspection
 
-    def _plan_for_inspection(self, scope, artifacts, plan, matched, now):
+    @staticmethod
+    def _restrict_wave_items(inspection, readiness):
+        for item in inspection["items"]:
+            if item.get("state") not in {"actionable", "night_planning_only"}:
+                continue
+            if not readiness["wave_ready"] or (
+                not item.get("is_exit")
+                and not wave_allows_class(readiness, item["group_name"])
+            ):
+                item.update(
+                    state="blocked",
+                    state_text="等待行情核验",
+                    reason=WAVE_REASON,
+                    reason_text=WAVE_WAITING
+                    if not readiness["wave_ready"] or not readiness["openings_ready"]
+                    else CLASS_WAITING,
+                )
+                for key in ("approve_token", "deny_token", "issued_at", "expires_at"):
+                    item.pop(key, None)
+
+    def _sync_plan_display(self, inspection, now):
+        date = inspection["report_date"]
+        identity = (inspection["revision"], inspection["plan_id"])
+        with self.refresh_locks[date]:
+            if self.synced_plans.get(date) != identity:
+                try:
+                    self.refresh_report(date, now=now)
+                except (
+                    AttributeError,
+                    IndexError,
+                    KeyError,
+                    OSError,
+                    TypeError,
+                    ValueError,
+                ):
+                    return False
+            return self.synced_plans.get(date) == identity
+
+    def _invalidate_plan_display(self, report_date):
+        with self.display_cache_lock:
+            self.synced_plans.pop(report_date, None)
+            self.display_generations[report_date] += 1
+
+    def _plan_for_inspection(
+        self, scope, artifacts, matched, now, readiness, expected_reader,
+        *, expand_wave,
+    ):
         report_date = scope["date"]
+        binding = ("revision", "source", "projection_sha256", "selection_sha256")
+        info = artifacts[2]
+        digest = sha256(
+            (info["projection_sha256"] + info["selection_sha256"]).encode()
+        ).hexdigest()
+
+        @contextmanager
+        def guard(at, proposed):
+            with self._locked(report_date):
+                if self.live_clock:
+                    at = max(at, self.live_clock())
+                latest = self.latest_report(
+                    report_date, expected_reader=expected_reader,
+                )
+                current = self._current(report_date)
+                plan = current[0] if current else None
+                live_scope = self._scope(report_date, plan)
+                paths = wave_pool_paths(
+                    self.evidence, report_date, live_scope["launch"],
+                )
+                live = wave_readiness(report_date, latest, at, paths)
+                yield (
+                    scope == live_scope
+                    and all(latest[2][key] == artifacts[2][key] for key in binding)
+                    and live == readiness
+                    and live["wave_ready"]
+                    and (
+                        (plan is not None and _wave_openings_unlocked(
+                            plan, latest[0], live,
+                        ))
+                        if expand_wave
+                        else wave_allows_plan(proposed, proposed["lines"], latest, live)
+                    )
+                )
+
+        def plan_with(service):
+            def expansion_needed(plan):
+                return _wave_openings_unlocked(plan, artifacts[0], readiness)
+
+            service.expand_plan(
+                lambda at: self._planning_inputs(service, artifacts, at, readiness),
+                now=now,
+                edition=(int(info["revision"][1:]), digest),
+                commit_guard=guard,
+                expansion_needed=expansion_needed if expand_wave else None,
+                expand_wave=expand_wave,
+            )
+
         try:
             with self._live(scope, report_date) as service:
-                return self._plan(service, artifacts, now)
+                plan_with(service)
         except (BrokerUnavailable, OSError):
-            if matched:
-                return plan
-            persisted = self._current(report_date)
-            if persisted and self.check_plan(persisted[0], report_date):
-                return persisted[0]
-            return self._plan(self._entry(scope, report_date), artifacts, now)
+            if not matched:
+                persisted = self._current(report_date)
+                if not persisted or not self.check_plan(persisted[0], report_date):
+                    plan_with(self._entry(scope, report_date))
 
     def decide(
         self,
@@ -743,8 +973,46 @@ class ApprovalService:
         issued_at,
         expires_at,
         now=None,
+        execution_now=None,
     ):
         now = now if now is not None else self.clock()
+        signed = self.validate_decision(
+            report_date=report_date,
+            revision=revision,
+            plan_id=plan_id,
+            item_id=item_id,
+            action=action,
+            signature=signature,
+            issued_at=issued_at,
+            expires_at=expires_at,
+            now=now,
+        )
+        return self._decide_current(
+            report_date,
+            revision,
+            plan_id,
+            item_id,
+            action,
+            delivered=instant(signed["issued_at"]),
+            expiry=instant(signed["expires_at"]),
+            now=now,
+            execution_now=execution_now,
+        )
+
+    def validate_decision(
+        self,
+        *,
+        report_date,
+        revision,
+        plan_id,
+        item_id,
+        action,
+        signature,
+        issued_at,
+        expires_at,
+        now,
+    ):
+        """Check the signed decision and execution date without reading the ledger."""
         signed = self.signer.verify_decision(
             signature,
             report_date=report_date,
@@ -764,20 +1032,11 @@ class ApprovalService:
             raise ApprovalAuthError("互动审批授权无效或已过期")
         if now.astimezone(TAIPEI).date() < day(report_date):
             raise ApprovalWindowError("T−1 晚间仅预检，审批于台北时间 00:00 解锁")
-        return self._decide_current(
-            report_date,
-            revision,
-            plan_id,
-            item_id,
-            action,
-            delivered=instant(signed["issued_at"]),
-            expiry=instant(signed["expires_at"]),
-            now=now,
-        )
+        return signed
 
     def _retry_planning(self, plan):
         if plan["lines"] or not any(
-            row.get("reason") in UNAVAILABLE_REASONS
+            isinstance(row, dict) and row.get("reason") in UNAVAILABLE_REASONS
             for row in (*plan.get("skipped", ()), *plan.get("held_exits", ()))
         ):
             return False
@@ -916,9 +1175,31 @@ class ApprovalService:
             if line.get("action") in EXIT_ACTIONS and line.get("position_key")
         }
         for row in plan.get("held_exits", ()):
-            if row["state"] == "clear":
+            if (
+                not isinstance(row, dict)
+                or not row.get("code")
+                or row.get("state") == "clear"
+            ):
                 continue
             code = row["code"]
+            line = (
+                exits.pop((row.get("position"), code), None)
+                if row.get("state") == "due"
+                else None
+            )
+            details = line or {}
+            reasons = row.get("reasons") or details.get("reasons") or row.get("labels")
+            if not reasons and isinstance(row.get("proof", {}).get("labels"), list):
+                reasons = exit_reasons(row)
+            reasons = (
+                reasons
+                or row.get("signals")
+                or details.get("signal")
+                or {
+                    "trim-third": "1/3 止盈",
+                    "full-close": "退出信号",
+                }.get(details.get("exit_kind"))
+            )
             item = {
                 "code": code,
                 "name": code,
@@ -926,12 +1207,18 @@ class ApprovalService:
                 "plan_id": plan["id"],
                 "observation_paths": [],
                 "position_quantity": row.get("position_quantity", row.get("quantity")),
+                "group_name": (
+                    details.get("group")
+                    or row.get("group")
+                    or (row.get("origin") or {}).get("group")
+                    or "在仓持仓"
+                ),
+                "exit_trigger": (
+                    "、".join(reasons)
+                    if isinstance(reasons, (list, tuple))
+                    else reasons
+                ),
             }
-            line = (
-                exits.pop((row.get("position"), code), None)
-                if row["state"] == "due"
-                else None
-            )
             if line is not None:
                 status = self._line_item(entry, store, plan, line, approvals, now)
                 status["position_quantity"] = (
@@ -999,7 +1286,11 @@ class ApprovalService:
                 "reason": "ray_denied",
             }
         attempt = entry.attempt(store, line)
-        if attempt is not None:
+        approved_at = instant(approved["at"]) if approved is not None else None
+        if attempt is not None and not (
+            approved_at is not None and approved_at >= opens
+            and entry.first_not_submitted(attempt)
+        ):
             return result | self._receipt(attempt, line)
         if approved is not None and now < opens:
             return result | {
@@ -1009,13 +1300,23 @@ class ApprovalService:
         if approved is not None:
             decision = entry.decision(store, plan["id"], line) or {}
             reason = decision.get("reason")
-            if reason is None and instant(approved["at"]) < opens:
-                if now <= opens + OPEN_WAKE_SLACK:
+            if reason is None and approved_at is not None:
+                if approved_at < opens:
+                    if now <= opens + OPEN_WAKE_SLACK:
+                        return result | {
+                            "state": "queued_preopen",
+                            "state_text": "已同意 · 开盘报单处理中",
+                        }
+                    reason = "missed_open"
+                elif now >= late_deadline(line, approved_at):
+                    reason = "late_dispatch_deadline"
+                elif late_trade_date(line, approved_at) and late_trade_date(line, now):
                     return result | {
                         "state": "queued_preopen",
-                        "state_text": "已同意 · 开盘报单处理中",
+                        "state_text": "已同意 · 盘中报单处理中",
                     }
-                reason = "missed_open"
+            if reason is None and attempt is not None:
+                return result | self._receipt(attempt, line)
             reason = reason or "approval_evidence_unavailable"
             return result | {
                 "state": "blocked",
@@ -1102,10 +1403,12 @@ class ApprovalService:
         delivered,
         expiry,
         now,
+        execution_now=None,
     ):
+        decision_at = now
         with self._locked(report_date):
-            if self.live_clock:
-                now = max(now, self.live_clock())
+            clock = self.live_clock or self.clock
+            now = max(decision_at, execution_now or clock())
             if now >= expiry:
                 raise ApprovalAuthError("互动审批授权无效或已过期")
             artifacts = self.latest_report(report_date)
@@ -1147,10 +1450,25 @@ class ApprovalService:
                     status="ok" if previous == action else "already_decided",
                     idempotent=True,
                 )
+            paths = wave_pool_paths(self.evidence, report_date, scope["launch"])
+            readiness = wave_readiness(report_date, artifacts, now, paths)
+            if not readiness["wave_ready"] or not wave_allows_line(
+                readiness, artifacts[0], line
+            ):
+                raise ApprovalWindowError(WAVE_WAITING)
             opens = instant(line["opens_at"])
-            if not (
-                now < opens
-                or (late_trade_date(line, now) and now < instant(line["closes_at"]))
+            preopen = decision_at < opens
+            if now >= instant(line["closes_at"]) or (
+                not preopen
+                and (
+                    not late_trade_date(line, decision_at)
+                    or not late_trade_date(line, now)
+                )
+            ):
+                raise ApprovalWindowError("本项目报单时段已结束")
+            if action == "approve" and (
+                (preopen and now > opens + OPEN_WAKE_SLACK)
+                or (not preopen and now >= late_deadline(line, decision_at))
             ):
                 raise ApprovalWindowError("本项目报单时段已结束")
             reply = {
@@ -1161,7 +1479,7 @@ class ApprovalService:
                 "owner": scope["owner"],
                 "session": scope["id"],
                 "report_version": revision,
-                "at": now.isoformat(),
+                "at": decision_at.isoformat(),
                 "delivered_at": delivered.isoformat(),
                 "decision": action,
                 "late_timing_disclosed": True,
@@ -1180,14 +1498,18 @@ class ApprovalService:
                 if action == "approve" and now >= opens
                 else nullcontext(self._entry(scope, report_date, reply=reply))
             )
+            outcomes = []
             with entry_context as entry:
                 recorded = entry.record_reply(plan_id, reply, now=now)
                 if not recorded or not recorded["recorded"]:
                     raise ApprovalStaleError("模拟盘决定未写入，请重新载入日报")
-                if item_id in recorded.get("late_items", ()):
-                    call_now = self.live_clock() if self.live_clock else now
+                if action == "approve" and now >= opens:
+                    call_now = max(now, clock())
+                    if call_now >= expiry:
+                        raise ApprovalAuthError("互动审批授权无效或已过期")
+                    timing = {"opening": opens} if preopen else {"late_reply": reply}
                     outcomes = entry.submit(
-                        plan_id, now=call_now, item=item_id, late_reply=reply
+                        plan_id, now=call_now, item=item_id, **timing
                     )
                     if any(
                         row["state"] in {"active", "unknown", "filled"}
@@ -1196,9 +1518,15 @@ class ApprovalService:
                         entry.reconcile(
                             plan_id, now=call_now, items={item_id}, pending_only=True
                         )
-            if action == "approve" and now < opens:
+            if action == "approve" and preopen and (
+                now < opens or any(
+                    row["state"] == "skipped" and row.get("reason") == WAVE_REASON
+                    for row in outcomes
+                )
+            ):
                 self.wake_event.set()
             result = self._decision_result(artifacts, plan, item_id, now)
+            self._invalidate_plan_display(report_date)
         self.refresh_report(report_date, now=now)
         return result
 
@@ -1217,14 +1545,35 @@ class ApprovalService:
     def refresh_report(self, report_date, *, now=None):
         now = now if now is not None else self.clock()
         with self.refresh_locks[report_date]:
+            with self.display_cache_lock:
+                self.synced_plans.pop(report_date, None)
+                generation = self.display_generations[report_date]
+            previous = self._current(report_date)
             if self.live_clock:
                 now = max(now, self.live_clock())
-            return refresh_report(
+            refreshed = refresh_report(
                 self.config.data_root,
                 report_date,
                 self._release_for_report(report_date),
                 now,
             )
+            persisted = self._current(report_date)
+            if (
+                persisted is not None and previous is not None
+                and persisted[0]["id"] == previous[0]["id"]
+                and (
+                    refreshed is None
+                    or refreshed.get("revision") == persisted[0]["report_version"]
+                )
+            ):
+                # Dispatch may invalidate the display while the renderer is writing.
+                with self.display_cache_lock:
+                    if self.display_generations[report_date] == generation:
+                        plan = persisted[0]
+                        self.synced_plans[report_date] = (
+                            plan["report_version"], plan["id"],
+                        )
+            return refreshed
 
     def next_opening_wake(self, report_day, *, now=None):
         now = now if now is not None else self.clock()
@@ -1238,7 +1587,7 @@ class ApprovalService:
         entry = self._entry(scope, report_day)
         return min(entry.approved_openings(plan["id"], now=now), default=None)
 
-    def dispatch_due_openings(self, report_day, *, now=None):
+    def dispatch_due_openings(self, report_day, *, now=None, refresh=True):
         now = now if now is not None else self.clock()
         with self._locked(report_day):
             if self.live_clock:
@@ -1285,7 +1634,10 @@ class ApprovalService:
                         entry.reconcile(
                             plan["id"], now=now, items=pending, pending_only=True
                         )
-        if due:
+            changed = dispatch_mutated(outcomes)
+            if changed:
+                self._invalidate_plan_display(report_day)
+        if refresh and changed:
             self.refresh_report(report_day, now=now)
         return outcomes
 
@@ -1304,16 +1656,18 @@ class ApprovalService:
                 pending[row["plan"]][row["item"]] = (
                     row["state"],
                     row["filled"],
+                    row["filled_notional"],
                     row["reason"],
                     row["reconciled"],
                 )
             return pending
 
     def reconcile_active_orders(self, report_day, *, now=None):
+        """Refresh and report whether a tracked receipt changed."""
         now = now if now is not None else self.clock()
         before = self._pending_receipts(report_day)
         if not before:
-            return []
+            return False
         with readonly_store(self.database) as store:
             plans = [
                 json.loads(row[0])
@@ -1322,7 +1676,6 @@ class ApprovalService:
                     (report_day,),
                 )
             ]
-        outcomes = []
         for plan in plans:
             if plan["id"] not in before:
                 continue
@@ -1335,14 +1688,521 @@ class ApprovalService:
                 "author": "Ray",
             }
             with self._live(scope, report_day) as entry:
-                outcomes.extend(
-                    entry.reconcile(
-                        plan["id"],
-                        now=now,
-                        items=set(before[plan["id"]]),
-                        pending_only=True,
+                entry.reconcile(
+                    plan["id"],
+                    now=now,
+                    items=set(before[plan["id"]]),
+                    pending_only=True,
+                )
+        changed = self._pending_receipts(report_day) != before
+        if changed:
+            self._invalidate_plan_display(report_day)
+            self.refresh_report(report_day, now=now)
+        return changed
+
+
+def dispatch_mutated(outcomes):
+    return any(
+        row["state"] != "pending"
+        and (row["state"], row.get("reason")) != ("skipped", WAVE_REASON)
+        for row in outcomes
+    )
+
+
+def _threshold_direction(row):
+    strength = decimal(row.get("strength"))
+    if strength is None:
+        return None
+    for direction, reaches_threshold in (
+        ("long", strength >= 80),
+        ("short", strength <= 20),
+    ):
+        if reaches_threshold and parent_temperature_direction_ok(
+            row.get("temperature"), direction, row
+        ):
+            return direction
+    return None
+
+
+def _cutoff_readings(records, parent, cutoff):
+    return sorted(
+        (
+            record
+            for record in records
+            if record.get("group") == parent["name"]
+            and record.get("row_date", parent["row_date"]) == parent["row_date"]
+            and (
+                "version_key" not in parent
+                or record.get("version") == parent["version_key"]
+            )
+            and (at := instant(record.get("observed_at"))) is not None
+            and cutoff is not None
+            and at <= cutoff
+            and ("changed_at" not in parent or at >= parent["changed_at"])
+        ),
+        key=lambda record: instant(record["observed_at"]),
+    )
+
+
+def _drill_identity(row):
+    return [row.get(key) for key in ("market", "instrument_type", "instrument_id")]
+
+
+def _required_children(manifest, direction, kind):
+    required = {}
+    for row in manifest.get("members", ()):
+        if row.get("removed"):
+            continue
+        instrument = row.get("instrument_type")
+        identity = _drill_identity(row)
+        if kind == "series":
+            if (
+                instrument == "option_series" or row.get("requires_series_drilldown")
+            ) and {"温转热", "凉转寒"}.intersection(row.get("signals") or ()):
+                required[row.get("name", row.get("instrument_id"))] = identity
+            continue
+        target = direction
+        if row.get("inverse_proxy"):
+            target = (
+                "long" if direction == "short" and instrument == "etf_group" else None
+            )
+        if target and _threshold_direction(row) == target:
+            required[row["name"]] = identity
+    return required
+
+
+def _children_complete(pool, scan, parent, cutoff, direction):
+    kind = "subpool" if scan.get("subpool_directory") else "series"
+    required = _required_children(scan, direction, kind)
+    if not required:
+        return True
+    manifest_at = scan.get("manifest_observed_at", scan["observed_at"])
+    manifest_page = scan.get("manifest_page_timestamp", scan.get("page_timestamp"))
+    covered = {}
+    for leaf in _cutoff_readings(pool.get(f"{kind}_observations", ()), parent, cutoff):
+        name = leaf.get(kind)
+        if (
+            name in required
+            and leaf.get("version") == scan.get("version")
+            and leaf.get("manifest_observed_at") == manifest_at
+            and leaf.get("manifest_page_timestamp") == manifest_page
+            and leaf.get("member_targets") == scan.get("member_targets")
+            and (
+                not all(required[name])
+                or leaf.get(f"{kind}_identity") == required[name]
+            )
+        ):
+            covered[name] = leaf.get("complete") is True
+    return all(covered.get(name) for name in required)
+
+
+def _drill_complete(parent, direction, group, pools, cutoff):
+    if group.get("direct_partial_note"):
+        return False
+    scans = [
+        (scan, pool)
+        for pool in pools
+        for scan in _cutoff_readings(
+            pool.get("member_observations", ()), parent, cutoff
+        )
+    ]
+    if scans:
+        scan, pool = max(scans, key=lambda pair: instant(pair[0]["observed_at"]))
+        return scan.get("complete") is True and _children_complete(
+            pool, scan, parent, cutoff, direction
+        )
+    if "changed_at" in parent:
+        return False
+    note = group.get("coverage_note") or ""
+    return bool(
+        (group.get("coverage") or {}).get("state") == "complete"
+        or group.get("direct")
+        or (
+            not any(marker in note for marker in ("待核", "待完成"))
+            and any(
+                marker in note for marker in ("无方向标签命中", "信号零命中", "未见")
+            )
+        )
+        or group.get("searchable")
+    )
+
+
+def wave_pool_paths(evidence, report_date, launch):
+    glob = (
+        f"visual-evidence-pool-{launch}.json"
+        if launch
+        else "visual-evidence-pool-*.json"
+    )
+    return sorted((evidence / report_date).glob(glob))
+
+
+def _board_time(raw, start, end):
+    normalized = instant(raw)
+    if normalized is not None:
+        return normalized
+    if not isinstance(raw, str):
+        return None
+    if not (
+        match := re.fullmatch(
+            r"(\d{1,2})[/-](\d{1,2})\s+(\d{1,2}):(\d{2})", raw.strip()
+        )
+    ):
+        return None
+    month, day_number, hour, minute = map(int, match.groups())
+    for year in sorted({start.year, end.year}):
+        try:
+            reading = datetime(year, month, day_number, hour, minute, tzinfo=TAIPEI)
+        except ValueError:
+            continue
+        if start <= reading < end or reading.date() in (start.date(), end.date()):
+            return reading
+    return None
+
+
+def _board_page(board, start, end):
+    return _board_time(board.get("page_timestamp"), start, end) or _board_time(
+        board.get("page_time_iso"), start, end
+    )
+
+
+def _archived_class_key(row, page_key):
+    if text(row.get("version")) and ("source" not in row or text(row.get("source"))):
+        return ["class", row["version"]]
+    return ["page", page_key] if page_key is not None else None
+
+
+def _archived_strength(row):
+    raw = str(row.get("strength")).removesuffix(" / 100")
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", raw):
+        if (strength := decimal(raw)) is not None and strength <= 100:
+            return strength
+    return None
+
+
+def _same_page_archived_subset(board, baseline):
+    if (
+        board.get("header_count") not in (None, baseline.get("header_count"))
+        or board.get("removed_count") not in (None, baseline.get("removed_count") or 0)
+    ):
+        return False
+    previous_rows = {
+        row["name"]: row
+        for row in baseline.get("rows", ())
+        if isinstance(row, dict) and text(row.get("name"))
+    }
+    page = baseline.get("page_timestamp")
+    for row in board.get("rows", ()):
+        old = (
+            previous_rows.get(row["name"])
+            if isinstance(row, dict) and text(row.get("name")) else None
+        )
+        if old is None:
+            return False
+        strength = _archived_strength(row)
+        valid, signals = parse_row_signals(row)
+        old_valid, old_signals = parse_row_signals(old)
+        if (
+            _archived_class_key(row, page) != _archived_class_key(old, page)
+            or row.get("row_date") not in (None, old.get("row_date"))
+            or (text(row.get("market")) and row["market"] != old.get("market"))
+            or ("indicator" in row and row["indicator"] != old.get("indicator"))
+            or ("temperature" in row) != ("temperature" in old)
+            or row.get("temperature") != old.get("temperature")
+            or not (valid and old_valid and signals == old_signals)
+            or (strength is not None and strength != _archived_strength(old))
+        ):
+            return False
+    return True
+
+
+def _archived_parents(boards, start, end):
+    facts = {}
+    baseline = None
+    for observed_at, board in boards:
+        page = _board_page(board, start, end)
+        if board.get("complete") is True:
+            baseline = board
+        elif (
+            baseline is not None and page is not None
+            and page == _board_page(baseline, start, end)
+            and _same_page_archived_subset(board, baseline)
+        ):
+            continue
+        else:
+            baseline = None
+        page_timestamp = board.get("page_timestamp")
+        page_key = (
+            page_timestamp if instant(page_timestamp) is not None
+            else page.astimezone(TAIPEI).isoformat() if page is not None
+            else None
+        )
+        for row in board.get("rows", ()):
+            if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+                continue
+            name = row["name"]
+            previous, changed_at = facts.get(name, ({}, observed_at))
+            row_date = day(row.get("row_date"))
+            strength = _archived_strength(row)
+            temperature = row.get("temperature")
+            valid, signals = parse_row_signals(row)
+            disqualified = (
+                not valid
+                and any(row.get(field) is not None for field in ("signals", "labels"))
+            ) or (
+                temperature in TEMPERATURES and not any(
+                    parent_temperature_direction_ok(temperature, side, row)
+                    for side in ("long", "short")
+                )
+            )
+            usable = board.get("complete") is True or (
+                row_date is not None and (
+                    strength is not None or (
+                        text(row.get("source"))
+                        and row.get("indicator") != "flashing_yellow" and disqualified
                     )
                 )
-        if self._pending_receipts(report_day) != before:
-            self.refresh_report(report_day, now=now)
-        return outcomes
+            )
+            if not usable and previous:
+                continue
+            updates = {}
+            if version_key := _archived_class_key(row, page_key):
+                updates["version_key"] = version_key
+            if row_date is not None:
+                updates["row_date"] = row["row_date"]
+            if strength is not None:
+                updates["strength"] = strength
+            if temperature in TEMPERATURES:
+                updates["temperature"] = temperature
+            if valid and signals is not None:
+                updates["signals"] = signals
+            for key in ("market", "indicator"):
+                if text(row.get(key)):
+                    updates[key] = row[key]
+            if any(
+                key in previous and previous[key] != value
+                for key, value in updates.items()
+            ):
+                changed_at = observed_at
+            facts[name] = (previous | updates, changed_at)
+    return {
+        name: {"version_key": merged["version_key"], "changed_at": changed_at}
+        for name, (merged, changed_at) in facts.items()
+        if "version_key" in merged
+    }
+
+
+def _inspection_exits(artifacts, directory):
+    projection, selection, info = artifacts
+    try:
+        rows = retained_exits(projection, selection, info, directory / info["revision"])
+    except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
+        document = selection.get("held_exits")
+        rows = document.get("rows") if isinstance(document, dict) else None
+        return normalize_exit_rows(rows, verified=False)
+    return normalize_exit_rows(rows)
+
+
+def _wave_exits(artifacts, directory):
+    exits = _inspection_exits(artifacts, directory)
+    return any(row.get("state") == "due" for row in exits), sorted(
+        {row["code"] for row in exits if row.get("state") == "pending"}
+    )
+
+
+def wave_readiness(report_date, artifacts, now, paths):
+    """Evaluate frozen scheduled evidence without contacting a broker."""
+    result = {
+        "wave_ready": True,
+        "openings_ready": True,
+        "ready_classes": [],
+        "waiting_classes": [],
+        "pending_drill_classes": [],
+    }
+    if not paths:
+        return result
+    projection, _, verification = artifacts
+    pools = [read_json(path) for path in paths]
+    cutoff = instant(verification.get("cutoff"))
+    midnight = datetime.combine(day(report_date), time(0), TAIPEI)
+    start, end = midnight - timedelta(hours=8), midnight + timedelta(hours=16)
+    boards = sorted(
+        (
+            (observed, board)
+            for pool in pools
+            for board in pool.get("board_observations", ())
+            if isinstance(board, dict)
+            and cutoff is not None
+            and (observed := instant(board.get("observed_at"))) is not None
+            and observed <= cutoff
+        ),
+        key=lambda item: (_board_page(item[1], start, end) or item[0], item[0]),
+    )
+    latest = boards[-1][1] if boards else {}
+    parents = _archived_parents(boards, start, end)
+    rows = ((projection.get("collection") or {}).get("parent_board") or {}).get(
+        "groups", ()
+    )
+    targets = builtin_applicability(report_date)["targets"]
+    groups = {
+        (direction, group["name"]): group
+        for direction in ("long", "short")
+        for group in projection.get(direction, ())
+    }
+    for row in rows:
+        market, name = row.get("market"), row["name"]
+        if not isinstance(market, str) or market not in targets:
+            continue
+        if (
+            not targets[market]
+            or row.get("row_date") != targets[market]
+            or row.get("indicator") == "flashing_yellow"
+        ):
+            result["waiting_classes"].append(name)
+            continue
+        direction = _threshold_direction(row)
+        if direction and not _drill_complete(
+            row | parents.get(name, {}),
+            direction,
+            groups.get((direction, name), {}),
+            pools,
+            cutoff,
+        ):
+            result["pending_drill_classes"].append(name)
+        else:
+            result["ready_classes"].append(name)
+    due_exit, pending = _wave_exits(artifacts, paths[0].parent)
+    if pending:
+        result["pending_exit_codes"] = pending
+    due_exit = due_exit and now >= midnight
+    board_timestamp = _board_time(
+        latest.get("page_time_iso")
+        or latest.get("page_timestamp")
+        or projection.get("board_version"),
+        start,
+        end,
+    )
+    board_waiting = (
+        latest.get("page_indicator") == "flashing_yellow"
+        or board_timestamp is None
+        or not start <= board_timestamp < end
+        or (cutoff is not None and board_timestamp > cutoff)
+        or any(row.get("indicator") == "flashing_yellow" for row in rows)
+    )
+    incomplete = bool(result["pending_drill_classes"] or pending)
+    drill_waiting = incomplete and (
+        cutoff is None or now - cutoff < timedelta(minutes=45)
+    )
+    result["openings_ready"] = bool(
+        not board_waiting and not drill_waiting and result["ready_classes"]
+    )
+    result["wave_ready"] = result["openings_ready"] or due_exit
+    return result
+
+
+def wave_allows_class(readiness, name):
+    if not readiness:
+        return True
+    return readiness.get("openings_ready", True) and (
+        not (readiness["pending_drill_classes"] or readiness["waiting_classes"])
+        or name in readiness["ready_classes"]
+    )
+
+
+def wave_allows_line(readiness, projection, line):
+    if line.get("action") in EXIT_ACTIONS or wave_allows_class(
+        readiness, line.get("group")
+    ):
+        return True
+    paths = line.get("observation_paths", ())
+    return any(
+        wave_allows_class(readiness, group["name"])
+        and (
+            path in paths
+            if paths
+            else (
+                line.get("instrument_id") == asset.get("instrument_id")
+                and line.get("direction") == direction
+            )
+        )
+        for path, direction, group, _, asset in bridge_projection(projection)
+    )
+
+
+def wave_allows_plan(plan, lines, artifacts, readiness):
+    projection, _, info = artifacts
+    digest = sha256(
+        (info["projection_sha256"] + info["selection_sha256"]).encode()
+    ).hexdigest()
+    return (
+        plan["report_version"] == info["revision"]
+        and plan["report_hash"] == digest
+        and readiness["wave_ready"]
+        and all(wave_allows_line(readiness, projection, line) for line in lines)
+    )
+
+
+def _wave_openings_unlocked(plan, projection, readiness):
+    if not readiness["openings_ready"]:
+        return False
+    withheld = [
+        row for row in (*plan.get("skipped", ()), *plan.get("observations", ()))
+        if row.get("reason") == WAVE_REASON
+    ]
+    if any(
+        row.get("group") and wave_allows_class(readiness, row["group"])
+        for row in withheld
+    ):
+        return True
+    if withheld or "observations" in plan:
+        paths = {path for row in withheld for path in row.get("observation_paths", ())}
+        return any(
+            path in paths and wave_allows_class(readiness, group["name"])
+            for path, _, group, _, _ in bridge_projection(projection)
+        )
+
+    # Older non-bridge plans dropped withheld rows before recording observations.
+    skipped = plan.get("skipped", ())
+    if (
+        not readiness["ready_classes"] or not plan.get("held_exits")
+        or any(not row.get("code") for row in skipped)
+    ):
+        return False
+    covered_codes = {
+        row["code"] for row in (*skipped, *plan.get("manual", ())) if row.get("code")
+    }
+    covered_instruments = {
+        (line["direction"], line.get("instrument_id"))
+        for line in plan["lines"] if line.get("action") not in EXIT_ACTIONS
+    }
+    return any(
+        wave_allows_class(readiness, group["name"])
+        and bool(asset.get("watch_eligible") or asset.get("eligible"))
+        and asset["code"] not in covered_codes
+        and (direction, asset.get("instrument_id")) not in covered_instruments
+        for _, direction, group, _, asset in bridge_projection(projection)
+    )
+
+
+def limit_wave_candidates(report, facts, readiness):
+    if wave_allows_class(readiness, None):
+        return report
+    if "daily_bridge_routes" in facts:
+        for route in facts["daily_bridge_routes"].values():
+            if not wave_allows_class(readiness, route["observation"]["group"]):
+                route["reason"] = WAVE_REASON
+                route.pop("manual", None)
+        return report
+    facts["wave_withheld"] = [
+        {"code": asset["code"], "observation_paths": [path], "reason": WAVE_REASON}
+        for path, _, group, _, asset in bridge_projection(report)
+        if not wave_allows_class(readiness, group["name"])
+    ]
+    return report | {
+        direction: [
+            group
+            if wave_allows_class(readiness, group["name"])
+            else group | {"direct": [], "searchable": [], "related": []}
+            for group in report.get(direction, ())
+        ]
+        for direction in ("long", "short")
+    }

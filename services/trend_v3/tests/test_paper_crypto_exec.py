@@ -903,10 +903,10 @@ def test_mixed_plan_dispatches_crypto_immediately_without_waiting_for_us_open_an
 
     sdk = OfflineOpenD()
     positions_on_fill(http, {"BTCUSDT": ("0.0022", "90000", "1.25")})
-    broker = composite(sdk, http)
     saturday = NOW.replace(month=12, day=12)
-    projection, facts = saturday_btc_facts(tmp_path, broker, saturday)
     clock = SimpleNamespace(at=saturday)
+    broker = composite(sdk, http, clock=lambda: clock.at)
+    projection, facts = saturday_btc_facts(tmp_path, broker, saturday)
     monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
     service = PaperEntry(
         database,

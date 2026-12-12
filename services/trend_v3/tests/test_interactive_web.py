@@ -1,5 +1,7 @@
 """Private HTTP and in-card behavior through the real localhost server."""
 
+from http.client import IncompleteRead
+
 import pytest
 
 
@@ -101,7 +103,7 @@ def test_http_auth_requires_valid_grant_or_tailscale_login_and_blocks_cross_site
         )
 
 
-def running_server(service):
+def running_server(service, *, notifier=None):
     from contextlib import contextmanager
     from http.client import HTTPConnection
     from threading import Thread
@@ -119,7 +121,8 @@ def running_server(service):
 
     @contextmanager
     def bound_request():
-        with build_server(service, port=0) as server:
+        options = {} if notifier is None else {"notifier": notifier}
+        with build_server(service, port=0, **options) as server:
             request.port = server.server_port
             thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
             thread.start()
@@ -290,6 +293,7 @@ def test_supervisor_dispatches_preopen_order_at_open_and_drains_on_pin_change(tm
     from threading import Event, Thread
     from types import SimpleNamespace
 
+    from test_interactive_notify import CardHTTP, make_notifier
     from test_paper_approval import approval_case, request_for
     from test_paper_crypto_exec import FilledOpenD
     from test_paper_entry import DAY, RELEASE
@@ -316,7 +320,19 @@ def test_supervisor_dispatches_preopen_order_at_open_and_drains_on_pin_change(tm
         == "queued_preopen"
     )
 
-    supervisor = Supervisor(service, startup_pin=RELEASE)
+    patched = Event()
+
+    class ObservedCardHTTP(CardHTTP):
+        def request(self, url, body, headers, timeout, *, method="POST"):
+            result = super().request(url, body, headers, timeout, method=method)
+            if method == "PATCH" and "全部成交" in body["content"]:
+                patched.set()
+            return result
+
+    http = ObservedCardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(inspection, now=clock.now) == "om_1"
+    supervisor = Supervisor(service, startup_pin=RELEASE, notifier=notifier)
     results = []
     thread = Thread(target=lambda: results.append(supervisor.run()), daemon=True)
     thread.start()
@@ -325,6 +341,7 @@ def test_supervisor_dispatches_preopen_order_at_open_and_drains_on_pin_change(tm
         clock.now = opens
         service.wake_event.set()
         assert sent.wait(5)
+        assert patched.wait(5)
         pin_file.write_text("PIN = " + repr("4" * 40) + "\n")
         service.wake_event.set()
         thread.join(timeout=5)
@@ -471,3 +488,128 @@ def test_reconciled_reader_card_uses_one_order_for_both_observation_paths(tmp_pa
     assert 'data-action="approve"' in positive(inspection | {"items": same_order})
     conflicting = [same_order[0], same_order[1] | {"item_id": "different-order"}]
     assert 'data-action="approve"' not in positive(inspection | {"items": conflicting})
+
+
+@pytest.mark.parametrize("failure", [OSError, IncompleteRead])
+def test_web_decision_patches_feishu_and_keeps_receipt_on_patch_failure(
+    tmp_path, failure
+):
+    import json
+
+    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
+    from test_paper_approval import approval_case, request_for
+    from test_paper_crypto_exec import binance_writes, fill_orders
+    from test_paper_entry import DAY
+
+    class UnavailablePatch(CardHTTP):
+        fail = False
+
+        def request(self, url, body, headers, timeout, *, method="POST"):
+            if method == "PATCH" and self.fail:
+                raise failure(b"fixture unavailable")
+            return super().request(url, body, headers, timeout, method=method)
+
+    service, _, broker = approval_case(
+        tmp_path,
+        prepare=lambda http: fill_orders(http, {"BTCUSDT": (62101, "0.0022", "198")}),
+    )
+    http = UnavailablePatch()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    inspection = service.inspect_report(DAY)
+    assert notifier.notify_if_needed(inspection, now=service.clock()) == "om_1"
+    [item] = inspection["items"]
+    with running_server(service, notifier=notifier) as request:
+        headers = grant_cookie(request, service, f"/reports/{DAY}") | {
+            "Content-Type": "application/json",
+        }
+        route = "/api/approvals/decide"
+        payload = json.dumps(request_for(item, inspection))
+        status, _, raw = request("POST", route, payload, headers)
+        assert status == 200 and json.loads(raw)["item"]["order_id"] == "62101"
+        [(message_id, card)] = http.patches
+        assert message_id == "om_1" and not decision_buttons(card)
+        body = json.dumps(card, ensure_ascii=False)
+        assert "全部成交" in body and "无触发开仓或平仓/止盈信号" not in body
+        http.fail = True
+        status, _, raw = request("POST", route, payload, headers)
+        assert status == 200 and json.loads(raw)["idempotent"] is True
+    assert sum(path == "/fapi/v1/order" for path, _ in binance_writes(broker)) == 1
+
+
+def test_supervisor_patches_active_order_when_broker_reconciles_fill(tmp_path):
+    import json
+    from queue import Queue
+    from threading import Thread
+
+    from test_interactive_notify import CardHTTP, make_notifier
+    from test_paper_approval import approval_case, request_for
+    from test_paper_binance import order_receipt
+    from test_paper_crypto_exec import binance_writes
+    from test_paper_entry import DAY, RELEASE
+
+    from trend_v3.interactive_web import Supervisor
+
+    receipts = {}
+
+    def prepare(broker):
+        def submit(params):
+            token = params["newClientOrderId"]
+            receipts[token] = order_receipt(
+                symbol="BTCUSDT",
+                orderId=62101,
+                clientOrderId=token,
+                status="NEW",
+                origQty=params["quantity"],
+                executedQty="0",
+                cumQuote="0",
+                avgPrice="0",
+            )
+            return receipts[token]
+
+        broker.responses["POST", "/fapi/v1/order"] = submit
+        broker.responses["GET", "/fapi/v1/order"] = lambda params: receipts[
+            params["origClientOrderId"]
+        ]
+
+    patches = Queue()
+
+    class ObservedCardHTTP(CardHTTP):
+        def request(self, url, body, headers, timeout, *, method="POST"):
+            response = super().request(url, body, headers, timeout, method=method)
+            if method == "PATCH":
+                patches.put(self.patches[-1])
+            return response
+
+    service, _, broker = approval_case(tmp_path, prepare=prepare)
+    pin_file = tmp_path / ".config/trend-animals/daily_release.py"
+    pin_file.write_text(f"PIN = {RELEASE!r}\n")
+    http = ObservedCardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    inspection = service.inspect_report(DAY)
+    assert notifier.notify_if_needed(inspection, now=service.clock()) == "om_1"
+    [item] = inspection["items"]
+    active = service.decide(**request_for(item, inspection))["item"]
+    assert active["state"] == "active" and active["order_id"] == "62101"
+    [token] = receipts
+    receipts[token] |= {
+        "status": "FILLED",
+        "executedQty": "0.0022",
+        "cumQuote": "198",
+        "avgPrice": "90000",
+    }
+
+    supervisor = Supervisor(service, startup_pin=RELEASE, notifier=notifier)
+    thread = Thread(target=supervisor.run, daemon=True)
+    thread.start()
+    try:
+        message_id, card = patches.get(timeout=5)
+        assert message_id == "om_1"
+        receipt = json.dumps(card, ensure_ascii=False)
+        assert (
+            "全部成交" in receipt and "成交均价 90000" in receipt and "62101" in receipt
+        )
+        assert sum(path == "/fapi/v1/order" for path, _ in binance_writes(broker)) == 1
+    finally:
+        supervisor.stop()
+        thread.join(timeout=5)
+    assert not thread.is_alive()

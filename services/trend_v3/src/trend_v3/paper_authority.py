@@ -879,6 +879,10 @@ def check_selection_identity(
         raise ValueError("daily report revision does not match its verification")
 
 
+class ReportDisplayError(ValueError):
+    """The transformed reader does not match its display evidence."""
+
+
 def latest_report(
     root,
     report_day,
@@ -973,7 +977,11 @@ def latest_report(
     if display and not source_only:
         from .paper_report import verified_display
 
-        if current != verified_display(root, info):
-            raise ValueError("daily report artifact digest does not match")
+        try:
+            display_bytes = verified_display(root, info)
+        except ValueError as error:
+            raise ReportDisplayError(str(error)) from error
+        if current != display_bytes:
+            raise ReportDisplayError("daily report artifact digest does not match")
     projection.pop("paper_entry", None)
     return projection, selection, info

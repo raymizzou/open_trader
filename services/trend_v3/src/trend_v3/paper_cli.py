@@ -58,8 +58,14 @@ from .paper_exit import (
 )
 from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable, FutuPaperBroker
+from .paper_public import WAVE_REASON, WAVE_WAITING
 from .paper_report import prepare_report_evidence, refresh_report
-from .paper_store import day_owner_lock, handoff_plan
+from .paper_store import (
+    day_owner_lock,
+    handoff_plan,
+    handoff_plan_snapshot,
+    readonly_store,
+)
 
 
 def utc_now():
@@ -255,28 +261,153 @@ class OfflineBroker:
         raise BrokerUnavailable("offline quote unavailable")
 
 
+def _verify_planning_edition(latest, initial):
+    keys = ("revision", "source", "projection_sha256", "selection_sha256")
+    if any(latest[2][key] != initial[2][key] for key in keys):
+        raise ValueError("daily report revision changed during planning")
+
+
 def plan_report(
-    service, artifacts, evidence_dir, now, *, clock=None, was_delivered=None
+    service,
+    artifacts,
+    evidence_dir,
+    now,
+    *,
+    clock=None,
+    was_delivered=None,
+    readiness=None,
+    expand_wave=False,
+    verify_current=False,
 ):
-    report, selection, info = artifacts
-    report, facts = produce(
-        report,
-        selection,
-        info,
-        evidence_dir,
-        service.broker,
-        now,
-        allow_late=service.session["kind"] == "scheduled",
-    )
-    if "held_exits" in selection and service.session["kind"] == "scheduled":
-        directory = evidence_dir / info["report_date"] / info["revision"]
-        facts["held_exits"] = retained_exits(artifacts[0], selection, info, directory)
-        facts["report_context"] = {
-            "release": info["source"]["commit"], "cutoff": info["cutoff"],
-        }
+    def lookup(at):
+        report, selection, info = artifacts
+        report, facts = produce(
+            report,
+            selection,
+            info,
+            evidence_dir,
+            service.broker,
+            at,
+            allow_late=service.session["kind"] == "scheduled",
+        )
+        if "held_exits" in selection and service.session["kind"] == "scheduled":
+            from .paper_approval import _inspection_exits
+
+            facts["held_exits"] = _inspection_exits(
+                artifacts, evidence_dir / info["report_date"]
+            )
+            facts["report_context"] = {
+                "release": info["source"]["commit"],
+                "cutoff": info["cutoff"],
+            }
+        if readiness is not None:
+            from .paper_approval import limit_wave_candidates
+
+            report = limit_wave_candidates(report, facts, readiness)
+        return report, facts
+
+    if expand_wave or verify_current or readiness is not None:
+        from .paper_approval import (
+            _wave_openings_unlocked,
+            wave_allows_line,
+            wave_pool_paths,
+            wave_readiness,
+        )
+
+        def live_wave(at):
+            if clock:
+                at = max(at, clock())
+            latest = latest_report(
+                evidence_dir.parents[1], service.session["date"],
+                artifacts[2]["source"]["commit"], source_only=True,
+            )
+            _verify_planning_edition(latest, artifacts)
+            paths = wave_pool_paths(
+                evidence_dir, service.session["date"], service.session["launch"],
+            )
+            if not paths and readiness is None:
+                return None
+            live = wave_readiness(service.session["date"], latest, at, paths)
+            if not paths or not live["wave_ready"]:
+                raise ValueError(WAVE_WAITING)
+            return live
+
+        def check_wave_lines(plan, live):
+            if live is not None and any(
+                not wave_allows_line(live, artifacts[0], line) for line in plan["lines"]
+            ):
+                raise ValueError(WAVE_WAITING)
+
+        @contextmanager
+        def guard(at, proposed):
+            live = live_wave(at)
+            if live == readiness:
+                check_wave_lines(proposed, live)
+            yield live == readiness
+
+        def expansion_needed(current):
+            return _wave_openings_unlocked(current, artifacts[0], readiness)
+
+        info = artifacts[2]
+        digest = sha256(
+            (info["projection_sha256"] + info["selection_sha256"]).encode()
+        ).hexdigest()
+        edition = (int(info["revision"][1:]), digest)
+
+        def current_saved_plan():
+            with readonly_store(service.database) as store:
+                if store is not None:
+                    store.row_factory = sqlite3.Row
+                    saved, inherited = service._planning_base(store)
+                    if saved is not None and not inherited:
+                        if (saved["revision"], saved["report_hash"]) != edition:
+                            raise ValueError(
+                                "daily report revision changed during planning"
+                            )
+                        return saved
+            raise ValueError("daily report plan changed during planning")
+
+        for attempt in range(2):
+            plan = service.expand_plan(
+                lookup, now=clock() if clock else now, was_delivered=was_delivered,
+                edition=edition, commit_guard=guard,
+                expansion_needed=(
+                    expansion_needed if expand_wave and readiness is not None else None
+                ),
+                expand_wave=expand_wave,
+            )
+            live = live_wave(now)
+            matches_edition = plan is not None and (
+                plan["revision"], plan["report_hash"]
+            ) == edition
+            if not matches_edition:
+                if live != readiness and readiness is not None:
+                    readiness = live
+                    continue
+                raise ValueError("matching host planning notice is unavailable")
+            check_wave_lines(plan, live)
+            saved = current_saved_plan()
+            replaced = saved["id"] != plan["id"]
+            if replaced:
+                plan = saved
+                live = live_wave(now)
+                check_wave_lines(plan, live)
+            if current_saved_plan()["id"] != plan["id"]:
+                raise ValueError("daily report plan changed during planning")
+            if (
+                attempt == 0 and live is not None
+                and (replaced or (readiness is not None and live != readiness))
+                and _wave_openings_unlocked(plan, artifacts[0], live)
+            ):
+                readiness = live
+                expand_wave = True
+                continue
+            return public_plan(plan)
+        raise ValueError(WAVE_WAITING)
+    report, facts = lookup(now)
     return public_plan(
         service.plan(
-            report, facts, now=clock() if clock else now, was_delivered=was_delivered
+            report, facts, now=clock() if clock else now, was_delivered=was_delivered,
         )
     )
 
@@ -403,6 +534,8 @@ PUBLIC_ERRORS = {
     "matching host planning notice is unavailable",
     "latest daily report pointer does not match",
     "daily report revision does not match its verification",
+    "daily report revision changed during planning",
+    "daily report plan changed during planning",
     "daily report artifact digest does not match",
     "daily report artifact date does not match",
     "daily selection evidence already exists",
@@ -410,6 +543,7 @@ PUBLIC_ERRORS = {
     "frozen report cutoff is unavailable",
     "daily observation evidence unverified",
     "scheduled exit request is still in progress",
+    WAVE_WAITING,
 }
 
 
@@ -646,11 +780,17 @@ def run_daily_once(args):
             return False
 
     artifacts = None
+    readiness = None
+    expand_wave = False
     state = root / "reports/_evidence/.paper-entry"
 
     def verify_handoff(token, info, *, fresh):
         return verify_host_handoff(
-            home, scope, info, token, fresh=fresh,
+            home,
+            scope,
+            info,
+            token,
+            fresh=fresh,
             execution=args.command == "scheduled-danger",
         )
 
@@ -667,18 +807,72 @@ def run_daily_once(args):
         if args.handoff:
             verify_handoff(args.handoff, artifacts[2], fresh=True)
             retained_bridge(*artifacts, root / "reports/_evidence", for_paper=True)
-            plan, _ = handoff_plan(state / "state.sqlite3", scope, artifacts[2])
-            if args.command == "scheduled-danger" and (
-                report_day != today.isoformat()
-                or instant(artifacts[2].get("cutoff")) is None
-                or instant(artifacts[2]["cutoff"]) > now
-                or plan is None
-                or not check_plan(plan)
-            ):
-                raise ValueError("matching host planning notice is unavailable")
-            if args.command == "plan" and plan is not None:
-                emit(public_plan(plan))
-                return 0
+            database = state / "state.sqlite3"
+            if args.command == "plan":
+                from .paper_approval import (
+                    _wave_openings_unlocked,
+                    wave_allows_line,
+                    wave_pool_paths,
+                    wave_readiness,
+                )
+
+                def evaluate_wave(candidate):
+                    paths = wave_pool_paths(state.parent, report_day, scope["launch"])
+                    if not paths:
+                        return None, False
+                    ready = wave_readiness(report_day, artifacts, utc_now(), paths)
+                    if not ready["wave_ready"] or (
+                        candidate is not None
+                        and any(
+                            not wave_allows_line(ready, artifacts[0], line)
+                            for line in candidate["lines"]
+                        )
+                    ):
+                        raise ValueError(WAVE_WAITING)
+                    return ready, candidate is not None and _wave_openings_unlocked(
+                        candidate, artifacts[0], ready,
+                    )
+
+                for attempt in range(2):
+                    plan, _, slot_id = handoff_plan_snapshot(
+                        database, scope, artifacts[2],
+                    )
+                    readiness, expand_wave = evaluate_wave(plan)
+                    verified = plan is None or check_plan(plan)
+                    latest = latest_report(root, report_day, pin, source_only=True)
+                    _verify_planning_edition(latest, artifacts)
+                    after_readiness, after_expand = evaluate_wave(plan)
+                    latest = latest_report(root, report_day, pin, source_only=True)
+                    _verify_planning_edition(latest, artifacts)
+                    after, _, after_id = handoff_plan_snapshot(
+                        database, scope, artifacts[2],
+                    )
+                    if slot_id != after_id or plan != after:
+                        if attempt == 0 and (after is not None or after_id is None):
+                            continue
+                        raise ValueError("daily report plan changed during planning")
+                    if (after_readiness, after_expand) != (readiness, expand_wave):
+                        readiness, expand_wave = after_readiness, after_expand
+                        if expand_wave:
+                            break
+                        if attempt == 0:
+                            continue
+                    if not expand_wave and not verified:
+                        raise ValueError("matching host planning notice is unavailable")
+                    break
+                if plan is not None and not expand_wave:
+                    emit(public_plan(plan))
+                    return 0
+            else:
+                plan, _ = handoff_plan(database, scope, artifacts[2])
+                if (
+                    report_day != today.isoformat()
+                    or instant(artifacts[2].get("cutoff")) is None
+                    or instant(artifacts[2]["cutoff"]) > now
+                    or plan is None
+                    or not check_plan(plan)
+                ):
+                    raise ValueError("matching host planning notice is unavailable")
     if args.command == "status":
         database = state / "state.sqlite3"
         result = (
@@ -734,12 +928,45 @@ def run_daily_once(args):
         return 0 if recorded else 2
     broker = build_broker(home, settings(home), clock=utc_now)
     authorized = None
+    wave_blocked = False
+    rejected_replies = set()
+    eligible_dispatched = False
+    observed_wave_pool = False
     refresh_needed = args.command != "plan"
 
+    def allow_wave(plan, lines):
+        from .paper_approval import wave_allows_plan, wave_pool_paths, wave_readiness
+
+        nonlocal observed_wave_pool, wave_blocked
+        paths = wave_pool_paths(state.parent, report_day, scope["launch"])
+        observed_wave_pool |= bool(paths)
+        if not observed_wave_pool:
+            return True
+        allowed = False
+        if paths:
+            try:
+                latest = latest_report(root, report_day, pin, source_only=True)
+                live = wave_readiness(report_day, latest, utc_now(), paths)
+                allowed = wave_allows_plan(plan, lines, latest, live)
+            except (KeyError, OSError, TypeError, ValueError):
+                pass
+        wave_blocked |= not allowed
+        return allowed
+
     def record_reply(service, plan, reply):
-        nonlocal authorized
+        nonlocal authorized, wave_blocked
         authorized = reply
-        return service.record_reply(plan["id"], reply, now=utc_now())
+        dispatch_blocked = wave_blocked
+        wave_blocked = False
+        try:
+            result = service.record_reply(plan["id"], reply, now=utc_now())
+            event = reply["event_id"]
+            if wave_blocked and event not in rejected_replies:
+                rejected_replies.add(event)
+                emit({"plan": plan["id"], "recorded": False, "reason": WAVE_REASON})
+            return result
+        finally:
+            wave_blocked = dispatch_blocked
 
     try:
         service = PaperEntry(
@@ -750,6 +977,7 @@ def run_daily_once(args):
             verify_reply=lambda reply: reply is authorized,
             check_plan=check_plan,
             recheck_late=lambda line, now: late_execution_terms(broker, line, now),
+            allow_wave=allow_wave,
         )
         if args.command == "plan":
             plan = plan_report(
@@ -758,6 +986,9 @@ def run_daily_once(args):
                 root / "reports/_evidence",
                 now,
                 clock=utc_now,
+                readiness=readiness,
+                expand_wave=expand_wave,
+                verify_current=bool(args.handoff),
                 was_delivered=lambda plan, created: plan_was_delivered(
                     home, root, scope, plan, created, utc_now()
                 ),
@@ -810,14 +1041,26 @@ def run_daily_once(args):
             def record(reply):
                 return record_reply(service, plan, reply)
 
-            return run_action(
+            def dispatch(*args, **kwargs):
+                nonlocal eligible_dispatched
+                outcomes = service.submit(*args, **kwargs)
+                eligible_dispatched |= any(
+                    row["state"] in {"active", "filled"} for row in outcomes
+                )
+                return outcomes
+
+            result = run_action(
                 args,
                 service,
                 plan,
                 replies,
                 record,
                 refresh=lambda: refresh_report(root, report_day, pin, utc_now()),
+                dispatch=dispatch,
             )
+            if wave_blocked or (rejected_replies and not eligible_dispatched):
+                return 2
+            return result
     finally:
         try:
             if refresh_needed:
@@ -887,7 +1130,10 @@ def public_results(plan_id, outcomes):
     return {"plan": plan_id, "results": results}
 
 
-def run_action(args, service, plan, replies, record, refresh=lambda: None):
+def run_action(
+    args, service, plan, replies, record, refresh=lambda: None, *, dispatch=None,
+):
+    dispatch = dispatch if dispatch is not None else service.submit
     if args.command in {"approve", "cycle"} or args.retry_item:
         records = replies()
         latest = records[-1] if records else None
@@ -910,15 +1156,19 @@ def run_action(args, service, plan, replies, record, refresh=lambda: None):
                         initial_late=(latest, decision)
                         if decision.get("late_items")
                         else None,
+                        dispatch=dispatch,
                     )
                     follow_receipts(service, plan, refresh)
                 else:
                     dispatch_approved_late(
-                        service, plan, latest, decision, replies, record
+                        service, plan, latest, decision, replies, record,
+                        dispatch=dispatch,
                     )
                 return 0
             if args.command == "cycle" and service.has_approval(plan["id"]):
-                wait_for_open(service, plan, replies, record, refresh)
+                wait_for_open(
+                    service, plan, replies, record, refresh, dispatch=dispatch,
+                )
                 follow_receipts(service, plan, refresh)
                 return 0
             emit(
@@ -940,7 +1190,7 @@ def run_action(args, service, plan, replies, record, refresh=lambda: None):
         emit(
             public_results(
                 plan["id"],
-                service.submit(
+                dispatch(
                     plan["id"],
                     now=utc_now(),
                     retry=True,
@@ -949,7 +1199,7 @@ def run_action(args, service, plan, replies, record, refresh=lambda: None):
             )
         )
         return 0
-    wait_for_open(service, plan, replies, record, refresh)
+    wait_for_open(service, plan, replies, record, refresh, dispatch=dispatch)
     return 0
 
 
@@ -970,7 +1220,11 @@ def observe_withdrawals(plan_id, replies, record, seen):
     return True
 
 
-def submit_late(service, plan, reply, decision, *, replies, record, seen, opening=None):
+def submit_late(
+    service, plan, reply, decision, *, replies, record, seen, opening=None,
+    dispatch=None,
+):
+    dispatch = dispatch if dispatch is not None else service.submit
     items = decision.get("late_items", ())
     plan_id = plan["id"]
     reply_at = instant(reply["at"])
@@ -1001,7 +1255,7 @@ def submit_late(service, plan, reply, decision, *, replies, record, seen, openin
                 now = utc_now()
                 expired = now >= item_deadline
                 outcomes.extend(
-                    service.submit(
+                    dispatch(
                         plan_id, now=now, item=item, late_reply=reply,
                         deadline_cap=deadline_cap,
                     )
@@ -1042,7 +1296,7 @@ def next_approved_opening(service, plan_id, now):
 
 
 def dispatch_approved_late(
-    service, plan, reply, decision, replies, record, *, seen=None
+    service, plan, reply, decision, replies, record, *, seen=None, dispatch=None,
 ):
     deferred = decision.get("late_items", ())
     if not deferred:
@@ -1076,13 +1330,14 @@ def dispatch_approved_late(
         if expired:
             submit_late(
                 service, plan, reply, decision | {"late_items": expired},
-                replies=replies, record=record, seen=seen,
+                replies=replies, record=record, seen=seen, dispatch=dispatch,
             )
             deferred = [item for item in deferred if item not in expired]
             continue
         deferred = submit_late(
             service, plan, reply, decision | {"late_items": deferred},
             replies=replies, record=record, seen=seen, opening=opening,
+            dispatch=dispatch,
         )
         if not deferred:
             return
@@ -1127,8 +1382,10 @@ class ReceiptObserver:
 
 
 def wait_for_open(
-    service, plan, replies, record, refresh=lambda: None, *, initial_late=None
+    service, plan, replies, record, refresh=lambda: None, *, initial_late=None,
+    dispatch=None,
 ):
+    dispatch = dispatch if dispatch is not None else service.submit
     plan_id = plan["id"]
     started = utc_now()
     observer = ReceiptObserver(service, plan, refresh)
@@ -1143,7 +1400,7 @@ def wait_for_open(
         for reply, decision in queued_late:
             items = submit_late(
                 service, plan, reply, decision, replies=replies, record=record,
-                seen=seen, opening=next_opening,
+                seen=seen, opening=next_opening, dispatch=dispatch,
             )
             if items:
                 deferred.append((reply, decision | {"late_items": items}))
@@ -1208,7 +1465,7 @@ def wait_for_open(
             continue
         emit(
             public_results(
-                plan_id, service.submit(plan_id, now=observed, opening=opening)
+                plan_id, dispatch(plan_id, now=observed, opening=opening)
             )
         )
         dispatch_late()
@@ -1219,7 +1476,8 @@ def wait_for_open(
         refresh()
     for reply, decision in queued_late:
         dispatch_approved_late(
-            service, plan, reply, decision, replies, record, seen=seen
+            service, plan, reply, decision, replies, record, seen=seen,
+            dispatch=dispatch,
         )
     emit({"plan": plan_id, "status": service.status(now=utc_now())})
 

@@ -8,6 +8,8 @@ from html import escape
 _QUANTITY_PATTERN = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?")
 
 FLAT_REASON = "原右侧开仓、当期温度为平"
+WAVE_REASON = "wave_not_ready"
+WAVE_WAITING = "当前波次大类或持仓信号采集未完成，待收齐后解锁审批"
 
 PAPER_STATES = {
     "pending": "待执行",
@@ -20,6 +22,7 @@ PAPER_STATES = {
     "cancelled": "剩余撤销",
 }
 PAPER_REASONS = {
+    WAVE_REASON: WAVE_WAITING,
     "exit_same_session": "当期已有平多委托",
     "exit_inventory_unverified": "原模拟多头或全量可卖数待核",
     "exit_order_pending": "同标的已有未结或待核委托",

@@ -404,14 +404,22 @@ def stored_status(
 ):
     from .kelly_paper_source import has_position_history, read_execution
     from .paper_entry import PaperEntry
-    from .paper_exit import public_exits
+    from .paper_exit import normalize_exit_rows, public_exits
     from .paper_store import (
         project_holdings,
         project_verified_holdings,
         retained_holdings,
     )
 
-    exits = public_exits((selection or {}).get("held_exits", {}).get("rows", []))
+    frozen_exits = (selection or {}).get("held_exits")
+    frozen_rows = normalize_exit_rows(
+        frozen_exits.get("rows") if isinstance(frozen_exits, dict) else None
+    )
+    if isinstance(frozen_exits, dict):
+        selection = selection | {"held_exits": frozen_exits | {"rows": frozen_rows}}
+    elif frozen_exits is not None:
+        selection = selection | {"held_exits": {"rows": []}}
+    exits = public_exits(frozen_rows)
     target_revision = info["revision"] if info is not None else revision
 
     def exit_signature(row):
@@ -440,8 +448,7 @@ def stored_status(
             return status
         known_positions = {
             item.get("position")
-            for item in (selection or {}).get("held_exits", {}).get("rows", [])
-            if isinstance(item, dict) and item.get("position")
+            for item in frozen_rows if item.get("position")
         }
         existing_rows = list(status.get("held_exits", []))
         existing_keys = {
@@ -468,13 +475,14 @@ def stored_status(
             from .kelly_report import completed_held_exits
 
             matches = completed_held_exits(root, selection, now, execution=execution)
-            frozen = selection.get("held_exits", {}).get("rows", [])
             for row in status.get("held_exits", []):
                 if row.get("product") == "crypto" and (
                     row.get("exit_kind") == "trim-third" or row.get("state") == "filled"
                 ):
                     continue
-                candidates = [item for item in frozen if item["code"] == row["code"]]
+                candidates = [
+                    item for item in frozen_rows if item["code"] == row["code"]
+                ]
                 if len(candidates) == 1 and candidates[0]["position"] in matches:
                     row.update(matches[candidates[0]["position"]])
         status = merge_standalone_exits(status, execution=execution)
@@ -511,11 +519,8 @@ def stored_status(
                         root, report_day, now, execution=execution,
                     )
                     known_positions = {
-                        item.get("position")
-                        for item in (selection or {}).get("held_exits", {}).get(
-                            "rows", [],
-                        )
-                        if isinstance(item, dict) and item.get("position")
+                        item.get("position") for item in frozen_rows
+                        if item.get("position")
                     }
                     for pos_key, exit_row in extra.items():
                         if pos_key not in known_positions:

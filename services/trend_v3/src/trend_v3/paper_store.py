@@ -106,7 +106,7 @@ def day_owner_lock(root, report_day, *, exclusive=False):
 
 
 @contextmanager
-def readonly_store(path):
+def readonly_store(path, *, snapshot=True):
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -120,7 +120,8 @@ def readonly_store(path):
         raise PermissionError("paper state must be owned by the caller and private")
     database = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)
     try:
-        database.execute("BEGIN")
+        if snapshot:
+            database.execute("BEGIN")
         yield database
     finally:
         database.close()
@@ -260,27 +261,34 @@ def handoff_plan_conflict(path, scope):
 
 def handoff_plan(path, scope, verification):
     """Read the currently saved plan only when the owner and evidence still match."""
+    plan, created, _ = handoff_plan_snapshot(path, scope, verification)
+    return plan, created
+
+
+def handoff_plan_snapshot(path, scope, verification):
+    """Read the matching handoff and the current slot ID in one snapshot."""
     with readonly_store(path) as database:
         if database is None:
-            return None, None
+            return None, None, None
         row = database.execute(
-            "SELECT body, created FROM plans "
+            "SELECT body, created, current_plan.id FROM plans "
             "JOIN current_plan ON plans.id = current_plan.id "
             "WHERE current_plan.report_day = ?", (scope["date"],),
         ).fetchone()
     if row is None:
-        return None, None
+        return None, None, None
     plan = strict_json(row[0])
     digest = sha256(
         (verification["projection_sha256"] + verification["selection_sha256"]).encode()
     ).hexdigest()
     if (
-        plan["date"] != scope["date"] or plan["owner"] != scope["owner"]
+        plan["id"] != row[2]
+        or plan["date"] != scope["date"] or plan["owner"] != scope["owner"]
         or plan["session"] != scope["id"] or plan["report_hash"] != digest
         or plan["report_version"] != verification["revision"]
     ):
-        return None, None
-    return plan, instant(row[1])
+        return None, None, row[2]
+    return plan, instant(row[1]), row[2]
 
 
 @contextmanager

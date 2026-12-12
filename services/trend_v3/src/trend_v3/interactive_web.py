@@ -16,12 +16,20 @@ from html.parser import HTMLParser
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from secrets import token_urlsafe
 from threading import Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
-from .interactive_notify import FeishuReportNotifier, NotificationError, report_url
+from .feishu_ws import FeishuWSWorker, bootstrap_endpoint
+from .interactive_notify import (
+    FeishuReportNotifier,
+    NotificationError,
+    decision_timing,
+    report_url,
+)
 from .paper_approval import (
+    DECISION_FIELDS,
     DEFAULT_SETTINGS,
     ActionSigner,
     ApprovalAuthError,
@@ -29,6 +37,7 @@ from .paper_approval import (
     ApprovalService,
     ApprovalStaleError,
     ApprovalWindowError,
+    dispatch_mutated,
     is_allowed_client_ip,
     load_or_create_hmac_secret,
     read_release_pin,
@@ -44,16 +53,6 @@ STATE = re.compile(r"/api/reports/(\d{4}-\d{2}-\d{2})/state")
 DECIDE = "/api/approvals/decide"
 COOKIE = "trend_v3_grant"
 MAX_BODY = 16 * 1024
-DECISION_FIELDS = {
-    "report_date",
-    "revision",
-    "plan_id",
-    "item_id",
-    "action",
-    "signature",
-    "issued_at",
-    "expires_at",
-}
 
 
 def interactive_policy(nonce):
@@ -324,11 +323,31 @@ class ApprovalHandler(BaseHTTPRequestHandler):
         except (BrokerUnavailable, OSError, ValueError, sqlite3.Error):
             self._error(503, "模拟盘状态暂不可用，请重新核对项目")
         else:
+            self._sync_card(payload["report_date"], now)
             self._json(
                 200,
                 result
                 | {"box_html": render_order_box(result["item"], result["report"])},
             )
+
+    def _sync_card(self, date, now):
+        if self.server.notifier is None:
+            return
+        try:
+            inspection = self.service.inspect_report(date, now=now)
+            self.server.notifier.sync_latest_card(inspection, now=now)
+        except (
+            BrokerUnavailable,
+            NotificationError,
+            OSError,
+            ValueError,
+            sqlite3.Error,
+        ):
+            if not self.server.card_sync_failed.is_set():
+                self.server.card_sync_failed.set()
+                LOGGER.warning("飞书审批回执更新暂不可用 (%s)", date)
+        else:
+            self.server.card_sync_failed.clear()
 
 
 class ApprovalHTTPServer(ThreadingHTTPServer):
@@ -343,13 +362,15 @@ class IPv6ApprovalHTTPServer(ApprovalHTTPServer):
         super().server_bind()
 
 
-def build_server(service, *, port=None):
+def build_server(service, *, port=None, notifier=None):
     host = validate_bind_host(service.config.bind_host)
     server_type = IPv6ApprovalHTTPServer if ":" in host else ApprovalHTTPServer
     server = server_type(
         (host, service.config.bind_port if port is None else port), ApprovalHandler
     )
     server.approval_service = service
+    server.notifier = notifier
+    server.card_sync_failed = Event()
     server.draining = Event()
     return server
 
@@ -413,6 +434,11 @@ def render_order_box(item, inspection):
         )
     elif item.get("is_exit"):
         lines.append(f"<p>{value('code')}</p>")
+    if item.get("is_exit"):
+        if item.get("group_name"):
+            lines.append(f"<p>{value('group_name')}</p>")
+        if item.get("exit_trigger"):
+            lines.append(f"<p>触发：{value('exit_trigger')}</p>")
     if item.get("quantity") is not None:
         position = (
             f" · 在仓 {value('position_quantity')}"
@@ -442,14 +468,7 @@ def render_order_box(item, inspection):
         lines.append(f"<p>{value('reason_text')}</p>")
     attrs = f' data-item-id="{item_id}"' if item_id else ""
     if item["state"] == "actionable":
-        timing = (
-            "7×24 窗口内点【同意】将即时核验 1x 杠杆并提交 "
-            "U 本位模拟市价单；窗口截止后确认失效。"
-            if item.get("route_label") == "Binance Demo USDS-M 1x"
-            else "开盘前点【同意】入盘前队列待开盘自动报单；"
-            "开盘后在同一交易日窗口内点【同意】将即时复核并提交模拟市价单。"
-        )
-        lines.append(f'<p class="interactive-timing-note">{timing}</p>')
+        lines.append(f'<p class="interactive-timing-note">{decision_timing(item)}</p>')
         payload = {
             "report_date": inspection["report_date"],
             "revision": inspection["revision"],
@@ -683,21 +702,28 @@ LOGGER = logging.getLogger(__name__)
 
 
 class Supervisor:
-    def __init__(self, service, *, startup_pin, notifier=None):
+    def __init__(self, service, *, startup_pin, notifier=None, ws_worker=None):
         self.service = service
         self.startup_pin = startup_pin
         self.notifier = notifier
+        self.ws_worker = ws_worker
         self.stopping = Event()
+        self.maintenance_wake = Event()
+        self.report_updates = SimpleQueue()
+        self.pending_refreshes = set()
         self.maintenance_errors = set()
 
     def stop(self):
         self.stopping.set()
         self.service.wake_event.set()
+        self.maintenance_wake.set()
 
     def run(self, *, on_drain=None):
         worker = Thread(target=self._maintain, name="trend-v3-interactive-maintenance")
         worker.start()
         try:
+            if self.ws_worker is not None:
+                self.ws_worker.start()
             while not self.stopping.is_set():
                 if read_release_pin(self.service.config.home) != self.startup_pin:
                     LOGGER.info("Interactive report release changed")
@@ -716,7 +742,10 @@ class Supervisor:
             self.stop()
             if on_drain is not None:
                 on_drain()
+            if self.ws_worker is not None:
+                self.ws_worker.stop()
             worker.join()
+            self._flush_dispatch_updates()
 
     def _dispatch(self, now):
         wake = None
@@ -724,7 +753,12 @@ class Supervisor:
             try:
                 due = self.service.next_opening_wake(date, now=self.service.clock())
                 if due is not None and due <= self.service.clock():
-                    self.service.dispatch_due_openings(date, now=self.service.clock())
+                    outcomes = self.service.dispatch_due_openings(
+                        date, now=self.service.clock(), refresh=False,
+                    )
+                    if dispatch_mutated(outcomes):
+                        self.report_updates.put(date)
+                        self.maintenance_wake.set()
                     due = self.service.next_opening_wake(date, now=self.service.clock())
             except (
                 BrokerUnavailable,
@@ -747,8 +781,28 @@ class Supervisor:
             LOGGER.warning("%s暂不可用 (%s)", operation, date)
             self.maintenance_errors.add(key)
 
+    def _sync_card(self, date, now):
+        if self.notifier is None:
+            return
+        try:
+            inspection = self.service.inspect_report(date, now=now)
+            self.notifier.sync_latest_card(inspection, now=now)
+        except (
+            BrokerUnavailable,
+            NotificationError,
+            OSError,
+            ValueError,
+            sqlite3.Error,
+        ):
+            self._log_once("飞书审批回执更新", date)
+        else:
+            self.maintenance_errors.discard(("飞书审批回执更新", date))
+
     def _maintain(self):
         while not self.stopping.is_set():
+            self.maintenance_wake.clear()
+            self._flush_dispatch_updates()
+            changed_days = set()
             now = self.service.clock()
             active_days = report_days(self.service, now)
             today = now.astimezone(TAIPEI).date()
@@ -757,7 +811,7 @@ class Supervisor:
                 if self.stopping.is_set():
                     return
                 try:
-                    self.service.reconcile_active_orders(date, now=now)
+                    changed = self.service.reconcile_active_orders(date, now=now)
                 except (
                     BrokerUnavailable,
                     OSError,
@@ -769,11 +823,22 @@ class Supervisor:
                     self._log_once("订单对账", date)
                 else:
                     self.maintenance_errors.discard(("订单对账", date))
+                    if changed:
+                        changed_days.add(date)
+            for date in sorted(changed_days):
+                if self.stopping.is_set():
+                    return
+                self._sync_card(date, self.service.clock())
             if self.notifier is not None:
-                for date in active_days:
+                for date in dict.fromkeys([*active_days, previous]):
                     if self.stopping.is_set():
                         return
                     try:
+                        if (
+                            date == previous
+                            and not self.notifier.store.sent_parts(date)
+                        ):
+                            continue
                         now = self.service.clock()
                         inspection = self.service.inspect_report(date, now=now)
                         self.notifier.notify_if_needed(inspection, now=now)
@@ -794,19 +859,42 @@ class Supervisor:
                 boundary = datetime.combine(
                     at.date() + timedelta(days=1), time(0), TAIPEI
                 )
-            self.stopping.wait(min(10, (boundary - at).total_seconds()))
+            self.maintenance_wake.wait(min(10, (boundary - at).total_seconds()))
+
+    def _flush_dispatch_updates(self):
+        while True:
+            try:
+                self.pending_refreshes.add(self.report_updates.get_nowait())
+            except Empty:
+                break
+        for date in sorted(self.pending_refreshes):
+            now = self.service.clock()
+            try:
+                self.service.refresh_report(date, now=now)
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                self._log_once("报单后日报更新", date)
+            else:
+                self.pending_refreshes.discard(date)
+                self.maintenance_errors.discard(("报单后日报更新", date))
+            self._sync_card(date, now)
 
 
 def serve(service, *, startup_pin):
-    with build_server(service) as server:
-        config = service.config
-        notifier = (
-            FeishuReportNotifier(config, service.signer)
-            if config.external_base_url is not None
-            and config.feishu_alert_config_path.exists()
-            else None
+    config = service.config
+    notifier = (
+        FeishuReportNotifier(
+            config, service.signer, inspect_report=service.inspect_report,
+            clock=service.clock,
         )
-        supervisor = Supervisor(service, startup_pin=startup_pin, notifier=notifier)
+        if config.external_base_url is not None
+        and config.feishu_alert_config_path.exists()
+        else None
+    )
+    ws_worker = FeishuWSWorker(service, notifier) if notifier is not None else None
+    with build_server(service, notifier=notifier) as server:
+        supervisor = Supervisor(
+            service, startup_pin=startup_pin, notifier=notifier, ws_worker=ws_worker
+        )
 
         def stop(_sig, _frame):
             supervisor.stop()
@@ -856,6 +944,7 @@ def main(argv=None, *, launch_pin=None):
     parser.add_argument("--config", type=Path, help="Private interactive settings JSON")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve")
+    commands.add_parser("feishu-check")
     commands.add_parser("render-launchd-plist")
     for command in ("inspect", "url"):
         selected = commands.add_parser(command)
@@ -872,6 +961,11 @@ def main(argv=None, *, launch_pin=None):
             pin = read_release_pin(home)
             if launch_pin is not None and pin != launch_pin:
                 return 0
+        if args.command == "feishu-check":
+            bootstrap_endpoint(FeishuReportNotifier(config, None))
+            print("飞书长连接入口已返回有效地址。")
+            print(f"已配置 {len(config.allowed_feishu_open_ids)} 个授权操作者。")
+            return 0
         signer = ActionSigner(load_or_create_hmac_secret(config.hmac_secret_path))
         service = ApprovalService(config, signer)
         if args.command == "inspect":
@@ -884,6 +978,7 @@ def main(argv=None, *, launch_pin=None):
             return serve(service, startup_pin=pin)
     except (
         BrokerUnavailable,
+        NotificationError,
         KeyError,
         OSError,
         SyntaxError,
