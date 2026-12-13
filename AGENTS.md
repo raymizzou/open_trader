@@ -287,11 +287,12 @@ dots/Opus feedback, Main's disposition ledger, and exact-SHA CI separately.
 
 Both Main and the independent reviewer must apply
 [review-disposition.md](docs/operations/review-disposition.md). Before dispatch,
-Main verifies the pinned SHA256 and prepares the Section 1 fixed inputs and
-Section 4 reviewer brief. Main records an evidence-based disposition for each
-finding in the Section 3 ledger. The reviewer follows Section 2 to trace the
-approved flow and report once per round, grouped by root cause and affected
-consumers. Follow the [pin, offline update, and rollback rules](docs/operations/agent-verification.md#parallel-post-publication-review-and-delivery).
+Main verifies the pinned SHA256 digests from the candidate object or staged
+index and prepares the Section 1 fixed inputs and Section 4 reviewer brief.
+Main records an evidence-based disposition for each finding in the Section 3
+ledger. The reviewer follows Section 2 to trace the approved flow and report
+once per round, grouped by root cause and affected consumers. Follow the
+[pin, offline update, and rollback rules](docs/operations/agent-verification.md#parallel-post-publication-review-and-delivery).
 
 Main owns delivery through the recorded stopping condition or accepted handoff.
 After publication and each push, before requesting or executing a merge, and
@@ -307,7 +308,9 @@ Main assigns one batch of repairs to the existing worker. Automatically fix
 confirmed P0/P1 blockers and real bugs that fit the approved scope and design
 flow. Preserve TDD, negative assertions, and directly affected consumer checks.
 Record advisory P2/P3 items without a blanket fix round when behavior is verified
-and the required proof is complete. Treat any confirmed regression introduced
+and the required proof is complete. When Main declines an out-of-scope demand,
+Main records the rationale and clarifies the approved design intent to the
+reviewer. Treat any confirmed regression introduced
 by the current diff to existing contracts or protections as a blocker. This
 includes financial, identity, `UNKNOWN` resource ownership, and no-replay
 protections, regardless of severity label, changed lines, or subsystem scope.

@@ -418,32 +418,18 @@ Main collects external dots/Opus GitHub feedback in parallel.
 
 Main and the independent reviewer must apply
 [review-disposition.md](review-disposition.md) on each initial review and
-re-review. Before dispatch, Main verifies the pinned SHA256, completes all
-Section 1 fixed inputs and the Section 4 reviewer brief, and supplies Sections
-1–3 or directs the reviewer to the hash-verified pinned copy. Identify the
-candidate and its context sources in the brief.
+re-review. Before dispatch, Main verifies both pins as described below, prepares
+the Section 1 fixed inputs and Section 4 brief, and attaches Sections 1–3 or
+directs the reviewer to the hash-verified candidate object or staged index.
+The reviewer performs the Section 1 identity and context checks and submits
+one report per round grouped by root cause under Section 2.
 
-- For published PRs, pin the repository, PR URL and state, and full base and head
-  SHAs. Use `git diff <base>...<head>`. Read context from the fixed objects
-  with `git show <head>:path` and `git show <base>:path`.
-- For explicitly unpublished local-only reviews, pin the full `HEAD` SHA and
-  SHA256 of the `git diff --cached --binary --full-index` output. Read staged
-  context with `git show :path` and baseline context with `git show HEAD:path`.
-- For personal control files, use the exact diff against the backed-up sources.
-- For re-reviews, provide the full current candidate, the prior identities, the
-  endpoint delta from `git diff <old-head> <head>` for committed candidates or
-  the saved old and current diffs for staged candidates, and the complete
-  prior disposition ledger.
-
-The reviewer discloses the starting and ending `git status --short` dirty state
-and re-verifies candidate identity at both points. Use the pinned context
-sources. Exclude unstaged and untracked working-tree files. If the candidate
-identity changes, stop and pin the new candidate. Record unavailable pinned
-context as a proof gap. Under Section 2, trace the approved operating flow,
-direct consumers, and existing protections. On re-review, check both the full
-current candidate and the endpoint delta, and reassess earlier findings. Return
-one batch per round grouped by root cause with affected consumers and the four
-evidence fields in Section 2.
+- Published PR reviews pin the PR URL, state, and full base and head SHAs. Use
+  `git diff <base>...<head>`.
+- Explicitly unpublished local-only reviews use the Section 1 staged-index
+  target.
+- Personal control-file reviews use the exact diff against the backed-up source
+  files in the Section 4 candidate and context fields.
 
 The following files are verbatim copies from Agent Harness commit
 `056ef6b38c8fe2c7beeeedae2a95f8486d57699f`:
@@ -457,23 +443,40 @@ The following files are verbatim copies from Agent Harness commit
   This is the synthetic offline acceptance companion. The disposition process
   can run independently of it.
 
-Run the integrity check from the repository root and compare both hashes with
-the pins above.
+Before dispatch, run the pair of checks that matches the review target. For a
+committed candidate, set `review_head` to the full pinned head SHA. Enable
+`pipefail` so a failed Git read makes the pipeline fail. Stop before dispatch
+if either Git read fails or either SHA256 digest differs from its pin above.
 
-```sh
-shasum -a 256 docs/operations/review-disposition.md docs/operations/review-disposition-cases.md
+```bash
+set -o pipefail
+
+# Published or committed candidate
+git show "${review_head}:docs/operations/review-disposition.md" | shasum -a 256
+git show "${review_head}:docs/operations/review-disposition-cases.md" | shasum -a 256
+
+# Explicitly unpublished local-only staged candidate
+git show :docs/operations/review-disposition.md | shasum -a 256
+git show :docs/operations/review-disposition-cases.md | shasum -a 256
 ```
 
 **Offline update.** In an isolated OpenTrader branch and PR, replace both files
 together with exact byte copies from the selected Agent Harness commit. Verify
-byte parity, both SHA256 hashes, and relative links offline. Update the source
-commit and both pins in the same PR. Keep the copies verbatim. Personal rules
-and installed Skills require their own explicit updates.
+byte parity and relative links offline. Hash the working-tree copies with
+`shasum -a 256` only during offline update maintenance before staging. Update
+the source commit and both pins in the same PR. Keep the copies verbatim.
+Personal rules and installed Skills require their own explicit updates.
 
-**Rollback.** In an isolated PR, restore the previous OpenTrader commit's
-`docs/operations/review-disposition.md`,
-`docs/operations/review-disposition-cases.md`, and call-site pins together.
-Re-run `shasum -a 256` and `git diff --check`.
+**Rollback.** Use an isolated PR for either rollback.
+
+- To roll back a later update, restore `docs/operations/review-disposition.md`,
+  `docs/operations/review-disposition-cases.md`, and the call-site pins together
+  from the previous OpenTrader commit. Verify both SHA256 digests from the
+  rollback candidate's Git objects and run `git diff --check`.
+- To roll back the initial adoption, remove both files and restore the
+  pre-adoption review handoff sections in `AGENTS.md` and
+  `docs/operations/agent-verification.md` together. Confirm both removed paths
+  are absent from the candidate tree and run `git diff --check`.
 
 Record local Astra review, external dots/Opus feedback, Main's disposition ledger,
 and exact-SHA CI separately. Record each review's target, evidence, result, and
@@ -525,8 +528,10 @@ explicit disposition.
 
 Reviewer `PASS` or "no blockers", empty comments, outdated markers, and green CI
 do not establish resolution or replace missing current-candidate verification.
-Supply any missing material proof before requesting merge approval. Record the
-nonblocking rationale for declining out-of-scope hypothetical enhancements.
+Supply any missing material proof before requesting merge approval. When Main
+declines out-of-scope hypothetical enhancements or unplanned subsystems, Main
+records the nonblocking rationale in the Section 3 ledger and clarifies the
+approved design intent to the reviewer through the existing local or PR channel.
 Reopen those findings only on new candidate evidence. Confirm with Ray in
 concise normal chat before expanding the approved design or changing any design
 expectation, contract, or existing test expectation or fixture semantics.
