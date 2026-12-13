@@ -279,10 +279,29 @@ head/base, and record checks and pending review status. Publication is a review
 handoff, not approval or readiness; claim dots has started only with observed evidence.
 
 After publication, Main automatically launches a fresh independent reviewer in
-a visible native Herdr pane in the same task tab. Use `gpt-6.2-astra`, `xhigh`
-reasoning, `service_tier="default"`, `--sandbox read-only`, and
-`--ask-for-approval never`. The reviewer reports to Main. Main collects GitHub
-feedback from dots and Opus in parallel. Record local Astra review, external
+a visible native Herdr pane in the same task tab. Route by Main's verified live
+model.
+
+- For Gemini 4 Carbon (High) (`gemini-4-carbon-high`), use Codex
+  `gpt-6.3-astra` with `model_reasoning_effort="high"`,
+  `service_tier="default"`, `--sandbox read-only`, and
+  `--ask-for-approval never`.
+- For GPT-6.3 Astra (`gpt-6.3-astra`), use
+  `agy --mode plan --model gemini-4-carbon-high` without Main permission-bypass
+  flags, including `--dangerously-skip-permissions`. Enforce external read-only
+  write protection on the reviewed files, worktree, and Git paths.
+- For other Main models, retain the existing approved reviewer policy unless
+  the user explicitly selects another model.
+
+Use the personal delegation-channel SOP for host launch mechanics. Before
+releasing review work, verify Main's actual model and the reviewer's effective
+model, effort or mode, tier where applicable, owning pane and session, explicit
+brief ACK, and read-only enforcement by live readback. Stop if any required
+check cannot be verified. Reuse the same verified reviewer for scope-local
+repairs on the same target. Follow the
+[post-publication review procedure](docs/operations/agent-verification.md#parallel-post-publication-review-and-delivery).
+The reviewer reports to Main. Collect dots/Opus feedback in parallel. Record
+observed Main and reviewer identities, local independent review, external
 dots/Opus feedback, Main's disposition ledger, and exact-SHA CI separately.
 
 Both Main and the independent reviewer must apply
@@ -325,10 +344,10 @@ and focused-check evidence in each relevant thread. Resolve inline threads only
 after publication and verification. Reply to top-level comments and review-body
 findings and track their dispositions.
 
-Main requests Ray's merge approval only after the current-head local Astra
-review and the Section 3 disposition ledger are complete. Every confirmed
-blocker, real in-scope bug, and protected regression needs a published fix with
-focused verification and refreshed review, or Ray's explicit disposition.
+Main requests Ray's merge approval only after the current-head routed local
+independent review and the Section 3 disposition ledger are complete. Every
+confirmed blocker, real in-scope bug, and protected regression needs a published
+fix with focused verification and refreshed review, or Ray's explicit disposition.
 Close material proof gaps and verify `CI / required` is `SUCCESS` on the
 current PR candidate. Record declined out-of-scope and nonblocking items in the
 merge handoff.
@@ -347,9 +366,10 @@ trigger duplicate runs. Do not synchronize or push solely to remove them.
 ## OpenTrader PR review publication
 
 Main owns PR and issue publication, task-related feedback replies and resolution
-of threads with published, verified fixes. The local Astra reviewer uses
-read-only access to files and Git and sends findings to Main. A reviewer may
-publish its result comment only with Ray's explicit permission for that PR.
+of threads with published, verified fixes. The routed local independent reviewer
+uses verified read-only access to files and Git and sends findings to Main.
+A reviewer may publish its result comment only with Ray's explicit permission
+for that PR.
 Follow the [publication procedure](docs/operations/agent-verification.md#open-trader-pr-review-publication).
 
 ## Issue acceptance after delivery
