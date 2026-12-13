@@ -4673,6 +4673,7 @@ def test_daily_cycle_updates_first_market_before_next_open(
     clock = SimpleNamespace(at=hk_open - timedelta(minutes=1))
     started, release, closed = Event(), Event(), Event()
     partial_visible, full_visible = Event(), Event()
+    signaled_at = {}
     reads = []
     placements = []
     service = make_service(tmp_path)
@@ -4694,6 +4695,7 @@ def test_daily_cycle_updates_first_market_before_next_open(
             if line["code"] == "HK.00005":
                 if slow_reader and len(reads) > 1:
                     self.blocked = True
+                    signaled_at.setdefault(started, monotonic())
                     started.set()
                     assert release.wait(5), "independent observer watchdog expired"
                 filled = quantity if clock.at >= hk_open + timedelta(minutes=1) else 7
@@ -4753,34 +4755,53 @@ def test_daily_cycle_updates_first_market_before_next_open(
         snapshots.append((clock.at, html))
         if b"<td>00005</td>" in html:
             if "7 股".encode() in html:
+                signaled_at.setdefault(partial_visible, monotonic())
                 partial_visible.set()
             if "400 股".encode() in html:
+                signaled_at.setdefault(full_visible, monotonic())
                 full_visible.set()
 
     milestone = started if slow_reader else full_visible
-    observer_deadline = None
+    observer_deadlines = {}
+
+    def window_event():
+        if hk_open < clock.at < hk_open + timedelta(minutes=1):
+            return partial_visible
+        if hk_open + timedelta(minutes=1) < clock.at < hk_open + timedelta(minutes=2):
+            return milestone
+        return None
+
+    def assert_signaled_on_time(event, deadline):
+        observed_at = signaled_at.get(event)
+        assert observed_at is not None and observed_at <= deadline, (
+            f"receipt observer milestone timed out at {clock.at}"
+        )
 
     def wait(seconds):
-        nonlocal observer_deadline
-        pending = None
-        if hk_open < clock.at < hk_open + timedelta(minutes=1):
-            pending = partial_visible
-        elif hk_open + timedelta(minutes=1) < clock.at < hk_open + timedelta(minutes=2):
-            pending = milestone
-        if pending is not None and not pending.is_set():
-            # Keep business time fixed and let wait_for_open poll the observer again.
-            now = monotonic()
-            if observer_deadline is None:
-                observer_deadline = now + 1.0
-            remaining = observer_deadline - now
-            assert remaining > 0, f"receipt observer milestone missing at {clock.at}"
-            pending.wait(min(0.005, remaining))
-            return
+        pending = window_event()
+        if pending is not None:
+            deadline = observer_deadlines.setdefault(pending, monotonic() + 1.0)
+            if not pending.is_set():
+                remaining = deadline - monotonic()
+                if remaining > 0:
+                    pending.wait(min(0.005, remaining))
+                now = monotonic()
+                if not pending.is_set():
+                    assert now < deadline, (
+                        f"receipt observer milestone missing at {clock.at}"
+                    )
+                    # Keep business time fixed and let wait_for_open poll again.
+                    return
+            assert_signaled_on_time(pending, deadline)
 
-        observer_deadline = None
         clock.at += timedelta(seconds=seconds)
+        pending = window_event()
+        if pending is not None:
+            observer_deadlines.setdefault(pending, monotonic() + 1.0)
         if hk_open + timedelta(minutes=2) < clock.at < OPEN - timedelta(seconds=30):
             assert milestone.wait(1)
+            if milestone in observer_deadlines:
+                assert_signaled_on_time(milestone, observer_deadlines[milestone])
             clock.at = OPEN - timedelta(seconds=30)
         if clock.at == OPEN:
             if not slow_reader:
