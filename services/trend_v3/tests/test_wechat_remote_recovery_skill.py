@@ -4525,7 +4525,84 @@ def _minimal_png_bytes(width: int = 1) -> bytes:
     )
 
 
-def test_no_qr_private_notice(tmp_path, monkeypatch, capsys, skill_scripts):
+@pytest.fixture
+def notice_clock(monkeypatch, skill_scripts):
+    import deliver_qr
+
+    now = None
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            assert now is not None
+            return now.astimezone(tz)
+
+    def set_time(value):
+        nonlocal now
+        now = datetime.fromisoformat(value)
+
+    monkeypatch.setattr(deliver_qr, "datetime", Clock)
+    return set_time
+
+
+@pytest.mark.parametrize(
+    "timing", ["stale", "future", "waiting_for_lock", "after_token", "marker_changed"],
+)
+def test_no_qr_notice_rejects_stale_scheduled_hour(
+    tmp_path, monkeypatch, capsys, notice_clock, timing,
+):
+    import deliver_qr
+
+    home = tmp_path.resolve()
+    daily_state = home / ".config/trend-animals/daily-state"
+    daily_state.mkdir(mode=0o700, parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    config = _write_private_json(daily_state.parent / "wechat-alert.json", {
+        "type": "feishu_app", "app_id": "fixture_app", "app_secret": "fixture_secret",
+        "receive_id_type": "open_id", "receive_id": "fixture_recipient",
+    })
+    marker = daily_state / "scheduled-slot.json"
+    reservation = daily_state / "wechat-no-qr.json"
+    active = "2026-12-02T09:00+08:00"
+    next_hour = "2026-12-02T10:00+08:00"
+    slot = {"stale": "2026-12-01T17:00+08:00", "future": next_hour}.get(timing, active)
+    notice_clock("2026-12-02T09:30+08:00")
+    _write_private_json(marker, {"slot": slot})
+    requests = []
+
+    def transport(url, _body, _headers, _timeout):
+        if url.endswith("/tenant_access_token/internal"):
+            requests.append("token")
+            if timing == "after_token":
+                notice_clock("2026-12-02T10:01+08:00")
+            if timing == "marker_changed":
+                _write_private_json(marker, {"slot": next_hour})
+            return b'{"code":0,"tenant_access_token":"fixture_token"}'
+        requests.append("message")
+        return b'{"code":0,"data":{"message_id":"fixture-message"}}'
+
+    if timing == "waiting_for_lock":
+        flock = deliver_qr.fcntl.flock
+
+        def lock_after_boundary(fd, operation):
+            flock(fd, operation)
+            notice_clock("2026-12-02T10:01+08:00")
+
+        monkeypatch.setattr(deliver_qr.fcntl, "flock", lock_after_boundary)
+    monkeypatch.setattr(deliver_qr, "_default_http_transport", transport)
+    exit_code = deliver_qr.main([
+        "feishu-notice", "--slot", slot, "--config", str(config),
+    ])
+    assert exit_code == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "invalid_input"
+    if timing in ("after_token", "marker_changed"):
+        assert requests == ["token"]
+        assert json.loads(reservation.read_text()) == {"slot": slot}
+    else:
+        assert requests == [] and not reservation.exists()
+
+
+def test_no_qr_private_notice(tmp_path, monkeypatch, capsys, notice_clock):
     import deliver_qr
 
     home = tmp_path.resolve()
@@ -4570,6 +4647,7 @@ def test_no_qr_private_notice(tmp_path, monkeypatch, capsys, skill_scripts):
     first = "2026-12-01T17:00+08:00"
     second = "2026-12-01T18:00+08:00"
     marker = daily_state / "scheduled-slot.json"
+    notice_clock("2026-12-01T17:30+08:00")
     _write_private_json(marker, {"slot": first}, mode=0o600)
     assert run(second) == (1, "invalid_input")
     assert run(first, group_config) == (1, "invalid_input")
@@ -4579,6 +4657,7 @@ def test_no_qr_private_notice(tmp_path, monkeypatch, capsys, skill_scripts):
     assert len(messages) == 1
     assert "17:00" in messages[0] and "官方微信" in messages[0]
     _write_private_json(marker, {"slot": second}, mode=0o600)
+    notice_clock("2026-12-01T18:10+08:00")
     ambiguous = True
     assert run(second) == (1, "unknown")
     assert run(second) == (1, "slot_reserved")

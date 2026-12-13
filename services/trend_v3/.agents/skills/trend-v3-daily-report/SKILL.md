@@ -136,15 +136,25 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
      刷新指令先带 `--refresh`，仅在 `refresh_baseline_qr_not_found`
      时改用常规命令。
    - 返回 `already_logged_in` 后重开小程序。本轮返回 `qr_ready` 且
-     `qr_verified: true` 时，以本次 `output_path` 为 `qr_path`，运行
+     `qr_verified: true` 时，在投递前用实际 `observed_at`、脱敏 `source`、
+     `blocker: "login_security"`、`qr_cleanup_pending: true` 登记。
+     首次用 `probe`，已暂停时用 `recover` 并附 `refresh_blocker: true`。
+     确认 `status` 读回待核后，以本次 `output_path` 为 `qr_path` 运行
      `deliver_qr.py feishu --qr "$qr_path" --config ~/.config/trend-animals/wechat-alert.json`
      确认 `sent` 后运行 `capture_wechat_qr.py wait-login --timeout 120`。
      若投递 `unknown`，只读回登录结果，不重发。登录后重开并核实小程序。
-     捕获过二维码时，无论结果如何，按恢复技能用
-     `[ -n "$qr_path" ] && test ! -e "$qr_path"` 核实清理。
+     捕获过二维码时，无论结果如何，核对清理回执，并用
+     `[ -n "$qr_path" ] && test ! -e "$qr_path"` 核实原文件已清除。
+     清理失败或未确认时保留待核。共享暂停只记录布尔标志，二维码、路径和凭据
+     不进入记录。待核期间禁止另取或另发新码。
+   - 只在核实原待清理的二维码后，在 `remote_recovery` 中提交 `mode: "qr"`、
+     `qr_cleanup_verified: true` 和 `pending_qr_cleanup_verified: true`。
+     如果仍未登录或无法核对母榜，用 `recover` 和 `refresh_blocker: true`
+     提交该清理证明及同类登录阻断，读榜维持暂停。其它二维码的清理结果不能替代原码。
    - 确认仍是常规登录且本轮取码失败时，运行
      `deliver_qr.py feishu-notice --slot "$slot" --config ~/.config/trend-animals/wechat-alert.json`。
-     `"$slot"` 与本轮小时命令一致。记录私信是否送达、失败或未知。
+     `"$slot"` 须同时匹配台北当前整点和主机调度标记。等锁后与发信前均核对时段。
+     记录私信是否送达、失败或未知。
      每轮最多一条，不附旧码、截图或凭据，不等待人工回复。
    - 遇 CAPTCHA、滑块、短信、好友验证、冻结或封禁时立即停止微信操作，
      用 `probe`、`board` 或 `members` 提交实际 `observed_at`、私有
@@ -158,8 +168,10 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
      页面更新时间和实际观察时刻。直登提交
      `remote_recovery: {"mode": "direct", "window_visible": true}`，
      扫码改用 `mode: "qr"` 并附 `qr_cleanup_verified: true`。
-     Ray 手动恢复并在原 tab 确认后仍可提交 `manual_confirmation: true`
-     和相同的现场母榜证据。恢复使用当前原报告日与可信启动 ID。
+     若仍有 QR 清理待核，直登、手工确认或只读复验令牌均须等原码清理得到核实。
+     无清理待核时，Ray 手动恢复并在原 tab 确认后仍可提交
+     `manual_confirmation: true` 和相同的现场母榜证据。
+     恢复使用当前原报告日与可信启动 ID。
      读回 `recovered` 后继续本轮观察。窗口可见性和旧截图均不能单独解除暂停。
 
    若收到主机发给原 tab 的复验指令，先只读检查「趋势动物Pro」当前画面。复验期间禁止操作微信主窗口、登录及安全验证。如有登录或安全验证提示，保持零点击，记录实际 `observed_at`、`blocker: "login_security"` 和私有 `source`，明确安全挑战另记 `hard_stop: true`。用主机给出的 `recover --reverify-token <令牌> <输入文件>` 提交后立即停止。确认画面为已登录的小程序且无验证提示后，若停在首页或其他小程序页面，可在「趋势动物Pro」内导航至「大类资产 → 金融资产」，核对母榜和页面更新时间，再通过同一复验命令提交现场证明。读回 `recovered` 后继续当轮有效整点观察和持仓核验。令牌仅供这一轮私有命令使用，已使用或过期需等可信主机的新指令。

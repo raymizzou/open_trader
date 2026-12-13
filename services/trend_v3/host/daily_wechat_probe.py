@@ -712,6 +712,7 @@ def can_dispatch_hourly_refresh(visual, probe, now):
     blocked_at = instant(visual.get("blocked_at"))
     return (
         visual.get("login_hard_stop") is not True
+        and visual.get("qr_cleanup_pending") is not True
         and probe.status in UNAVAILABLE
         and blocked_at is not None
         and blocked_at < now

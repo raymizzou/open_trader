@@ -194,7 +194,10 @@ def remote_recovery_instructions(at, *, refresh=False):
         f"{capture}"
         "捕获会先尝试「进入微信」，未进入主窗口则自动切换账号取得 QR。"
         "若为 already_logged_in，直接重开并核实小程序。"
-        "仅当本轮返回 qr_ready 且 qr_verified: true，用本次 output_path 作 qr_path，运行 "
+        "若本轮返回 qr_ready 且 qr_verified: true，先用现场时刻和脱敏 source 提交 "
+        "blocker: login_security、qr_cleanup_pending: true。首次用 probe，原已暂停用 "
+        "recover 加 refresh_blocker: true。用 status 核实标志后，才以本次 output_path "
+        "作 qr_path 运行 "
         'deliver_qr.py feishu --qr "$qr_path" --config '
         "~/.config/trend-animals/wechat-alert.json。确认 sent 后运行 "
         "capture_wechat_qr.py wait-login --timeout 120；投递 unknown 时不重发，"
@@ -204,8 +207,10 @@ def remote_recovery_instructions(at, *, refresh=False):
         "--config ~/.config/trend-animals/wechat-alert.json，记录 sent、failed 或 unknown。"
         "无码提示只发本轮一次；无需等待人工回复。"
         "登录后运行 open_trend_pro.swift，再核实 window_visible。"
-        '凡捕获过 QR，成功或失败后均须用 [ -n "$qr_path" ] && '
-        'test ! -e "$qr_path" 确认清理。'
+        "凡捕获过 QR，成功或失败后均须核对投递助手的清理结果，并用 "
+        '[ -n "$qr_path" ] && test ! -e "$qr_path" 核实原临时文件已清除。'
+        "local_cleanup_ok: false 时，即使原路径已不存在，也保留待核并提示 Ray。"
+        "清理失败或未确认时保留 qr_cleanup_pending，不再取码或发送新码，不写二维码路径。"
         "遇 CAPTCHA、滑块、短信、好友验证、封禁或 security_challenge，"
         "用现场来源提交 blocker: login_security、hard_stop: true，立即停止微信操作。"
         "遇登录超时或投递失败，完成 QR 清理并用现场来源记录 blocker: login_security。"
@@ -213,6 +218,9 @@ def remote_recovery_instructions(at, *, refresh=False):
         "已暂停且恢复成功时，以 recover 提交现场「金融资产」母榜证据和 "
         'remote_recovery: {"mode": "direct", "window_visible": true}；'
         '扫码恢复用 mode: "qr" 并附 qr_cleanup_verified: true。'
+        "只有核实待清理的那一张已清除，才附 pending_qr_cleanup_verified: true。"
+        "原码已清理但尚未登录时，用 recover 和 refresh_blocker: true 记录相同的 "
+        "remote_recovery 清理证明，读榜仍暂停。"
         "取得 recovered 后继续本时段观察。需介入的安全挑战立即提示 Ray。"
         "恢复未完成时按下文冻结证据流程继续。"
     )
@@ -246,6 +254,8 @@ def hourly_prompt(
             )
         else:
             gate += "只核实当前可见的小程序，不运行微信恢复助手或操作登录。"
+    if recovery_allowed:
+        gate += "status 显示 qr_cleanup_pending: true 时，先核实原码清理，禁止再取码。"
     recovery = remote_recovery_instructions(at, refresh=refresh) if recovery_allowed else ""
     fallback = (
         "恢复未完成时检查已有冻结视觉证据池，用现有原件执行 held-exit-targets，"
@@ -326,10 +336,16 @@ def available_evidence_prompt(home, day, launch, at, probe_status, *, opening=Fa
     )
 
 
-def reverify_prompt(home, day, launch, at, token, *, opening=False):
+def reverify_prompt(home, day, launch, at, token, *, opening=False, cleanup_pending=False):
     command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
     verification = f"{command} recover --reverify-token {token}"
     origin = scheduled_origin(day, launch) if opening else ""
+    cleanup = (
+        "共享暂停记录 qr_cleanup_pending: true。先核实原待清理的二维码已清除，"
+        "不能确认则保持暂停。不得取新码或用其他二维码的清理证明。"
+        "母榜证据的 remote_recovery 还须附 pending_qr_cleanup_verified: true。"
+        if cleanup_pending else ""
+    )
     return origin + (
         "主机已检测到官方「趋势动物Pro」窗口，小时视觉暂停仍有效。"
         "先只读检查「趋势动物Pro」当前画面。复验期间禁止操作微信主窗口、登录及安全验证。"
@@ -341,7 +357,7 @@ def reverify_prompt(home, day, launch, at, token, *, opening=False):
         "可在小程序内导航至「大类资产 → 金融资产」。"
         "若本次恢复曾捕获登录码，先核实对应临时文件已清理，扫码证据附 "
         "remote_recovery.mode: qr 和 qr_cleanup_verified: true。"
-        "核对金融资产母榜及页面更新时间后提交证据。\n"
+        f"{cleanup}核对金融资产母榜及页面更新时间后提交证据。\n"
         f"{verification} <evidence.json>\n"
         "只在返回 recovered 后继续本小时观察和 held-exit-targets。"
         "以下小时指令仅在 recovered 后执行。\n"
@@ -1944,7 +1960,10 @@ def dispatch_reverify(home, root, launch, day, at, visual, probe, path, state):
         return "visual checks paused"
     try:
         result = notify_original(
-            home, root, launch, reverify_prompt(home, day, launch["launch"], at, token),
+            home, root, launch, reverify_prompt(
+                home, day, launch["launch"], at, token,
+                cleanup_pending=visual.get("qr_cleanup_pending") is True,
+            ),
         )
     except Exception:
         result = "notice was not sent"
@@ -2043,7 +2062,10 @@ def dispatch_starting_reverify(home, root, day, at, visual, probe, path, state):
         except (OSError, ValueError, RecursionError):
             return hourly_prompt(home, day, launch, at, opening=opening, recovery_allowed=False)
         grant_issued = True
-        return reverify_prompt(home, day, launch, at, token, opening=opening)
+        return reverify_prompt(
+            home, day, launch, at, token, opening=opening,
+            cleanup_pending=visual.get("qr_cleanup_pending") is True,
+        )
 
     try:
         return dispatch_hourly(home, root, day, at, prompt)

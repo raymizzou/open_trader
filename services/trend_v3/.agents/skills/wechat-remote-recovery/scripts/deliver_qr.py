@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 
 DEFAULT_ALERT_CONFIG = Path(".config/trend-animals/wechat-alert.json")
 DAILY_STATE = Path(".config/trend-animals/daily-state")
+TAIPEI = ZoneInfo("Asia/Taipei")
 DEFAULT_RECOVERY_CONFIG = Path(".config/trend-animals/wechat-recovery.json")
 DEFAULT_CLOUD_METADATA_BIN = Path(".config/trend-animals/cloud-metadata")
 DEFAULT_FEISHU_API_BASE = "https://open.feishu.cn/open-apis"
@@ -459,6 +460,13 @@ def _message_post_status(error):
     return "unknown"
 
 
+def _require_current_notice_slot(state, slot):
+    scheduled_slot = _read_private_json(state / "scheduled-slot.json").get("slot")
+    current_hour = datetime.now(TAIPEI).replace(minute=0, second=0, microsecond=0)
+    if scheduled_slot != slot or current_hour.isoformat(timespec="minutes") != slot:
+        raise ValueError("notice slot is not the current Taipei scheduled hour")
+
+
 def _reserve_no_qr_notice(state, slot):
     dir_fd = _open_canonical_dir(state)
     try:
@@ -490,8 +498,7 @@ def _reserve_no_qr_notice(state, slot):
                     raise ValueError("invalid notice reservation")
                 if previous >= slot:
                     return False
-            if _read_private_json(state / "scheduled-slot.json").get("slot") != slot:
-                raise ValueError("notice slot is not the current scheduled slot")
+            _require_current_notice_slot(state, slot)
             fd, temp = tempfile.mkstemp(prefix=marker.name + ".", dir=state)
             try:
                 with os.fdopen(fd, "w") as stream:
@@ -511,13 +518,15 @@ def deliver_feishu_notice(slot, config_path=None):
     local = datetime.fromisoformat(slot)
     if (
         local.utcoffset() is None or local.minute
-        or local.astimezone(ZoneInfo("Asia/Taipei")).isoformat(timespec="minutes") != slot
+        or local.astimezone(TAIPEI).isoformat(timespec="minutes") != slot
     ):
         raise ValueError("notice requires a Taipei whole-hour slot")
     home = Path.home()
     cfg = load_feishu_config(config_path or home / DEFAULT_ALERT_CONFIG)
-    if not _reserve_no_qr_notice(home / DAILY_STATE, slot):
+    state = home / DAILY_STATE
+    if not _reserve_no_qr_notice(state, slot):
         return DeliveryResult("slot_reserved", "feishu")
+    _require_current_notice_slot(state, slot)
     try:
         reply = _fetch_feishu_token_response(
             _default_http_transport, cfg, DEFAULT_HTTP_TIMEOUT,
@@ -532,6 +541,7 @@ def deliver_feishu_notice(slot, config_path=None):
         "请在 Mac 上打开官方微信，完成登录后打开「趋势动物Pro」。"
         "主机会在后续整点核实。"
     )
+    _require_current_notice_slot(state, slot)
     try:
         reply = _send_feishu_message(
             _default_http_transport, cfg, token, "text", {"text": text}, DEFAULT_HTTP_TIMEOUT,

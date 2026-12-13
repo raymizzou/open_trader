@@ -2631,6 +2631,16 @@ def verified_remote_recovery(payload):
     )
 
 
+def verified_pending_qr_cleanup(payload):
+    remote = payload.get("remote_recovery")
+    return (
+        isinstance(remote, dict)
+        and remote.get("mode") == "qr"
+        and remote.get("qr_cleanup_verified") is True
+        and remote.get("pending_qr_cleanup_verified") is True
+    )
+
+
 def login_blocker(payload):
     return payload.get("blocker") == "login_security" and board_text(
         payload.get("source")
@@ -2650,10 +2660,13 @@ def record_login_blocker(state, payload, slot, observed):
             or blocked_at is None
             or observed <= blocked_at
         ):
-            return
+            return False
     state.update(login_blocked=True, blocked_at=observed.isoformat(), slot=slot)
     set_login_hard_stop(state, payload)
+    if payload.get("qr_cleanup_pending") is True:
+        state["qr_cleanup_pending"] = True
     state.pop("active", None)
+    return True
 
 
 def apply_observation(
@@ -2672,10 +2685,15 @@ def apply_observation(
             host_reverify_verified or payload.get("refresh_blocker") is True
         ):
             if latest is None or observed_hour >= latest:
-                record_login_blocker(
+                recorded = record_login_blocker(
                     state, payload, observed_hour.isoformat(timespec="minutes"),
                     observed,
                 )
+                if (
+                    recorded and payload.get("qr_cleanup_pending") is not True
+                    and verified_pending_qr_cleanup(payload)
+                ):
+                    state.pop("qr_cleanup_pending", None)
                 if (
                     host_reverify_verified
                     and payload.get("refresh_blocker") is not True
@@ -2684,6 +2702,10 @@ def apply_observation(
             return empty | {"status": "login_security"}
         updated = page_time(payload)
         blocked_at = instant(state.get("blocked_at"))
+        if state.get("qr_cleanup_pending") is True and not (
+            verified_pending_qr_cleanup(payload) and verified_remote_recovery(payload)
+        ):
+            return empty | {"status": "recovery_unverified"}
         if not (
             blocked_at is not None and blocked_at < observed
             and (latest is None or observed_hour >= latest)
@@ -2702,6 +2724,7 @@ def apply_observation(
         state.pop("active", None)
         state.pop("blocked_at", None)
         state.pop("login_hard_stop", None)
+        state.pop("qr_cleanup_pending", None)
         record_verified_visual(state, observed)
         return empty | {"status": "recovered"}
     if latest and slot < latest:
@@ -4257,6 +4280,8 @@ def main():
             status = {"status": "login_security" if blocked else "ready"}
             if blocked and state.get("login_hard_stop") is True:
                 status["hard_stop"] = True
+            if blocked and state.get("qr_cleanup_pending") is True:
+                status["qr_cleanup_pending"] = True
             print(json.dumps(status))
             return 0
         if args.input is None:

@@ -127,6 +127,104 @@ def test_hourly_recovery_handoff(host, monkeypatch):
     assert "capture_wechat_qr.py" not in last_prompt
 
 
+@pytest.mark.parametrize(("already_paused", "handoff"), [
+    pytest.param(False, "visible", id="first"),
+    pytest.param(True, "visible", id="retry"),
+    pytest.param(True, "cleaned", id="cleaned-retry"),
+    pytest.param(True, "unavailable", id="unavailable-retry"),
+])
+def test_qr_cleanup_pending_survives_hourly_handoff(
+    host, monkeypatch, redeem, already_paused, handoff,
+):
+    from daily_wechat_probe import ProbeResult
+
+    host.tick("2026-12-01T16:00:00")
+    if already_paused:
+        assert host.skill("probe", {
+            "observed_at": "2026-12-02T14:03:00+08:00",
+            "blocker": "login_security", "source": "fixture/routine-login",
+        }, slot="2026-12-02T14:00+08:00")["status"] == "login_security"
+    probe = ProbeResult("mini_program_closed", login_window_visible=True)
+    monkeypatch.setattr(host.launcher, "probe_wechat_window", lambda: probe)
+    assert host.tick("2026-12-02T15:00:00") == "scheduled notice submitted"
+    old_terminal, _ = host.actions.events[-1]
+    blocker = {
+        "observed_at": "2026-12-02T15:05:00+08:00",
+        "blocker": "login_security", "source": "fixture/unverified-qr-cleanup",
+        "qr_cleanup_pending": True,
+    }
+    if already_paused:
+        result = host.skill("recover", blocker | {"refresh_blocker": True})
+    else:
+        result = host.skill("probe", blocker)
+    assert result["status"] == "login_security"
+    assert host.skill("status", {}) == {
+        "status": "login_security", "qr_cleanup_pending": True,
+    }
+    if handoff == "cleaned":
+        assert host.skill("recover", {
+            "observed_at": "2026-12-02T15:07:00+08:00",
+            "blocker": "login_security", "source": "fixture/confirmed-original-cleanup",
+            "refresh_blocker": True,
+            "remote_recovery": {
+                "mode": "qr", "qr_cleanup_verified": True,
+                "pending_qr_cleanup_verified": True,
+            },
+        })["status"] == "login_security"
+        assert host.skill("status", {}) == {"status": "login_security"}
+    if handoff == "unavailable":
+        assert host.tick("2026-12-02T16:00:00").startswith("tab created")
+        new_terminal, notice = host.actions.events[-1]
+        assert new_terminal != old_terminal and "capture_wechat_qr.py" not in notice
+        assert host.tick("2026-12-02T17:00:00") == "visual checks paused"
+        assert len(host.actions.events) == 3
+        return
+
+    probe = ProbeResult("window_visible", window_key="11:42")
+    assert host.tick("2026-12-02T16:00:00").startswith("tab created")
+    new_terminal, notice = host.actions.events[-1]
+    assert new_terminal != old_terminal
+    token = grant_state(host)["reverify"]["token"]
+    assert token and f"recover --reverify-token {token}" in notice
+
+    evidence = board(
+        "2026-12-02T16:05:00", "2026-12-02T16:00+08:00", [group("美元")],
+    )
+    qr = {"mode": "qr", "window_visible": True}
+    now = "2026-12-02T16:06+08:00"
+    if handoff == "cleaned":
+        assert redeem(host, token, evidence, now=now)["status"] == "recovered"
+        return
+    for invalid in (
+        {},
+        {"remote_recovery": qr | {"qr_cleanup_verified": False}},
+        {"remote_recovery": {"mode": "direct", "window_visible": True}},
+        {"manual_confirmation": True},
+        {"remote_recovery": qr | {"qr_cleanup_verified": True}},
+    ):
+        assert redeem(host, token, evidence | invalid, now=now)[
+            "status"
+        ] == "recovery_unverified"
+    assert host.skill("recover", evidence | {"manual_confirmation": True})[
+        "status"
+    ] == "recovery_unverified"
+    assert "qr_cleanup_pending" in notice and "capture_wechat_qr.py" not in notice
+    assert host.skill("status", {}) == {
+        "status": "login_security", "qr_cleanup_pending": True,
+    }
+    state_path = host.root / "reports/_evidence/.hourly-visual.json"
+    state = json.loads(state_path.read_text())
+    assert {k: v for k, v in state.items() if k.startswith("qr_")} == {
+        "qr_cleanup_pending": True,
+    }
+    proof = {"remote_recovery": qr | {
+        "qr_cleanup_verified": True, "pending_qr_cleanup_verified": True,
+    }}
+    assert redeem(host, token, evidence | proof, now=now)["status"] == "recovered"
+    assert host.skill("status", {}) == {"status": "ready"}
+    assert "qr_cleanup_pending" not in json.loads(state_path.read_text())
+
+
 @pytest.mark.parametrize(("at", "slot"), [
     ("08:27", "08:27"), ("08:27", "07:00"), ("10:45", "08:00"),
     ("16:15", "08:00"),

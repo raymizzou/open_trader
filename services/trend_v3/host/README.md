@@ -225,10 +225,15 @@ wakes use the original tab for that report day. At 16:00 the next original
 reads the shared pause and takes over. If WeChat is already logged in,
 including a late scan, reopen and verify the visible board first. A QR round
 uses only the locally verified fresh image and the configured private Feishu
-recipient. If routine login still needs a code and capture fails, the tab can
-send one redacted `feishu-notice` for that slot. The private reservation stores
-only the slot, and an unconfirmed send is not replayed. Recovery verifies QR
-cleanup and reads the current board before resuming. Frozen-evidence publication
+recipient. The tab records a pending-cleanup Boolean in the shared pause
+before delivery. The next original tab can see it in `status` and the reverify
+prompt. It must verify cleanup of the original pending QR before resuming
+and cannot obtain another QR while cleanup is pending.
+If routine login still needs a code and capture fails, the tab can send one
+redacted `feishu-notice`. Its slot must match the host marker and current Taipei
+hour after the lock and before transmission. The private reservation stores
+only the slot, and an unconfirmed send is not replayed. Recovery reads the
+current board before resuming. Frozen-evidence publication
 uses zero Trend Animals API calls. A recorded `hard_stop: true` suspends
 automatic login until verified recovery.
 
