@@ -4665,7 +4665,7 @@ def test_published_order_refresh_preserves_report_binding(
 def test_daily_cycle_updates_first_market_before_next_open(
     tmp_path, monkeypatch, slow_reader
 ):
-    from time import sleep
+    from time import monotonic
 
     from trend_v3.paper_report import display_bytes
 
@@ -4757,14 +4757,29 @@ def test_daily_cycle_updates_first_market_before_next_open(
             if "400 股".encode() in html:
                 full_visible.set()
 
+    milestone = started if slow_reader else full_visible
+    observer_deadline = None
+
     def wait(seconds):
-        clock.at += timedelta(seconds=seconds)
-        # Give the independent I/O observer CPU without advancing business time.
-        sleep(0.001)
+        nonlocal observer_deadline
+        pending = None
         if hk_open < clock.at < hk_open + timedelta(minutes=1):
-            assert partial_visible.wait(1)
+            pending = partial_visible
+        elif hk_open + timedelta(minutes=1) < clock.at < hk_open + timedelta(minutes=2):
+            pending = milestone
+        if pending is not None and not pending.is_set():
+            # Keep business time fixed and let wait_for_open poll the observer again.
+            now = monotonic()
+            if observer_deadline is None:
+                observer_deadline = now + 1.0
+            remaining = observer_deadline - now
+            assert remaining > 0, f"receipt observer milestone missing at {clock.at}"
+            pending.wait(min(0.005, remaining))
+            return
+
+        observer_deadline = None
+        clock.at += timedelta(seconds=seconds)
         if hk_open + timedelta(minutes=2) < clock.at < OPEN - timedelta(seconds=30):
-            milestone = started if slow_reader else full_visible
             assert milestone.wait(1)
             clock.at = OPEN - timedelta(seconds=30)
         if clock.at == OPEN:
