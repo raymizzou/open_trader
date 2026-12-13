@@ -232,8 +232,15 @@ Follow the [repository PR workflow](../../AGENTS.md#review-and-merge).
 
 ## Deployment on Mini
 
-Skills and Python scripts run Trend V3 without a persistent backend HTTP service.
-Trend V3 uses a rolling snapshot on Mini. It is exempt from existing-stack
+Trend V3 uses a rolling snapshot on Mini. Scheduled Skills and host scripts
+produce and deliver the daily report. The private interactive daemon serves the
+host-verified local report and receives Feishu decisions over outbound TLS.
+It follows the active release pin and exits on a pin change so launchd can
+restart it on the selected snapshot. Follow the [paper-entry
+skill](.agents/skills/trend-v3-paper-entry/SKILL.md#私网互动日报) for the private
+ingress, operator permissions and separately approved daemon configuration.
+
+Trend V3 is exempt from existing-stack
 Deployment Preflight, Host Readiness, Production Smoke, `scripts/deploy_release.py`,
 and the existing-stack release checklist.
 
@@ -310,6 +317,6 @@ in later reports. Exit verification and cumulative Kelly calculations can need
 an older snapshot only when you can verify that none of these references exist.
 Keep it if any reference is unknown.
 
-Legacy OpenTrader services (`gateway`, `legacy`, `account`, and `prediction`)
-follow [Deployment Preflight](../../docs/operations/deployment-preflight.md) and
-the [existing-stack release checklist](../../ops/release-deployment.md).
+The [legacy release index](../../ops/release-deployment.md) points to the
+archived deployment workflow for Gateway, Legacy Dashboard, Account and
+Prediction.

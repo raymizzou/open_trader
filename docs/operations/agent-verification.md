@@ -2,9 +2,9 @@
 
 This runbook defines the project workflow with `AGENTS.md`; compatible global
 guidance also applies, subject to higher-priority instructions.
-Read it before selecting or running development gates, Deployment Preflight,
-merge, or deployment. Documentation and configuration-only work does not run
-`make test`; other exemptions below remain scope-specific.
+Read it before selecting development verification, acceptance, merge or
+deployment steps. Documentation and configuration-only work uses the
+scope-specific exemptions below.
 
 ## Implementation and TDD
 
@@ -197,7 +197,8 @@ confirmed ten-minute inactivity rather than continuing blind retriggers.
 ## Development verification
 
 Run only directly affected or newly added test nodeids locally, in an existing
-Python environment with the current worktree's source explicitly selected:
+Python environment with the current worktree's source explicitly selected.
+From `services/trend_v3`:
 
 ```sh
 PYTHONPATH=src python -m pytest tests/path.py::test_name
@@ -207,18 +208,15 @@ Use that environment's Python executable (for example `.venv/bin/python`) when
 needed; do not accidentally test an installed copy from another checkout.
 Test-only changes run the changed tests. Shared test helpers also require their
 directly affected consumer tests. Shared production modules require the union
-of relevant consumer tests across services, not entire services. Standalone
-trend-curve changes follow the same focused-nodeid rule. Record the selected
+of relevant consumer tests, not entire suites. Record the selected
 nodeids and why they cover the change, exact SHA, command, environment and results.
 Pure documentation/configuration changes need no local backend run unless they
 affect a testable contract; CI planner/workflow contracts need focused regression
 checks. Missing dependencies or unavailable environments are blockers to report,
 not passing evidence. Keep TDD, relevant stability checks and independent review.
 
-Docker is not a prerequisite to task-branch publication. Optional focused Docker
-diagnosis can use `make test TEST='tests/path.py::test_name'`. Trend V3 has
-its own package, lint and unit test commands. See the
-[service instructions](../../services/trend_v3/AGENTS.md).
+See the [service instructions](../../services/trend_v3/AGENTS.md) for the
+Trend V3 package, lint and test commands.
 
 GitHub CI runs Trend V3 lint and unit tests on PRs targeting `main`, every
 GitHub `main` push and separately authorized main-only manual dispatch with
@@ -229,66 +227,10 @@ do not trigger this workflow. No concurrency group cancels earlier runs.
 Verify successful PR `CI / required` before merge. Disabling PR coverage
 requires Ray's explicit approval. See [CI identity and scope](ci.md).
 
-The full-backend jobs are no longer automatic. The Docker runner and collection
-rules below describe retained full-backend evidence and local diagnostics.
-Release advisory runs by manual dispatch only. Existing-stack Deployment
-Preflight still needs all seven full-backend artifact scopes for the selected
-exact main SHA. The successful Trend V3 result only establishes service lint
-and unit tests. No current CI job runs Deployment Preflight, Host Readiness
-or Production Smoke.
-
-### Existing Docker test mechanics
-
-The retained full-backend runner reuses `make test SERVICE=<service>` and the
-worktree-specific `Dockerfile.dev` image. Valid service names are `gateway`,
-`legacy`, `account`, and `prediction`. Unscoped `make test` fails before building. Gateway contains `frontend_gateway`
-tests; Legacy contains Dashboard and remaining shared backend test files,
-including standalone trend-curve tests. Keep selection prefixes current when
-adding service-specific test families. The former workflow skipped the
-standalone trend-curve job because legacy includes its tests.
-
-The Makefile and full-backend runner use `TEST_N_LEG=0`. The 29 reviewed files in
-`scripts/ci_nleg_retired.json` are omitted from execution because N-leg is
-permanently retired. The full-backend runner separately excludes the 273 exact
-reviewed release-advisory identities. Direct local pytest uses its regular
-selection. The three mixed/shared files and the LP, service/runtime and pause
-guards remain active. Unknown/new files default to active coverage.
-The shared validation fixture file stays importable. `TEST_N_LEG=1` and explicit
-`TEST=...` remain manual diagnostic entries; no scheduled full N-leg regression
-is required. Selection never changes production `N_LEG_PAUSED`.
-See [the retirement classification and evidence](ci-nleg-retirement.md).
-Service routing now lives in `scripts/ci_evidence.py`, shared by Make, the
-collection proof and deployment evidence; update its prefixes for new service
-families. Invalid manifests and empty partitions fail before the test build.
-The Makefile's Prediction service default remains six pytest-xdist workers with
-`--dist=loadgroup`, distributing individual tests across workers; solver benchmark
-tests share one worker to reuse their full-handoff fixture cache. Full-backend
-CI used three Prediction machines with two workers each. `TEST_WORKERS=4` can
-reduce busy-host load and `TEST_WORKERS=1` supports serial diagnosis.
-Non-Prediction services and explicit `TEST=...` selections default to serial
-and also accept `TEST_WORKERS`.
-The retained runner executes portable scenarios serially. Known Prediction
-shared-port and cached fixture groups retain their xdist grouping. The
-full-backend evidence accounts for the complete collection through executed
-required nodeids, explicitly optional nodeids and retired nodeids, with no
-gaps or overlap. The runner records optional classification as
-`not-executed-advisory`. Each job retains selected nodeids, phase durations,
-outcomes, JUnit and wall time, including failed runs.
-The development image includes Node and `procps`, but excludes npm, Python/JS
-Playwright and Chromium/browser assets. Test containers have no host mounts,
-network, published ports, Docker socket, home directory or credentials.
-Python bytecode is cached under `/tmp/open-trader-bytecache` inside the container.
-The approved pytest-xdist dependency is pinned in development extras and consumed
-from `uv.lock`; see [dependency reproducibility](dependency-reproducibility.md).
-The 2026-09-29 approved cloud credential exception permits only the optional
-`cloud-ssm` extra (pinned Tencent SSM SDK and common SDK); Docker development
-installs it for offline SDK transport tests. Do not add other dependencies or
-weaken existing skips/xfails. Playwright remains a host-only Production Smoke
-prerequisite; ordinary backend CI and Deployment Preflight have zero browser cost. Deployment
-Preflight reuses trusted main push/manual evidence for the selected final GitHub `main`
-SHA when preparing an explicitly authorized deployment. Preflight selects the
-newest exact-SHA run across push and main-only `workflow_dispatch`; a newer
-unsuccessful run blocks older green evidence, and artifacts retain the real event. It does not rerun tests.
+The legacy full-backend tools and workflows are archived. Any approved
+restoration follows [the archived contracts](ci.md#restore-the-full-backend-jobs).
+Trend V3 CI establishes service lint and unit-test results for its candidate.
+Deployment checks and approval are separate.
 
 ## Test design and stability
 
@@ -371,7 +313,7 @@ approval deadline. Do not apply that shortcut to the shared default clock.
    the mutation. For example, accepting expired data or declaring readiness
    before every recovery worker finishes must still fail the test.
 3. Repeat the affected tests with reproducible settings in serial and relevant
-   supported concurrency (including two workers for Prediction CI). Exercise
+   supported concurrency. Exercise
    controlled scheduling delays/alternate interleavings, then run the required
    affected-scope checks. Record repetition counts, settings, and every outcome;
    a later pass does not erase a failed attempt, and repetition alone does not
@@ -385,90 +327,22 @@ approval deadline. Do not apply that shortcut to the shared default clock.
 
 ## Verification and deployment boundaries
 
-Development verification, trusted CI, Deployment Preflight, Host Readiness, and
-Production Smoke have distinct evidence. Each result applies only to its exact SHA.
-See [the source-release preflight runbook](deployment-preflight.md) for the supported
-forward-deployment wrapper, trust checks, environment limits and rollback path.
+Development verification, trusted CI, deployment verification and issue
+acceptance provide different evidence. Each result applies to the exact SHA
+and scope it verified.
 
-- `make deployment-preflight EXPECTED_SHA=<40hex> PYTHON_BIN=<release-python>`
-  checks trusted exact-SHA CI and source/lock/runtime identity. Success exits zero;
-  missing or mismatched evidence exits nonzero. It runs no backend pytest or Docker
-  build. Existing-stack releases need all full-backend CI evidence. This
-  preflight cannot pass with Trend V3-only CI.
-- `make host-readiness` is read-only and must end with `READY` or `BLOCKED`.
-  On a fresh host with no Open Trader launchd agent or selected-service
-  listener, use `FIRST_DEPLOY=1`. This checks that no managed agent or selected
-  listener exists, skips only the old Account status probe, and retains the
-  installer, wallet, browser, storage, and Futu checks. The default mode still
-  requires running selected Gateway/Legacy/Account listeners and Account status.
-  Selected Prediction instead requires the supported manager's read-only
-  `--preflight` to exit zero with the exact preflight schema and `READY` or
-  `RECOVERABLE`. It passes the selected checkout, runtime, Python and private
-  config. A verified failed managed startup can pass without an old 8769
-  listener; missing listeners alone or unknown/malformed/blocked manager proof
-  cannot pass. First-deploy absence checks and post-install Smoke remain unchanged.
-  It performs read-only macOS checks of system Chrome for the five marked
-  Python browser regressions and checks the installed repository Playwright
-  runner with cached Chromium. A missing host runner or browser is `BLOCKED`.
-  A slow or unavailable business-state response from the old running
-  Prediction instance does not block replacing that instance. Ownership and
-  handoff remain required before deployment; Production Smoke verifies the new
-  instance after deployment.
-- The exact Smoke command is:
-
-  ```sh
-  make production-smoke EXPECTED_SHA=<40hex> EXPECTED_ROOT=<absolute immutable checkout> EXPECTED_RUNTIME_ROOT=/absolute/path/to/shared-runtime
-  ```
-
-  Supported Prediction entrypoints permanently pause non-LP business.
-  Smoke accepts historical `N_LEG_PAUSED=0` and `1` inputs; unset/default, zero
-  and one all require `N_LEG_PAUSED` health plus a valid LP dashboard. It never
-  requests `/api/prediction-arbitrage/state`. Invalid input, running/missing
-  health and missing LP evidence still block the gate. Stored zero cannot
-  reactivate N-leg and does not relax credential or startup admission checks.
-
-  It must end with `HEALTHY` or `ROLLBACK`. `make production-smoke` first runs
-  the five marked Python browser regressions, then uses the direct cached JS
-  runner against `tests/e2e/production-smoke.spec.ts` from the validated
-  release root; both runs use that validated release root. The prediction
-  error log comes from the shared runtime root. The browser blocks
-  non-read-only requests before navigation. Smoke checks the selected
-  Prediction permanent-pause contract before the browser run. It never downloads
-  a browser or starts the fixture server.
-- `make candidate-acceptance` and `make acceptance` are compatibility aliases
-  for Deployment Preflight. They read GitHub and the selected local environment;
-  they never install services, build images, rerun tests or submit orders.
-
-Both readiness and Smoke accept a nonempty whitespace-separated
-`RELEASE_SERVICES` list containing only `gateway`, `legacy`, `account`, and
-`prediction`; the default remains `gateway legacy account prediction` for full
-stack compatibility. For example:
-
-```sh
-make host-readiness RELEASE_SERVICES=gateway
-make production-smoke RELEASE_SERVICES='gateway prediction' \
-  EXPECTED_SHA=<40hex> EXPECTED_ROOT=<absolute immutable checkout> \
-  EXPECTED_RUNTIME_ROOT=/absolute/path/to/shared-runtime \
-  REPOSITORY_ROOT=/absolute/path/to/shared-runtime \
-  PYTHON_BIN=/absolute/path/to/shared-runtime/.venv/bin/python \
-  PLAYWRIGHT_NODE_PATH=/absolute/path/to/shared-runtime/node_modules
-```
-
-Smoke applies `EXPECTED_SHA` and `EXPECTED_ROOT` to selected services only;
-unselected services may remain on older clean immutable releases. Every
-selected service still needs its health, code root, process, listener, and log
-identity checks. Account is one release unit, so its API and worker health
-identities must match. Selected Prediction always validates paused health and the
-LP dashboard, including under historical `N_LEG_PAUSED=0`. The browser integration
-check remains common to every scope. Gateway-only
-readiness uses `--mode gateway`; gateway plus legacy uses the existing stack
-dry-run, and legacy selection retains the Trend and Futu checks.
-
-Pure documentation, configuration, test-only, and unrelated changes remain
-exempt from Deployment Preflight and deployment gates; test-only changes still
-receive any development validation relevant to their own scope. Apply
-[issue acceptance](#postdelivery-issue-acceptance) to their deliverables and record
-deployment N/A with a reason; this does not add backend or runtime checks.
+- Trend V3 follows the [Mini release
+  rules](../../services/trend_v3/AGENTS.md#deployment-on-mini), with explicit switch
+  approval, CI evidence for the exact final main SHA and read-only host checks.
+- The [archived legacy stack](../../ops/release-deployment.md) still requires
+  trusted full-backend evidence for an authorized forward release, with
+  [Deployment Preflight](deployment-preflight.md), fresh read-only Host Readiness
+  and Production Smoke. The pinned runbooks retain the command, artifact,
+  environment, readiness, Smoke and rollback contracts.
+- Pure documentation, configuration, test-only and unrelated changes are exempt
+  from deployment gates. Run development verification relevant to the change.
+  Complete applicable [issue acceptance](#postdelivery-issue-acceptance) and
+  record deployment N/A with a reason for a nondeployable deliverable.
 
 ## Authorized PR delivery loop
 
@@ -823,17 +697,6 @@ repairs require a new isolated branch and PR with separate merge authorization.
 Independent review, feedback collection and reproducible blocker repair continue
 until completed or durably handed off; merging does not complete them.
 
-Existing-stack Deployment Preflight requires complete trusted full-backend CI
-for the selected exact SHA in main history. The evidence must come from a main
-push or the main-only manual workflow.
-It selects the newest exact-SHA run across those events and verifies its latest
-attempt and artifacts bound to the real event. A newer unsuccessful run blocks
-older green evidence; manual fallback needs separate authorization.
-A later tip does not erase that evidence; changing the selected release SHA needs
-its own valid evidence. A failed main SHA cannot be deployed and does not change
-running production.
-It is not a PR merge gate, and merging alone never deploys or starts a preflight.
-
 Branch/tag settings in [repository-protection.md](repository-protection.md)
 have dated active read-back evidence. The 2026-10-22 approved change removed only
 the main required-status object, retaining PR, deletion/non-fast-forward and tag
@@ -841,45 +704,28 @@ protections. Future settings changes need applicable authorization and exact
 read-back. Old feature branches can still carry workflows that trigger extra
 duplicate runs; do not synchronize or push solely to remove them. Older dated plans, reports and changelog entries describing local-main-first delivery
 are historical evidence; this runbook supersedes their delivery instructions.
-Host Readiness is separate and read-only; it does not mutate launchd, data, or
-production.
 
 When old code may remain in a background process, inspect the relevant process
 and service-manager ownership/state. Stop or restart stale processes only
 within the authorized deployment scope, then verify a fresh PID and
 timestamped logs before claiming that live behavior changed.
 
-Before the first existing-stack deployment, manually move production once
-to a clean, immutable detached release checkout. `make`, acceptance, readiness,
-and Smoke never perform that migration. After explicit deployment authorization, deploy
-only the exact CI-verified SHA through `scripts/deploy_release.py` and the existing
-release runbook, then run Smoke against that detached checkout. Smoke reads selected-service health,
-process/listener, logs, the selected Prediction N_LEG/LP contract, and browser evidence; it never deploys,
-restarts, rolls back, or submits. `ROLLBACK` is evidence only.
+The [Trend V3 Mini release rules](../../services/trend_v3/AGENTS.md#deployment-on-mini)
+require explicit authorization and exact-main-SHA `CI / required` success.
+Let in-flight work settle before changing `PIN`, `SERVICE_ROOT` and all scheduled
+SOP release SHA references together. Verify dependencies and imports read-only
+with the actual scheduled and SOP interpreters. Sync host files only when the
+`host/` scripts change and reload the scheduled launchd job only when the
+schedule plist changes. For the interactive daemon, follow the [paper-entry
+skill](../../services/trend_v3/.agents/skills/trend-v3-paper-entry/SKILL.md#私网互动日报)
+and its separate launchd candidate and release-pin handling.
 
-Failed Deployment Preflight or Host `BLOCKED` blocks existing-stack
-deployment. Missing, expired, cancelled or mismatched CI evidence is not
-a reason to rerun local full pytest. Report the missing check and obtain fresh
-trusted CI evidence through the approved process. A real test failure returns through focused diagnosis, approved
-in-scope repair, task-branch/PR update, independent review, CI and separately
-authorized merge.
-Do not weaken tests, invent attestations, provision credentials or expand scope to
-turn an unknown result into success.
-
-Existing-stack deployment requires exact-SHA preflight success, fresh Host
-`READY`, and explicit user authorization. Production Smoke must report
-`HEALTHY` for that same SHA.
-Task-branch push and PR creation/updates have the standing authorization above;
-GitHub merge, release/tag creation and deployment retain separate authorization
-boundaries. Preserve the exact selected SHA, immutable
-root, `code_root`, service owner and rollback evidence throughout the handoff.
-The [Trend V3 Mini deployment workflow](../../services/trend_v3/AGENTS.md#deployment-on-mini) requires explicit authorization and exact-main-SHA `CI / required` success.
-Check that in-flight work has settled before switching `PIN`, `SERVICE_ROOT`, and all scheduled SOP release SHA references to a clean snapshot. Verify dependencies and imports read-only with the actual scheduled and SOP interpreters.
-Sync host files only when `host/` scripts change and reload launchd only when the schedule plist changes. Trend V3 is exempt from existing-stack Deployment Preflight, Host Readiness, and Production Smoke.
-Existing authorized rollback uses the recorded compatible release and retained
-environment; it is not blocked by expired forward CI artifacts. Low-level helpers
-retain their rollback semantics and are not a substitute for the supported
-forward-deployment wrapper.
+An authorized legacy forward deployment requires the archived release tooling
+and an eligible exact SHA, its full-backend [Deployment Preflight](deployment-preflight.md),
+fresh Host Readiness and Production Smoke. Preserve the selected immutable
+root, `code_root`, service owner and rollback evidence. Existing authorized
+rollback uses the recorded compatible release and retained environment. See
+the [legacy release index](../../ops/release-deployment.md).
 
 ## Postdelivery issue acceptance
 
@@ -969,17 +815,6 @@ Every board item maps to an issue. If no issue exists, do not declare finished/d
 keep wip/blocked and await the user's disposition. Hand off any pending acceptance
 with the issue/evidence links, gaps, named owner and next check; do not infer task
 completion from merge or deployment alone.
-
-## Prediction-only Linux cloud topology
-
-For CVM Prediction with a local Prediction-only Gateway, use the additional
-`prediction-cloud-host-readiness` and `prediction-cloud-smoke` targets documented
-in [prediction-cloud.md](prediction-cloud.md). They retain the exact-SHA,
-read-only browser and independent ownership requirements across both machines.
-The systemd helper's `PRECHECK_OK` and `BACKEND_SMOKE_OK` are component results,
-not substitutes for READY and HEALTHY. Deployment and trading authorization remain separate. Trusted preflight replaces
-the former duplicate Candidate tests; cloud host/runtime checks remain fresh. Operator handoff, metadata isolation
-and shared-host resource evidence must be explicit; the gate does not invent it.
 
 <a id="open-trader-pr-review-publication"></a>
 

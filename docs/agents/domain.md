@@ -2,10 +2,10 @@
 
 ## Read before exploring
 
-Read `CONTEXT-MAP.md`, then the context documents relevant to the task:
-
-- `CONTEXT.md`: 趋势纪律
-- `docs/contexts/prediction-arbitrage/CONTEXT.md`: Prediction 套利
+Read the [context map](../../CONTEXT-MAP.md) and the relevant
+[Trend V3 terms](../../CONTEXT.md). Use the linked discipline and service guides
+for constraints on reporting, simulation and Kelly attribution. The context map
+links to the archived contexts for historical work.
 
 Read relevant ADRs under `docs/adr/` and any context-local
 `docs/adr/` directories.
