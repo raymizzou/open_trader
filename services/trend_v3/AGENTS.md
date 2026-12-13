@@ -216,19 +216,29 @@ branch.
 ## PR review and merge
 
 After the first reviewable implementation passes the applicable focused checks,
-Main promptly publishes a normal PR and automatically starts a fresh local
-independent reviewer in a visible pane in the same task tab. Use
-`gpt-6.2-astra`, `xhigh` reasoning, `service_tier="default"`,
-`--sandbox read-only`, and `--ask-for-approval never`. Review the exact
-published `base...head` diff. The reviewer reports to Main, who collects
-external dots/Opus feedback in parallel and owns GitHub publication.
+Main promptly publishes a normal PR and automatically starts a fresh, routed
+local independent read-only reviewer in a visible pane in the same task tab.
+Follow the [repository PR workflow](../../AGENTS.md#review-and-merge) for model
+routing and live identity and read-only checks. If a required check cannot be
+verified, stop before releasing review work.
 
-Main requests Ray's merge approval only after local Astra review of the current
-head is complete, all confirmed P0/P1 findings have published fixes with focused
-verification and refreshed review or explicit Ray dispositions, and the exact
-candidate's `CI / required` is `SUCCESS`. Ray must explicitly authorize the
-merge for the current PR head.
-Follow the [repository PR workflow](../../AGENTS.md#review-and-merge).
+Review the exact published `base...head` diff under
+[review-disposition.md](../../docs/operations/review-disposition.md). The reviewer
+reports to Main. Main owns GitHub publication and collects external dots/Opus
+feedback in parallel.
+
+Main requests Ray's merge approval only when all conditions hold.
+
+- The current-head routed local independent review and Main's Section 3
+  disposition ledger are complete.
+- Each confirmed blocker has a published fix with focused verification and
+  refreshed review, or Ray's explicit disposition. This includes confirmed
+  P0/P1 findings, real in-scope bugs, and confirmed regressions to existing
+  contracts or protections.
+- All material proof gaps are closed.
+- The exact current PR candidate's `CI / required` is `SUCCESS`.
+
+Ray must explicitly authorize the merge for the current PR head.
 
 ## Deployment on Mini
 
