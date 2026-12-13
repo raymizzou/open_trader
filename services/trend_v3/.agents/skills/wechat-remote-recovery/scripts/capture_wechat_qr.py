@@ -238,9 +238,17 @@ func boundsOf(_ element: AXUIElement) -> CGRect? {
     return CGRect(origin: point, size: extent)
 }
 
-func buttons(in window: AXUIElement, bounds: CGRect) -> [(AXUIElement, [String])]? {
+struct LoginControl {
+    let element: AXUIElement
+    let labels: [String]
+    let canPress: Bool
+}
+
+let switchLabels = ["切换账号", "switch account"]
+
+func buttons(in window: AXUIElement, bounds: CGRect) -> [LoginControl]? {
     var pending = [window]
-    var matches: [(AXUIElement, [String])] = []
+    var matches: [LoginControl] = []
     var visited = 0
     while let element = pending.popLast() {
         visited += 1
@@ -251,17 +259,21 @@ func buttons(in window: AXUIElement, bounds: CGRect) -> [(AXUIElement, [String])
         if let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
             pending.append(contentsOf: children)
         }
-        guard labels.contains(where: {
-            ["进入微信", "切换账号", "switch account", "取消", "cancel"]
-                .contains($0.lowercased())
+        let normalized = labels.map { $0.lowercased() }
+        guard normalized.contains(where: {
+            (switchLabels + ["进入微信", "取消", "cancel"]).contains($0)
         }), let role = attribute(element, kAXRoleAttribute) as? String,
             [kAXButtonRole, kAXStaticTextRole].contains(role),
             let frame = boundsOf(element), !frame.isEmpty, bounds.contains(frame)
         else { continue }
         var actions: CFArray?
-        if AXUIElementCopyActionNames(element, &actions) == .success,
-           (actions as? [String])?.contains(kAXPressAction) == true {
-            matches.append((element, labels.map { $0.lowercased() }))
+        let actionStatus = AXUIElementCopyActionNames(element, &actions)
+        let canPress = actionStatus == .success
+            && (actions as? [String])?.contains(kAXPressAction) == true
+        let switchWithoutPress = [.success, .actionUnsupported].contains(actionStatus)
+            && normalized.contains(where: switchLabels.contains)
+        if canPress || switchWithoutPress {
+            matches.append(LoginControl(element: element, labels: normalized, canPress: canPress))
         }
     }
     return matches
@@ -284,19 +296,37 @@ func press(_ labels: [String], pid: Int32, bounds: CGRect) -> PressResult {
     guard matching.count == 1, let window = matching.first,
           let controls = buttons(in: window, bounds: bounds)
     else { return .blocked }
-    let targets = controls.filter {
-        $0.1.contains { labels.contains($0) }
+    let matches = controls.filter {
+        $0.labels.contains { labels.contains($0) }
     }
+    let pressable = matches.filter { $0.canPress }
+    let targets = pressable.isEmpty ? matches : pressable
     guard targets.count <= 1 else { return .blocked }
-    guard let target = targets.first?.0 else { return .missing }
+    guard let target = targets.first else { return .missing }
     guard let (verifiedPID, verifiedBounds) = loginWindow(),
           verifiedPID == pid, verifiedBounds == bounds,
           NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-          let frame = boundsOf(target), !frame.isEmpty, bounds.contains(frame),
+          let frame = boundsOf(target.element), !frame.isEmpty, bounds.contains(frame),
           topmostWindowAt(CGPoint(x: frame.midX, y: frame.midY)) == wid
     else { return .blocked }
-    return AXUIElementPerformAction(target, kAXPressAction as CFString) == .success
-        ? .pressed : .blocked
+    if target.canPress {
+        return AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success
+            ? .pressed : .blocked
+    }
+    let point = CGPoint(x: frame.midX, y: frame.midY)
+    guard labels == switchLabels,
+          let down = CGEvent(
+            mouseEventSource: nil, mouseType: .leftMouseDown,
+            mouseCursorPosition: point, mouseButton: .left
+          ),
+          let up = CGEvent(
+            mouseEventSource: nil, mouseType: .leftMouseUp,
+            mouseCursorPosition: point, mouseButton: .left
+          )
+    else { return .blocked }
+    down.post(tap: .cghidEventTap)
+    up.post(tap: .cghidEventTap)
+    return .pressed
 }
 
 guard let (pid, bounds) = loginWindow(), let app = officialApp(pid: pid)
@@ -307,7 +337,6 @@ pumpRunLoop()
 if args[1] == "enter_wechat" {
     exit(press(["进入微信"], pid: pid, bounds: bounds) == .pressed ? 0 : 1)
 }
-let switchLabels = ["切换账号", "switch account"]
 switch press(switchLabels, pid: pid, bounds: bounds) {
 case .pressed: exit(0)
 case .blocked: exit(1)
@@ -1279,6 +1308,8 @@ def capture_qr(
         stale_fingerprints: set[str] = set()
         restart_limit = 1 if refresh else max_restarts
         final_non_ready_reason = "qr_decode_failed"
+        switch_attempted = False
+        switch_confirmed = False
 
         def analyze_frame(image_path: Path) -> tuple[list[str], list[str]]:
             analyze = (
@@ -1329,9 +1360,9 @@ def capture_qr(
             last_non_ready_status = "qr_not_ready"
             last_non_ready_reason = "login_window_not_found"
             quick_relogin_deadline: float | None = None
-            switch_attempted = False
             while True:
                 current_routine_login = False
+                switched_to_qr_page = False
                 if not family:
                     try:
                         roots, family = wechat_processes(
@@ -1560,6 +1591,14 @@ def capture_qr(
                                                             ocr_lines
                                                         )
                                                     )
+                                                    switched_to_qr_page = (
+                                                        switch_confirmed
+                                                        and any(
+                                                            line.strip()
+                                                            in ("扫码登录", "仅传输文件")
+                                                            for line in ocr_lines
+                                                        )
+                                                    )
                                                     has_stale_qr = any(
                                                         _qr_fingerprint(p)
                                                         in stale_fingerprints
@@ -1654,6 +1693,7 @@ def capture_qr(
                                                         if (
                                                             quick_relogin_deadline
                                                             is None
+                                                            and not switch_attempted
                                                         ):
                                                             next_login_action = (
                                                                 "enter_wechat"
@@ -1669,6 +1709,8 @@ def capture_qr(
                                                     elif _has_routine_login_text(
                                                         ocr_lines
                                                     ):
+                                                        if switched_to_qr_page:
+                                                            refresh_pending = False
                                                         if refresh_pending:
                                                             current_routine_login = (
                                                                 False
@@ -1797,10 +1839,9 @@ def capture_qr(
                                         deadline, clock() + wait,
                                     )
                                     continue
-                                if acted is not True:
-                                    break
                                 switch_attempted = True
-                                refresh_pending = False
+                                switch_confirmed = acted is True
+                                # Read back the screen even if the action outcome is unknown.
                                 continue
                             if fast_restart:
                                 break
@@ -1813,9 +1854,17 @@ def capture_qr(
                 step = min(max(0.05, poll_interval), next_check - now)
                 sleeper(step)
 
-            if not (current_routine_login and last_login_wid is not None):
+            if (
+                (switch_attempted and not switched_to_qr_page)
+                or not (current_routine_login and last_login_wid is not None)
+            ):
                 if owns_output:
                     target_path.unlink(missing_ok=True)
+                if (
+                    switch_attempted
+                    and last_non_ready_reason == "refresh_baseline_qr_not_found"
+                ):
+                    last_non_ready_reason = "quick_relogin_incomplete"
                 return CaptureResult(
                     status=last_non_ready_status,
                     restarts=restarts,

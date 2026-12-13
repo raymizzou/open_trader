@@ -2402,6 +2402,7 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
         out_case = case_dir / "qr.png"
         case_stage_dirs: list[Path] = []
         actions: list[str] = []
+        started_at = fake_monotonic()
 
         def fail_quick_action(action: str, _wid: int, _pids: set[int]) -> bool:
             actions.append(action)
@@ -2473,7 +2474,10 @@ def test_capture_qr_stages_non_dotfile_in_private_0700_subdir_and_cleans_up(
 
         if setup == "quick":
             assert actions == ["enter_wechat", "switch_to_qr"]
-        assert len(case_stage_dirs) == (2 if setup == "quick" else 1)
+            assert len(case_stage_dirs) >= 3
+            assert fake_monotonic() - started_at == 2.0
+        else:
+            assert len(case_stage_dirs) == 1
         assert all(not path.exists() for path in case_stage_dirs)
         assert list(case_dir.iterdir()) == []
 
@@ -3965,6 +3969,131 @@ def test_capture_qr_resolves_quick_relogin_directly_or_switches_to_qr(
     assert res_alone.restarts == 0
 
 
+def test_routine_login_qr_fallback(tmp_path, skill_scripts) -> None:
+    from capture_wechat_qr import capture_qr
+
+    ps = _fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n")
+    window = {
+        "layer": 0, "owner": "WeChat", "pid": 101, "name": "微信",
+        "window_number": 98, "is_onscreen": True, "width": 280, "height": 380,
+    }
+    for scenario in ("late_qr", "challenge", "unknown"):
+        clock = 0.0
+        actions = []
+        png = b"\x89PNG\r\n\x1a\nfixture"
+        out = tmp_path / f"{scenario}.png"
+
+        def sleep(seconds):
+            nonlocal clock
+            clock += seconds
+
+        def act(action, wid, pids):
+            assert (wid, pids) == (98, {101})
+            actions.append(action)
+            # The native action can time out before the UI finishes changing.
+            return False
+
+        def read_screen(_path):
+            if "switch_to_qr" in actions and clock >= 1.0:
+                return ["扫码登录"]
+            if not actions or scenario == "late_qr":
+                return ["进入微信", "切换账号"]
+            if scenario == "challenge":
+                return ["安全验证 请拖动滑块", "切换账号"]
+            return ["未知画面"]
+
+        result = capture_qr(
+            output_path=out, max_restarts=2,
+            login_window_timeout=3.0, poll_interval=1.0,
+            ps_runner=ps, screen_capture_preflight=lambda: True,
+            window_list_provider=lambda: [window],
+            capture_runner=lambda _wid, path: path.write_bytes(png),
+            qr_decoder=lambda path: (
+                ["https://login.weixin.qq.com/l/FreshCode42"]
+                if read_screen(path) == ["扫码登录"] else []
+            ),
+            screen_text_reader=read_screen,
+            quick_relogin_runner=act,
+            restart_runner=lambda _pids: pytest.fail("must not repeat the action"),
+            monotonic=lambda: clock, sleep=sleep,
+        )
+        if scenario == "late_qr":
+            assert result.status == "qr_ready"
+            assert result.qr_verified is True
+            assert result.output_path == str(out) and out.read_bytes() == png
+            assert actions == ["enter_wechat", "switch_to_qr"]
+        else:
+            assert result.status == (
+                "security_challenge"
+                if scenario == "challenge"
+                else "unknown_login_state"
+            )
+            assert actions == ["enter_wechat"]
+            assert result.output_path is None and not out.exists()
+
+
+@pytest.mark.parametrize("refresh", [False, True], ids=["capture", "refresh"])
+@pytest.mark.parametrize("switch_outcome", ["confirmed", "unknown", "challenge"])
+def test_confirmed_switch_blurry_qr_keeps_bounded_restart(
+    tmp_path, skill_scripts, refresh, switch_outcome,
+) -> None:
+    from capture_wechat_qr import capture_qr
+
+    window = {
+        "layer": 0, "owner": "WeChat", "pid": 101, "name": "微信",
+        "window_number": 98, "is_onscreen": True, "width": 280, "height": 380,
+    }
+    clock = 0.0
+    actions = []
+    restarts = []
+    output = tmp_path / "login.png"
+    fresh_png = b"\x89PNG\r\n\x1a\nnew-verified-frame"
+
+    def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def act(action, _wid, _pids):
+        actions.append(action)
+        return action == "enter_wechat" or switch_outcome != "unknown"
+
+    def read_screen(_path):
+        if "switch_to_qr" not in actions:
+            return ["进入微信", "切换账号"]
+        if switch_outcome == "challenge":
+            return ["扫码登录", "安全验证 请拖动滑块"]
+        return ["扫码登录", "仅传输文件"]
+
+    result = capture_qr(
+        output_path=output, refresh=refresh, max_restarts=1,
+        login_window_timeout=2.0, quick_relogin_timeout=1.0, poll_interval=1.0,
+        ps_runner=_fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n"),
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [window],
+        capture_runner=lambda _wid, path: path.write_bytes(
+            fresh_png if restarts else b"blurred-frame"
+        ),
+        qr_decoder=lambda path: (
+            ["https://login.weixin.qq.com/l/FreshRestart123"]
+            if path.read_bytes() == fresh_png else []
+        ),
+        screen_text_reader=read_screen,
+        quick_relogin_runner=act,
+        restart_runner=restarts.append,
+        monotonic=lambda: clock, sleep=sleep,
+    )
+    assert actions == ["enter_wechat", "switch_to_qr"]
+    if switch_outcome == "confirmed":
+        assert result.status == "qr_ready"
+        assert result.restarts == 1 and restarts == [{101}]
+        assert result.qr_verified is True and output.read_bytes() == fresh_png
+    else:
+        assert result.status == (
+            "security_challenge" if switch_outcome == "challenge" else "qr_not_ready"
+        )
+        assert result.restarts == 0 and not restarts and not output.exists()
+
+
 def test_default_quick_relogin_action_preserves_ax_challenge(
     skill_scripts, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4396,6 +4525,147 @@ def _minimal_png_bytes(width: int = 1) -> bytes:
     )
 
 
+@pytest.fixture
+def notice_clock(monkeypatch, skill_scripts):
+    import deliver_qr
+
+    now = None
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            assert now is not None
+            return now.astimezone(tz)
+
+    def set_time(value):
+        nonlocal now
+        now = datetime.fromisoformat(value)
+
+    monkeypatch.setattr(deliver_qr, "datetime", Clock)
+    return set_time
+
+
+@pytest.mark.parametrize(
+    "timing", ["stale", "future", "waiting_for_lock", "after_token", "marker_changed"],
+)
+def test_no_qr_notice_rejects_stale_scheduled_hour(
+    tmp_path, monkeypatch, capsys, notice_clock, timing,
+):
+    import deliver_qr
+
+    home = tmp_path.resolve()
+    daily_state = home / ".config/trend-animals/daily-state"
+    daily_state.mkdir(mode=0o700, parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    config = _write_private_json(daily_state.parent / "wechat-alert.json", {
+        "type": "feishu_app", "app_id": "fixture_app", "app_secret": "fixture_secret",
+        "receive_id_type": "open_id", "receive_id": "fixture_recipient",
+    })
+    marker = daily_state / "scheduled-slot.json"
+    reservation = daily_state / "wechat-no-qr.json"
+    active = "2026-12-02T09:00+08:00"
+    next_hour = "2026-12-02T10:00+08:00"
+    slot = {"stale": "2026-12-01T17:00+08:00", "future": next_hour}.get(timing, active)
+    notice_clock("2026-12-02T09:30+08:00")
+    _write_private_json(marker, {"slot": slot})
+    requests = []
+
+    def transport(url, _body, _headers, _timeout):
+        if url.endswith("/tenant_access_token/internal"):
+            requests.append("token")
+            if timing == "after_token":
+                notice_clock("2026-12-02T10:01+08:00")
+            if timing == "marker_changed":
+                _write_private_json(marker, {"slot": next_hour})
+            return b'{"code":0,"tenant_access_token":"fixture_token"}'
+        requests.append("message")
+        return b'{"code":0,"data":{"message_id":"fixture-message"}}'
+
+    if timing == "waiting_for_lock":
+        flock = deliver_qr.fcntl.flock
+
+        def lock_after_boundary(fd, operation):
+            flock(fd, operation)
+            notice_clock("2026-12-02T10:01+08:00")
+
+        monkeypatch.setattr(deliver_qr.fcntl, "flock", lock_after_boundary)
+    monkeypatch.setattr(deliver_qr, "_default_http_transport", transport)
+    exit_code = deliver_qr.main([
+        "feishu-notice", "--slot", slot, "--config", str(config),
+    ])
+    assert exit_code == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "invalid_input"
+    if timing in ("after_token", "marker_changed"):
+        assert requests == ["token"]
+        assert json.loads(reservation.read_text()) == {"slot": slot}
+    else:
+        assert requests == [] and not reservation.exists()
+
+
+def test_no_qr_private_notice(tmp_path, monkeypatch, capsys, notice_clock):
+    import deliver_qr
+
+    home = tmp_path.resolve()
+    daily_state = home / ".config/trend-animals/daily-state"
+    daily_state.mkdir(mode=0o700, parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    secrets = ("fixture_app", "fixture_secret", "fixture_recipient", "fixture_token")
+    config = _write_private_json(daily_state.parent / "wechat-alert.json", {
+        "type": "feishu_app", "app_id": secrets[0], "app_secret": secrets[1],
+        "receive_id_type": "open_id", "receive_id": secrets[2],
+    }, mode=0o600)
+    group_config = _write_private_json(daily_state.parent / "group.json", {
+        **json.loads(config.read_text()), "receive_id_type": "chat_id",
+    }, mode=0o600)
+    messages = []
+    ambiguous = False
+
+    def transport(url, body, _headers, _timeout):
+        if url.endswith("/tenant_access_token/internal"):
+            return json.dumps({"code": 0, "tenant_access_token": secrets[3]}).encode()
+        assert url.endswith("/im/v1/messages?receive_id_type=open_id")
+        payload = json.loads(body)
+        assert payload["receive_id"] == secrets[2] and payload["msg_type"] == "text"
+        content = json.loads(payload["content"])
+        assert set(content) == {"text"}
+        assert all(secret not in content["text"] for secret in secrets)
+        messages.append(content["text"])
+        if ambiguous:
+            raise TimeoutError("unconfirmed " + secrets[3])
+        return b'{"code":0,"data":{"message_id":"fixture-message"}}'
+
+    monkeypatch.setattr(deliver_qr, "_default_http_transport", transport)
+
+    def run(slot, config_path=config):
+        exit_code = deliver_qr.main([
+            "feishu-notice", "--slot", slot, "--config", str(config_path),
+        ])
+        out = capsys.readouterr().out
+        assert all(secret not in out for secret in secrets)
+        return exit_code, json.loads(out)["status"]
+
+    first = "2026-12-01T17:00+08:00"
+    second = "2026-12-01T18:00+08:00"
+    marker = daily_state / "scheduled-slot.json"
+    notice_clock("2026-12-01T17:30+08:00")
+    _write_private_json(marker, {"slot": first}, mode=0o600)
+    assert run(second) == (1, "invalid_input")
+    assert run(first, group_config) == (1, "invalid_input")
+    assert messages == []
+    assert run(first) == (0, "sent")
+    assert run(first) == (1, "slot_reserved")
+    assert len(messages) == 1
+    assert "17:00" in messages[0] and "官方微信" in messages[0]
+    _write_private_json(marker, {"slot": second}, mode=0o600)
+    notice_clock("2026-12-01T18:10+08:00")
+    ambiguous = True
+    assert run(second) == (1, "unknown")
+    assert run(second) == (1, "slot_reserved")
+    assert run(first) == (1, "slot_reserved")
+    assert len(messages) == 2
+    assert "18:00" in messages[1]
+
+
 def test_deliver_qr_feishu_app_and_security_guards(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -4614,6 +4884,22 @@ def test_deliver_qr_feishu_app_and_security_guards(
     serialized_fail = json.dumps(res_fail.__dict__)
     for secret in (app_id, app_secret, receive_id, token, custom_base):
         assert secret not in serialized_fail
+
+    qr_unknown = root / "qr-unknown.png"
+    qr_unknown.write_bytes(png_bytes)
+    message_requests = []
+
+    def post_timeout(url, body, headers, timeout):
+        if "/im/v1/messages?" in url:
+            message_requests.append(json.loads(body)["msg_type"])
+            raise TimeoutError(token)
+        return ok_transport(url, body, headers, timeout)
+
+    result = deliver_qr.deliver_feishu(
+        qr_unknown, config_path=cfg_valid, http_transport=post_timeout,
+    )
+    assert result.status == "unknown" and result.reason == "timed out"
+    assert message_requests == ["image"] and not qr_unknown.exists()
 
     # (c) Feishu 99991672 maps to missing_upload_scope with zero secret leakage
     #     and sends zero caption/message requests when upload fails.

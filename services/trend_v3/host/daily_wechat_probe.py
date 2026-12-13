@@ -592,7 +592,7 @@ def read_probe_state(path):
         return {"schema": 1, "active_incident": None, "reverify": None}
     if value.get("schema") != 1 or any(
         value.get(key) is not None and not isinstance(value[key], dict)
-        for key in ("active_incident", "reverify", "morning_refresh")
+        for key in ("active_incident", "reverify", "hourly_refresh", "morning_refresh")
     ):
         raise ValueError("invalid probe state")
     return value
@@ -695,11 +695,7 @@ def fresh_visual(visual, incident):
 def can_dispatch_incident_recovery(state):
     if not isinstance(state, dict):
         return False
-    incident = state.get("active_incident")
-    return (
-        isinstance(incident, dict)
-        and incident.get("recovery_outcome") in (None, "tab_busy")
-    )
+    return isinstance(state.get("active_incident"), dict)
 
 
 def reverify_cooldown_elapsed(blocked_at, now):
@@ -712,20 +708,15 @@ def reverify_cooldown_elapsed(blocked_at, now):
     return now.replace(minute=0, second=0, microsecond=0) > blocked_hour
 
 
-def can_dispatch_morning_refresh(visual, state, probe, day, now):
-    blocked_at = visual.get("blocked_at")
-    if (
-        visual.get("login_hard_stop") is True
-        or probe.status not in UNAVAILABLE
-        or not reverify_cooldown_elapsed(blocked_at, now)
-    ):
-        return False
-    refresh = state.get("morning_refresh")
-    if refresh is not None and (
-        refresh.get("day"), refresh.get("blocked_at")
-    ) == (day, blocked_at):
-        return refresh.get("outcome") == "tab_busy" and 8 <= now.hour < 16
-    return now.hour == 8
+def can_dispatch_hourly_refresh(visual, probe, now):
+    blocked_at = instant(visual.get("blocked_at"))
+    return (
+        visual.get("login_hard_stop") is not True
+        and visual.get("qr_cleanup_pending") is not True
+        and probe.status in UNAVAILABLE
+        and blocked_at is not None
+        and blocked_at < now
+    )
 
 
 def can_auto_reverify(visual, state, probe, day, now):

@@ -29,17 +29,24 @@ description: 用 Computer Use 在微信「趋势动物 Pro」中先读金融资�
 
 非复验令牌时段，整点 `status` 为 `ready` 时，微信退出、小程序关闭或出现
 常规登录提示，按同版 [wechat-remote-recovery](../wechat-remote-recovery/SKILL.md)
-先恢复，再从可见金融资产母榜进入观察。16:00 开场和收到 08:00 刷新指令时，
-可对不带 `hard_stop: true` 的 `login_security` 按同版日报技能尝试一次。
+先恢复，再从可见金融资产母榜进入观察。随后收到可信主机的恢复指令时，
+可对不带 `hard_stop: true` 的 `login_security` 每个合资格整点尝试一次，
+跨夜或 16:00 交接继续。画面不明时保持零登录操作。
 
-- 微信已登录时运行同版 `open_trend_pro.swift`，用只读
+- 微信已登录或晚到扫码时先运行同版 `open_trend_pro.swift`，用只读
   `daily_wechat_probe.probe_wechat_window()` 核实 `window_visible`。
 - 常规登录提示使用 `capture_wechat_qr.py capture --max-restarts 2`，
-  自动尝试「进入微信」并在需要时切换账号。取到 `qr_ready` 后按恢复技能用
-  `deliver_qr.py feishu` 私聊投递，再运行 `wait-login --timeout 120`。
+  尝试「进入微信」并在核实常规界面后最多切换一次账号。按日报刷新指令带
+  `--refresh`。本轮取到 `qr_ready` 且 `qr_verified: true` 后，按同版日报
+  技能登记 `qr_cleanup_pending: true` 并读回，再用 `deliver_qr.py feishu`
+  私聊投递，确认送达后运行 `wait-login --timeout 120`。
+  投递未知时只读回登录结果，不重发。常规页面取码失败时按同版日报技能运行
+  `deliver_qr.py feishu-notice` 发送当轮脱敏私信，时段须同时匹配台北当前整点和主机调度标记。
   登录后重开小程序、核对窗口并读回母榜。捕获过二维码时以
-  `[ -n "$qr_path" ] && test ! -e "$qr_path"` 核实清理。若原已暂停，
-  提交现场母榜和 `remote_recovery`，读回 `recovered` 后继续。
+  `[ -n "$qr_path" ] && test ! -e "$qr_path"` 加清理回执核实原码已清除。
+  清理待核期间不再取码或发新码。复验提示和 `status` 会保留待核状态。
+  核实原码后按日报技能提交现场母榜和 `remote_recovery` 的
+  `pending_qr_cleanup_verified: true`，读回 `recovered` 后继续。
 - 实际安全挑战立即以 `login_security` 和 `hard_stop: true` 记录，并停止微信操作。
   超时或投递失败则在确认清理后记录可恢复的 `login_security`。
   已暂停的重试失败时同时提交 `refresh_blocker: true`。未恢复时按日报技能

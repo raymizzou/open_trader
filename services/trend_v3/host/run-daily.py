@@ -177,7 +177,7 @@ def scheduled_origin(day, launch):
     )
 
 
-def remote_recovery_instructions(*, refresh=False):
+def remote_recovery_instructions(at, *, refresh=False):
     skill = SERVICE_ROOT / ".agents/skills/wechat-remote-recovery/SKILL.md"
     if refresh:
         capture = (
@@ -188,19 +188,29 @@ def remote_recovery_instructions(*, refresh=False):
         capture = "运行 capture_wechat_qr.py capture --max-restarts 2。"
     return (
         f"按同版 {skill} 恢复。"
-        "已登录时运行 open_trend_pro.swift，并以 "
+        "先核实是否已经登录。已登录时运行 open_trend_pro.swift，并以 "
         "daily_wechat_probe.probe_wechat_window() 的 window_visible 核实小程序。"
-        "登录提示（含「进入微信 / 切换账号」）使用官方登录流程。"
+        "只在确认仍是官方常规登录界面时取码；读屏不明时保持零登录操作。"
         f"{capture}"
         "捕获会先尝试「进入微信」，未进入主窗口则自动切换账号取得 QR。"
         "若为 already_logged_in，直接重开并核实小程序。"
-        "若为 qr_ready，用返回的 output_path 作 qr_path，运行 "
+        "若本轮返回 qr_ready 且 qr_verified: true，先用现场时刻和脱敏 source 提交 "
+        "blocker: login_security、qr_cleanup_pending: true。首次用 probe，原已暂停用 "
+        "recover 加 refresh_blocker: true。用 status 核实标志后，才以本次 output_path "
+        "作 qr_path 运行 "
         'deliver_qr.py feishu --qr "$qr_path" --config '
-        "~/.config/trend-animals/wechat-alert.json，接着 "
-        "capture_wechat_qr.py wait-login --timeout 120。"
+        "~/.config/trend-animals/wechat-alert.json。确认 sent 后运行 "
+        "capture_wechat_qr.py wait-login --timeout 120；投递 unknown 时不重发，"
+        "只读回登录结果并记录未确认。"
+        "确认仍需登录且本轮取码失败时，运行 "
+        f"deliver_qr.py feishu-notice --slot {at.isoformat(timespec='minutes')} "
+        "--config ~/.config/trend-animals/wechat-alert.json，记录 sent、failed 或 unknown。"
+        "无码提示只发本轮一次；无需等待人工回复。"
         "登录后运行 open_trend_pro.swift，再核实 window_visible。"
-        '凡捕获过 QR，成功或失败后均须用 [ -n "$qr_path" ] && '
-        'test ! -e "$qr_path" 确认清理。'
+        "凡捕获过 QR，成功或失败后均须核对投递助手的清理结果，并用 "
+        '[ -n "$qr_path" ] && test ! -e "$qr_path" 核实原临时文件已清除。'
+        "local_cleanup_ok: false 时，即使原路径已不存在，也保留待核并提示 Ray。"
+        "清理失败或未确认时保留 qr_cleanup_pending，不再取码或发送新码，不写二维码路径。"
         "遇 CAPTCHA、滑块、短信、好友验证、封禁或 security_challenge，"
         "用现场来源提交 blocker: login_security、hard_stop: true，立即停止微信操作。"
         "遇登录超时或投递失败，完成 QR 清理并用现场来源记录 blocker: login_security。"
@@ -208,8 +218,11 @@ def remote_recovery_instructions(*, refresh=False):
         "已暂停且恢复成功时，以 recover 提交现场「金融资产」母榜证据和 "
         'remote_recovery: {"mode": "direct", "window_visible": true}；'
         '扫码恢复用 mode: "qr" 并附 qr_cleanup_verified: true。'
-        "取得 recovered 后继续本时段观察。仅向 Ray 报告需介入的挑战、"
-        "登录超时或投递失败。恢复未完成时按下文冻结证据流程继续。"
+        "只有核实待清理的那一张已清除，才附 pending_qr_cleanup_verified: true。"
+        "原码已清理但尚未登录时，用 recover 和 refresh_blocker: true 记录相同的 "
+        "remote_recovery 清理证明，读榜仍暂停。"
+        "取得 recovered 后继续本时段观察。需介入的安全挑战立即提示 Ray。"
+        "恢复未完成时按下文冻结证据流程继续。"
     )
 
 
@@ -223,7 +236,7 @@ def hourly_prompt(
         gate = (
             "先在此命令后加 status。hard_stop: true 时立即停止微信操作。"
             "若仍为 login_security 且没有 hard_stop: true，"
-            "本轮可执行一次早间登录码刷新。"
+            "本轮可执行一次登录恢复，确认仍需登录时再刷新二维码。"
             "若已是 ready，按本时段正常观察。"
         )
     elif opening and at.hour == 16 and recovery_allowed:
@@ -235,10 +248,15 @@ def hourly_prompt(
     else:
         gate = "先在此命令后加 status；有暂停则停手。"
         if recovery_allowed:
-            gate += "status 为 ready 但微信退出、小程序关闭或出现登录提示时，先恢复。"
+            gate += (
+                "从 ready 开始的观察中首次遇微信退出、小程序关闭或常规登录提示时，"
+                "当轮可恢复一次，之后由主机在后续整点检查。"
+            )
         else:
             gate += "只核实当前可见的小程序，不运行微信恢复助手或操作登录。"
-    recovery = remote_recovery_instructions(refresh=refresh) if recovery_allowed else ""
+    if recovery_allowed:
+        gate += "status 显示 qr_cleanup_pending: true 时，先核实原码清理，禁止再取码。"
+    recovery = remote_recovery_instructions(at, refresh=refresh) if recovery_allowed else ""
     fallback = (
         "恢复未完成时检查已有冻结视觉证据池，用现有原件执行 held-exit-targets，"
         "已有适用事实则 publish-report，零 API。"
@@ -291,24 +309,25 @@ def hourly_prompt(
     )
 
 
-def recovery_hourly_prompt(home, day, launch, at, *, opening=False):
+def recovery_hourly_prompt(home, day, launch, at, *, opening=False, refresh=False):
     return (
-        hourly_prompt(home, day, launch, at, opening=opening)
+        hourly_prompt(home, day, launch, at, opening=opening, refresh=refresh)
         + "主机未能确认小程序窗口。先完成上述恢复与现场核验，再读榜。"
     )
 
 
-def morning_refresh_prompt(home, day, launch, at, *, opening=False):
+def hourly_refresh_prompt(home, day, launch, at, *, opening=False):
     return hourly_prompt(home, day, launch, at, opening=opening, refresh=True)
 
 
 def available_evidence_prompt(home, day, launch, at, probe_status, *, opening=False):
     command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
     skill = SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/SKILL.md"
-    reason = daily_wechat_probe.ALERT_REASONS[probe_status]
+    reason = daily_wechat_probe.ALERT_REASONS.get(probe_status, "未核实官方微信窗口")
     origin = scheduled_origin(day, launch) if opening else ""
     return origin + (
         f"Read {home / '.config/trend-animals/daily-report-sop.md'} and {skill}. "
+        f"小时视觉观察 {at.isoformat(timespec='minutes')}。先读小时暂停状态。"
         f"08:00 主机检查：{reason}。不要打开微信、操作登录或截取空白画面。\n"
         f"小时命令: {command}\n"
         "按同版 Skill 检查已有冻结视觉证据池，运行 generate.py held-exit-targets，"
@@ -317,10 +336,17 @@ def available_evidence_prompt(home, day, launch, at, probe_status, *, opening=Fa
     )
 
 
-def reverify_prompt(home, day, launch, at, token):
+def reverify_prompt(home, day, launch, at, token, *, opening=False, cleanup_pending=False):
     command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
     verification = f"{command} recover --reverify-token {token}"
-    return (
+    origin = scheduled_origin(day, launch) if opening else ""
+    cleanup = (
+        "共享暂停记录 qr_cleanup_pending: true。先核实原待清理的二维码已清除，"
+        "不能确认则保持暂停。不得取新码或用其他二维码的清理证明。"
+        "母榜证据的 remote_recovery 还须附 pending_qr_cleanup_verified: true。"
+        if cleanup_pending else ""
+    )
+    return origin + (
         "主机已检测到官方「趋势动物Pro」窗口，小时视觉暂停仍有效。"
         "先只读检查「趋势动物Pro」当前画面。复验期间禁止操作微信主窗口、登录及安全验证。"
         "如有登录或安全验证提示，保持零点击，记录观测时点、现场来源及 "
@@ -329,7 +355,9 @@ def reverify_prompt(home, day, launch, at, token):
         f"{verification} <blocker.json>\n"
         "确认小程序已登录且没有验证提示后，如当前在首页或其他页面，"
         "可在小程序内导航至「大类资产 → 金融资产」。"
-        "核对金融资产母榜及页面更新时间后提交证据。\n"
+        "若本次恢复曾捕获登录码，先核实对应临时文件已清理，扫码证据附 "
+        "remote_recovery.mode: qr 和 qr_cleanup_verified: true。"
+        f"{cleanup}核对金融资产母榜及页面更新时间后提交证据。\n"
         f"{verification} <evidence.json>\n"
         "只在返回 recovered 后继续本小时观察和 held-exit-targets。"
         "以下小时指令仅在 recovered 后执行。\n"
@@ -1831,6 +1859,7 @@ def can_attempt_reopen(probe, visual, prior_probe_state, at):
     if (
         probe.status not in daily_wechat_probe.UNAVAILABLE
         or getattr(probe, "login_window_visible", False)
+        or not isinstance(prior_probe_state, dict)
     ):
         return False
     if visual.get("login_blocked") is not True:
@@ -1838,10 +1867,7 @@ def can_attempt_reopen(probe, visual, prior_probe_state, at):
     if visual.get("login_hard_stop") is True:
         return False
     blocked_at = visual.get("blocked_at")
-    if (
-        not isinstance(prior_probe_state, dict)
-        or not daily_wechat_probe.reverify_cooldown_elapsed(blocked_at, at)
-    ):
+    if not daily_wechat_probe.reverify_cooldown_elapsed(blocked_at, at):
         return False
     reverify = prior_probe_state.get("reverify")
     if (
@@ -1849,10 +1875,7 @@ def can_attempt_reopen(probe, visual, prior_probe_state, at):
         and reverify.get("outcome") == "still_blocked"
     ):
         return False
-    return not (
-        probe.status == "wechat_not_running"
-        and prior_probe_state.get("last_reopen_blocked_at") == blocked_at
-    )
+    return True
 
 
 def safe_wechat_probe():
@@ -1862,7 +1885,26 @@ def safe_wechat_probe():
         return daily_wechat_probe.ProbeResult("probe_unavailable")
 
 
-def observe_wechat(home, probe_path, visual, day, at):
+def recovery_tab_available(home, root, day):
+    from daily_handoff import original_owner
+    from trend_v3.paper_authority import scheduled_launch
+
+    try:
+        launch = scheduled_launch(home, root, day)
+    except FileNotFoundError:
+        return not (root / f".dispatch/trend507-{day}.attempted").exists()
+    except (OSError, ValueError, RecursionError):
+        return False
+    try:
+        _, info = original_owner(home, root, launch)
+        return info["status"]["state"] in ("idle", "done")
+    except (
+        DispatchError, OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError,
+    ):
+        return False
+
+
+def observe_wechat(home, root, probe_path, visual, day, at):
     try:
         prior = daily_wechat_probe.read_probe_state(probe_path)
     except Exception:
@@ -1872,6 +1914,9 @@ def observe_wechat(home, probe_path, visual, day, at):
     saw_non_visible = initial_probe.status in daily_wechat_probe.UNAVAILABLE
     reprobe_status = None
     attempt_reopen = can_attempt_reopen(initial_probe, visual, prior, at)
+    if attempt_reopen:
+        report_owner = (at.date().isoformat() if at.hour == 16 else day)
+        attempt_reopen = recovery_tab_available(home, root, report_owner)
     if (
         attempt_reopen and visual.get("login_blocked") is True
         and initial_probe.status == "wechat_not_running"
@@ -1915,7 +1960,10 @@ def dispatch_reverify(home, root, launch, day, at, visual, probe, path, state):
         return "visual checks paused"
     try:
         result = notify_original(
-            home, root, launch, reverify_prompt(home, day, launch["launch"], at, token),
+            home, root, launch, reverify_prompt(
+                home, day, launch["launch"], at, token,
+                cleanup_pending=visual.get("qr_cleanup_pending") is True,
+            ),
         )
     except Exception:
         result = "notice was not sent"
@@ -1957,6 +2005,14 @@ def mark_recovery_tab_busy(path, state, reservation, outcome_key):
 def dispatch_reserved_recovery(
     home, root, day, at, path, state, reservation, outcome_key, prompt_builder,
 ):
+    if at.hour != 16:
+        from trend_v3.paper_authority import scheduled_launch
+
+        if (root / f".dispatch/trend507-{day}.attempted").exists():
+            try:
+                scheduled_launch(home, root, day)
+            except FileNotFoundError:
+                return "launch outcome unknown; day reserved"
     try:
         daily_wechat_probe.write_probe_state(path, state)
     except (OSError, ValueError, RecursionError):
@@ -1973,24 +2029,54 @@ def dispatch_reserved_recovery(
 
 def dispatch_incident_recovery(home, root, day, at, path, state):
     incident = state["active_incident"]
+    refresh = incident.get("recovery_dispatched_at") is not None
     incident.update(
         recovery_outcome="dispatched", recovery_dispatched_at=at.isoformat(),
     )
     return dispatch_reserved_recovery(
         home, root, day, at, path, state, incident, "recovery_outcome",
-        recovery_hourly_prompt,
+        partial(recovery_hourly_prompt, refresh=refresh),
     )
 
 
-def dispatch_morning_refresh(home, root, day, at, path, state, visual):
+def dispatch_hourly_refresh(home, root, day, at, path, state, visual):
     refresh = {
         "day": day, "blocked_at": visual["blocked_at"],
         "attempted_at": at.isoformat(), "outcome": "dispatched",
     }
-    state["morning_refresh"] = refresh
+    state["hourly_refresh"] = refresh
     return dispatch_reserved_recovery(
-        home, root, day, at, path, state, refresh, "outcome", morning_refresh_prompt,
+        home, root, day, at, path, state, refresh, "outcome", hourly_refresh_prompt,
     )
+
+
+def dispatch_starting_reverify(home, root, day, at, visual, probe, path, state):
+    grant_issued = False
+
+    def prompt(home, day, launch, at, *, opening=False):
+        nonlocal grant_issued
+        try:
+            token = daily_wechat_probe.issue_reverify_grant(
+                path, state, visual, probe, day, launch, at,
+            )
+        except (OSError, ValueError, RecursionError):
+            return hourly_prompt(home, day, launch, at, opening=opening, recovery_allowed=False)
+        grant_issued = True
+        return reverify_prompt(
+            home, day, launch, at, token, opening=opening,
+            cleanup_pending=visual.get("qr_cleanup_pending") is True,
+        )
+
+    try:
+        return dispatch_hourly(home, root, day, at, prompt)
+    except HerdrNotExecuted:
+        if grant_issued:
+            try:
+                daily_wechat_probe.mark_reverify_tab_busy(path, state)
+            except (OSError, ValueError, RecursionError):
+                # An uncertain state write cannot safely make the grant retryable.
+                pass
+        raise
 
 
 def scheduled(home, now):
@@ -2019,50 +2105,73 @@ def scheduled(home, now):
             visual = {}
         except (OSError, ValueError):
             if at.hour == 16:
-                return run(home, day, f"trend507-{day}", False, observation_at=at)
+                return dispatch_hourly(
+                    home, root, day, at, partial(hourly_prompt, recovery_allowed=False),
+                )
             return "visual checks paused"
 
         probe_path = state / daily_wechat_probe.PROBE_STATE
-        probe, probe_state = observe_wechat(home, probe_path, visual, day, at)
+        probe, probe_state = observe_wechat(home, root, probe_path, visual, day, at)
         opening = at.hour == 16
         unavailable = probe.status in daily_wechat_probe.UNAVAILABLE
-        inconclusive = probe.status == "probe_unavailable"
+        inconclusive = probe.status == "probe_unavailable" or (
+            (probe_state or {}).get("last_probe", {}).get("reprobe_status")
+            == "probe_unavailable"
+        )
         login_blocked = visual.get("login_blocked") is True
-        incident = (probe_state or {}).get("active_incident") or {}
         observation_only = partial(hourly_prompt, recovery_allowed=False)
-        prompt_builder = hourly_prompt
-        if (
-            (probe_state is None and (unavailable or inconclusive))
-            or (inconclusive and incident.get("recovery_outcome") == "dispatched")
-        ):
-            prompt_builder = observation_only
-        if opening and (login_blocked or not unavailable):
-            return dispatch_hourly(home, root, day, at, prompt_builder)
+        if opening and not recovery_tab_available(home, root, at.date().isoformat()):
+            return dispatch_hourly(home, root, day, at, observation_only)
 
         if login_blocked:
-            if probe_state is None:
-                return "visual checks paused"
-            if daily_wechat_probe.can_auto_reverify(
+            if probe_state is not None and daily_wechat_probe.can_auto_reverify(
                 visual, probe_state, probe, day, at,
+            ):
+                if not opening:
+                    try:
+                        launch = scheduled_launch(home, root, day)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        return dispatch_reverify(
+                            home, root, launch, day, at, visual, probe, probe_path, probe_state,
+                        )
+                return dispatch_starting_reverify(
+                    home, root, day, at, visual, probe, probe_path, probe_state,
+                )
+            if (
+                probe_state is not None and not inconclusive
+                and daily_wechat_probe.can_dispatch_hourly_refresh(visual, probe, at)
+            ):
+                result = dispatch_hourly_refresh(
+                    home, root, day, at, probe_path, probe_state, visual,
+                )
+                if result is not None:
+                    return result
+            if opening:
+                return dispatch_hourly(home, root, day, at, observation_only)
+            if (
+                at.hour == 8 and unavailable
+                and visual.get("login_hard_stop") is not True
+                and (inconclusive or visual.get("qr_cleanup_pending") is True)
             ):
                 try:
                     launch = scheduled_launch(home, root, day)
                 except FileNotFoundError:
                     return "visual checks paused"
-                return dispatch_reverify(
-                    home, root, launch, day, at, visual, probe, probe_path, probe_state,
+                return notify_original(
+                    home, root, launch,
+                    available_evidence_prompt(home, day, launch["launch"], at, probe.status),
                 )
-            if daily_wechat_probe.can_dispatch_morning_refresh(
-                visual, probe_state, probe, day, at,
-            ):
-                return dispatch_morning_refresh(
-                    home, root, day, at, probe_path, probe_state, visual,
-                ) or "visual checks paused"
             return "visual checks paused"
 
+        if at.hour == 8 and inconclusive:
+            fallback = partial(available_evidence_prompt, probe_status=probe.status)
+            return dispatch_hourly(home, root, day, at, fallback)
         if not unavailable:
+            prompt_builder = observation_only if inconclusive or probe_state is None else hourly_prompt
             return dispatch_hourly(home, root, day, at, prompt_builder)
-        if daily_wechat_probe.can_dispatch_incident_recovery(probe_state):
+        if not inconclusive and daily_wechat_probe.can_dispatch_incident_recovery(probe_state):
             result = dispatch_incident_recovery(
                 home, root, day, at, probe_path, probe_state,
             )

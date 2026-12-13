@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import secrets
 import ssl
 import stat
 import subprocess
+import tempfile
 import time
 import uuid
 from dataclasses import asdict, dataclass, replace
@@ -20,8 +22,11 @@ from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from zoneinfo import ZoneInfo
 
 DEFAULT_ALERT_CONFIG = Path(".config/trend-animals/wechat-alert.json")
+DAILY_STATE = Path(".config/trend-animals/daily-state")
+TAIPEI = ZoneInfo("Asia/Taipei")
 DEFAULT_RECOVERY_CONFIG = Path(".config/trend-animals/wechat-recovery.json")
 DEFAULT_CLOUD_METADATA_BIN = Path(".config/trend-animals/cloud-metadata")
 DEFAULT_FEISHU_API_BASE = "https://open.feishu.cn/open-apis"
@@ -429,7 +434,125 @@ def _send_feishu_message(
         {"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         timeout,
     )
+    reply = json.loads(raw.decode("utf-8"))
+    code = reply.get("code") if isinstance(reply, dict) else None
+    if not (type(code) is int or isinstance(code, str) and code.isdigit()):
+        raise ValueError("message delivery response unconfirmed")
+    return reply
+
+
+def _fetch_feishu_token_response(transport, cfg, timeout):
+    raw = transport(
+        f"{cfg.api_base}/auth/v3/tenant_access_token/internal",
+        json.dumps(
+            {"app_id": cfg.app_id, "app_secret": cfg.app_secret},
+            ensure_ascii=False,
+        ).encode("utf-8"),
+        {"Content-Type": "application/json"},
+        timeout,
+    )
     return json.loads(raw.decode("utf-8"))
+
+
+def _message_post_status(error):
+    if isinstance(error, HTTPError) and 400 <= error.code < 500 and error.code != 408:
+        return "failed"
+    return "unknown"
+
+
+def _require_current_notice_slot(state, slot):
+    scheduled_slot = _read_private_json(state / "scheduled-slot.json").get("slot")
+    current_hour = datetime.now(TAIPEI).replace(minute=0, second=0, microsecond=0)
+    if scheduled_slot != slot or current_hour.isoformat(timespec="minutes") != slot:
+        raise ValueError("notice slot is not the current Taipei scheduled hour")
+
+
+def _reserve_no_qr_notice(state, slot):
+    dir_fd = _open_canonical_dir(state)
+    try:
+        directory = os.fstat(dir_fd)
+        if directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
+            raise ValueError("invalid private daily state directory")
+        fd = os.open(
+            "wechat-no-qr.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR | os.O_NONBLOCK,
+            0o600, dir_fd=dir_fd,
+        )
+        with os.fdopen(fd, "r+") as lock:
+            info = os.fstat(lock.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077
+            ):
+                raise ValueError("invalid private notice lock")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            marker = state / "wechat-no-qr.json"
+            try:
+                previous = _read_private_json(marker)["slot"]
+            except FileNotFoundError:
+                previous = None
+            if previous is not None:
+                if not isinstance(previous, str) or not re.fullmatch(
+                    r"\d{4}-\d{2}-\d{2}T\d{2}:00\+08:00", previous,
+                ):
+                    raise ValueError("invalid notice reservation")
+                if previous >= slot:
+                    return False
+            _require_current_notice_slot(state, slot)
+            fd, temp = tempfile.mkstemp(prefix=marker.name + ".", dir=state)
+            try:
+                with os.fdopen(fd, "w") as stream:
+                    json.dump({"slot": slot}, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temp, marker.name, dst_dir_fd=dir_fd)
+                os.fsync(dir_fd)
+            finally:
+                Path(temp).unlink(missing_ok=True)
+    finally:
+        os.close(dir_fd)
+    return True
+
+
+def deliver_feishu_notice(slot, config_path=None):
+    local = datetime.fromisoformat(slot)
+    if (
+        local.utcoffset() is None or local.minute
+        or local.astimezone(TAIPEI).isoformat(timespec="minutes") != slot
+    ):
+        raise ValueError("notice requires a Taipei whole-hour slot")
+    home = Path.home()
+    cfg = load_feishu_config(config_path or home / DEFAULT_ALERT_CONFIG)
+    state = home / DAILY_STATE
+    if not _reserve_no_qr_notice(state, slot):
+        return DeliveryResult("slot_reserved", "feishu")
+    _require_current_notice_slot(state, slot)
+    try:
+        reply = _fetch_feishu_token_response(
+            _default_http_transport, cfg, DEFAULT_HTTP_TIMEOUT,
+        )
+        token = reply.get("tenant_access_token")
+        if reply.get("code") not in (0, "0") or not isinstance(token, str) or not token:
+            return DeliveryResult("failed", "feishu", reason="token request rejected")
+    except Exception as error:
+        return DeliveryResult("failed", "feishu", reason=_safe_error_reason(error))
+    text = (
+        f"趋势动物日报 {local:%m-%d %H:%M}（台北）未取得可用的微信登录码。"
+        "请在 Mac 上打开官方微信，完成登录后打开「趋势动物Pro」。"
+        "主机会在后续整点核实。"
+    )
+    _require_current_notice_slot(state, slot)
+    try:
+        reply = _send_feishu_message(
+            _default_http_transport, cfg, token, "text", {"text": text}, DEFAULT_HTTP_TIMEOUT,
+        )
+    except Exception as error:
+        return DeliveryResult(
+            _message_post_status(error), "feishu", reason=_safe_error_reason(error),
+        )
+    if reply["code"] not in (0, "0"):
+        return DeliveryResult("failed", "feishu", reason="message send rejected")
+    return DeliveryResult("sent", "feishu")
 
 
 def deliver_feishu(
@@ -452,6 +575,7 @@ def deliver_feishu(
     transport = http_transport or _default_http_transport
     result: DeliveryResult | None = None
     cleaned = False
+    message_attempted = False
     cleanup_ok, cleanup_err = True, None
     try:
         try:
@@ -474,16 +598,7 @@ def deliver_feishu(
             raise
 
         try:
-            token_raw = transport(
-                f"{cfg.api_base}/auth/v3/tenant_access_token/internal",
-                json.dumps(
-                    {"app_id": cfg.app_id, "app_secret": cfg.app_secret},
-                    ensure_ascii=False,
-                ).encode("utf-8"),
-                {"Content-Type": "application/json"},
-                timeout,
-            )
-            token_json = json.loads(token_raw.decode("utf-8"))
+            token_json = _fetch_feishu_token_response(transport, cfg, timeout)
             if token_json.get("code") not in (0, "0"):
                 result = DeliveryResult(
                     status="failed",
@@ -532,6 +647,7 @@ def deliver_feishu(
                             )
                         else:
                             if caption and caption.strip():
+                                message_attempted = True
                                 cap_json = _send_feishu_message(
                                     transport,
                                     cfg,
@@ -548,6 +664,7 @@ def deliver_feishu(
                                         reason="caption send rejected",
                                     )
                             if result is None:
+                                message_attempted = True
                                 msg_json = _send_feishu_message(
                                     transport,
                                     cfg,
@@ -574,11 +691,8 @@ def deliver_feishu(
                                         message_id=message_id,
                                     )
         except HTTPError as error:
-            err_bytes = error.read(RESPONSE_LIMIT) if hasattr(error, "read") else b""
-            if (
-                _extract_feishu_error_code(err_bytes)
-                == FEISHU_MISSING_UPLOAD_SCOPE_CODE
-            ):
+            err_bytes = b"" if message_attempted else error.read(RESPONSE_LIMIT)
+            if _extract_feishu_error_code(err_bytes) == FEISHU_MISSING_UPLOAD_SCOPE_CODE:
                 result = DeliveryResult(
                     status="missing_upload_scope",
                     channel="feishu",
@@ -586,13 +700,13 @@ def deliver_feishu(
                 )
             else:
                 result = DeliveryResult(
-                    status="failed",
+                    status=_message_post_status(error) if message_attempted else "failed",
                     channel="feishu",
                     reason=f"HTTP {error.code}",
                 )
         except Exception as error:
             result = DeliveryResult(
-                status="failed",
+                status=_message_post_status(error) if message_attempted else "failed",
                 channel="feishu",
                 reason=_safe_error_reason(error),
             )
@@ -913,6 +1027,10 @@ def _build_parser() -> argparse.ArgumentParser:
         default=True,
     )
 
+    notice = subparsers.add_parser("feishu-notice", help="Send a private no-QR notice.")
+    notice.add_argument("--slot", required=True)
+    notice.add_argument("--config", type=Path)
+
     icloud = subparsers.add_parser(
         "icloud", help="Deliver QR via shared iCloud Drive fallback."
     )
@@ -948,6 +1066,16 @@ def _format_input_error(error: Exception) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.command == "feishu-notice":
+        try:
+            result = deliver_feishu_notice(args.slot, config_path=args.config)
+        except (OSError, ValueError, KeyError, RecursionError):
+            print(json.dumps({
+                "status": "invalid_input", "reason": "invalid notice input or state",
+            }))
+            return 1
+        print(json.dumps(asdict(result), ensure_ascii=False))
+        return 0 if result.status == "sent" else 1
     if args.command == "feishu":
         try:
             result = deliver_feishu(

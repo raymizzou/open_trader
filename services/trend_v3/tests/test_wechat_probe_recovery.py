@@ -31,6 +31,200 @@ def pause_visual(host):
     assert result["status"] == "login_security"
 
 
+def test_hourly_login_refresh_until_recovered(host, monkeypatch):
+    from daily_wechat_probe import ProbeResult
+
+    assert host.tick("2026-12-01T16:00:00").startswith("tab created")
+    assert host.skill("probe", {
+        "observed_at": "2026-12-01T16:03:00+08:00",
+        "blocker": "login_security", "source": "fixture/routine-login",
+    })["status"] == "login_security"
+    probe = ProbeResult("mini_program_closed", login_window_visible=True)
+    monkeypatch.setattr(host.launcher, "probe_wechat_window", lambda: probe)
+    original, _ = host.actions.events[0]
+    for index, slot in enumerate((
+        "2026-12-01T17:00:00", "2026-12-01T18:00:00", "2026-12-02T00:00:00",
+    ), start=2):
+        assert host.tick(slot) == "scheduled notice submitted"
+        assert len(host.actions.events) == index
+        terminal, notice = host.actions.events[-1]
+        assert terminal == original
+        assert "capture_wechat_qr.py capture --refresh" in notice
+        assert host.tick(slot) == "slot already handled"
+        assert len(host.actions.events) == index
+
+    probe = ProbeResult("window_visible", window_key="11:42")
+    evidence = board(
+        "2026-12-02T00:05:00", "2026-12-02T00:00+08:00", [group("美元")],
+    )
+    assert host.skill("recover", evidence | {
+        "remote_recovery": {"mode": "direct", "window_visible": True},
+    })["status"] == "recovered"
+    assert host.tick("2026-12-02T01:00:00") == "scheduled notice submitted"
+    assert "capture_wechat_qr.py capture --refresh" not in host.actions.events[-1][1]
+    assert grant_state(host)["active_incident"] is None
+
+
+def test_hourly_recovery_handoff(host, monkeypatch):
+    from daily_wechat_probe import ProbeResult
+
+    host.tick("2026-12-01T16:00:00")
+    assert host.skill("probe", {
+        "observed_at": "2026-12-02T14:03:00+08:00",
+        "blocker": "login_security", "source": "fixture/routine-login",
+    }, slot="2026-12-02T14:00+08:00")["status"] == "login_security"
+    probe = ProbeResult("mini_program_closed", login_window_visible=True)
+    monkeypatch.setattr(host.launcher, "probe_wechat_window", lambda: probe)
+    assert host.tick("2026-12-02T15:00:00") == "scheduled notice submitted"
+    old_terminal, old_prompt = host.actions.events[-1]
+    assert "capture_wechat_qr.py capture --refresh" in old_prompt
+
+    probe = ProbeResult("mini_program_closed")
+
+    def reopen_after_scan():
+        nonlocal probe
+        probe = ProbeResult("window_visible", "11:42")
+        return True
+
+    monkeypatch.setattr(host.launcher, "reopen_wechat_window", reopen_after_scan)
+    assert host.tick("2026-12-02T16:00:00").startswith("tab created")
+    assert len(host.actions.events) == 3
+    new_terminal, new_prompt = host.actions.events[-1]
+    assert new_terminal != old_terminal
+    assert new_prompt.startswith(
+        "Initialize the scheduled daily session for 2026-12-03"
+    )
+    assert "只读检查" in new_prompt and "capture_wechat_qr.py" not in new_prompt
+    assert "deliver_qr.py" not in new_prompt and "金融资产" in new_prompt
+    assert host.tick("2026-12-02T16:00:00") == "slot already handled"
+
+    evidence = board(
+        "2026-12-02T16:05:00", "2026-12-02T16:00+08:00", [group("美元")],
+    )
+    proof = {"mode": "qr", "window_visible": True}
+    assert host.skill("recover", evidence | {
+        "remote_recovery": proof,
+    })["status"] == "recovery_unverified"
+    assert host.skill("recover", evidence | {
+        "remote_recovery": proof | {"qr_cleanup_verified": True},
+    })["status"] == "recovered"
+    assert host.skill("status", {})["status"] == "ready"
+    assert grant_state(host)["active_incident"] is None
+    assert host.tick("2026-12-02T17:00:00") == "scheduled notice submitted"
+    assert host.actions.events[-1][0] == new_terminal
+
+    assert host.skill("probe", {
+        "observed_at": "2026-12-03T15:04:00+08:00",
+        "blocker": "login_security", "source": "fixture/routine-login",
+    }, slot="2026-12-03T15:00+08:00")["status"] == "login_security"
+    assert host.tick("2026-12-03T17:00:00").startswith("tab created")
+    last_terminal, last_prompt = host.actions.events[-1]
+    assert last_terminal not in (old_terminal, new_terminal)
+    assert last_prompt.startswith(
+        "Initialize the scheduled daily session for 2026-12-04"
+    )
+    assert "recover --reverify-token" in last_prompt
+    assert "capture_wechat_qr.py" not in last_prompt
+
+
+@pytest.mark.parametrize(("already_paused", "handoff"), [
+    pytest.param(False, "visible", id="first"),
+    pytest.param(True, "visible", id="retry"),
+    pytest.param(True, "cleaned", id="cleaned-retry"),
+    pytest.param(True, "unavailable", id="unavailable-retry"),
+])
+def test_qr_cleanup_pending_survives_hourly_handoff(
+    host, monkeypatch, redeem, already_paused, handoff,
+):
+    from daily_wechat_probe import ProbeResult
+
+    host.tick("2026-12-01T16:00:00")
+    if already_paused:
+        assert host.skill("probe", {
+            "observed_at": "2026-12-02T14:03:00+08:00",
+            "blocker": "login_security", "source": "fixture/routine-login",
+        }, slot="2026-12-02T14:00+08:00")["status"] == "login_security"
+    probe = ProbeResult("mini_program_closed", login_window_visible=True)
+    monkeypatch.setattr(host.launcher, "probe_wechat_window", lambda: probe)
+    assert host.tick("2026-12-02T15:00:00") == "scheduled notice submitted"
+    old_terminal, _ = host.actions.events[-1]
+    blocker = {
+        "observed_at": "2026-12-02T15:05:00+08:00",
+        "blocker": "login_security", "source": "fixture/unverified-qr-cleanup",
+        "qr_cleanup_pending": True,
+    }
+    if already_paused:
+        result = host.skill("recover", blocker | {"refresh_blocker": True})
+    else:
+        result = host.skill("probe", blocker)
+    assert result["status"] == "login_security"
+    assert host.skill("status", {}) == {
+        "status": "login_security", "qr_cleanup_pending": True,
+    }
+    if handoff == "cleaned":
+        assert host.skill("recover", {
+            "observed_at": "2026-12-02T15:07:00+08:00",
+            "blocker": "login_security", "source": "fixture/confirmed-original-cleanup",
+            "refresh_blocker": True,
+            "remote_recovery": {
+                "mode": "qr", "qr_cleanup_verified": True,
+                "pending_qr_cleanup_verified": True,
+            },
+        })["status"] == "login_security"
+        assert host.skill("status", {}) == {"status": "login_security"}
+    if handoff == "unavailable":
+        assert host.tick("2026-12-02T16:00:00").startswith("tab created")
+        new_terminal, notice = host.actions.events[-1]
+        assert new_terminal != old_terminal and "capture_wechat_qr.py" not in notice
+        assert host.tick("2026-12-02T17:00:00") == "visual checks paused"
+        assert len(host.actions.events) == 3
+        return
+
+    probe = ProbeResult("window_visible", window_key="11:42")
+    assert host.tick("2026-12-02T16:00:00").startswith("tab created")
+    new_terminal, notice = host.actions.events[-1]
+    assert new_terminal != old_terminal
+    token = grant_state(host)["reverify"]["token"]
+    assert token and f"recover --reverify-token {token}" in notice
+
+    evidence = board(
+        "2026-12-02T16:05:00", "2026-12-02T16:00+08:00", [group("美元")],
+    )
+    qr = {"mode": "qr", "window_visible": True}
+    now = "2026-12-02T16:06+08:00"
+    if handoff == "cleaned":
+        assert redeem(host, token, evidence, now=now)["status"] == "recovered"
+        return
+    for invalid in (
+        {},
+        {"remote_recovery": qr | {"qr_cleanup_verified": False}},
+        {"remote_recovery": {"mode": "direct", "window_visible": True}},
+        {"manual_confirmation": True},
+        {"remote_recovery": qr | {"qr_cleanup_verified": True}},
+    ):
+        assert redeem(host, token, evidence | invalid, now=now)[
+            "status"
+        ] == "recovery_unverified"
+    assert host.skill("recover", evidence | {"manual_confirmation": True})[
+        "status"
+    ] == "recovery_unverified"
+    assert "qr_cleanup_pending" in notice and "capture_wechat_qr.py" not in notice
+    assert host.skill("status", {}) == {
+        "status": "login_security", "qr_cleanup_pending": True,
+    }
+    state_path = host.root / "reports/_evidence/.hourly-visual.json"
+    state = json.loads(state_path.read_text())
+    assert {k: v for k, v in state.items() if k.startswith("qr_")} == {
+        "qr_cleanup_pending": True,
+    }
+    proof = {"remote_recovery": qr | {
+        "qr_cleanup_verified": True, "pending_qr_cleanup_verified": True,
+    }}
+    assert redeem(host, token, evidence | proof, now=now)["status"] == "recovered"
+    assert host.skill("status", {}) == {"status": "ready"}
+    assert "qr_cleanup_pending" not in json.loads(state_path.read_text())
+
+
 @pytest.mark.parametrize(("at", "slot"), [
     ("08:27", "08:27"), ("08:27", "07:00"), ("10:45", "08:00"),
     ("16:15", "08:00"),
@@ -100,6 +294,7 @@ def test_remote_recovery_unpauses_only_with_verified_window_and_qr_cleanup(host,
         "active_incident": {"kind": "login_blocked"},
         "last_reopen_blocked_at": "2026-12-01T16:04:00+08:00",
         "morning_refresh": {"outcome": "dispatched"},
+        "hourly_refresh": {"outcome": "dispatched"},
     })
     refresh = {
         "observed_at": "2026-12-02T08:03:00+08:00",
@@ -151,7 +346,9 @@ def test_remote_recovery_unpauses_only_with_verified_window_and_qr_cleanup(host,
     assert not {"login_hard_stop", "blocked_at", "active"}.intersection(state)
     probe_state = grant_state(host)
     assert probe_state["active_incident"] is None
-    assert not {"last_reopen_blocked_at", "morning_refresh"}.intersection(probe_state)
+    assert not {
+        "last_reopen_blocked_at", "morning_refresh", "hourly_refresh",
+    }.intersection(probe_state)
     assert host.skill("status", {}) == {"status": "ready"}
 
 
@@ -193,9 +390,15 @@ def test_outage_dispatches_tab_recovery_once_per_incident_and_retries_busy_tab(
 
     if delivery != "missing":
         assert host.tick("2026-12-01T16:00:00").startswith("tab created")
+    reopened = []
+    monkeypatch.setattr(
+        host.launcher, "reopen_wechat_window", lambda: reopened.append(True),
+    )
     monkeypatch.setattr(
         host.launcher, "probe_wechat_window",
-        lambda: ProbeResult("mini_program_closed", login_window_visible=True),
+        lambda: ProbeResult(
+            "mini_program_closed", login_window_visible=delivery != "tab_busy",
+        ),
     )
 
     def assert_reserved():
@@ -213,6 +416,7 @@ def test_outage_dispatches_tab_recovery_once_per_incident_and_retries_busy_tab(
         first = host.tick("2026-12-01T17:00:00")
         if delivery == "tab_busy":
             assert first == "original tab busy"
+            assert reopened == []
             incident = grant_state(host)["active_incident"]
             assert incident["recovery_outcome"] == "tab_busy"
             assert len(host.actions.events) == 1
@@ -227,15 +431,21 @@ def test_outage_dispatches_tab_recovery_once_per_incident_and_retries_busy_tab(
     incident = grant_state(host)["active_incident"]
     assert incident["recovery_outcome"] == "dispatched"
     assert "wechat-remote-recovery/SKILL.md" in host.actions.events[-1][1]
+    handled_hour = {
+        "idle": "2026-12-01T17:00:00", "unknown": "2026-12-01T17:00:00",
+        "tab_busy": "2026-12-01T18:00:00", "missing": "2026-12-02T07:00:00",
+    }[delivery]
+    events = list(host.actions.events)
+    assert host.tick(handled_hour) == "slot already handled"
+    assert host.actions.events == events
     if delivery != "missing":
-        events = list(host.actions.events)
-        assert host.tick("2026-12-01T19:00:00") == (
-            "wechat unavailable (mini_program_closed)"
-        )
-        assert host.actions.events == events
+        assert host.tick("2026-12-01T19:00:00") == "scheduled notice submitted"
+        assert len(host.actions.events) == len(events) + 1
+        assert "2026-12-01T19:00+08:00" in host.actions.events[-1][1]
+        assert "capture_wechat_qr.py capture --refresh" in host.actions.events[-1][1]
     assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
     fallback = host.actions.events[-1][1]
-    assert "不要打开微信" in fallback and "冻结视觉证据池" in fallback
+    assert "恢复未完成时检查已有冻结视觉证据池" in fallback
     assert "held-exit-targets" in fallback and "publish-report" in fallback
     assert grant_state(host)["active_incident"]["id"] == incident["id"]
 
@@ -260,10 +470,10 @@ def test_opening_recovery_reserves_the_incident_before_creating_the_tab(
     assert host.tick("2026-12-01T16:00:00").startswith("tab created")
     [(_, prompt)] = host.actions.events
     assert "wechat-remote-recovery/SKILL.md" in prompt
-    assert host.tick("2026-12-01T17:00:00") == (
-        "wechat unavailable (mini_program_closed)"
-    )
+    assert host.tick("2026-12-01T16:00:00") == "slot already handled"
     assert len(host.actions.events) == 1
+    assert host.tick("2026-12-01T17:00:00") == "scheduled notice submitted"
+    assert len(host.actions.tabs) == 1 and len(host.actions.events) == 2
 
 
 def test_unavailable_probe_with_unreadable_ledger_only_wakes_for_observation(
@@ -333,7 +543,7 @@ def test_original_creation_retries_only_when_confirmed_not_sent(
     if failure == "unknown":
         assert grant_state(host)["active_incident"]["recovery_outcome"] == "dispatched"
         assert host.tick("2026-12-02T09:00:00") == (
-            "wechat unavailable (mini_program_closed)"
+            "launch outcome unknown; day reserved"
         )
         assert host.actions.events == []
     else:
@@ -384,7 +594,7 @@ def test_morning_0800_dispatches_single_qr_refresh_unless_hard_stopped(
     host.actions.send_timeout = delivery == "unknown"
 
     def assert_reserved():
-        reservation = grant_state(host)["morning_refresh"]
+        reservation = grant_state(host)["hourly_refresh"]
         assert reservation["outcome"] == "dispatched"
         assert reservation["day"] == "2026-12-02"
         assert reservation["blocked_at"] == blocked_at
@@ -394,11 +604,11 @@ def test_morning_0800_dispatches_single_qr_refresh_unless_hard_stopped(
     if hard_stop:
         assert first == "visual checks paused"
         assert len(host.actions.events) == events
-        assert "morning_refresh" not in grant_state(host)
+        assert "hourly_refresh" not in grant_state(host)
     elif delivery == "busy":
         assert first == "original tab busy"
         assert len(host.actions.events) == events
-        assert grant_state(host)["morning_refresh"]["outcome"] == "tab_busy"
+        assert grant_state(host)["hourly_refresh"]["outcome"] == "tab_busy"
     else:
         if delivery == "missing":
             assert first.startswith("tab created")
@@ -421,14 +631,17 @@ def test_morning_0800_dispatches_single_qr_refresh_unless_hard_stopped(
     host.actions.status = "idle"
     host.actions.send_timeout = False
     after = len(host.actions.events)
-    if delivery == "busy":
-        assert host.tick("2026-12-02T09:00:00") == "scheduled notice submitted"
+    for hour in (9, 10):
+        result = host.tick(f"2026-12-02T{hour:02}:00:00")
+        if hard_stop:
+            assert result == "visual checks paused"
+            continue
+        assert result == "scheduled notice submitted"
         assert "capture_wechat_qr.py capture --refresh" in host.actions.events[-1][1]
-        assert_reserved()
+        assert grant_state(host)["hourly_refresh"]["attempted_at"] == (
+            f"2026-12-02T{hour:02}:00:00+08:00"
+        )
         after += 1
-    else:
-        assert host.tick("2026-12-02T09:00:00") == "visual checks paused"
-    assert host.tick("2026-12-02T10:00:00") == "visual checks paused"
     assert len(host.actions.events) == after
 
 
@@ -445,9 +658,12 @@ def test_morning_retry_requires_a_matching_busy_reservation(host, monkeypatch):
         host.launcher, "probe_wechat_window",
         lambda: ProbeResult("mini_program_closed", login_window_visible=True),
     )
-    assert host.tick("2026-12-02T11:00:00") == "visual checks paused"
-    assert "morning_refresh" not in grant_state(host)
-    assert len(host.actions.events) == 1
+    assert "hourly_refresh" not in grant_state(host)
+    assert host.tick("2026-12-02T11:00:00") == "scheduled notice submitted"
+    reservation = grant_state(host)["hourly_refresh"]
+    assert reservation["blocked_at"] == "2026-12-02T10:03:00+08:00"
+    assert reservation["outcome"] == "dispatched"
+    assert len(host.actions.events) == 2
 
 
 @pytest.mark.parametrize("kind", ["wechat_not_running", "mini_program_closed"])
@@ -473,7 +689,7 @@ def test_host_skips_missing_window_and_deduplicates_across_kind_changes(
     )
     host.tick("2026-12-01T21:00:00")
     host.tick("2026-12-01T22:00:00")
-    assert len(alerts) == 1 and len(host.actions.events) == 2
+    assert len(alerts) == 1 and len(host.actions.events) == 4
 
     state = host.state / "wechat-probe-state.json"
     incident = json.loads(state.read_text())["active_incident"]
@@ -485,7 +701,7 @@ def test_host_skips_missing_window_and_deduplicates_across_kind_changes(
     prompt = host.actions.events[-1][1]
     assert "小时命令: " in prompt
     assert "held-exit-targets" in prompt and "publish-report" in prompt
-    assert "冻结" in prompt and "不要打开微信" in prompt
+    assert "恢复未完成时检查已有冻结视觉证据池" in prompt
     assert len(alerts) == 1
 
     result = ProbeResult("window_visible", window_key="100:200")
@@ -1034,8 +1250,10 @@ def test_still_blocked_requires_window_change_before_another_wake(
     window = "18:21"
     if change == "non_visible":
         probe("mini_program_closed")
-        assert host.tick("2026-12-01T19:00:00") == "visual checks paused"
+        assert host.tick("2026-12-01T19:00:00") == "scheduled notice submitted"
+        assert "capture_wechat_qr.py capture --refresh" in host.actions.events[-1][1]
         assert grant_state(host)["reverify"]["seen_non_visible"] is True
+        assert grant_state(host)["reverify"]["token"] is None
         window = "18:20"
     probe("window_visible", window)
     assert host.tick("2026-12-01T20:00:00") == "scheduled notice submitted"
@@ -1083,6 +1301,62 @@ def test_uncertain_original_send_preserves_the_reverify_grant(
     assert host.tick("2026-12-01T18:00:00") == "visual checks paused"
     assert grant_state(host)["reverify"] == grant
     assert len(host.actions.send_args) == 1
+
+
+@pytest.mark.parametrize("outcome", ["not_executed", "unknown"])
+def test_starting_reverify_retries_only_confirmed_nonlaunch(
+    paused_host, redeem, outcome,
+):
+    host, probe, _ = paused_host
+    probe("window_visible", "18:20")
+    prior_events = list(host.actions.events)
+    grants = []
+
+    def fail_startup(operation):
+        assert operation == "tab.new"
+        grant = grant_state(host)["reverify"]
+        assert grant["outcome"] == "dispatched" and grant["token"]
+        grants.append(grant)
+        if outcome == "not_executed":
+            app = str(host.home / ".local/bin/herdr-app")
+            raise FileNotFoundError(errno.ENOENT, "cli missing in fixture", app)
+        raise subprocess.TimeoutExpired(["herdr-app", operation], 10)
+
+    host.actions.on_tab_mutation = fail_startup
+    if outcome == "not_executed":
+        error = host.launcher.HerdrNotExecuted
+        message = "could not execute herdr-app"
+    else:
+        error = host.launcher.DispatchError
+        message = "dispatch outcome unknown"
+    with pytest.raises(error, match=message):
+        host.tick("2026-12-02T16:00:00")
+    assert host.actions.events == prior_events and len(grants) == 1
+    assert host.tick("2026-12-02T16:00:00") == "slot already handled"
+
+    host.actions.on_tab_mutation = lambda _: None
+    if outcome == "unknown":
+        assert host.tick("2026-12-02T17:00:00") == "visual checks paused"
+        assert host.actions.events == prior_events
+        assert grant_state(host)["reverify"] == grants[0]
+        return
+
+    assert grant_state(host)["reverify"]["token"] is None
+    assert host.tick("2026-12-02T17:00:00").startswith("tab created")
+    assert len(host.actions.events) == len(prior_events) + 1
+    new_grant = grant_state(host)["reverify"]
+    assert new_grant["token"] != grants[0]["token"]
+    assert new_grant["launch"] != grants[0]["launch"]
+    notice = host.actions.events[-1][1]
+    assert f"recover --reverify-token {new_grant['token']}" in notice
+    assert "capture_wechat_qr.py" not in notice
+    evidence = board(
+        "2026-12-02T17:05:00", "2026-12-02T17:00+08:00", [group("美元")],
+    )
+    now = "2026-12-02T17:06+08:00"
+    result = redeem(host, grants[0]["token"], evidence, now=now)
+    assert result["status"] == "recovery_unverified"
+    assert redeem(host, new_grant["token"], evidence, now=now)["status"] == "recovered"
 
 
 @pytest.mark.parametrize("invalid", ["forged", "expired", "public", "symlink"])
@@ -1286,9 +1560,9 @@ def test_probe_has_no_input_or_private_wechat_read_capability(probe_module):
 def test_morning_fallback_can_start_a_missing_original(host, monkeypatch):
     from daily_wechat_probe import ProbeResult
 
+    probe = ProbeResult("mini_program_closed")
     monkeypatch.setattr(
-        host.launcher, "probe_wechat_window",
-        lambda: ProbeResult("mini_program_closed"),
+        host.launcher, "probe_wechat_window", lambda: probe,
     )
     early_wake = host.tick("2026-12-02T07:00:00")
     assert early_wake.startswith("tab created")
@@ -1300,6 +1574,7 @@ def test_morning_fallback_can_start_a_missing_original(host, monkeypatch):
         f"Original immutable host launch ID: {receipt['launch']}. "
     )
     assert "wechat-remote-recovery/SKILL.md" in recovery
+    probe = ProbeResult("probe_unavailable")
     assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
     assert len(host.actions.tabs) == 1
     notice = host.actions.events[-1][1]
@@ -1531,7 +1806,8 @@ def test_scheduled_reopens_missing_mini_program_or_keeps_fallback(
     if outcome != "opened":
         assert "先完成上述恢复" in host.actions.events[-1][1]
         assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
-        assert "不要打开微信" in host.actions.events[-1][1]
+        assert "恢复未完成时检查已有冻结视觉证据池" in host.actions.events[-1][1]
+        assert len(reopened) == 2 * int(outcome != "visible_login")
         assert len(alerts) == 1
 
 
@@ -1569,15 +1845,19 @@ def test_scheduled_reopens_exited_wechat_only_once_per_blocker(
         return opened
 
     monkeypatch.setattr(host.launcher, "reopen_wechat_window", reopen)
-    expected = "scheduled notice submitted" if opened else "visual checks paused"
-    assert host.tick("2026-12-01T17:00:00") == expected
-    set_probe("wechat_not_running")
-    assert host.tick("2026-12-01T18:00:00") == "visual checks paused"
+    for hour in (17, 18):
+        set_probe("wechat_not_running")
+        slot = f"2026-12-01T{hour}:00:00"
+        assert host.tick(slot) == "scheduled notice submitted"
+        prompt = host.actions.events[-1][1]
+        assert ("capture_wechat_qr.py" in prompt) is (not opened)
+        assert host.tick(slot) == "slot already handled"
     marker = "2026-12-01T16:04:00+08:00"
-    assert attempted == [marker]
+    assert attempted == [marker, marker]
 
     set_probe("window_visible", "11:42")
-    assert host.tick("2026-12-01T19:00:00") == "scheduled notice submitted"
+    expected = "visual checks paused" if opened else "scheduled notice submitted"
+    assert host.tick("2026-12-01T19:00:00") == expected
     assert grant_state(host)["last_reopen_blocked_at"] == marker
 
 
@@ -1674,13 +1954,131 @@ def test_inconclusive_reprobe_preserves_morning_outage(host, monkeypatch, outage
 
     assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
     prompt = host.actions.events[-1][1]
-    assert "wechat-remote-recovery/SKILL.md" in prompt
+    assert "wechat-remote-recovery/SKILL.md" not in prompt
+    assert "不要打开微信" in prompt
     assert "冻结视觉证据池" in prompt and "publish-report" in prompt
     assert alerts == [outage] and attempts == [True]
     assert grant_state(host)["last_probe"] == {
         "status": outage, "checked_at": "2026-12-02T08:00:00+08:00",
         "window_key": None, "reprobe_status": "probe_unavailable",
     }
+
+
+def test_pending_qr_cleanup_preserves_morning_frozen_evidence(paused_host, monkeypatch):
+    from daily_wechat_probe import ProbeResult
+
+    host, _, _ = paused_host
+    original, _ = host.actions.events[0]
+    assert host.skill("recover", {
+        "observed_at": "2026-12-01T16:06:00+08:00",
+        "blocker": "login_security", "source": "fixture/unverified-qr-cleanup",
+        "refresh_blocker": True, "qr_cleanup_pending": True,
+    })["status"] == "login_security"
+    monkeypatch.setattr(
+        host.launcher, "probe_wechat_window",
+        lambda: ProbeResult("mini_program_closed", login_window_visible=True),
+    )
+
+    def unexpected_reopen():
+        pytest.fail("visible login must not trigger the reopen helper")
+
+    monkeypatch.setattr(host.launcher, "reopen_wechat_window", unexpected_reopen)
+    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
+    assert len(host.actions.events) == 2
+    terminal, notice = host.actions.events[-1]
+    assert terminal == original
+    for required in (
+        "不要打开微信、操作登录", "冻结视觉证据池", "held-exit-targets",
+        "已有经核实且适用于报告日的事实时", "publish-report", "零趋势动物 API",
+    ):
+        assert required in notice
+    for forbidden in (
+        "capture_wechat_qr.py", "deliver_qr.py", "open_trend_pro.swift",
+        "--reverify-token",
+    ):
+        assert forbidden not in notice
+    assert host.skill("status", {}) == {
+        "status": "login_security", "qr_cleanup_pending": True,
+    }
+    assert host.tick("2026-12-02T08:00:00") == "slot already handled"
+    assert host.tick("2026-12-02T09:00:00") == "visual checks paused"
+    assert len(host.actions.events) == 2
+
+
+@pytest.mark.parametrize("outage", ["wechat_not_running", "mini_program_closed"])
+def test_pending_cleanup_frozen_evidence_after_failed_reopen(
+    paused_host, monkeypatch, outage,
+):
+    from daily_wechat_probe import ProbeResult
+
+    host, _, _ = paused_host
+    original, _ = host.actions.events[0]
+    assert host.skill("recover", {
+        "observed_at": "2026-12-01T16:06:00+08:00",
+        "blocker": "login_security", "source": "fixture/unverified-qr-cleanup",
+        "refresh_blocker": True, "qr_cleanup_pending": True,
+    })["status"] == "login_security"
+    boundary_events = []
+
+    def probe():
+        boundary_events.append("probe")
+        return ProbeResult(outage, login_window_visible=False)
+
+    def reopen():
+        boundary_events.append("reopen")
+        return False
+
+    monkeypatch.setattr(host.launcher, "probe_wechat_window", probe)
+    monkeypatch.setattr(host.launcher, "reopen_wechat_window", reopen)
+    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
+    assert len(host.actions.events) == 2
+    terminal, notice = host.actions.events[-1]
+    assert terminal == original
+    for required in (
+        "不要打开微信、操作登录", "冻结视觉证据池", "held-exit-targets",
+        "已有经核实且适用于报告日的事实时", "publish-report", "零趋势动物 API",
+    ):
+        assert required in notice
+    for forbidden in (
+        "capture_wechat_qr.py", "deliver_qr.py", "open_trend_pro.swift",
+        "--reverify-token",
+    ):
+        assert forbidden not in notice
+    assert host.skill("status", {}) == {
+        "status": "login_security", "qr_cleanup_pending": True,
+    }
+    assert host.tick("2026-12-02T08:00:00") == "slot already handled"
+    assert boundary_events == ["probe", "reopen", "probe"]
+    assert len(host.actions.events) == 2
+
+
+def test_paused_morning_reprobe_preserves_frozen_evidence(paused_host, monkeypatch):
+    host, set_probe, _ = paused_host
+    original, _ = host.actions.events[0]
+    set_probe("wechat_not_running")
+    reopened = []
+
+    def reopen():
+        reopened.append(True)
+        set_probe("probe_unavailable")
+        return False
+
+    monkeypatch.setattr(host.launcher, "reopen_wechat_window", reopen)
+    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
+    assert reopened == [True] and len(host.actions.events) == 2
+    terminal, notice = host.actions.events[-1]
+    assert terminal == original
+    for required in (
+        "不要打开微信、操作登录", "冻结视觉证据池", "held-exit-targets",
+        "publish-report", "零趋势动物 API",
+    ):
+        assert required in notice
+    for forbidden in ("capture_wechat_qr.py", "deliver_qr.py", "open_trend_pro.swift"):
+        assert forbidden not in notice
+    assert host.skill("status", {}) == {"status": "login_security"}
+    assert host.tick("2026-12-02T08:00:00") == "slot already handled"
+    assert host.tick("2026-12-02T09:00:00") == "visual checks paused"
+    assert reopened == [True] and len(host.actions.events) == 2
 
 
 @pytest.mark.parametrize("problem", [
@@ -1746,7 +2144,7 @@ def test_confirmed_recovery_clears_exited_wechat_reservation(
     monkeypatch.setattr(
         host.launcher, "reopen_wechat_window", lambda: attempts.append(True),
     )
-    assert host.tick("2026-12-01T17:00:00") == "visual checks paused"
+    assert host.tick("2026-12-01T17:00:00") == "scheduled notice submitted"
     assert attempts == [True]
 
     set_probe("window_visible", "11:42")
@@ -1772,10 +2170,10 @@ def test_confirmed_recovery_clears_exited_wechat_reservation(
     }
     assert host.skill("board", blocker)["status"] == "login_security"
     set_probe("wechat_not_running")
-    assert host.tick("2026-12-01T19:00:00") == "visual checks paused"
+    assert host.tick("2026-12-01T19:00:00") == "scheduled notice submitted"
     assert grant_state(host)["last_reopen_blocked_at"] == "2026-12-01T18:10:00+08:00"
-    assert host.tick("2026-12-01T20:00:00") == "visual checks paused"
-    assert attempts == [True, True]
+    assert host.tick("2026-12-01T20:00:00") == "scheduled notice submitted"
+    assert attempts == [True, True, True]
 
 
 def test_reopened_same_window_can_replace_expired_reverify_grant(

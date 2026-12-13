@@ -52,8 +52,12 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 PROBE_LOCK_ATTEMPTS = 50
 PROBE_LOCK_DELAY = 0.1
 LOGIN_NOTICE = (
-    "微信出现登录或安全验证，趋势动物读榜已暂停。"
-    "请在官方微信手动处理，恢复后在原日报 tab 告知。"
+    "微信需要重新登录，趋势动物读榜已暂停。"
+    "常规恢复未完成时，主机会在后续整点继续检查。"
+)
+LOGIN_HARD_STOP_NOTICE = (
+    "微信出现安全验证，趋势动物读榜已暂停。"
+    "请在官方微信处理验证并打开趋势动物Pro。"
 )
 
 
@@ -2607,6 +2611,7 @@ def finish_probe_recovery(path, probe_state, status, *, verified):
     if status == "recovered":
         probe_state["active_incident"] = None
         probe_state.pop("last_reopen_blocked_at", None)
+        probe_state.pop("hourly_refresh", None)
         probe_state.pop("morning_refresh", None)
     if verified:
         probe_state["reverify"].update(
@@ -2626,6 +2631,16 @@ def verified_remote_recovery(payload):
     )
 
 
+def verified_pending_qr_cleanup(payload):
+    remote = payload.get("remote_recovery")
+    return (
+        isinstance(remote, dict)
+        and remote.get("mode") == "qr"
+        and remote.get("qr_cleanup_verified") is True
+        and remote.get("pending_qr_cleanup_verified") is True
+    )
+
+
 def login_blocker(payload):
     return payload.get("blocker") == "login_security" and board_text(
         payload.get("source")
@@ -2635,8 +2650,6 @@ def login_blocker(payload):
 def set_login_hard_stop(state, payload):
     if payload.get("hard_stop") is True:
         state["login_hard_stop"] = True
-    else:
-        state.pop("login_hard_stop", None)
 
 
 def record_login_blocker(state, payload, slot, observed):
@@ -2647,10 +2660,13 @@ def record_login_blocker(state, payload, slot, observed):
             or blocked_at is None
             or observed <= blocked_at
         ):
-            return
+            return False
     state.update(login_blocked=True, blocked_at=observed.isoformat(), slot=slot)
     set_login_hard_stop(state, payload)
+    if payload.get("qr_cleanup_pending") is True:
+        state["qr_cleanup_pending"] = True
     state.pop("active", None)
+    return True
 
 
 def apply_observation(
@@ -2669,10 +2685,15 @@ def apply_observation(
             host_reverify_verified or payload.get("refresh_blocker") is True
         ):
             if latest is None or observed_hour >= latest:
-                record_login_blocker(
+                recorded = record_login_blocker(
                     state, payload, observed_hour.isoformat(timespec="minutes"),
                     observed,
                 )
+                if (
+                    recorded and payload.get("qr_cleanup_pending") is not True
+                    and verified_pending_qr_cleanup(payload)
+                ):
+                    state.pop("qr_cleanup_pending", None)
                 if (
                     host_reverify_verified
                     and payload.get("refresh_blocker") is not True
@@ -2681,12 +2702,16 @@ def apply_observation(
             return empty | {"status": "login_security"}
         updated = page_time(payload)
         blocked_at = instant(state.get("blocked_at"))
+        if state.get("qr_cleanup_pending") is True and not (
+            verified_pending_qr_cleanup(payload) and verified_remote_recovery(payload)
+        ):
+            return empty | {"status": "recovery_unverified"}
         if not (
             blocked_at is not None and blocked_at < observed
             and (latest is None or observed_hour >= latest)
             and (
                 payload.get("manual_confirmation") is True
-                or host_reverify_verified
+                or (host_reverify_verified and "remote_recovery" not in payload)
                 or verified_remote_recovery(payload)
             )
             and visual_scope(payload)
@@ -2699,6 +2724,7 @@ def apply_observation(
         state.pop("active", None)
         state.pop("blocked_at", None)
         state.pop("login_hard_stop", None)
+        state.pop("qr_cleanup_pending", None)
         record_verified_visual(state, observed)
         return empty | {"status": "recovered"}
     if latest and slot < latest:
@@ -2708,7 +2734,8 @@ def apply_observation(
         record_login_blocker(state, payload, args.slot, observed)
         if already_blocked:
             return empty | {"status": "login_security"}
-        return empty | {"status": "login_security", "notice": LOGIN_NOTICE}
+        notice = LOGIN_HARD_STOP_NOTICE if state.get("login_hard_stop") else LOGIN_NOTICE
+        return empty | {"status": "login_security", "notice": notice}
     if state.get("login_blocked"):
         return empty | {"status": "login_security"}
     if slot != latest:
@@ -4055,7 +4082,8 @@ def probe_observation(state, args, payload, slot, observed, launched_at):
         record_login_blocker(state, payload, args.slot, observed)
         if already_blocked:
             return empty | {"status": "login_security"}
-        return empty | {"status": "login_security", "notice": LOGIN_NOTICE}
+        notice = LOGIN_HARD_STOP_NOTICE if state.get("login_hard_stop") else LOGIN_NOTICE
+        return empty | {"status": "login_security", "notice": notice}
     if state.get("login_blocked"):
         return empty | {"status": "login_security"}
     active = state.get("active", {})
@@ -4252,6 +4280,8 @@ def main():
             status = {"status": "login_security" if blocked else "ready"}
             if blocked and state.get("login_hard_stop") is True:
                 status["hard_stop"] = True
+            if blocked and state.get("qr_cleanup_pending") is True:
+                status["qr_cleanup_pending"] = True
             print(json.dumps(status))
             return 0
         if args.input is None:

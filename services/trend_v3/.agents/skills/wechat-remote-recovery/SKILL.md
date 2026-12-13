@@ -38,7 +38,7 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
 
 1. Launch the official app: `open -a /Applications/WeChat.app`.
 2. Run `capture_wechat_qr.py capture --max-restarts 2`. On the L1 `进入微信` / `切换账号` screen, the helper verifies the official login window and tries 「进入微信」 through macOS Accessibility. If the main `"微信"` window appears (`width >= 700, height >= 500`), capture returns `already_logged_in` (exit code `0`) with no QR image.
-   - If direct login does not finish within the bounded wait, the helper selects 「切换账号」 or `Switch Account`. On the phone-confirm screen it first presses 「取消」 or `Cancel` when needed. Continue with L2 once capture returns `qr_ready`. Stop and escalate immediately on any security challenge.
+   - If direct login does not finish within the bounded wait, the helper tries 「切换账号」 or `Switch Account` once. It checks the current official window, frontmost app, unambiguous control and security prompts. If the exact switch control has no accessibility press action, it can click inside that verified control. On the routine phone-confirm screen it first presses 「取消」 or `Cancel` when needed. It reads back after the attempt, including when the result is unknown. Continue with L2 once capture returns `qr_ready` and `qr_verified: true`. Stop and escalate immediately on any security challenge.
 3. Proceed directly to [Post-Login Reopening and Handoff](#post-login-reopening-and-handoff).
 
 ### L2: Routine Re-Login or QR Required (Second Screen Available)
@@ -83,8 +83,11 @@ Stop immediately, leave WeChat untouched, and escalate to the operator if any of
      - Hard-blocks `chat_id` and rejects insecure (`!= 0600`) or symlinked configs/env files and non-HTTPS or credential-bearing `api_base` URLs.
      - If Feishu returns error `99991672`, reports redacted `missing_upload_scope` (the app lacks `im:resource:upload` permission) without leaking `app_id`, `app_secret`, `receive_id`, or `tenant_access_token`.
      - Deletes `"$qr_path"` inside `finally` on both success and failure (surfacing `local_cleanup_ok: false` without resending if local removal fails after a confirmed send).
+     - Before sending the current verified QR, the scheduled tab records and reads back `qr_cleanup_pending: true` through the [daily report skill](../trend-v3-daily-report/SKILL.md#小时视觉观察). The shared pause stores a Boolean. Keep the image path and credential material out of the record.
+     - If the tab still sees routine login and cannot obtain a fresh QR, run `deliver_qr.py feishu-notice --slot "$slot" --config ~/.config/trend-animals/wechat-alert.json` with the Taipei slot from the hourly command. The scheduled marker and current Taipei hour must both match after the lock and before transmission. The command reserves one redacted text DM per slot. A notice that misses its hour stays unsent.
+     - Record `unknown` separately from `failed`. After an unconfirmed QR delivery, read back login and keep the reservation. Scheduled recovery uses the private Feishu recipient and checks again at eligible whole hours without a manual reply.
 
-   - **Optional explicit fallback (1:1 owner-shared iCloud Drive folder)**:
+   - **Optional explicit fallback for interactive recovery (1:1 owner-shared iCloud Drive folder)**:
 
      > **Important**: If `deliver_qr.py feishu` fails (such as `missing_upload_scope`), its `finally` cleanup has already removed `"$qr_path"`. Before switching to the opt-in iCloud fallback, run `capture_wechat_qr.py capture` again to recapture a fresh QR and pass its new `output_path`.
 
@@ -157,3 +160,4 @@ If a QR scan is required and the operator only has a single phone with no second
        ```
 
    - If `"local_cleanup_ok"` is `false` (for example when `deliver_qr.py` preserved a path whose inode/identity changed) or any captured `output_path` still exists on disk, do **not** run unconditional deletion on that path; surface `cleanup_error` to the operator and leave QR cleanup reported as unresolved.
+   - While the scheduled pause shows `qr_cleanup_pending: true`, keep the pause and avoid capturing or sending a new QR. Use the daily report recovery entry to attest cleanup of the original pending QR with `pending_qr_cleanup_verified: true` and `qr_cleanup_verified: true`. To resume reading, also prove the current visible board. If the board is unavailable, record the confirmed cleanup with the continuing login blocker.
