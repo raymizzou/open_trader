@@ -277,64 +277,72 @@ closure, final acceptance or merge; an unavailable reviewer does not delay it.
 Report actual publication/access failures. Verify the remote PR URL and exact
 head/base, and record checks and pending review status. Publication is a review
 handoff, not approval or readiness; claim dots has started only with observed evidence.
-After publication, Main automatically launches a fresh independent reviewer in a
-visible pane in the same task tab. Use `gpt-6.2-astra`, `xhigh` reasoning,
-`service_tier="default"`, `--sandbox read-only`, and `--ask-for-approval never`.
-The reviewer examines the exact published `base...head` diff and reports to Main.
-Main collects GitHub feedback from dots and Opus in parallel. Preserve confirmed
-findings from earlier reviews. Pin issue scope, the approved design intent,
-operating flow, explicit non-goals, PR URL, head/base SHAs and verification so
-review stays anchored to the approved design rather than imagined out-of-scope
-scenarios. Record local Astra review, external dots/Opus feedback, unresolved
-findings and exact-SHA CI results separately.
-No comments means no feedback observed, not completed review. A missing head CI
-run is not PASS. Follow the
-[authorized PR delivery loop](docs/operations/agent-verification.md#authorized-pr-delivery-loop)
-for feedback authority, repairs and worker handoff.
-Main remains the delivery owner. After publication/each push, before requesting
-or executing an authorized merge, and while review or CI is pending, freshly
-fetch PR state/head/base, exact-SHA checks, all review submissions, inline threads
-with resolution state and nested comments, and conversation comments. Paginate
-all collections. Use a durable task-owned wake/check mechanism and record its
-owner and next check; one snapshot is not an ongoing listener. Record comment
-dispositions and outstanding feedback with URL, blocking decision and owner.
-Batch routine scoped repairs with the existing worker, preserve TDD and protected
-assertions, then publish focused-check evidence and the fix commit in the relevant
-thread. Main may reply and resolve verified addressed threads only after the fix
-is published and verified; reading, assignment, outdated status or dispute is not
-resolution. Reply and track dispositions for top-level/review-body findings.
-Small real bugs that fit the approved scope and design flow are fixed
-automatically without artificial round limits. When a review finding demands
-unplanned subsystems or defense of excluded hypotheticals outside the approved
-design intent, Main declines the clearly out-of-scope demand directly with a
-recorded rationale and clarifies the approved design intent instead of patching
-blindly. Confirmed regressions introduced by the current diff to existing
-contracts or protections still block (even if the affected subsystem is an
-untouched non-goal) and must be fixed or explicitly dispositioned by Ray. Pause
-and confirm with Ray before expanding the approved design or changing any design
-expectation, contract, or existing test expectation. Keep ownership until the
-defined handoff or recorded stopping condition. Completed review and repaired
-blockers remain Main's responsibility. Report unfinished review, feedback and
-verification.
-Main requests Ray's merge approval only after local Astra review of the current
-head is complete, every confirmed P0/P1 finding within the approved scope and
-design intent (plus any confirmed regression this diff introduces to existing
-contracts or protections) has a published fix with focused verification and
-refreshed review or an explicit Ray disposition, and `CI / required` for the
-current PR candidate is `SUCCESS`. Review ends when the approved simple, working
-design is verified and confirmed blockers are fixed; do not expand code solely
-to defend every hypothetical scenario. Record declined out-of-scope or
-nonblocking items concisely in the merge handoff. After explicit
-authorization for that PR's merge, verify repository, base `main`, open state,
-expected head SHA and absence of conflicts. Then merge through GitHub with the
-expected head. Unknown mergeability needs a bounded metadata refresh. An actual
-conflict needs scoped resolution. Verify successful current PR `CI / required`
-before merge. Continue collecting pending dots/Opus feedback in parallel.
-Do not integrate through local `main` or direct push.
-See [CI identity](docs/operations/ci.md) and the
-[repository protections](docs/operations/repository-protection.md); use dated
-read-back evidence for settings. Old feature branches can still carry workflows
-that trigger duplicate runs; do not synchronize or push solely to remove them.
+
+After publication, Main automatically launches a fresh independent reviewer in
+a visible native Herdr pane in the same task tab. Use `gpt-6.2-astra`, `xhigh`
+reasoning, `service_tier="default"`, `--sandbox read-only`, and
+`--ask-for-approval never`. The reviewer reports to Main. Main collects GitHub
+feedback from dots and Opus in parallel. Record local Astra review, external
+dots/Opus feedback, Main's disposition ledger, and exact-SHA CI separately.
+
+Both Main and the independent reviewer must apply
+[review-disposition.md](docs/operations/review-disposition.md). Before dispatch,
+Main verifies the pinned SHA256 digests from the candidate object or staged
+index and prepares the Section 1 fixed inputs and Section 4 reviewer brief.
+Main records an evidence-based disposition for each finding in the Section 3
+ledger. The reviewer follows Section 2 to trace the approved flow and report
+once per round, grouped by root cause and affected consumers. Follow the
+[pin, offline update, and rollback rules](docs/operations/agent-verification.md#parallel-post-publication-review-and-delivery).
+
+Main owns delivery through the recorded stopping condition or accepted handoff.
+After publication and each push, before requesting or executing a merge, and
+at each pending review or CI check, Main freshly retrieves PR state, head, base,
+mergeability, exact-SHA checks, all review submissions, inline threads with
+resolution state and nested comments, and conversation comments. Paginate all
+collections. Use a durable task-owned wake/check mechanism and record the owner
+and next check. Empty comments establish only that no feedback was observed.
+A missing head CI run is unverified. Follow the
+[authorized PR delivery loop](docs/operations/agent-verification.md#authorized-pr-delivery-loop).
+
+Main assigns one batch of repairs to the existing worker. Automatically fix
+confirmed P0/P1 blockers and real bugs that fit the approved scope and design
+flow. Preserve TDD, negative assertions, and directly affected consumer checks.
+Record advisory P2/P3 items without a blanket fix round when behavior is verified
+and the required proof is complete. When Main declines an out-of-scope demand,
+Main records the rationale and clarifies the approved design intent to the
+reviewer. Treat any confirmed regression introduced
+by the current diff to existing contracts or protections as a blocker. This
+includes financial, identity, `UNKNOWN` resource ownership, and no-replay
+protections, regardless of severity label, changed lines, or subsystem scope.
+Fix the regression or obtain Ray's explicit disposition. Confirm with Ray in
+normal chat before expanding the approved design or changing any design
+expectation, contract, or existing test expectation. Reviewer `PASS` or
+"no blockers" output does not substitute for Main's disposition. A material
+proof gap on the current candidate blocks the approval request.
+
+Under the 2026-10-23 reply and resolution authority, Main posts the fix commit
+and focused-check evidence in each relevant thread. Resolve inline threads only
+after publication and verification. Reply to top-level comments and review-body
+findings and track their dispositions.
+
+Main requests Ray's merge approval only after the current-head local Astra
+review and the Section 3 disposition ledger are complete. Every confirmed
+blocker, real in-scope bug, and protected regression needs a published fix with
+focused verification and refreshed review, or Ray's explicit disposition.
+Close material proof gaps and verify `CI / required` is `SUCCESS` on the
+current PR candidate. Record declined out-of-scope and nonblocking items in the
+merge handoff.
+
+After explicit authorization, verify the repository, base `main`, open PR
+state, expected head SHA, absence of conflicts, and `CI / required` success on
+the current candidate. Use a bounded metadata refresh for unknown mergeability
+and resolve actual conflicts within scope. Merge through GitHub with the
+expected head. Continue collecting pending dots/Opus feedback in parallel.
+Do not integrate through local `main` or direct push. See
+[CI identity](docs/operations/ci.md) and the
+[repository protections](docs/operations/repository-protection.md). Use dated
+read-back evidence for settings. Old feature branches can carry workflows that
+trigger duplicate runs. Do not synchronize or push solely to remove them.
 
 ## OpenTrader PR review publication
 

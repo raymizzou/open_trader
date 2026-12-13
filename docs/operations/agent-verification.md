@@ -412,24 +412,76 @@ hc run --bg --json --name <task-reviewer> --cwd <approved-worktree>
   -c 'service_tier="default"' <initial-task>
 ```
 
-Verify the effective `gpt-6.2-astra`, `xhigh` and default tier, and the read-only
-policy. Give the reviewer the exact target, approved design intent, real
-operating flow/assumptions, explicit non-goals, approved contract, and focused
-verification evidence. Instruct the reviewer to evaluate the diff against that
-approved design intent rather than inventing out-of-scope threat models or
-unplanned subsystems or files. The reviewer uses Git read-only and reports to Main.
-Main collects external dots/Opus GitHub feedback in parallel. Preserve findings
-from earlier reviews and assess them against the current candidate.
+Verify the effective `gpt-6.2-astra` model, `xhigh` reasoning, default tier,
+and read-only policy. The reviewer uses Git read-only and reports to Main.
+Main collects external dots/Opus GitHub feedback in parallel.
 
-Pin issue requirements, PR URL, current state and immutable head/base SHAs, checks
-and verification limits. Published review uses `git diff <base>...<head>`; an
-explicit unpublished local-only review uses `git diff --cached`; personal
-control-file review uses the exact diff against the backed-up sources. Record
-local Astra review, external dots/Opus feedback, unresolved findings and
-exact-SHA CI separately. Record each review's target, evidence, result and
+Main and the independent reviewer must apply
+[review-disposition.md](review-disposition.md) on each initial review and
+re-review. Before dispatch, Main verifies both pins as described below, prepares
+the Section 1 fixed inputs and Section 4 brief, and attaches Sections 1–3 or
+directs the reviewer to the hash-verified candidate object or staged index.
+The reviewer performs the Section 1 identity and context checks and submits
+one report per round grouped by root cause under Section 2.
+
+- Published PR reviews pin the PR URL, state, and full base and head SHAs. Use
+  `git diff <base>...<head>`.
+- Explicitly unpublished local-only reviews use the Section 1 staged-index
+  target.
+- Personal control-file reviews use the exact diff against the backed-up source
+  files in the Section 4 candidate and context fields.
+
+The following files are verbatim copies from Agent Harness commit
+`056ef6b38c8fe2c7beeeedae2a95f8486d57699f`:
+
+- `docs/review-disposition.md` is installed at
+  [review-disposition.md](review-disposition.md). SHA256
+  `8721cd9def9a8bbaac6e67ca52e98e6627a3a4c6029b5ef3e103ea601c5ebc45`.
+- `docs/review-disposition-cases.md` is installed at
+  [review-disposition-cases.md](review-disposition-cases.md). SHA256
+  `dc53cd017a18a689a52d22d173710078f2c94d80434c009bb02a4bf50926232f`.
+  This is the synthetic offline acceptance companion. The disposition process
+  can run independently of it.
+
+Before dispatch, run the pair of checks that matches the review target. For a
+committed candidate, set `review_head` to the full pinned head SHA. Enable
+`pipefail` so a failed Git read makes the pipeline fail. Stop before dispatch
+if either Git read fails or either SHA256 digest differs from its pin above.
+
+```bash
+set -o pipefail
+
+# Published or committed candidate
+git show "${review_head}:docs/operations/review-disposition.md" | shasum -a 256
+git show "${review_head}:docs/operations/review-disposition-cases.md" | shasum -a 256
+
+# Explicitly unpublished local-only staged candidate
+git show :docs/operations/review-disposition.md | shasum -a 256
+git show :docs/operations/review-disposition-cases.md | shasum -a 256
+```
+
+**Offline update.** In an isolated OpenTrader branch and PR, replace both files
+together with exact byte copies from the selected Agent Harness commit. Verify
+byte parity and relative links offline. Hash the working-tree copies with
+`shasum -a 256` only during offline update maintenance before staging. Update
+the source commit and both pins in the same PR. Keep the copies verbatim.
+Personal rules and installed Skills require their own explicit updates.
+
+**Rollback.** Use an isolated PR for either rollback.
+
+- To roll back a later update, restore `docs/operations/review-disposition.md`,
+  `docs/operations/review-disposition-cases.md`, and the call-site pins together
+  from the previous OpenTrader commit. Verify both SHA256 digests from the
+  rollback candidate's Git objects and run `git diff --check`.
+- To roll back the initial adoption, remove both files and restore the
+  pre-adoption review handoff sections in `AGENTS.md` and
+  `docs/operations/agent-verification.md` together. Confirm both removed paths
+  are absent from the candidate tree and run `git diff --check`.
+
+Record local Astra review, external dots/Opus feedback, Main's disposition ledger,
+and exact-SHA CI separately. Record each review's target, evidence, result, and
 limits. When head or base changes, assess findings against the new target and
-refresh applicable review and CI evidence. This does not require pushing or
-rebasing solely because main advanced.
+refresh applicable review and CI evidence.
 
 Main owns a durable task-specific wake/check mechanism while external review or
 CI is pending. Record the mechanism/handle, monitoring owner, last retrieval and
@@ -458,51 +510,43 @@ CI plus the separately authorized main-only manual workflow. Follow the
 [mandatory PR coverage rule](ci.md) for trigger changes; this feedback procedure
 does not authorize manual dispatch, changing checks or bypassing failed CI.
 
-Assess all historical and new findings from local Astra and dots/Opus against
-current code and the approved contract. Record each thread's state and the
-disposition and owner of each top-level or review-body finding. Those comments
-have no resolve flag. List
-outstanding items with URL, severity, blocking decision, repair evidence and owner.
-Outdated markers, green CI and old summaries do not establish resolution. Valid
-unresolved blockers prevent a review-ready claim; advisory items may remain with
-a recorded nonblocking disposition and owner.
+Main applies the Section 3 ledger in [review-disposition.md](review-disposition.md)
+to all local Astra and external dots/Opus findings. Record each disposition with
+its source URL, evidence, blocking decision, and owner. Record inline thread
+state separately. Track top-level and review-body findings in the ledger.
 
-Assign routine scope-local findings as one whole repair batch to the existing
-worker. Small real bugs that fit the approved scope and design flow are fixed
-automatically without artificial round limits, preserving TDD,
-financial/identity/UNKNOWN/no-replay protections, negative assertions and
-directly affected consumer verification. After focused checks,
-Main stages/commits/pushes only task changes to the same open PR under standing
-publication authority and refreshes independent review and feedback. Main replies
-in each relevant thread with the fix, published commit and validation evidence.
-The 2026-10-23 authorization covers these replies and verified resolutions.
-Resolve only after the actual fix is published and verified, then read back the
-thread state. Never resolve merely because a finding was read, assigned, outdated
-or disputed. Reply with and track the disposition of top-level/review-body findings.
-A review result is not GitHub APPROVE or merge authority.
+Assign one repair batch to the existing worker. Automatically fix confirmed
+P0/P1 blockers and real bugs that fit the approved scope and design flow, even
+when labeled P2 or advisory. Preserve TDD and directly affected consumer checks.
+Record advisory-only P2/P3 items without a blanket fix round when behavior is
+verified and proof is complete. Confirmed regressions the current diff introduces
+to existing contracts or protections always block, including regressions in
+financial, identity, `UNKNOWN` resource ownership, no-replay protections, and
+negative assertions. Severity labels, unchanged lines, and non-goal subsystems
+do not waive this rule. Fix and re-verify these regressions or obtain Ray's
+explicit disposition.
 
-Treat design-intent drift and expectation changes as the required confirmation
-breakpoint:
+Reviewer `PASS` or "no blockers", empty comments, outdated markers, and green CI
+do not establish resolution or replace missing current-candidate verification.
+Supply any missing material proof before requesting merge approval. When Main
+declines out-of-scope hypothetical enhancements or unplanned subsystems, Main
+records the nonblocking rationale in the Section 3 ledger and clarifies the
+approved design intent to the reviewer through the existing local or PR channel.
+Reopen those findings only on new candidate evidence. Confirm with Ray in
+concise normal chat before expanding the approved design or changing any design
+expectation, contract, or existing test expectation or fixture semantics.
+Continue independent in-scope work where possible. Record any disputed or blocked
+decision with its reason, the decision needed, and the next owner.
 
-- When a review finding conflicts with the approved scope, operating flow, or
-  explicit non-goals (demanding defense of excluded hypotheticals or unplanned
-  persistence, migrations, or subsystems), Main declines clearly out-of-scope
-  demands directly with a recorded nonblocking rationale and clarifies the
-  approved design intent to the reviewer rather than patching blindly. Pause and
-  confirm with Ray before implementing if the finding exposes a genuine gap that
-  warrants expanding the approved design.
-- Confirmed regressions introduced by the current diff to existing contracts or
-  protections are never declined as out-of-scope merely because the affected
-  subsystem is a non-goal; fix them or obtain Ray's explicit disposition.
-- Whenever a proposed repair would change any design expectation, contract, or
-  existing test expectation or fixture semantics, pause and confirm with Ray in
-  concise normal chat first; never silently adjust design or test expectations
-  to satisfy a review comment.
-
-Continue independent in-scope work where possible. A comment is evidence to
-assess, not authority to alter the approved contract. Report disputed or
-externally blocked decisions with the reason, decision needed and next owner;
-do not weaken tests, retry until green or run duplicate full suites.
+After focused checks, Main stages, commits, and pushes only task changes to the
+same open PR under standing publication authority. Refresh independent review
+and feedback. Main replies in relevant threads with the published fix commit
+and focused-check evidence. The 2026-10-23 authorization covers these replies
+and verified resolutions. Resolve an inline thread only after the fix is
+published and verified. Read back the resolution state. Reply to top-level
+comments and review-body findings and track the dispositions in the ledger.
+Reviewer results provide evidence to Main. GitHub approval and merge require
+their applicable authority.
 
 After merge, repairs require a new isolated branch and PR and separate merge
 authorization. Track final exact main SHA, run, attempt and actual CI result;
@@ -512,23 +556,27 @@ actual conflicts within scope; preserve other workers' commits and test intent.
 
 ### Review completion, authorized merge and stopping conditions
 
-Main actively requests Ray's merge approval only after all of these conditions
-hold for the current PR candidate:
+Main actively requests Ray's merge approval only when all four conditions hold
+for the current PR candidate.
 
-- The local `gpt-6.2-astra` reviewer (`xhigh`, default tier) has completed the
-  independent review of the current published head and base.
-- Every confirmed P0/P1 finding within the approved scope and design intent —
-  plus any confirmed regression introduced by the current diff to existing
-  contracts or protections — has a published fix with focused verification and
-  refreshed independent review, or an explicit disposition from Ray.
-- The exact PR candidate for the current head has `CI / required` at `SUCCESS`.
+1. The local `gpt-6.2-astra` reviewer (`xhigh`, default tier) has completed the
+   current published `base...head` review under
+   [review-disposition.md](review-disposition.md). Main has completed the
+   Section 3 disposition ledger. A reviewer verdict alone cannot satisfy this
+   condition.
+2. Every confirmed blocker has a published fix with focused verification and
+   refreshed current-candidate review, or Ray's explicit disposition. This
+   includes confirmed P0/P1 findings, real in-scope bugs, and regressions the
+   diff introduces to existing contracts or protections, including financial,
+   identity, `UNKNOWN`, no-replay, and negative assertions.
+3. All material verification and proof gaps on the current candidate are closed.
+   Record a reason and owner for each nonblocking advisory or declined
+   out-of-scope item. Advisory P2/P3 items can remain with that disposition.
+4. `CI / required` from GitHub Actions (app ID 15368) is `SUCCESS` on the
+   exact current PR candidate.
 
-Review does not require proving that every imagined or out-of-scope failure mode
-is impossible; it ends once the approved simple, working design passes focused
-verification, confirmed blockers are resolved, and `CI / required` is
-`SUCCESS`. Record fresh complete feedback, declined out-of-scope items with
-their rationale, and all dispositions concisely in the merge handoff. Unfinished
-verification, review and repair work remains Main-owned. Continue pending
+Record fresh complete feedback and concise dispositions in the merge handoff.
+Main owns unfinished verification, review, and repairs. Continue pending
 dots/Opus collection alongside delivery.
 
 After explicit user authorization for that PR's GitHub merge, Main verifies the
