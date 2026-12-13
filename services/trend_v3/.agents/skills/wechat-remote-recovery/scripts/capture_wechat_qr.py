@@ -1308,6 +1308,8 @@ def capture_qr(
         stale_fingerprints: set[str] = set()
         restart_limit = 1 if refresh else max_restarts
         final_non_ready_reason = "qr_decode_failed"
+        switch_attempted = False
+        switch_confirmed = False
 
         def analyze_frame(image_path: Path) -> tuple[list[str], list[str]]:
             analyze = (
@@ -1358,9 +1360,9 @@ def capture_qr(
             last_non_ready_status = "qr_not_ready"
             last_non_ready_reason = "login_window_not_found"
             quick_relogin_deadline: float | None = None
-            switch_attempted = False
             while True:
                 current_routine_login = False
+                switched_to_qr_page = False
                 if not family:
                     try:
                         roots, family = wechat_processes(
@@ -1589,6 +1591,14 @@ def capture_qr(
                                                             ocr_lines
                                                         )
                                                     )
+                                                    switched_to_qr_page = (
+                                                        switch_confirmed
+                                                        and any(
+                                                            line.strip()
+                                                            in ("扫码登录", "仅传输文件")
+                                                            for line in ocr_lines
+                                                        )
+                                                    )
                                                     has_stale_qr = any(
                                                         _qr_fingerprint(p)
                                                         in stale_fingerprints
@@ -1683,6 +1693,7 @@ def capture_qr(
                                                         if (
                                                             quick_relogin_deadline
                                                             is None
+                                                            and not switch_attempted
                                                         ):
                                                             next_login_action = (
                                                                 "enter_wechat"
@@ -1698,6 +1709,8 @@ def capture_qr(
                                                     elif _has_routine_login_text(
                                                         ocr_lines
                                                     ):
+                                                        if switched_to_qr_page:
+                                                            refresh_pending = False
                                                         if refresh_pending:
                                                             current_routine_login = (
                                                                 False
@@ -1827,6 +1840,7 @@ def capture_qr(
                                     )
                                     continue
                                 switch_attempted = True
+                                switch_confirmed = acted is True
                                 # Read back the screen even if the action outcome is unknown.
                                 continue
                             if fast_restart:
@@ -1841,7 +1855,7 @@ def capture_qr(
                 sleeper(step)
 
             if (
-                switch_attempted
+                (switch_attempted and not switched_to_qr_page)
                 or not (current_routine_login and last_login_wid is not None)
             ):
                 if owns_output:

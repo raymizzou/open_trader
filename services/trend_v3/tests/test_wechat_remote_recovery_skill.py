@@ -4032,6 +4032,68 @@ def test_routine_login_qr_fallback(tmp_path, skill_scripts) -> None:
             assert result.output_path is None and not out.exists()
 
 
+@pytest.mark.parametrize("refresh", [False, True], ids=["capture", "refresh"])
+@pytest.mark.parametrize("switch_outcome", ["confirmed", "unknown", "challenge"])
+def test_confirmed_switch_blurry_qr_keeps_bounded_restart(
+    tmp_path, skill_scripts, refresh, switch_outcome,
+) -> None:
+    from capture_wechat_qr import capture_qr
+
+    window = {
+        "layer": 0, "owner": "WeChat", "pid": 101, "name": "微信",
+        "window_number": 98, "is_onscreen": True, "width": 280, "height": 380,
+    }
+    clock = 0.0
+    actions = []
+    restarts = []
+    output = tmp_path / "login.png"
+    fresh_png = b"\x89PNG\r\n\x1a\nnew-verified-frame"
+
+    def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def act(action, _wid, _pids):
+        actions.append(action)
+        return action == "enter_wechat" or switch_outcome != "unknown"
+
+    def read_screen(_path):
+        if "switch_to_qr" not in actions:
+            return ["进入微信", "切换账号"]
+        if switch_outcome == "challenge":
+            return ["扫码登录", "安全验证 请拖动滑块"]
+        return ["扫码登录", "仅传输文件"]
+
+    result = capture_qr(
+        output_path=output, refresh=refresh, max_restarts=1,
+        login_window_timeout=2.0, quick_relogin_timeout=1.0, poll_interval=1.0,
+        ps_runner=_fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n"),
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [window],
+        capture_runner=lambda _wid, path: path.write_bytes(
+            fresh_png if restarts else b"blurred-frame"
+        ),
+        qr_decoder=lambda path: (
+            ["https://login.weixin.qq.com/l/FreshRestart123"]
+            if path.read_bytes() == fresh_png else []
+        ),
+        screen_text_reader=read_screen,
+        quick_relogin_runner=act,
+        restart_runner=restarts.append,
+        monotonic=lambda: clock, sleep=sleep,
+    )
+    assert actions == ["enter_wechat", "switch_to_qr"]
+    if switch_outcome == "confirmed":
+        assert result.status == "qr_ready"
+        assert result.restarts == 1 and restarts == [{101}]
+        assert result.qr_verified is True and output.read_bytes() == fresh_png
+    else:
+        assert result.status == (
+            "security_challenge" if switch_outcome == "challenge" else "qr_not_ready"
+        )
+        assert result.restarts == 0 and not restarts and not output.exists()
+
+
 def test_default_quick_relogin_action_preserves_ax_challenge(
     skill_scripts, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

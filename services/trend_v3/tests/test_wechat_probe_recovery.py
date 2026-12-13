@@ -1205,6 +1205,62 @@ def test_uncertain_original_send_preserves_the_reverify_grant(
     assert len(host.actions.send_args) == 1
 
 
+@pytest.mark.parametrize("outcome", ["not_executed", "unknown"])
+def test_starting_reverify_retries_only_confirmed_nonlaunch(
+    paused_host, redeem, outcome,
+):
+    host, probe, _ = paused_host
+    probe("window_visible", "18:20")
+    prior_events = list(host.actions.events)
+    grants = []
+
+    def fail_startup(operation):
+        assert operation == "tab.new"
+        grant = grant_state(host)["reverify"]
+        assert grant["outcome"] == "dispatched" and grant["token"]
+        grants.append(grant)
+        if outcome == "not_executed":
+            app = str(host.home / ".local/bin/herdr-app")
+            raise FileNotFoundError(errno.ENOENT, "cli missing in fixture", app)
+        raise subprocess.TimeoutExpired(["herdr-app", operation], 10)
+
+    host.actions.on_tab_mutation = fail_startup
+    if outcome == "not_executed":
+        error = host.launcher.HerdrNotExecuted
+        message = "could not execute herdr-app"
+    else:
+        error = host.launcher.DispatchError
+        message = "dispatch outcome unknown"
+    with pytest.raises(error, match=message):
+        host.tick("2026-12-02T16:00:00")
+    assert host.actions.events == prior_events and len(grants) == 1
+    assert host.tick("2026-12-02T16:00:00") == "slot already handled"
+
+    host.actions.on_tab_mutation = lambda _: None
+    if outcome == "unknown":
+        assert host.tick("2026-12-02T17:00:00") == "visual checks paused"
+        assert host.actions.events == prior_events
+        assert grant_state(host)["reverify"] == grants[0]
+        return
+
+    assert grant_state(host)["reverify"]["token"] is None
+    assert host.tick("2026-12-02T17:00:00").startswith("tab created")
+    assert len(host.actions.events) == len(prior_events) + 1
+    new_grant = grant_state(host)["reverify"]
+    assert new_grant["token"] != grants[0]["token"]
+    assert new_grant["launch"] != grants[0]["launch"]
+    notice = host.actions.events[-1][1]
+    assert f"recover --reverify-token {new_grant['token']}" in notice
+    assert "capture_wechat_qr.py" not in notice
+    evidence = board(
+        "2026-12-02T17:05:00", "2026-12-02T17:00+08:00", [group("美元")],
+    )
+    now = "2026-12-02T17:06+08:00"
+    result = redeem(host, grants[0]["token"], evidence, now=now)
+    assert result["status"] == "recovery_unverified"
+    assert redeem(host, new_grant["token"], evidence, now=now)["status"] == "recovered"
+
+
 @pytest.mark.parametrize("invalid", ["forged", "expired", "public", "symlink"])
 def test_reverify_refuses_invalid_grants(paused_host, redeem, invalid):
     host, probe, _ = paused_host
@@ -1808,6 +1864,35 @@ def test_inconclusive_reprobe_preserves_morning_outage(host, monkeypatch, outage
         "status": outage, "checked_at": "2026-12-02T08:00:00+08:00",
         "window_key": None, "reprobe_status": "probe_unavailable",
     }
+
+
+def test_paused_morning_reprobe_preserves_frozen_evidence(paused_host, monkeypatch):
+    host, set_probe, _ = paused_host
+    original, _ = host.actions.events[0]
+    set_probe("wechat_not_running")
+    reopened = []
+
+    def reopen():
+        reopened.append(True)
+        set_probe("probe_unavailable")
+        return False
+
+    monkeypatch.setattr(host.launcher, "reopen_wechat_window", reopen)
+    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
+    assert reopened == [True] and len(host.actions.events) == 2
+    terminal, notice = host.actions.events[-1]
+    assert terminal == original
+    for required in (
+        "不要打开微信、操作登录", "冻结视觉证据池", "held-exit-targets",
+        "publish-report", "零趋势动物 API",
+    ):
+        assert required in notice
+    for forbidden in ("capture_wechat_qr.py", "deliver_qr.py", "open_trend_pro.swift"):
+        assert forbidden not in notice
+    assert host.skill("status", {}) == {"status": "login_security"}
+    assert host.tick("2026-12-02T08:00:00") == "slot already handled"
+    assert host.tick("2026-12-02T09:00:00") == "visual checks paused"
+    assert reopened == [True] and len(host.actions.events) == 2
 
 
 @pytest.mark.parametrize("problem", [

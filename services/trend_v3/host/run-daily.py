@@ -2032,16 +2032,29 @@ def dispatch_hourly_refresh(home, root, day, at, path, state, visual):
 
 
 def dispatch_starting_reverify(home, root, day, at, visual, probe, path, state):
+    grant_issued = False
+
     def prompt(home, day, launch, at, *, opening=False):
+        nonlocal grant_issued
         try:
             token = daily_wechat_probe.issue_reverify_grant(
                 path, state, visual, probe, day, launch, at,
             )
         except (OSError, ValueError, RecursionError):
             return hourly_prompt(home, day, launch, at, opening=opening, recovery_allowed=False)
+        grant_issued = True
         return reverify_prompt(home, day, launch, at, token, opening=opening)
 
-    return dispatch_hourly(home, root, day, at, prompt)
+    try:
+        return dispatch_hourly(home, root, day, at, prompt)
+    except HerdrNotExecuted:
+        if grant_issued:
+            try:
+                daily_wechat_probe.mark_reverify_tab_busy(path, state)
+            except (OSError, ValueError, RecursionError):
+                # An uncertain state write cannot safely make the grant retryable.
+                pass
+        raise
 
 
 def scheduled(home, now):
@@ -2115,6 +2128,18 @@ def scheduled(home, now):
                     return result
             if opening:
                 return dispatch_hourly(home, root, day, at, observation_only)
+            if (
+                at.hour == 8 and unavailable and inconclusive
+                and visual.get("login_hard_stop") is not True
+            ):
+                try:
+                    launch = scheduled_launch(home, root, day)
+                except FileNotFoundError:
+                    return "visual checks paused"
+                return notify_original(
+                    home, root, launch,
+                    available_evidence_prompt(home, day, launch["launch"], at, probe.status),
+                )
             return "visual checks paused"
 
         if at.hour == 8 and inconclusive:
