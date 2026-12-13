@@ -52,8 +52,12 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 PROBE_LOCK_ATTEMPTS = 50
 PROBE_LOCK_DELAY = 0.1
 LOGIN_NOTICE = (
-    "微信出现登录或安全验证，趋势动物读榜已暂停。"
-    "请在官方微信手动处理，恢复后在原日报 tab 告知。"
+    "微信需要重新登录，趋势动物读榜已暂停。"
+    "常规恢复未完成时，主机会在后续整点继续检查。"
+)
+LOGIN_HARD_STOP_NOTICE = (
+    "微信出现安全验证，趋势动物读榜已暂停。"
+    "请在官方微信处理验证并打开趋势动物Pro。"
 )
 
 
@@ -2607,6 +2611,7 @@ def finish_probe_recovery(path, probe_state, status, *, verified):
     if status == "recovered":
         probe_state["active_incident"] = None
         probe_state.pop("last_reopen_blocked_at", None)
+        probe_state.pop("hourly_refresh", None)
         probe_state.pop("morning_refresh", None)
     if verified:
         probe_state["reverify"].update(
@@ -2635,8 +2640,6 @@ def login_blocker(payload):
 def set_login_hard_stop(state, payload):
     if payload.get("hard_stop") is True:
         state["login_hard_stop"] = True
-    else:
-        state.pop("login_hard_stop", None)
 
 
 def record_login_blocker(state, payload, slot, observed):
@@ -2686,7 +2689,7 @@ def apply_observation(
             and (latest is None or observed_hour >= latest)
             and (
                 payload.get("manual_confirmation") is True
-                or host_reverify_verified
+                or (host_reverify_verified and "remote_recovery" not in payload)
                 or verified_remote_recovery(payload)
             )
             and visual_scope(payload)
@@ -2708,7 +2711,8 @@ def apply_observation(
         record_login_blocker(state, payload, args.slot, observed)
         if already_blocked:
             return empty | {"status": "login_security"}
-        return empty | {"status": "login_security", "notice": LOGIN_NOTICE}
+        notice = LOGIN_HARD_STOP_NOTICE if state.get("login_hard_stop") else LOGIN_NOTICE
+        return empty | {"status": "login_security", "notice": notice}
     if state.get("login_blocked"):
         return empty | {"status": "login_security"}
     if slot != latest:
@@ -4055,7 +4059,8 @@ def probe_observation(state, args, payload, slot, observed, launched_at):
         record_login_blocker(state, payload, args.slot, observed)
         if already_blocked:
             return empty | {"status": "login_security"}
-        return empty | {"status": "login_security", "notice": LOGIN_NOTICE}
+        notice = LOGIN_HARD_STOP_NOTICE if state.get("login_hard_stop") else LOGIN_NOTICE
+        return empty | {"status": "login_security", "notice": notice}
     if state.get("login_blocked"):
         return empty | {"status": "login_security"}
     active = state.get("active", {})

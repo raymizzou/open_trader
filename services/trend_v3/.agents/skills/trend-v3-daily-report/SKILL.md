@@ -81,7 +81,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 `hourly_visual.py` 的母榜行输入记录该大类自己的 `temperature`（冻、寒、凉、平、温、热、沸）。实见但无法读清时记录 `temperature: null`，导出和收尾时保留。母榜 `board`、`probe` 的每行及二级目录每行都记录实际可见的 `signals`，包括「龙头已死」，只有核实无标签才写 `[]`。母榜和子池做多要求强度 ≥80 且温／热／沸，做空要求强度 ≤20 且凉／寒／冻。平温行默认排除，带「龙头已死」时按原强度门槛入池。温度符合方向的综合类可在父类行情日尚未更新时提前采集成分。平温行仍可作为已核实母榜事实留存。日报和模拟盘计划用 `parent_class_entry_gap` 复核父类目标日、闪黄状态、强度、温度和标签。不符合开仓规则的当期标的保留已核实资料，`watch_eligible` 和「可开仓」不予纳入。已持仓退出沿用独立核验。
 
-主机以 Asia/Taipei 的整点发送本轮指令。T−1 日 16:00 开 T 的原日报 tab；若漏开，在该报告日下一个合资格整点自动补建一次。16–23 时归次日报告日，00–15 时归当日报告日。已有启动保留、结果不明、同名 tab、回执或身份无法核实时，不建替代 tab；共享视觉状态无法核实时停发后续小时指令并暂停补建。登录暂停时按第 6 步处理。可信主机可发只读复验指令，或在 08:00 确认窗口不可用且无安全挑战时发二维码刷新指令。若 08:00 明确因原 tab 忙碌未送达，主机可在同日报日 16:00 前的下一个合资格整点重试。16:00 的新原 tab 仍先读暂停状态。每轮只观察该整点起的 60 分钟，首次取得适用于 T 的已核实事实即按正常入口出版。T 日 16:00 起由次日的原 tab 接手。原 tab 被选中且空闲时，主机用带空闲检查的原生发送等候输入草稿清空。会话忙碌、运行状态或归属不确定、错过整点或发送结果未知时保留该时段记录，不补发。
+主机以 Asia/Taipei 的整点发送本轮指令。T−1 日 16:00 开 T 的原日报 tab；若漏开，在该报告日下一个合资格整点自动补建一次。16–23 时归次日报告日，00–15 时归当日报告日。已有启动保留、结果不明、同名 tab、回执或身份无法核实时，不建替代 tab。共享视觉状态无法核实时，后续小时指令停发，16:00 开场仅允许核实当前可见窗口。普通掉线或登录暂停按第 6 步处理，此后每个合资格整点至多一轮，跨夜继续。16:00 由次日报告日的原 tab 接手，先读暂停状态。每轮只观察该整点起的 60 分钟，首次取得适用于 T 的已核实事实即按正常入口出版。原 tab 被选中且空闲时，主机用带空闲检查的原生发送等候输入草稿清空。会话忙碌、运行状态或归属不确定、错过整点或发送结果未知时保留该时段记录，不补发。
 
 收到 08:00 的冻结证据指令时，用同版入口检查已冻结的视觉证据，运行 `held-exit-targets`，仅使用已有已授权原件。缺失项目保留待核。已有核实且适用于 T 的事实时，走正常 `publish-report` 入口。本轮不打开微信、不操作登录、不截取空白画面。
 
@@ -123,30 +123,35 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
    小时控制状态原子覆盖，仅保留最新可比页面时刻、类版次和当前版次完成状态。已核实的母榜和成分观察锁定写入当日私有目录内本启动独有的 `visual-evidence-pool-<launch>.json`。同日换 tab 后，新启动写自己的池，旧池按原启动 ID 保留。错日、错启动、损坏的池或符号链接使归档失败，并保留原控制状态。进入正式版的原件按版冻结。可用的既有日报比较证据来自当前或前一报告日同范围的母榜、同启动收尾回执及其匹配摘要。正式日报通过自己的视觉成分页流程取得可比成员时，可把同结构的类级证明写入私有 `board-acquisition.json` 的 `hourly_comparison_members`，保留独立源和时间，并在 `closeout` 前写好该证明。正式版仍绑定实际母榜与成员原件。
 6. 定时恢复使用同版 [wechat-remote-recovery](../wechat-remote-recovery/SKILL.md)。
-   常规整点的 `status` 为 `ready` 时，遇微信退出、小程序关闭或常规登录提示，
-   先恢复再读榜。仅在 16:00 开场或收到早间登录码刷新指令时，
-   可对没有 `hard_stop: true` 的 `login_security` 尝试一次。
-   如果已记录 `hard_stop: true`，保持微信不动。其他权限、费率或读取缺口
-   按实际停止相应操作并保留待核。
+   获准恢复的观察中首次遇微信退出、小程序关闭或常规登录提示时，当轮
+   尝试一次。此后在原 tab 收到可信主机的恢复指令，且没有
+   `hard_stop: true` 时，每个合资格整点最多再尝试一次。若窗口状态不明，
+   仅核实当前可见的小程序，保持零登录操作。已有 `hard_stop: true` 时
+   保持微信不动。其他权限、费率或读取缺口按实际停止相应操作并保留待核。
 
-   - 微信已登录时用同版 `open_trend_pro.swift` 重开，并用
+   - 优先核实是否已登录，包括晚到扫码。已登录时用同版 `open_trend_pro.swift` 重开，并用
      `daily_wechat_probe.probe_wechat_window()` 确认 `window_visible`。
      遇常规登录提示时运行 `capture_wechat_qr.py capture --max-restarts 2`。
-     它先尝试「进入微信」，未进入主窗口便切换账号取得二维码。
-     早间刷新先带 `--refresh`，仅在 `refresh_baseline_qr_not_found`
+     它先尝试「进入微信」，然后仅在确认常规界面时尝试一次「切换账号」。
+     刷新指令先带 `--refresh`，仅在 `refresh_baseline_qr_not_found`
      时改用常规命令。
-   - 返回 `already_logged_in` 后重开小程序。返回 `qr_ready` 时以
-     `output_path` 为 `qr_path`，运行
+   - 返回 `already_logged_in` 后重开小程序。本轮返回 `qr_ready` 且
+     `qr_verified: true` 时，以本次 `output_path` 为 `qr_path`，运行
      `deliver_qr.py feishu --qr "$qr_path" --config ~/.config/trend-animals/wechat-alert.json`
-     和 `capture_wechat_qr.py wait-login --timeout 120`。登录后重开并核实小程序。
+     确认 `sent` 后运行 `capture_wechat_qr.py wait-login --timeout 120`。
+     若投递 `unknown`，只读回登录结果，不重发。登录后重开并核实小程序。
      捕获过二维码时，无论结果如何，按恢复技能用
      `[ -n "$qr_path" ] && test ! -e "$qr_path"` 核实清理。
+   - 确认仍是常规登录且本轮取码失败时，运行
+     `deliver_qr.py feishu-notice --slot "$slot" --config ~/.config/trend-animals/wechat-alert.json`。
+     `"$slot"` 与本轮小时命令一致。记录私信是否送达、失败或未知。
+     每轮最多一条，不附旧码、截图或凭据，不等待人工回复。
    - 遇 CAPTCHA、滑块、短信、好友验证、冻结或封禁时立即停止微信操作，
      用 `probe`、`board` 或 `members` 提交实际 `observed_at`、私有
      `source`、`blocker: "login_security"` 及 `hard_stop: true`。
      登录超时或投递失败时核实清理后记录同一阻断，但省略 `hard_stop`。
      已暂停的恢复重试通过 `recover` 提交阻断并加 `refresh_blocker: true`。
-     只向 Ray 报告需要介入的安全挑战、登录超时或投递失败。
+     需要介入的安全挑战立即提示 Ray。
      未恢复时检查冻结已核实视觉证据，并用原件运行 `held-exit-targets`。
      已有适用事实即可走正常 `publish-report`，零趋势动物 API。
    - 已暂停且恢复成功后，用 `recover <输入文件>` 提交当前金融资产母榜、

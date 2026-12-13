@@ -2320,8 +2320,8 @@ def test_hourly_visual_probe_requires_full_scan_on_any_change_or_gap(host, chang
             "status": "login_security", "scan_required": False, "candidates": [],
             "publishable_classes": [],
             "notice": (
-                "微信出现登录或安全验证，趋势动物读榜已暂停。"
-                "请在官方微信手动处理，恢复后在原日报 tab 告知。"
+                "微信需要重新登录，趋势动物读榜已暂停。"
+                "常规恢复未完成时，主机会在后续整点继续检查。"
             ),
         }
         assert host.skill("probe", head)["status"] == "login_security"
@@ -3061,8 +3061,8 @@ def test_login_stop_survives_handoff_and_reports_in_plain_chinese(host):
     })
     assert blocked["status"] == "login_security" and blocked["candidates"] == []
     assert blocked["notice"] == (
-        "微信出现登录或安全验证，趋势动物读榜已暂停。"
-        "请在官方微信手动处理，恢复后在原日报 tab 告知。"
+        "微信需要重新登录，趋势动物读榜已暂停。"
+        "常规恢复未完成时，主机会在后续整点继续检查。"
     )
     host.tick("2026-12-01T17:00:00")
     assert len(host.actions.events) == 1
@@ -3074,7 +3074,7 @@ def test_login_stop_survives_handoff_and_reports_in_plain_chinese(host):
     assert "先读小时暂停状态" in host.actions.events[-1][1]
     again = host.skill("status", {})
     assert again["status"] == "login_security" and "notice" not in again
-    # The pause also prevents recovery of a missing tab on a later report day.
+    # An inconclusive probe leaves a paused tab untouched, including a missing original.
     assert host.tick("2026-12-03T17:00:00") == "visual checks paused"
     assert len(host.actions.tabs) == len(host.actions.events) == 2
     host.tick("2026-12-04T16:00:00")
