@@ -18,6 +18,11 @@
 - 快速登录未完成时可在核实的官方登录窗口切换扫码。本轮仅私发新核验的二维码，取码失败可发一次脱敏私信。安全挑战立即停手，投递结果不明时不重发，恢复未完成时可用冻结证据刊发日报。
 - 二维码清理待核状态跨原 tab 交接。核实原码已清理并读回当前母榜后才解除暂停。无码私信仅在主机调度标记和台北当前小时都匹配时发送。
 
+## 2026-12-13 — 接入评审意见处置通用流程
+
+- 逐字节引入 Agent Harness 提交 `056ef6b38c8fe2c7beeeedae2a95f8486d57699f` 的两份文件。`docs/review-disposition.md` 安装至 `docs/operations/review-disposition.md`，SHA256 为 `8721cd9def9a8bbaac6e67ca52e98e6627a3a4c6029b5ef3e103ea601c5ebc45`。合成离线验收案例 `docs/review-disposition-cases.md` 安装至 `docs/operations/review-disposition-cases.md`，SHA256 为 `dc53cd017a18a689a52d22d173710078f2c94d80434c009bb02a4bf50926232f`。
+- `AGENTS.md` 的 `Review and merge` 和 `docs/operations/agent-verification.md` 的评审交接要求 Main 与独立评审方执行 `docs/operations/review-disposition.md`，以统一流程取代重复的处置说明。记录 SHA256 核验、离线成对更新与回滚规则。保留三角色评审、`CI / required` 门禁、发布及合并授权，以及对范围内真实缺陷的自动批量修复。资金、身份、`UNKNOWN` 资源归属和防重放保护的确认回归继续阻塞。评审 `PASS` 不自动放行，纯建议类 P2/P3 无需普遍启动修复轮次，实质证据缺口阻止发起合并审批。
+
 ## 2026-12-12 — Trend V3 日报微信恢复
 
 - 定时日报遇微信离线或常规登录提示时先尝试恢复。直登未完成时切换到扫码登录，并核实小程序窗口和二维码清理。
