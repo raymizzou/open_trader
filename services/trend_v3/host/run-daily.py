@@ -2151,8 +2151,9 @@ def scheduled(home, now):
             if opening:
                 return dispatch_hourly(home, root, day, at, observation_only)
             if (
-                at.hour == 8 and unavailable and inconclusive
+                at.hour == 8 and unavailable
                 and visual.get("login_hard_stop") is not True
+                and (inconclusive or visual.get("qr_cleanup_pending") is True)
             ):
                 try:
                     launch = scheduled_launch(home, root, day)

@@ -1964,6 +1964,94 @@ def test_inconclusive_reprobe_preserves_morning_outage(host, monkeypatch, outage
     }
 
 
+def test_pending_qr_cleanup_preserves_morning_frozen_evidence(paused_host, monkeypatch):
+    from daily_wechat_probe import ProbeResult
+
+    host, _, _ = paused_host
+    original, _ = host.actions.events[0]
+    assert host.skill("recover", {
+        "observed_at": "2026-12-01T16:06:00+08:00",
+        "blocker": "login_security", "source": "fixture/unverified-qr-cleanup",
+        "refresh_blocker": True, "qr_cleanup_pending": True,
+    })["status"] == "login_security"
+    monkeypatch.setattr(
+        host.launcher, "probe_wechat_window",
+        lambda: ProbeResult("mini_program_closed", login_window_visible=True),
+    )
+
+    def unexpected_reopen():
+        pytest.fail("visible login must not trigger the reopen helper")
+
+    monkeypatch.setattr(host.launcher, "reopen_wechat_window", unexpected_reopen)
+    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
+    assert len(host.actions.events) == 2
+    terminal, notice = host.actions.events[-1]
+    assert terminal == original
+    for required in (
+        "不要打开微信、操作登录", "冻结视觉证据池", "held-exit-targets",
+        "已有经核实且适用于报告日的事实时", "publish-report", "零趋势动物 API",
+    ):
+        assert required in notice
+    for forbidden in (
+        "capture_wechat_qr.py", "deliver_qr.py", "open_trend_pro.swift",
+        "--reverify-token",
+    ):
+        assert forbidden not in notice
+    assert host.skill("status", {}) == {
+        "status": "login_security", "qr_cleanup_pending": True,
+    }
+    assert host.tick("2026-12-02T08:00:00") == "slot already handled"
+    assert host.tick("2026-12-02T09:00:00") == "visual checks paused"
+    assert len(host.actions.events) == 2
+
+
+@pytest.mark.parametrize("outage", ["wechat_not_running", "mini_program_closed"])
+def test_pending_cleanup_frozen_evidence_after_failed_reopen(
+    paused_host, monkeypatch, outage,
+):
+    from daily_wechat_probe import ProbeResult
+
+    host, _, _ = paused_host
+    original, _ = host.actions.events[0]
+    assert host.skill("recover", {
+        "observed_at": "2026-12-01T16:06:00+08:00",
+        "blocker": "login_security", "source": "fixture/unverified-qr-cleanup",
+        "refresh_blocker": True, "qr_cleanup_pending": True,
+    })["status"] == "login_security"
+    boundary_events = []
+
+    def probe():
+        boundary_events.append("probe")
+        return ProbeResult(outage, login_window_visible=False)
+
+    def reopen():
+        boundary_events.append("reopen")
+        return False
+
+    monkeypatch.setattr(host.launcher, "probe_wechat_window", probe)
+    monkeypatch.setattr(host.launcher, "reopen_wechat_window", reopen)
+    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
+    assert len(host.actions.events) == 2
+    terminal, notice = host.actions.events[-1]
+    assert terminal == original
+    for required in (
+        "不要打开微信、操作登录", "冻结视觉证据池", "held-exit-targets",
+        "已有经核实且适用于报告日的事实时", "publish-report", "零趋势动物 API",
+    ):
+        assert required in notice
+    for forbidden in (
+        "capture_wechat_qr.py", "deliver_qr.py", "open_trend_pro.swift",
+        "--reverify-token",
+    ):
+        assert forbidden not in notice
+    assert host.skill("status", {}) == {
+        "status": "login_security", "qr_cleanup_pending": True,
+    }
+    assert host.tick("2026-12-02T08:00:00") == "slot already handled"
+    assert boundary_events == ["probe", "reopen", "probe"]
+    assert len(host.actions.events) == 2
+
+
 def test_paused_morning_reprobe_preserves_frozen_evidence(paused_host, monkeypatch):
     host, set_probe, _ = paused_host
     original, _ = host.actions.events[0]
