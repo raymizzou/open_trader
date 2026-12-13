@@ -15,9 +15,10 @@ deployment; documentation and configuration-only tasks may use the stated exempt
 On the first repository action of each session, silently verify the repository
 root, current worktree, branch, HEAD SHA, and working-tree status. Treat the
 Development Verification, merge, push, and deployment boundaries in the linked
-runbook as standing rules. Deployment Preflight, Host Readiness, and Production
-Smoke apply to the Legacy OpenTrader four-service stack. Trend V3 follows its
-own [Mini release rules](services/trend_v3/AGENTS.md#deployment-on-mini).
+runbook as standing rules. Trend V3 follows the
+[Mini release rules](services/trend_v3/AGENTS.md#deployment-on-mini).
+The [archived legacy stack](ops/release-deployment.md) retains its own Deployment
+Preflight, Host Readiness and Production Smoke requirements.
 Do not ask the user to restate or confirm these rules.
 
 Before claiming PASS, READY, deployed, or healthy, verify evidence for the
@@ -172,14 +173,14 @@ simple answers do not need a full paper format or unnecessary formality.
 ## Verification routing
 
 Local development runs only directly affected or newly added test nodeids, using
-an existing Python environment against this worktree's source, for example
-`PYTHONPATH=src python -m pytest tests/path.py::test_name`. Test-only changes run
+an existing Python environment against this worktree's source. From `services/trend_v3`,
+use `PYTHONPATH=src python -m pytest tests/path.py::test_name` with the selected
+interpreter. Test-only changes run
 the changed tests; shared test helpers also require their directly affected
 consumers. Shared production changes run the union of relevant consumer tests,
 not whole service suites. Pure documentation/configuration changes need no local
 backend run unless they affect a testable contract. Report missing dependencies
-or blocked focused checks rather than claiming success. Docker is optional for
-focused diagnosis and is not a prerequisite to task-branch publication.
+or blocked focused checks rather than claiming success.
 
 GitHub CI runs the isolated [Trend V3 service](services/trend_v3/AGENTS.md)
 lint and unit tests on every PR targeting `main`, every final GitHub `main`
@@ -198,29 +199,21 @@ missing CI stays visible. Main diagnoses the result and proposes a scoped repair
 or revert through a PR. No automatic main write, revert, retry or deployment is
 authorized.
 
-Ray's 2026-11-20 decision keeps the legacy backend tests off by default.
-When Ray says to open those checks, Main prepares a PR with
-`git revert <removal-commit>` targeting the isolated commit titled
-`ci: disable legacy jobs by default`. Keep the Trend V3 service and its CI
-job. Follow the [restoration procedure](docs/operations/ci.md#restore-the-full-backend-jobs)
-and the normal PR and merge authorization rules. Release advisory runs by
-manual dispatch only while the legacy jobs are off.
+The legacy backend and three remaining legacy Actions workflows were retired
+with the old sources and tools. Any proposed restoration needs explicit
+approval and the matching archived dependencies, tests and tooling. See
+[legacy CI and restoration](docs/operations/ci.md#restore-the-full-backend-jobs).
 
 **Trend V3** uses a Skill-driven rolling snapshot on Mini. Switching to a SHA
 requires explicit authorization and `CI / required` success for that exact SHA
-on GitHub `main`. The Mini release is exempt from existing-stack Deployment
-Preflight, Host Readiness, Production Smoke, and `scripts/deploy_release.py`.
-Follow the [Trend V3 Mini release rules](services/trend_v3/AGENTS.md#deployment-on-mini).
+on GitHub `main`. Follow the [Mini release rules](services/trend_v3/AGENTS.md#deployment-on-mini).
 
-**Legacy OpenTrader** (`gateway`, `legacy`, `account`, and `prediction`) requires
-explicit deployment authorization and a clean main release. Deployment Preflight
-requires trusted exact-SHA full-backend main CI from the latest eligible push
-or main-only manual run, complete artifacts, and source, lock, and runtime
-identity checks. Trend V3-only CI cannot satisfy preflight. An older main ancestor
-needs its own valid evidence. Run fresh Host Readiness, deploy through
-`scripts/deploy_release.py`, and run Production Smoke for the same release.
-Follow [Deployment Preflight](docs/operations/deployment-preflight.md) and the
-[existing-stack release checklist](ops/release-deployment.md).
+**Legacy OpenTrader** (`gateway`, `legacy`, `account` and `prediction`) is
+available as archived source. An approved legacy forward deployment still needs
+trusted exact-SHA full-backend main CI, complete artifacts, source, lock and
+runtime verification, fresh Host Readiness, the archived deployment wrapper
+and Production Smoke. See the [preflight index](docs/operations/deployment-preflight.md)
+and the [legacy release index](ops/release-deployment.md).
 
 ## Test design and stability
 

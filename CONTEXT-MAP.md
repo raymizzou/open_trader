@@ -1,10 +1,5 @@
 # Context Map
 
-## Contexts
+[Trend V3](CONTEXT.md) covers Trend Animals observations, official daily reports, simulated approvals and fills, attributed positions and Kelly samples. The report binds the observations to a frozen edition. The execution ledger binds approved items to broker receipts, and verified fills and position evidence bind completed rounds to their opening edition.
 
-- [趋势纪律](./CONTEXT.md) — 定义 A 股、港股与美股趋势策略的候选、持仓、执行和复盘语言。
-- [Prediction 套利](./docs/contexts/prediction-arbitrage/CONTEXT.md) — 定义预测市场关系、组合、证明、机会与执行控制语言。
-
-## Relationships
-
-- **趋势纪律 ↔ Prediction 套利**：两者共享 Dashboard 与运行基础设施，但策略判断、资金边界、风险状态和自动交易授权彼此独立。
+The former [trend account context](https://github.com/raymizzou/open_trader/blob/0a2fd4a6dddcbe5ce3083b7f2b87f92c612c988d/CONTEXT.md) and [Prediction arbitrage context](https://github.com/raymizzou/open_trader/blob/0a2fd4a6dddcbe5ce3083b7f2b87f92c612c988d/docs/contexts/prediction-arbitrage/CONTEXT.md) describe the [archived system](docs/operations/dependency-reproducibility.md#restore-the-archived-source).

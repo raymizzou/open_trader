@@ -26,9 +26,9 @@ rulesets were preserved. No bypass was added and no ruleset was disabled.
 
 The removed object required context `required` from GitHub Actions app **15368**,
 with `strict_required_status_checks_policy: true` and
-`do_not_enforce_on_create: false`. Merely setting strict to false would still
-require status success; removing this object implements the approved policy of
-merging without waiting for feature-push or synthetic PR-merge CI.
+`do_not_enforce_on_create: false`. Removing the object eliminated that
+server-side status requirement in October. The current project merge policy
+requires successful PR `CI / required` independently of this dated settings change.
 
 An authenticated `gh` GET of traditional `branches/main/protection` returned
 **404, Branch not protected**. This resolves the earlier connection's 403 access
@@ -51,16 +51,17 @@ are dated read-back facts, not an indefinite guarantee of future settings.
 - No required-status rule remains in this ruleset. The name is unchanged;
   its historical `ci` suffix does not create a current status requirement.
 
-Zero mandatory GitHub approvals does not remove required independent agent
-review, complete feedback collection or reproducible blocker repair. Main owns
-and reports that work alongside delivery. After explicit authorization for that
-PR's merge, verify repository/base `main`, open state, expected head and absence
-of conflicts, then merge through GitHub with the expected head. Unknown
-mergeability needs a bounded metadata refresh; actual conflicts need scoped
-resolution. Do not wait for feature/PR CI, pending review/dots or an old
-review-ready/full-acceptance label. These duties do not create a replacement
-premerge waiting gate. Repairs after merge require a new isolated branch and PR,
-with separate merge authorization.
+Project rules require independent agent review, feedback collection and blocker
+repair even though the ruleset specifies zero mandatory GitHub approvals. Before
+Main requests merge approval, verify the current-head review and the successful
+`CI / required` check on the current PR candidate. After Ray approves that head,
+confirm the repository, base `main`, open state, expected head, absence of
+conflicts and the current candidate check. Merge through GitHub with the expected
+head. Unknown mergeability needs a bounded metadata refresh. Actual conflicts
+need scoped resolution. Continue pending external feedback as required by the
+[delivery runbook](agent-verification.md#review-completion-authorized-merge-and-stopping-conditions).
+Repairs after merge use a new isolated branch and PR, with separate merge
+authorization.
 
 ### Tags: creation and immutability remain separate
 
@@ -92,14 +93,14 @@ is not CI success. Failed, cancelled or missing results stay visible; Main owns
 focused diagnosis and a scoped repair/revert proposal through PRs, without
 automatic main writes, revert, retry-until-green or deployment.
 
-Existing-stack deployment still needs successful trusted exact-SHA
-full-backend main CI and complete artifacts. The verifier selects the newest
-eligible push or main-only manual run and checks artifacts from its latest
-attempt. Trend V3-only CI cannot substitute for full-backend evidence.
-A selected older main ancestor needs its own valid proof. Existing-stack
-deployment still requires explicit authorization, source, lock and runtime
-verification, fresh Host Readiness and Production Smoke. Release advisory runs
-by manual dispatch and remains independent.
+Trend V3 follows the [Mini release
+rules](../../services/trend_v3/AGENTS.md#deployment-on-mini), including separate
+deployment approval and main CI for the exact selected SHA. For the archived
+stack, [legacy Deployment Preflight](deployment-preflight.md) still requires
+trusted exact-SHA full-backend evidence, complete artifacts, source, lock and
+runtime verification, plus fresh Host Readiness and Production Smoke and
+explicit deployment authorization. Release advisory was independent and
+belongs to the [archived CI contract](ci.md#restore-the-full-backend-jobs).
 
 Official references: [available rules and source binding](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 and [repository rules API](https://docs.github.com/en/rest/repos/rules).

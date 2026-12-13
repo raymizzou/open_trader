@@ -1,3 +1,11 @@
+# 2026-12-13 — OpenTrader 保留 Trend V3
+
+- 退役旧后端、测试、部署工具和三项旧 Actions 工作流。旧版源码与运维入口见
+  [归档恢复索引](docs/operations/dependency-reproducibility.md#restore-the-archived-source)。
+  Trend V3 的 PR、主线与授权手动 CI 继续使用原 `CI / required` 门禁。
+- 中英文入口集中指向正式日报、私网与飞书模拟审批、手工模拟成交、Kelly 和 Mini
+  发布规则。旧版部署仍按所选归档发布的原门禁核验，源码退役无需执行主机切换。
+
 # 2026-11-23
 
 - Trend V3 日报首版仍于台北 08:30 交付；新增逐项日期、待核清单及完备时间。定时会话按固定目标日每小时核实，断点恢复不追赶旧轮次，完整 HTML 交付读回后停止。启动器/SOP 候选需单独核验安装。
@@ -1635,7 +1643,7 @@ operator-facing: what changed, which workflow is affected, and what was verified
   局部类保留源的负向实验仍被拒绝；完整六步排名、三步补位及公开缓存筛选 hash 均与基线一致。
   Linux 正反两轮同输入对照：筛选相位新增文件缓存减少 31.88 MiB，新增 cgroup 占用减少约 32.13 MiB；
   返回后临时库及时释放，筛选与队列构建耗时均已记录，不新增速度上限。
-  详见 [验证记录](docs/operations/issue-276-direction-index-validation.md)。未部署，整体云端容量仍由 #263 跟踪。
+  详见 [验证记录](https://github.com/raymizzou/open_trader/blob/0a2fd4a6dddcbe5ce3083b7f2b87f92c612c988d/docs/operations/issue-276-direction-index-validation.md)。未部署，整体云端容量仍由 #263 跟踪。
 
 - #270 自动入场、手动入场及独立增仓 BUY 的临时占资，在本地发送结束或独占 runtime owner 交接后，由更晚的完整新鲜账户 API 覆盖。
   旧 pending/preparing/sending 与 UNKNOWN 审计保留，不伪造交易所结果；关闭先阻止新发送，五秒内未排空的 HTTP 入场/增仓保留 owner 与资源并报告 STOPPING，完成后可再次关闭。空会话可补位，真实 API 敞口恢复纳管。
@@ -1961,7 +1969,7 @@ operator-facing: what changed, which workflow is affected, and what was verified
   保留原始事实类型、有效期与代次，筛选后的详细队列只保留完整候选/备选集合。筛选和收益排序规则未改。
   云端暂停 N-leg 的 Shadow 增加 cgroup 资源上限、整机余量检查和触线自停，禁止自动重启；
   离线 1.8 万市场三轮完整结果一致，峰值 RSS 266→230MiB；受影响聚焦检查 603 passed、1 既有 skip。
-  验收先完成受限启动与首轮完整供数，再做 24 小时观察；真实云端仍 UNKNOWN，详见 [验证记录](docs/operations/issue-226-memory-validation.md)。
+  验收先完成受限启动与首轮完整供数，再做 24 小时观察；真实云端仍 UNKNOWN，详见 [验证记录](https://github.com/raymizzou/open_trader/blob/0a2fd4a6dddcbe5ce3083b7f2b87f92c612c988d/docs/operations/issue-226-memory-validation.md)。
 
 - 将本 PR 重放到最新 main，保留双方变更日志及完整后台 CI 规则；仅解决日志冲突，原功能和交易行为不变。
 
