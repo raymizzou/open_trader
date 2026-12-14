@@ -43,6 +43,7 @@ from trend_v3.paper_authority import (  # noqa: E402
 )
 from trend_v3.paper_evidence import (  # noqa: E402
     TEMPERATURES,
+    group_counts,
     parent_temperature_direction_ok,
     parse_row_signals,
     row_has_leader_dead,
@@ -1505,23 +1506,6 @@ def expiry_group_counts(proof):
     return group_counts(groups) if groups else None
 
 
-def group_counts(groups):
-    if not isinstance(groups, list) or not groups:
-        return None
-    counts = {}
-    for group in groups:
-        if not isinstance(group, dict):
-            return None
-        name, count = group.get("name"), group.get("count")
-        if (
-            not board_text(name) or name in counts
-            or type(count) is not int or count < 0
-        ):
-            return None
-        counts[name] = count
-    return counts
-
-
 def strict_member_targets_for(row_date, member_targets):
     if not member_targets:
         return False
@@ -2734,7 +2718,9 @@ def apply_observation(
         record_login_blocker(state, payload, args.slot, observed)
         if already_blocked:
             return empty | {"status": "login_security"}
-        notice = LOGIN_HARD_STOP_NOTICE if state.get("login_hard_stop") else LOGIN_NOTICE
+        notice = (
+            LOGIN_HARD_STOP_NOTICE if state.get("login_hard_stop") else LOGIN_NOTICE
+        )
         return empty | {"status": "login_security", "notice": notice}
     if state.get("login_blocked"):
         return empty | {"status": "login_security"}
@@ -4082,7 +4068,9 @@ def probe_observation(state, args, payload, slot, observed, launched_at):
         record_login_blocker(state, payload, args.slot, observed)
         if already_blocked:
             return empty | {"status": "login_security"}
-        notice = LOGIN_HARD_STOP_NOTICE if state.get("login_hard_stop") else LOGIN_NOTICE
+        notice = (
+            LOGIN_HARD_STOP_NOTICE if state.get("login_hard_stop") else LOGIN_NOTICE
+        )
         return empty | {"status": "login_security", "notice": notice}
     if state.get("login_blocked"):
         return empty | {"status": "login_security"}

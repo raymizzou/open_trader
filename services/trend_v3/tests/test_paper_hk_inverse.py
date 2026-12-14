@@ -753,6 +753,127 @@ def approval_service(root, sdk, clock):
     )
 
 
+def mixed_hk_archive(home):
+    from trend_v3.market_calendars import builtin_applicability
+
+    fixture = archive(home)
+    revision, projection, visual, _ = fixture
+    target = builtin_applicability(REPORT_DAY)["targets"]["CN"]
+    pending = {
+        "name": "A股",
+        "market": "CN",
+        "row_date": target,
+        "strength": 90,
+        "temperature": "热",
+    }
+    projection["board_version"] = visual["board"]["rows"][0]["page_timestamp"]
+    projection["collection"]["parent_board"]["version"] = projection["board_version"]
+    projection["collection"]["parent_board"]["groups"].append(pending)
+    projection["long"].append(
+        {"name": "A股", "direct": [], "direct_partial_note": "等待末页"}
+    )
+    directory = visual["classes"][PARENT]
+    leaf = visual["subpool_observations"][0]
+    private_input(
+        revision.parent,
+        f"visual-evidence-pool-{'2' * 32}.json",
+        {
+            "member_observations": [
+                directory
+                | {
+                    "group": PARENT,
+                    "subpool_directory": True,
+                    "manifest_observed_at": directory["observed_at"],
+                    "manifest_page_timestamp": directory["page_timestamp"],
+                },
+            ],
+            "subpool_observations": [leaf],
+        },
+    )
+    _, info = freeze(home, fixture)
+    return verify_reader(home, fixture, info)
+
+
+def test_ready_hk_card_while_other_classes_pending(tmp_path):
+    from dataclasses import replace
+
+    from test_feishu_ws import ack_toast, action_frame
+    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
+
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+
+    reader = mixed_hk_archive(tmp_path)
+    now = at("11:01")
+    sdk = ExecutingHKOpenD(now)
+    service = approval_service(tmp_path, sdk, lambda: now)
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    inspection = service.inspect_report(REPORT_DAY, now=now)
+    assert inspection["ready_classes"] == [PARENT]
+    assert inspection["pending_drill_classes"] == ["A股"]
+    items = {item["code"]: item for item in inspection["items"]}
+    assert set(items) == {"HK.07376", "HK.07399"}, {
+        code: item.get("reason") for code, item in items.items()
+    }
+    assert notifier.notify_if_needed(inspection, now=now) == "om_1"
+    assert (
+        notifier.notify_if_needed(service.inspect_report(REPORT_DAY, now=now), now=now)
+        is None
+    )
+    [message] = http.messages
+    assert "【开仓】A股" not in message["content"]
+    buttons = {
+        (button["value"]["item_id"], button["value"]["action"]): button["value"]
+        for button in decision_buttons(json.loads(message["content"]))
+    }
+    assert set(buttons) == {
+        (item["item_id"], action)
+        for item in items.values()
+        for action in ("approve", "deny")
+    }
+    deny = buttons[items["HK.07399"]["item_id"], "deny"]
+    approve = buttons[items["HK.07376"]["item_id"], "approve"]
+    acks = []
+    with FeishuCardActionHandler(service, notifier) as handler:
+        for value in (deny, approve, approve):
+            handler.handle(action_frame(value), lambda ack: acks.append(ack_toast(ack)))
+            assert handler.wait_idle(timeout=5)
+            if value is deny:
+                assert not sdk.writes
+    assert len(acks) == 3
+    [order] = sdk.writes
+    assert (
+        order["code"],
+        order["trd_env"],
+        order["trd_side"],
+        order["order_type"],
+    ) == ("HK.07376", "SIMULATE", "BUY", "MARKET")
+    assert "<td>07376</td><td>100 股</td><td>HK$8.25</td>" in reader.read_text()
+
+
+def test_existing_hk_holding_never_reopens(tmp_path):
+    mixed_hk_archive(tmp_path)
+    now = at("11:01")
+    sdk = HKOpenD(now)
+    sdk.positions = [
+        {
+            "acc_id": 42,
+            "code": "HK.07376",
+            "currency": "HKD",
+            "qty": 100,
+            "can_sell_qty": 100,
+            "market_val": "800",
+        }
+    ]
+    service = approval_service(tmp_path, sdk, lambda: now)
+    inspection = service.inspect_report(REPORT_DAY, now=now)
+    assert [
+        item["code"] for item in inspection["items"] if "approve_token" in item
+    ] == ["HK.07399"]
+    assert sdk.writes == []
+
+
 def test_hk_lunch_replan_preserves_denial(tmp_path):
     fixture = archive(tmp_path, clock="10:00")
     selection, info = freeze(tmp_path, fixture)

@@ -177,6 +177,8 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
    若收到主机发给原 tab 的复验指令，先只读检查「趋势动物Pro」当前画面。复验期间禁止操作微信主窗口、登录及安全验证。如有登录或安全验证提示，保持零点击，记录实际 `observed_at`、`blocker: "login_security"` 和私有 `source`，明确安全挑战另记 `hard_stop: true`。用主机给出的 `recover --reverify-token <令牌> <输入文件>` 提交后立即停止。确认画面为已登录的小程序且无验证提示后，若停在首页或其他小程序页面，可在「趋势动物Pro」内导航至「大类资产 → 金融资产」，核对母榜和页面更新时间，再通过同一复验命令提交现场证明。读回 `recovered` 后继续当轮有效整点观察和持仓核验。令牌仅供这一轮私有命令使用，已使用或过期需等可信主机的新指令。
 7. 每个小时先完成本轮返回的 `candidates` 下钻及 `held-exit-targets` 核查，有新增可刊事实时走一次同版 `publish-report`。无可刊事实或事实无变化时静默沿用前版；新正式版完成主机可信同步后交付其实际路径。原 tab 首次回复按「原 tab 与报告交付」标注报告日。本轮不问新费用、不扩采集范围。报告出版与模拟盘分别验证。T−1 16:00 至午夜，原 tab、可信上传、市场日历、父类与标的适用日及同版原件齐备时，主机可发 `planning-only` 通知，只生成和展示 T 日待确认计划。前晚通知与回复不授权 `scheduled-danger`、批准或执行。从 T 日 00:00 起，主机按实际冻结截至和现有权限门槛发送独立执行交接。有效晚版可以沿用，已展示的晚间计划仍需这次执行交接。夜间同版重扫和重启不重复通知，已知交接未完成沿既有同步节流恢复，未知发送不盲重发。开仓、平仓和止盈均须 T 日在原 tab、私网互动日报或飞书卡片得到用户明确批准，并通过有效市场窗口核验。历史已验证文件完全缺 `cutoff` 字段时保留 T 日交接兼容；字段存在却为空、无时区或无效时失败关闭。
 
+普通授权观察中，若已登录小程序卡死或持续加载，按[同版窗口恢复](../wechat-remote-recovery/SKILL.md#unresponsive-mini-program-in-an-authorized-report-round)先一次最小化调出，再按本轮的 `close_once`、`reopen_once` 状态执行「文件」菜单的 `performClose:` 和同版重开助手。实际刷新金融资产母榜并验证相邻屏有重叠行，读回 `recovered` 后继续当前断点。上述持主机复验令牌的只读流程禁止使用此恢复入口。
+
 ## 定时会话
 
 ### 母榜采集回执
@@ -210,6 +212,21 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 ```
 
 导出保留截至内的原始观察时刻。用 `board_acquisition` 作为 `closeout` 的私有母榜证明，跟随其完整、部分或未取得状态。父类版次前移时，旧成分扫描标记为 `pending_rescan`；母榜不再包含的类保留在 `historical_classes`。正式成稿仍走本版正常发布及原件核验流程。
+
+### 同日修订的视觉原件
+
+定时和手工同日修订，在创建投影及 `selection-draft.json` 前执行以下步骤。用本轮正常视觉输入生成 `visual-session.json` 和 `visual-originals.json`。把两份文件和本轮其他独立观察输入写入 `$capture_root/reports/_evidence/$report_day/$new_revision`，本轮画面留在同日的 `frames/`。待稿绑定报告日、新修订、源码 release 和实际截至。定时从当前启动的 `export-visual-evidence` 取本轮事实。手工修订从同版的正常视觉取证取事实。
+
+```sh
+"$pinned_python" "$skill_dir/collection.py" rebind-visual-evidence \
+  "$capture_root/reports/_evidence/$report_day/$new_revision" \
+  --local "$data_root" --reuse-revision "$previous_verified_revision" \
+  --output "$staged_capture_root"
+```
+
+`data_root` 对应原认证日报的 `reports/` 父目录。`staged_capture_root` 须是独立、尚不存在的私有暂存目录。助手从两处各自的 `frames/` 核对摘要，在输出根中生成同一 `reports/_evidence/$report_day/$new_revision` 结构，并将本轮输入和通过核对的前版画面一并暂存。仅在原件来源和摘要都匹配时才使用同名画面。成功后，在输出修订目录根据该目录的 `visual-session.json` 构建投影。用返回的 `sources`、`source_sha256` 两条绑定和 `visual_rebound_classes` 构建草稿，保留其他正常来源。让既有 `publish-report` 读取这个输出修订目录及同日兄弟 `frames/`。命令失败时保留原因，只按正常入口使用已核实的本轮事实，缺证类待核。
+
+原始观察时刻、原件引用、原采集 release 和前版绑定保留在新修订证据中。新母榜、同类本轮扫描、待重扫、撤回、冲突和市场日期均以当前证据为准。只重绑前版已认证且仍适用的完整大类，不续写前版、导入旧池或复制前版审批裁定。
 
 ### 原 tab 与报告交付
 

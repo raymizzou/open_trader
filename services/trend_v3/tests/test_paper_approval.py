@@ -1350,7 +1350,7 @@ def test_archived_flashing_board_waits_until_green_observation(tmp_path):
     assert "page_indicator" not in read_json(pool)["board_observations"][-1]
 
 
-def _wave_report(home, *, unfinished=False):
+def _wave_report(home, *, unfinished=False, partial_note=True):
     from test_paper_crypto_plan import save_crypto_bridge
     from test_paper_entry import DATA_DAY
 
@@ -1369,7 +1369,8 @@ def _wave_report(home, *, unfinished=False):
             temperature="热",
             strength=80,
         )
-        report["long"][0]["direct_partial_note"] = "等待末页"
+        if partial_note:
+            report["long"][0]["direct_partial_note"] = "等待末页"
     report["board_version"] = f"{DATA_DAY}T17:00:00+08:00"
     report["collection"]["parent_board"]["version"] = report["board_version"]
     if unfinished:
@@ -1388,6 +1389,44 @@ def _wave_pool(service, **observations):
         service.evidence / DAY,
         f"visual-evidence-pool-{NATIVE_LAUNCH}.json",
         {"member_observations": [], **observations},
+    )
+
+
+def test_neutral_class_cannot_trigger_empty_pending_handoff(tmp_path, delivery_host):
+    from trend_v3.paper_authority import scheduled_launch
+
+    service, _, _ = _wave_report(tmp_path, unfinished=True, partial_note=False)
+    root = service.config.data_root
+    artifacts = service.latest_report(DAY)
+    projection, _, info = artifacts
+    [candidate] = projection["long"]
+    parent = projection["collection"]["parent_board"]["groups"][0]
+    owner = scheduled_launch(tmp_path, root, DAY)
+    assert delivery_host.report_day_edition(info, DAY)
+
+    scan = {
+        "group": candidate["name"],
+        "row_date": parent["row_date"],
+        "observed_at": info["cutoff"],
+    }
+    _wave_pool(service, member_observations=[scan | {"complete": False}])
+    waiting = service.inspect_report(DAY, now=NOW)
+    assert waiting["ready_classes"] == ["A股"]
+    assert waiting["pending_drill_classes"] == [candidate["name"]]
+    assert waiting["plan_id"] is None and waiting["items"] == []
+    assert not service.database.exists()
+    assert (
+        delivery_host.handoff_phase(tmp_path, root, owner, info, NOW, frozen=artifacts)
+        is None
+    )
+
+    _wave_pool(service, member_observations=[scan | {"complete": True}])
+    ready = service.inspect_report(DAY, now=NOW)
+    assert ready["plan_id"] and ready["openings_ready"]
+    assert any(item.get("approve_token") for item in ready["items"])
+    assert (
+        delivery_host.handoff_phase(tmp_path, root, owner, info, NOW, frozen=artifacts)
+        == "execution"
     )
 
 
@@ -1843,7 +1882,9 @@ def test_same_revision_wave_expands_without_losing_exit_state(
     collection["targets"]["HK"] = collection["targets"]["US"]
     collection["target_evidence"]["HK"] = collection["target_evidence"]["US"]
     collection["parent_board"]["version"] = projection["board_version"]
-    parent.update(name="港股", market="HK", row_date=targets["HK"], temperature="热")
+    parent.update(
+        name="港股", market="HK", row_date=targets["HK"], strength=85, temperature="热",
+    )
     collection["parent_board"]["groups"].append({
         "name": "A股", "market": "CN", "row_date": targets["CN"],
         "strength": 85, "temperature": "热",
@@ -1887,11 +1928,14 @@ def test_same_revision_wave_expands_without_losing_exit_state(
         ActionSigner(b"test-key" * 4),
         clock=lambda: opened.clock.at,
     )
-    _wave_pool(service)
+    hk_scan = {
+        "group": "港股", "row_date": targets["HK"], "observed_at": cutoff.isoformat(),
+    }
+    _wave_pool(service, member_observations=[hk_scan | {"complete": False}])
     opened.http.calls.clear()
     initial = service.inspect_report(DAY)
     assert initial["wave_ready"] and not initial["openings_ready"]
-    assert initial["pending_drill_classes"] == ["A股"]
+    assert initial["pending_drill_classes"] == ["港股", "A股"]
     [exit_item] = [item for item in initial["items"] if item.get("is_exit")]
     assert exit_item["state"] == "actionable"
     if exit_state in {"filled", "queued_preopen"}:
@@ -1911,6 +1955,7 @@ def test_same_revision_wave_expands_without_losing_exit_state(
         assert notifier.notify_if_needed(initial, now=cutoff) == "om_1"
 
     opened.clock.at = cutoff + timedelta(minutes=45)
+    _wave_pool(service, member_observations=[hk_scan | {"complete": True}])
     if original_tab:
         def verify_handoff(home, scope, info, token, *, fresh, execution):
             assert home == tmp_path and info["revision"] == "v03"
