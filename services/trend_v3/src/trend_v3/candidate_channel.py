@@ -9,7 +9,8 @@ CONNECTED_EQUITY_MARKETS = EQUITIES.keys() | A_SHARE_MARKETS
 
 
 def classify_candidate_channel(
-    member, *, group, direction, subpool=None, proxy_mode="direct",
+    member, *, group, direction, subpool=None, subpool_identity=None,
+    proxy_mode="direct",
 ) -> dict | None:
     """Return channel evidence for a member already verified on its group path."""
     target = "long" if direction == "inverse_long" else direction
@@ -46,6 +47,8 @@ def classify_candidate_channel(
     elif (
         group == PARENT and subpool == SUBPOOL and proxy_mode == "inverse_long"
         and target == "long" and product == "etf" and inverse is not None
+        and isinstance(subpool_identity, (list, tuple))
+        and list(subpool_identity) == ["HK", "etf_group", SUBPOOL]
         and ("inverse_factor" not in member
              or (type(factor) is int and factor == inverse.factor))
     ):
@@ -56,6 +59,7 @@ def classify_candidate_channel(
         reason = "a_share_etf_route_unverified"
     elif (
         market in CONNECTED_EQUITY_MARKETS and proxy_mode == "direct"
+        and not known_inverse
         and (product == "stock" or (product == "etf" and not restricted_etf))
     ):
         channel, reason = "futu_simulate", "connected_equity_or_1x_etf"

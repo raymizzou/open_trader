@@ -43,12 +43,15 @@ from trend_v3.paper_authority import (  # noqa: E402
     strict_json,
 )
 from trend_v3.paper_evidence import (  # noqa: E402
+    BRIDGE_MARKETS,
     TEMPERATURES,
     group_counts,
     parent_temperature_direction_ok,
     parse_row_signals,
     row_has_leader_dead,
 )
+from trend_v3.paper_evidence import identity as evidence_identity  # noqa: E402
+from trend_v3.paper_facts import hourly_scan_is_later, observation_product  # noqa: E402
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 PROBE_LOCK_ATTEMPTS = 50
@@ -1705,15 +1708,15 @@ def subpool_row_identity(row, directory):
 
 
 def member_risk_flags(row):
-    flags = select_fields(row, MEMBER_RISK_FLAGS)
+    flags = {
+        key: value for key, value in select_fields(row, MEMBER_RISK_FLAGS).items()
+        if value is not None
+    }
     return flags if all(type(value) is bool for value in flags.values()) else None
 
 
 def member_channel_fields(row):
-    fields = select_fields(row, MEMBER_CHANNEL_FIELDS)
-    if not board_text(fields.get("currency")):
-        fields.pop("currency", None)
-    return fields
+    return select_fields(row, MEMBER_CHANNEL_FIELDS)
 
 
 def subpool_row_fact(row, *, directory, spec):
@@ -1783,7 +1786,7 @@ def resolve_member_date_status(
             or (data_date == row_date and not directory and not has_detail_source)
         )
     ):
-        if directory:
+        if directory and data_date is None:
             return None, {}
         if data_date is None and (page_date is None or row_date > page_date):
             return None, {}
@@ -2080,7 +2083,8 @@ def serialize_member_buckets(buckets):
 
 
 def drilldown_candidates(
-    members, group, direction, *, subpool=None, proxy_mode="direct",
+    members, group, direction, *, subpool=None, subpool_identity=None,
+    proxy_mode="direct",
 ):
     return [
         candidate for member in members
@@ -2088,7 +2092,7 @@ def drilldown_candidates(
         and member.get("requires_series_drilldown") is not True
         and (candidate := classify_candidate_channel(
             member, group=group, direction=direction, subpool=subpool,
-            proxy_mode=proxy_mode,
+            subpool_identity=subpool_identity, proxy_mode=proxy_mode,
         )) is not None
     ]
 
@@ -2443,6 +2447,8 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         page_stamp=page_stamp, calendar_proofs=candidate.get("target_evidence"),
         report_day=args.day, directory=directory, subpool_spec=spec,
     )
+    if directory and buckets["missing_date_proof_members"]:
+        scan_complete = False
     if (
         directory and not scan_complete and progress and scope_changed
         and board_text(payload.get("source"))
@@ -2501,7 +2507,8 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
     result["drilldown_candidates"] = [] if directory else drilldown_candidates(
         result["members"], name, candidate["direction"]
         if spec["proxy_mode"] == "direct" else "inverse_long",
-        subpool=subpool, proxy_mode=spec["proxy_mode"],
+        subpool=subpool, subpool_identity=spec["identity"],
+        proxy_mode=spec["proxy_mode"],
     )
     if pending:
         result["pending_subpool_specs"] = {
@@ -3704,37 +3711,79 @@ def subpool_manifest_binding(
     return None if conflicting else (anchor_at, anchor_page)
 
 
-def unsuperseded_candidate_members(scan, later_scans):
-    def member_identity(row):
+def candidate_member_identity(row):
+    market = BRIDGE_MARKETS.get(row["market"], row["market"])
+    product = observation_product(row["instrument_type"], market)
+    owner = evidence_identity(row["instrument_id"])
+    if product is None or owner is None:
         return tuple(row[field] for field in IDENTITY)
+    return market, product, owner
 
-    members = {member_identity(row): row for row in scan["members"]}
+
+def observations_after(scan, records):
+    records = list(records)
     observed = instant(scan["observed_at"])
-    for later in later_scans:
-        if instant(later["observed_at"]) <= observed:
-            continue
+    index = next(i for i, record in enumerate(records) if record is scan)
+    return (
+        record for i, record in enumerate(records)
+        if hourly_scan_is_later(instant(record["observed_at"]), i, observed, index)
+    )
+
+
+def unsuperseded_candidate_members(scan, records, *, members=None):
+    members = {
+        candidate_member_identity(row): row
+        for row in (scan["members"] if members is None else members)
+    }
+    for later in observations_after(scan, records):
         for field in ("stale_members", "missing_date_proof_members"):
             for row in later.get(field, ()):
-                members.pop(member_identity(row), None)
+                members.pop(candidate_member_identity(row), None)
         for row in later["members"]:
-            identity = member_identity(row)
-            member = members.get(identity)
+            key = candidate_member_identity(row)
+            member = members.get(key)
             if member is not None and (
                 row.get("removed") is True or any(
-                    row.get(field) != member.get(field)
+                    (type(row.get(field)), row.get(field))
+                    != (type(member.get(field)), member.get(field))
                     for field in (
                         *MEMBER_RISK_FLAGS, "signals", "data_date", "code",
                         *MEMBER_CHANNEL_FIELDS,
                     )
                 )
             ):
-                del members[identity]
+                del members[key]
     return list(members.values())
+
+
+def manifest_member_withdrawn(member, readings, *, target_direction=None):
+    key = candidate_member_identity(member)
+    for record in readings:
+        if any(
+            candidate_member_identity(row) == key
+            for field in ("stale_members", "missing_date_proof_members")
+            for row in record.get(field, ())
+        ):
+            return True
+        for row in record["members"]:
+            if candidate_member_identity(row) != key:
+                continue
+            if (
+                row.get("removed") is True
+                or row.get("data_date") != member.get("data_date")
+            ):
+                return True
+            if target_direction is None:
+                if not {"温转热", "凉转寒"}.intersection(row["signals"]):
+                    return True
+            elif verified_parent_direction(row) != target_direction:
+                return True
+    return False
 
 
 def project_subpool_coverage(
     scan, candidates, parent, subpool_scans, *,
-    manifest_current, floor_valid, min_observed_at,
+    manifest_current, floor_valid, min_observed_at, active_readings,
 ):
     specs = subpool_scan_specs(scan, parent) if scan["complete"] else {}
     directory_scope = subpool_directory_scope(scan)
@@ -3763,25 +3812,39 @@ def project_subpool_coverage(
     completed = [name for name in specs if name in matched]
     pending = [name for name in specs if name not in matched]
     direct_hits, inverse_hits, classified = [], [], []
+    later_manifest_readings = list(observations_after(scan, active_readings))
+    directory_members = {
+        tuple(row[field] for field in IDENTITY): row for row in scan["members"]
+    }
     for name in completed:
-        mode = specs[name]["proxy_mode"]
+        spec = specs[name]
+        mode = spec["proxy_mode"]
+        direction = (
+            "long" if spec["target_signal"] == TARGET_SIGNAL["long"] else "short"
+        )
         hits = [row for row in matched[name]["members"] if row.get("hit") is True]
         (direct_hits if mode == "direct" else inverse_hits).extend(hits)
-        if parent.get("indicator") != "flashing_yellow":
-            leaf = matched[name]
-            current = unsuperseded_candidate_members(leaf, (
-                record for record in subpool_scans
-                if all(record[field] == leaf[field]
-                       for field in ("group", "subpool", "version", "row_date"))
-            ))
-            classified.extend(drilldown_candidates(
-                (row for row in current if row.get("hit") is True), scan["group"],
-                "long" if specs[name]["target_signal"] == TARGET_SIGNAL["long"]
-                else "short",
-                subpool=name, proxy_mode=mode,
-            ))
+        if parent.get("indicator") == "flashing_yellow" or manifest_member_withdrawn(
+            directory_members[tuple(spec["identity"])], later_manifest_readings,
+            target_direction=direction,
+        ):
+            continue
+        leaf = matched[name]
+        current = unsuperseded_candidate_members(leaf, (
+            record for record in subpool_scans
+            if all(record.get(field) == leaf.get(field) for field in (
+                "group", "subpool", "version", "row_date", "subpool_identity",
+                "manifest_observed_at", "manifest_page_timestamp", "member_targets",
+            )) and subpool_directory_scope(record) == subpool_directory_scope(leaf)
+        ))
+        classified.extend(drilldown_candidates(
+            (row for row in current if row.get("hit") is True),
+            scan["group"], direction,
+            subpool=name, subpool_identity=spec["identity"], proxy_mode=mode,
+        ))
     complete = (
         manifest_current and scan["complete"] and binding is not None and not pending
+        and not scan.get("missing_date_proof_members")
     )
     return {
         "complete": complete,
@@ -3905,7 +3968,7 @@ def project_visual_classes(
             result.update(project_subpool_coverage(
                 scan, candidates, parent, subpool_scans,
                 manifest_current=scan in matching, floor_valid=floor_valid,
-                min_observed_at=direction_since,
+                min_observed_at=direction_since, active_readings=active_readings,
             ))
         elif ambiguous_completion:
             result["complete"] = False
@@ -3961,13 +4024,35 @@ def project_visual_classes(
                     row for bucket, row in merged.values() if bucket == field
                 ]
         if matching and parent_ready and not scan.get("subpool_directory"):
-            members = unsuperseded_candidate_members(result, active_readings)
-            for leaf in matched_series_scans.values():
-                members.extend(unsuperseded_candidate_members(leaf, (
-                    record for record in series_scans
-                    if all(record[field] == leaf[field]
-                           for field in ("group", "series", "version", "row_date"))
-                )))
+            members = unsuperseded_candidate_members(
+                scan, active_readings, members=result["members"],
+            )
+            if matched_series_scans:
+                later_manifest_readings = list(
+                    observations_after(scan, active_readings)
+                )
+                manifest_members = {
+                    tuple(row[field] for field in IDENTITY): row
+                    for row in scan["members"]
+                }
+                for series_name, leaf in matched_series_scans.items():
+                    if manifest_member_withdrawn(
+                        manifest_members[tuple(series[series_name])],
+                        later_manifest_readings,
+                    ):
+                        continue
+                    members.extend(unsuperseded_candidate_members(leaf, (
+                        record for record in series_scans
+                        if all(record.get(field) == leaf.get(field) for field in (
+                            "group", "series", "version", "row_date",
+                            "series_identity", "member_targets",
+                        ))
+                        and record.get(
+                            "manifest_page_timestamp", record["page_timestamp"],
+                        ) == manifest_page
+                        and record.get("manifest_observed_at", manifest_at)
+                        == manifest_at
+                    )))
             result["drilldown_candidates"] = drilldown_candidates(
                 members, name, parent_direction,
             )

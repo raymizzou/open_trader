@@ -2150,6 +2150,7 @@ def wave_readiness(report_date, artifacts, now, paths):
         cash_calendar_market(market): date
         for market, date in builtin_applicability(report_date)["targets"].items()
     }
+    valid_dates = {target for target in targets.values() if target}
     groups = {
         (direction, group["name"]): group
         for direction in ("long", "short")
@@ -2161,9 +2162,12 @@ def wave_readiness(report_date, artifacts, now, paths):
         if row.get("indicator") == "flashing_yellow":
             result["waiting_classes"].append(name)
             continue
-        if market not in targets:
+        if row.get("market") is None:
+            if "market" not in row or row.get("row_date") not in valid_dates:
+                continue
+        elif market not in targets:
             continue
-        if (
+        elif (
             not targets[market]
             or row.get("row_date") != targets[market]
         ):
