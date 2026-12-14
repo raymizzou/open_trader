@@ -1974,8 +1974,12 @@ def closing_update_gap(
     timezone, _, _, closes, half_close = EQUITIES[market]
     if broker is not None:
         stamp = expected.isoformat()
+        inverse = hk_inverse_observation(row)
         days = broker.planning_quote(
-            "request_trading_days", code=f"{market}.{symbol}", start=stamp, end=stamp,
+            "request_trading_days",
+            code=inverse.code if inverse else f"{market}.{symbol}",
+            start=stamp,
+            end=stamp,
         )
         if len(days) != 1 or days[0].get("time") != stamp:
             return "market_calendar_unverified"

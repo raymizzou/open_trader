@@ -211,6 +211,12 @@ def late_trade_date(line, at):
     )
 
 
+def _within_planning_session(line, at):
+    if hk_inverse_order(line):
+        return hk_inverse_window_end(line, at, planning=True) is not None
+    return late_trade_date(line, at)
+
+
 def late_deadline(line, at):
     zone = ZoneInfo(line["timezone"])
     tomorrow = at.astimezone(zone).date() + timedelta(days=1)
@@ -462,12 +468,7 @@ class PaperEntry:
         for row in rows:
             if (
                 (same_taipei_day or previous_close) and now < instant(row["opens_at"])
-            ) or (
-                scheduled and (
-                    hk_inverse_window_end(row, now, planning=True) is not None
-                    if hk_inverse_order(row) else late_trade_date(row, now)
-                )
-            ):
+            ) or (scheduled and _within_planning_session(row, now)):
                 eligible.append(row)
             else:
                 skipped.append(candidate_gap(row, "missed_open"))
@@ -485,7 +486,7 @@ class PaperEntry:
                 and previous["lines"]
             ):
                 still_open_to_confirmation = scheduled and any(
-                    late_trade_date(line, now) for line in previous["lines"]
+                    _within_planning_session(line, now) for line in previous["lines"]
                 )
                 _, created = self.stored_plan(store, previous["id"])
                 if still_open_to_confirmation or previous_close or (

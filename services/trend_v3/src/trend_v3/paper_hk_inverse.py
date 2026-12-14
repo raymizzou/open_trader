@@ -136,6 +136,28 @@ def _path(reference):
     return reference.split("#", 1)[0]
 
 
+def _proxy_directory_row(directory):
+    from .paper_evidence import decimal, parent_temperature_direction_ok
+    from .paper_facts import observation_removed
+
+    proxy = _unique(
+        directory["members"],
+        lambda item: SUBPOOL in (item.get("name"), item.get("instrument_id")),
+    )
+    if (
+        proxy["name"] != SUBPOOL
+        or (proxy["market"], proxy["instrument_type"], proxy["instrument_id"])
+        != ("HK", "etf_group", SUBPOOL)
+        or proxy["removed"] is not False
+        or observation_removed(proxy)
+        or proxy["inverse_proxy"] is not True
+        or not parent_temperature_direction_ok(proxy["temperature"], "long", proxy)
+        or not Decimal(80) <= decimal(proxy["strength"]) <= 100
+    ):
+        raise ValueError("unverified inverse proxy directory row")
+    return proxy
+
+
 def _materialize(directory, report, selection, row):
     from .paper_evidence import (
         bridge_projection,
@@ -146,7 +168,13 @@ def _materialize(directory, report, selection, row):
         parent_temperature_direction_ok,
         target,
     )
-    from .paper_facts import manifest_matches_leaf, observation_removed
+    from .paper_facts import (
+        active_manifest_scans,
+        manifest_matches_leaf,
+        observation_removed,
+        proof,
+        resolved_manifest,
+    )
 
     product = observation_product(row)
     if product is None or parent_class_entry_gap(report, row):
@@ -179,6 +207,7 @@ def _materialize(directory, report, selection, row):
     earliest = datetime.combine(report_day - timedelta(days=1), time(16), HK_ZONE)
     next_day = datetime.combine(report_day + timedelta(days=1), time(), HK_ZONE)
     expected = target(report["collection"], "HK", report_day)
+    revision = selection["revision"]
     if (
         type(visual["schema_version"]) is not int
         or visual["schema_version"] != 1
@@ -186,17 +215,16 @@ def _materialize(directory, report, selection, row):
         or not earliest <= cutoff < next_day
         or expected is None
         or row["target_day"] != expected.isoformat()
+        or row.get("actual_day") not in (None, row["target_day"])
         or asset.get("data_date") not in (None, row["target_day"])
+        or row.get("report_date", report["date"]) != report["date"]
+        or row.get("version", revision) != revision
     ):
         raise ValueError("unverified inverse proxy date")
     board = visual["board"]
     parent = _unique(board["rows"], lambda item: item.get("name") == PARENT)
     active = visual["classes"][PARENT]
-    proxy = _unique(
-        active["members"],
-        lambda item: SUBPOOL in (item.get("name"), item.get("instrument_id")),
-    )
-    scope = ("HK", "etf_group", SUBPOOL)
+    proxy = _proxy_directory_row(active)
     when = row["target_day"]
     version = parent["version_key"]
     coverage = active["subpool_coverage"]
@@ -218,18 +246,19 @@ def _materialize(directory, report, selection, row):
         or coverage.get("pending_subpools")
         or SUBPOOL not in coverage["required_subpools"]
         or SUBPOOL not in coverage["completed_subpools"]
-        or proxy["name"] != SUBPOOL
-        or (proxy["market"], proxy["instrument_type"], proxy["instrument_id"]) != scope
-        or proxy["removed"] is not False
-        or observation_removed(proxy)
-        or proxy["inverse_proxy"] is not True
-        or not parent_temperature_direction_ok(proxy["temperature"], "long", proxy)
-        or not Decimal(80) <= decimal(proxy["strength"]) <= 100
     ):
         raise ValueError("unverified inverse proxy class")
     parent_at = _clock(parent["observed_at"], earliest, cutoff)
-    class_at = _clock(active["observed_at"], parent_at, cutoff)
-    proxy_at = _clock(proxy["observed_at"], parent_at, class_at)
+    epoch = parent_at
+    if "first_observed_at" in parent:
+        first_at = _clock(parent["first_observed_at"], earliest, parent_at)
+        epoch = _clock(
+            parent.get("direction_since", parent["observed_at"]),
+            first_at,
+            parent_at,
+        )
+    class_at = _clock(active["observed_at"], epoch, cutoff)
+    proxy_at = _clock(proxy["observed_at"], epoch, class_at)
     scans = [
         (_clock(scan["observed_at"], earliest, cutoff), index, scan)
         for index, scan in enumerate(visual["subpool_observations"])
@@ -237,19 +266,32 @@ def _materialize(directory, report, selection, row):
     ]
     latest = max(stamp for stamp, _, _ in scans)
     scan_at, scan_index, scan = _unique(scans, lambda item: item[0] == latest)
-    manifest_page = instant(active["page_timestamp"])
+    directories = active_manifest_scans(visual, scan, active, directory=True)
+    manifest = resolved_manifest(directories, active)
+    scope_fields = ("directory_group", "breadcrumb")
+    if manifest is not active and (
+        manifest.get("direction", "short") != "short"
+        or manifest.get("source") != active["source"]
+        or manifest.get("member_targets") != scan.get("member_targets")
+        or any(manifest.get(key) != coverage.get(key) for key in scope_fields)
+    ):
+        raise ValueError("unverified inverse proxy directory manifest")
+    anchored_at = manifest.get("manifest_observed_at", manifest["observed_at"])
+    anchored_page = manifest.get("manifest_page_timestamp", manifest["page_timestamp"])
+    anchor_time = _clock(anchored_at, epoch, class_at)
+    manifest_page = instant(anchored_page)
     leaf_page = instant(scan["page_timestamp"])
     if (
         manifest_page is None
         or leaf_page is None
         or not manifest_page <= leaf_page <= scan_at
-        or manifest_page > class_at
+        or manifest_page > anchor_time
     ):
         raise ValueError("unverified inverse proxy page time")
     bound = manifest_matches_leaf(
         scan,
-        active["observed_at"],
-        active["page_timestamp"],
+        anchored_at,
+        anchored_page,
         require_fields=True,
     )
     if (
@@ -259,7 +301,7 @@ def _materialize(directory, report, selection, row):
         or scan["market"] != "HK"
         or scan["version"] != version
         or scan["row_date"] != when
-        or scan["subpool_identity"] != list(scope)
+        or scan["subpool_identity"] != ["HK", "etf_group", SUBPOOL]
         or not bound
         or scan.get("directory_group") != coverage.get("directory_group")
         or scan["breadcrumb"] != coverage["breadcrumb"]
@@ -274,6 +316,29 @@ def _materialize(directory, report, selection, row):
         != expected
     ):
         raise ValueError("unverified inverse proxy leaf")
+    anchor_refs = ()
+    if anchor_time < class_at:
+        anchor = _unique(
+            directories,
+            lambda entry: (
+                entry.get("observed_at") == anchored_at
+                and entry.get("page_timestamp") == anchored_page
+            ),
+        )
+        if (
+            anchor.get("direction", "short") != "short"
+            or anchor.get("member_targets") != manifest.get("member_targets")
+            or any(anchor.get(key) != coverage.get(key) for key in scope_fields)
+        ):
+            raise ValueError("unverified inverse proxy manifest anchor")
+        anchor_proxy = _proxy_directory_row(anchor)
+        anchor_proxy_at = _clock(anchor_proxy["observed_at"], epoch, anchor_time)
+        anchor_refs = (
+            (anchor["source"], anchor_time),
+            (anchor_proxy["source"], anchor_proxy_at),
+        )
+    elif anchored_page != active["page_timestamp"]:
+        raise ValueError("inverse proxy manifest page is unverified")
 
     def own(item):
         return (
@@ -307,7 +372,7 @@ def _materialize(directory, report, selection, row):
         or SIGNAL not in member["signals"]
     ):
         raise ValueError("unverified inverse proxy member")
-    member_at = _clock(member["observed_at"], class_at, scan_at)
+    member_at = _clock(member["observed_at"], anchor_time, scan_at)
     contextual_refs = (
         (parent["source"], parent_at),
         (active["source"], class_at),
@@ -315,6 +380,7 @@ def _materialize(directory, report, selection, row):
         (scan["source"], scan_at),
         (scan["tail_evidence"], scan_at),
         (member["source"], member_at),
+        *anchor_refs,
     )
     detail = _path(member["detail_source"])
     if any(detail == _path(reference) for reference, _ in contextual_refs) or any(
@@ -331,17 +397,27 @@ def _materialize(directory, report, selection, row):
     location = (
         f"{source['path']}#$.subpool_observations[{scan_index}].members[{member_index}]"
     )
+    signal_source = f"{location}#signals"
     return {
+        "report_date": report["date"],
+        "version": revision,
         "actual_day": when,
         "state": "qualified",
+        "signal": SIGNAL,
         "report_action": "first_observation",
         "missing_fields": [],
         "facts": {
-            "labels": {"value": member["signals"], "source": f"{location}#signals"},
-            "current": {
-                "value": member["temperature"],
-                "source": f"{location}#temperature",
-            },
+            "labels": proof(
+                asset, expected, revision, member["signals"], signal_source
+            ),
+            "current": proof(
+                asset,
+                expected,
+                revision,
+                member["temperature"],
+                f"{location}#temperature",
+            ),
+            "display_events": proof(asset, expected, revision, [SIGNAL], signal_source),
         },
         "sources": [source, receipt, *frames.values()],
     }
@@ -375,6 +451,7 @@ def retain_proxies(directory, report, selection):
         except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
             continue
         row.update(evidence, inverse_factor=product.factor)
+        row.pop("reason", None)
 
 
 def verify_proxy(directory, report, selection, row):

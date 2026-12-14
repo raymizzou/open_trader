@@ -312,7 +312,7 @@ def archive(root, *, report_day=REPORT_DAY, data_day="2026-12-11", clock="11:00"
     return revision, projection, visual, originals
 
 
-def freeze(root, fixture):
+def freeze(root, fixture, *, first_row=None):
     revision, projection, visual, originals = fixture
     report_day = projection["date"]
     cutoff = projection["cutoff"]
@@ -363,7 +363,11 @@ def freeze(root, fixture):
                     },
                     "target_day": asset["data_date"],
                     "actual_day": None,
+                    "report_date": report_day,
+                    "version": REVISION,
                     "state": "unknown",
+                    "reason": "observation_unverified",
+                    "signal": None,
                     "report_action": "none",
                     "removed": False,
                     "withdrawn": False,
@@ -374,6 +378,7 @@ def freeze(root, fixture):
                     "conflicts": [],
                     "identity_gaps": [],
                     "missing_fields": ["membership", "eligibility", "labels"],
+                    **((first_row or {}) if index == 0 else {}),
                 }
                 for index, asset in enumerate(report["short"][1]["direct"])
             ],
@@ -411,6 +416,62 @@ def plan_for(root, fixture, selection, info, broker, now):
     return entry.plan(report, facts, now=now)
 
 
+@pytest.mark.parametrize(
+    "conflict",
+    [None, {"version": "v03"}, {"report_date": "2026-12-15"}],
+)
+def test_hk_proxy_freeze_supplies_verified_display_events(tmp_path, conflict):
+    fixture = archive(tmp_path)
+    revision, _, visual, _ = fixture
+    signals = ["活跃", "右侧开始", "温转热"]
+    scan = visual["subpool_observations"][0]
+    hits = visual["classes"][PARENT]["subpool_coverage"]["inverse_proxy_hits"]
+    for member, hit in zip(scan["members"], hits, strict=True):
+        member["signals"] = hit["signals"] = signals
+    selection, info = freeze(tmp_path, fixture, first_row=conflict)
+    rows = selection["daily_bridge"]["observations"]
+    if conflict:
+        assert rows[0]["state"] == "unknown" and not rows[0]["facts"]
+    for index, row in enumerate(rows):
+        if index == 0 and conflict:
+            continue
+        expected = {
+            "state": "verified",
+            "identity": PRODUCTS[index][0],
+            "market": "HK",
+            "instrument_type": "etf",
+            "version": REVISION,
+            "data_date": "2026-12-11",
+        }
+        location = (
+            f"{REPORT_DAY}/{revision.name}/visual-session.json"
+            f"#$.subpool_observations[0].members[{index}]"
+        )
+        assert row["version"] == REVISION and row["report_date"] == REPORT_DAY
+        assert row["state"] == "qualified" and row["signal"] == "温转热"
+        assert row.get("reason") is None
+        assert row["actual_day"] == row["target_day"] == "2026-12-11"
+        assert row["facts"]["display_events"] == expected | {
+            "value": ["温转热"],
+            "source": f"{location}#signals",
+        }
+        assert row["facts"]["labels"] == expected | {
+            "value": signals,
+            "source": f"{location}#signals",
+        }
+        assert row["facts"]["current"] == expected | {
+            "value": "热",
+            "source": f"{location}#temperature",
+        }
+
+    rows[-1]["facts"]["display_events"]["value"] = ["右侧开始"]
+    now = at("11:01")
+    sdk = HKOpenD(now)
+    with pytest.raises(ValueError, match="daily observation evidence unverified"):
+        plan_for(tmp_path, fixture, selection, info, hk_broker(sdk), now)
+    assert sdk.quote_calls == []
+
+
 def test_verified_hk_proxy_plan(tmp_path):
     fixture = archive(tmp_path)
     selection, info = freeze(tmp_path, fixture)
@@ -444,6 +505,143 @@ def test_verified_hk_proxy_plan(tmp_path):
         for label, request in sdk.quote_calls
         if label == "basic"
     } == {("ETF", ("HK.07376",)), ("ETF", ("HK.07399",))}
+    assert sdk.writes == []
+
+
+@pytest.mark.parametrize(
+    ("change", "eligible"),
+    [
+        ("board_reprobe", True),
+        ("same_directory_reconfirmed", True),
+        ("direction_reversed", False),
+        ("missing_epoch", False),
+        ("superseded_manifest", False),
+        ("mismatched_anchor", False),
+    ],
+)
+def test_hk_reobserved_parent_preserves_current_proxy(tmp_path, change, eligible):
+    fixture = archive(tmp_path)
+    revision, _, visual, originals = fixture
+    [parent] = visual["board"]["rows"]
+    active = visual["classes"][PARENT]
+    [leaf] = visual["subpool_observations"]
+
+    def retain_frame(name, observed_at):
+        frame = private_input(revision.parent / "frames", name, {"synthetic": name})
+        path = f"frames/{name}"
+        originals["records"].append(
+            {
+                "path": path,
+                "sha256": sha256(frame.read_bytes()).hexdigest(),
+                "observed_at": observed_at,
+            }
+        )
+        return path
+
+    later_at = at("10:58").isoformat()
+    parent.update(
+        observed_at=later_at,
+        source=retain_frame("board-reprobe.jpg", later_at),
+    )
+    visual["board"]["observed_at"] = later_at
+    if change == "direction_reversed":
+        parent["direction_since"] = at("10:56").isoformat()
+    elif change == "missing_epoch":
+        parent.pop("direction_since")
+    elif change in {
+        "same_directory_reconfirmed",
+        "superseded_manifest",
+        "mismatched_anchor",
+    }:
+        manifest_at = at("10:57").isoformat()
+        manifest_frame = retain_frame("dir-reconfirmed.jpg", manifest_at)
+        anchor = {
+            **{
+                key: active[key]
+                for key in (
+                    "complete",
+                    "version",
+                    "row_date",
+                    "page_timestamp",
+                    "observed_at",
+                    "members",
+                    "source",
+                )
+            },
+            "group": PARENT,
+            "subpool_directory": True,
+            "direction": "short",
+            "breadcrumb": leaf["breadcrumb"],
+        }
+        refresh = anchor | {
+            "observed_at": manifest_at,
+            "source": manifest_frame,
+            "members": [
+                proxy | {"observed_at": manifest_at, "source": manifest_frame}
+                for proxy in anchor["members"]
+            ],
+        }
+        if change != "superseded_manifest":
+            refresh.update(
+                manifest_observed_at=leaf["manifest_observed_at"],
+                manifest_page_timestamp=leaf["manifest_page_timestamp"],
+            )
+        if change == "mismatched_anchor":
+            anchor["breadcrumb"] = "金融资产 > 其他"
+        visual["member_observations"] = [anchor, refresh]
+        active.update(
+            observed_at=manifest_at,
+            source=manifest_frame,
+            members=refresh["members"],
+        )
+
+    selection, info = freeze(tmp_path, fixture)
+    now = at("11:01")
+    sdk = HKOpenD(now)
+    plan = plan_for(tmp_path, fixture, selection, info, hk_broker(sdk), now)
+    assert [line["code"] for line in plan["lines"]] == (
+        ["HK.07376", "HK.07399"] if eligible else []
+    )
+    assert sdk.writes == []
+
+
+@pytest.mark.parametrize(
+    ("updated_at", "eligible"),
+    [(None, True), ("16:10", True), ("15:59", False)],
+)
+def test_hk_proxy_previous_close_uses_canonical_code(tmp_path, updated_at, eligible):
+    previous_day = "2026-12-11"
+    fixture = archive(tmp_path, data_day=previous_day, clock="09:20")
+    _, _, visual, _ = fixture
+    if updated_at is not None:
+        rows = visual["subpool_observations"][0]["members"]
+        hits = visual["classes"][PARENT]["subpool_coverage"]["inverse_proxy_hits"]
+        for row, hit in zip(rows, hits, strict=True):
+            row["updated_at"] = hit["updated_at"] = at(
+                updated_at, previous_day
+            ).isoformat()
+    selection, info = freeze(tmp_path, fixture)
+    now = at("09:25")
+
+    class ExactCalendarHKOpenD(HKOpenD):
+        def request_trading_days(self, **params):
+            status, days = super().request_trading_days(**params)
+            return status, days if params["code"] in self.terms else []
+
+    sdk = ExactCalendarHKOpenD(now)
+    plan = plan_for(tmp_path, fixture, selection, info, hk_broker(sdk), now)
+    historical_queries = [
+        options["code"]
+        for endpoint, options in sdk.quote_calls
+        if endpoint == "calendar" and options["start"] == previous_day
+    ]
+    if updated_at is not None:
+        assert historical_queries == ["HK.07376", "HK.07399"]
+    else:
+        assert historical_queries == []
+    assert [line["code"] for line in plan["lines"]] == (
+        ["HK.07376", "HK.07399"] if eligible else []
+    )
     assert sdk.writes == []
 
 
@@ -553,6 +751,39 @@ def approval_service(root, sdk, clock):
         broker_factory=lambda: hk_broker(sdk, clock=clock),
         clock=clock,
     )
+
+
+def test_hk_lunch_replan_preserves_denial(tmp_path):
+    fixture = archive(tmp_path, clock="10:00")
+    selection, info = freeze(tmp_path, fixture)
+    verify_reader(tmp_path, fixture, info)
+    now = at("10:01")
+    sdk = HKOpenD(now)
+    initial = plan_for(tmp_path, fixture, selection, info, hk_broker(sdk), now)
+    service = approval_service(tmp_path, sdk, lambda: now)
+    morning = service.inspect_report(REPORT_DAY, now=now)
+    denied = next(item for item in morning["items"] if item["code"] == "HK.07376")
+    old_approve = request_for(denied, morning)
+    assert (
+        service.decide(**request_for(denied, morning, "deny"), now=now)["item"]["state"]
+        == "denied"
+    )
+    now = at("12:15")
+    sdk.snapshot_time = now.isoformat()
+    sdk.terms["HK.07376"] = ("9.25", 100)
+    lunch_plan = plan_for(tmp_path, fixture, selection, info, hk_broker(sdk), now)
+    lunch = service.inspect_report(REPORT_DAY, now=now)
+    assert not any("approve_token" in item for item in lunch["items"])
+    now = at("13:00")
+    afternoon = service.inspect_report(REPORT_DAY, now=now)
+    items = {item["code"]: item for item in afternoon["items"]}
+    assert items["HK.07376"]["state"] == "denied"
+    assert "approve_token" not in items["HK.07376"]
+    assert items["HK.07399"]["state"] == "actionable"
+    result = service.decide(**old_approve, now=now)
+    assert result["idempotent"] and result["status"] == "already_decided"
+    assert sdk.writes == []
+    assert lunch_plan["id"] == initial["id"] == afternoon["plan_id"]
 
 
 @pytest.mark.parametrize("outcome", ["filled", "unknown", "tampered"])
