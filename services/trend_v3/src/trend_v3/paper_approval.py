@@ -2237,7 +2237,7 @@ def wave_readiness(report_date, artifacts, now, paths):
         for market, date in builtin_applicability(report_date)["targets"].items()
     }
     declared_targets = collection.get("targets")
-    if isinstance(declared_targets, dict) and declared_targets:
+    if isinstance(declared_targets, dict):
         verified_days = {
             when.isoformat()
             for name in declared_targets
@@ -2248,10 +2248,12 @@ def wave_readiness(report_date, artifacts, now, paths):
         composite_target = max(verified_days, default=None) or (
             board_day.isoformat() if board_day is not None else None
         )
-    else:
+    elif "targets" not in collection:
         composite_target = max(
             (target for target in targets.values() if target), default=None,
         )
+    else:
+        composite_target = None
     groups = {
         (direction, group["name"]): group
         for direction in ("long", "short")

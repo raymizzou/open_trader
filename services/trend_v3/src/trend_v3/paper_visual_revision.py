@@ -243,12 +243,6 @@ def required_children(manifest, direction, kind):
             continue
         instrument = row.get("instrument_type")
         identity = _drill_identity(row)
-        if kind == "series":
-            if (
-                instrument == "option_series" or row.get("requires_series_drilldown")
-            ) and {"温转热", "凉转寒"}.intersection(row.get("signals") or ()):
-                required[row.get("name", row.get("instrument_id"))] = identity
-            continue
         matched, expected = resolve_directory_member_target(
             manifest.get("member_targets"), row.get("market"),
         )
@@ -258,6 +252,12 @@ def required_children(manifest, direction, kind):
         if (matched and expected is None) or (
             row_date and expected and row_date != expected
         ):
+            continue
+        if kind == "series":
+            if (
+                instrument == "option_series" or row.get("requires_series_drilldown")
+            ) and {"温转热", "凉转寒"}.intersection(row.get("signals") or ()):
+                required[row.get("name", row.get("instrument_id"))] = identity
             continue
         target = direction
         if row.get("inverse_proxy"):
@@ -273,7 +273,7 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=()):
     """Return the latest unambiguous, complete reading of each required child."""
     kind = "subpool" if manifest.get("subpool_directory") else "series"
     required = required_children(manifest, direction, kind)
-    if later_manifests and required:
+    if later_manifests:
         originals = {
             tuple(_drill_identity(row)): row for row in manifest["members"]
         }
@@ -287,12 +287,14 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=()):
                     required.pop(names_by_key.get(_canonical_drill_identity(row)), None)
             for row in later.get("members", ()):
                 name = names_by_key.get(_canonical_drill_identity(row))
-                if name not in required:
-                    continue
-                original = originals[tuple(required[name])]
                 eligible = required_children(
                     later | {"members": [row]}, direction, kind,
                 )
+                if eligible and name not in eligible:
+                    return None
+                if name not in required:
+                    continue
+                original = originals[tuple(required[name])]
                 if (
                     name not in eligible
                     or row.get("data_date") != original.get("data_date")

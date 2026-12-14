@@ -1,6 +1,7 @@
 import json
 import socket
 import subprocess
+from copy import deepcopy
 from hashlib import sha256
 from importlib import import_module
 from types import SimpleNamespace
@@ -1476,12 +1477,23 @@ def test_partial_directory_proxy_flag_removal_revokes_inverse_export(visual, tmp
 
 
 @pytest.mark.parametrize(
-    ("kind", "refresh"),
-    [("subpool", False), ("series", False), ("series", True)],
-    ids=["subpool", "series", "series-refresh"],
+    ("kind", "refresh", "expansion"),
+    [
+        ("subpool", False, None),
+        ("series", False, None),
+        ("series", True, None),
+        ("subpool", True, None),
+        ("subpool", False, "new-name"),
+        ("series", False, "new-name"),
+        ("series", False, "same-name"),
+    ],
+    ids=[
+        "subpool", "series", "series-refresh", "subpool-refresh",
+        "subpool-expansion", "series-expansion", "series-name-conflict",
+    ],
 )
 def test_partial_manifest_withdrawal_completes_surviving_child(
-    visual, tmp_path, kind, refresh,
+    visual, tmp_path, kind, refresh, expansion,
 ):
     state = {}
     basis = "2026-12-14"
@@ -1497,6 +1509,7 @@ def test_partial_manifest_withdrawal_completes_surviving_child(
                data_date=basis, signals=["温转热"], temperature="热")
         for child in ("A", "B")
     ]
+    new_child = manifest[1] | {"name": "C", "instrument_id": "C"}
     pending = f"pending_{'subpools' if is_directory else 'series'}"
     first = member_read(
         visual, state, args, name, manifest, archive=True, class_version="v2",
@@ -1524,9 +1537,15 @@ def test_partial_manifest_withdrawal_completes_surviving_child(
     if is_directory:
         earlier = read_child("A", 33)
         assert earlier["drilldown_candidates"][0]["instrument_id"] == "A-leaf"
+    expanded = expansion is not None
+    partial_rows = [manifest[0] | {"removed": True}]
+    if expansion == "same-name":
+        partial_rows.extend([new_child | {"name": "B"}, manifest[1]])
+    elif expanded:
+        partial_rows.append(new_child)
     partial = member_read(
-        visual, state, args, name, [manifest[0] | {"removed": True}],
-        archive=True, class_version="v2", member_count=2, minute=34,
+        visual, state, args, name, partial_rows, archive=True, class_version="v2",
+        member_count=len(partial_rows) + 1, minute=34,
         **directory_fields,
     )
     rejected = read_child("A", 35)
@@ -1535,11 +1554,16 @@ def test_partial_manifest_withdrawal_completes_surviving_child(
         refreshed = member_read(
             visual, state, args, name, [manifest[1]], archive=True,
             class_version="v2", minute=36,
+            **directory_fields,
         )
-        assert refreshed["pending_series"] == ["B"]
+        assert refreshed[pending] == ["B"]
     live = read_child("B", 37)
     cutoff = f"{basis}T17:40+08:00"
     evidence = export_at(visual, args, cutoff)
+    if refresh:
+        [leaf] = [record for record in evidence[f"{kind}_observations"]
+                  if record[kind] == "B"]
+        assert leaf["manifest_observed_at"] == f"{basis}T17:36:00+08:00"
     exported = evidence["classes"][name]
     projection = {"collection": {"parent_board": {"groups": [parent]}}}
     wave = wave_readiness(
@@ -1550,7 +1574,7 @@ def test_partial_manifest_withdrawal_completes_surviving_child(
     assert rejected == {"status": "unverified", "complete": False}
     assert partial["status"] == "partial" and partial[pending] == ["B"]
     for result in (live, exported):
-        assert result["complete"] is True
+        assert result["complete"] is (not expanded)
         assert result.get(pending, []) == []
         assert [
             candidate["instrument_id"] for candidate in result["drilldown_candidates"]
@@ -1561,9 +1585,30 @@ def test_partial_manifest_withdrawal_completes_surviving_child(
         assert coverage["pending_subpools"] == coverage["inverse_proxy_hits"] == []
         assert [hit["instrument_id"] for hit in coverage["direct_hits"]] == ["B-leaf"]
         assert coverage["zero_hit_complete"] is False
-    assert wave["ready_classes"] == [name]
-    assert wave["pending_drill_classes"] == []
-    assert wave_allows_class(wave, name) is True
+    assert wave["ready_classes"] == ([] if expanded else [name])
+    assert wave["pending_drill_classes"] == ([name] if expanded else [])
+    assert wave_allows_class(wave, name) is (not expanded)
+    if expanded:
+        confirmed = member_read(
+            visual, state, args, name, [manifest[1], new_child], archive=True,
+            class_version="v2", minute=41, **directory_fields,
+        )
+        assert confirmed[pending] == ["B", "C"]
+        assert read_child("B", 42)[pending] == ["C"]
+        assert read_child("C", 43)["complete"] is True
+        cutoff = f"{basis}T17:45+08:00"
+        exported = export_at(visual, args, cutoff)["classes"][name]
+        assert exported["complete"] is True
+        assert [
+            candidate["instrument_id"] for candidate in exported["drilldown_candidates"]
+        ] == ["B-leaf", "C-leaf"]
+        wave = wave_readiness(
+            args.day, (projection, {}, {"cutoff": cutoff}),
+            visual.instant(cutoff), [pool_path(args)],
+        )
+        assert wave["ready_classes"] == [name]
+        assert wave["pending_drill_classes"] == []
+        assert wave_allows_class(wave, name) is True
 
 
 
@@ -1611,16 +1656,51 @@ def test_composite_wave_and_entry_use_verified_frozen_targets(
     assert wave_allows_class(wave, name) is current
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["legacy", "empty-targets"])
+def test_composite_wave_distinguishes_empty_frozen_targets(visual, tmp_path, explicit):
+    report_day, basis = "2026-12-15", "2026-12-14"
+    cutoff = f"{basis}T17:40+08:00"
+    name = "跨市场组合"
+    parent = group(name, market=None, data_date=basis, temperature="热")
+    collection = {"parent_board": {
+        "state": "verified", "source": "board", "version": cutoff, "groups": [parent],
+    }}
+    if explicit:
+        collection["targets"] = {}
+    projection = {
+        "date": report_day, "selection_mode": "threshold-v1",
+        "board_version": cutoff, "collection": collection,
+    }
+    path = write_private_json(tmp_path / "visual-pool.json", {
+        "member_observations": [{
+            "group": name, "row_date": basis, "observed_at": cutoff, "complete": True,
+        }],
+    })
+    wave = wave_readiness(
+        report_day, (projection, {}, {"cutoff": cutoff}),
+        visual.instant(cutoff), [path],
+    )
+    assert wave["ready_classes"] == ([] if explicit else [name])
+    assert wave["waiting_classes"] == ([name] if explicit else [])
+    assert wave_allows_class(wave, name) is (not explicit)
+    if explicit:
+        entry = {
+            "group": name, "market": "HK", "target_day": basis, "direction": "long",
+        }
+        assert parent_class_entry_gap(projection, entry) == "market_calendar_unverified"
+
+
 @pytest.mark.parametrize(
-    ("report_day", "basis", "bucket"),
+    ("report_day", "basis", "bucket", "is_directory"),
     [
-        ("2026-12-15", "2026-12-14", "stale_members"),
-        ("2026-12-09", "2026-12-08", "missing_date_proof_members"),
+        ("2026-12-15", "2026-12-14", "stale_members", True),
+        ("2026-12-09", "2026-12-08", "missing_date_proof_members", True),
+        ("2026-12-15", "2026-12-14", "stale_members", False),
     ],
-    ids=["expired-hk", "conflicting-cn-aliases"],
+    ids=["expired-hk", "conflicting-cn-aliases", "expired-option-series"],
 )
 def test_wave_directory_readiness_matches_raw_and_exported_pool(
-    visual, tmp_path, report_day, basis, bucket,
+    visual, tmp_path, report_day, basis, bucket, is_directory,
 ):
     state = {}
     name, sibling = "跨市场目录", "港股"
@@ -1646,12 +1726,14 @@ def test_wave_directory_readiness_matches_raw_and_exported_pool(
         visual, state, args, rows, applicability=applicability, archive=True,
     )["candidates"] == [name, sibling]
     directory = member(
-        "子池", name="子池", market="HK", instrument_type="etf_group", data_date=basis,
+        "子池", name="子池", market="HK", data_date=basis,
+        instrument_type="etf_group" if is_directory else "option_series",
+        signals=[] if is_directory else ["温转热"],
         strength=90 if stale else 50, temperature="热" if stale else "平",
     )
     member_read(
         visual, state, args, name, [directory], archive=True, class_version="v2",
-        subpool_directory=True,
+        **({"subpool_directory": True} if is_directory else {}),
     )
     assert member_read(
         visual, state, args, sibling, [member("0700.HK", market="HK", data_date=basis)],
@@ -1672,7 +1754,10 @@ def test_wave_directory_readiness_matches_raw_and_exported_pool(
     evidence = export_at(visual, args, cutoff)
     exported = evidence["classes"][name]
     assert [row["instrument_id"] for row in exported[bucket]] == ["子池"]
-    assert exported["subpool_coverage"]["required_subpools"] == []
+    if is_directory:
+        assert exported["subpool_coverage"]["required_subpools"] == []
+    else:
+        assert exported.get("pending_series", []) == []
     assert exported["complete"] is stale
     export_path = write_private_json(tmp_path / "exported-pool.json", evidence)
     projection = {
@@ -1725,3 +1810,130 @@ def test_same_scan_etf_aliases_quarantine_conflicting_identity(
         assert [
             row["instrument_id"] for row in result["drilldown_candidates"]
         ] == ["ABC"]
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["later-scan", "legacy-pool"])
+def test_alias_conflict_revokes_prior_hit_and_keeps_pool_readable(
+    visual, tmp_path, legacy,
+):
+    state = {}
+    basis = "2026-12-14"
+    name, sibling = "美股", "港股"
+    parents = [
+        group(name, market="US", data_date=basis, temperature="热", version="v2"),
+        group(sibling, market="HK", data_date=basis, temperature="热", version="v2"),
+    ]
+    first, args = replay_args(tmp_path, "16"), replay_args(tmp_path, "17")
+    calendar = {"builtin": True}
+    board_read(
+        visual, state, first, [row | {"version": "v1"} for row in parents],
+        applicability=calendar, archive=True,
+    )
+    assert board_read(
+        visual, state, args, parents, applicability=calendar, archive=True,
+    )["candidates"] == [name, sibling]
+    # A second collector can have an in-flight observation before the first finishes.
+    pending_state = deepcopy(state)
+    etf = member(
+        "ONE", market="US", instrument_type="ETF", data_date=basis,
+        leveraged=False, signals=["温转热"],
+    ) | {"code": "ONE"}
+    stock = member(
+        "ABC", market="US", instrument_type="stock", data_date=basis,
+        signals=["温转热"],
+    )
+    assert member_read(
+        visual, state, args, sibling, [member("0700.HK", market="HK", data_date=basis)],
+        class_version="v2", archive=True,
+    )["complete"]
+    first_scan = member_read(
+        visual, state, args, name, [etf, stock], class_version="v2", archive=True,
+    )
+    assert first_scan["complete"] is True
+    prior = export_at(visual, args, f"{basis}T17:32:30+08:00")["classes"][name]
+    [prior_etf] = [row for row in prior["drilldown_candidates"]
+                   if row["instrument_id"] == "ONE"]
+    assert (prior_etf["channel"], prior_etf["action"]) == ("futu_simulate", "open_long")
+    aliases = [etf | {"leveraged": True}, etf | {"instrument_type": "etf"}]
+
+    if legacy:
+        path = pool_path(args)
+        pool = json.loads(path.read_bytes())
+        [scan] = [scan for scan in pool["member_observations"] if scan["group"] == name]
+        scan.update(members=[*aliases, stock], member_count=3)
+        assert scan["complete"] is True
+        write_private_json(path, pool)
+    else:
+        later = member_read(
+            visual, pending_state, args, name, aliases, class_version="v2",
+            archive=True, minute=33,
+        )
+        assert later["complete"] is False
+
+    evidence = export_at(visual, args, f"{basis}T17:40+08:00")
+    exported = evidence["classes"][name]
+    assert [row["instrument_id"] for row in exported["drilldown_candidates"]] == ["ABC"]
+    assert evidence["classes"][sibling]["complete"] is True
+    scan = next(
+        scan for scan in reversed(evidence["member_observations"])
+        if scan["group"] == name
+    )
+    assert scan["complete"] is False
+    assert {row["instrument_type"] for row in scan["stale_members"]} == {"ETF", "etf"}
+    assert all(
+        row["instrument_id"] == "ONE" and row["status"] == "conflicting_identity"
+        and row["applicable"] is False
+        for row in scan["stale_members"]
+    )
+    expected_members = ["ABC"] if legacy else []
+    assert [row["instrument_id"] for row in scan["members"]] == expected_members
+    if legacy:
+        assert exported["complete"] is False
+        args = replay_args(tmp_path, "18")
+        board_read(visual, state, args, parents, applicability=calendar, archive=True)
+        assert len(json.loads(path.read_bytes())["board_observations"]) == 3
+        appended = export_at(visual, args, f"{basis}T18:40+08:00")
+        assert appended["classes"][sibling]["complete"] is True
+
+
+def test_subpool_alias_conflict_is_retained_as_non_hit_evidence(visual, tmp_path):
+    state = {}
+    basis = "2026-12-14"
+    name, child = "美股", "US ETFs"
+    parent = group(name, market="US", data_date=basis, temperature="热", version="v2")
+    args = open_visual_class(visual, tmp_path, state, parent)
+    directory = member(
+        child, name=child, market="US", instrument_type="etf_group",
+        data_date=basis, temperature="热",
+    )
+    assert member_read(
+        visual, state, args, name, [directory], class_version="v2",
+        subpool_directory=True, archive=True,
+    )["pending_subpools"] == [child]
+    etf = member(
+        "ONE", market="US", instrument_type="ETF", data_date=basis,
+        signals=["温转热"], detail_source="detail/ONE", leveraged=True,
+    )
+    stock = member(
+        "ABC", market="US", instrument_type="stock", data_date=basis,
+        signals=["温转热"], detail_source="detail/ABC",
+    )
+    hit = member_read(
+        visual, state, args, name,
+        [etf, etf | {"instrument_type": "etf", "leveraged": False}, stock],
+        class_version="v2", page="subpool_components", subpool=child,
+        subpool_identity=["US", "etf_group", child], minute=33, archive=True,
+    )
+    [leaf] = export_at(
+        visual, args, f"{basis}T17:40+08:00",
+    )["subpool_observations"]
+    for result in (hit, leaf):
+        assert result["complete"] is False
+        assert [row["instrument_id"] for row in result["members"]] == ["ABC"]
+        aliases = result["stale_members"]
+        assert {row["instrument_type"] for row in aliases} == {"ETF", "etf"}
+        assert all(
+            row["instrument_id"] == "ONE" and row["status"] == "conflicting_identity"
+            and row["applicable"] is False and row["hit"] is False
+            for row in aliases
+        )

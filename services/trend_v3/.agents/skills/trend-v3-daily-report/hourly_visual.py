@@ -1763,6 +1763,7 @@ def subpool_row_fact(row, *, directory, spec):
 
 
 MEMBER_BUCKETS = ("members", "stale_members", "missing_date_proof_members")
+CONFLICTING_IDENTITY = "conflicting_identity"
 UNMAPPED_MEMBER_TARGET = object()
 
 
@@ -1833,6 +1834,35 @@ def resolve_member_date_status(
     return "members", date_fields
 
 
+def member_identity_conflicts(identities):
+    raw_counts = Counter(identities)
+    canonical = {
+        identity: candidate_member_identity(dict(zip(IDENTITY, identity)))
+        for identity in raw_counts
+    }
+    canonical_counts = Counter(canonical.values())
+    return (
+        {identity for identity, count in raw_counts.items() if count > 1},
+        {identity for identity, key in canonical.items() if canonical_counts[key] > 1},
+    )
+
+
+def quarantine_alias_conflicts(buckets, conflicts, *, subpool_leaf=False):
+    if not conflicts:
+        return
+    quarantined = {}
+    for rows in buckets.values():
+        for identity in list(rows):
+            if identity in conflicts:
+                fact = rows.pop(identity) | {
+                    "status": CONFLICTING_IDENTITY, "applicable": False,
+                }
+                if subpool_leaf:
+                    fact["hit"] = False
+                quarantined[identity] = fact
+    buckets["stale_members"].update(quarantined)
+
+
 def verified_subpool_rows(
     proof, row_date, max_date, page_stamp, report_day, observed, *,
     member_targets, calendar_proofs, directory, spec, allow_unmapped_parent_match,
@@ -1843,17 +1873,23 @@ def verified_subpool_rows(
         if section_counts is None:
             return dict.fromkeys(MEMBER_BUCKETS, {}), False
     rows = [
-        (identity, candidate_member_identity(dict(zip(IDENTITY, identity))), row)
+        (identity, row)
         for row in proof["members"]
         if (identity := subpool_row_identity(row, directory)) is not None
     ]
-    identities = Counter(canonical for _, canonical, _ in rows)
-    names = Counter(row["name"].strip() for _, _, row in rows) if directory else {}
+    raw_conflicting, alias_conflicting = member_identity_conflicts(
+        identity for identity, _ in rows
+    )
+    names = {}
+    if directory:
+        for identity, row in rows:
+            canonical = candidate_member_identity(dict(zip(IDENTITY, identity)))
+            names.setdefault(row["name"].strip(), set()).add(canonical)
     buckets = {field: {} for field in MEMBER_BUCKETS}
     page_date = page_stamp.date().isoformat()
-    for identity, canonical, row in rows:
-        if identities[canonical] != 1 or (
-            directory and names[row["name"].strip()] != 1
+    for identity, row in rows:
+        if identity in raw_conflicting or (
+            directory and len(names[row["name"].strip()]) != 1
         ):
             continue
         if (fact := subpool_row_fact(
@@ -1883,6 +1919,7 @@ def verified_subpool_rows(
             if bucket != "members" and not directory:
                 fact["hit"] = False
             buckets[bucket][identity] = fact | date_fields
+    quarantine_alias_conflicts(buckets, alias_conflicting, subpool_leaf=not directory)
     scanned_count = sum(map(len, buckets.values()))
     expected_count = proof.get("member_count")
     sections_match = True
@@ -1894,7 +1931,8 @@ def verified_subpool_rows(
             for bucket in buckets.values() for fact in bucket.values()
         ) == Counter(section_counts)
     complete = (
-        sections_match and scanned_count == len(proof["members"])
+        not raw_conflicting and not alias_conflicting
+        and sections_match and scanned_count == len(proof["members"])
         and count_reconciled(proof, expected_count, scanned_count,
                              allow_zero_visible=True)
     )
@@ -1947,19 +1985,18 @@ def verified_members(
     if expiry_counts is None:
         return dict.fromkeys(MEMBER_BUCKETS, {}), False
     buckets = {field: {} for field in MEMBER_BUCKETS}
-    seen = set()
-    conflicting = set()
-    for row in members:
-        if not (
-            isinstance(row, dict)
-            and all(board_text(row.get(field)) for field in IDENTITY)
-        ):
+    rows = [
+        (tuple(row[field] for field in IDENTITY), row)
+        for row in members
+        if isinstance(row, dict)
+        and all(board_text(row.get(field)) for field in IDENTITY)
+    ]
+    raw_conflicting, alias_conflicting = member_identity_conflicts(
+        identity for identity, _ in rows
+    )
+    for identity, row in rows:
+        if identity in raw_conflicting:
             continue
-        identity = tuple(row[field] for field in IDENTITY)
-        canonical = candidate_member_identity(row)
-        if canonical in seen:
-            conflicting.add(canonical)
-        seen.add(canonical)
         raw_date = row.get("data_date")
         data_date = valid_date(raw_date)
         if (
@@ -2049,18 +2086,13 @@ def verified_members(
         )
         if bucket is not None:
             buckets[bucket][identity] = fact | date_fields
-    if conflicting:
-        for bucket in buckets.values():
-            for identity in list(bucket):
-                canonical = candidate_member_identity(dict(zip(IDENTITY, identity)))
-                if canonical in conflicting:
-                    del bucket[identity]
+    quarantine_alias_conflicts(buckets, alias_conflicting)
     scanned_count = sum(map(len, buckets.values()))
     expected_count = proof.get("member_count")
     if section_counts is not None and "member_count" not in proof:
         expected_count = sum(section_counts.values())
     complete = (
-        not conflicting and scanned_count == len(members)
+        not raw_conflicting and not alias_conflicting and scanned_count == len(members)
         and count_reconciled(
             proof, expected_count, scanned_count, allow_zero_visible=True,
         )
@@ -2152,7 +2184,28 @@ def subpool_spec_changed(name, spec, identity, fact, parent_direction):
     return required_subpool_specs({identity: fact}, parent_direction).get(name) != spec
 
 
+def manifest_roster_expanded(original, observed):
+    if observed is None:
+        return True
+    return any(
+        name not in original
+        or candidate_member_identity(dict(zip(IDENTITY, identity)))
+        != candidate_member_identity(dict(zip(IDENTITY, original[name])))
+        for name, identity in observed.items()
+    )
+
+
+def subpool_roster_expanded(specs, facts, direction):
+    partial = required_subpool_specs(facts, direction)
+    return manifest_roster_expanded(
+        {name: spec["identity"] for name, spec in specs.items()},
+        {name: spec["identity"] for name, spec in partial.items()},
+    )
+
+
 def withdraw_subpools_from_partial_directory(progress, buckets, parent_direction):
+    if subpool_roster_expanded(progress["specs"], buckets["members"], parent_direction):
+        progress["unconfirmed_roster_expansion"] = True
     inactive = {
         candidate_member_identity(dict(zip(IDENTITY, identity)))
         for field in ("stale_members", "missing_date_proof_members")
@@ -2169,6 +2222,7 @@ def withdraw_subpools_from_partial_directory(progress, buckets, parent_direction
             member is not None
             and subpool_spec_changed(name, spec, *member, parent_direction)
         ):
+            progress["subpools_withdrawn"] = True
             del progress["specs"][name]
             progress["required"].remove(name)
             if name in progress["completed"]:
@@ -2177,6 +2231,10 @@ def withdraw_subpools_from_partial_directory(progress, buckets, parent_direction
 
 
 def withdraw_series_from_partial_manifest(progress, buckets):
+    if manifest_roster_expanded(
+        progress["identities"], required_option_series_identities(buckets["members"]),
+    ):
+        progress["unconfirmed_roster_expansion"] = True
     readings = serialize_member_buckets(buckets)
     for name, identity in list(progress["identities"].items()):
         market = identity[0]
@@ -2521,7 +2579,11 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
     elif directory and scan_complete:
         invalidated_manifest = False
         specs = required_subpool_specs(facts, candidate["direction"])
-        if specs != progress.get("specs") or scope_changed:
+        if (
+            specs != progress.get("specs") or scope_changed
+            or progress.get("subpools_withdrawn") is True
+            or progress.get("unconfirmed_roster_expansion") is True
+        ):
             if observed == latest_manifest:
                 return {"status": "unverified", "complete": False}
             progress = {
@@ -2548,7 +2610,9 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
             directory_scope=observation_scope, invalidated=invalidated_manifest,
         )
     pending = unfinished_drilldowns(progress)
-    complete = scan_complete and not pending
+    complete = scan_complete and not pending and not progress.get(
+        "unconfirmed_roster_expansion",
+    )
     if complete:
         pages = [manifest_page_record(progress, None),
                  *progress["subpool_records"].values()]
@@ -2694,6 +2758,7 @@ def members_observation(state, args, payload, observed):
         roster_changed = (
             identities != parent_scan.get("identities")
             or parent_scan.get("series_withdrawn") is True
+            or parent_scan.get("unconfirmed_roster_expansion") is True
         )
         # A newer series leaf does not supersede its verified first-level manifest.
         if older_first_level and (
@@ -2731,6 +2796,7 @@ def members_observation(state, args, payload, observed):
             else:
                 pending = []
                 candidate.pop("series", None)
+                parent_scan = {}
         elif page == CLASS_COMPONENTS and parent_scan:
             withdraw_series_from_partial_manifest(parent_scan, buckets)
             parent_scan["latest_observed_at"] = observed.isoformat()
@@ -2754,7 +2820,9 @@ def members_observation(state, args, payload, observed):
         record_member_watermark(
             scope, name, candidate, observed, "direct", page, invalidated=invalidated,
         )
-    complete = scan_complete and not pending
+    complete = scan_complete and not pending and not parent_scan.get(
+        "unconfirmed_roster_expansion",
+    )
     if complete:
         page_records = (
             [
@@ -3428,7 +3496,10 @@ def eligible_observations(
                     and "subpool_directory" not in record
                 ),
             )
-            if legacy_series:
+            if legacy_series or (record["complete"] and any(
+                fact.get("status") == CONFLICTING_IDENTITY
+                for fact in buckets["stale_members"].values()
+            )):
                 record = record | {"complete": False}
             if (
                 sum(map(len, buckets.values())) != len(members)
@@ -3866,6 +3937,14 @@ def project_subpool_coverage(
     specs = subpool_scan_specs(scan, parent) if scan["complete"] else {}
     scan_direction = scan.get("direction") or verified_parent_direction(parent or {})
     later_manifest_readings = list(observations_after(scan, active_readings))
+    roster_expanded = scan_direction in TARGET_SIGNAL and any(
+        subpool_roster_expanded(
+            specs,
+            {tuple(row[field] for field in IDENTITY): row for row in later["members"]},
+            scan_direction,
+        )
+        for later in later_manifest_readings
+    )
     directory_members = {
         tuple(row[field] for field in IDENTITY): row for row in scan["members"]
     }
@@ -3927,7 +4006,7 @@ def project_subpool_coverage(
         ))
     complete = (
         manifest_current and scan["complete"] and binding is not None and not pending
-        and not scan.get("missing_date_proof_members")
+        and not roster_expanded and not scan.get("missing_date_proof_members")
     )
     return {
         "complete": complete,
@@ -4058,6 +4137,10 @@ def project_visual_classes(
         elif scan["complete"]:
             series = scan_option_series_identities(scan)
             later_manifest_readings = list(observations_after(scan, active_readings))
+            roster_expanded = any(
+                manifest_roster_expanded(series, scan_option_series_identities(later))
+                for later in later_manifest_readings
+            )
             manifest_members = {
                 tuple(row[field] for field in IDENTITY): row for row in scan["members"]
             }
@@ -4105,7 +4188,7 @@ def project_visual_classes(
             pending = [
                 child for child in active_series if child not in matched_series_scans
             ]
-            if pending or conflict:
+            if pending or conflict or roster_expanded:
                 result.update(complete=False, pending_series=pending)
         else:
             merged = {}
@@ -4157,7 +4240,7 @@ def project_visual_classes(
 def scan_option_series_identities(scan):
     return required_option_series_identities({
         tuple(row[field] for field in IDENTITY): row for row in scan["members"]
-    }) or {}
+    })
 
 
 def conflicting_series_manifest(candidates, timestamp, identities):
