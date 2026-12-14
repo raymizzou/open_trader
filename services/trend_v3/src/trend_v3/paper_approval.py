@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import paper_cli
-from .market_calendars import builtin_applicability
+from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
     HEX_SHA,
     REVISION,
@@ -48,6 +48,7 @@ from .paper_entry import (
     plan_identity_matches,
 )
 from .paper_evidence import (
+    BRIDGE_MARKETS,
     TAIPEI,
     TEMPERATURES,
     bridge_projection,
@@ -55,8 +56,10 @@ from .paper_evidence import (
     decimal,
     format_quantity,
     instant,
+    parent_class_entry_gap,
     parent_temperature_direction_ok,
     parse_row_signals,
+    product_for,
     quantity_decimal,
     text,
 )
@@ -67,13 +70,19 @@ from .paper_exit import (
     normalize_exit_rows,
     retained_exits,
 )
-from .paper_facts import late_execution_terms, produce, retained_bridge
+from .paper_facts import (
+    late_execution_terms,
+    previous_close_gap,
+    produce,
+    retained_bridge,
+    verify_member_page_strength,
+)
 from .paper_futu import BrokerUnavailable
 from .paper_hk_inverse import order_product as hk_inverse_order
 from .paper_public import PAPER_REASONS, WAVE_REASON, WAVE_WAITING
 from .paper_report import refresh_report
 from .paper_store import day_owner_lock, readonly_store
-from .paper_visual_revision import verified_rebound_classes
+from .paper_visual_revision import confirmed_children, verified_visual_classes
 
 DEFAULT_SETTINGS = Path(".config/trend-v3/interactive-report/settings.json")
 RELEASE_SETTINGS = Path(".config/trend-animals/daily_release.py")
@@ -1751,59 +1760,24 @@ def _cutoff_readings(records, parent, cutoff):
     )
 
 
-def _drill_identity(row):
-    return [row.get(key) for key in ("market", "instrument_type", "instrument_id")]
-
-
-def _required_children(manifest, direction, kind):
-    required = {}
-    for row in manifest.get("members", ()):
-        if row.get("removed"):
-            continue
-        instrument = row.get("instrument_type")
-        identity = _drill_identity(row)
-        if kind == "series":
-            if (
-                instrument == "option_series" or row.get("requires_series_drilldown")
-            ) and {"温转热", "凉转寒"}.intersection(row.get("signals") or ()):
-                required[row.get("name", row.get("instrument_id"))] = identity
-            continue
-        target = direction
-        if row.get("inverse_proxy"):
-            target = (
-                "long" if direction == "short" and instrument == "etf_group" else None
-            )
-        if target and _threshold_direction(row) == target:
-            required[row["name"]] = identity
-    return required
-
-
 def _children_complete(pool, scan, parent, cutoff, direction):
     kind = "subpool" if scan.get("subpool_directory") else "series"
-    required = _required_children(scan, direction, kind)
-    if not required:
-        return True
-    manifest_at = scan.get("manifest_observed_at", scan["observed_at"])
-    manifest_page = scan.get("manifest_page_timestamp", scan.get("page_timestamp"))
-    covered = {}
-    for leaf in _cutoff_readings(pool.get(f"{kind}_observations", ()), parent, cutoff):
-        name = leaf.get(kind)
-        if (
-            name in required
-            and leaf.get("version") == scan.get("version")
-            and leaf.get("manifest_observed_at") == manifest_at
-            and leaf.get("manifest_page_timestamp") == manifest_page
-            and leaf.get("member_targets") == scan.get("member_targets")
-            and (
-                not all(required[name])
-                or leaf.get(f"{kind}_identity") == required[name]
-            )
-        ):
-            covered[name] = leaf.get("complete") is True
-    return all(covered.get(name) for name in required)
+    leaves = _cutoff_readings(pool.get(f"{kind}_observations", ()), parent, cutoff)
+    return confirmed_children(scan, direction, leaves) is not None
 
 
-def _drill_complete(parent, direction, group, pools, cutoff, *, rebound=None):
+def _newer_member_readings(pools, name, observed, cutoff):
+    return (
+        record
+        for pool in pools
+        for record in pool.get("member_observations", ())
+        if record.get("group") == name
+        and (at := instant(record.get("observed_at"))) is not None
+        and observed <= at <= cutoff
+    )
+
+
+def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=None):
     if group.get("direct_partial_note"):
         return False
     scans = [
@@ -1815,11 +1789,24 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, rebound=None):
     ]
     if scans:
         scan, pool = max(scans, key=lambda pair: instant(pair[0]["observed_at"]))
-        return scan.get("complete") is True and _children_complete(
-            pool, scan, parent, cutoff, direction
+        latest = instant(scan["observed_at"])
+        if frozen_visual is not None and any(
+            other != scan for other in _newer_member_readings(
+                pools, parent["name"], latest, cutoff,
+            )
+        ):
+            return False
+        return (
+            scan.get("complete") is True
+            and not scan.get("withdrawn")
+            and not any(
+                instant(other["observed_at"]) == latest and other != scan
+                for other, _ in scans
+            )
+            and _children_complete(pool, scan, parent, cutoff, direction)
         )
-    if rebound is not None:
-        return rebound
+    if frozen_visual is not None:
+        return frozen_visual
     if "changed_at" in parent:
         return False
     note = group.get("coverage_note") or ""
@@ -2000,6 +1987,80 @@ def _archived_parents(boards, start, end):
     }
 
 
+def _retained_parent_unchanged(original, captured_at, boards, start, end):
+    for observed, board in boards:
+        if observed < captured_at:
+            continue
+        rows = [
+            row
+            for row in board.get("rows", ())
+            if isinstance(row, dict) and row.get("name") == original["name"]
+        ]
+        if not rows and board.get("complete") is not True:
+            continue
+        if len(rows) != 1:
+            return False
+        [row] = rows
+        page = _board_page(board, start, end)
+        key = _archived_class_key(
+            row, page.astimezone(TAIPEI).isoformat() if page else None
+        )
+        if (
+            key != original["version_key"]
+            or ("row_date" in row and row["row_date"] != original["row_date"])
+            or (
+                "market" in row
+                and cash_calendar_market(row["market"])
+                != cash_calendar_market(original["market"])
+            )
+            or (
+                "strength" in row
+                and _archived_strength(row) != _archived_strength(original)
+            )
+            or (
+                "temperature" in row
+                and row["temperature"] != original.get("temperature")
+            )
+            or (
+                ("signals" in row or "labels" in row)
+                and parse_row_signals(row) != parse_row_signals(original)
+            )
+            or row.get("indicator") == "flashing_yellow"
+            or row.get("withdrawn")
+            or row.get("removed")
+            or row.get("pending_rescan")
+        ):
+            return False
+    return True
+
+
+def _retained_children_unchanged(proof, pools, cutoff):
+    manifest, direction, original = proof.manifest, proof.direction, proof.children
+    if any(
+        other != manifest for other in _newer_member_readings(
+            pools, proof.parent["name"], proof.observed_at, cutoff,
+        )
+    ):
+        return False
+    later = [
+        leaf
+        for pool in pools
+        for leaf in pool.get(proof.child_bucket, ())
+        if leaf.get("group") == proof.parent["name"]
+        and (stamp := instant(leaf.get("observed_at"))) is not None
+        and stamp <= cutoff
+    ]
+    initial = confirmed_children(manifest, direction, original)
+    current = confirmed_children(manifest, direction, [*original, *later])
+    if current is None or initial is None:
+        return False
+    # A new complete scan cannot change the leaf facts in a frozen revision.
+    return all(
+        current[name].get("members") == leaf.get("members")
+        for name, leaf in initial.items()
+    )
+
+
 def _inspection_exits(artifacts, directory):
     projection, selection, info = artifacts
     try:
@@ -2016,6 +2077,30 @@ def _wave_exits(artifacts, directory):
     return any(row.get("state") == "due" for row in exits), sorted(
         {row["code"] for row in exits if row.get("state") == "pending"}
     )
+
+
+def _has_ready_wave_candidate(artifacts, evidence, classes):
+    if not classes:
+        return False
+    report, selection, info = artifacts
+    try:
+        rows = retained_bridge(report, selection, info, evidence, for_paper=True)
+        return any(
+            row["group"] in classes
+            and row["state"] == "qualified"
+            and product_for(
+                row["instrument_type"],
+                BRIDGE_MARKETS.get(row["market"], row["market"]),
+            )
+            not in (None, "option")
+            and parent_class_entry_gap(report, row) is None
+            and verify_member_page_strength(report, selection, row, evidence)
+            and previous_close_gap(report, row, evidence, defer_broker_close=True)
+            is None
+            for row in rows or ()
+        )
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return False
 
 
 def wave_readiness(report_date, artifacts, now, paths):
@@ -2051,17 +2136,29 @@ def wave_readiness(report_date, artifacts, now, paths):
     rows = ((projection.get("collection") or {}).get("parent_board") or {}).get(
         "groups", ()
     )
-    rebound = verified_rebound_classes(paths[0].parent, selection, cutoff, rows)
-    rebound_names = selection.get("visual_rebound_classes") or ()
-    targets = builtin_applicability(report_date)["targets"]
+    visual = verified_visual_classes(paths[0].parent, selection, cutoff, rows)
+    visual_ready = {
+        name
+        for name, proof in visual.items()
+        if _retained_parent_unchanged(
+            proof.parent, proof.observed_at, boards, start, end
+        )
+        and _retained_children_unchanged(proof, pools, cutoff)
+    }
+    visual_classes = visual.keys() | set(selection.get("visual_rebound_classes") or ())
+    targets = {
+        cash_calendar_market(market): date
+        for market, date in builtin_applicability(report_date)["targets"].items()
+    }
     groups = {
         (direction, group["name"]): group
         for direction in ("long", "short")
         for group in projection.get(direction, ())
     }
+    ready_threshold_classes = set()
     for row in rows:
-        market, name = row.get("market"), row["name"]
-        if not isinstance(market, str) or market not in targets:
+        market, name = cash_calendar_market(row.get("market")), row["name"]
+        if market not in targets:
             continue
         if (
             not targets[market]
@@ -2077,11 +2174,13 @@ def wave_readiness(report_date, artifacts, now, paths):
             groups.get((direction, name), {}),
             pools,
             cutoff,
-            rebound=name in rebound if name in rebound_names else None,
+            frozen_visual=name in visual_ready if name in visual_classes else None,
         ):
             result["pending_drill_classes"].append(name)
         else:
             result["ready_classes"].append(name)
+            if direction:
+                ready_threshold_classes.add(name)
     due_exit, pending = _wave_exits(artifacts, paths[0].parent)
     if pending:
         result["pending_exit_codes"] = pending
@@ -2100,11 +2199,22 @@ def wave_readiness(report_date, artifacts, now, paths):
         or (cutoff is not None and board_timestamp > cutoff)
         or any(row.get("indicator") == "flashing_yellow" for row in rows)
     )
-    exit_waiting = pending and (
-        cutoff is None or now - cutoff < timedelta(minutes=45)
+    before_fallback = cutoff is None or now - cutoff < timedelta(minutes=45)
+    exit_waiting = pending and before_fallback
+    drill_waiting = (
+        not board_waiting
+        and not exit_waiting
+        and before_fallback
+        and result["pending_drill_classes"]
+        and not _has_ready_wave_candidate(
+            artifacts, paths[0].parent.parent, ready_threshold_classes
+        )
     )
     result["openings_ready"] = bool(
-        not board_waiting and not exit_waiting and result["ready_classes"]
+        not board_waiting
+        and not exit_waiting
+        and not drill_waiting
+        and result["ready_classes"]
     )
     result["wave_ready"] = result["openings_ready"] or due_exit
     return result

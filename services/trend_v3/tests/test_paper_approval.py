@@ -975,8 +975,8 @@ def test_scheduled_wave_waits_for_board_and_drilldown_at_cutoff(tmp_path):
     )
     attempt = service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)
     assert attempt == {
-        "wave_ready": True,
-        "openings_ready": True,
+        "wave_ready": False,
+        "openings_ready": False,
         "ready_classes": ["A股"],
         "waiting_classes": [],
         "pending_drill_classes": ["港股"],
@@ -1350,7 +1350,7 @@ def test_archived_flashing_board_waits_until_green_observation(tmp_path):
     assert "page_indicator" not in read_json(pool)["board_observations"][-1]
 
 
-def _wave_report(home, *, unfinished=False):
+def _wave_report(home, *, unfinished=False, partial_note=True):
     from test_paper_crypto_plan import save_crypto_bridge
     from test_paper_entry import DATA_DAY
 
@@ -1369,7 +1369,8 @@ def _wave_report(home, *, unfinished=False):
             temperature="热",
             strength=80,
         )
-        report["long"][0]["direct_partial_note"] = "等待末页"
+        if partial_note:
+            report["long"][0]["direct_partial_note"] = "等待末页"
     report["board_version"] = f"{DATA_DAY}T17:00:00+08:00"
     report["collection"]["parent_board"]["version"] = report["board_version"]
     if unfinished:
@@ -1388,6 +1389,44 @@ def _wave_pool(service, **observations):
         service.evidence / DAY,
         f"visual-evidence-pool-{NATIVE_LAUNCH}.json",
         {"member_observations": [], **observations},
+    )
+
+
+def test_neutral_class_cannot_trigger_empty_pending_handoff(tmp_path, delivery_host):
+    from trend_v3.paper_authority import scheduled_launch
+
+    service, _, _ = _wave_report(tmp_path, unfinished=True, partial_note=False)
+    root = service.config.data_root
+    artifacts = service.latest_report(DAY)
+    projection, _, info = artifacts
+    [candidate] = projection["long"]
+    parent = projection["collection"]["parent_board"]["groups"][0]
+    owner = scheduled_launch(tmp_path, root, DAY)
+    assert delivery_host.report_day_edition(info, DAY)
+
+    scan = {
+        "group": candidate["name"],
+        "row_date": parent["row_date"],
+        "observed_at": info["cutoff"],
+    }
+    _wave_pool(service, member_observations=[scan | {"complete": False}])
+    waiting = service.inspect_report(DAY, now=NOW)
+    assert waiting["ready_classes"] == ["A股"]
+    assert waiting["pending_drill_classes"] == [candidate["name"]]
+    assert waiting["plan_id"] is None and waiting["items"] == []
+    assert not service.database.exists()
+    assert (
+        delivery_host.handoff_phase(tmp_path, root, owner, info, NOW, frozen=artifacts)
+        is None
+    )
+
+    _wave_pool(service, member_observations=[scan | {"complete": True}])
+    ready = service.inspect_report(DAY, now=NOW)
+    assert ready["plan_id"] and ready["openings_ready"]
+    assert any(item.get("approve_token") for item in ready["items"])
+    assert (
+        delivery_host.handoff_phase(tmp_path, root, owner, info, NOW, frozen=artifacts)
+        == "execution"
     )
 
 

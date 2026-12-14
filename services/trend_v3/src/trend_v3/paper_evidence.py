@@ -291,6 +291,65 @@ def parse_row_signals(row):
     return True, signals
 
 
+def count_reconciled(
+    proof, expected_count, visible_count, *,
+    allow_zero_visible=False, visual_count=None,
+):
+    minimum = 0 if allow_zero_visible else 1
+    if (
+        not isinstance(proof, dict)
+        or type(expected_count) is not int or expected_count < minimum
+        or type(visible_count) is not int or visible_count < minimum
+        or proof.get("tail_seen") is not True
+        or not text(proof.get("tail_evidence"))
+        or not any(text(proof.get(key)) for key in (
+            "head_evidence", "page_evidence", "source",
+        ))
+    ):
+        return False
+    removed = proof.get("removed_count")
+    if removed is not None and (type(removed) is not int or removed < 0):
+        return False
+    reconciliation = text(proof.get("reconciliation_evidence"))
+    non_instrument = proof.get("non_instrument_count", 0)
+    if type(non_instrument) is not int or non_instrument < 0:
+        return False
+    if non_instrument:
+        removed_proven = text(proof.get("removed_evidence")) or reconciliation
+        return (
+            visible_count + (removed or 0) + non_instrument == expected_count
+            and (text(proof.get("non_instrument_evidence")) or reconciliation)
+            and (not removed or removed_proven)
+        )
+    actual_visual = visible_count if visual_count is None else visual_count
+    return (
+        visible_count == expected_count and removed in (None, 0)
+    ) or (
+        bool(removed) and visible_count + removed == expected_count
+        and (text(proof.get("removed_evidence")) or reconciliation)
+    ) or (
+        actual_visual > 0 and visible_count > 0
+        and proof.get("tail_reconciled") is True and reconciliation
+    )
+
+
+def group_counts(groups):
+    if not isinstance(groups, list) or not groups:
+        return None
+    counts = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            return None
+        name, count = group.get("name"), group.get("count")
+        if (
+            not text(name) or name in counts
+            or type(count) is not int or count < 0
+        ):
+            return None
+        counts[name] = count
+    return counts
+
+
 def row_has_leader_dead(row):
     valid, signals = parse_row_signals(row)
     return bool(valid and signals and LEADER_DEAD_SIGNAL in signals)

@@ -320,6 +320,24 @@ def probe_wechat_window(
                     and targets[0]["window_number"] > 0
                 ):
                     return ProbeResult("window_target_unverified")
+                onscreen = [
+                    window for window in windows
+                    if window.get("pid") in pids and window.get("layer") == 0
+                    and window.get("owner") in WECHAT_NAMES
+                    and window.get("is_onscreen") is True
+                ]
+                if targets and (not onscreen or onscreen[0] is not targets[0]):
+                    return ProbeResult("window_target_unverified")
+                if absent_window_key and not any(
+                    window.get("pid") == expected_pid
+                    and window.get("name") in WECHAT_NAMES
+                    and type(window.get("width")) in (int, float)
+                    and type(window.get("height")) in (int, float)
+                    and 700 <= window["width"] < math.inf
+                    and 500 <= window["height"] < math.inf
+                    for window in onscreen
+                ):
+                    return ProbeResult("window_target_unverified")
             key = window_key(windows, pids)
             if key is not None:
                 return ProbeResult("window_visible", window_key=key)
@@ -339,7 +357,7 @@ def canonical_path(path):
     return path
 
 
-def private_bytes(path):
+def private_bytes(path, *, limit=FILE_LIMIT):
     path = canonical_path(path)
     # Open from / without following links in any path component.
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -355,19 +373,19 @@ def private_bytes(path):
             info = os.fstat(stream.fileno())
             if (
                 not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077 or info.st_size > FILE_LIMIT
+                or info.st_mode & 0o077 or info.st_size > limit
             ):
                 raise ValueError("invalid config")
-            content = stream.read(FILE_LIMIT + 1)
+            content = stream.read(limit + 1)
     finally:
         os.close(directory)
-    if len(content) > FILE_LIMIT:
+    if len(content) > limit:
         raise ValueError("invalid config")
     return content
 
 
-def read_object(path):
-    value = json.loads(private_bytes(path))
+def read_object(path, *, limit=FILE_LIMIT):
+    value = json.loads(private_bytes(path, limit=limit))
     if not isinstance(value, dict):
         raise ValueError("invalid config")
     return value
@@ -788,6 +806,36 @@ def recovery_window_key(value):
     return isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", value)
 
 
+def require_ordinary_recovery(now):
+    """Use the scheduler's own read-only pause and token state."""
+    home = Path.home()
+    try:
+        probe = read_probe_state(home / CONFIG_DIR / "daily-state" / PROBE_STATE)
+    except FileNotFoundError:
+        probe = {}
+    reverify = probe.get("reverify") or {}
+    if reverify.get("token") is not None or reverify.get("outcome") == "dispatched":
+        expires = instant(reverify.get("expires_at"))
+        if expires is None or now <= expires:
+            raise ValueError("host reverify authority is active or unverified")
+    incident = probe.get("active_incident") or {}
+    if incident.get("latest_kind") == "login_blocked":
+        raise ValueError("host visual observation is paused")
+
+    visual_path = (
+        home / ".local/share/trend-animals/reports/_evidence/.hourly-visual.json"
+    )
+    try:
+        visual = read_object(visual_path, limit=16_000_000)
+    except FileNotFoundError:
+        return
+    if any(
+        visual.get(key, False) is not False
+        for key in ("login_blocked", "login_hard_stop", "qr_cleanup_pending")
+    ):
+        raise ValueError("host visual observation is paused")
+
+
 def unresponsive_recovery(
     action,
     path,
@@ -842,6 +890,7 @@ def unresponsive_recovery(
             else:
                 observed = probe(expected_pid=pid)
             now = clock()
+            require_ordinary_recovery(now)
             if observed.login_window_visible:
                 raise ValueError("WeChat shows a login window")
             if action == "claim":
@@ -886,7 +935,7 @@ def unresponsive_recovery(
                 ):
                     raise ValueError("reopened window or refreshed board is unverified")
                 status = "recovered"
-        except (KeyError, ValueError):
+        except (KeyError, OSError, ValueError):
             if state is not None:
                 write_probe_state(path, state | {"status": "stopped"})
             raise

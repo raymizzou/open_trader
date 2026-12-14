@@ -215,15 +215,16 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 ### 同日修订的视觉原件
 
-定时和手工同日修订，在用本轮原件创建投影及 `selection-draft.json` 前执行以下步骤。用本轮正常视觉输入生成待稿的 `visual-session.json` 和 `visual-originals.json`，分别写入本次私有暂存目录，绑定新报告日、修订、源码 release 和实际截至。定时从当前启动的 `export-visual-evidence` 取本轮事实。手工修订从同版的正常视觉取证取事实。两者都用当日已保存的 `frames/` 核对原件，不需要旧采集池。
+定时和手工同日修订，在创建投影及 `selection-draft.json` 前执行以下步骤。用本轮正常视觉输入生成 `visual-session.json` 和 `visual-originals.json`。把两份文件和本轮其他独立观察输入写入 `$capture_root/reports/_evidence/$report_day/$new_revision`，本轮画面留在同日的 `frames/`。待稿绑定报告日、新修订、源码 release 和实际截至。定时从当前启动的 `export-visual-evidence` 取本轮事实。手工修订从同版的正常视觉取证取事实。
 
 ```sh
-"$pinned_python" "$skill_dir/collection.py" rebind-visual-evidence "$current_visual_dir" \
+"$pinned_python" "$skill_dir/collection.py" rebind-visual-evidence \
+  "$capture_root/reports/_evidence/$report_day/$new_revision" \
   --local "$data_root" --reuse-revision "$previous_verified_revision" \
-  --output "$new_private_visual_dir"
+  --output "$staged_capture_root"
 ```
 
-`data_root` 对应原认证日报的 `reports/` 父目录。输出须为私有暂存中的新目录。成功后，正常成稿由该目录的 `visual-session.json` 读取本次母榜、各类及下钻覆盖，按当期规则构建投影。把两份输出原样放入待出版的新修订输入，使用返回的 `sources`、`source_sha256` 中的两条绑定及 `visual_rebound_classes` 构建草稿，保留其他正常来源。冻结与出版继续调用既有 `publish-report`，由正式入口核实这些输入。命令失败时保留原因，使用已核实的本轮事实，让缺证类待核。
+`data_root` 对应原认证日报的 `reports/` 父目录。`staged_capture_root` 须是独立、尚不存在的私有暂存目录。助手从两处各自的 `frames/` 核对摘要，在输出根中生成同一 `reports/_evidence/$report_day/$new_revision` 结构，并将本轮输入和通过核对的前版画面一并暂存。仅在原件来源和摘要都匹配时才使用同名画面。成功后，在输出修订目录根据该目录的 `visual-session.json` 构建投影。用返回的 `sources`、`source_sha256` 两条绑定和 `visual_rebound_classes` 构建草稿，保留其他正常来源。让既有 `publish-report` 读取这个输出修订目录及同日兄弟 `frames/`。命令失败时保留原因，只按正常入口使用已核实的本轮事实，缺证类待核。
 
 原始观察时刻、原件引用、原采集 release 和前版绑定保留在新修订证据中。新母榜、同类本轮扫描、待重扫、撤回、冲突和市场日期均以当前证据为准。只重绑前版已认证且仍适用的完整大类，不续写前版、导入旧池或复制前版审批裁定。
 

@@ -27,6 +27,7 @@ from trend_v3.market_calendars import (  # noqa: E402
 from trend_v3.paper_evidence import (  # noqa: E402
     SIGNALS,
     TEMPERATURES,
+    count_reconciled,
     parent_class_entry_gap,
     parse_row_signals,
 )
@@ -1599,48 +1600,6 @@ def visual_pool_lock(path):
 
 def board_text(value):
     return isinstance(value, str) and bool(value.strip())
-
-
-def count_reconciled(
-    proof, expected_count, visible_count, *,
-    allow_zero_visible=False, visual_count=None,
-):
-    minimum = 0 if allow_zero_visible else 1
-    if (
-        not isinstance(proof, dict)
-        or type(expected_count) is not int or expected_count < minimum
-        or type(visible_count) is not int or visible_count < minimum
-        or proof.get("tail_seen") is not True
-        or not board_text(proof.get("tail_evidence"))
-        or not any(board_text(proof.get(key)) for key in (
-            "head_evidence", "page_evidence", "source",
-        ))
-    ):
-        return False
-    removed = proof.get("removed_count")
-    if removed is not None and (type(removed) is not int or removed < 0):
-        return False
-    reconciliation = board_text(proof.get("reconciliation_evidence"))
-    non_instrument = proof.get("non_instrument_count", 0)
-    if type(non_instrument) is not int or non_instrument < 0:
-        return False
-    if non_instrument:
-        removed_proven = board_text(proof.get("removed_evidence")) or reconciliation
-        return (
-            visible_count + (removed or 0) + non_instrument == expected_count
-            and (board_text(proof.get("non_instrument_evidence")) or reconciliation)
-            and (not removed or removed_proven)
-        )
-    actual_visual = visible_count if visual_count is None else visual_count
-    return (
-        visible_count == expected_count and removed in (None, 0)
-    ) or (
-        bool(removed) and visible_count + removed == expected_count
-        and (board_text(proof.get("removed_evidence")) or reconciliation)
-    ) or (
-        actual_visual > 0 and visible_count > 0
-        and proof.get("tail_reconciled") is True and reconciliation
-    )
 
 
 def board_rows(values):

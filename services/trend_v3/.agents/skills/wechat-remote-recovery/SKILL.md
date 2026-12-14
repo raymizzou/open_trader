@@ -148,12 +148,17 @@ window, or any login or security prompt stops this flow.
    window number as `PID:number`), `authorized: true`, `logged_in: true`,
    `security_prompt: false`, and `host_reverify: false`. For `claim` record
    `minimize_restore_attempts: 1`, `symptom: "unresponsive"` or `"still_loading"`,
-   and `close_menu_action: "performClose:"` after checking the menu.
+   and `close_menu_action: "performClose:"` after checking the menu. The
+   read-only probe checks that the approved mini-program is the first visible
+   normal WeChat window. Host login pause, pending QR cleanup and an active
+   host reverify grant stop the ordinary flow.
 3. Only after `close_once`, recheck the actual foreground target and use
    Computer Use to invoke that verified File menu action (`performClose:`) once.
    Recheck that the same official WeChat process remains logged in and the old
    window is gone. Run the same command with `closed` and fresh common proof,
-   plus `close_performed: true`. After `reopen_once` run the same-release
+   plus `close_performed: true`. Keep the same `approved_window_key` for
+   `closed` and `verify`. The probe must still see the original official
+   main window after close. After `reopen_once` run the same-release
    [open_trend_pro.swift](./scripts/open_trend_pro.swift) once. Any other
    assistant or probe result, including `already_open` at this stage, stops recovery.
 4. After the helper returns `opened`, use the read-only probe and actually
