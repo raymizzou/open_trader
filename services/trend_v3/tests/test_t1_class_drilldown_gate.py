@@ -1600,26 +1600,32 @@ def test_partial_manifest_withdrawal_completes_surviving_child(
 
     assert rejected == {"status": "unverified", "complete": False}
     assert partial["status"] == "partial" and partial[pending] == ["B"]
-    for result in (live, exported):
+    ambiguous_subpool = is_directory and expansion == "same-name"
+    exported_hits = [] if ambiguous_subpool else ["B-leaf"]
+    for result, expected_hits in ((live, ["B-leaf"]), (exported, exported_hits)):
         assert result["complete"] is (not expanded)
         assert result.get(pending, []) == []
         assert [
             candidate["instrument_id"] for candidate in result["drilldown_candidates"]
-        ] == ["B-leaf"]
+        ] == expected_hits
     if is_directory:
         coverage = exported["subpool_coverage"]
-        assert coverage["required_subpools"] == coverage["completed_subpools"] == ["B"]
+        expected_subpools = [] if ambiguous_subpool else ["B"]
+        assert coverage["required_subpools"] == expected_subpools
+        assert coverage["completed_subpools"] == expected_subpools
         assert coverage["pending_subpools"] == coverage["inverse_proxy_hits"] == []
-        assert [hit["instrument_id"] for hit in coverage["direct_hits"]] == ["B-leaf"]
+        assert [
+            hit["instrument_id"] for hit in coverage["direct_hits"]
+        ] == exported_hits
         assert coverage["zero_hit_complete"] is False
     for wave in waves:
         assert wave["ready_classes"] == ([] if expanded else [name])
         assert wave["pending_drill_classes"] == ([name] if expanded else [])
         assert wave_allows_class(wave, name) is (not expanded)
-    if is_directory and expansion == "same-name":
+    if ambiguous_subpool:
         [observation] = [scan for scan in evidence["member_observations"]
                          if not scan["complete"]]
-        assert observation["ambiguous_subpool_names"] is True
+        assert observation["ambiguous_subpool_names"] == ["B"]
     if expanded:
         other = manifest[0] if expansion == "returning" else new_child
         confirmed = member_read(
@@ -2169,7 +2175,14 @@ def test_removed_subpool_and_replacement_name_keep_directory_pending(visual, tmp
     cutoff = f"{basis}T17:40+08:00"
     evidence = export_at(visual, args, cutoff)
     assert live["complete"] is False
-    assert evidence["classes"][name]["complete"] is False
+    pending = evidence["classes"][name]
+    assert pending["complete"] is False
+    assert [
+        row["instrument_id"] for row in pending["drilldown_candidates"]
+    ] == ["A-leaf"]
+    coverage = pending["subpool_coverage"]
+    assert [row["instrument_id"] for row in coverage["direct_hits"]] == ["A-leaf"]
+    assert coverage["inverse_proxy_hits"] == []
     exported = write_private_json(tmp_path / "exported-pool.json", evidence)
     projection = {
         "board_version": cutoff, "collection": {"parent_board": {"groups": [parent]}},
@@ -2191,26 +2204,43 @@ def test_removed_subpool_and_replacement_name_keep_directory_pending(visual, tmp
         row["instrument_id"] for row in refreshed["drilldown_candidates"]
     ] == ["A-leaf", "C-leaf"]
 
+    path = pool_path(args)
+    pool = json.loads(path.read_bytes())
+    [ambiguous_scan] = [
+        scan for scan in pool["member_observations"]
+        if "ambiguous_subpool_names" in scan
+    ]
+    ambiguous_scan["ambiguous_subpool_names"] = True
+    write_private_json(path, pool)
+    legacy = export_at(visual, args, cutoff)["classes"][name]
+    assert legacy["complete"] is False
 
-def test_applicable_date_fill_keeps_undated_subpool_pending(visual, tmp_path):
+
+@pytest.mark.parametrize(
+    "initially_dated", [False, True], ids=["date-filled", "date-omitted"],
+)
+def test_applicable_subpool_date_change_preserves_pending_leaf(
+    visual, tmp_path, initially_dated,
+):
     state = {}
     basis, name = "2026-12-14", "港股"
     parent = group(name, market="HK", data_date=basis, temperature="热", version="v2")
     args = open_visual_class(visual, tmp_path, state, parent)
     subpool = member(
         "A", name="A", market="HK", instrument_type="industry",
-        data_date=None, temperature="热",
+        data_date=basis if initially_dated else None, temperature="热",
     )
     assert member_read(
         visual, state, args, name, [subpool], class_version="v2",
         subpool_directory=True, archive=True,
     )["pending_subpools"] == ["A"]
-    filled = member_read(
-        visual, state, args, name, [subpool | {"data_date": basis}],
+    reread = member_read(
+        visual, state, args, name,
+        [subpool | {"data_date": None if initially_dated else basis}],
         class_version="v2", subpool_directory=True, archive=True, minute=33,
         member_count=2,
     )
-    assert filled["pending_subpools"] == ["A"]
+    assert reread["pending_subpools"] == ["A"]
     cutoff = f"{basis}T17:40+08:00"
     evidence = export_at(visual, args, cutoff)
     exported = evidence["classes"][name]

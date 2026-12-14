@@ -243,12 +243,13 @@ def scan_has_identity_conflict(scan):
     return False
 
 
-def directory_has_ambiguous_names(record):
-    if record.get("ambiguous_subpool_names") is True:
-        return True
+def directory_ambiguous_names(record) -> set[str]:
+    archived = record.get("ambiguous_subpool_names")
+    if isinstance(archived, list):
+        return {name for name in archived if text(name)}
     rows = record.get("members")
     if not isinstance(rows, (list, tuple)):
-        return False
+        return set()
     by_name = {}
     for row in rows:
         if not isinstance(row, dict) or not text(row.get("name")):
@@ -258,10 +259,14 @@ def directory_has_ambiguous_names(record):
             row = row | {"instrument_id": name}
         if not all(map(text, _drill_identity(row))):
             continue
-        canonical = _canonical_drill_identity(row)
-        if by_name.setdefault(name, canonical) != canonical:
-            return True
-    return False
+        by_name.setdefault(name, set()).add(_canonical_drill_identity(row))
+    return {name for name, identities in by_name.items() if len(identities) > 1}
+
+
+def directory_has_ambiguous_names(record):
+    return record.get("ambiguous_subpool_names") is True or bool(
+        directory_ambiguous_names(record),
+    )
 
 
 def resolve_directory_member_target(declared, market):
@@ -360,14 +365,13 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=()):
                 original = originals[tuple(required[name])]
                 observed_date = row.get("data_date")
                 original_date = original.get("data_date")
-                if (
-                    kind == "subpool" and original_date is None
-                    and observed_date is not None
-                ):
+                if kind == "subpool" and None in (original_date, observed_date):
                     matched, expected = resolve_directory_member_target(
                         manifest.get("member_targets"), original.get("market"),
                     )
-                    original_date = expected if matched else manifest.get("row_date")
+                    expected_date = expected if matched else manifest.get("row_date")
+                    original_date = original_date or expected_date
+                    observed_date = observed_date or expected_date
                 if (
                     name not in eligible
                     or observed_date != original_date

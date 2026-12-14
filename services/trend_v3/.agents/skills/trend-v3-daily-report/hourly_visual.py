@@ -52,7 +52,10 @@ from trend_v3.paper_evidence import (  # noqa: E402
 )
 from trend_v3.paper_evidence import identity as evidence_identity  # noqa: E402
 from trend_v3.paper_facts import hourly_scan_is_later, observation_product  # noqa: E402
-from trend_v3.paper_visual_revision import directory_has_ambiguous_names  # noqa: E402
+from trend_v3.paper_visual_revision import (  # noqa: E402
+    directory_ambiguous_names,
+    directory_has_ambiguous_names,
+)
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 PROBE_LOCK_ATTEMPTS = 50
@@ -3206,8 +3209,8 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
             record.update(manifest.get("directory_scope", {}))
         elif directory:
             record.update(subpool_directory=True, direction=candidate["direction"])
-            if directory_has_ambiguous_names(payload):
-                record["ambiguous_subpool_names"] = True
+            if ambiguous := sorted(directory_ambiguous_names(payload)):
+                record["ambiguous_subpool_names"] = ambiguous
             record.update(subpool_directory_scope(payload))
             if group_counts(payload.get("section_groups")) is not None:
                 record["section_groups"] = payload["section_groups"]
@@ -3372,9 +3375,14 @@ def eligible_observations(
                 )
             ):
                 raise ValueError("invalid visual member scan scope")
-            if any(
-                type(record.get(field, False)) is not bool
-                for field in ("lagging_composite", "ambiguous_subpool_names")
+            ambiguous = record.get("ambiguous_subpool_names", False)
+            if type(record.get("lagging_composite", False)) is not bool or not (
+                isinstance(ambiguous, bool)
+                or (
+                    isinstance(ambiguous, list) and ambiguous
+                    and all(map(board_text, ambiguous))
+                    and ambiguous == sorted(ambiguous)
+                )
             ):
                 raise ValueError("invalid visual member scan scope")
             member_targets = record.get("member_targets")
@@ -3926,8 +3934,9 @@ def manifest_member_withdrawn(
                 continue
             observed_date = row.get("data_date")
             original_date = member.get("data_date")
-            if original_date is None and observed_date is not None:
-                original_date = expected_date
+            if expected_spec is not None and expected_date is not None:
+                observed_date = observed_date or expected_date
+                original_date = original_date or expected_date
             if row.get("removed") is True or observed_date != original_date:
                 return True
             if expected_spec is None:
@@ -3959,14 +3968,15 @@ def project_subpool_coverage(
         later_members = {
             tuple(row[field] for field in IDENTITY): row for row in later["members"]
         }
-        if directory_has_ambiguous_names(later) or (
+        ambiguous = directory_ambiguous_names(later)
+        if ambiguous or later.get("ambiguous_subpool_names") is True or (
             scan_direction in TARGET_SIGNAL
             and subpool_roster_expanded(active_specs, later_members, scan_direction)
         ):
             roster_expanded = True
         active_specs = {
             name: spec for name, spec in active_specs.items()
-            if not manifest_member_withdrawn(
+            if name not in ambiguous and not manifest_member_withdrawn(
                 directory_members[tuple(spec["identity"])], (later,),
                 parent_direction=scan_direction, expected_spec=spec,
                 expected_date=member_target_for_market(
