@@ -2158,12 +2158,14 @@ def wave_readiness(report_date, artifacts, now, paths):
     ready_threshold_classes = set()
     for row in rows:
         market, name = cash_calendar_market(row.get("market")), row["name"]
+        if row.get("indicator") == "flashing_yellow":
+            result["waiting_classes"].append(name)
+            continue
         if market not in targets:
             continue
         if (
             not targets[market]
             or row.get("row_date") != targets[market]
-            or row.get("indicator") == "flashing_yellow"
         ):
             result["waiting_classes"].append(name)
             continue

@@ -725,7 +725,7 @@ def drilldown_candidate(
 def class_drilldown_decision(
     state, board, row, report_day, updated, observed, *,
     key, update, member_targets=None, require_temperature=False,
-    close_valid=True, reason=None, candidate=None, resuming=False,
+    close_valid=True, reason=None, candidate=None, resuming=False, partial=False,
 ):
     name = row["name"]
     row_date = valid_date(row.get("row_date"))
@@ -741,10 +741,18 @@ def class_drilldown_decision(
         targets = class_target_dates(board, row, report_day, observed)
         if not board_text(row.get("source")):
             reason = "unverified_source"
-        elif update == "updating":
+        elif update == "updating" or (
+            partial and row.get("indicator") == "flashing_yellow"
+        ):
             reason = "updating"
         elif row_date and row_date > updated.date().isoformat():
             reason = "date_conflict"
+        elif partial:
+            reason = (
+                "date_conflict"
+                if has_verified_date_conflict(board, row, report_day, updated, observed)
+                else "partial_board_pending"
+            )
         elif (
             update == "stale" or not row_date or not targets or row_date < min(targets)
         ):
@@ -1193,7 +1201,16 @@ def board_observation(state, args, board, observed):
             args.day, updated, observed,
         )
         by_page[current] = merged
-        return empty | {"status": "partial"}
+        class_decisions = [
+            class_drilldown_decision(
+                state, board, row, args.day, updated, observed,
+                key=class_version_key(row, current),
+                update=update_status(row.get("indicator"), today),
+                partial=True,
+            )
+            for row in observed_rows
+        ]
+        return empty | {"status": "partial", "class_decisions": class_decisions}
     changed.update(scope.get("reopened_direction_classes", ()))
     old_versions = state.get("class_versions", {})
     baseline_page, baseline_rows = None, None
@@ -1262,6 +1279,7 @@ def board_observation(state, args, board, observed):
     )
     prior_lagging_changed = previous_roster.get("changed_lagging_classes", ())
     same_page = previous_roster.get("page_timestamp") == current
+    carried_pending = set()
     if same_page:
         changed.update(prior_changed)
         lagging_changed.update(prior_lagging_changed)
@@ -1306,6 +1324,7 @@ def board_observation(state, args, board, observed):
                     ))
                 ):
                     continue
+                carried_pending.add(name)
             (lagging_changed if name in stale_composites else changed).add(name)
     if previous_facts:
         changed.update(
@@ -1355,7 +1374,8 @@ def board_observation(state, args, board, observed):
             require_temperature=require_temperature,
             previous_facts=(
                 None if name in pending_series or name in pending_subpools
-                or (same_page and name in prior_pending) else previous_facts.get(name)
+                or name in carried_pending or (same_page and name in prior_pending)
+                else previous_facts.get(name)
             ),
         ))
     }
@@ -1475,7 +1495,7 @@ def board_observation(state, args, board, observed):
             # A fallback-page candidate could otherwise replace it with a new scan.
             class_decisions.append(class_drilldown_decision(
                 state, board, row, args.day, updated, observed, key=key, update=update,
-                reason="unchanged_class_version",
+                reason="pending_drilldown_scope_mismatch",
             ))
             continue
         applicable = name in applicable_names
@@ -1574,6 +1594,7 @@ def board_observation(state, args, board, observed):
 IDENTITY = ("market", "instrument_type", "instrument_id")
 FIELDS = ("temperature", "strength", "signals")
 MEMBER_METADATA = ("name", "requires_series_drilldown", "expiry_group")
+MEMBER_CHANNEL_FIELDS = ("currency", "inverse_factor")
 CLASS_COMPONENTS = "class_components"
 SERIES_COMPONENTS = "series_components"
 SUBPOOL_TYPES = frozenset({"industry", "etf_group", "futures_series", "crypto_group"})
@@ -1607,6 +1628,16 @@ def member_target_for_market(member_targets, market, default=None):
     if not matches:
         return default
     return matches.pop() if len(matches) == 1 else None
+
+
+def allows_unmapped_parent_match(record, row_date, member_targets):
+    lagging = record.get("lagging_composite")
+    if isinstance(lagging, bool):
+        return not lagging
+    return record.get("market") is not None or not any(
+        (target := valid_date(value)) is not None and target > row_date
+        for value in (member_targets or {}).values()
+    )
 
 
 def is_subpool_type(kind):
@@ -1678,6 +1709,13 @@ def member_risk_flags(row):
     return flags if all(type(value) is bool for value in flags.values()) else None
 
 
+def member_channel_fields(row):
+    fields = select_fields(row, MEMBER_CHANNEL_FIELDS)
+    if not board_text(fields.get("currency")):
+        fields.pop("currency", None)
+    return fields
+
+
 def subpool_row_fact(row, *, directory, spec):
     removed, source = row.get("removed"), row.get("source")
     if type(removed) is not bool or not board_text(source):
@@ -1716,6 +1754,7 @@ def subpool_row_fact(row, *, directory, spec):
         ):
             return None
         fact.update(select_fields(row, ("code", "detail_source")))
+        fact.update(member_channel_fields(row))
         fact.update(hit=hit, proxy_mode=spec["proxy_mode"])
     return fact
 
@@ -1727,7 +1766,7 @@ UNMAPPED_MEMBER_TARGET = object()
 def resolve_member_date_status(
     proof, market, data_date, row_date, *, member_targets, page_stamp,
     calendar_proofs, report_day, observed, allow_unmapped_parent_match,
-    directory=False, subpool=False,
+    has_detail_source, directory=False, subpool=False,
 ):
     """Classify a syntactically valid date that has passed the observation ceiling."""
     default = (
@@ -1739,8 +1778,13 @@ def resolve_member_date_status(
     date_fields = {"data_date": data_date}
     if expected is None or (
         expected is UNMAPPED_MEMBER_TARGET
-        and (not allow_unmapped_parent_match or data_date is None)
+        and (
+            not allow_unmapped_parent_match or data_date is None
+            or (data_date == row_date and not directory and not has_detail_source)
+        )
     ):
+        if directory:
+            return None, {}
         if data_date is None and (page_date is None or row_date > page_date):
             return None, {}
         return "missing_date_proof_members", date_fields | {
@@ -1826,6 +1870,7 @@ def verified_subpool_rows(
             page_stamp=page_stamp, calendar_proofs=calendar_proofs,
             report_day=report_day, observed=observed,
             allow_unmapped_parent_match=allow_unmapped_parent_match,
+            has_detail_source=row["removed"] or board_text(row.get("detail_source")),
             directory=directory, subpool=True,
         )
         if bucket is not None:
@@ -1970,6 +2015,7 @@ def verified_members(
             fact.update(flags)
         if board_text(row.get("name")):
             fact["name"] = row["name"]
+        fact.update(member_channel_fields(row))
         if row.get("requires_series_drilldown") is True:
             fact["requires_series_drilldown"] = True
         if section_counts is not None:
@@ -1989,6 +2035,10 @@ def verified_members(
             page_stamp=page_stamp, calendar_proofs=calendar_proofs,
             report_day=report_day, observed=observed,
             allow_unmapped_parent_match=allow_unmapped_parent_match,
+            has_detail_source=(
+                row["removed"] or page == SERIES_COMPONENTS
+                or board_text(row.get("detail_source"))
+            ),
         )
         if bucket is not None:
             buckets[bucket][identity] = fact | date_fields
@@ -2034,7 +2084,9 @@ def drilldown_candidates(
 ):
     return [
         candidate for member in members
-        if (candidate := classify_candidate_channel(
+        if member.get("instrument_type") != "option_series"
+        and member.get("requires_series_drilldown") is not True
+        and (candidate := classify_candidate_channel(
             member, group=group, direction=direction, subpool=subpool,
             proxy_mode=proxy_mode,
         )) is not None
@@ -2125,12 +2177,16 @@ def daily_boards(state_path, day, before):
 def prior_members(args, name, candidate, observed):
     matching = []
     for board in daily_boards(args.state, args.day, observed):
-        dates = [
-            valid_date(row.get("row_date"))
+        rows = [
+            row
             for row in board["rows"]
             if isinstance(row, dict) and row.get("name") == name
         ]
-        if len(dates) != 1 or dates[0] is None or dates[0] > candidate["row_date"]:
+        if len(rows) != 1:
+            continue
+        [row] = rows
+        row_date = valid_date(row.get("row_date"))
+        if row_date is None or row_date > candidate["row_date"]:
             continue
         lists = board.get("hourly_comparison_members", [])
         if not isinstance(lists, list):
@@ -2147,10 +2203,10 @@ def prior_members(args, name, candidate, observed):
                 if page_stamp is not None and page_stamp > at:
                     continue
                 matching.append((at, verified_members(
-                    proof, dates[0], at.date().isoformat(),
+                    proof, row_date, at.date().isoformat(),
                     member_targets=member_targets or None,
-                    allow_unmapped_parent_match=(
-                        proof.get("lagging_composite") is not True
+                    allow_unmapped_parent_match=allows_unmapped_parent_match(
+                        {"market": row.get("market")} | proof, row_date, member_targets,
                     ),
                     page_stamp=page_stamp,
                     calendar_proofs=proof.get("target_evidence"),
@@ -3016,7 +3072,10 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         ):
             record["manifest_observed_at"] = progress["observed_at"]
             record["manifest_page_timestamp"] = progress["page_timestamp"]
-        member_fields = (*IDENTITY, *FIELDS, *MEMBER_METADATA, "data_date", "removed")
+        member_fields = (
+            *IDENTITY, *FIELDS, *MEMBER_METADATA, *MEMBER_CHANNEL_FIELDS,
+            "data_date", "removed",
+        )
         if directory or is_subpool:
             member_fields += (*SUBPOOL_METADATA, "source")
         elif not is_series:
@@ -3280,7 +3339,9 @@ def eligible_observations(
             buckets, complete = verified_members(
                 record, row_date, at.date().isoformat(), page=member_page,
                 legacy_series=legacy_series, member_targets=member_targets,
-                allow_unmapped_parent_match=record.get("lagging_composite") is not True,
+                allow_unmapped_parent_match=allows_unmapped_parent_match(
+                    scan_scope, row_date, member_targets,
+                ),
                 page_stamp=page,
                 calendar_proofs=record.get("target_evidence"), report_day=report_day,
                 directory=directory, subpool_spec=subpool_spec,
@@ -3643,6 +3704,34 @@ def subpool_manifest_binding(
     return None if conflicting else (anchor_at, anchor_page)
 
 
+def unsuperseded_candidate_members(scan, later_scans):
+    def member_identity(row):
+        return tuple(row[field] for field in IDENTITY)
+
+    members = {member_identity(row): row for row in scan["members"]}
+    observed = instant(scan["observed_at"])
+    for later in later_scans:
+        if instant(later["observed_at"]) <= observed:
+            continue
+        for field in ("stale_members", "missing_date_proof_members"):
+            for row in later.get(field, ()):
+                members.pop(member_identity(row), None)
+        for row in later["members"]:
+            identity = member_identity(row)
+            member = members.get(identity)
+            if member is not None and (
+                row.get("removed") is True or any(
+                    row.get(field) != member.get(field)
+                    for field in (
+                        *MEMBER_RISK_FLAGS, "signals", "data_date", "code",
+                        *MEMBER_CHANNEL_FIELDS,
+                    )
+                )
+            ):
+                del members[identity]
+    return list(members.values())
+
+
 def project_subpool_coverage(
     scan, candidates, parent, subpool_scans, *,
     manifest_current, floor_valid, min_observed_at,
@@ -3678,14 +3767,19 @@ def project_subpool_coverage(
         mode = specs[name]["proxy_mode"]
         hits = [row for row in matched[name]["members"] if row.get("hit") is True]
         (direct_hits if mode == "direct" else inverse_hits).extend(hits)
-        classified.extend(drilldown_candidates(
-            hits, scan["group"],
-            (
+        if parent.get("indicator") != "flashing_yellow":
+            leaf = matched[name]
+            current = unsuperseded_candidate_members(leaf, (
+                record for record in subpool_scans
+                if all(record[field] == leaf[field]
+                       for field in ("group", "subpool", "version", "row_date"))
+            ))
+            classified.extend(drilldown_candidates(
+                (row for row in current if row.get("hit") is True), scan["group"],
                 "long" if specs[name]["target_signal"] == TARGET_SIGNAL["long"]
-                else "short"
-            ),
-            subpool=name, proxy_mode=mode,
-        ))
+                else "short",
+                subpool=name, proxy_mode=mode,
+            ))
     complete = (
         manifest_current and scan["complete"] and binding is not None and not pending
     )
@@ -3746,6 +3840,9 @@ def project_visual_classes(
     classes, historical = {}, {}
     for name, readings in by_class.items():
         parent = parents.get(name)
+        parent_ready = (
+            parent is not None and parent.get("indicator") != "flashing_yellow"
+        )
         parent_direction = verified_parent_direction(parent) if parent else None
         direction_since = instant(parent.get("direction_since")) if parent else None
         bound = [
@@ -3797,6 +3894,7 @@ def project_visual_classes(
             "source", *MEMBER_BUCKETS, "lagging_composite",
         )) | {"first_observed_at": candidates[0]["observed_at"]}
         result["drilldown_candidates"] = []
+        matched_series_scans = {}
         if scan.get("subpool_directory"):
             def floor_valid(record):
                 return scan_meets_close_floor(
@@ -3829,8 +3927,8 @@ def project_visual_classes(
             conflict = conflicting_series_manifest(
                 candidates, scan["observed_at"], series,
             )
-            matched = {
-                record["series"] for record in series_scans
+            matched_series_scans = {
+                record["series"]: record for record in series_scans
                 if record["complete"] and record["series"] in series
                 and record.get("series_identity") == series[record["series"]]
                 and record.get("member_targets") == scan.get("member_targets")
@@ -3847,8 +3945,8 @@ def project_visual_classes(
                     record.get("market", parent.get("market") if parent else None),
                     report_day, effective_proofs, proof_times,
                 )
-            } if series and not conflict else set()
-            pending = [name for name in series if name not in matched]
+            } if series and not conflict else {}
+            pending = [name for name in series if name not in matched_series_scans]
             if pending or conflict:
                 result.update(complete=False, pending_series=pending)
         else:
@@ -3862,9 +3960,16 @@ def project_visual_classes(
                 result[field] = [
                     row for bucket, row in merged.values() if bucket == field
                 ]
-        if matching and not scan.get("subpool_directory"):
+        if matching and parent_ready and not scan.get("subpool_directory"):
+            members = unsuperseded_candidate_members(result, active_readings)
+            for leaf in matched_series_scans.values():
+                members.extend(unsuperseded_candidate_members(leaf, (
+                    record for record in series_scans
+                    if all(record[field] == leaf[field]
+                           for field in ("group", "series", "version", "row_date"))
+                )))
             result["drilldown_candidates"] = drilldown_candidates(
-                result["members"], name, parent_direction,
+                members, name, parent_direction,
             )
         if parent is None:
             historical[name] = result | {"status": "historical"}

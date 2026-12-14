@@ -1,10 +1,11 @@
 """Classify opening signals on verified visual members without broker access."""
 
 from .paper_evidence import BRIDGE_MARKETS, SIGNALS, day, identity, text
-from .paper_facts import EQUITIES, observation_product
+from .paper_facts import EQUITIES, FactsMissing, crypto_query_code, observation_product
 from .paper_hk_inverse import PARENT, PRODUCTS, SUBPOOL
 
-CONNECTED_EQUITY_MARKETS = EQUITIES.keys() | {"CN"}
+A_SHARE_MARKETS = {"CN", "SH", "SZ"}
+CONNECTED_EQUITY_MARKETS = EQUITIES.keys() | A_SHARE_MARKETS
 
 
 def classify_candidate_channel(
@@ -27,19 +28,32 @@ def classify_candidate_channel(
     code = identity(member.get("code"))
     market = BRIDGE_MARKETS.get(market, market)
     product = observation_product(kind, market)
-    known_inverse = market == "HK" and (code or instrument_id) in PRODUCTS
+    known_inverse = market == "HK" and (code in PRODUCTS or instrument_id in PRODUCTS)
+    inverse = PRODUCTS.get(code) if known_inverse and instrument_id == code else None
+    factor = member.get("inverse_factor")
     restricted_etf = product == "etf" and (
-        member.get("leveraged") is True or member.get("inverse_proxy") is True
+        member.get("leveraged") is not False or member.get("inverse_proxy") is True
         or known_inverse or proxy_mode != "direct"
     )
     channel = "read_only"
     if market == "CRYPTO" and product == "crypto":
-        channel, reason = "binance_demo", "connected_crypto"
+        try:
+            crypto_query_code(code or instrument_id, member.get("currency"))
+        except FactsMissing:
+            reason = "unsupported_crypto_quote_read_only"
+        else:
+            channel, reason = "binance_demo", "connected_crypto"
     elif (
         group == PARENT and subpool == SUBPOOL and proxy_mode == "inverse_long"
-        and target == "long" and product == "etf" and known_inverse
+        and target == "long" and product == "etf" and inverse is not None
+        and ("inverse_factor" not in member
+             or (type(factor) is int and factor == inverse.factor))
     ):
         channel, reason = "futu_simulate", "approved_hk_inverse_etf_proxy"
+    elif market in A_SHARE_MARKETS and product == "stock" and target == "short":
+        reason = "short_route_unsupported"
+    elif market in A_SHARE_MARKETS and product == "etf":
+        reason = "a_share_etf_route_unverified"
     elif (
         market in CONNECTED_EQUITY_MARKETS and proxy_mode == "direct"
         and (product == "stock" or (product == "etf" and not restricted_etf))
