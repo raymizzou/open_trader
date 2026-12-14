@@ -2141,6 +2141,34 @@ def required_subpool_specs(facts, direction):
     return specs
 
 
+def subpool_spec_changed(name, spec, identity, fact, parent_direction):
+    return required_subpool_specs({identity: fact}, parent_direction).get(name) != spec
+
+
+def withdraw_subpools_from_partial_directory(progress, buckets, parent_direction):
+    inactive = {
+        candidate_member_identity(dict(zip(IDENTITY, identity)))
+        for field in ("stale_members", "missing_date_proof_members")
+        for identity in buckets[field]
+    }
+    reobserved = {
+        candidate_member_identity(dict(zip(IDENTITY, identity))): (identity, fact)
+        for identity, fact in buckets["members"].items()
+    }
+    for name, spec in list(progress["specs"].items()):
+        key = candidate_member_identity(dict(zip(IDENTITY, spec["identity"])))
+        member = reobserved.get(key)
+        if key in inactive or (
+            member is not None
+            and subpool_spec_changed(name, spec, *member, parent_direction)
+        ):
+            del progress["specs"][name]
+            progress["required"].remove(name)
+            if name in progress["completed"]:
+                progress["completed"].remove(name)
+            progress["subpool_records"].pop(name, None)
+
+
 def daily_boards(state_path, day, before):
     for report_day in (day, (date.fromisoformat(day) - timedelta(days=1)).isoformat()):
         path = state_path.parent / report_day / "board-acquisition.json"
@@ -2459,7 +2487,12 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         invalidated_manifest = True
     facts = buckets["members"]
     page_record = [page_stamp.isoformat(), subpool_close_pairs(candidate, facts)]
-    if directory and scan_complete:
+    if directory and not scan_complete and progress and not scope_changed:
+        withdraw_subpools_from_partial_directory(
+            progress, buckets, candidate["direction"],
+        )
+        tracker[name] = candidate["subpools"] = progress
+    elif directory and scan_complete:
         invalidated_manifest = False
         specs = required_subpool_specs(facts, candidate["direction"])
         if specs != progress.get("specs") or scope_changed:
@@ -3756,7 +3789,9 @@ def unsuperseded_candidate_members(scan, records, *, members=None):
     return list(members.values())
 
 
-def manifest_member_withdrawn(member, readings, *, target_direction=None):
+def manifest_member_withdrawn(
+    member, readings, *, parent_direction=None, expected_spec=None,
+):
     key = candidate_member_identity(member)
     for record in readings:
         if any(
@@ -3773,10 +3808,13 @@ def manifest_member_withdrawn(member, readings, *, target_direction=None):
                 or row.get("data_date") != member.get("data_date")
             ):
                 return True
-            if target_direction is None:
+            if expected_spec is None:
                 if not {"温转热", "凉转寒"}.intersection(row["signals"]):
                     return True
-            elif verified_parent_direction(row) != target_direction:
+            elif subpool_spec_changed(
+                member["name"], expected_spec, tuple(row[field] for field in IDENTITY),
+                row, parent_direction,
+            ):
                 return True
     return False
 
@@ -3826,7 +3864,7 @@ def project_subpool_coverage(
         (direct_hits if mode == "direct" else inverse_hits).extend(hits)
         if parent.get("indicator") == "flashing_yellow" or manifest_member_withdrawn(
             directory_members[tuple(spec["identity"])], later_manifest_readings,
-            target_direction=direction,
+            parent_direction=verified_parent_direction(parent), expected_spec=spec,
         ):
             continue
         leaf = matched[name]
@@ -4017,8 +4055,7 @@ def project_visual_classes(
             for entry in candidates:
                 for field in MEMBER_BUCKETS:
                     for row in entry.get(field, ()):
-                        identity = tuple(row[key] for key in IDENTITY)
-                        merged[identity] = field, row
+                        merged[candidate_member_identity(row)] = field, row
             for field in MEMBER_BUCKETS:
                 result[field] = [
                     row for bucket, row in merged.values() if bucket == field

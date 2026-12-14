@@ -2,10 +2,20 @@
 
 from .paper_evidence import BRIDGE_MARKETS, SIGNALS, day, identity, text
 from .paper_facts import EQUITIES, FactsMissing, crypto_query_code, observation_product
-from .paper_hk_inverse import PARENT, PRODUCTS, SUBPOOL
+from .paper_hk_inverse import BROKER_CODES, PARENT, PRODUCTS, SUBPOOL
 
 A_SHARE_MARKETS = {"CN", "SH", "SZ"}
 CONNECTED_EQUITY_MARKETS = EQUITIES.keys() | A_SHARE_MARKETS
+
+
+def _is_known_hk_inverse(market, *tokens):
+    if market != "HK":
+        return False
+    return any(
+        token in PRODUCTS or token in BROKER_CODES or f"HK.{token}" in BROKER_CODES
+        or (token.isdigit() and f"HK.{token.zfill(5)}" in BROKER_CODES)
+        for token in tokens if token
+    )
 
 
 def classify_candidate_channel(
@@ -29,8 +39,8 @@ def classify_candidate_channel(
     code = identity(member.get("code"))
     market = BRIDGE_MARKETS.get(market, market)
     product = observation_product(kind, market)
-    known_inverse = market == "HK" and (code in PRODUCTS or instrument_id in PRODUCTS)
-    inverse = PRODUCTS.get(code) if known_inverse and instrument_id == code else None
+    known_inverse = _is_known_hk_inverse(market, code, instrument_id)
+    inverse = PRODUCTS.get(code) if market == "HK" and instrument_id == code else None
     factor = member.get("inverse_factor")
     restricted_etf = product == "etf" and (
         member.get("leveraged") is not False or member.get("inverse_proxy") is True

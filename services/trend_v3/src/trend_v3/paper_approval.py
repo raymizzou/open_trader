@@ -1777,6 +1777,36 @@ def _newer_member_readings(pools, name, observed, cutoff):
     )
 
 
+def _directory_has_unproven_rows(scan):
+    if not scan.get("subpool_directory"):
+        return False
+    if scan.get("missing_date_proof_members"):
+        return True
+    declared = scan.get("member_targets")
+    if not isinstance(declared, dict):
+        return False
+    targets = {
+        cash_calendar_market(market): target
+        for market, target in declared.items() if market != "BOARD"
+    }
+    row_date = scan.get("row_date") or ""
+    lagging = scan.get("lagging_composite") is True or (
+        scan.get("market") is None
+        and any(isinstance(target, str) and target > row_date
+                for target in targets.values())
+    )
+    for member in scan.get("members", ()):
+        if not isinstance(member, dict):
+            continue
+        market = cash_calendar_market(member.get("market"))
+        if market in targets:
+            if targets[market] is None:
+                return True
+        elif targets and (not member.get("data_date") or lagging):
+            return True
+    return False
+
+
 def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=None):
     if group.get("direct_partial_note"):
         return False
@@ -1798,6 +1828,7 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
             return False
         return (
             scan.get("complete") is True
+            and not _directory_has_unproven_rows(scan)
             and not scan.get("withdrawn")
             and not any(
                 instant(other["observed_at"]) == latest and other != scan
@@ -2150,7 +2181,7 @@ def wave_readiness(report_date, artifacts, now, paths):
         cash_calendar_market(market): date
         for market, date in builtin_applicability(report_date)["targets"].items()
     }
-    valid_dates = {target for target in targets.values() if target}
+    latest_target = max((target for target in targets.values() if target), default=None)
     groups = {
         (direction, group["name"]): group
         for direction in ("long", "short")
@@ -2163,7 +2194,10 @@ def wave_readiness(report_date, artifacts, now, paths):
             result["waiting_classes"].append(name)
             continue
         if row.get("market") is None:
-            if "market" not in row or row.get("row_date") not in valid_dates:
+            if "market" not in row:
+                continue
+            if not latest_target or row.get("row_date") != latest_target:
+                result["waiting_classes"].append(name)
                 continue
         elif market not in targets:
             continue
