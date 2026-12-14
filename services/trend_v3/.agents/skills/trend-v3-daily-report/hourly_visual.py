@@ -3965,11 +3965,15 @@ def project_subpool_coverage(
     active_specs = dict(specs)
     roster_expanded = False
     for later in observations_after(scan, active_readings):
+        if later.get("ambiguous_subpool_names") is True:
+            roster_expanded = True
+            active_specs = {}
+            continue
         later_members = {
             tuple(row[field] for field in IDENTITY): row for row in later["members"]
         }
         ambiguous = directory_ambiguous_names(later)
-        if ambiguous or later.get("ambiguous_subpool_names") is True or (
+        if ambiguous or (
             scan_direction in TARGET_SIGNAL
             and subpool_roster_expanded(active_specs, later_members, scan_direction)
         ):

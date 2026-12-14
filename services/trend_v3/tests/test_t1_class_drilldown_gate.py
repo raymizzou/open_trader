@@ -2212,8 +2212,21 @@ def test_removed_subpool_and_replacement_name_keep_directory_pending(visual, tmp
     ]
     ambiguous_scan["ambiguous_subpool_names"] = True
     write_private_json(path, pool)
-    legacy = export_at(visual, args, cutoff)["classes"][name]
+    legacy_evidence = export_at(visual, args, cutoff)
+    legacy = legacy_evidence["classes"][name]
     assert legacy["complete"] is False
+    assert legacy["drilldown_candidates"] == []
+    assert legacy["subpool_coverage"]["direct_hits"] == []
+    legacy_exported = write_private_json(
+        tmp_path / "legacy-exported-pool.json", legacy_evidence,
+    )
+    for wave_path in (path, legacy_exported):
+        wave = wave_readiness(
+            args.day, (projection, {}, {"cutoff": cutoff}),
+            visual.instant(cutoff), [wave_path],
+        )
+        assert wave["pending_drill_classes"] == [name]
+        assert wave_allows_class(wave, name) is False
 
 
 @pytest.mark.parametrize(
