@@ -289,6 +289,7 @@ def test_post_decide_returns_live_receipt_and_updates_subsequent_get_in_place(tm
 
 
 def test_supervisor_dispatches_preopen_order_at_open_and_drains_on_pin_change(tmp_path):
+    import json
     from datetime import datetime, timedelta
     from threading import Event, Thread
     from types import SimpleNamespace
@@ -298,6 +299,12 @@ def test_supervisor_dispatches_preopen_order_at_open_and_drains_on_pin_change(tm
     from test_paper_crypto_exec import FilledOpenD
     from test_paper_entry import DAY, RELEASE
 
+    from trend_v3.interactive_notify import (
+        _item_key,
+        _part_rendered_state,
+        _ready_classes,
+        report_url,
+    )
     from trend_v3.interactive_web import Supervisor
 
     opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
@@ -321,17 +328,37 @@ def test_supervisor_dispatches_preopen_order_at_open_and_drains_on_pin_change(tm
     )
 
     patched = Event()
+    message_id = "om_1"
 
     class ObservedCardHTTP(CardHTTP):
         def request(self, url, body, headers, timeout, *, method="POST"):
             result = super().request(url, body, headers, timeout, method=method)
-            if method == "PATCH" and "全部成交" in body["content"]:
-                patched.set()
+            if method == "PATCH" and url.endswith(f"/{message_id}"):
+                card = json.loads(body["content"])
+                if any(
+                    "US.ABC" in element["content"] and "全部成交" in element["content"]
+                    for element in card["elements"] if element["tag"] == "markdown"
+                ):
+                    patched.set()
             return result
 
     http = ObservedCardHTTP()
     notifier = make_notifier(tmp_path, http, request_json=http.request)
-    assert notifier.notify_if_needed(inspection, now=clock.now) == "om_1"
+    # Restore the card previously sent by the release that included preopen rows.
+    stage = "execution"
+    key = (DAY, inspection["revision"], inspection["plan_id"], stage)
+    keys = [_item_key(row) for row in inspection["items"]]
+    rows = [row for row in inspection["items"] if row["state"] == "actionable"]
+    ready_classes = _ready_classes(inspection)
+    url = report_url(notifier.config, notifier.signer, DAY, now=clock.now)
+    assert notifier.store.begin(
+        key, rows, url, ready_classes, [keys], clock.now, first=0, count=1,
+    )
+    notifier.store.confirm(
+        key, 0, message_id, clock.now,
+        _part_rendered_state(inspection, keys, stage, 0, 1),
+        ready_classes=ready_classes,
+    )
     supervisor = Supervisor(service, startup_pin=RELEASE, notifier=notifier)
     results = []
     thread = Thread(target=lambda: results.append(supervisor.run()), daemon=True)
