@@ -44,6 +44,8 @@ from .paper_exit import (
     verified_crypto_flat_at,
 )
 from .paper_futu import BrokerUnavailable, MissedOpening, OrderPreflightRejected
+from .paper_hk_inverse import order_product as hk_inverse_order
+from .paper_hk_inverse import window_end as hk_inverse_window_end
 from .paper_public import WAVE_REASON
 from .paper_risk import (
     Portfolio,
@@ -192,6 +194,8 @@ def carried_attempt_plan_ids(plan, line, load_plan):
 
 
 def late_trade_date(line, at):
+    if hk_inverse_order(line):
+        return hk_inverse_window_end(line, at) is not None
     if line["product"] == "crypto":
         return (
             instant(line["opens_at"]) <= at < instant(line["closes_at"])
@@ -214,6 +218,8 @@ def late_deadline(line, at):
         CRYPTO_DISPATCH_SLACK if line["product"] == "crypto" else LATE_DISPATCH_SLACK
     )
     deadline = min(at + slack, datetime.combine(tomorrow, time(), zone))
+    if hk_inverse_order(line):
+        return min(deadline, hk_inverse_window_end(line, at) or at)
     if line.get("action") in EXIT_ACTIONS or line["product"] == "crypto":
         deadline = min(deadline, instant(line["closes_at"]))
     return deadline
@@ -456,7 +462,12 @@ class PaperEntry:
         for row in rows:
             if (
                 (same_taipei_day or previous_close) and now < instant(row["opens_at"])
-            ) or (scheduled and late_trade_date(row, now)):
+            ) or (
+                scheduled and (
+                    hk_inverse_window_end(row, now, planning=True) is not None
+                    if hk_inverse_order(row) else late_trade_date(row, now)
+                )
+            ):
                 eligible.append(row)
             else:
                 skipped.append(candidate_gap(row, "missed_open"))
@@ -1384,6 +1395,8 @@ class PaperEntry:
                     instant(line["closes_at"]),
                 )
                 mode, event_id = "retry", pending_retry["event_id"]
+                if hk_inverse_order(line):
+                    deadline = min(deadline, hk_inverse_window_end(line, now) or now)
             else:
                 if retry:
                     return self.outcome(line, "skipped", reason="retry_not_authorized")
@@ -1494,11 +1507,17 @@ class PaperEntry:
             )
             crypto_entry = crypto_perpetual and line.get("action") in (None, "entry")
             crypto_retry = retry and crypto_entry
+            inverse_entry = (
+                line.get("action") not in EXIT_ACTIONS
+                and hk_inverse_order(line) is not None
+            )
             request_deadline = (
-                deadline if crypto_perpetual and self.clock is not None else None
+                deadline
+                if (crypto_perpetual or inverse_entry) and self.clock is not None
+                else None
             )
             previous_notional = None
-            if crypto_retry:
+            if crypto_retry or (inverse_entry and retry):
                 previous_notional = self.previous_fill_notional(store, line)
                 if quantity_decimal(previous_fills) > 0 and previous_notional is None:
                     return self.outcome(
@@ -1507,7 +1526,7 @@ class PaperEntry:
             reason = None
             try:
                 with broker_deadline(self.broker, request_deadline):
-                    if crypto_retry or (
+                    if crypto_retry or inverse_entry or (
                         late_reply is not None
                         and line.get("action") not in EXIT_ACTIONS
                     ):
@@ -1524,7 +1543,9 @@ class PaperEntry:
                             previous_fills,
                             current_portfolio,
                             previous_notional=previous_notional,
-                            late=late_reply is not None or crypto_retry,
+                            late=(
+                                late_reply is not None or crypto_retry or inverse_entry
+                            ),
                             after_close=late_reply is not None
                             and now >= instant(line["closes_at"]),
                         )
@@ -1714,6 +1735,13 @@ class PaperEntry:
         if (
             at is not None and reconciled is not None and reconciled < at
             and at <= now <= at + RETRY_EXPIRY and now < instant(line["closes_at"])
+            and (
+                not hk_inverse_order(line)
+                or (
+                    late_trade_date(line, at)
+                    and now < (hk_inverse_window_end(line, at) or at)
+                )
+            )
             and planned is not None and filled is not None
             and quantity is not None
             and 0 <= filled < planned

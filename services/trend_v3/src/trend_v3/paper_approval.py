@@ -69,6 +69,7 @@ from .paper_exit import (
 )
 from .paper_facts import late_execution_terms, produce, retained_bridge
 from .paper_futu import BrokerUnavailable
+from .paper_hk_inverse import order_product as hk_inverse_order
 from .paper_public import PAPER_REASONS, WAVE_REASON, WAVE_WAITING
 from .paper_report import refresh_report
 from .paper_store import day_owner_lock, readonly_store
@@ -1239,12 +1240,17 @@ class ApprovalService:
         opens = instant(line["opens_at"])
         crypto = line.get("contract_type") == "PERPETUAL"
         long = line["direction"] == "long"
+        inverse = hk_inverse_order(line)
         if line.get("action") in EXIT_ACTIONS:
             side = "平多" if long else "平空"
             if line.get("exit_kind") == "trim-third":
                 direction = f"1/3 止盈（{side}）"
+            elif inverse is not None:
+                direction = "反向 ETF 市价卖出"
             else:
                 direction = f"{side}（全平）" if crypto else "股票平多"
+        elif inverse is not None:
+            direction = f"买入反向 ETF（每日 −{abs(inverse.factor)} 倍）"
         else:
             direction = ("做多" if long else "开空") + (" 1x" if crypto else "")
         result = {
