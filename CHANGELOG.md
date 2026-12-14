@@ -12,6 +12,20 @@
 
 # Changelog
 
+## 2026-12-13 — 按实际 Main 模型路由本地独立只读评审
+
+- Main 为 Gemini 4 Carbon (High)（`gemini-4-carbon-high`）时，使用 Codex
+  `gpt-6.3-astra`、`high` 推理、`default` 服务层级、`--sandbox read-only`
+  和 `--ask-for-approval never`。Main 为 GPT-6.3 Astra（`gpt-6.3-astra`）时，
+  使用 `agy --mode plan --model gemini-4-carbon-high`，禁用权限绕过参数，
+  并在计划模式之外对被审文件、工作树及 Git 路径施加外部只读写保护。
+  其他 Main 模型沿用现有获批规则，用户可明确另选评审模型。
+- 派发评审前实时读回 Main 与评审方的实际身份、评审设置、会话、可见 pane、
+  brief ACK 及只读保护。任一必要项无法核实即停止。主机启动细节由个人委派 SOP 管理。
+- 保留 `gpt-6.2-sol` worker、固定的 `docs/operations/review-disposition*.md`、
+  同一目标的范围内修复复用原评审方、并行收集 dots/Opus 意见、
+  `CI / required` 门禁及单独的合并授权。
+
 ## 2026-12-13 — Trend V3 日报按整点恢复微信
 
 - 普通微信掉线在授权观察中立即尝试恢复，之后按台北整点每小时最多一轮，跨夜继续。原 tab 忙碌时等下一轮。已登录时先重开小程序和核对母榜。

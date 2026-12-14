@@ -53,12 +53,13 @@ cadence. Use actual reads, edits or tool execution to record progress. Assess a
 stall after ten continuous minutes without that evidence under the recovery
 procedure below.
 
-After first publication, Main automatically dispatches the independent read-only
-Astra reviewer in the same tab. The author and reviewer are different agents.
-Collect external dots/Opus feedback in parallel. Follow
+After first publication, Main automatically dispatches the routed independent
+read-only local reviewer in the same tab. The author and reviewer are different
+agents. Collect external dots/Opus feedback in parallel. Follow
 [post-publication review](#parallel-post-publication-review-and-delivery) for the
-reviewer launch and review target. Retain the approved policy for existing
-sessions and any user-selected model or delegation surface.
+Main-to-reviewer routing, fail-closed read-only checks, and review target. Retain
+the approved policy for existing sessions and any user-selected model or
+delegation surface.
 
 ### Implementation impact map
 
@@ -127,9 +128,9 @@ changes through the reassessment procedure above.
 
 Use the same worker for in-scope repairs to the same target and architecture.
 Give the worker an updated brief when needed. Use a fresh worker for a new target.
-The worker owns TDD and uses Git read-only. Send independent review to the local
-Astra reviewer after publication and collect dots/Opus feedback in parallel.
-Do not add agents merely to satisfy a skill recipe.
+The worker owns TDD and uses Git read-only. Dispatch the routed local independent
+reviewer after publication and collect dots/Opus feedback in parallel. Do not
+add agents merely to satisfy a skill recipe.
 
 ### Task state and recovery
 
@@ -387,7 +388,7 @@ before publication or separate push/PR permission.
 Publish before local independent review, dots/Opus feedback, repair closure,
 final acceptance or merge. Do not wait for complete branch CI, add unneeded
 local full suites, or iterate on nonblocking polish before the first PR. Once
-published, dispatch the independent local Astra reviewer and collect dots/Opus
+published, dispatch the routed independent local reviewer and collect dots/Opus
 feedback in parallel. Publication starts the review handoff.
 
 Verify the remote PR exists, its URL and exact head/base, and that its head
@@ -398,22 +399,31 @@ as pending permission. Claim dots has started only with observed evidence.
 
 ### Parallel post-publication review and delivery
 
-For `raymizzou/open_trader`, Main automatically starts a fresh independent
-reviewer in a visible pane in the same owning task tab after PR publication.
-Use the verified native parent/labels/pane/session/cwd/argv and brief ACK
-checks from [implementation setup](#implementation-and-tdd):
+After PR publication, Main automatically starts a fresh independent reviewer in
+a visible pane in the same owning task tab. Use the personal delegation-channel
+SOP for host launch mechanics and the verified parent, labels, pane, session,
+cwd, foreground argv, and explicit brief ACK checks from
+[implementation setup](#implementation-and-tdd). Route by Main's verified live
+model.
 
-```text
-hc run --bg --json --name <task-reviewer> --cwd <approved-worktree>
-  --parent <verified-main-terminal>
-  --label herdr.space=<verified-space> --label herdr.tab=<verified-tab>
-  -- codex --no-daemon --sandbox read-only --ask-for-approval never
-  -C <approved-worktree> -m gpt-6.2-astra -c 'model_reasoning_effort="xhigh"'
-  -c 'service_tier="default"' <initial-task>
-```
+- For Gemini 4 Carbon (High) (`gemini-4-carbon-high`), use Codex
+  `gpt-6.3-astra` with `model_reasoning_effort="high"`,
+  `service_tier="default"`, `--sandbox read-only`, and
+  `--ask-for-approval never`.
+- For GPT-6.3 Astra (`gpt-6.3-astra`), use
+  `agy --mode plan --model gemini-4-carbon-high` without Main permission-bypass
+  flags, including `--dangerously-skip-permissions`. Require external read-only
+  write protection on the reviewed files, worktree, and Git paths in addition
+  to plan mode.
+- For other Main models, retain the existing approved reviewer policy unless
+  the user explicitly selects another model.
 
-Verify the effective `gpt-6.2-astra` model, `xhigh` reasoning, default tier,
-and read-only policy. The reviewer uses Git read-only and reports to Main.
+Before releasing review work, verify Main's actual model and the reviewer's
+effective model, effort or mode, tier where applicable, owning pane and session,
+explicit brief ACK, and read-only enforcement by live readback. If a required
+check cannot be verified, stop the dispatch. Reuse the same verified reviewer
+for scope-local repairs on the same target. The reviewer uses Git read-only
+and reports to Main.
 Main collects external dots/Opus GitHub feedback in parallel.
 
 Main and the independent reviewer must apply
@@ -478,10 +488,13 @@ Personal rules and installed Skills require their own explicit updates.
   `docs/operations/agent-verification.md` together. Confirm both removed paths
   are absent from the candidate tree and run `git diff --check`.
 
-Record local Astra review, external dots/Opus feedback, Main's disposition ledger,
-and exact-SHA CI separately. Record each review's target, evidence, result, and
-limits. When head or base changes, assess findings against the new target and
-refresh applicable review and CI evidence.
+Record the observed Main model and reviewer model, effort or mode, applicable
+tier, read-only enforcement, session, pane, and brief ACK in task state, review
+tracking, and handoff records. Record local independent review, external
+dots/Opus feedback, Main's disposition ledger, and exact-SHA CI separately.
+Record each review's target, evidence, result, and limits. When head or base
+changes, assess findings against the new target and refresh applicable review
+and CI evidence.
 
 Main owns a durable task-specific wake/check mechanism while external review or
 CI is pending. Record the mechanism/handle, monitoring owner, last retrieval and
@@ -511,9 +524,10 @@ CI plus the separately authorized main-only manual workflow. Follow the
 does not authorize manual dispatch, changing checks or bypassing failed CI.
 
 Main applies the Section 3 ledger in [review-disposition.md](review-disposition.md)
-to all local Astra and external dots/Opus findings. Record each disposition with
-its source URL, evidence, blocking decision, and owner. Record inline thread
-state separately. Track top-level and review-body findings in the ledger.
+to all routed local reviewer and external dots/Opus findings. Record each
+disposition with its source URL, evidence, blocking decision, and owner. Record
+inline thread state separately. Track top-level and review-body findings in the
+ledger.
 
 Assign one repair batch to the existing worker. Automatically fix confirmed
 P0/P1 blockers and real bugs that fit the approved scope and design flow, even
@@ -559,11 +573,12 @@ actual conflicts within scope; preserve other workers' commits and test intent.
 Main actively requests Ray's merge approval only when all four conditions hold
 for the current PR candidate.
 
-1. The local `gpt-6.2-astra` reviewer (`xhigh`, default tier) has completed the
-   current published `base...head` review under
+1. The routed local independent reviewer for Main's verified model has completed
+   the current published `base...head` review under
    [review-disposition.md](review-disposition.md). Main has completed the
-   Section 3 disposition ledger. A reviewer verdict alone cannot satisfy this
-   condition.
+   Section 3 disposition ledger and recorded live readback of the reviewer's
+   effective model, effort or mode, and read-only enforcement. A reviewer verdict
+   alone cannot satisfy this condition.
 2. Every confirmed blocker has a published fix with focused verification and
    refreshed current-candidate review, or Ray's explicit disposition. This
    includes confirmed P0/P1 findings, real in-scope bugs, and regressions the
@@ -628,9 +643,9 @@ failed, and apply the same acceptance and closure checks. Do not add a timer,
 sweep other tasks or close a child merely because a handoff says DONE.
 
 Preserve saved work, commits and recoverable session evidence. Apply the same
-handoff acceptance and readback steps to the local Astra reviewer. Main retains
-delivery, review evidence, external dots/Opus collection and repair ownership
-until the stopping condition above.
+handoff acceptance and readback steps to the routed local independent reviewer.
+Main retains delivery, review evidence, external dots/Opus collection and repair
+ownership until the stopping condition above.
 
 Ending a session is separate from deleting a worktree or branch. Follow
 [post-closure local cleanup](#post-closure-local-cleanup) and the locked
@@ -697,7 +712,7 @@ Task/approved scope; delivery owner; publication/reply authority:
 Worktree/branch/SHA; dirty or unsaved edits; active commands/handles; session/pane:
 PR URL; immutable head/base; final main SHA; Actions run/attempt/check IDs/URLs:
 Local focused/security checks: command, environment, identity, result, limits:
-Local Astra review: model/effort/tier, session/pane, reviewed head/base (or staged/backup diff), result/evidence:
+Local independent review: observed Main model, routed reviewer model/effort or mode/tier, read-only enforcement, session/pane, ACK, reviewed head/base (or staged/backup diff), result/evidence:
 External dots/Opus feedback: reviewed SHA/base, source, evidence, status and limits:
 Review submissions/comments: URLs, verified authors/body/identities, dispositions:
 Feedback: retrieval time, latest PR/head/base, complete paginated collections:
@@ -788,9 +803,9 @@ scope; their success alone is not business acceptance.
 
 This is a postdelivery step, not a premerge waiting gate, another backend suite,
 or the `acceptance`/`candidate-acceptance` Deployment Preflight aliases. Keep
-focused verification, local Astra review, parallel dots/Opus feedback, PR CI,
-final-main exact-SHA CI, and separate merge/deploy authority. For nondeployable
-documentation, configuration or test-only changes, perform applicable deliverable
+focused verification, routed local independent review, parallel dots/Opus feedback,
+PR CI, final-main exact-SHA CI, and separate merge/deploy authority. For
+nondeployable documentation, configuration or test-only changes, perform applicable deliverable
 acceptance and record deployment **N/A with a reason**; do not require deployment
 or invent backend/runtime checks.
 
@@ -870,8 +885,9 @@ completion from merge or deployment alone.
 
 Main owns external GitHub publication, including task-branch pushes, PR updates,
 PR and issue comments, and resolution of threads with published, verified fixes.
-Follow the [feedback procedure](#feedback-ci-and-conflict-repair). Local Astra
-reviewers report to Main with read-only access to files and Git.
+Follow the [feedback procedure](#feedback-ci-and-conflict-repair). Routed local
+independent reviewers report to Main with verified read-only access to files
+and Git.
 
 Ray may explicitly authorize a local reviewer to publish or update its own result
 comment on a specific PR. Include the PR URL, exact head/base and scoped comment
