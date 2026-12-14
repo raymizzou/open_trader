@@ -1770,6 +1770,11 @@ def verify_hourly_member_scope(document, match, row, record, cutoff, *, field="l
             continue
         members = later.get("members", ())
         stale_members = later.get("stale_members", ())
+        if any(
+            hourly_member_identity(member, market) == (owner, market, product)
+            for member in later.get("missing_date_proof_members", ())
+        ):
+            raise ValueError("own observation member was superseded")
         found_active = False
         for member_index, member in enumerate((*members, *stale_members)):
             if hourly_member_identity(member, market) != (owner, market, product):

@@ -5727,7 +5727,11 @@ def test_hourly_4a_lagging_composite_drills_down_and_verifies_members_per_market
     assert [
         (row["instrument_id"], row["status"], row["applicable"])
         for row in scan["stale_members"]
-    ] == [("AAPL", "stale_date", False), ("UNKNOWN_MKT", "stale_date", False)]
+    ] == [("AAPL", "stale_date", False)]
+    assert [
+        (row["instrument_id"], row["status"], row["applicable"])
+        for row in scan["missing_date_proof_members"]
+    ] == [("UNKNOWN_MKT", "missing_date_proof", False)]
 
     export = host.run_offline(visual_export_command(
         host, "2026-12-08T21:10+08:00", day=day, launched_at="2026-12-08T16:00+08:00",
@@ -5742,6 +5746,10 @@ def test_hourly_4a_lagging_composite_drills_down_and_verifies_members_per_market
     assert [(row["instrument_id"], row["data_date"]) for row in members] == [
         ("600566.SH", current),
     ]
+    assert [
+        (row["instrument_id"], row["status"], row["applicable"])
+        for row in evidence["classes"][name]["missing_date_proof_members"]
+    ] == [("UNKNOWN_MKT", "missing_date_proof", False)]
 
 
 @pytest.mark.parametrize("baseline", ["asian", "partial-us", "startup-us"])
@@ -6059,8 +6067,9 @@ def test_composite_with_explicit_unknown_cn_rejects_cn_member_in_live_and_export
     assert [row["instrument_id"] for row in scan["members"]] == ["HK-current"]
     assert [
         (row["instrument_id"], row["status"], row["applicable"])
-        for row in scan["stale_members"]
-    ] == [("CN-unknown", "stale_date", False)]
+        for row in scan["missing_date_proof_members"]
+    ] == [("CN-unknown", "missing_date_proof", False)]
+    assert scan["stale_members"] == []
 
     export = host.run_offline(visual_export_command(
         host, f"{day}T21:10+08:00", day=report_day, launched_at=f"{day}T16:00+08:00",
@@ -6071,8 +6080,9 @@ def test_composite_with_explicit_unknown_cn_rejects_cn_member_in_live_and_export
     assert [row["instrument_id"] for row in exported["members"]] == ["HK-current"]
     assert [
         (row["instrument_id"], row["status"], row["applicable"])
-        for row in exported["stale_members"]
-    ] == [("CN-unknown", "stale_date", False)]
+        for row in exported["missing_date_proof_members"]
+    ] == [("CN-unknown", "missing_date_proof", False)]
+    assert exported["stale_members"] == []
 
 
 @pytest.mark.parametrize("complete", [True, False])
@@ -6303,20 +6313,21 @@ def test_board_plus_explicit_unknown_cn_does_not_fall_back_to_board_date(
         page_timestamp=f"{day}T16:30+08:00",
     ))
 
-    def assert_stale(evidence):
+    def assert_missing_proof(evidence):
         assert evidence["complete"] is True
         assert evidence["members"] == []
+        assert evidence["stale_members"] == []
         assert [
             (row["instrument_id"], row["status"], row["applicable"])
-            for row in evidence["stale_members"]
-        ] == [("CN-unknown", "stale_date", False)]
+            for row in evidence["missing_date_proof_members"]
+        ] == [("CN-unknown", "missing_date_proof", False)]
 
-    assert_stale(scan)
+    assert_missing_proof(scan)
     export = host.run_offline(visual_export_command(
         host, f"{day}T21:10+08:00", day=report_day, launched_at=f"{day}T16:00+08:00",
     ), capture_output=True, text=True, timeout=10)
     assert export.returncode == 0, export.stderr
-    assert_stale(json.loads(export.stdout)["classes"][name])
+    assert_missing_proof(json.loads(export.stdout)["classes"][name])
 
 
 @pytest.mark.parametrize(

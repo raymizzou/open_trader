@@ -2197,7 +2197,6 @@ def wave_readiness(report_date, artifacts, now, paths):
         or board_timestamp is None
         or not start <= board_timestamp < end
         or (cutoff is not None and board_timestamp > cutoff)
-        or any(row.get("indicator") == "flashing_yellow" for row in rows)
     )
     before_fallback = cutoff is None or now - cutoff < timedelta(minutes=45)
     exit_waiting = pending and before_fallback

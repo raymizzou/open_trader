@@ -280,7 +280,11 @@ def confirmed_children(manifest, direction, leaves):
 
 
 def counted_scan(scan, *, group_field="section_groups", member_field="section_group"):
-    members = [*scan["members"], *scan.get("stale_members", ())]
+    members = [
+        *scan["members"],
+        *scan.get("stale_members", ()),
+        *scan.get("missing_date_proof_members", ()),
+    ]
     count = scan.get("member_count")
     if group_field in scan:
         counts = group_counts(scan[group_field])
@@ -361,6 +365,8 @@ def complete_class(visual, row, name, scope, start, cutoff):
                     "stale_members",
                 )
             )
+            or base.get("missing_date_proof_members", [])
+            != active.get("missing_date_proof_members", [])
             or (
                 "member_targets" in row
                 and base.get("member_targets") != row["member_targets"]

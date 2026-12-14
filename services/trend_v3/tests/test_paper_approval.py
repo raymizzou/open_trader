@@ -939,6 +939,7 @@ def test_scheduled_wave_waits_for_board_and_drilldown_at_cutoff(tmp_path):
     from test_paper_entry import DATA_DAY, NATIVE_LAUNCH, private_input
 
     from trend_v3.market_calendars import builtin_applicability
+    from trend_v3.paper_approval import wave_allows_class
 
     service, _, _ = approval_case(tmp_path)
     cutoff = datetime.fromisoformat(f"{DATA_DAY}T18:00:00+08:00")
@@ -1007,7 +1008,15 @@ def test_scheduled_wave_waits_for_board_and_drilldown_at_cutoff(tmp_path):
     projection["board_version"] = cutoff.isoformat()
     ready["indicator"] = "flashing_yellow"
     result = service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)
-    assert not result["wave_ready"] and result["waiting_classes"] == ["A股"]
+    assert result["waiting_classes"] == ["A股"]
+    assert result["ready_classes"] == ["港股"]
+    assert wave_allows_class(result, "A股") is False
+    assert wave_allows_class(result, "港股") is True
+
+    drill["indicator"] = "flashing_yellow"
+    result = service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)
+    assert result["wave_ready"] is False
+    assert result["openings_ready"] is False
 
 
 def test_incomplete_scheduled_wave_does_not_persist_a_plan(tmp_path):
