@@ -20,6 +20,7 @@ from .paper_authority import (
     strict_json,
 )
 from .paper_evidence import (
+    BRIDGE_MARKETS,
     TAIPEI,
     count_reconciled,
     day,
@@ -212,6 +213,29 @@ def _drill_identity(row):
     return [row.get(key) for key in ("market", "instrument_type", "instrument_id")]
 
 
+def _canonical_drill_identity(row):
+    from .paper_facts import hourly_member_identity
+
+    market = row.get("market")
+    owner, market, product = hourly_member_identity(
+        row, BRIDGE_MARKETS.get(market, market),
+    )
+    if owner and product:
+        return owner, market, product
+    return tuple(_drill_identity(row))
+
+
+def resolve_directory_member_target(declared, market):
+    if not isinstance(declared, dict) or not declared:
+        return False, None
+    family = cash_calendar_market(market)
+    matches = {
+        target_day for name, target_day in declared.items()
+        if name != "BOARD" and cash_calendar_market(name) == family
+    }
+    return bool(matches), matches.pop() if len(matches) == 1 else None
+
+
 def required_children(manifest, direction, kind):
     required = {}
     for row in manifest.get("members", ()):
@@ -225,6 +249,16 @@ def required_children(manifest, direction, kind):
             ) and {"温转热", "凉转寒"}.intersection(row.get("signals") or ()):
                 required[row.get("name", row.get("instrument_id"))] = identity
             continue
+        matched, expected = resolve_directory_member_target(
+            manifest.get("member_targets"), row.get("market"),
+        )
+        if not matched:
+            expected = manifest.get("row_date")
+        row_date = row.get("data_date")
+        if (matched and expected is None) or (
+            row_date and expected and row_date != expected
+        ):
+            continue
         target = direction
         if row.get("inverse_proxy"):
             target = (
@@ -235,10 +269,40 @@ def required_children(manifest, direction, kind):
     return required
 
 
-def confirmed_children(manifest, direction, leaves):
+def confirmed_children(manifest, direction, leaves, *, later_manifests=()):
     """Return the latest unambiguous, complete reading of each required child."""
     kind = "subpool" if manifest.get("subpool_directory") else "series"
     required = required_children(manifest, direction, kind)
+    if later_manifests and required:
+        originals = {
+            tuple(_drill_identity(row)): row for row in manifest["members"]
+        }
+        names_by_key = {
+            _canonical_drill_identity(originals[tuple(identity)]): name
+            for name, identity in required.items()
+        }
+        for later in later_manifests:
+            for bucket in ("stale_members", "missing_date_proof_members"):
+                for row in later.get(bucket, ()):
+                    required.pop(names_by_key.get(_canonical_drill_identity(row)), None)
+            for row in later.get("members", ()):
+                name = names_by_key.get(_canonical_drill_identity(row))
+                if name not in required:
+                    continue
+                original = originals[tuple(required[name])]
+                eligible = required_children(
+                    later | {"members": [row]}, direction, kind,
+                )
+                if (
+                    name not in eligible
+                    or row.get("data_date") != original.get("data_date")
+                    or (
+                        kind == "subpool"
+                        and bool(row.get("inverse_proxy"))
+                        != bool(original.get("inverse_proxy"))
+                    )
+                ):
+                    del required[name]
     manifest_at = manifest.get("manifest_observed_at", manifest["observed_at"])
     manifest_page = manifest.get(
         "manifest_page_timestamp", manifest.get("page_timestamp")

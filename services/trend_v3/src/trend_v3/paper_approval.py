@@ -63,6 +63,7 @@ from .paper_evidence import (
     quantity_decimal,
     text,
 )
+from .paper_evidence import target as collection_target
 from .paper_exit import (
     EXIT_ACTIONS,
     exit_reasons,
@@ -82,7 +83,12 @@ from .paper_hk_inverse import order_product as hk_inverse_order
 from .paper_public import PAPER_REASONS, WAVE_REASON, WAVE_WAITING
 from .paper_report import refresh_report
 from .paper_store import day_owner_lock, readonly_store
-from .paper_visual_revision import confirmed_children, verified_visual_classes
+from .paper_visual_revision import (
+    confirmed_children,
+    required_children,
+    resolve_directory_member_target,
+    verified_visual_classes,
+)
 
 DEFAULT_SETTINGS = Path(".config/trend-v3/interactive-report/settings.json")
 RELEASE_SETTINGS = Path(".config/trend-animals/daily_release.py")
@@ -1760,10 +1766,12 @@ def _cutoff_readings(records, parent, cutoff):
     )
 
 
-def _children_complete(pool, scan, parent, cutoff, direction):
+def _children_complete(pool, scan, parent, cutoff, direction, *, later_manifests=()):
     kind = "subpool" if scan.get("subpool_directory") else "series"
     leaves = _cutoff_readings(pool.get(f"{kind}_observations", ()), parent, cutoff)
-    return confirmed_children(scan, direction, leaves) is not None
+    return confirmed_children(
+        scan, direction, leaves, later_manifests=later_manifests,
+    ) is not None
 
 
 def _newer_member_readings(pools, name, observed, cutoff):
@@ -1785,26 +1793,50 @@ def _directory_has_unproven_rows(scan):
     declared = scan.get("member_targets")
     if not isinstance(declared, dict):
         return False
-    targets = {
-        cash_calendar_market(market): target
-        for market, target in declared.items() if market != "BOARD"
-    }
     row_date = scan.get("row_date") or ""
     lagging = scan.get("lagging_composite") is True or (
         scan.get("market") is None
-        and any(isinstance(target, str) and target > row_date
-                for target in targets.values())
+        and any(
+            name != "BOARD" and isinstance(target, str) and target > row_date
+            for name, target in declared.items()
+        )
     )
+    declares_member_targets = any(name != "BOARD" for name in declared)
     for member in scan.get("members", ()):
         if not isinstance(member, dict):
             continue
-        market = cash_calendar_market(member.get("market"))
-        if market in targets:
-            if targets[market] is None:
+        matched, expected = resolve_directory_member_target(
+            declared, member.get("market"),
+        )
+        if matched:
+            if expected is None:
                 return True
-        elif targets and (not member.get("data_date") or lagging):
+        elif declares_member_targets and (not member.get("data_date") or lagging):
             return True
     return False
+
+
+def _continuing_manifests(scan, pools, cutoff):
+    """Keep the manifest binding only across compatible partial readings."""
+    latest = instant(scan["observed_at"])
+    seen = {latest: scan}
+    later_manifests = []
+    for later in _newer_member_readings(pools, scan["group"], latest, cutoff):
+        at = instant(later["observed_at"])
+        if later == seen.get(at):
+            continue
+        if (
+            at in seen or later.get("complete") is not False or later.get("withdrawn")
+            or _directory_has_unproven_rows(later)
+            or any(later.get(field) != scan.get(field) for field in (
+                "version", "row_date", "member_targets", "directory_group",
+                "breadcrumb", "subpool_directory",
+            ))
+        ):
+            return None
+        seen[at] = later
+        later_manifests.append(later)
+    return later_manifests
 
 
 def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=None):
@@ -1819,7 +1851,28 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
     ]
     if scans:
         scan, pool = max(scans, key=lambda pair: instant(pair[0]["observed_at"]))
+        later_manifests = []
+        resume_manifest = frozen_visual is None and scan.get("complete") is not True
+        if resume_manifest:
+            complete = [
+                (reading, source) for reading, source in scans
+                if reading.get("complete") is True
+            ]
+            if not complete:
+                return False
+            scan, pool = max(
+                complete, key=lambda pair: instant(pair[0]["observed_at"]),
+            )
         latest = instant(scan["observed_at"])
+        if frozen_visual is None:
+            if scan.get("subpool_directory") or required_children(
+                scan, direction, "series",
+            ):
+                later_manifests = _continuing_manifests(scan, pools, cutoff)
+                if later_manifests is None:
+                    return False
+            elif resume_manifest:
+                return False
         if frozen_visual is not None and any(
             other != scan for other in _newer_member_readings(
                 pools, parent["name"], latest, cutoff,
@@ -1834,7 +1887,9 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
                 instant(other["observed_at"]) == latest and other != scan
                 for other, _ in scans
             )
-            and _children_complete(pool, scan, parent, cutoff, direction)
+            and _children_complete(
+                pool, scan, parent, cutoff, direction, later_manifests=later_manifests,
+            )
         )
     if frozen_visual is not None:
         return frozen_visual
@@ -2148,7 +2203,8 @@ def wave_readiness(report_date, artifacts, now, paths):
     projection, selection, verification = artifacts
     pools = [read_json(path) for path in paths]
     cutoff = instant(verification.get("cutoff"))
-    midnight = datetime.combine(day(report_date), time(0), TAIPEI)
+    report_day = day(report_date)
+    midnight = datetime.combine(report_day, time(0), TAIPEI)
     start, end = midnight - timedelta(hours=8), midnight + timedelta(hours=16)
     boards = sorted(
         (
@@ -2164,9 +2220,8 @@ def wave_readiness(report_date, artifacts, now, paths):
     )
     latest = boards[-1][1] if boards else {}
     parents = _archived_parents(boards, start, end)
-    rows = ((projection.get("collection") or {}).get("parent_board") or {}).get(
-        "groups", ()
-    )
+    collection = projection.get("collection") or {}
+    rows = (collection.get("parent_board") or {}).get("groups", ())
     visual = verified_visual_classes(paths[0].parent, selection, cutoff, rows)
     visual_ready = {
         name
@@ -2181,7 +2236,22 @@ def wave_readiness(report_date, artifacts, now, paths):
         cash_calendar_market(market): date
         for market, date in builtin_applicability(report_date)["targets"].items()
     }
-    latest_target = max((target for target in targets.values() if target), default=None)
+    declared_targets = collection.get("targets")
+    if isinstance(declared_targets, dict) and declared_targets:
+        verified_days = {
+            when.isoformat()
+            for name in declared_targets
+            if name != "BOARD"
+            and (when := collection_target(collection, name, report_day)) is not None
+        }
+        board_day = collection_target(collection, "BOARD", report_day)
+        composite_target = max(verified_days, default=None) or (
+            board_day.isoformat() if board_day is not None else None
+        )
+    else:
+        composite_target = max(
+            (target for target in targets.values() if target), default=None,
+        )
     groups = {
         (direction, group["name"]): group
         for direction in ("long", "short")
@@ -2196,7 +2266,7 @@ def wave_readiness(report_date, artifacts, now, paths):
         if row.get("market") is None:
             if "market" not in row:
                 continue
-            if not latest_target or row.get("row_date") != latest_target:
+            if not composite_target or row.get("row_date") != composite_target:
                 result["waiting_classes"].append(name)
                 continue
         elif market not in targets:
