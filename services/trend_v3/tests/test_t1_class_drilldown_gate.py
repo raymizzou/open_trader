@@ -1275,6 +1275,56 @@ def test_conflicting_direct_channel_evidence_is_read_only(
 
 
 @pytest.mark.parametrize(
+    ("market", "code", "kind", "flags", "expected"),
+    [
+        (
+            "HK", "0700.HK", "stock", {},
+            ("read_only", "read_only", "observe_short", "short_route_unsupported"),
+        ),
+        (
+            "HK", "2800.HK", "ETF", {"leveraged": False},
+            ("read_only", "read_only", "observe_short", "short_route_unsupported"),
+        ),
+        (
+            "US", "NVDA", "stock", {},
+            (
+                "futu_simulate", "connected_paper", "open_short",
+                "connected_equity_or_1x_etf",
+            ),
+        ),
+    ],
+    ids=["hk-stock", "hk-1x-etf", "us-stock"],
+)
+def test_direct_short_candidate_channels(
+    visual, tmp_path, broker_calls, market, code, kind, flags, expected,
+):
+    state = {}
+    basis = "2026-12-14"
+    name = "港股" if market == "HK" else "美股"
+    parent = group(
+        name, market=market, data_date=basis, temperature="凉",
+        strength=15, version="v2",
+    )
+    args = open_visual_class(visual, tmp_path, state, parent)
+    hit = member(
+        code, market=market, instrument_type=kind, data_date=basis,
+        signals=["凉转寒"], **flags,
+    ) | {"code": code}
+    classified = classify_candidate_channel(hit, group=name, direction="short")
+    live = member_read(
+        visual, state, args, name, [hit], class_version="v2", archive=True,
+    )
+    replay = export_at(visual, args, f"{basis}T17:40+08:00")["classes"][name]
+    assert live["complete"] is replay["complete"] is True
+    [live_candidate] = live["drilldown_candidates"]
+    [replay_candidate] = replay["drilldown_candidates"]
+    fields = ("channel", "execution_mode", "action", "reason")
+    for candidate in (classified, live_candidate, replay_candidate):
+        assert tuple(candidate[field] for field in fields) == expected
+    assert broker_calls == []
+
+
+@pytest.mark.parametrize(
     "subpool_market", ["HK", "US", None], ids=["exact", "wrong", "missing"],
 )
 def test_hk_inverse_requires_exact_verified_subpool_identity(
@@ -1321,6 +1371,13 @@ def test_hk_inverse_requires_exact_verified_subpool_identity(
         for result in (live, exported):
             [candidate] = result["drilldown_candidates"]
             assert candidate["channel"] == expected
+            if subpool_market == "HK":
+                assert (
+                    candidate["execution_mode"], candidate["action"],
+                    candidate["reason"],
+                ) == (
+                    "connected_paper", "open_long", "approved_hk_inverse_etf_proxy",
+                )
     assert broker_calls == []
 
 

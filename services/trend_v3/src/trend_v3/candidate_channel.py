@@ -63,7 +63,10 @@ def classify_candidate_channel(
              or (type(factor) is int and factor == inverse.factor))
     ):
         channel, reason = "futu_simulate", "approved_hk_inverse_etf_proxy"
-    elif market in A_SHARE_MARKETS and product == "stock" and target == "short":
+    elif target == "short" and (
+        (market in A_SHARE_MARKETS and product == "stock")
+        or (market == "HK" and proxy_mode == "direct" and product in ("stock", "etf"))
+    ):
         reason = "short_route_unsupported"
     elif market in A_SHARE_MARKETS and product == "etf":
         reason = "a_share_etf_route_unverified"
