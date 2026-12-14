@@ -1,14 +1,17 @@
 """Read-only WeChat host probe and private daily-report outage alerts."""
 
+import argparse
 import base64
 import ctypes
 import errno
+import fcntl
 import hashlib
 import hmac
 import json
 import math
 import os
 import queue
+import re
 import secrets
 import ssl
 import stat
@@ -83,7 +86,7 @@ def call_before(deadline, operation):
     return value
 
 
-def wechat_processes(run_ps, remaining, *, native_macos):
+def wechat_processes(run_ps, remaining, *, native_macos, expected_pid=None):
     result = run_ps(
         list(PS), capture_output=True, stdin=subprocess.DEVNULL,
         check=True, timeout=remaining,
@@ -117,6 +120,8 @@ def wechat_processes(run_ps, remaining, *, native_macos):
 
     if not roots and lookup_failed:
         raise OSError("process identity lookup failed")
+    if expected_pid is not None and roots != {expected_pid}:
+        return set()
     children = {}
     for pid, parent in parents.items():
         children.setdefault(parent, []).append(pid)
@@ -226,16 +231,19 @@ def macos_windows():
     return result
 
 
+def mini_program_windows(windows, pids):
+    return [
+        window for window in windows
+        if type(window.get("pid")) is int and window["pid"] > 0
+        and window["pid"] in pids and window.get("layer") == 0
+        and window.get("owner") in WECHAT_NAMES and window.get("name") == "趋势动物Pro"
+    ]
+
+
 def window_key(windows, pids):
-    for window in windows:
-        pid = window.get("pid")
-        if (
-            type(pid) is int and pid > 0 and window.get("layer") == 0
-            and pid in pids and window.get("owner") in WECHAT_NAMES
-            and window.get("name") == "趋势动物Pro"
-            and window.get("is_onscreen", True) is True
-        ):
-            number = window.get("window_number")
+    for window in mini_program_windows(windows, pids):
+        if window.get("is_onscreen", True) is True:
+            pid, number = window["pid"], window.get("window_number")
             return f"{pid}:{number}" if number is not None else str(pid)
     return None
 
@@ -266,13 +274,14 @@ def visible_login_window(windows, pids):
 
 def probe_wechat_window(
     *, timeout: float = 3.0, ps_runner=None, screen_capture_preflight=None,
-    window_list_provider=None,
+    window_list_provider=None, expected_pid=None, absent_window_key=None,
 ) -> ProbeResult:
     deadline = time.monotonic() + timeout
     try:
         pids = call_before(deadline, lambda: wechat_processes(
             ps_runner or subprocess.run, max(0, deadline - time.monotonic()),
             native_macos=ps_runner is None and sys.platform == "darwin",
+            expected_pid=expected_pid,
         ))
     except Exception:
         return ProbeResult("probe_unavailable", reason="process_probe_failed")
@@ -292,12 +301,31 @@ def probe_wechat_window(
 
         def inspect_windows():
             windows = list(get_windows())
+            login = visible_login_window(windows, pids)
+            if expected_pid is not None:
+                targets = mini_program_windows(windows, pids)
+                if login:
+                    return ProbeResult(
+                        "window_target_unverified", login_window_visible=True,
+                    )
+                if absent_window_key and any(
+                    absent_window_key
+                    == f"{window.get('pid')}:{window.get('window_number')}"
+                    for window in windows
+                ):
+                    return ProbeResult("window_target_unverified")
+                if targets and not (
+                    len(targets) == 1 and targets[0].get("is_onscreen") is True
+                    and type(targets[0].get("window_number")) is int
+                    and targets[0]["window_number"] > 0
+                ):
+                    return ProbeResult("window_target_unverified")
             key = window_key(windows, pids)
             if key is not None:
                 return ProbeResult("window_visible", window_key=key)
             return ProbeResult(
                 "mini_program_closed",
-                login_window_visible=visible_login_window(windows, pids),
+                login_window_visible=login,
             )
 
         return call_before(deadline, inspect_windows)
@@ -754,3 +782,145 @@ def issue_reverify_grant(path, state, visual, probe, day, launch, now):
 def mark_reverify_tab_busy(path, state):
     state["reverify"].update(outcome="tab_busy", token=None)
     write_probe_state(path, state)
+
+
+def recovery_window_key(value):
+    return isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", value)
+
+
+def unresponsive_recovery(
+    action,
+    path,
+    proof,
+    *,
+    probe=probe_wechat_window,
+    clock=lambda: datetime.now().astimezone(),
+):
+    """Authorize one action per phase for the already approved visual round."""
+    required_phase = {"claim": None, "closed": "close_once", "verify": "reopen_once"}
+    canonical_path(path)
+    parent = path.parent
+    if parent.resolve() != parent:
+        raise ValueError("recovery round directory is not canonical")
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        owner = os.fstat(directory)
+        if owner.st_uid != os.geteuid() or owner.st_mode & 0o077:
+            raise ValueError("recovery round directory must be private")
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        try:
+            state = read_object(path)
+        except FileNotFoundError:
+            state = None
+        if (
+            action not in required_phase
+            or (state is None) != (action == "claim")
+            or (state is not None and state.get("status") != required_phase[action])
+        ):
+            raise ValueError("window recovery has no remaining action for this phase")
+        try:
+            pid = proof.get("wechat_pid")
+            key = proof.get("approved_window_key")
+            foreground = proof.get("foreground_window_key")
+            if not (
+                proof.get("executable") == WECHAT_EXECUTABLE
+                and type(pid) is int
+                and pid > 0
+                and recovery_window_key(key)
+                and proof.get("authorized") is True
+                and proof.get("logged_in") is True
+                and proof.get("security_prompt") is False
+                and proof.get("host_reverify") is False
+                and proof.get("target") == "趋势动物Pro"
+                and (state is None or (pid, key) == (state["pid"], state["window_key"]))
+            ):
+                raise ValueError(
+                    "official logged-in target or round authorization unverified"
+                )
+            if action == "closed":
+                observed = probe(expected_pid=pid, absent_window_key=key)
+            else:
+                observed = probe(expected_pid=pid)
+            now = clock()
+            if observed.login_window_visible:
+                raise ValueError("WeChat shows a login window")
+            if action == "claim":
+                attempts = proof.get("minimize_restore_attempts")
+                if not (
+                    type(attempts) is int
+                    and attempts == 1
+                    and proof.get("symptom") in ("unresponsive", "still_loading")
+                    and proof.get("close_menu_action") == "performClose:"
+                    and observed.status == "window_visible"
+                    and observed.window_key == key
+                    and foreground == key
+                ):
+                    raise ValueError(
+                        "unresponsive foreground window or File menu unverified"
+                    )
+                status = "close_once"
+            elif action == "closed":
+                if not (
+                    proof.get("close_performed") is True
+                    and observed.status == "mini_program_closed"
+                ):
+                    raise ValueError("old mini-program window did not close")
+                status = "reopen_once"
+            else:
+                overlap = proof.get("overlapping_rows")
+                board_at = instant(proof.get("board_observed_at"))
+                reopen_granted_at = instant(state.get("granted_at"))
+                if not (
+                    proof.get("reopen_status") == "opened"
+                    and observed.status == "window_visible"
+                    and recovery_window_key(foreground)
+                    and observed.window_key == foreground
+                    and foreground != key
+                    and proof.get("board_group") == "金融资产"
+                    and proof.get("board_refreshed") is True
+                    and board_at
+                    and reopen_granted_at
+                    and reopen_granted_at <= board_at <= now
+                    and type(overlap) is int
+                    and overlap > 0
+                ):
+                    raise ValueError("reopened window or refreshed board is unverified")
+                status = "recovered"
+        except (KeyError, ValueError):
+            if state is not None:
+                write_probe_state(path, state | {"status": "stopped"})
+            raise
+        write_probe_state(
+            path,
+            {
+                "pid": pid,
+                "window_key": key,
+                "status": status,
+                "granted_at": now.isoformat(),
+            },
+        )
+        return status
+    finally:
+        os.close(directory)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("unresponsive",))
+    parser.add_argument("phase", choices=("claim", "closed", "verify"))
+    parser.add_argument("--state", required=True, type=Path)
+    parser.add_argument("--proof", required=True, type=Path)
+    args = parser.parse_args()
+    if args.state == args.proof:
+        parser.error("recovery proof and state must be different files")
+    try:
+        status = unresponsive_recovery(args.phase, args.state, read_object(args.proof))
+    except (OSError, ValueError) as error:
+        print(f"Window recovery stopped: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps({"status": status}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -5535,3 +5535,147 @@ def test_daily_visual_skills_document_safe_wechat_reopen() -> None:
     reverify = entry.split("持主机复验令牌时", 1)[1]
     assert "禁止操作微信主窗口或运行重开助手" in reverify
     assert "窗口缺失时停止并等待下一次主机检查" in reverify
+    for skill in (visual, daily):
+        assert "performClose:" in skill
+        assert "close_once" in skill and "reopen_once" in skill and "recovered" in skill
+    assert "unresponsive claim" in recovery
+
+
+def test_unresponsive_window_recovery_is_bounded_and_identity_checked(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(SERVICE_ROOT / "host"))
+    from daily_wechat_probe import (
+        ProbeResult,
+        probe_wechat_window,
+        unresponsive_recovery,
+    )
+
+    tmp_path = tmp_path.resolve()
+    tmp_path.chmod(0o700)
+    state = tmp_path / "unresponsive-recovery.json"
+    now = datetime.fromisoformat("2026-12-14T11:00:00+08:00")
+    claim = {
+        "executable": OFFICIAL_WECHAT,
+        "wechat_pid": 101,
+        "authorized": True,
+        "logged_in": True,
+        "security_prompt": False,
+        "host_reverify": False,
+        "target": "趋势动物Pro",
+        "approved_window_key": "101:42",
+        "foreground_window_key": "101:42",
+        "minimize_restore_attempts": 1,
+        "symptom": "still_loading",
+        "close_menu_action": "performClose:",
+    }
+
+    def fake(status, key=None):
+        def probe(*, expected_pid, absent_window_key=None):
+            assert expected_pid == 101
+            if absent_window_key is not None:
+                assert absent_window_key == "101:42"
+            return ProbeResult(status, window_key=key)
+
+        return probe
+
+    def check(action, path, proof, probe):
+        return unresponsive_recovery(
+            action, path, proof, probe=probe, clock=lambda: now
+        )
+
+    visible, absent, reopened = (
+        fake("window_visible", "101:42"),
+        fake("mini_program_closed"),
+        fake("window_visible", "101:43"),
+    )
+    for denied in (
+        {"authorized": False},
+        {"logged_in": False},
+        {"security_prompt": True},
+        {"host_reverify": True},
+        {"minimize_restore_attempts": 0},
+        {"foreground_window_key": "101:99"},
+        {"target": "Other"},
+        {"close_menu_action": "shortcut"},
+        {"symptom": "responsive"},
+        {"executable": "/Applications/Other.app/Contents/MacOS/WeChat"},
+    ):
+        with pytest.raises(ValueError):
+            check("claim", state, claim | denied, visible)
+        assert not state.exists()
+    for probe in (absent, reopened, fake("window_target_unverified")):
+        with pytest.raises(ValueError):
+            check("claim", state, claim, probe)
+        assert not state.exists()
+
+    window = {
+        "pid": 101,
+        "window_number": 42,
+        "layer": 0,
+        "owner": "WeChat",
+        "name": "趋势动物Pro",
+        "is_onscreen": True,
+    }
+
+    def window_probe(windows, **options):
+        return probe_wechat_window(
+            ps_runner=_fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n"),
+            screen_capture_preflight=lambda: True,
+            window_list_provider=lambda: windows,
+            expected_pid=101,
+            **options,
+        )
+
+    assert window_probe([window]).window_key == "101:42"
+    assert window_probe([window, window | {"window_number": 43}]).status == (
+        "window_target_unverified"
+    )
+    assert (
+        window_probe([window | {"name": "Loading"}], absent_window_key="101:42").status
+        == "window_target_unverified"
+    )
+    assert window_probe([], absent_window_key="101:42").status == "mini_program_closed"
+
+    assert check("claim", state, claim, visible) == "close_once"
+    with pytest.raises(ValueError):
+        check("claim", state, claim, visible)
+
+    closed = claim | {"close_performed": True, "foreground_window_key": None}
+    assert check("closed", state, closed, absent) == "reopen_once"
+    with pytest.raises(ValueError):
+        check("closed", state, closed, absent)
+    checked = claim | {
+        "foreground_window_key": "101:43",
+        "reopen_status": "opened",
+        "board_group": "金融资产",
+        "board_refreshed": True,
+        "overlapping_rows": 1,
+        "board_observed_at": now.isoformat(),
+    }
+    assert check("verify", state, checked, reopened) == "recovered"
+    with pytest.raises(ValueError):
+        check("claim", state, claim, visible)
+
+    for index, (action, evidence, probe) in enumerate(
+        (
+            ("closed", closed, visible),
+            ("closed", closed | {"security_prompt": True}, absent),
+            ("verify", checked | {"overlapping_rows": 0}, reopened),
+            ("verify", checked | {"foreground_window_key": "101:42"}, visible),
+            (
+                "verify",
+                checked | {"board_observed_at": "2026-12-14T10:59:00+08:00"},
+                reopened,
+            ),
+        )
+    ):
+        failed = tmp_path / f"attempt-{index}.json"
+        check("claim", failed, claim, visible)
+        if action == "verify":
+            check("closed", failed, closed, absent)
+        with pytest.raises(ValueError):
+            check(action, failed, evidence, probe)
+        with pytest.raises(ValueError):
+            check("claim", failed, claim, visible)

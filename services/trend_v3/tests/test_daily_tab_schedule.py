@@ -3474,6 +3474,347 @@ def test_replace_tab_isolates_launch_scoped_visual_evidence_pools(host, replacem
     assert len(list(host.root.rglob("*hourly*.json"))) == 1
 
 
+def same_day_revision_fixture(host, gap=None):
+    from hashlib import sha256
+
+    from test_paper_entry import private_input
+
+    from trend_v3.market_calendars import builtin_applicability
+    from trend_v3.paper_report import prepare_report_evidence
+
+    day = "2026-12-14"
+    day_dir = host.root / "reports/_evidence" / day
+    prior = day_dir / "v02"
+    frames = day_dir / "frames"
+    frames.mkdir(parents=True, mode=0o700)
+    prior.mkdir(mode=0o700)
+    candidate = host.home / "revision-input"
+    candidate.mkdir(mode=0o700)
+    targets = builtin_applicability(day)
+    version = ["page", f"{day}T08:00:00+08:00"]
+
+    def captured(name, clock):
+        path = private_input(frames, name + ".jpg", {"frame": name})
+        return {
+            "path": "frames/" + path.name,
+            "sha256": sha256(path.read_bytes()).hexdigest(),
+            "observed_at": f"{day}T{clock}:00+08:00",
+        }
+
+    old_row, old_scan = captured("btc-board", "10:02"), captured("btc-members", "10:08")
+    new_board = captured("new-board", "11:05")
+    hk_scan = captured("hk-members", "11:09")
+    btc = {
+        "name": "BTC",
+        "market": "加密币",
+        "row_date": targets["targets"]["加密币"],
+        "strength": 0,
+        "temperature": "平",
+        "signals": ["龙头已死"],
+        "version_key": version,
+        "page_timestamp": version[1],
+        "indicator": "green",
+        "observed_at": old_row["observed_at"],
+        "source": old_row["path"],
+    }
+    hk = btc | {
+        "name": "香港ETF",
+        "market": "HK",
+        "row_date": targets["targets"]["HK"],
+        "strength": 85,
+        "temperature": "热",
+        "signals": [],
+        "observed_at": new_board["observed_at"],
+        "source": new_board["path"],
+    }
+    btc_scan = {
+        "page": "class_components",
+        "group": "BTC",
+        "market": btc["market"],
+        "direction": "short",
+        "row_date": btc["row_date"],
+        "version": version,
+        "page_timestamp": f"{day}T09:00:00+08:00",
+        "source": old_scan["path"],
+        "tail_evidence": old_scan["path"],
+        "observed_at": old_scan["observed_at"],
+        "complete": True,
+        "tail_seen": True,
+        "member_count": 1,
+        "members": [
+            {
+                "code": "SYN.BTC",
+                "instrument_id": "synthetic-btc",
+                "name": "Synthetic BTC",
+                "market": btc["market"],
+                "instrument_type": "crypto",
+                "data_date": btc["row_date"],
+                "temperature": "寒",
+                "signals": ["凉转寒"],
+                "removed": False,
+                "source": old_scan["path"],
+                "observed_at": old_scan["observed_at"],
+            }
+        ],
+    }
+    hk_scan_row = btc_scan | {
+        "group": "香港ETF",
+        "market": "HK",
+        "direction": "long",
+        "row_date": hk["row_date"],
+        "member_count": 0,
+        "members": [],
+        "page_timestamp": f"{day}T11:02:00+08:00",
+        "observed_at": hk_scan["observed_at"],
+        "source": hk_scan["path"],
+        "tail_evidence": hk_scan["path"],
+    }
+    old_envelope = {
+        "report_date": day,
+        "revision": "v02",
+        "source_release": PIN,
+        "cutoff": f"{day}T10:15:00+08:00",
+    }
+    current_envelope = old_envelope | {
+        "revision": "v03",
+        "cutoff": f"{day}T11:12:00+08:00",
+    }
+    prior_session = old_envelope | {
+        "schema_version": 1,
+        "board": {"rows": [btc], "complete": True},
+        "classes": {"BTC": btc_scan | {"status": "complete"}},
+        "member_observations": [btc_scan],
+        "original_observation_release": "e" * 40,
+    }
+    prior_originals = old_envelope | {"records": [old_row, old_scan]}
+    current_session = current_envelope | {
+        "schema_version": 1,
+        "board": {
+            "complete": True,
+            "rows": [
+                btc
+                | {
+                    "source": new_board["path"],
+                    "observed_at": new_board["observed_at"],
+                },
+                hk,
+            ],
+        },
+        "classes": {"香港ETF": hk_scan_row | {"status": "complete"}},
+        "member_observations": [hk_scan_row],
+    }
+    current_originals = current_envelope | {"records": [new_board, hk_scan]}
+    current_btc = current_session["board"]["rows"][0]
+    if gap == "withdrawn_calendar":
+        current_session["board"]["withdrawn_calendar_families"] = ["CRYPTO"]
+    elif gap == "pending_rescan":
+        current_session["classes"]["BTC"] = {"status": "pending_rescan"}
+    elif gap == "newer_conflict":
+        current_session["member_observations"].append(
+            btc_scan
+            | {
+                "observed_at": f"{day}T11:07:00+08:00",
+                "complete": False,
+            }
+        )
+    elif gap == "flipped_direction":
+        current_btc.update(strength=90, temperature="热")
+    elif gap == "different_page":
+        current_btc["version_key"] = ["page", f"{day}T10:45:00+08:00"]
+    elif gap == "future_capture":
+        old_scan["observed_at"] = f"{day}T11:30:00+08:00"
+    elif gap == "wrong_market_day":
+        current_btc["row_date"] = "2026-12-12"
+    hashes = {}
+    files = {
+        "visual-session": "visual-session.json",
+        "visual-originals": "visual-originals.json",
+    }
+    for name, document in zip(files, (prior_session, prior_originals), strict=True):
+        hashes[name] = sha256(
+            private_input(prior, files[name], document).read_bytes()
+        ).hexdigest()
+    report = {
+        "date": day,
+        "cutoff": old_envelope["cutoff"],
+        "board_version": version[1],
+        "collection": {
+            "targets": targets["targets"],
+            "target_evidence": targets["target_evidence"],
+            "parent_board": {"state": "verified", "complete": True, "groups": [btc]},
+        },
+    }
+    raw = private_input(prior, "reader-projection.json", report).read_bytes()
+    draft = {
+        "report_date": day,
+        "revision": "v02",
+        "cutoff": report["cutoff"],
+        "source": {"commit": PIN},
+        "sources": files,
+        "source_sha256": hashes,
+        "projection_sha256": sha256(raw).hexdigest(),
+    }
+    private_input(prior, "selection-draft.json", draft)
+    binding = prepare_report_evidence(host.root, day, "v02", PIN)
+    fees = private_input(prior, "fees.json", {})
+    reader = host.root / "reports" / f"{day}.html"
+    reader.write_text("<html>Synthetic verified revision</html>")
+    reader.chmod(0o600)
+    private_input(
+        prior,
+        "report-verification.json",
+        draft
+        | binding
+        | {
+            "status": "reader_verified",
+            "checks": dict.fromkeys(
+                ("template", "privacy", "allowlist", "evidence_consistency"), True
+            ),
+            "report_sha256": sha256(reader.read_bytes()).hexdigest(),
+            "fees_sha256": sha256(fees.read_bytes()).hexdigest(),
+        },
+    )
+    for name, document in zip(files, (current_session, current_originals), strict=True):
+        private_input(candidate, files[name], document)
+    pool = day_dir / ("visual-evidence-pool-" + "2" * 32 + ".json")
+    private_input(
+        day_dir,
+        pool.name,
+        {
+            "report_date": day,
+            "launch": "2" * 32,
+            "member_observations": [hk_scan_row],
+        },
+    )
+    command = [
+        sys.executable,
+        str(SERVICE / ".agents/skills/trend-v3-daily-report/collection.py"),
+        "rebind-visual-evidence",
+        str(candidate),
+        "--local",
+        str(host.root),
+        "--reuse-revision",
+        "v02",
+        "--output",
+        str(host.home / "rebound"),
+    ]
+    return SimpleNamespace(
+        day=day,
+        prior=prior,
+        frames=frames,
+        candidate=candidate,
+        pool=pool,
+        current=current_session,
+        prior_session=prior_session,
+        command=command,
+        output=host.home / "rebound",
+        report=report,
+        draft=draft,
+    )
+
+
+def test_revision_rebinds_verified_same_day_class_after_tab_replacement(host):
+    from hashlib import sha256
+
+    from test_paper_entry import private_input
+
+    from trend_v3.paper_approval import wave_readiness
+    from trend_v3.paper_report import prepare_report_evidence
+
+    case = same_day_revision_fixture(host)
+    initial = case.pool.read_bytes()
+    previous = (case.prior / "visual-session.json").read_bytes()
+    result = host.run_offline(case.command, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    source = json.loads(result.stdout)
+    assert case.pool.read_bytes() == initial
+    assert (case.prior / "visual-session.json").read_bytes() == previous
+    visual = json.loads((case.output / "visual-session.json").read_bytes())
+    assert visual["revision"] == "v03"
+    assert set(visual["classes"]) == {"BTC", "香港ETF"}
+    assert visual["classes"]["BTC"] == case.prior_session["classes"]["BTC"]
+    assert (
+        visual["member_observations"][0] == case.prior_session["member_observations"][0]
+    )
+    assert visual["rebound_classes"]["BTC"]["original_observation_release"] == "e" * 40
+    originals = json.loads((case.output / "visual-originals.json").read_bytes())
+    assert any(
+        record["path"] == "frames/btc-members.jpg" for record in originals["records"]
+    )
+
+    revision = case.prior.parent / "v03"
+    revision.mkdir(mode=0o700)
+    for filename in source["sources"].values():
+        (revision / filename).write_bytes((case.output / filename).read_bytes())
+        (revision / filename).chmod(0o600)
+    cutoff = visual["cutoff"]
+    report = case.report | {"cutoff": cutoff}
+    report["collection"]["parent_board"]["groups"] = visual["board"]["rows"]
+    raw = private_input(revision, "reader-projection.json", report).read_bytes()
+    draft = (
+        case.draft
+        | source
+        | {
+            "revision": "v03",
+            "cutoff": cutoff,
+            "projection_sha256": sha256(raw).hexdigest(),
+        }
+    )
+    private_input(revision, "selection-draft.json", draft)
+    prepare_report_evidence(host.root, case.day, "v03", PIN)
+    selected = json.loads((revision / "selection-evidence.json").read_bytes())
+    readiness = wave_readiness(
+        case.day,
+        (report, selected, draft),
+        datetime.fromisoformat(cutoff),
+        [case.pool],
+    )
+    assert readiness["openings_ready"]
+    assert readiness["ready_classes"] == ["BTC", "香港ETF"]
+    assert readiness["pending_drill_classes"] == []
+
+
+@pytest.mark.parametrize(
+    "gap",
+    [
+        "withdrawn_calendar",
+        "pending_rescan",
+        "newer_conflict",
+        "flipped_direction",
+        "different_page",
+        "future_capture",
+        "wrong_market_day",
+        "different_report_day",
+        "missing_frame",
+        "tampered_frame",
+        "tampered_session",
+    ],
+)
+def test_revision_rejects_stale_or_untrusted_prior_evidence(host, gap):
+    case = same_day_revision_fixture(host, gap)
+    if gap == "missing_frame":
+        (case.frames / "btc-members.jpg").unlink()
+    elif gap == "tampered_frame":
+        (case.frames / "btc-members.jpg").write_bytes(b"changed original")
+    elif gap == "tampered_session":
+        (case.prior / "visual-session.json").write_bytes(b"changed visual")
+    elif gap == "different_report_day":
+        for path in case.candidate.glob("*.json"):
+            document = json.loads(path.read_bytes()) | {"report_date": "2026-12-15"}
+            host.write_private(path, document)
+
+    result = host.run_offline(case.command, capture_output=True, text=True, timeout=10)
+    if gap in {"tampered_session", "different_report_day"}:
+        assert result.returncode == 2 and not case.output.exists()
+        return
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["visual_rebound_classes"] == []
+    result = json.loads((case.output / "visual-session.json").read_bytes())
+    assert not result.get("rebound_classes")
+    assert result["classes"]["香港ETF"]["status"] == "complete"
+    assert result["classes"].get("BTC", {}).get("complete") is not True
+
+
 @pytest.mark.parametrize(("blocker", "reason"), [
     ("working_tab", "tab is active"),
     ("active_child_process", "active or unverified child processes"),

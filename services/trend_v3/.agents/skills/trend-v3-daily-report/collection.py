@@ -2922,7 +2922,7 @@ def main():
         choices=(
             "targets", "init", "claim", "assess", "confirm", "search-plan", "closeout",
             "component-observations", "favorite-membership", "favorite-seal",
-            "export-visual-evidence", "builtin-calendars",
+            "export-visual-evidence", "rebind-visual-evidence", "builtin-calendars",
         ),
     )
     parser.add_argument(
@@ -2978,6 +2978,18 @@ def main():
             from hourly_visual import export_visual_evidence
 
             print(json.dumps(export_visual_evidence(args), ensure_ascii=False))
+            return
+        if args.action == "rebind-visual-evidence":
+            from trend_v3.paper_visual_revision import staged_revision
+
+            if args.input is None or args.local is None or args.output is None:
+                parser.error(
+                    "rebind-visual-evidence requires input, --local and --output"
+                )
+            result = staged_revision(
+                args.local, args.reuse_revision, args.input, args.output
+            )
+            print(json.dumps(result, ensure_ascii=False))
             return
         if args.input is None or any(
             value is not None for value in (args.pool_input, args.output, args.cutoff)

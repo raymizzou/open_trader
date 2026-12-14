@@ -975,8 +975,8 @@ def test_scheduled_wave_waits_for_board_and_drilldown_at_cutoff(tmp_path):
     )
     attempt = service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)
     assert attempt == {
-        "wave_ready": False,
-        "openings_ready": False,
+        "wave_ready": True,
+        "openings_ready": True,
         "ready_classes": ["A股"],
         "waiting_classes": [],
         "pending_drill_classes": ["港股"],
@@ -1843,7 +1843,9 @@ def test_same_revision_wave_expands_without_losing_exit_state(
     collection["targets"]["HK"] = collection["targets"]["US"]
     collection["target_evidence"]["HK"] = collection["target_evidence"]["US"]
     collection["parent_board"]["version"] = projection["board_version"]
-    parent.update(name="港股", market="HK", row_date=targets["HK"], temperature="热")
+    parent.update(
+        name="港股", market="HK", row_date=targets["HK"], strength=85, temperature="热",
+    )
     collection["parent_board"]["groups"].append({
         "name": "A股", "market": "CN", "row_date": targets["CN"],
         "strength": 85, "temperature": "热",
@@ -1887,11 +1889,14 @@ def test_same_revision_wave_expands_without_losing_exit_state(
         ActionSigner(b"test-key" * 4),
         clock=lambda: opened.clock.at,
     )
-    _wave_pool(service)
+    hk_scan = {
+        "group": "港股", "row_date": targets["HK"], "observed_at": cutoff.isoformat(),
+    }
+    _wave_pool(service, member_observations=[hk_scan | {"complete": False}])
     opened.http.calls.clear()
     initial = service.inspect_report(DAY)
     assert initial["wave_ready"] and not initial["openings_ready"]
-    assert initial["pending_drill_classes"] == ["A股"]
+    assert initial["pending_drill_classes"] == ["港股", "A股"]
     [exit_item] = [item for item in initial["items"] if item.get("is_exit")]
     assert exit_item["state"] == "actionable"
     if exit_state in {"filled", "queued_preopen"}:
@@ -1911,6 +1916,7 @@ def test_same_revision_wave_expands_without_losing_exit_state(
         assert notifier.notify_if_needed(initial, now=cutoff) == "om_1"
 
     opened.clock.at = cutoff + timedelta(minutes=45)
+    _wave_pool(service, member_observations=[hk_scan | {"complete": True}])
     if original_tab:
         def verify_handoff(home, scope, info, token, *, fresh, execution):
             assert home == tmp_path and info["revision"] == "v03"

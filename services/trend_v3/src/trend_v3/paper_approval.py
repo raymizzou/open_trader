@@ -73,6 +73,7 @@ from .paper_hk_inverse import order_product as hk_inverse_order
 from .paper_public import PAPER_REASONS, WAVE_REASON, WAVE_WAITING
 from .paper_report import refresh_report
 from .paper_store import day_owner_lock, readonly_store
+from .paper_visual_revision import verified_rebound_classes
 
 DEFAULT_SETTINGS = Path(".config/trend-v3/interactive-report/settings.json")
 RELEASE_SETTINGS = Path(".config/trend-animals/daily_release.py")
@@ -1802,7 +1803,7 @@ def _children_complete(pool, scan, parent, cutoff, direction):
     return all(covered.get(name) for name in required)
 
 
-def _drill_complete(parent, direction, group, pools, cutoff):
+def _drill_complete(parent, direction, group, pools, cutoff, *, rebound=None):
     if group.get("direct_partial_note"):
         return False
     scans = [
@@ -1817,6 +1818,8 @@ def _drill_complete(parent, direction, group, pools, cutoff):
         return scan.get("complete") is True and _children_complete(
             pool, scan, parent, cutoff, direction
         )
+    if rebound is not None:
+        return rebound
     if "changed_at" in parent:
         return False
     note = group.get("coverage_note") or ""
@@ -2026,7 +2029,7 @@ def wave_readiness(report_date, artifacts, now, paths):
     }
     if not paths:
         return result
-    projection, _, verification = artifacts
+    projection, selection, verification = artifacts
     pools = [read_json(path) for path in paths]
     cutoff = instant(verification.get("cutoff"))
     midnight = datetime.combine(day(report_date), time(0), TAIPEI)
@@ -2048,6 +2051,8 @@ def wave_readiness(report_date, artifacts, now, paths):
     rows = ((projection.get("collection") or {}).get("parent_board") or {}).get(
         "groups", ()
     )
+    rebound = verified_rebound_classes(paths[0].parent, selection, cutoff, rows)
+    rebound_names = selection.get("visual_rebound_classes") or ()
     targets = builtin_applicability(report_date)["targets"]
     groups = {
         (direction, group["name"]): group
@@ -2072,6 +2077,7 @@ def wave_readiness(report_date, artifacts, now, paths):
             groups.get((direction, name), {}),
             pools,
             cutoff,
+            rebound=name in rebound if name in rebound_names else None,
         ):
             result["pending_drill_classes"].append(name)
         else:
@@ -2094,12 +2100,11 @@ def wave_readiness(report_date, artifacts, now, paths):
         or (cutoff is not None and board_timestamp > cutoff)
         or any(row.get("indicator") == "flashing_yellow" for row in rows)
     )
-    incomplete = bool(result["pending_drill_classes"] or pending)
-    drill_waiting = incomplete and (
+    exit_waiting = pending and (
         cutoff is None or now - cutoff < timedelta(minutes=45)
     )
     result["openings_ready"] = bool(
-        not board_waiting and not drill_waiting and result["ready_classes"]
+        not board_waiting and not exit_waiting and result["ready_classes"]
     )
     result["wave_ready"] = result["openings_ready"] or due_exit
     return result

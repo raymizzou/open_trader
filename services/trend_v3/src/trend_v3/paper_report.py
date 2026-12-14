@@ -24,6 +24,7 @@ from .paper_evidence import (
     decimal,
     instant,
 )
+from .paper_visual_revision import verified_rebound_classes
 
 _KELLY_ID = re.compile(
     r"""<[a-z][\w:-]*(?=[\s/>])[^<>]*\s+id\s*=\s*"""
@@ -149,6 +150,12 @@ def prepare_report_evidence(
     cutoff = instant(draft.get("cutoff"))
     if cutoff is None:
         raise ValueError("frozen report cutoff is unavailable")
+    if rebound := draft.get("visual_rebound_classes"):
+        parent = (report.get("collection") or {}).get("parent_board") or {}
+        if verified_rebound_classes(
+            directory.parent, draft, cutoff, parent.get("groups", ()),
+        ) != set(rebound):
+            raise ValueError("rebound visual originals do not match the revision")
     selection = normalize_field_sources(draft, report_day)
     selection = {
         key: value
