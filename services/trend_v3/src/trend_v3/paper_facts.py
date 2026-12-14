@@ -1781,6 +1781,7 @@ def verify_hourly_member_scope(document, match, row, record, cutoff, *, field="l
                 continue
             if (
                 observation_removed(member)
+                or member.get("status") == "conflicting_identity"
                 or member.get("signals") != record.get("signals")
                 or member.get("data_date") != record.get("data_date")
                 or (

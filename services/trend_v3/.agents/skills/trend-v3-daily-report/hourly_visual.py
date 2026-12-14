@@ -52,6 +52,7 @@ from trend_v3.paper_evidence import (  # noqa: E402
 )
 from trend_v3.paper_evidence import identity as evidence_identity  # noqa: E402
 from trend_v3.paper_facts import hourly_scan_is_later, observation_product  # noqa: E402
+from trend_v3.paper_visual_revision import directory_has_ambiguous_names  # noqa: E402
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 PROBE_LOCK_ATTEMPTS = 50
@@ -1834,17 +1835,21 @@ def resolve_member_date_status(
     return "members", date_fields
 
 
-def member_identity_conflicts(identities):
-    raw_counts = Counter(identities)
+def member_identity_conflicts(rows):
+    raw_counts = Counter(identity for identity, _ in rows)
     canonical = {
         identity: candidate_member_identity(dict(zip(IDENTITY, identity)))
         for identity in raw_counts
     }
     canonical_counts = Counter(canonical.values())
-    return (
-        {identity for identity, count in raw_counts.items() if count > 1},
-        {identity for identity, key in canonical.items() if canonical_counts[key] > 1},
+    raw_conflicts = {identity for identity, count in raw_counts.items() if count > 1}
+    alias_conflicts = {
+        identity for identity, key in canonical.items() if canonical_counts[key] > 1
+    }
+    alias_conflicts.update(
+        identity for identity, row in rows if row.get("status") == CONFLICTING_IDENTITY
     )
+    return raw_conflicts, alias_conflicts
 
 
 def quarantine_alias_conflicts(buckets, conflicts, *, subpool_leaf=False):
@@ -1877,9 +1882,7 @@ def verified_subpool_rows(
         for row in proof["members"]
         if (identity := subpool_row_identity(row, directory)) is not None
     ]
-    raw_conflicting, alias_conflicting = member_identity_conflicts(
-        identity for identity, _ in rows
-    )
+    raw_conflicting, alias_conflicting = member_identity_conflicts(rows)
     names = {}
     if directory:
         for identity, row in rows:
@@ -1991,9 +1994,7 @@ def verified_members(
         if isinstance(row, dict)
         and all(board_text(row.get(field)) for field in IDENTITY)
     ]
-    raw_conflicting, alias_conflicting = member_identity_conflicts(
-        identity for identity, _ in rows
-    )
+    raw_conflicting, alias_conflicting = member_identity_conflicts(rows)
     for identity, row in rows:
         if identity in raw_conflicting:
             continue
@@ -2572,6 +2573,8 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
     facts = buckets["members"]
     page_record = [page_stamp.isoformat(), subpool_close_pairs(candidate, facts)]
     if directory and not scan_complete and progress and not scope_changed:
+        if directory_has_ambiguous_names(payload):
+            progress["unconfirmed_roster_expansion"] = True
         withdraw_subpools_from_partial_directory(
             progress, buckets, candidate["direction"],
         )
@@ -3203,6 +3206,8 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
             record.update(manifest.get("directory_scope", {}))
         elif directory:
             record.update(subpool_directory=True, direction=candidate["direction"])
+            if directory_has_ambiguous_names(payload):
+                record["ambiguous_subpool_names"] = True
             record.update(subpool_directory_scope(payload))
             if group_counts(payload.get("section_groups")) is not None:
                 record["section_groups"] = payload["section_groups"]
@@ -3235,6 +3240,8 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         rows = []
         for row in (row for field in MEMBER_BUCKETS for row in result.get(field, ())):
             normalized = select_fields(row, member_fields)
+            if row.get("status") == CONFLICTING_IDENTITY:
+                normalized["status"] = CONFLICTING_IDENTITY
             if "source" not in normalized:
                 normalized["source"] = sources[tuple(row[field] for field in IDENTITY)]
             rows.append(normalized)
@@ -3365,7 +3372,10 @@ def eligible_observations(
                 )
             ):
                 raise ValueError("invalid visual member scan scope")
-            if type(record.get("lagging_composite", False)) is not bool:
+            if any(
+                type(record.get(field, False)) is not bool
+                for field in ("lagging_composite", "ambiguous_subpool_names")
+            ):
                 raise ValueError("invalid visual member scan scope")
             member_targets = record.get("member_targets")
             if "member_targets" in record and not valid_member_targets(
@@ -3936,25 +3946,27 @@ def project_subpool_coverage(
 ):
     specs = subpool_scan_specs(scan, parent) if scan["complete"] else {}
     scan_direction = scan.get("direction") or verified_parent_direction(parent or {})
-    later_manifest_readings = list(observations_after(scan, active_readings))
-    roster_expanded = scan_direction in TARGET_SIGNAL and any(
-        subpool_roster_expanded(
-            specs,
-            {tuple(row[field] for field in IDENTITY): row for row in later["members"]},
-            scan_direction,
-        )
-        for later in later_manifest_readings
-    )
     directory_members = {
         tuple(row[field] for field in IDENTITY): row for row in scan["members"]
     }
-    active_specs = {
-        name: spec for name, spec in specs.items()
-        if not manifest_member_withdrawn(
-            directory_members[tuple(spec["identity"])], later_manifest_readings,
-            parent_direction=scan_direction, expected_spec=spec,
-        )
-    }
+    active_specs = dict(specs)
+    roster_expanded = False
+    for later in observations_after(scan, active_readings):
+        later_members = {
+            tuple(row[field] for field in IDENTITY): row for row in later["members"]
+        }
+        if directory_has_ambiguous_names(later) or (
+            scan_direction in TARGET_SIGNAL
+            and subpool_roster_expanded(active_specs, later_members, scan_direction)
+        ):
+            roster_expanded = True
+        active_specs = {
+            name: spec for name, spec in active_specs.items()
+            if not manifest_member_withdrawn(
+                directory_members[tuple(spec["identity"])], (later,),
+                parent_direction=scan_direction, expected_spec=spec,
+            )
+        }
     directory_scope = subpool_directory_scope(scan)
     matched = {}
     binding = subpool_manifest_binding(
@@ -4136,20 +4148,22 @@ def project_visual_classes(
             result["complete"] = False
         elif scan["complete"]:
             series = scan_option_series_identities(scan)
-            later_manifest_readings = list(observations_after(scan, active_readings))
-            roster_expanded = any(
-                manifest_roster_expanded(series, scan_option_series_identities(later))
-                for later in later_manifest_readings
-            )
             manifest_members = {
                 tuple(row[field] for field in IDENTITY): row for row in scan["members"]
             }
-            active_series = {
-                child: identity for child, identity in series.items()
-                if not manifest_member_withdrawn(
-                    manifest_members[tuple(identity)], later_manifest_readings,
-                )
-            }
+            active_series = dict(series)
+            roster_expanded = False
+            for later in observations_after(scan, active_readings):
+                if manifest_roster_expanded(
+                    active_series, scan_option_series_identities(later),
+                ):
+                    roster_expanded = True
+                active_series = {
+                    child: identity for child, identity in active_series.items()
+                    if not manifest_member_withdrawn(
+                        manifest_members[tuple(identity)], (later,),
+                    )
+                }
             manifest_at, manifest_page = scan["observed_at"], scan["page_timestamp"]
             if "manifest_observed_at" in scan and any(
                 earlier["complete"]

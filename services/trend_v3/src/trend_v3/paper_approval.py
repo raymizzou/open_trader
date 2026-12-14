@@ -84,6 +84,7 @@ from .paper_public import PAPER_REASONS, WAVE_REASON, WAVE_WAITING
 from .paper_report import refresh_report
 from .paper_store import day_owner_lock, readonly_store
 from .paper_visual_revision import (
+    _canonical_drill_identity,
     confirmed_children,
     required_children,
     resolve_directory_member_target,
@@ -1816,6 +1817,23 @@ def _directory_has_unproven_rows(scan):
     return False
 
 
+def _scan_has_identity_conflict(scan):
+    members = scan.get("members", ())
+    if any(
+        row.get("status") == "conflicting_identity"
+        for row in (*members, *scan.get("stale_members", ()))
+    ):
+        return True
+    seen = set()
+    for row in members:
+        key = _canonical_drill_identity(row)
+        if all(key):
+            if key in seen:
+                return True
+            seen.add(key)
+    return False
+
+
 def _continuing_manifests(scan, pools, cutoff):
     """Keep the manifest binding only across compatible partial readings."""
     latest = instant(scan["observed_at"])
@@ -1828,6 +1846,7 @@ def _continuing_manifests(scan, pools, cutoff):
         if (
             at in seen or later.get("complete") is not False or later.get("withdrawn")
             or _directory_has_unproven_rows(later)
+            or _scan_has_identity_conflict(later)
             or any(later.get(field) != scan.get(field) for field in (
                 "version", "row_date", "member_targets", "directory_group",
                 "breadcrumb", "subpool_directory",
@@ -1882,6 +1901,7 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
         return (
             scan.get("complete") is True
             and not _directory_has_unproven_rows(scan)
+            and not _scan_has_identity_conflict(scan)
             and not scan.get("withdrawn")
             and not any(
                 instant(other["observed_at"]) == latest and other != scan
