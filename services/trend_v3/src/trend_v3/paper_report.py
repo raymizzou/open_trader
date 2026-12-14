@@ -178,9 +178,11 @@ def prepare_report_evidence(
     selection.setdefault("instruments", [])
     if observation_builder is not None:
         from .paper_facts import retained_bridge
+        from .paper_hk_inverse import retain_proxies
 
         selection["schema"] = BRIDGE_REPORT_SCHEMA
         selection["daily_bridge"] = observation_builder(directory, report, selection)
+        retain_proxies(directory, report, selection)
         retained_bridge(report, selection, selection, directory.parents[1])
     from .kelly_report import HELD_EXIT_KELLY
     from .paper_exit import discipline_for_release, freeze_exits

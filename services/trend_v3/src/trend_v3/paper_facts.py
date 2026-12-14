@@ -43,6 +43,11 @@ from .paper_evidence import (
     text,
 )
 from .paper_futu import BrokerUnavailable, MissedOpening, integer
+from .paper_hk_inverse import BROKER_CODES as HK_INVERSE_CODES
+from .paper_hk_inverse import PRODUCTS as HK_INVERSE_PRODUCTS
+from .paper_hk_inverse import observation_product as hk_inverse_observation
+from .paper_hk_inverse import order_product as hk_inverse_order
+from .paper_hk_inverse import verify_proxy
 from .paper_report import normalize_field_sources
 
 # Futu reports the session date and day type. Regular exchange hours apply
@@ -525,6 +530,9 @@ def late_execution_terms(broker, line, now):
     market = code.split(".", 1)[0]
     trade_date = day(line["session_date"])
     zone = ZoneInfo(line["timezone"])
+    normal_equity = (
+        line.get("action") == "exit-long" or hk_inverse_order(line) is not None
+    )
     future = None
     try:
         if product == "future":
@@ -578,8 +586,8 @@ def late_execution_terms(broker, line, now):
             zone,
             now,
             future=future,
-            live=line.get("action") != "exit-long",
-            bridge=line.get("action") == "exit-long",
+            live=not normal_equity,
+            bridge=normal_equity,
         )
         closes = instant(session["closes_at"])
         if future and expiry == trade_date:
@@ -860,6 +868,7 @@ def build_route(
     bridge=False,
     allow_late=False,
     future=None,
+    inverse=None,
 ):
     market = asset["market"]
     symbol = asset["code"]
@@ -889,7 +898,11 @@ def build_route(
         else:
             raise FactsMissing("route_unverified")
         extra["quote_market"] = quote_market
-    if product == "etf":
+    if inverse is not None:
+        if (market, product, direction) != ("HK", "etf", "long"):
+            raise FactsMissing("etf_exposure_unverified")
+        extra["inverse_factor"] = inverse.factor
+    elif product == "etf":
         if (
             type(leverage := raw.read(selected, "etfLeverage")) is not int
             or leverage != 1
@@ -899,6 +912,10 @@ def build_route(
     if future is None and quote_market not in EQUITIES:
         raise FactsMissing("opening_unverified")
     code = future["code"] if future else f"{quote_market}.{symbol}"
+    if inverse is not None:
+        code = inverse.code
+    elif market == "HK" and (code in HK_INVERSE_CODES or symbol in HK_INVERSE_PRODUCTS):
+        raise FactsMissing("etf_exposure_unverified")
     if bridge and future is None:
         timezone, _, usual_open, _, _ = EQUITIES[quote_market]
         # Supported whole and half sessions share their opening time.
@@ -1313,6 +1330,11 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
         checked = {}
         originals, documents = {}, {}
         for row in rows:
+            if "inverse_factor" in row:
+                verify_proxy(
+                    root / report["date"] / info["revision"], report, selection, row,
+                )
+                continue
             row_sources = {}
             strength_only = member_strength_only_paths(row, report["date"])
             sources = sorted(
@@ -1952,8 +1974,12 @@ def closing_update_gap(
     timezone, _, _, closes, half_close = EQUITIES[market]
     if broker is not None:
         stamp = expected.isoformat()
+        inverse = hk_inverse_observation(row)
         days = broker.planning_quote(
-            "request_trading_days", code=f"{market}.{symbol}", start=stamp, end=stamp,
+            "request_trading_days",
+            code=inverse.code if inverse else f"{market}.{symbol}",
+            start=stamp,
+            end=stamp,
         )
         if len(days) != 1 or days[0].get("time") != stamp:
             return "market_calendar_unverified"
@@ -2111,6 +2137,7 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
         when = day(row["target_day"])
         item["asset"] = asset
         product = product_for(kind, market)
+        inverse = hk_inverse_observation(row)
         if product == "crypto" and not has_crypto_perpetual_broker(broker):
             item["reason"] = manual_crypto(item, asset, row)
             continue
@@ -2162,13 +2189,14 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
                     {},
                     asset,
                     product,
-                    row["direction"],
+                    "long" if inverse else row["direction"],
                     report_day,
                     when,
                     now,
                     bridge=True,
                     allow_late=allow_late,
                     future=future,
+                    inverse=inverse,
                 )
                 if product == "future":
                     gap = previous_close_gap(

@@ -13,6 +13,7 @@ from .paper_evidence import (
     step_size_for,
     text,
 )
+from .paper_hk_inverse import order_product
 
 ENTRY_FRACTION = Decimal("0.02")
 # Present unresolved orders before verified orders, then existing holdings.
@@ -164,10 +165,12 @@ class Portfolio:
             )
             return 0, reason
         unit = unit_notional(row)
+        inverse = order_product(row)
+        entry_fraction = inverse.entry_fraction if inverse else ENTRY_FRACTION
         spent_notional = spent if spent is not None else decimal_product(previous, unit)
         limits = (
             decimal_difference(
-                decimal_product(self.net[name], ENTRY_FRACTION),
+                decimal_product(self.net[name], entry_fraction),
                 spent_notional,
             ),
             self.cash[name],

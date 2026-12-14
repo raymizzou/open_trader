@@ -32,6 +32,10 @@ from .paper_evidence import (
     target,
     text,
 )
+from .paper_hk_inverse import BROKER_CODES as HK_INVERSE_CODES
+from .paper_hk_inverse import PRODUCTS as HK_INVERSE_PRODUCTS
+from .paper_hk_inverse import observation_product as hk_inverse_observation
+from .paper_hk_inverse import order_product as hk_inverse_order
 from .paper_public import FLAT_REASON
 
 OBSERVATIONS = "held-exit-observations.json"
@@ -41,6 +45,7 @@ CAPTURED_SCHEMA = "trend-v3-held-exits/v2"
 RECORDED_SCHEMA = "trend-v3-held-exits/v3"
 RECORDED_POLICY = "trend-v3-held-stock-recorded/v1"
 CRYPTO_RECORDED_POLICY = "trend-v3-held-crypto-recorded/v1"
+HK_INVERSE_RECORDED_POLICY = "trend-v3-held-hk-inverse-recorded/v1"
 EXIT_ACTIONS = ("exit-long", "exit-short")
 RECORDED_FLAT_REASON = "当期个股温度为平"
 LABELS = ("右侧结束", "危险信号")
@@ -158,6 +163,11 @@ def _observations(
                 crypto_market and isinstance(instrument_type, str)
                 and product_for(instrument_type, market) == "crypto"
             )
+            inverse = HK_INVERSE_PRODUCTS.get(owner)
+            inverse_capture = (
+                market == "HK" and instrument_type == "etf"
+                and inverse is not None and code == inverse.code
+            )
             image, digest_image = frame_reference(row)
             if sha256(private_bytes(directory / image)).hexdigest() != digest_image:
                 raise ValueError("held exit frame digest mismatch")
@@ -172,7 +182,10 @@ def _observations(
             actual = day(row["data_date"])
             labels = row["labels"]
             if (
-                (not crypto and (crypto_market or instrument_type != "stock"))
+                (
+                    not crypto and not inverse_capture
+                    and (crypto_market or instrument_type != "stock")
+                )
                 or (crypto and canonical_crypto_code(code) != code)
                 or row["surface"] not in {"official-detail", "official-market-row"}
                 or not isinstance(labels, list)
@@ -243,6 +256,7 @@ def _observations(
                     "sha256": digest,
                     "frame": image,
                     "frame_sha256": digest_image,
+                    **({"product": "etf"} if inverse_capture else {}),
                     **(
                         {"temperature": temperature}
                         if capture_temperature and temperature in TEMPERATURES
@@ -378,8 +392,15 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
             position_at, position = positions[key]
             quantity = decimal(position["quantity"])
             crypto = position["product"] == "crypto"
+            inverse = (
+                position["product"] == "etf"
+                and position["market"] == "HK"
+                and position["code"] in HK_INVERSE_CODES
+            )
             if quantity is None or not quantity or (
-                not crypto and (position["product"] != "stock" or quantity < 0)
+                not crypto and (
+                    quantity < 0 or (not inverse and position["product"] != "stock")
+                )
             ):
                 continue
             direction = "long" if quantity > 0 else "short"
@@ -393,8 +414,10 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                 "state": "pending",
                 **({"product": "crypto", "direction": direction} if crypto else {}),
             }
+            if inverse:
+                row.update(product="etf", direction=direction, currency="HKD")
             results.append(row)
-            if crypto and position.get("attribution_verified") is not True:
+            if (crypto or inverse) and position.get("attribution_verified") is not True:
                 continue
             try:
                 opening_attempts, exit_attempts = attempts, []
@@ -518,14 +541,20 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
                     or average != total_cost / quantity
                 ):
                     continue
-                group, _, _ = _opening_label(report, line, evidence)
+                if inverse:
+                    group = _inverse_opening_group(report, line, evidence)
+                    if group is None:
+                        continue
+                else:
+                    group, _, _ = _opening_label(report, line, evidence)
+                    if not original_signal_consistent(report, line, evidence):
+                        continue
                 discipline = discipline_for_release(release)
-                if not original_signal_consistent(report, line, evidence):
-                    continue
             except (KeyError, OSError, TypeError, ValueError):
                 continue
             row.update(
                 instrument_id=line["instrument_id"],
+                **({"inverse_factor": line["inverse_factor"]} if inverse else {}),
                 origin={
                     "plan": opening["plan"],
                     "attempt": opening["token"],
@@ -582,6 +611,29 @@ def stock_origins(root, cutoff, *, flat_candidates=()):
             ):
                 row["right_side"] = True
     return results
+
+
+def _inverse_opening_group(report, line, evidence):
+    from .paper_facts import retained_bridge
+
+    product = hk_inverse_order(line)
+    if (
+        not product or line.get("action") in EXIT_ACTIONS
+        or line["signal"] != SIGNALS["long"][2]
+    ):
+        return None
+    rows = retained_bridge(report.projection, report.selection, report.info, evidence)
+    (row,) = [
+        row for row in rows or ()
+        if row["state"] == "qualified"
+        and hk_inverse_observation(row) == product
+        and [row["projection_path"]] == line.get("observation_paths")
+        and row["identity"] == line["instrument_id"]
+        and row["actual_day"] == line["signal_date"]
+        and row["group"] == line["group"]
+        and line["signal"] in row["facts"]["labels"]["value"]
+    ]
+    return row["group"]
 
 
 def original_signal_consistent(report, line, evidence):
@@ -671,6 +723,7 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
     try:
         origin = row["origin"]
         crypto = row.get("product") == "crypto" or origin.get("product") == "crypto"
+        inverse = hk_inverse_order(row)
         date, revision, _ = origin["report"].split("/")
         discipline = origin["discipline"]
         report = frozen_report(root, date, revision, discipline["release"])
@@ -712,7 +765,10 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
             and quantity_decimal(origin["step_size"]) == step_size_for(line)
             if crypto else (
                 line["direction"] == "long"
-                and line["product"] == "stock"
+                and (
+                    hk_inverse_order(line) == inverse
+                    if inverse else line["product"] == "stock"
+                )
                 and line.get("action") != "exit-long"
                 and scope["category"] == "securities"
             )
@@ -788,6 +844,17 @@ def retained_right_side(root, row, cutoff, *, recorded=False, execution=None):
                 )
             ):
                 return False
+        if inverse:
+            total_quantity = sum(
+                quantity_decimal(fill["quantity"]) for fill in fills.values()
+            )
+            total_cost = sum(decimal(fill["notional"]) for fill in fills.values())
+            return (
+                total_quantity == quantity_decimal(row["quantity"])
+                and total_cost / total_quantity == decimal(origin["average_entry"])
+                and instant(origin["opened_at"]) == max(opening_times)
+                and _inverse_opening_group(report, line, evidence) == origin["group"]
+            )
         group, _, _ = _opening_label(report, line, evidence)
         return group == origin["group"] and (
             original_signal_consistent(report, line, evidence)
@@ -815,6 +882,8 @@ def exit_reasons(row):
             return reasons
         return labels
     if row.get("flat_exit"):
+        if row.get("product") == "etf":
+            return [*labels, "当期标的温度为平"]
         return [
             *labels,
             RECORDED_FLAT_REASON if row.get("recorded_policy") else FLAT_REASON,
@@ -848,7 +917,7 @@ def _crypto_exit_state(row):
 
 def scheduled_policy(row):
     if (
-        row.get("product") == "crypto"
+        row.get("product") in {"crypto", "etf"}
         or row.get("recorded_policy") == CRYPTO_RECORDED_POLICY
     ):
         return None
@@ -925,6 +994,7 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
         return None
     for row in rows:
         crypto = row.get("product") == "crypto"
+        inverse = hk_inverse_order(row)
         market = "CN" if row["market"] in {"SH", "SZ"} else row["market"]
         calendar = calendars.get(market)
         if crypto:
@@ -942,6 +1012,7 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
             and values[0] is not None
             and key not in unverified
             and (not crypto or complete)
+            and (not inverse or (complete and values[0].get("product") == "etf"))
             and "origin" in row
             and "reason" not in row
             and instant(values[0]["observed_at"]) >= instant(row["origin"]["opened_at"])
@@ -952,7 +1023,9 @@ def freeze_exits(root, directory, projection, revision, release, *, capture=None
                     recorded_policy=CRYPTO_RECORDED_POLICY, **_crypto_exit_state(row)
                 )
                 continue
-            row["recorded_policy"] = RECORDED_POLICY
+            row["recorded_policy"] = (
+                HK_INVERSE_RECORDED_POLICY if inverse else RECORDED_POLICY
+            )
             if values[0].get("temperature") == "平":
                 row["flat_exit"] = True
             row["state"] = "due" if exit_reasons(row) else "clear"
@@ -1050,6 +1123,27 @@ def retained_exits(report, selection, info, directory, *, execution=None):
                         row = row | {"state": "pending"}
             result.append(row)
             continue
+        if row.get("product") == "etf":
+            if row["state"] != "pending":
+                proof = row.get("proof")
+                if (
+                    not recorded or not complete or key in unverified
+                    or not hk_inverse_order(row)
+                    or row.get("recorded_policy") != HK_INVERSE_RECORDED_POLICY
+                    or not isinstance(proof, dict) or proof.get("product") != "etf"
+                    or observed.get(key) != [proof]
+                    or not retained_right_side(
+                        directory.parents[3], row, cutoff,
+                        recorded=True, execution=execution,
+                    )
+                    or instant(proof["observed_at"])
+                    < instant(row["origin"]["opened_at"])
+                    or bool(row.get("flat_exit")) != (proof.get("temperature") == "平")
+                    or row["state"] != ("due" if exit_reasons(row) else "clear")
+                ):
+                    row = row | {"state": "pending"}
+            result.append(row)
+            continue
         if row["state"] == "due" and observed.get(key) != [row["proof"]]:
             row = row | {"state": "pending"}
         elif recorded:
@@ -1108,6 +1202,14 @@ def matches_frozen_exit(row, line):
         )
     else:
         size_matches = decimal(row["quantity"]) == line["quantity"]
+        if row.get("product") == "etf":
+            inverse = hk_inverse_order(row)
+            if (
+                inverse is None or hk_inverse_order(line) != inverse
+                or line.get("action") != "exit-long"
+                or line.get("order_type") != "MARKET"
+            ):
+                return False
     return (
         row["state"] == "due"
         and row["origin"] == line["origin"]
@@ -1273,7 +1375,7 @@ def plan_exit_line(broker, row, report_day, now, *, report_version=None):
         return _crypto_exit_line(
             broker, row, report_day, now, report_version=report_version
         )
-    return _stock_exit_line(broker, row, report_day, now), None
+    return _security_exit_line(broker, row, report_day, now), None
 
 
 def _crypto_order_quantity(position, step, kind):
@@ -1417,7 +1519,7 @@ def _crypto_exit_line(broker, row, report_day, now, *, report_version=None):
     return None, None
 
 
-def _stock_exit_line(broker, row, report_day, now):
+def _security_exit_line(broker, row, report_day, now):
     from zoneinfo import ZoneInfo
 
     from .paper_entry import fingerprint
@@ -1429,9 +1531,13 @@ def _stock_exit_line(broker, row, report_day, now):
         exchange = row["code"].split(".")[0]
         if exchange not in EQUITIES:
             return None
+        inverse = hk_inverse_order(row)
+        if row.get("product") == "etf" and inverse is None:
+            return None
+        product = "etf" if inverse else "stock"
         account = broker.planning_account(
             exchange,
-            "stock",
+            product,
             origin["currency"],
             row["code"],
             "1",
@@ -1456,7 +1562,7 @@ def _stock_exit_line(broker, row, report_day, now):
             broker,
             row["code"],
             exchange,
-            "stock",
+            product,
             "long",
             day(row["proof"]["data_date"]),
             ZoneInfo(session["timezone"]),
@@ -1479,7 +1585,7 @@ def _stock_exit_line(broker, row, report_day, now):
             "action": "exit-long",
             "instrument_id": row["instrument_id"],
             "market": row["market"],
-            "product": "stock",
+            "product": product,
             "currency": currency,
             "quantity": int(quantity),
             "reference_price": str(price),
@@ -1500,6 +1606,8 @@ def _stock_exit_line(broker, row, report_day, now):
             "position_key": row["position"],
             **({"flat_exit": True} if row.get("flat_exit") else {}),
         }
+        if inverse:
+            line.update(inverse_factor=inverse.factor, group=origin["group"])
         available, _ = broker.exit_inventory(line)
         line["sellable"] = available
         if available == quantity:
@@ -1578,7 +1686,10 @@ def same_round_available(store, line, *, reservation=None):
     if (
         decimal(position["quantity"]) != expected
         or not position.get("attribution_verified", True)
-        or (crypto and position.get("attribution_verified") is not True)
+        or (
+            (crypto or hk_inverse_order(line))
+            and position.get("attribution_verified") is not True
+        )
         or decimal(position["average_entry"]) != decimal(origin["average_entry"])
     ):
         return False

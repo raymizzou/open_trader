@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .freshness import is_opening_data_fresh
 from .market_calendars import cash_calendar_market
+from .paper_hk_inverse import SIGNAL as HK_INVERSE_SIGNAL
+from .paper_hk_inverse import observation_product as hk_inverse_observation
 from .paper_public import format_quantity as format_quantity
 from .paper_public import quantity_decimal as quantity_decimal
 
@@ -166,7 +168,10 @@ def bridge_observations(report, selection, info):
             or asset.get("lookup") in {"pending", "miss"}
             or ("previous" in own_facts and previous not in TEMPERATURES)
             or ("current" in own_facts and current not in TEMPERATURES)
-            or not observation_signal(direction, previous, current, labels)
+            or not observation_signal(
+                "long" if hk_inverse_observation(row) else direction,
+                previous, current, labels,
+            )
             or not row["sources"]
         ):
             raise ValueError("daily observation evidence unverified")
@@ -983,6 +988,7 @@ def routed_candidate(
     *,
     strength=None,
     bridge=False,
+    inverse=None,
 ):
     market, kind, raw_code = (
         asset[name] for name in ("market", "instrument_type", "code")
@@ -1030,10 +1036,15 @@ def routed_candidate(
         return None, "route_unverified"
     if product not in {"stock", "etf", "future", "crypto"}:
         return None, "route_unverified"
-    if product == "etf" and (
-        type(route.get("leverage")) is not int or route["leverage"] != 1
-    ):
-        return None, "etf_exposure_unverified"
+    if product == "etf":
+        if inverse is None:
+            if type(route.get("leverage")) is not int or route["leverage"] != 1:
+                return None, "etf_exposure_unverified"
+        elif (
+            market != "HK" or direction != "long" or currency != "HKD"
+            or code != inverse.code or route.get("inverse_factor") != inverse.factor
+        ):
+            return None, "etf_exposure_unverified"
     perpetual_terms = {}
     if product == "crypto":
         if market not in {"CC", "CRYPTO"} or multiplier != 1:
@@ -1050,7 +1061,8 @@ def routed_candidate(
         if product == "etf" and route.get("simulated_a_share_etf_verified") is not True:
             return None, "etf_route_unverified"
     if product in {"stock", "etf"} and (
-        multiplier != 1 or code != f"{prefix_code}.{raw_code}"
+        multiplier != 1
+        or (inverse is None and code != f"{prefix_code}.{raw_code}")
     ):
         return None, "route_unverified"
     if product == "crypto" and (
@@ -1100,6 +1112,7 @@ def routed_candidate(
         "session_date": session["session_date"],
         "strength": strength,
         **perpetual_terms,
+        **({"inverse_factor": inverse.factor} if inverse else {}),
         **(
             {"contract_owner": route["contract_owner"]}
             if product == "future" and text(route.get("contract_owner"))
@@ -1150,19 +1163,23 @@ def bridge_candidates(report, facts):
             skipped.append(gap | {"reason": reason})
             continue
         asset = preflight["asset"]
+        inverse = hk_inverse_observation(observation)
         item, reason = routed_candidate(
             asset,
-            observation["direction"],
+            "long" if inverse else observation["direction"],
             day(report["date"]),
             day(observation["target_day"]),
             preflight,
             facts,
             bridge=True,
+            inverse=inverse,
         )
         if reason:
             skipped.append(gap | {"reason": reason})
         else:
             item.pop("strength")
+            if inverse:
+                item.update(group=observation["group"], signal=HK_INVERSE_SIGNAL)
             market = "CN" if item["market"] in {"SH", "SZ"} else item["market"]
             key = (market, item["product"], item["economic_instrument"])
             if key not in rows:
