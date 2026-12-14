@@ -3902,7 +3902,7 @@ def unsuperseded_candidate_members(scan, records, *, members=None):
                     != (type(member.get(field)), member.get(field))
                     for field in (
                         *MEMBER_RISK_FLAGS, "signals", "data_date", "code",
-                        *MEMBER_CHANNEL_FIELDS,
+                        "requires_series_drilldown", *MEMBER_CHANNEL_FIELDS,
                     )
                 )
             ):
@@ -3911,7 +3911,7 @@ def unsuperseded_candidate_members(scan, records, *, members=None):
 
 
 def manifest_member_withdrawn(
-    member, readings, *, parent_direction=None, expected_spec=None,
+    member, readings, *, parent_direction=None, expected_spec=None, expected_date=None,
 ):
     key = candidate_member_identity(member)
     for record in readings:
@@ -3924,13 +3924,17 @@ def manifest_member_withdrawn(
         for row in record["members"]:
             if candidate_member_identity(row) != key:
                 continue
-            if (
-                row.get("removed") is True
-                or row.get("data_date") != member.get("data_date")
-            ):
+            observed_date = row.get("data_date")
+            original_date = member.get("data_date")
+            if original_date is None and observed_date is not None:
+                original_date = expected_date
+            if row.get("removed") is True or observed_date != original_date:
                 return True
             if expected_spec is None:
-                if not {"温转热", "凉转寒"}.intersection(row["signals"]):
+                if not (
+                    row.get("instrument_type") == "option_series"
+                    or row.get("requires_series_drilldown") is True
+                ) or not {"温转热", "凉转寒"}.intersection(row["signals"]):
                     return True
             elif subpool_spec_changed(
                 member["name"], expected_spec, tuple(row[field] for field in IDENTITY),
@@ -3965,6 +3969,10 @@ def project_subpool_coverage(
             if not manifest_member_withdrawn(
                 directory_members[tuple(spec["identity"])], (later,),
                 parent_direction=scan_direction, expected_spec=spec,
+                expected_date=member_target_for_market(
+                    scan.get("member_targets") or {},
+                    spec["identity"][0], scan["row_date"],
+                ),
             )
         }
     directory_scope = subpool_directory_scope(scan)

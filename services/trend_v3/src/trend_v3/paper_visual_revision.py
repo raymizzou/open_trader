@@ -226,6 +226,23 @@ def _canonical_drill_identity(row):
     return tuple(_drill_identity(row))
 
 
+def scan_has_identity_conflict(scan):
+    members = scan.get("members", ())
+    if any(
+        row.get("status") == "conflicting_identity"
+        for row in (*members, *scan.get("stale_members", ()))
+    ):
+        return True
+    seen = set()
+    for row in members:
+        key = _canonical_drill_identity(row)
+        if all(key):
+            if key in seen:
+                return True
+            seen.add(key)
+    return False
+
+
 def directory_has_ambiguous_names(record):
     if record.get("ambiguous_subpool_names") is True:
         return True
@@ -234,7 +251,7 @@ def directory_has_ambiguous_names(record):
         return False
     by_name = {}
     for row in rows:
-        if not isinstance(row, dict) or row.get("removed") or not text(row.get("name")):
+        if not isinstance(row, dict) or not text(row.get("name")):
             continue
         name = row["name"].strip()
         if row.get("instrument_id") is None:
@@ -267,8 +284,7 @@ def required_children(manifest, direction, kind):
     lagging = manifest.get("lagging_composite") is True or (
         declares_member_targets and manifest.get("market") is None
         and any(
-            market != "BOARD" and isinstance(when, str) and when > parent_date
-            for market, when in declared.items()
+            isinstance(when, str) and when > parent_date for when in declared.values()
         )
     )
     required = {}
@@ -342,9 +358,19 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=()):
                 if name not in required:
                     continue
                 original = originals[tuple(required[name])]
+                observed_date = row.get("data_date")
+                original_date = original.get("data_date")
+                if (
+                    kind == "subpool" and original_date is None
+                    and observed_date is not None
+                ):
+                    matched, expected = resolve_directory_member_target(
+                        manifest.get("member_targets"), original.get("market"),
+                    )
+                    original_date = expected if matched else manifest.get("row_date")
                 if (
                     name not in eligible
-                    or row.get("data_date") != original.get("data_date")
+                    or observed_date != original_date
                     or (
                         kind == "subpool"
                         and bool(row.get("inverse_proxy"))
@@ -378,6 +404,7 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=()):
         if (
             any(other != leaf for other in peers)
             or leaf.get("complete") is not True
+            or scan_has_identity_conflict(leaf)
             or leaf.get("withdrawn")
             or leaf.get("version") != manifest.get("version")
             or leaf.get("manifest_observed_at") != manifest_at
