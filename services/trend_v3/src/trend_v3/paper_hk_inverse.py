@@ -351,7 +351,11 @@ def _materialize(directory, report, selection, row):
         lambda item: own(item[1]),
     )
     hit = _unique(coverage["inverse_proxy_hits"], own)
-    other_hits = (*scan.get("stale_members", ()), *coverage["direct_hits"])
+    other_hits = (
+        *scan.get("stale_members", ()),
+        *scan.get("missing_date_proof_members", ()),
+        *coverage["direct_hits"],
+    )
     if (
         hit != member
         or any(own(item) for item in other_hits)

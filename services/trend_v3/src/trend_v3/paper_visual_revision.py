@@ -20,6 +20,7 @@ from .paper_authority import (
     strict_json,
 )
 from .paper_evidence import (
+    BRIDGE_MARKETS,
     TAIPEI,
     count_reconciled,
     day,
@@ -29,6 +30,7 @@ from .paper_evidence import (
     parent_temperature_direction_ok,
     parse_row_signals,
     target,
+    text,
 )
 from .paper_hk_inverse import PARENT as HK_INVERSE_PARENT
 
@@ -212,13 +214,105 @@ def _drill_identity(row):
     return [row.get(key) for key in ("market", "instrument_type", "instrument_id")]
 
 
+def _canonical_drill_identity(row):
+    from .paper_facts import hourly_member_identity
+
+    market = row.get("market")
+    owner, market, product = hourly_member_identity(
+        row, BRIDGE_MARKETS.get(market, market),
+    )
+    if owner and product:
+        return owner, market, product
+    return tuple(_drill_identity(row))
+
+
+def scan_has_identity_conflict(scan):
+    members = scan.get("members", ())
+    if any(
+        row.get("status") == "conflicting_identity"
+        for row in (*members, *scan.get("stale_members", ()))
+    ):
+        return True
+    seen = set()
+    for row in members:
+        key = _canonical_drill_identity(row)
+        if all(key):
+            if key in seen:
+                return True
+            seen.add(key)
+    return False
+
+
+def directory_ambiguous_names(record) -> set[str]:
+    archived = record.get("ambiguous_subpool_names")
+    if isinstance(archived, list):
+        return {name for name in archived if text(name)}
+    rows = record.get("members")
+    if not isinstance(rows, (list, tuple)):
+        return set()
+    by_name = {}
+    for row in rows:
+        if not isinstance(row, dict) or not text(row.get("name")):
+            continue
+        name = row["name"].strip()
+        if row.get("instrument_id") is None:
+            row = row | {"instrument_id": name}
+        if not all(map(text, _drill_identity(row))):
+            continue
+        by_name.setdefault(name, set()).add(_canonical_drill_identity(row))
+    return {name for name, identities in by_name.items() if len(identities) > 1}
+
+
+def directory_has_ambiguous_names(record):
+    return record.get("ambiguous_subpool_names") is True or bool(
+        directory_ambiguous_names(record),
+    )
+
+
+def resolve_directory_member_target(declared, market):
+    if not isinstance(declared, dict) or not declared:
+        return False, None
+    family = cash_calendar_market(market)
+    matches = {
+        target_day for name, target_day in declared.items()
+        if name != "BOARD" and cash_calendar_market(name) == family
+    }
+    return bool(matches), matches.pop() if len(matches) == 1 else None
+
+
 def required_children(manifest, direction, kind):
+    declared = manifest.get("member_targets")
+    declares_member_targets = isinstance(declared, dict) and any(
+        market != "BOARD" for market in declared
+    )
+    parent_date = manifest.get("row_date") or ""
+    lagging = manifest.get("lagging_composite") is True or (
+        declares_member_targets and manifest.get("market") is None
+        and any(
+            isinstance(when, str) and when > parent_date for when in declared.values()
+        )
+    )
     required = {}
     for row in manifest.get("members", ()):
         if row.get("removed"):
             continue
         instrument = row.get("instrument_type")
         identity = _drill_identity(row)
+        matched, expected = resolve_directory_member_target(
+            declared, row.get("market"),
+        )
+        row_date = row.get("data_date")
+        if not matched:
+            if declares_member_targets and (
+                lagging or row_date != parent_date or not row_date
+                or (kind == "series" and not text(row.get("detail_source")))
+            ):
+                continue
+            expected = parent_date
+        if (matched and expected is None) or (
+            row_date and expected and row_date != expected
+        ):
+            continue
         if kind == "series":
             if (
                 instrument == "option_series" or row.get("requires_series_drilldown")
@@ -235,10 +329,62 @@ def required_children(manifest, direction, kind):
     return required
 
 
-def confirmed_children(manifest, direction, leaves):
+def confirmed_children(manifest, direction, leaves, *, later_manifests=()):
     """Return the latest unambiguous, complete reading of each required child."""
     kind = "subpool" if manifest.get("subpool_directory") else "series"
     required = required_children(manifest, direction, kind)
+    if later_manifests:
+        originals = {
+            tuple(_drill_identity(row)): row for row in manifest["members"]
+        }
+        active_names_by_key = {
+            _canonical_drill_identity(originals[tuple(identity)]): name
+            for name, identity in required.items()
+        }
+        chronological = sorted(
+            later_manifests, key=lambda scan: instant(scan["observed_at"]),
+        )
+        for later in chronological:
+            if kind == "subpool" and directory_has_ambiguous_names(later):
+                return None
+            withdrawn = {
+                _canonical_drill_identity(row)
+                for bucket in ("stale_members", "missing_date_proof_members")
+                for row in later.get(bucket, ())
+            }
+            for row in later.get("members", ()):
+                key = _canonical_drill_identity(row)
+                name = active_names_by_key.get(key)
+                eligible = required_children(
+                    later | {"members": [row]}, direction, kind,
+                )
+                if eligible and (name not in required or name not in eligible):
+                    return None
+                if name not in required:
+                    continue
+                original = originals[tuple(required[name])]
+                observed_date = row.get("data_date")
+                original_date = original.get("data_date")
+                if kind == "subpool" and None in (original_date, observed_date):
+                    matched, expected = resolve_directory_member_target(
+                        manifest.get("member_targets"), original.get("market"),
+                    )
+                    expected_date = expected if matched else manifest.get("row_date")
+                    original_date = original_date or expected_date
+                    observed_date = observed_date or expected_date
+                if (
+                    name not in eligible
+                    or observed_date != original_date
+                    or (
+                        kind == "subpool"
+                        and bool(row.get("inverse_proxy"))
+                        != bool(original.get("inverse_proxy"))
+                    )
+                ):
+                    withdrawn.add(key)
+            for key in withdrawn:
+                if key in active_names_by_key:
+                    del required[active_names_by_key.pop(key)]
     manifest_at = manifest.get("manifest_observed_at", manifest["observed_at"])
     manifest_page = manifest.get(
         "manifest_page_timestamp", manifest.get("page_timestamp")
@@ -262,6 +408,7 @@ def confirmed_children(manifest, direction, leaves):
         if (
             any(other != leaf for other in peers)
             or leaf.get("complete") is not True
+            or scan_has_identity_conflict(leaf)
             or leaf.get("withdrawn")
             or leaf.get("version") != manifest.get("version")
             or leaf.get("manifest_observed_at") != manifest_at
@@ -280,7 +427,11 @@ def confirmed_children(manifest, direction, leaves):
 
 
 def counted_scan(scan, *, group_field="section_groups", member_field="section_group"):
-    members = [*scan["members"], *scan.get("stale_members", ())]
+    members = [
+        *scan["members"],
+        *scan.get("stale_members", ()),
+        *scan.get("missing_date_proof_members", ()),
+    ]
     count = scan.get("member_count")
     if group_field in scan:
         counts = group_counts(scan[group_field])
@@ -361,6 +512,8 @@ def complete_class(visual, row, name, scope, start, cutoff):
                     "stale_members",
                 )
             )
+            or base.get("missing_date_proof_members", [])
+            != active.get("missing_date_proof_members", [])
             or (
                 "member_targets" in row
                 and base.get("member_targets") != row["member_targets"]
