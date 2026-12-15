@@ -414,9 +414,16 @@ def check_handoff(
             previous = read_json(path)
         except FileNotFoundError:
             previous = {}
+        deferred_pending = False
+        was_suppressed = previous == binding | {
+            "status": "suppressed", "phase": phase,
+        }
         if any(previous.get(key) != value for key, value in binding.items()):
             previous = binding | {"status": "pending", "phase": phase}
-            atomic_json(path, previous)
+            if wake:
+                atomic_json(path, previous)
+            else:
+                deferred_pending = True
         elif previous.get("phase", "execution") == "execution" and phase == "planning":
             return  # A clock rollback cannot re-open the completed planning phase.
         elif previous.get("phase", "execution") != phase:
@@ -424,12 +431,20 @@ def check_handoff(
                 "status": "pending", "phase": phase, "needs_notice": True,
             }
             atomic_json(path, previous)
+        elif was_suppressed:
+            previous = binding | {"status": "pending", "phase": phase}
+            deferred_pending = True
 
         token = binding["token"]
         send_key = f"{token}:{phase}"
-        journal = read_send_journal(journal_path)
+        try:
+            journal = read_send_journal(journal_path)
+            session, info = original_owner(home, root, launch)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if deferred_pending:
+                atomic_json(path, previous)
+            raise
         checked_at = datetime.fromtimestamp(read_time(), UTC)
-        session, info = original_owner(home, root, launch)
         if previous.get("session") not in (None, session):
             return
         scope = {"date": day, "id": session, "owner": launch["tab"]}
@@ -448,6 +463,8 @@ def check_handoff(
             saved_record.get("request_outcome") == "unknown"
             or saved_record.get("status") == "blocked"
         ):
+            if deferred_pending:
+                atomic_json(path, previous)
             return
         status = previous.get("status")
         reconciled = recorded and (
@@ -564,6 +581,23 @@ def check_handoff(
             )
         )
         may_wake = wake or previous.get("needs_notice") or retry_unsent
+        if (
+            previous.get("status") == "pending" and not may_wake
+            and not recorded and plan is None and plan_conflict is None
+        ):
+            if not was_suppressed:
+                atomic_json(path, binding | {"status": "suppressed", "phase": phase})
+            return
+        if (
+            wake and outcome is None
+            and previous.get("status") == "pending"
+            and not previous.get("needs_notice")
+        ):
+            # Keep the wake if the tab is busy or a later authorization,
+            # native-state check, or lock prevents the send.
+            atomic_json(path, previous | {"needs_notice": True})
+        elif deferred_pending and previous.get("status") == "pending":
+            atomic_json(path, previous)
         if not conflict and (
             (not blocked and not may_wake and not cap_exhausted)
             # Adopting a confirmed send is itself the recovery action for this scan.
@@ -686,6 +720,7 @@ def check_handoff(
                     "completed_at": max(send_at, read_time()),
                 })
             elif outcome == "not_sent":
+                send.pop("needs_notice", None)
                 save(send | {
                     "request_outcome": outcome,
                     "unsent_attempts": counts["unsent_attempts"] + 1,

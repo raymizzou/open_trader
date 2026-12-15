@@ -164,10 +164,12 @@ def read_object(path):
     return value
 
 
+def active_report_day(at):
+    return at.date() + timedelta(days=int(at.hour >= 16))
+
+
 def report_cutoff_day():
-    at = datetime.now(TAIPEI)
-    active_day = at.date() + timedelta(days=1) if at.hour >= 16 else at.date()
-    return (active_day - timedelta(days=1)).isoformat()
+    return (active_report_day(datetime.now(TAIPEI)) - timedelta(days=1)).isoformat()
 
 
 def within_report_window(name, cutoff):
@@ -1032,21 +1034,48 @@ def mutation_lock(config):
         yield
 
 
-def mutate(home, apply, action, *args):
+def mutate(home, apply, action, *args, force=False):
     config = home / CONFIG
     blockers = inflight(config)
-    if blockers:
+    if blockers and not force:
         return {"error": "in-flight work must settle", "blockers": blockers}
     if not apply:
-        return action(home, *args)
+        overrides = {"overridden_blockers": blockers} if force else {}
+        return action(home, *args, **overrides)
     with mutation_lock(config):
         blockers = inflight(config)
-        if blockers:
+        if blockers and not force:
             return {"error": "in-flight work must settle", "blockers": blockers}
-        return action(home, *args)
+        overrides = {"overridden_blockers": blockers} if force else {}
+        return action(home, *args, **overrides)
 
 
-def switch(home, repo, args):
+def backup_blockers(state, backup, blockers):
+    for blocker in blockers:
+        name = blocker["file"]
+        if not name.endswith(".json"):
+            continue
+        try:
+            fd = os.open(state / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ReleaseError(f"blocker is not a regular file: {name}")
+            data = source.read()
+        folder = backup / "daily-state"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        atomic_write(folder / name, data)
+
+
+def reopen_tab_plan(config, day, force, interpreter):
+    argv = [*interpreter, str(config / "run-daily.py"), "--replace-tab"]
+    if force:
+        argv.append("--force")
+    return {"day": day, "force": force, "command": [*argv, "--day", day]}
+
+
+def switch(home, repo, args, *, overridden_blockers=None):
     config = home / CONFIG
     sha = require_sha(args.sha)
     if args.reload_launchd and not args.with_schedule:
@@ -1118,11 +1147,21 @@ def switch(home, repo, args):
     plan = {"dry_run": not args.apply, "target_pin": sha, "prior_pin": prior,
             "checkout": checkout, "runtime": runtime, "files": sorted(planned_files),
             "reload_launchd": args.reload_launchd, "skills": skill_plan}
+    if overridden_blockers is not None:
+        plan["overridden_blockers"] = overridden_blockers
+    if args.reopen_tab:
+        day = active_report_day(datetime.now(TAIPEI)).isoformat()
+        interpreters = runtime if isinstance(runtime, list) else runtime["interpreters"]
+        plan["reopen_tab"] = reopen_tab_plan(
+            config, day, args.force, interpreters[0]["interpreter"],
+        )
     if not args.apply:
         return plan
     backup, manifest = backup_release(home, files, prior, sha, skill_plan)
     paths = host_paths(home)
     try:
+        if overridden_blockers:
+            backup_blockers(config / "daily-state", backup, overridden_blockers)
         if args.reload_launchd:
             # Rollback must reload even if this switch stops during launchd work.
             manifest["launchd_reloaded"] = True
@@ -1136,6 +1175,25 @@ def switch(home, repo, args):
         if args.reload_launchd:
             bootstrap(home)
         plan["verification"] = verify(home, sha, prior, args.reload_launchd)
+        if args.reopen_tab:
+            plan["switched"] = True
+            reopen = plan["reopen_tab"] = reopen_tab_plan(
+                config, day, args.force,
+                plan["verification"]["interpreters"][0]["interpreter"],
+            )
+            try:
+                result = command(
+                    *reopen["command"], check=False, timeout=120,
+                    env=os.environ | {
+                        "HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1",
+                    },
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ReleaseError(f"tab reopening failed: {exc}") from exc
+            reopen.update(returncode=result.returncode, stdout=result.stdout,
+                          stderr=result.stderr)
+            if result.returncode:
+                raise ReleaseError(f"tab reopening failed (exit {result.returncode})")
     except (OSError, ValueError) as exc:
         plan["error"] = str(exc)
     return plan | {"backup_dir": str(backup)}
@@ -1545,7 +1603,7 @@ def main(argv=None):
     switch_args.add_argument("--apply", action="store_true")
     verify_args.add_argument("--check-launchd", action="store_true")
     for flag in ("sync-host", "with-lifecycle", "with-schedule", "reload-launchd",
-                 "skip-checkout"):
+                 "skip-checkout", "force", "reopen-tab"):
         switch_args.add_argument(f"--{flag}", action="store_true")
     rollback_args = commands.add_parser("rollback")
     rollback_args.add_argument("backup", type=Path, nargs="?")
@@ -1561,7 +1619,9 @@ def main(argv=None):
         elif args.command == "verify":
             report = verify(home, args.sha, args.prior_sha, args.check_launchd)
         elif args.command == "switch":
-            report = mutate(home, args.apply, switch, args.repo.resolve(), args)
+            report = mutate(
+                home, args.apply, switch, args.repo.resolve(), args, force=args.force,
+            )
         elif args.command == "rollback":
             report = mutate(home, args.apply, rollback, args.repo.resolve(), args)
         else:

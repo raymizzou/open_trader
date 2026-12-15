@@ -130,6 +130,18 @@ Use `--sync-host` when updating the installed launch and sync helpers. Add
 `--check-launchd` to verification. Use `--skip-checkout` to require an existing
 snapshot. Global `--home` and `--repo` overrides go before the subcommand.
 
+With explicit operator authorization, use
+`release.py switch <SHA> --force [--reopen-tab] [--sync-host] --apply` for a
+force cutover. Preview the same command without `--apply`. The output lists
+`overridden_blockers`, and the backup includes the blocker JSON files under
+`backup_dir/daily-state`. Use `--reopen-tab` to run the installed launcher
+with the verified Python interpreter after release verification. Include
+`--sync-host` if the installed launcher needs the force-capable version.
+If reopening fails, the command exits 1 and reports the verified switch,
+launcher output or error, and backup path. Rollback restores release files
+and skill links after in-flight work settles. The blocker copies remain
+available in the backup for inspection.
+
 The switch plan lists interactive skill changes in both `~/.codex/skills/`
 and `~/.gemini/config/skills/`. On apply, each managed skill points to
 `skill-releases/<PIN>/services/trend_v3/.agents/skills/<skill>`. The switch
@@ -161,6 +173,23 @@ An optional `--day YYYY-MM-DD` must equal that day. Use tomorrow's date from
 verified Herdr space, pinned SOP, idle original session, and dispatch and sync
 locks. It stops for protective markers, active processes, an unknown handoff,
 a running scheduled exit, an actionable plan or saved trading activity.
+
+For an explicitly authorized force replacement, use the installed
+`run-daily.py --replace-tab --force [--day YYYY-MM-DD]`. It verifies the active
+day, Codex, the pinned SOP and the local Herdr space. It stops verified
+same-day terminals, prepares the replacement, and closes the old tabs before
+committing the new launch and sending the current hourly observation. It
+archives the old launch, attempted marker, handoff, send journal and
+replacement intent with collision-safe names. It retains the delivery ledger,
+published report history, paper state and manual-trade SQLite databases. A
+running scheduled danger exit or unverifiable terminal stops the replacement.
+After the old terminals stop, the launcher waits up to five seconds for the
+hourly and same-day sync locks.
+
+When a first upload finds the original tab busy, the handoff retains
+`needs_notice` so a later holdings refresh can send it when the tab is idle.
+A refresh with no notice due, send history, or plan work records `suppressed`.
+That state clears the release blocker and grants no paper handoff authority.
 
 The host records its replacement intent before opening the new tab. The new
 session waits for the hourly observation command until ownership and delivery

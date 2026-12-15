@@ -1641,3 +1641,100 @@ def test_invalid_uploaded_revision_blocks_release_with_pending_deliveries(
     assert result["blockers"] == expected
     assert mini.pin.read_bytes() == prior_pin
     assert not (mini.releases / target).exists()
+
+
+def test_force_switch_backs_up_blockers_and_supports_rollback(mini):
+    install_fake_launchd(mini)
+    target = next_release(mini)
+    paths = {
+        mini.state / f"{mini.today}.paper-handoff.json": {"status": "pending"},
+        mini.state / f"{mini.today}.deliveries.json": {
+            "entries": [{"status": "pending"}],
+        },
+        mini.state / f"{mini.today}.companion.json": {"status": "running"},
+    }
+    for path, value in paths.items():
+        write_json(path, value)
+    code, status = run(mini, "status")
+    assert code == 0, status
+    blockers = status["blockers"]
+    assert {item["file"] for item in blockers} == {path.name for path in paths}
+    for flags in ((), ("--apply",)):
+        code, blocked = run(mini, "switch", target, *flags)
+        assert code == 1 and blocked["blockers"] == blockers
+
+    code, plan = run(mini, "switch", target, "--force")
+    assert code == 0 and plan["dry_run"], plan
+    assert plan["overridden_blockers"] == blockers
+    assert not (mini.config / "release-backups").exists()
+    assert mini.sha in mini.pin.read_text()
+
+    code, applied = run(mini, "switch", target, "--force", "--apply")
+    assert code == 0, applied
+    assert applied["verification"]["pin"] == target
+    assert applied["overridden_blockers"] == blockers
+    backup = Path(applied["backup_dir"])
+    for path in paths:
+        assert (backup / "daily-state" / path.name).read_bytes() == path.read_bytes()
+        path.unlink()  # The work settled independently before rollback.
+    code, restored = run(mini, "rollback", str(backup), "--apply")
+    assert code == 0 and restored["verification"]["pin"] == mini.sha, restored
+
+    write_json(next(iter(paths)), {"status": "suppressed"})
+    code, status = run(mini, "status")
+    assert code == 0 and status["blockers"] == [], status
+
+
+@pytest.mark.parametrize(("hour", "exit_code"), [(15, 0), (16, 7)])
+def test_force_switch_reopens_after_verified_release(
+    mini, release_cli, monkeypatch, capsys, hour, exit_code,
+):
+    target = next_release(mini)
+    marker = mini.config / "post-switch-verified"
+    launcher = mini.config / "run-daily.py"
+    launcher.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from daily_release import PIN\n"
+        f"assert PIN == {target!r}\n"
+        f"assert Path({str(marker)!r}).read_text() == PIN\n"
+        "print(json.dumps(sys.argv[1:]))\n"
+        f"sys.exit({exit_code})\n"
+    )
+    at = datetime(2026, 12, 15, hour, 0, tzinfo=TAIPEI)
+    expected_day = "2026-12-15" if hour == 15 else "2026-12-16"
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz) if tz is not None else at.replace(tzinfo=None)
+
+    verify = release_cli.verify
+
+    def verify_switch(*args, **kwargs):
+        verification = verify(*args, **kwargs)
+        marker.write_text(verification["pin"])
+        return verification
+
+    monkeypatch.setattr(release_cli, "datetime", FrozenDatetime)
+    monkeypatch.setattr(release_cli, "verify", verify_switch)
+    argv = ["--home", str(mini.home), "--repo", str(mini.repo),
+            "switch", target, "--force", "--reopen-tab"]
+    expected_args = ["--replace-tab", "--force", "--day", expected_day]
+
+    assert release_cli.main(argv) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["reopen_tab"] == {
+        "day": expected_day, "force": True,
+        "command": [sys.executable, str(launcher), *expected_args],
+    }
+    assert not marker.exists()
+
+    assert release_cli.main([*argv, "--apply"]) == bool(exit_code)
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["verification"]["pin"] == target
+    assert Path(applied["backup_dir"]).exists()
+    assert applied["reopen_tab"]["returncode"] == exit_code
+    assert json.loads(applied["reopen_tab"]["stdout"]) == expected_args
+    if exit_code:
+        assert "reopening" in applied["error"]
