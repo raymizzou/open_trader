@@ -148,6 +148,7 @@ def latest_report(root, day, *, release=None):
 
 
 IDENTITY_KEYS = ("path", "device", "inode", "owner", "role")
+LEGACY_RECOVERY_LAUNCH_ID = "0" * 32
 
 
 def stable_identity(value):
@@ -191,6 +192,8 @@ def _valid_manual_events(value):
 def delivery_history(home, day, launch, identity, *, adopt_legacy=False):
     from trend_v3.paper_authority import read_json
 
+    if launch == LEGACY_RECOVERY_LAUNCH_ID:
+        raise SyncDenied("legacy delivery launch cannot be current")
     state = home / ".config/trend-animals/daily-state"
     with directory(state) as fd:
         info = os.fstat(fd)
@@ -229,11 +232,13 @@ def delivery_history(home, day, launch, identity, *, adopt_legacy=False):
                 or entry.get("legacy_recovery_launch", legacy) != legacy
             ):
                 raise SyncDenied("legacy delivery ownership is unverified")
-            adopted = entry | {"legacy_recovery_launch": legacy}
-            adopted.pop("launch", None)
-            entries.append(adopted)
+            # Older readers use the launch field to separate historical delivery.
+            entries.append(entry | {
+                "launch": LEGACY_RECOVERY_LAUNCH_ID, "legacy_recovery_launch": legacy,
+            })
         history |= {
-            "launch": launch, "legacy_recovery_launch": legacy, "entries": entries,
+            "launch": launch, "prior_launches": [LEGACY_RECOVERY_LAUNCH_ID],
+            "legacy_recovery_launch": legacy, "entries": entries,
         }
         validate_delivery_history(history, day, launch, identity)
         save_history(home, history)
@@ -243,6 +248,8 @@ def delivery_history(home, day, launch, identity, *, adopt_legacy=False):
 
 
 def validate_delivery_history(history, day, launch, identity):
+    if launch == LEGACY_RECOVERY_LAUNCH_ID:
+        raise SyncDenied("legacy delivery launch cannot be current")
     if (
         history.get("schema") != 1
         or history.get("day") != day
@@ -259,6 +266,9 @@ def validate_delivery_history(history, day, launch, identity):
         history["legacy_recovery_launch"] != legacy or not native_launch_id(launch)
     ):
         raise ValueError("invalid legacy delivery launch history")
+    has_legacy_origin = history.get("legacy_recovery_launch") == legacy
+    if LEGACY_RECOVERY_LAUNCH_ID in prior and not has_legacy_origin:
+        raise ValueError("invalid legacy delivery launch history")
     allowed_launches = (launch, *prior)
     names = set()
     for entry in history["entries"]:
@@ -270,10 +280,14 @@ def validate_delivery_history(history, day, launch, identity):
             or prior and entry_launch not in allowed_launches
         ):
             raise ValueError("invalid host delivery launch")
-        if "legacy_recovery_launch" in entry and (
-            entry["legacy_recovery_launch"] != legacy
-            or history.get("legacy_recovery_launch") != legacy
-            or ("launch" in entry and entry_launch not in prior)
+        if (
+            "legacy_recovery_launch" in entry
+            or entry_launch == LEGACY_RECOVERY_LAUNCH_ID
+        ) and (
+            entry.get("legacy_recovery_launch") != legacy
+            or not has_legacy_origin
+            or entry_launch != LEGACY_RECOVERY_LAUNCH_ID
+            or entry_launch not in prior
         ):
             raise ValueError("invalid legacy delivery entry launch")
         name = entry.get("basename")

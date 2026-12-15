@@ -573,7 +573,10 @@ def run(home, day, tab_name, smoke, *, observation_at=None,
         )
 
 
-def notify_original(home, root, launch, notice, *, before_send=None, reserve_send=None):
+def notify_original(
+    home, root, launch, notice, *,
+    before_send=None, reserve_send=None, slot_expired=None,
+):
     from daily_handoff import original_owner
 
     from trend_v3.paper_authority import native_tab_matches, native_terminal
@@ -583,19 +586,13 @@ def notify_original(home, root, launch, notice, *, before_send=None, reserve_sen
     try:
         if before_send is not None and not before_send():
             return "notice was not sent"
-        _, info = original_owner(home, root, launch)
+        session, info = original_owner(home, root, launch)
         status = info["status"]["state"]
         if status not in ("idle", "done"):
             return "original tab busy"
         selection = herdr(app, "Herdr focused tab", "status")
         if not selection.get("tab"):
             return "Herdr focus unknown"
-        current = native_terminal(home, terminal)
-        if not native_tab_matches(current, launch) or any(
-            info.get(key) != current.get(key)
-            for key in ("address", "turn", "status", "foreground")
-        ):
-            return "original tab activity changed"
     except (
         DispatchError, OSError, KeyError, TypeError, ValueError,
         subprocess.SubprocessError,
@@ -603,8 +600,27 @@ def notify_original(home, root, launch, notice, *, before_send=None, reserve_sen
         if reserve_send is None:
             raise
         return "notice was not sent"
-    guards = ("--if", "idle") if status == "idle" else ()
     if reserve_send is not None and not reserve_send():
+        return "notice was not sent"
+    try:
+        current_session, confirmed = original_owner(home, root, launch)
+        current = native_terminal(home, terminal)
+        if (
+            current_session != session or not native_tab_matches(current, launch)
+            or any(
+                info.get(key) != confirmed.get(key)
+                or confirmed.get(key) != current.get(key)
+                for key in ("address", "turn", "status", "foreground")
+            )
+        ):
+            return "original tab activity changed"
+    except (
+        DispatchError, OSError, KeyError, TypeError, ValueError,
+        subprocess.SubprocessError,
+    ):
+        return "original tab activity changed"
+    guards = ("--if", "idle") if status == "idle" else ()
+    if slot_expired is not None and slot_expired():
         return "notice was not sent"
     try:
         reply = herdr(
@@ -1309,13 +1325,11 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
                 return False
             return not skip_if_expired()
 
-        if not recovery_still_allowed():
-            return intent["hourly_sent"]
         result = dispatch_incident_recovery(
             home, root, new["day"], at,
             intent_path.parent / daily_wechat_probe.PROBE_STATE, incident,
             replacement=new, before_send=recovery_still_allowed,
-            reserve_send=reserve_delivery,
+            reserve_send=reserve_delivery, slot_expired=skip_if_expired,
         )
         if intent["hourly_sent"] in ("skipped_paused", "skipped_expired"):
             return intent["hourly_sent"]
@@ -2143,6 +2157,8 @@ def archive_force_file(path, prefix, *, keep=False):
 
 
 def force_replacement_history(home, state, day, old):
+    from daily_sync import LEGACY_RECOVERY_LAUNCH_ID
+
     launches = () if old is None else (
         old["launch"], *(item["launch"] for item in old.get("prior_launches", ())),
     )
@@ -2151,6 +2167,8 @@ def force_replacement_history(home, state, day, old):
         return None
     prior = set(history.get("prior_launches", ()))
     trusted = set(launches)
+    if history.get("legacy_recovery_launch") == f"host-recovery-{day}":
+        trusted.add(LEGACY_RECOVERY_LAUNCH_ID)
     if not prior <= trusted or any(
         entry.get("launch", history["launch"]) not in trusted
         for entry in history["entries"]
@@ -2841,7 +2859,7 @@ def mark_recovery_tab_busy(path, state, reservation, outcome_key):
 
 def dispatch_reserved_recovery(
     home, root, day, at, path, state, reservation, outcome_key, prompt_builder,
-    *, replacement=None, before_send=None, reserve_send=None,
+    *, replacement=None, before_send=None,
 ):
     if replacement is None and at.hour != 16:
         from trend_v3.paper_authority import scheduled_launch
@@ -2863,7 +2881,6 @@ def dispatch_reserved_recovery(
             notice = prompt_builder(home, day, replacement["launch"], slot)
             result = notify_original(
                 home, root, replacement, notice, before_send=before_send,
-                reserve_send=reserve_send,
             )
     except HerdrNotExecuted:
         mark_recovery_tab_busy(path, state, reservation, outcome_key)
@@ -2875,17 +2892,44 @@ def dispatch_reserved_recovery(
 
 def dispatch_incident_recovery(
     home, root, day, at, path, state, *, replacement=None, before_send=None,
-    reserve_send=None,
+    reserve_send=None, slot_expired=None,
 ):
     incident = state["active_incident"]
     refresh = incident.get("recovery_dispatched_at") is not None
-    incident.update(
-        recovery_outcome="dispatched", recovery_dispatched_at=at.isoformat(),
-    )
+    attempt = {
+        "recovery_outcome": "dispatched", "recovery_dispatched_at": at.isoformat(),
+    }
+    builder = partial(recovery_hourly_prompt, refresh=refresh)
+    if reserve_send is not None:
+        claimed = False
+
+        def reserve_incident():
+            nonlocal claimed
+            if not reserve_send():
+                return False
+            advanced = state | {"active_incident": incident | attempt}
+            try:
+                daily_wechat_probe.write_probe_state(path, advanced)
+            except (OSError, ValueError, RecursionError):
+                daily_wechat_probe.write_probe_state(path, state)
+                return False
+            claimed = True
+            return True
+
+        slot = at.replace(minute=0, second=0, microsecond=0)
+        notice = builder(home, day, replacement["launch"], slot)
+        result = notify_original(
+            home, root, replacement, notice, before_send=before_send,
+            reserve_send=reserve_incident, slot_expired=slot_expired,
+        )
+        if claimed and result in CONFIRMED_NOT_SENT:
+            daily_wechat_probe.write_probe_state(path, state)
+        return result
+
+    incident.update(attempt)
     return dispatch_reserved_recovery(
         home, root, day, at, path, state, incident, "recovery_outcome",
-        partial(recovery_hourly_prompt, refresh=refresh), replacement=replacement,
-        before_send=before_send, reserve_send=reserve_send,
+        builder, replacement=replacement, before_send=before_send,
     )
 
 

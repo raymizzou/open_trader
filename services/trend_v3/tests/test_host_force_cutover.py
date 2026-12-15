@@ -1119,6 +1119,17 @@ def test_refresh_keeps_pending_when_transcript_or_send_proof_is_unverified(
     )["blockers"]
 
 
+def change_test_conversation(tab):
+    transcript = tab["session_path"]
+    session = "00000000-0000-0000-0000-000000000099"
+    header, *events = transcript.read_text().splitlines()
+    header = json.loads(header)
+    header["payload"]["id"] = session
+    transcript = transcript.with_name(f"rollout-{session}.jsonl")
+    transcript.write_text("\n".join([json.dumps(header), *events]) + "\n")
+    tab["session_path"] = transcript
+
+
 @pytest.mark.parametrize("changed_at", ["resume-before-close", "probe-before-send"])
 def test_force_rechecks_the_original_conversation(
     host, replacement, monkeypatch, changed_at,
@@ -1130,16 +1141,7 @@ def test_force_rechecks_the_original_conversation(
         host.actions.process_rows.clear()
 
     def change_session():
-        tab = host.actions.tabs[-1]
-        old_path = tab["session_path"]
-        changed_id = "00000000-0000-0000-0000-000000000099"
-        lines = old_path.read_text().splitlines()
-        header = json.loads(lines[0])
-        header["payload"]["id"] = changed_id
-        lines[0] = json.dumps(header)
-        new_path = old_path.with_name(f"rollout-{changed_id}.jsonl")
-        new_path.write_text("\n".join(lines) + "\n")
-        tab["session_path"] = new_path
+        change_test_conversation(host.actions.tabs[-1])
 
     def interrupt(path):
         if (
@@ -1346,16 +1348,16 @@ def test_direct_opening_recovery_rechecks_destination_after_outgoing_lookup(
     outgoing = json.loads((host.state / f"{outgoing_day}.launch.json").read_bytes())
     outgoing_pid = int(outgoing["terminal"][1:])
     changed = False
-    probe = host.launcher.daily_wechat_probe
+    saw_outgoing = False
+    saw_replacement_after_outgoing = False
 
     def change_destination(pid):
-        nonlocal changed
-        if pid != outgoing_pid or changed:
+        nonlocal changed, saw_outgoing, saw_replacement_after_outgoing
+        if pid != outgoing_pid:
+            saw_replacement_after_outgoing |= saw_outgoing
             return
-        incident = probe.read_probe_state(
-            host.state / probe.PROBE_STATE,
-        )["active_incident"]
-        if incident.get("recovery_outcome") != "dispatched":
+        saw_outgoing = True
+        if not saw_replacement_after_outgoing or changed:
             return
         changed = True
         if dest_change == "activity":
@@ -1363,14 +1365,7 @@ def test_direct_opening_recovery_rechecks_destination_after_outgoing_lookup(
             return
         owner = json.loads(replacement.launch_path.read_bytes())
         [tab] = [item for item in host.actions.tabs if item["id"] == owner["tab"]]
-        transcript = tab["session_path"]
-        session = "00000000-0000-0000-0000-000000000099"
-        header, *events = transcript.read_text().splitlines()
-        header = json.loads(header)
-        header["payload"]["id"] = session
-        transcript = transcript.with_name(f"rollout-{session}.jsonl")
-        transcript.write_text("\n".join([json.dumps(header), *events]) + "\n")
-        tab["session_path"] = transcript
+        change_test_conversation(tab)
 
     def kill(terminal):
         host.actions.terminal_states[terminal] = "finished"
@@ -1387,14 +1382,106 @@ def test_direct_opening_recovery_rechecks_destination_after_outgoing_lookup(
     assert host.actions.send_args == []
 
 
+@pytest.mark.parametrize("surface", ["scheduled", "force"])
+@pytest.mark.parametrize("change", ["session", "busy", "turn"])
+def test_incident_recovery_rechecks_destination_after_focus(
+    host, replacement, monkeypatch, surface, change,
+):
+    at = replacement.at.replace(hour=17, minute=0)
+    set_confirmed_outage(host, replacement.day, at, monkeypatch)
+    native = subprocess.run
+    changed_terminal = None
+
+    def focus_with_destination_change(argv, **kwargs):
+        nonlocal changed_terminal
+        result = native(argv, **kwargs)
+        if Path(argv[0]).name == "herdr-app" and argv[1:] == ["status"]:
+            owner = json.loads(replacement.launch_path.read_bytes())
+            changed_terminal = owner["terminal"]
+            if change == "session":
+                [tab] = [
+                    item for item in host.actions.tabs if item["id"] == owner["tab"]
+                ]
+                change_test_conversation(tab)
+            elif change == "busy":
+                host.actions.status = "working"
+        elif change == "turn" and changed_terminal is not None:
+            if argv[1:] == ["get", changed_terminal, "--json"]:
+                current = json.loads(result.stdout)
+                current["turn"] += 1
+                result.stdout = json.dumps(current).encode()
+        return result
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    host.actions.on_kill = kill
+    monkeypatch.setattr(subprocess, "run", focus_with_destination_change)
+    if surface == "scheduled":
+        host.launcher.scheduled(host.home, at)
+    else:
+        host.launcher.replace_tab(
+            host.home, host.root, replacement.day, at, force=True, result_json=True,
+        )
+    assert changed_terminal is not None
+    assert host.actions.send_args == []
+
+
+def test_direct_recovery_rechecks_destination_after_reserving_submission(
+    host, replacement, monkeypatch,
+):
+    at = replacement.at.replace(hour=17, minute=20)
+    set_confirmed_outage(host, replacement.day, at, monkeypatch)
+    probe = host.launcher.daily_wechat_probe
+    persist = probe.write_probe_state
+    changed = False
+
+    def switch_during_reservation(path, state):
+        nonlocal changed
+        persist(path, state)
+        incident = state["active_incident"]
+        if not changed and incident.get("recovery_outcome") == "dispatched":
+            owner = json.loads(replacement.launch_path.read_bytes())
+            [tab] = [item for item in host.actions.tabs if item["id"] == owner["tab"]]
+            change_test_conversation(tab)
+            changed = True
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    host.actions.on_kill = kill
+    monkeypatch.setattr(probe, "write_probe_state", switch_during_reservation)
+    result = host.launcher.replace_tab(
+        host.home, host.root, replacement.day, at, force=True, result_json=True,
+    )
+    assert changed
+    assert host.actions.send_args == []
+    assert result["hourly_delivery"] == "not_sent"
+    incident = probe.read_probe_state(host.state / probe.PROBE_STATE)["active_incident"]
+    assert "recovery_dispatched_at" not in incident
+
+
 def test_direct_recovery_retries_a_proven_pre_send_focus_failure(
     host, replacement, monkeypatch, capsys,
 ):
     at = replacement.at.replace(hour=17, minute=20)
     day = replacement.day
     set_confirmed_outage(host, day, at, monkeypatch)
+    probe = host.launcher.daily_wechat_probe
+    probe_path = host.state / probe.PROBE_STATE
+    original_incident = probe.read_probe_state(probe_path)["active_incident"]
+    reserve_attempts = []
+    persist_probe = probe.write_probe_state
     native = subprocess.run
     failure = True
+
+    def observe_reservations(path, state):
+        persist_probe(path, state)
+        incident = state["active_incident"]
+        if incident.get("recovery_outcome") == "dispatched":
+            reserve_attempts.append(incident["recovery_dispatched_at"])
 
     def unavailable_focus(argv, **kwargs):
         nonlocal failure
@@ -1409,6 +1496,7 @@ def test_direct_recovery_retries_a_proven_pre_send_focus_failure(
 
     host.actions.on_kill = kill
     monkeypatch.setattr(subprocess, "run", unavailable_focus)
+    monkeypatch.setattr(probe, "write_probe_state", observe_reservations)
     args = ("--replace-tab", "--force", "--result-json")
     launcher_cli(host, monkeypatch, capsys, at, *args, expected_code=1)
     assert not failure
@@ -1417,12 +1505,69 @@ def test_direct_recovery_retries_a_proven_pre_send_focus_failure(
     intent = host.state / f"{day}.replace-intent.json"
     assert json.loads(marker.read_bytes())["outcome"] == "not_sent"
     assert json.loads(intent.read_bytes())["hourly_sent"] is False
+    assert reserve_attempts == []
+    assert probe.read_probe_state(probe_path)["active_incident"] == original_incident
+    retry_at = at + timedelta(minutes=1)
     result = json.loads(launcher_cli(
-        host, monkeypatch, capsys, at + timedelta(minutes=1), *args,
+        host, monkeypatch, capsys, retry_at, *args,
     ))
     assert result["hourly_delivery"] == "sent"
     [notice] = host.actions.send_args
     assert "恢复" in notice[-1]
+    assert reserve_attempts == [retry_at.isoformat()]
+    final_incident = probe.read_probe_state(probe_path)["active_incident"]
+    assert final_incident == original_incident | {
+        "recovery_outcome": "dispatched",
+        "recovery_dispatched_at": retry_at.isoformat(),
+    }
+    assert not intent.exists()
+
+
+@pytest.mark.parametrize("send_started", [False, True])
+def test_direct_recovery_retains_its_incident_only_when_send_may_have_started(
+    host, replacement, monkeypatch, send_started,
+):
+    at = replacement.at.replace(hour=17, minute=20)
+    day = replacement.day
+    set_confirmed_outage(host, day, at, monkeypatch)
+    probe = host.launcher.daily_wechat_probe
+    probe_path = host.state / probe.PROBE_STATE
+    initial = probe.read_probe_state(probe_path)["active_incident"]
+    native = subprocess.run
+
+    def send_boundary(argv, **kwargs):
+        if not send_started and Path(argv[0]).name == "hc" and argv[1] == "send":
+            raise FileNotFoundError(2, "test send not started", str(argv[0]))
+        return native(argv, **kwargs)
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    host.actions.on_kill = kill
+    host.actions.send_timeout = send_started
+    monkeypatch.setattr(subprocess, "run", send_boundary)
+    result = host.launcher.replace_tab(
+        host.home, host.root, day, at, force=True, result_json=True,
+    )
+    attempted = probe.read_probe_state(probe_path)["active_incident"]
+    if send_started:
+        assert result["hourly_delivery"] == "unknown"
+        assert attempted == initial | {
+            "recovery_outcome": "dispatched", "recovery_dispatched_at": at.isoformat(),
+        }
+        host.actions.send_timeout = False
+        retried = host.launcher.replace_tab(
+            host.home, host.root, day, at + timedelta(minutes=1),
+            force=True, result_json=True,
+        )
+        assert retried["hourly_delivery"] == "unknown"
+        assert probe.read_probe_state(probe_path)["active_incident"] == attempted
+        assert len(host.actions.send_args) == 1
+    else:
+        assert result["hourly_delivery"] == "not_sent"
+        assert attempted == initial
+        assert host.actions.send_args == []
 
 
 @pytest.mark.parametrize("stale_marker", [False, True])
@@ -1504,6 +1649,7 @@ def legacy_boot(host, monkeypatch):
         boundary = delivery_boundaries(home, root, live, helper, boot)
         run_delivery = subprocess.run
         metadata = helper.metadata
+        release = helper.PIN
         launch_file.unlink()
         [result], code = helper.boot_sync(home, at)
         assert code == 0 and result["uploaded"]
@@ -1515,16 +1661,22 @@ def legacy_boot(host, monkeypatch):
     assert host.tick(f"{DAY}T08:00:00").startswith("tab created; terminal=")
     owner = json.loads(launch_file.read_bytes())
 
-    def sync(launch, when):
+    def sync(launch, when, *, rollback=False):
         with monkeypatch.context() as checks, synthetic_delivery_host(checks) as helper:
             checks.setattr(subprocess, "run", run_delivery)
             checks.setattr(sys.modules["daily_sync"], "metadata", metadata)
             checks.setattr(helper, "metadata", metadata)
+            if rollback:
+                checks.setattr(helper, "delivery_origin_launch", rollback_entry_launch)
+                checks.setattr(
+                    sys.modules["daily_sync"], "delivery_origin_launch",
+                    rollback_entry_launch,
+                )
             return helper.host_sync_once(home, DAY, launch, when.timestamp())
 
     return SimpleNamespace(
         at=at, ledger=ledger, history=legacy, owner=owner, launch_file=launch_file,
-        sync=sync, wakes=boundary.wakes,
+        sync=sync, wakes=boundary.wakes, release=release,
     )
 
 
@@ -1614,6 +1766,10 @@ def validate_rollback_delivery_history(history, day, launch, identity):
     return history
 
 
+def rollback_entry_launch(existing, launch):
+    return existing.get("launch", launch) if existing else launch
+
+
 def test_scheduler_adopts_legacy_delivery_readable_by_rollback(host, legacy_boot):
     from daily_sync import delivery_history
 
@@ -1631,9 +1787,15 @@ def test_scheduler_adopts_legacy_delivery_readable_by_rollback(host, legacy_boot
         host.home, DAY, first["launch"], legacy["identity"],
     )
     assert history["legacy_recovery_launch"] == legacy["launch"]
-    assert not history.get("prior_launches")
+    sentinel = "0" * 32
+    assert not any(
+        entry["release"] == legacy_boot.release
+        and rollback_entry_launch(entry, first["launch"]) == first["launch"]
+        for entry in history["entries"]
+    )
+    assert history["prior_launches"] == [sentinel]
     assert history["entries"] == [
-        entry | {"legacy_recovery_launch": legacy["launch"]}
+        entry | {"launch": sentinel, "legacy_recovery_launch": legacy["launch"]}
         for entry in legacy["entries"]
     ]
     with pytest.raises(ValueError, match="invalid host delivery launch history"):
@@ -1650,7 +1812,13 @@ def test_scheduler_adopts_legacy_delivery_readable_by_rollback(host, legacy_boot
         )
     result = legacy_boot.sync(first["launch"], legacy_boot.at + timedelta(minutes=61))
     assert result["uploaded"] and result["launch"] == legacy["launch"]
+    result = legacy_boot.sync(
+        first["launch"], legacy_boot.at + timedelta(minutes=62), rollback=True,
+    )
+    assert result["uploaded"] and result["release"] == legacy_boot.release
+    assert result["launch"] == sentinel
     assert not legacy_boot.wakes
+    assert not (host.state / f"{DAY}.paper-handoff.json").exists()
 
     def kill(terminal):
         host.actions.terminal_states[terminal] = "finished"
@@ -1666,14 +1834,40 @@ def test_scheduler_adopts_legacy_delivery_readable_by_rollback(host, legacy_boot
     history = validate_rollback_delivery_history(
         read_json(legacy_boot.ledger), DAY, second["launch"], legacy["identity"],
     )
-    assert history["prior_launches"] == [first["launch"]]
+    assert history["prior_launches"] == [sentinel, first["launch"]]
     for entry in history["entries"]:
-        assert entry["launch"] == first["launch"]
+        assert entry["launch"] == sentinel
         assert entry["legacy_recovery_launch"] == legacy["launch"]
+        assert not (
+            entry["release"] == legacy_boot.release
+            and rollback_entry_launch(entry, second["launch"]) == second["launch"]
+        )
     result = legacy_boot.sync(second["launch"], at + timedelta(minutes=1))
     assert result["uploaded"] and result["launch"] == legacy["launch"]
+    result = legacy_boot.sync(
+        second["launch"], at + timedelta(minutes=2), rollback=True,
+    )
+    assert result["uploaded"] and result["release"] == legacy_boot.release
+    assert result["launch"] == sentinel
     assert not legacy_boot.wakes
     assert not (host.state / f"{DAY}.paper-handoff.json").exists()
+
+
+@pytest.mark.parametrize("placement", ["current", "prior_launches", "entry"])
+def test_reserved_legacy_launch_requires_historical_provenance(legacy_boot, placement):
+    from daily_sync import validate_delivery_history
+
+    sentinel = "0" * 32
+    launch = sentinel if placement == "current" else legacy_boot.owner["launch"]
+    history = legacy_boot.history | {"launch": launch}
+    if placement == "prior_launches":
+        history["prior_launches"] = [sentinel]
+    if placement != "current":
+        history["entries"] = [
+            entry | {"launch": sentinel} for entry in history["entries"]
+        ]
+    with pytest.raises(ValueError, match="legacy"):
+        validate_delivery_history(history, DAY, launch, history["identity"])
 
 
 def test_scheduler_waits_for_launch_and_ledger_to_agree(host, replacement):
