@@ -1463,6 +1463,154 @@ def test_direct_recovery_rechecks_destination_after_reserving_submission(
     assert "recovery_dispatched_at" not in incident
 
 
+@pytest.mark.parametrize("change", ["session", "busy", "turn"])
+def test_forced_observation_rechecks_destination_after_reserving(
+    host, replacement, monkeypatch, change,
+):
+    at = replacement.at.replace(hour=17, minute=20)
+    day = replacement.day
+    intent = host.state / f"{day}.replace-intent.json"
+    marker = host.state / f"{day}.scheduled-slot.json"
+    probe = host.launcher.daily_wechat_probe
+    monkeypatch.setattr(
+        host.launcher, "probe_wechat_window",
+        lambda: probe.ProbeResult("window_visible"),
+    )
+    changed_terminal = None
+    native = subprocess.run
+
+    def change_after_write(path):
+        nonlocal changed_terminal
+        if path != intent or changed_terminal is not None or (
+            json.loads(intent.read_bytes())["hourly_sent"] != "unknown"
+        ):
+            return
+        owner = json.loads(replacement.launch_path.read_bytes())
+        changed_terminal = owner["terminal"]
+        if change == "session":
+            [tab] = [item for item in host.actions.tabs if item["id"] == owner["tab"]]
+            change_test_conversation(tab)
+        elif change == "busy":
+            host.actions.status = "working"
+
+    def terminal_readback(argv, **kwargs):
+        result = native(argv, **kwargs)
+        if change == "turn" and changed_terminal is not None:
+            if argv[1:] == ["get", changed_terminal, "--json"]:
+                current = json.loads(result.stdout)
+                current["turn"] += 1
+                result.stdout = json.dumps(current).encode()
+        return result
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    monkeypatch.setattr(subprocess, "run", terminal_readback)
+    host.actions.on_kill = kill
+    host.actions.after_write = change_after_write
+    result = host.launcher.replace_tab(
+        host.home, host.root, day, at, force=True, result_json=True,
+    )
+    assert changed_terminal is not None
+    assert host.actions.send_args == []
+    assert result["hourly_delivery"] == "not_sent"
+    assert json.loads(marker.read_bytes())["outcome"] == "not_sent"
+    assert json.loads(intent.read_bytes())["hourly_sent"] is False
+
+
+@pytest.mark.parametrize("incident", [False, True])
+@pytest.mark.parametrize("failure", [
+    "intent_write", "intent_after_write", "corrective_write", "corrective_after_write",
+    "send_timeout",
+])
+def test_force_retries_only_a_durably_corrected_pre_send_reservation(
+    host, replacement, monkeypatch, incident, failure,
+):
+    at = replacement.at.replace(hour=17, minute=20)
+    day = replacement.day
+    intent = host.state / f"{day}.replace-intent.json"
+    marker = host.state / f"{day}.scheduled-slot.json"
+    probe = host.launcher.daily_wechat_probe
+    probe_path = host.state / probe.PROBE_STATE
+    if incident:
+        set_confirmed_outage(host, day, at, monkeypatch)
+    else:
+        monkeypatch.setattr(
+            host.launcher, "probe_wechat_window",
+            lambda: probe.ProbeResult("window_visible"),
+        )
+    before = probe.read_probe_state(probe_path)["active_incident"]
+    intent_failed = correction_failed = False
+
+    def fail_reservation_write(path):
+        nonlocal intent_failed, correction_failed
+        if path not in (intent, marker) or not marker.exists() or (
+            json.loads(marker.read_bytes())["outcome"] != "unknown"
+        ):
+            return
+        if path == intent and not intent_failed and failure != "intent_after_write":
+            intent_failed = True
+            raise OSError("test intent write failed before submission")
+        if path == marker and intent_failed and not correction_failed and (
+            failure == "corrective_write"
+        ):
+            correction_failed = True
+            raise OSError("test corrective marker write failed")
+
+    def fail_after_reservation_write(path):
+        nonlocal intent_failed, correction_failed
+        if (
+            path == intent and failure == "intent_after_write" and not intent_failed
+            and json.loads(intent.read_bytes())["hourly_sent"] == "unknown"
+        ):
+            intent_failed = True
+            raise OSError("test intent sync failed after replacement")
+        if (
+            path == marker and failure == "corrective_after_write" and intent_failed
+            and not correction_failed
+            and json.loads(marker.read_bytes())["outcome"] == "not_sent"
+        ):
+            correction_failed = True
+            raise OSError("test corrective marker sync failed after replacement")
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    def force(when):
+        return host.launcher.replace_tab(
+            host.home, host.root, day, when, force=True, result_json=True,
+        )
+
+    host.actions.on_kill = kill
+    if failure == "send_timeout":
+        host.actions.send_timeout = True
+        assert force(at)["hourly_delivery"] == "unknown"
+        assert len(host.actions.send_args) == 1
+    else:
+        host.actions.on_write = fail_reservation_write
+        host.actions.after_write = fail_after_reservation_write
+        with pytest.raises(host.launcher.DispatchError, match="OSError"):
+            force(at)
+        assert intent_failed
+        assert correction_failed == failure.startswith("corrective_")
+        assert host.actions.send_args == []
+        assert probe.read_probe_state(probe_path)["active_incident"] == before
+
+    corrected = failure.startswith("intent_")
+    assert json.loads(marker.read_bytes())["outcome"] == (
+        "not_sent" if corrected else "unknown"
+    )
+    host.actions.on_write = lambda _: None
+    host.actions.after_write = lambda _: None
+    host.actions.send_timeout = False
+    result = force(at + timedelta(minutes=1))
+    assert result["hourly_delivery"] == ("sent" if corrected else "unknown")
+    assert len(host.actions.send_args) == int(corrected or failure == "send_timeout")
+    assert intent.exists() != corrected
+
+
 def test_direct_recovery_retries_a_proven_pre_send_focus_failure(
     host, replacement, monkeypatch, capsys,
 ):
@@ -1650,11 +1798,14 @@ def legacy_boot(host, monkeypatch):
         run_delivery = subprocess.run
         metadata = helper.metadata
         release = helper.PIN
+        boot.setattr(helper.time, "time", lambda: at.timestamp())
         launch_file.unlink()
         [result], code = helper.boot_sync(home, at)
         assert code == 0 and result["uploaded"]
     ledger = host.state / f"{DAY}.deliveries.json"
+    upload = host.state / f"{DAY}.upload.json"
     legacy = json.loads(ledger.read_bytes())
+    original_receipt = json.loads(upload.read_bytes())
     assert legacy["launch"] == f"host-recovery-{DAY}"
     assert not launch_file.exists()
     assert not (host.state / f"{DAY}.replace-intent.json").exists()
@@ -1674,8 +1825,44 @@ def legacy_boot(host, monkeypatch):
                 )
             return helper.host_sync_once(home, DAY, launch, when.timestamp())
 
+    def assert_rollback_readable(owner, when):
+        from trend_v3.paper_authority import read_json
+
+        launch = owner["launch"]
+        saved_ledger, saved_upload = ledger.read_bytes(), upload.read_bytes()
+        history = validate_rollback_delivery_history(
+            read_json(ledger), DAY, launch, legacy["identity"],
+        )
+        receipt = read_json(upload)
+        entry = next(
+            item for item in history["entries"]
+            if item["revision"] == receipt["revision"]
+        )
+        with monkeypatch.context() as checks, synthetic_delivery_host(checks) as helper:
+            reader = sys.modules["daily_sync"]
+            checks.setattr(reader, "metadata", metadata)
+            checks.setattr(reader, "delivery_origin_launch", rollback_entry_launch)
+            checks.setattr(reader.time, "time", lambda: when.timestamp())
+            result = reader.sync_report(home, DAY, receipt["revision"], None, launch)
+            assert result["uploaded"] and result["path"] == original_receipt["path"]
+            assert reader.receipt_destination(home, DAY, launch, receipt) == (
+                Path(original_receipt["path"])
+            )
+            origin = rollback_entry_launch(entry, launch)
+            assert not (entry["release"] == helper.PIN and origin == launch)
+            assert helper.original_confirmation(
+                upload, boundary.cloud, entry, DAY, origin, when.timestamp(),
+            ) == original_receipt["timestamp"]
+        assert receipt["launch"] == entry["launch"] == "0" * 32
+        assert ledger.read_bytes() == saved_ledger
+        assert upload.read_bytes() == saved_upload
+        assert not boundary.wakes
+        assert not (host.state / f"{DAY}.paper-handoff.json").exists()
+
     return SimpleNamespace(
         at=at, ledger=ledger, history=legacy, owner=owner, launch_file=launch_file,
+        upload=upload, receipt=original_receipt,
+        assert_rollback_readable=assert_rollback_readable,
         sync=sync, wakes=boundary.wakes, release=release,
     )
 
@@ -1770,16 +1957,29 @@ def rollback_entry_launch(existing, launch):
     return existing.get("launch", launch) if existing else launch
 
 
-def test_scheduler_adopts_legacy_delivery_readable_by_rollback(host, legacy_boot):
+def test_scheduler_adopts_legacy_delivery_on_the_next_hour(host, legacy_boot):
+    assert host.tick(f"{DAY}T09:00:00") == "scheduled notice submitted"
+    [notice] = host.actions.send_args
+    assert notice[-2] == legacy_boot.owner["terminal"]
+    history = json.loads(legacy_boot.ledger.read_bytes())
+    assert history["launch"] == legacy_boot.owner["launch"]
+
+
+def test_adopted_legacy_delivery_readable_by_rollback(host, legacy_boot):
     from daily_sync import delivery_history
 
     from trend_v3.paper_authority import read_json
 
     first = legacy_boot.owner
     legacy = legacy_boot.history
-    assert host.tick(f"{DAY}T09:00:00") == "scheduled notice submitted"
-    [notice] = host.actions.send_args
-    assert notice[-2] == first["terminal"]
+    with (host.state / f"{DAY}.sync.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        delivery_history(
+            host.home, DAY, first["launch"], legacy["identity"], adopt_legacy=True,
+        )
+    baseline_reader_at = legacy_boot.at + timedelta(minutes=1)
+    legacy_boot.assert_rollback_readable(first, baseline_reader_at)
+    assert read_json(legacy_boot.upload) == legacy_boot.receipt | {"launch": "0" * 32}
     history = validate_rollback_delivery_history(
         read_json(legacy_boot.ledger), DAY, first["launch"], legacy["identity"],
     )
@@ -1810,10 +2010,11 @@ def test_scheduler_adopts_legacy_delivery_readable_by_rollback(host, legacy_boot
             ]},
             DAY, first["launch"], legacy["identity"],
         )
-    result = legacy_boot.sync(first["launch"], legacy_boot.at + timedelta(minutes=61))
-    assert result["uploaded"] and result["launch"] == legacy["launch"]
+    result = legacy_boot.sync(first["launch"], legacy_boot.at + timedelta(minutes=2))
+    assert result["uploaded"] and result["launch"] == sentinel
+    assert result["timestamp"] == legacy_boot.receipt["timestamp"]
     result = legacy_boot.sync(
-        first["launch"], legacy_boot.at + timedelta(minutes=62), rollback=True,
+        first["launch"], legacy_boot.at + timedelta(minutes=3), rollback=True,
     )
     assert result["uploaded"] and result["release"] == legacy_boot.release
     assert result["launch"] == sentinel
@@ -1825,12 +2026,15 @@ def test_scheduler_adopts_legacy_delivery_readable_by_rollback(host, legacy_boot
         host.actions.process_rows.clear()
 
     host.actions.on_kill = kill
-    at = legacy_boot.at + timedelta(hours=1, minutes=20)
+    receipt_before_force = legacy_boot.upload.read_bytes()
+    at = legacy_boot.at + timedelta(minutes=4)
     assert "replacement active" in host.launcher.replace_tab(
         host.home, host.root, DAY, at, force=True,
     )
     second = json.loads(legacy_boot.launch_file.read_bytes())
     assert second["launch"] != first["launch"]
+    assert legacy_boot.upload.read_bytes() == receipt_before_force
+    legacy_boot.assert_rollback_readable(second, at)
     history = validate_rollback_delivery_history(
         read_json(legacy_boot.ledger), DAY, second["launch"], legacy["identity"],
     )
@@ -1843,7 +2047,8 @@ def test_scheduler_adopts_legacy_delivery_readable_by_rollback(host, legacy_boot
             and rollback_entry_launch(entry, second["launch"]) == second["launch"]
         )
     result = legacy_boot.sync(second["launch"], at + timedelta(minutes=1))
-    assert result["uploaded"] and result["launch"] == legacy["launch"]
+    assert result["uploaded"] and result["launch"] == sentinel
+    assert result["timestamp"] == legacy_boot.receipt["timestamp"]
     result = legacy_boot.sync(
         second["launch"], at + timedelta(minutes=2), rollback=True,
     )

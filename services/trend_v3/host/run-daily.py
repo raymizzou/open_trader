@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -573,6 +573,13 @@ def run(home, day, tab_name, smoke, *, observation_at=None,
         )
 
 
+def recipient_activity_changed(initial, confirmed, current):
+    return any(
+        initial.get(key) != confirmed.get(key) or confirmed.get(key) != current.get(key)
+        for key in ("address", "turn", "status", "foreground")
+    )
+
+
 def notify_original(
     home, root, launch, notice, *,
     before_send=None, reserve_send=None, slot_expired=None,
@@ -607,11 +614,7 @@ def notify_original(
         current = native_terminal(home, terminal)
         if (
             current_session != session or not native_tab_matches(current, launch)
-            or any(
-                info.get(key) != confirmed.get(key)
-                or confirmed.get(key) != current.get(key)
-                for key in ("address", "turn", "status", "foreground")
-            )
+            or recipient_activity_changed(info, confirmed, current)
         ):
             return "original tab activity changed"
     except (
@@ -1219,7 +1222,9 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
 
     slot = instant(intent["slot"])
     new = intent["new"]
+    root = home / ".local/share/trend-animals"
     force = intent.get("mode") == "force"
+    marked_for_submission = False
     if force:
         marker, reservation = force_hourly_slot(intent_path, intent)
     wait_started = time.monotonic()
@@ -1227,13 +1232,42 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
     if read_at is None and callable(at):
         read_at = at
 
+    def write_slot_outcome(outcome):
+        try:
+            reserve_slot(marker, reservation | {"outcome": outcome})
+        except OSError:
+            if outcome == "not_sent" and marked_for_submission:
+                # A failed directory sync can follow a successful replace.
+                try:
+                    reserve_slot(marker, reservation | {"outcome": "unknown"})
+                except OSError:
+                    pass
+            raise
+
     def record_hourly(disposition):
+        nonlocal marked_for_submission
         if force:
             outcome = {True: "sent", False: "not_sent"}.get(disposition, disposition)
-            reserve_slot(marker, reservation | {"outcome": outcome})
+            if outcome == "unknown":
+                marked_for_submission = True
+            write_slot_outcome(outcome)
+            marked_for_submission = outcome == "unknown"
         intent["hourly_sent"] = disposition
         reserve_slot(intent_path, intent)
         return disposition
+
+    @contextmanager
+    def recover_pre_send_write():
+        try:
+            yield
+        except OSError:
+            if marked_for_submission:
+                try:
+                    # Reconciliation treats the dated marker as authoritative.
+                    write_slot_outcome("not_sent")
+                except OSError:
+                    pass
+            raise
 
     def skip_if_expired():
         current = (
@@ -1300,9 +1334,7 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
         return "skipped_expired"
     if force:
         try:
-            verified = verify_force_session(
-                home, home / ".local/share/trend-animals", new,
-            )
+            verified = verify_force_session(home, root, new)
             status = (verified.get("status") or {}).get("state")
             if status not in ("idle", "done"):
                 raise DispatchError(
@@ -1315,8 +1347,6 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
         if skip_if_expired():
             return "skipped_expired"
     if incident is not None:
-        root = home / ".local/share/trend-animals"
-
         def recovery_still_allowed():
             if slot.hour == 16 and not recovery_tab_available(
                 home, root, slot.date().isoformat(),
@@ -1325,12 +1355,14 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
                 return False
             return not skip_if_expired()
 
-        result = dispatch_incident_recovery(
-            home, root, new["day"], at,
-            intent_path.parent / daily_wechat_probe.PROBE_STATE, incident,
-            replacement=new, before_send=recovery_still_allowed,
-            reserve_send=reserve_delivery, slot_expired=skip_if_expired,
-        )
+        # The incident dispatcher resolves submission uncertainty internally.
+        with recover_pre_send_write():
+            result = dispatch_incident_recovery(
+                home, root, new["day"], at,
+                intent_path.parent / daily_wechat_probe.PROBE_STATE, incident,
+                replacement=new, before_send=recovery_still_allowed,
+                reserve_send=reserve_delivery, slot_expired=skip_if_expired,
+            )
         if intent["hourly_sent"] in ("skipped_paused", "skipped_expired"):
             return intent["hourly_sent"]
         if result == "scheduled notice submitted":
@@ -1340,8 +1372,25 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
         else:
             return False
     else:
-        if not reserve_delivery():
-            return intent["hourly_sent"]
+        with recover_pre_send_write():
+            if not reserve_delivery():
+                return intent["hourly_sent"]
+            if force:
+                try:
+                    confirmed = verify_force_session(home, root, new)
+                    current = native_terminal(home, terminal)
+                    still_ready = native_tab_matches(current, new) and not (
+                        recipient_activity_changed(verified, confirmed, current)
+                    )
+                except (
+                    DispatchError, OSError, KeyError, TypeError, ValueError,
+                    subprocess.SubprocessError,
+                ):
+                    still_ready = False
+                if still_ready and skip_if_expired():
+                    return "skipped_expired"
+        if force and not still_ready:
+            return record_hourly(False)
         try:
             reply = herdr(
                 home / ".local/bin/hc", "replacement hourly notice", "send", "--json",
@@ -2903,6 +2952,14 @@ def dispatch_incident_recovery(
     if reserve_send is not None:
         claimed = False
 
+        def restore_incident():
+            try:
+                daily_wechat_probe.write_probe_state(path, state)
+            except (OSError, ValueError, RecursionError):
+                raise DispatchError(
+                    "incident reservation could not be restored",
+                ) from None
+
         def reserve_incident():
             nonlocal claimed
             if not reserve_send():
@@ -2910,20 +2967,28 @@ def dispatch_incident_recovery(
             advanced = state | {"active_incident": incident | attempt}
             try:
                 daily_wechat_probe.write_probe_state(path, advanced)
-            except (OSError, ValueError, RecursionError):
-                daily_wechat_probe.write_probe_state(path, state)
+            except OSError:
+                restore_incident()
+                raise
+            except (ValueError, RecursionError):
+                restore_incident()
                 return False
             claimed = True
             return True
 
         slot = at.replace(minute=0, second=0, microsecond=0)
         notice = builder(home, day, replacement["launch"], slot)
-        result = notify_original(
-            home, root, replacement, notice, before_send=before_send,
-            reserve_send=reserve_incident, slot_expired=slot_expired,
-        )
+        try:
+            result = notify_original(
+                home, root, replacement, notice, before_send=before_send,
+                reserve_send=reserve_incident, slot_expired=slot_expired,
+            )
+        except OSError:
+            if claimed:
+                restore_incident()
+            raise
         if claimed and result in CONFIRMED_NOT_SENT:
-            daily_wechat_probe.write_probe_state(path, state)
+            restore_incident()
         return result
 
     incident.update(attempt)

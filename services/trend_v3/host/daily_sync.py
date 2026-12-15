@@ -241,6 +241,20 @@ def delivery_history(home, day, launch, identity, *, adopt_legacy=False):
             "legacy_recovery_launch": legacy, "entries": entries,
         }
         validate_delivery_history(history, day, launch, identity)
+        # Publish the receipt first so a retry can still adopt the old ledger.
+        receipt_path = state / f"{day}.upload.json"
+        try:
+            receipt = read_json(receipt_path)
+        except FileNotFoundError:
+            receipt = None
+        if receipt is not None and receipt.get("day") == day and (
+            receipt.get("launch") == legacy
+        ):
+            from daily_lifecycle import atomic_json
+
+            atomic_json(receipt_path, receipt | {"launch": LEGACY_RECOVERY_LAUNCH_ID})
+            with directory(state) as fd:
+                os.fsync(fd)
         save_history(home, history)
         return history
     validate_delivery_history(history, day, launch, identity)
@@ -488,7 +502,7 @@ def current_delivery(history, revision):
 def delivery_origin_launch(entry, active_launch):
     if entry is None:
         return active_launch
-    return entry.get("legacy_recovery_launch") or entry.get("launch", active_launch)
+    return entry.get("launch", active_launch)
 
 
 def delivery_release(
