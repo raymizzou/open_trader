@@ -20,6 +20,10 @@ from daily_release import PIN
 from daily_support import SyncDenied
 
 
+class LegacyAdoptionError(OSError):
+    pass
+
+
 @contextmanager
 def directory(path):
     """Walk from / using descriptors; reject symlinks at every component."""
@@ -243,20 +247,19 @@ def delivery_history(home, day, launch, identity, *, adopt_legacy=False):
         validate_delivery_history(history, day, launch, identity)
         # Publish the receipt first so a retry can still adopt the old ledger.
         receipt_path = state / f"{day}.upload.json"
-        try:
-            receipt = read_json(receipt_path)
-        except FileNotFoundError:
-            receipt = None
         migrated = None
-        if receipt is not None and receipt.get("day") == day and (
-            receipt.get("launch") == legacy
-        ):
-            migrated = receipt | {"launch": LEGACY_RECOVERY_LAUNCH_ID}
         try:
-            if migrated is not None:
+            try:
+                receipt = read_json(receipt_path)
+            except FileNotFoundError:
+                receipt = None
+            if receipt is not None and receipt.get("day") == day and (
+                receipt.get("launch") == legacy
+            ):
+                migrated = receipt | {"launch": LEGACY_RECOVERY_LAUNCH_ID}
                 save_delivery_state(receipt_path, migrated)
             save_history(home, history)
-        except OSError:
+        except OSError as error:
             if migrated is not None:
                 try:
                     # A history sync error can also follow a successful rename.
@@ -267,7 +270,7 @@ def delivery_history(home, day, launch, identity, *, adopt_legacy=False):
                 except (OSError, ValueError):
                     # Both receipt forms retain the original confirmation evidence.
                     pass
-            raise
+            raise LegacyAdoptionError(str(error)) from error
         return history
     validate_delivery_history(history, day, launch, identity)
     return history

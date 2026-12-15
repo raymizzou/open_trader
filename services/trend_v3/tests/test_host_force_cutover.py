@@ -785,11 +785,14 @@ def test_force_refuses_unrecorded_empty_tab_at_intake(host, replacement):
     assert empty in host.actions.tabs
 
 
-@pytest.mark.parametrize(("outcome", "expired"), [
-    ("sent", False), ("not_sent", False), ("not_sent", True),
+@pytest.mark.parametrize(("outcome", "confirmation", "expired"), [
+    ("sent", None, False),
+    ("not_sent", "unconfirmed", False), ("not_sent", "unconfirmed", True),
+    ("not_sent", "confirmed", False), ("not_sent", "confirmed", True),
+    ("not_sent", "tokenless", False),
 ])
 def test_force_resumes_after_durable_hourly_outcome_before_intent(
-    host, replacement, monkeypatch, outcome, expired,
+    host, replacement, monkeypatch, outcome, confirmation, expired,
 ):
     at = replacement.at
     current = at
@@ -801,7 +804,21 @@ def test_force_resumes_after_durable_hourly_outcome_before_intent(
         host.actions.process_rows.clear()
 
     def interrupt(path):
-        if path == marker and json.loads(marker.read_bytes())["outcome"] == outcome:
+        if (
+            confirmation != "confirmed" and path == marker
+            and json.loads(marker.read_bytes())["outcome"] == outcome
+        ):
+            raise KeyboardInterrupt
+
+    sync_directory = host.launcher.sync_directory
+
+    def interrupt_after_confirmation(path):
+        sync_directory(path)
+        if (
+            path == intent_path.parent and intent_path.exists() and marker.exists()
+            and json.loads(marker.read_bytes())["outcome"] == "not_sent"
+            and json.loads(intent_path.read_bytes())["hourly_sent"] is False
+        ):
             raise KeyboardInterrupt
 
     host.actions.on_kill = kill
@@ -816,31 +833,56 @@ def test_force_resumes_after_durable_hourly_outcome_before_intent(
     def force():
         return host.launcher.replace_tab(
             host.home, host.root, replacement.day, at, force=True,
-            clock=lambda: current,
+            clock=lambda: current, result_json=True,
         )
 
     with monkeypatch.context() as child:
         if outcome == "not_sent":
             child.setattr(subprocess, "run", failed_exec)
+        if confirmation == "confirmed":
+            child.setattr(host.launcher, "sync_directory", interrupt_after_confirmation)
         with pytest.raises(KeyboardInterrupt):
             force()
-    assert json.loads(intent_path.read_bytes())["hourly_sent"] == "unknown"
+    saved_intent = json.loads(intent_path.read_bytes())
+    saved_marker = json.loads(marker.read_bytes())
+    if confirmation == "confirmed":
+        assert saved_intent["hourly_sent"] is False
+    else:
+        assert saved_intent["hourly_sent"] == "unknown"
     host.actions.after_write = lambda _: None
+    if confirmation == "tokenless":
+        saved_marker.pop("correction_token", None)
+        host.write_private(marker, saved_marker)
     if expired:
         current += timedelta(hours=1)
-    assert "replacement active" in force()
-    assert not intent_path.exists()
+    result = force()
+    if confirmation in ("unconfirmed", "tokenless"):
+        assert result["hourly_delivery"] == "unknown"
+        assert intent_path.exists()
+        assert host.actions.send_args == []
+    else:
+        assert "replacement active" in result["message"]
+        assert result["hourly_delivery"] == ("skipped_expired" if expired else "sent")
+        assert not intent_path.exists()
+        assert len(host.actions.send_args) == (0 if expired else 1)
+    if confirmation == "confirmed":
+        assert saved_marker["correction_token"] == saved_intent["confirmed_not_sent"]
+    if confirmation == "unconfirmed":
+        token = saved_marker["correction_token"]
+        assert token != saved_intent.get("confirmed_not_sent")
     assert host.actions.tab_mutations.count("tab.new") == 1
-    assert len(host.actions.send_args) == (0 if expired else 1)
 
 
-@pytest.mark.parametrize(("outcome", "pin_changed"), [
-    ("sent", False), ("not_sent", False), ("unknown", False),
-    ("skipped_paused", False), ("sent", True), ("skipped_paused", True),
-    ("unknown", True),
+@pytest.mark.parametrize(("outcome", "confirmation", "pin_changed"), [
+    ("sent", None, False), ("unknown", None, False),
+    ("not_sent", "confirmed", False), ("not_sent", "unconfirmed", False),
+    ("not_sent", "tokenless", False),
+    ("skipped_paused", None, False), ("sent", None, True),
+    ("skipped_paused", None, True), ("unknown", None, True),
 ])
 def test_force_settles_proven_old_day_after_rollover(
-    host, replacement, monkeypatch, capsys, release_cli, outcome, pin_changed,
+    host, replacement, monkeypatch, capsys, release_cli, outcome, confirmation,
+    pin_changed,
 ):
     day = replacement.day
     before = datetime.fromisoformat(f"{day}T15:59+08:00")
@@ -854,8 +896,19 @@ def test_force_settles_proven_old_day_after_rollover(
 
     def crash(path):
         if (
-            outcome != "unknown" and path == marker
+            outcome != "unknown" and confirmation != "confirmed" and path == marker
             and json.loads(path.read_bytes())["outcome"] == outcome
+        ):
+            raise KeyboardInterrupt
+
+    sync_directory = host.launcher.sync_directory
+
+    def crash_after_confirmation(path):
+        sync_directory(path)
+        if (
+            path == intent.parent and intent.exists() and marker.exists()
+            and json.loads(marker.read_bytes())["outcome"] == "not_sent"
+            and json.loads(intent.read_bytes())["hourly_sent"] is False
         ):
             raise KeyboardInterrupt
 
@@ -875,6 +928,8 @@ def test_force_settles_proven_old_day_after_rollover(
     with monkeypatch.context() as child:
         if outcome == "not_sent":
             child.setattr(subprocess, "run", reject_send)
+        if confirmation == "confirmed":
+            child.setattr(host.launcher, "sync_directory", crash_after_confirmation)
         error = (
             host.launcher.DispatchError if outcome == "unknown" else KeyboardInterrupt
         )
@@ -882,10 +937,14 @@ def test_force_settles_proven_old_day_after_rollover(
             host.launcher.replace_tab(host.home, host.root, day, before, force=True)
     saved = intent.read_bytes()
     assert json.loads(saved)["phase"] == "force-committed"
-    assert json.loads(marker.read_bytes())["outcome"] == outcome
+    saved_marker = json.loads(marker.read_bytes())
+    assert saved_marker["outcome"] == outcome
     untouched = (host.actions.tab_mutations.copy(), host.actions.core_mutations.copy(),
                  host.actions.send_args.copy())
     host.actions.after_write = lambda _: None
+    if confirmation == "tokenless":
+        saved_marker.pop("correction_token", None)
+        host.write_private(marker, saved_marker)
     installed_pin = "c" * 40 if pin_changed else PIN
     if pin_changed:
         monkeypatch.setattr(host.launcher, "PIN", installed_pin)
@@ -896,7 +955,8 @@ def test_force_settles_proven_old_day_after_rollover(
         f"PIN = {installed_pin!r}\nSERVICE_ROOT = Path({str(HOST.parent)!r})\n"
         f"SPACE_ID = {replacement.launch['space']!r}\n"
     )
-    if outcome == "unknown":
+    blocked = outcome == "unknown" or confirmation in ("unconfirmed", "tokenless")
+    if blocked:
         with pytest.raises(
             host.launcher.DispatchError, match="hourly outcome.*unverified",
         ):
@@ -911,6 +971,12 @@ def test_force_settles_proven_old_day_after_rollover(
             "skipped_expired" if outcome == "not_sent" else outcome
         )
         assert not intent.exists()
+    if confirmation == "confirmed":
+        token = saved_marker["correction_token"]
+        assert token == json.loads(saved)["confirmed_not_sent"]
+    if confirmation == "unconfirmed":
+        token = saved_marker["correction_token"]
+        assert token != json.loads(saved).get("confirmed_not_sent")
     assert (host.actions.tab_mutations, host.actions.core_mutations,
             host.actions.send_args) == untouched
 
@@ -919,9 +985,7 @@ def test_force_settles_proven_old_day_after_rollover(
     monkeypatch.setattr(release_cli.shutil, "which", lambda _: None)
     assert release_cli.main(["--home", str(host.home), "status"]) == 0
     status = json.loads(capsys.readouterr().out)
-    assert (intent.name in {b["file"] for b in status["blockers"]}) == (
-        outcome == "unknown"
-    )
+    assert (intent.name in {b["file"] for b in status["blockers"]}) == blocked
 
 
 def test_force_transfer_keeps_corroborated_three_generation_history(host, replacement):
@@ -1463,9 +1527,12 @@ def test_direct_recovery_rechecks_destination_after_reserving_submission(
     assert "recovery_dispatched_at" not in incident
 
 
-@pytest.mark.parametrize("change", ["session", "busy", "turn"])
+@pytest.mark.parametrize(("change", "recovery"), [
+    ("session", None), ("busy", None), ("turn", None),
+    ("turn", "same_slot"), ("turn", "rollover"),
+])
 def test_forced_observation_rechecks_destination_after_reserving(
-    host, replacement, monkeypatch, change,
+    host, replacement, monkeypatch, change, recovery,
 ):
     at = replacement.at.replace(hour=17, minute=20)
     day = replacement.day
@@ -1478,6 +1545,8 @@ def test_forced_observation_rechecks_destination_after_reserving(
     )
     changed_terminal = None
     native = subprocess.run
+    sync_directory = host.launcher.sync_directory
+    sync_failed = fallback_failed = False
 
     def change_after_write(path):
         nonlocal changed_terminal
@@ -1506,12 +1575,62 @@ def test_forced_observation_rechecks_destination_after_reserving(
         host.actions.terminal_states[terminal] = "finished"
         host.actions.process_rows.clear()
 
+    def fail_marker_sync(path):
+        nonlocal sync_failed
+        if (
+            path == marker.parent and marker.exists() and not sync_failed
+            and json.loads(marker.read_bytes())["outcome"] == "not_sent"
+        ):
+            sync_failed = True
+            raise OSError("test rejection marker directory sync failed")
+        sync_directory(path)
+
+    def fail_marker_fallback(path):
+        nonlocal fallback_failed
+        if path == marker and sync_failed and not fallback_failed:
+            fallback_failed = True
+            raise OSError("test rejection marker fallback write failed")
+
+    def force(when):
+        return host.launcher.replace_tab(
+            host.home, host.root, day, when, force=True, result_json=True,
+        )
+
     monkeypatch.setattr(subprocess, "run", terminal_readback)
     host.actions.on_kill = kill
     host.actions.after_write = change_after_write
-    result = host.launcher.replace_tab(
-        host.home, host.root, day, at, force=True, result_json=True,
-    )
+    if recovery is not None:
+        with monkeypatch.context() as storage:
+            storage.setattr(host.launcher, "sync_directory", fail_marker_sync)
+            storage.setattr(host.actions, "on_write", fail_marker_fallback)
+            with pytest.raises(host.launcher.DispatchError, match="OSError"):
+                force(at)
+        assert changed_terminal is not None
+        assert sync_failed and fallback_failed
+        assert host.actions.send_args == []
+        saved_marker = json.loads(marker.read_bytes())
+        assert saved_marker["outcome"] == "not_sent"
+        saved_intent = intent.read_bytes()
+        assert json.loads(saved_intent)["hourly_sent"] == "unknown"
+        host.actions.after_write = lambda _: None
+        monkeypatch.setattr(subprocess, "run", native)
+        if recovery == "same_slot":
+            assert force(at + timedelta(minutes=1))["hourly_delivery"] == "unknown"
+            assert json.loads(marker.read_bytes())["outcome"] == "unknown"
+            assert json.loads(intent.read_bytes())["hourly_sent"] == "unknown"
+        else:
+            with pytest.raises(
+                host.launcher.DispatchError, match="hourly outcome.*unverified",
+            ):
+                force(at + timedelta(days=1))
+            assert intent.read_bytes() == saved_intent
+        assert host.actions.send_args == []
+        assert saved_marker["correction_token"] != json.loads(saved_intent).get(
+            "confirmed_not_sent",
+        )
+        return
+
+    result = force(at)
     assert changed_terminal is not None
     assert host.actions.send_args == []
     assert result["hourly_delivery"] == "not_sent"
@@ -1886,6 +2005,15 @@ def legacy_boot(host, monkeypatch):
                 )
             return helper.host_sync_once(home, DAY, launch, when.timestamp())
 
+    def read_delivery(launch, when):
+        with monkeypatch.context() as checks, synthetic_delivery_host(checks):
+            reader = sys.modules["daily_sync"]
+            checks.setattr(reader, "metadata", metadata)
+            checks.setattr(reader.time, "time", lambda: when.timestamp())
+            return reader.sync_report(
+                home, DAY, original_receipt["revision"], None, launch,
+            )
+
     def assert_rollback_readable(owner, when):
         from trend_v3.paper_authority import read_json
 
@@ -1924,7 +2052,7 @@ def legacy_boot(host, monkeypatch):
         at=at, ledger=ledger, history=legacy, owner=owner, launch_file=launch_file,
         upload=upload, receipt=original_receipt,
         assert_rollback_readable=assert_rollback_readable,
-        sync=sync, wakes=boundary.wakes, release=release,
+        sync=sync, read_delivery=read_delivery, wakes=boundary.wakes, release=release,
     )
 
 
@@ -1972,6 +2100,28 @@ def test_host_sync_preserves_legacy_confirmation_after_adoption_write_failure(
     legacy_boot.assert_rollback_readable(legacy_boot.owner, retried_at)
     assert not legacy_boot.wakes
     assert not (host.state / f"{DAY}.paper-handoff.json").exists()
+
+
+def test_host_sync_invalidates_adopted_receipt_on_share_pin_mismatch(host, legacy_boot):
+    launch = legacy_boot.owner["launch"]
+    adopted_at = legacy_boot.at + timedelta(minutes=1)
+    adopted = legacy_boot.sync(launch, adopted_at)
+    assert adopted["uploaded"] and adopted["launch"] == "0" * 32
+    denied_at = adopted_at + timedelta(minutes=1)
+    assert legacy_boot.read_delivery(launch, denied_at)["uploaded"] is True
+
+    pin = host.state / f"{DAY}.share.json"
+    identity = json.loads(pin.read_bytes())
+    host.write_private(pin, identity | {"inode": identity["inode"] + 1})
+    with pytest.raises(ValueError, match="approved share identity changed") as denied:
+        legacy_boot.sync(launch, denied_at)
+    assert type(denied.value).__name__ == "SyncDenied"
+
+    assert legacy_boot.read_delivery(launch, denied_at)["uploaded"] is False
+    assert json.loads(legacy_boot.upload.read_bytes())["uploaded"] is False
+    status = json.loads((host.state / f"{DAY}.host-status.json").read_bytes())
+    assert status["status"] == "denied"
+    assert not legacy_boot.wakes
 
 
 def validate_rollback_delivery_history(history, day, launch, identity):

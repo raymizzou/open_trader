@@ -23,6 +23,7 @@ from daily_support import SyncDenied, retry_sync, sync_allowed
 from daily_sync import (
     LEGACY_RECOVERY_LAUNCH_ID,
     PIN,
+    LegacyAdoptionError,
     VersionedCopy,
     current_delivery,
     delivery_history,
@@ -706,9 +707,10 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     upload_path, folder, existing, day, entry_launch, staging,
                 )
             )
-            if not preserve_invalidation and not preserve_historical_upload(
-                upload_path, day,
-            ):
+            preserve_legacy = isinstance(error, LegacyAdoptionError) and (
+                preserve_historical_upload(upload_path, day)
+            )
+            if not preserve_invalidation and not preserve_legacy:
                 atomic_json(
                     upload_path,
                     dict(day=day, launch=launch, uploaded=False, timestamp=stamp),

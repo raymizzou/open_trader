@@ -1192,8 +1192,8 @@ def force_hourly_slot(intent_path, intent):
 
 def force_hourly_outcome(marker, intent):
     outcome = marker.get("outcome")
-    if outcome == "not_sent" and "correction_token" in marker:
-        token = marker["correction_token"]
+    if outcome == "not_sent":
+        token = marker.get("correction_token")
         if (
             not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token)
             or intent.get("confirmed_not_sent") != token
@@ -1255,48 +1255,48 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
             return False
         return True
 
-    def write_slot_outcome(outcome):
-        try:
-            reserve_slot(marker, reservation | {"outcome": outcome})
-        except OSError:
-            if outcome == "not_sent" and marked_for_submission:
-                # A failed directory sync can follow a successful replace.
-                restore_unknown_slot()
-            raise
-
     def record_hourly(disposition):
         nonlocal marked_for_submission
         if force:
-            outcome = {True: "sent", False: "not_sent"}.get(disposition, disposition)
+            if disposition is False:
+                return record_force_not_sent()
+            outcome = "sent" if disposition is True else disposition
             if outcome == "unknown":
                 marked_for_submission = True
-            write_slot_outcome(outcome)
+            reserve_slot(marker, reservation | {"outcome": outcome})
             marked_for_submission = outcome == "unknown"
         intent["hourly_sent"] = disposition
         intent.pop("confirmed_not_sent", None)
         reserve_slot(intent_path, intent)
         return disposition
 
-    def confirm_pre_send_correction():
+    def record_force_not_sent():
+        nonlocal marked_for_submission
         token = uuid.uuid4().hex
+        confirmed = {"hourly_sent": False, "confirmed_not_sent": token}
         try:
             reserve_slot(marker, reservation | {
                 "outcome": "not_sent", "correction_token": token,
             })
         except OSError:
-            restore_unknown_slot()
-            return
+            if marked_for_submission:
+                restore_unknown_slot()
+            raise
         try:
-            reserve_slot(intent_path, intent | {
-                "hourly_sent": False, "confirmed_not_sent": token,
-            })
+            reserve_slot(intent_path, intent | confirmed)
         except OSError:
-            if not restore_unknown_slot():
+            if marked_for_submission and not restore_unknown_slot():
                 # The failed acknowledgment may already be visible after rename.
+                clean_intent = intent | {"hourly_sent": "unknown"}
+                clean_intent.pop("confirmed_not_sent", None)
                 try:
-                    reserve_slot(intent_path, intent | {"hourly_sent": "unknown"})
+                    reserve_slot(intent_path, clean_intent)
                 except OSError:
                     pass
+            raise
+        intent.update(confirmed)
+        marked_for_submission = False
+        return False
 
     @contextmanager
     def recover_pre_send_write():
@@ -1304,7 +1304,10 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
             yield
         except OSError:
             if marked_for_submission:
-                confirm_pre_send_correction()
+                try:
+                    record_force_not_sent()
+                except OSError:
+                    pass
             raise
 
     def skip_if_expired():
