@@ -2058,7 +2058,7 @@ def verified_members(
                 and data_date > min(max_date, page_date or max_date)
             )
             or (data_date is None and (
-                page != CLASS_COMPONENTS or row["removed"] or withdrawn
+                page != CLASS_COMPONENTS or row["removed"]
             ))
             or (page == SERIES_COMPONENTS and row["instrument_type"] != "option")
         ):
@@ -2115,6 +2115,13 @@ def verified_members(
             if not board_text(expiry) or expiry not in expiry_counts:
                 continue
             fact["expiry_group"] = expiry
+        if data_date is None and withdrawn:
+            if page_date is not None and row_date <= page_date:
+                buckets["missing_date_proof_members"][identity] = fact | {
+                    "data_date": None, "status": "missing_date_proof",
+                    "applicable": False,
+                }
+            continue
         if data_date is None and (series_manifest or page_date is None):
             continue
         bucket, date_fields = resolve_member_date_status(
@@ -2136,6 +2143,10 @@ def verified_members(
         expected_count = sum(section_counts.values())
     complete = (
         not raw_conflicting and not alias_conflicting and scanned_count == len(members)
+        and not any(
+            fact.get("withdrawn") is True and fact.get("data_date") is None
+            for fact in buckets["missing_date_proof_members"].values()
+        )
         and member_strengths_complete(buckets)
         and count_reconciled(
             proof, expected_count, scanned_count, allow_zero_visible=True,
@@ -2392,7 +2403,9 @@ def member_changes(
         row = {"instrument_id": identity[-1], "kind": "current"}
         if actual["removed"]:
             row["kind"] = "removed"
-        elif old and not old["removed"]:
+        elif actual.get("withdrawn") is True:
+            row["kind"] = "withdrawn"
+        elif old and not old["removed"] and old.get("withdrawn") is not True:
             fields = [field for field in FIELDS if (
                 strength_score(actual[field]) != strength_score(old[field])
                 if field == "strength"
@@ -2401,7 +2414,7 @@ def member_changes(
             if fields:
                 row.update(kind="changed", fields=fields)
         elif (
-            old or (old_stale and old_stale["removed"])
+            old or (old_stale and (old_stale["removed"] or old_stale.get("withdrawn")))
             or (old_stale is None and complete and previous_complete)
         ):
             row["kind"] = "added"
@@ -2412,6 +2425,7 @@ def member_changes(
             {"instrument_id": identity[-1], "kind": "removed"}
             for identity, fact in previous.items()
             if identity not in current and identity not in stale and not fact["removed"]
+            and fact.get("withdrawn") is not True
         )
     return changes
 
@@ -4009,22 +4023,26 @@ def manifest_member_withdrawn(
     return False
 
 
-def subpool_strength_reading_pending(leaf, readings):
-    active_members = {
-        candidate_member_identity(row) for row in leaf["members"]
-        if row.get("removed") is not True and row.get("withdrawn") is not True
+def subpool_strength_reading_pending(leaf, readings, spec):
+    hits = {
+        candidate_member_identity(row): strength_score(row.get("strength"))
+        for row in leaf["members"] if row.get("hit") is True
     }
     for later in observations_after(leaf, readings):
         if later["complete"]:
             continue
         if any(
-            candidate_member_identity(row) in active_members
-            and row.get("removed") is not True and row.get("withdrawn") is not True
-            and strength_score(row.get("strength")) is None
+            row.get("removed") is not True and row.get("withdrawn") is not True
+            and (
+                (score := strength_score(row.get("strength"))) is None
+                or (
+                    (key := candidate_member_identity(row)) in hits
+                    and score != hits[key] and subpool_opening_member(row, spec)
+                )
+            )
             for row in later["members"]
         ) or any(
-            candidate_member_identity(row) in active_members
-            and row.get("status") == CONFLICTING_IDENTITY
+            row.get("status") == CONFLICTING_IDENTITY
             for row in later.get("stale_members", ())
         ):
             return True
@@ -4107,7 +4125,7 @@ def project_subpool_coverage(
                 "manifest_observed_at", "manifest_page_timestamp", "member_targets",
             )) and subpool_directory_scope(record) == subpool_directory_scope(leaf)
         ]
-        if not subpool_strength_reading_pending(leaf, readings):
+        if not subpool_strength_reading_pending(leaf, readings, spec):
             completed.append(name)
         current = unsuperseded_candidate_members(leaf, readings)
         hits = [

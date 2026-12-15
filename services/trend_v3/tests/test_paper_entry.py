@@ -5211,10 +5211,12 @@ DEC8_STOCKS = (
 )
 
 
-def dec8_bridge(root, groups, *, original_scores=None, cutoff=None, report_day=DEC8):
+def dec8_bridge(
+    root, groups, *, original_scores=None, cutoff=None, report_day=DEC8, data_day=None,
+):
     """Freeze synthetic native observations and their prior-day close."""
     report_date = datetime.fromisoformat(report_day).date()
-    data_day = (report_date - timedelta(days=1)).isoformat()
+    data_day = data_day or (report_date - timedelta(days=1)).isoformat()
     cutoff = cutoff or f"{report_day}T08:30:00+08:00"
     info = {
         "report_date": report_day, "revision": "v02", "cutoff": cutoff,
@@ -9259,6 +9261,7 @@ def test_futures_preopen_bridge_checks_the_verified_contract_session(
     source = private_input(revision, "future-source.json", {
         "tmId": "synthetic-future", "tickerSymbol": underlying,
         "asset": market, "asOfDate": DATA_DAY, "brokerContract": mapping,
+        "tickerLabels": ["温转热"], "strength": 85,
     })
     source_path = f"{DAY}/v02/{source.name}"
     row = {
@@ -9269,9 +9272,12 @@ def test_futures_preopen_bridge_checks_the_verified_contract_session(
         "sources": [{
             "path": source_path, "sha256": sha256(source.read_bytes()).hexdigest(),
         }],
-        "facts": {"brokerContract": {
-            "value": mapping, "source": f"{source_path}#$#brokerContract",
-        }},
+        "facts": {
+            "brokerContract": {
+                "value": mapping, "source": f"{source_path}#$#brokerContract",
+            },
+            "labels": {"value": ["温转热"], "source": f"{source_path}#$#tickerLabels"},
+        },
     }
 
     class ContractBroker:
@@ -9290,7 +9296,8 @@ def test_futures_preopen_bridge_checks_the_verified_contract_session(
     broker = ContractBroker()
     report = {"date": DAY, "cutoff": f"{DAY}T{before}"}
     routes = preflight_observations(
-        [row], report, {"revision": "v02"}, tmp_path, broker,
+        [row], report, {"revision": "v02", "cutoff": report["cutoff"]},
+        tmp_path, broker,
         datetime.fromisoformat(report["cutoff"]), allow_late=True,
     )
     active = routes[row["projection_path"]]
@@ -9300,7 +9307,8 @@ def test_futures_preopen_bridge_checks_the_verified_contract_session(
 
     report["cutoff"] = f"{DAY}T{opens}"
     routes = preflight_observations(
-        [row], report, {"revision": "v02"}, tmp_path, broker,
+        [row], report, {"revision": "v02", "cutoff": report["cutoff"]},
+        tmp_path, broker,
         datetime.fromisoformat(report["cutoff"]), allow_late=True,
     )
     active = routes[row["projection_path"]]
@@ -9362,7 +9370,7 @@ def separate_bridge_route_evidence(root, product, at, *, details=None, update_at
     }
     signal = identity | {
         "observed_at": cutoff, "trendTemperatureCurr": "热",
-        "tickerLabels": ["温转热"],
+        "tickerLabels": ["温转热"], "strength": 85,
     }
     if update_at:
         signal["updated_at"] = update_at
@@ -9432,7 +9440,8 @@ def test_paper_bridge_checks_cutoff_on_separate_route_rows(
     report, row = separate_bridge_route_evidence(tmp_path, product, at, details=details)
     broker = BridgeRouteBroker(row["market"])
     routes = preflight_observations(
-        [row], report, {"revision": "v02"}, tmp_path, broker, at, allow_late=True,
+        [row], report, {"revision": "v02", "cutoff": report["cutoff"]},
+        tmp_path, broker, at, allow_late=True,
     )
     route = routes[row["projection_path"]]
     if scenario in {"absent", "at-cutoff"}:
@@ -9462,7 +9471,8 @@ def test_bridge_futures_platform_update_uses_dated_contract_close(
     )
     broker = BridgeRouteBroker("US", future_close=close, prior_kind=prior_kind)
     routes = preflight_observations(
-        [row], report, {"revision": "v02"}, tmp_path, broker, at, allow_late=True,
+        [row], report, {"revision": "v02", "cutoff": report["cutoff"]},
+        tmp_path, broker, at, allow_late=True,
     )
     route = routes[row["projection_path"]]
     assert route.get("reason") == reason
@@ -14217,7 +14227,8 @@ def test_flat_leader_dead_btc_parent_allows_crypto_perpetual_candidates():
     )
     for index, asset in enumerate(group["direct"]):
         code = asset["code"]
-        asset.update(market="CRYPTO", currency="USDT")
+        asset.update(market="CRYPTO", currency="USDT", strength=15)
+        evidence[f"/short/0/direct/{index}/strength"]["value"] = 15
         for field in ("trend", "signal_events", "strength"):
             evidence[f"/short/0/direct/{index}/{field}"]["market"] = "CRYPTO"
         instrument = facts["instruments"][code]
@@ -14334,13 +14345,11 @@ def test_malformed_parent_market_cannot_bypass_post_open_date_gate(
 
 def alias_calendar_preflight(tmp_path, report_day, calendars):
     cutoff = f"{report_day}T09:35:00+08:00"
+    groups = [("中国A股", 83, "green", [
+        ("600566.SH", "济川药业", 85, "热", "stock", ["温转热"], "qualified"),
+    ])]
     projection, selection, info = dec8_bridge(
-        tmp_path,
-        [("中国A股", 83, "green", [
-            ("600566.SH", "济川药业", 85, "热", "stock", ["温转热"], "qualified"),
-        ])],
-        cutoff=cutoff,
-        report_day=report_day,
+        tmp_path, groups, cutoff=cutoff, report_day=report_day,
     )
     collection = projection["collection"]
     [parent] = collection["parent_board"]["groups"]
@@ -14349,6 +14358,14 @@ def alias_calendar_preflight(tmp_path, report_day, calendars):
         projection, selection, info, tmp_path, for_paper=True,
     )
     collection.update(calendars)
+    corrected = paper_evidence.target(collection, "CN", paper_evidence.day(report_day))
+    corrected_root = tmp_path / "corrected"
+    corrected_selection = None
+    if corrected is not None and corrected.isoformat() != row["target_day"]:
+        _, corrected_selection, _ = dec8_bridge(
+            corrected_root, groups, cutoff=cutoff, report_day=report_day,
+            data_day=corrected.isoformat(),
+        )
 
     def preflight(observation):
         sdk = BridgeOpenD()
@@ -14356,8 +14373,20 @@ def alias_calendar_preflight(tmp_path, report_day, calendars):
         settings = paper_settings()
         settings["accounts"]["paper-us"].update(trade_market="CN", currency="CNY")
         broker = FutuPaperBroker(settings, sdk=sdk)
+        evidence_root, bound = tmp_path, selection
+        if (
+            corrected_selection is not None
+            and observation["target_day"] == corrected.isoformat()
+            and observation["market"] == row["market"]
+        ):
+            [replacement] = corrected_selection["daily_bridge"]["observations"]
+            observation = observation | {
+                key: replacement[key]
+                for key in ("facts", "sources", "class_page_evidence")
+            }
+            evidence_root, bound = corrected_root, corrected_selection
         [result] = paper_facts.preflight_observations(
-            [observation], projection, selection, tmp_path, broker,
+            [observation], projection, bound, evidence_root, broker,
             datetime.fromisoformat(f"{report_day}T09:36:00+08:00"),
             allow_late=True,
         ).values()
@@ -14543,6 +14572,7 @@ def test_preopen_hk_future_uses_its_own_verified_calendar(tmp_path):
             "trendTemperatureCurr": "热",
             "tickerLabels": ["温转热"],
             "observed_at": cutoff,
+            "strength": 85,
         },
     )
     source = str(native.relative_to(tmp_path))
@@ -14615,7 +14645,7 @@ def test_preopen_hk_future_uses_its_own_verified_calendar(tmp_path):
     [result] = paper_facts.preflight_observations(
         [row],
         projection,
-        {"revision": "v02"},
+        {"revision": "v02", "cutoff": cutoff},
         tmp_path,
         ContractBroker(),
         datetime.fromisoformat(cutoff),

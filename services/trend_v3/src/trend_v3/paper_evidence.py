@@ -79,8 +79,10 @@ def bridge_projection(report):
 def strength_score(value) -> Decimal | None:
     if isinstance(value, bool) or not isinstance(value, (int, float, Decimal, str)):
         return None
-    if isinstance(value, str) and not STRENGTH_NUMBER.fullmatch(value.strip()):
-        return None
+    if isinstance(value, str):
+        value = value.removesuffix(" / 100") if "/" in value else value.strip()
+        if not STRENGTH_NUMBER.fullmatch(value):
+            return None
     try:
         score = Decimal(str(value))
     except InvalidOperation:

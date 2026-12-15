@@ -313,6 +313,7 @@ class PaperEntry:
         verify_reply=None,
         clock=None,
         check_plan=None,
+        check_opening_lines=None,
         recheck_late=None,
         allow_wave=None,
     ):
@@ -324,6 +325,7 @@ class PaperEntry:
         self.verify_reply = verify_reply
         self.clock = clock
         self.check_plan = check_plan
+        self.check_opening_lines = check_opening_lines
         self.recheck_late = recheck_late
         self.allow_wave = allow_wave
         self.late_authorizations = set()
@@ -1110,9 +1112,17 @@ class PaperEntry:
             items = {line["item"]: line for line in plan["lines"]}
             decision = reply["decision"]
             selected = [item["item"] for item in reply["items"]]
-            if decision in {"approve", "retry"} and self.allow_wave is not None:
+            if decision in {"approve", "retry"}:
                 lines = [items[item] for item in selected if item in items]
-                if not self.allow_wave(plan, lines):
+                openings = [
+                    line for line in lines if line.get("action") not in EXIT_ACTIONS
+                ]
+                if (
+                    openings and self.check_opening_lines is not None
+                    and not self.check_opening_lines(plan, openings)
+                ):
+                    return None
+                if self.allow_wave is not None and not self.allow_wave(plan, lines):
                     return None
             result = {"decision": decision, "items": selected, "recorded": True}
             if decision == "retry":
@@ -1478,6 +1488,14 @@ class PaperEntry:
                             line, "skipped", reason="approval_evidence_unavailable"
                         )
                     event_id = proof[0]
+            if (
+                line.get("action") not in EXIT_ACTIONS
+                and self.check_opening_lines is not None
+                and not self.check_opening_lines(plan, (line,))
+            ):
+                return self.outcome(
+                    line, "skipped", reason="report_revised_or_unverified",
+                )
             try:
                 quantity = broker_quantity(line, quantity)
             except ValueError:
@@ -1822,6 +1840,14 @@ class PaperEntry:
 
                 def mark_submission(at=None):
                     if verify_policy is None:
+                        if (
+                            line.get("action") not in EXIT_ACTIONS
+                            and self.check_opening_lines is not None
+                            and not self.check_opening_lines(current, (line,))
+                        ):
+                            raise OrderPreflightRejected(
+                                reason="report_revised_or_unverified",
+                            )
                         if self.allow_wave is not None:
                             if not self.allow_wave(current, (line,)):
                                 raise OrderPreflightRejected(reason=WAVE_REASON)

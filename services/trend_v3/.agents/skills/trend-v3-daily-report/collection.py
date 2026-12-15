@@ -33,8 +33,6 @@ from trend_v3.paper_evidence import (  # noqa: E402
     parse_row_signals,
     strength_meets_direction,
 )
-from trend_v3.paper_hk_inverse import PARENT as HK_INVERSE_PARENT  # noqa: E402
-from trend_v3.paper_hk_inverse import PRODUCTS as HK_INVERSE_PRODUCTS  # noqa: E402
 from trend_v3.paper_public import PAPER_REASONS  # noqa: E402
 
 
@@ -505,6 +503,10 @@ INVALID_STRENGTH_REASON = "该强度证据已失效或存在冲突，待核。"
 
 def gate_watch_strength(card, direction, *, require_local=False):
     global_score, local_score = strength_fields(card)
+    require_local = (
+        require_local or card.get("_local_strength_present") is True
+        or "local_strength" in strength_inputs(card)
+    )
     score = local_score if local_score is not None or require_local else global_score
     local_invalid = (
         card.get("_local_strength_invalidated") is True
@@ -875,22 +877,70 @@ def resolve_card_target(report_day, basis, targets, target_proofs, market):
     return target, target, False
 
 
-def verified_hk_inverse_card(group, asset, direction):
-    code = asset.get("code")
-    product = HK_INVERSE_PRODUCTS.get(code) if isinstance(code, str) else None
+def verified_inverse_etf_card(group, asset, direction):
     kind = asset.get("instrument_type")
-    factor = asset.get("inverse_factor")
-    return (
-        direction == "short" and group.get("name") == HK_INVERSE_PARENT
-        and asset.get("market") == "HK" and isinstance(kind, str)
-        and kind.lower() == "etf" and product is not None
-        and asset.get("instrument_id") in (None, code)
-        and type(factor) is int and factor == product.factor
+    coverage = group.get("subpool_coverage")
+    if not (
+        direction == "short" and isinstance(kind, str) and kind.lower() == "etf"
         and (
             asset.get("inverse_proxy") is True
             or asset.get("proxy_mode") == "inverse_long"
         )
-    )
+        and isinstance(coverage, dict)
+    ):
+        return False
+    hits = coverage.get("inverse_proxy_hits")
+    required = coverage.get("required_subpools")
+    fields = ("code", "market", "instrument_id")
+    if not (
+        isinstance(hits, list) and isinstance(required, list) and required
+        and all(isinstance(name, str) and name.strip() for name in required)
+        and all(asset.get(field) for field in fields)
+    ):
+        return False
+    for hit in hits:
+        if not (
+            isinstance(hit, dict) and hit.get("proxy_mode") == "inverse_long"
+            and isinstance(hit.get("instrument_type"), str)
+            and hit["instrument_type"].lower() == "etf"
+            and not any(hit.get(key) is True for key in ("removed", "withdrawn"))
+            and hit.get("hit") is not False
+            and hit.get("applicable") is not False
+            and all(hit.get(key) == asset[key] for key in fields)
+        ):
+            continue
+        subpool = hit.get("subpool", asset.get("subpool"))
+        if "subpool" in hit or "subpool" in asset:
+            if not (
+                isinstance(subpool, str) and subpool.strip()
+                and subpool == asset.get("subpool", subpool) and subpool in required
+            ):
+                continue
+        names = required if subpool is None else [subpool]
+        if "inverse_subpools" in group:
+            declared = group["inverse_subpools"]
+            if not isinstance(declared, list):
+                continue
+            names = [name for name in names if name in declared]
+        if "members" in group:
+            members = group["members"]
+            if not isinstance(members, list):
+                continue
+            names = [
+                name for name in names
+                if (rows := [row for row in members if (
+                    isinstance(row, dict) and row.get("name") == name
+                )]) and all(
+                    row.get("instrument_type") == "etf_group"
+                    and row.get("inverse_proxy") is True
+                    and row.get("removed") is not True
+                    and row.get("withdrawn") is not True
+                    for row in rows
+                )
+            ]
+        if names:
+            return True
+    return False
 
 
 def dated_projection(report):
@@ -942,6 +992,15 @@ def dated_projection(report):
                     asset.pop("_watch_eligible_before_strength", None)
                     asset.pop("_local_strength_invalidated", None)
                     asset.pop("_card_current", None)
+                    prefix = f"/{direction}/{gi}/{section}/{ai}"
+                    proofs = collection.get("evidence", {})
+                    asset["_local_strength_present"] = (
+                        "local_strength" in strength_inputs(asset)
+                        or (
+                            isinstance(proofs, dict)
+                            and f"{prefix}/local_strength" in proofs
+                        )
+                    )
                     actual = valid_date(asset.get("data_date"))
                     market = asset.get("market")
                     target, display_target, target_contradictory = resolve_card_target(
@@ -978,8 +1037,6 @@ def dated_projection(report):
                         asset["signal_events"] = []
                         asset["watch_eligible"] = False
                         asset["reason"] = "行情日期无效或晚于目标日，行情待核。"
-                    prefix = f"/{direction}/{gi}/{section}/{ai}"
-                    proofs = collection.get("evidence", {})
                     lookup_proof = evidence_for(proofs, prefix + "/lookup")
                     if asset.get("lookup") == "miss" and evidence_bearing:
                         if (
@@ -1122,7 +1179,7 @@ def dated_projection(report):
                         asset.setdefault("reason", PAPER_REASONS[gap])
                     if threshold_mode:
                         effective = effective_direction(
-                            direction, inverse=verified_hk_inverse_card(
+                            direction, inverse=verified_inverse_etf_card(
                                 group, asset, direction,
                             ),
                         )

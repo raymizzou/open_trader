@@ -73,10 +73,10 @@ from .paper_exit import (
 )
 from .paper_facts import (
     late_execution_terms,
-    plan_opening_strengths_verified,
     previous_close_gap,
     produce,
     retained_bridge,
+    retained_opening_strengths_verified,
     verify_member_page_strength,
 )
 from .paper_futu import BrokerUnavailable
@@ -464,6 +464,9 @@ class ApprovalService:
             else lambda candidate: candidate == reply,
             clock=self.live_clock,
             check_plan=lambda plan: self.check_plan(plan, report_date),
+            check_opening_lines=lambda plan, lines: self.check_opening_lines(
+                plan, lines, report_date,
+            ),
             recheck_late=lambda line, now: late_execution_terms(broker, line, now),
             allow_wave=allow_wave if database is None else None,
         )
@@ -511,18 +514,13 @@ class ApprovalService:
     def check_plan(self, plan, report_date):
         try:
             report, selection, info = self.latest_report(report_date, source_only=True)
-            observations = retained_bridge(
-                report, selection, info, self.evidence, for_paper=True,
-            )
+            retained_bridge(report, selection, info, self.evidence, for_paper=True)
             digest = sha256(
                 (info["projection_sha256"] + info["selection_sha256"]).encode()
             )
             if (
                 plan["report_version"] != info["revision"]
                 or plan["report_hash"] != digest.hexdigest()
-                or not plan_opening_strengths_verified(
-                    report, selection, observations, plan, self.evidence, info,
-                )
             ):
                 return False
             exits = [
@@ -538,6 +536,15 @@ class ApprovalService:
             )
             return all(
                 any(matches_frozen_exit(row, line) for row in frozen) for line in exits
+            )
+        except (KeyError, OSError, TypeError, ValueError):
+            return False
+
+    def check_opening_lines(self, plan, lines, report_date):
+        try:
+            artifacts = self.latest_report(report_date, source_only=True)
+            return retained_opening_strengths_verified(
+                plan, lines, artifacts, self.evidence,
             )
         except (KeyError, OSError, TypeError, ValueError):
             return False
@@ -1458,6 +1465,11 @@ class ApprovalService:
             )
             if line is None:
                 raise ApprovalStaleError("项目已从模拟盘计划移除")
+            if (
+                action == "approve" and line.get("action") not in EXIT_ACTIONS
+                and not self.check_opening_lines(plan, (line,), report_date)
+            ):
+                raise ApprovalStaleError("标的强度证据已失效，请刷新日报后再审批")
             projected = self._entry(scope, report_date)
             with readonly_store(self.database) as store:
                 store.row_factory = Row

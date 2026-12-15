@@ -1419,6 +1419,7 @@ def test_duplicate_crypto_observations_reuse_quote_and_confirmed_status_reports_
                     "trendTemperaturePrev": "凉",
                     "trendTemperatureCurr": "寒",
                     "tickerLabels": ["凉转寒"],
+                    "strength": 15,
                 }
             )
             for name, value in (
