@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import daily_release
 from daily_handoff import check_handoff
 from daily_lifecycle import atomic_json
 from daily_paper import acknowledge_manual_display, continuing, refresh_display
@@ -47,7 +48,9 @@ def installed_release_pin(home):
     try:
         source = read_file(path)
     except FileNotFoundError:
-        return None
+        if getattr(daily_release, "__file__", None) is None:
+            return None  # The offline host fixtures inject an in-memory release.
+        raise ValueError("installed daily release pin is unverified") from None
     try:
         pins = [
             node.value for node in ast.parse(source).body
@@ -305,6 +308,8 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
     # Validate date before constructing any path.
     if datetime.fromisoformat(day).date().isoformat() != day:
         raise ValueError("invalid date")
+    if release_superseded(home):
+        raise SyncDenied("host release was superseded")
     root = home / ".local/share/trend-animals"
     state = home / ".config/trend-animals/daily-state"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -710,6 +715,7 @@ def sync_manual_delivery(home, now):
 
 
 def companion(home, day, launch, window=86400, interval=60):
+    installed_release_pin(home)
     state = home / ".config/trend-animals/daily-state"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     root = home / ".local/share/trend-animals"

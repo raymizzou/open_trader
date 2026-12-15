@@ -136,9 +136,9 @@ force cutover. Preview the same command without `--apply`. The output lists
 `overridden_blockers`, and the backup includes the blocker JSON files under
 `backup_dir/daily-state`. Use `--reopen-tab` to run the installed launcher
 with the verified Python interpreter and the active Taipei report day after
-release verification. Ordinary reopening reads the launcher's
-`--result-json` status for tab closure and hourly delivery. Include
-`--sync-host` if the installed launcher needs the force-capable version.
+release verification. Reopening reads the launcher's `--result-json` status
+for tab closure and hourly delivery in both modes. Include `--sync-host` if
+the installed launcher lacks this option.
 If reopening fails, the command exits 1 and reports the verified switch,
 launcher output or error, and backup path. Rollback restores release files
 and skill links after in-flight work settles. The blocker copies remain
@@ -194,14 +194,19 @@ interrupted replacement. It retains an unverified hourly send for inspection
 and uses the scheduler's slot reservation to prevent a second send. Visual
 pauses and inconclusive WeChat probes use the corresponding scheduler
 restrictions. A detached companion checks the installed pin before a sync
-tick and releases its lock when superseded.
+tick and releases its lock when superseded. A held companion lock blocks a
+force switch or tab replacement until its owner has stopped. An eligible
+WeChat outage deferred by force replacement remains available for the
+scheduler's incident recovery. The scheduler waits for matching launch and
+delivery ownership before dispatching to a replacement tab.
 
 When a first upload finds the original tab busy, the handoff retains
 `needs_notice` so a later holdings refresh can send it when the tab is idle.
 A refresh with no notice due, send history, or plan work records `suppressed`.
 That state clears the release blocker and grants no paper handoff authority.
 If owner, send-journal, or plan evidence is indeterminate, the handoff stays
-pending. A confirmed send consumes the pending wake.
+pending. The host preserves an invalid send journal for inspection. A
+confirmed send consumes the pending wake.
 
 The host records its replacement intent before opening the new tab. The new
 session waits for the hourly observation command until ownership and delivery

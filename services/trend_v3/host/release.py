@@ -19,7 +19,7 @@ import sys
 import tempfile
 import tomllib
 from collections import Counter, defaultdict
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -243,7 +243,7 @@ def read_blocker_bytes(path):
         return source.read()
 
 
-def inflight(config, *, captured_files=None):
+def inflight(config, *, captured_files=None, strict_files=False):
     specs = {
         "deliveries": deliveries_pending,
         "host-status": lambda entry: entry["status"] == "pending",
@@ -276,16 +276,17 @@ def inflight(config, *, captured_files=None):
             path.name, cutoff
         ):
             continue
-        if captured_files is not None:
-            try:
-                data = read_blocker_bytes(path)
-            except FileNotFoundError:
-                continue
         try:
-            value = (
-                read_object(path) if captured_files is None
-                else json.loads(data.decode())
-            )
+            data = read_blocker_bytes(path)
+        except FileNotFoundError:
+            continue
+        except (OSError, ReleaseError) as exc:
+            if strict_files or captured_files is not None:
+                raise ReleaseError(f"{path.name}: blocker file is unverified") from exc
+            blockers.append({"file": path.name, "kind": "unknown"})
+            continue
+        try:
+            value = json.loads(data.decode())
             if not isinstance(value, dict):
                 raise ReleaseError("blocker must contain a JSON object")
             if kind in {"host-status", "paper-handoff", "companion"} and not isinstance(
@@ -1057,14 +1058,14 @@ def mutation_lock(config):
 
 def mutate(home, apply, action, *args, force=False):
     config = home / CONFIG
-    blockers = inflight(config)
+    blockers = inflight(config, strict_files=force)
     if blockers and not force:
         return {"error": "in-flight work must settle", "blockers": blockers}
     if not apply:
         overrides = {"overridden_blockers": blockers} if force else {}
         return action(home, *args, **overrides)
     with mutation_lock(config):
-        blockers = inflight(config)
+        blockers = inflight(config, strict_files=force)
         if blockers and not force:
             return {"error": "in-flight work must settle", "blockers": blockers}
         overrides = {"overridden_blockers": blockers} if force else {}
@@ -1080,12 +1081,37 @@ def backup_blockers(backup, files):
         atomic_write(folder / name, data)
 
 
+def lock_cutover_companions(stack, state, blockers):
+    state.mkdir(mode=0o700, exist_ok=True)
+    at = datetime.now(TAIPEI)
+    days = {at.date().isoformat(), (at.date() + timedelta(days=1)).isoformat()}
+    names = [path.name for path in state.iterdir()
+             if path.name.endswith((".host.lock", ".companion.json"))]
+    names.extend(blocker["file"] for blocker in blockers)
+    for name in names:
+        if match := re.match(r"(\d{4}-\d{2}-\d{2})\.", name):
+            days.add(match[1])
+    for day in sorted(days):
+        path = state / f"{day}.host.lock"
+        flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        lock = stack.enter_context(os.fdopen(os.open(path, flags, 0o600), "rb"))
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ReleaseError(f"companion lock is not a regular file: {path.name}")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # A receipt does not prove that its PID owns the kernel lock.
+            raise ReleaseError(
+                f"active companion lock prevents force switch: {day}",
+            ) from None
+
+
 def reopen_tab_plan(config, day, force, interpreter):
-    argv = [*interpreter, str(config / "run-daily.py"), "--replace-tab"]
+    argv = [
+        *interpreter, str(config / "run-daily.py"), "--replace-tab", "--result-json",
+    ]
     if force:
         argv.append("--force")
-    else:
-        argv.append("--result-json")
     return {"day": day, "force": force, "command": [*argv, "--day", day]}
 
 
@@ -1173,11 +1199,15 @@ def switch(home, repo, args, *, overridden_blockers=None):
         return plan
     backup, manifest = backup_release(home, files, prior, sha, skill_plan)
     paths = host_paths(home)
+    companion_locks = ExitStack()
     try:
         if overridden_blockers is not None:
             captured_files = {}
             plan["overridden_blockers"] = inflight(
                 config, captured_files=captured_files,
+            )
+            lock_cutover_companions(
+                companion_locks, config / "daily-state", plan["overridden_blockers"],
             )
             backup_blockers(backup, captured_files)
         if args.reload_launchd:
@@ -1194,6 +1224,7 @@ def switch(home, repo, args, *, overridden_blockers=None):
             bootstrap(home)
         plan["verification"] = verify(home, sha, prior, args.reload_launchd)
         if args.reopen_tab:
+            companion_locks.close()
             plan["switched"] = True
             day = active_report_day(datetime.now(TAIPEI)).isoformat()
             reopen = plan["reopen_tab"] = reopen_tab_plan(
@@ -1211,29 +1242,31 @@ def switch(home, repo, args, *, overridden_blockers=None):
                 raise ReleaseError(f"tab reopening failed: {exc}") from exc
             reopen.update(returncode=result.returncode, stdout=result.stdout,
                           stderr=result.stderr)
-            if not args.force:
-                try:
-                    completion = json.loads(result.stdout)
-                except ValueError:
-                    completion = None
-                reopen["completion"] = completion
-                if (
-                    not isinstance(completion, dict)
-                    or completion.get("complete") is not True
-                    or completion.get("old_tab_closed") is not True
-                    or completion.get("hourly_delivery") not in (
-                        "sent", "skipped_expired",
-                    )
-                ):
-                    reason = (
-                        completion.get("message") if isinstance(completion, dict)
-                        else "launcher completion status unavailable"
-                    )
-                    raise ReleaseError(f"tab reopening incomplete: {reason}")
+            try:
+                completion = json.loads(result.stdout)
+            except ValueError:
+                completion = None
+            reopen["completion"] = completion
+            details = completion if isinstance(completion, dict) else {}
+            reopen["hourly_delivery"] = details.get("hourly_delivery", "unverified")
+            allowed = ("sent", "skipped_expired")
+            if args.force:
+                allowed += ("skipped_paused", "deferred_incident_recovery")
+            if (
+                details.get("complete") is not True
+                or details.get("old_tab_closed") is not True
+                or reopen["hourly_delivery"] not in allowed
+            ):
+                reason = details.get(
+                    "message", "launcher completion status unavailable",
+                )
+                raise ReleaseError(f"tab reopening incomplete: {reason}")
             if result.returncode:
                 raise ReleaseError(f"tab reopening failed (exit {result.returncode})")
     except (OSError, ValueError) as exc:
         plan["error"] = str(exc)
+    finally:
+        companion_locks.close()
     return plan | {"backup_dir": str(backup)}
 
 

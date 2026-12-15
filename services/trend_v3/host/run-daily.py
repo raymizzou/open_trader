@@ -39,6 +39,9 @@ CONFIRMED_NOT_SENT = frozenset({
     "notice was not sent", "existing tab; launch skipped",
     "dispatch already in progress; launch skipped",
 })
+DEFERRED_INCIDENT = "deferred_incident_recovery"
+INCIDENT_CLAIMED = "incident_recovery_claimed"
+COMPLETED_HOURLY = (True, "skipped_expired", "skipped_paused", DEFERRED_INCIDENT)
 RESUME_ERROR = (
     "interrupted replacement cannot be safely resumed; inspect tabs and state"
 )
@@ -1149,8 +1152,41 @@ def verify_original_before_commit(app, home, root, old, new, old_id, session):
     return info if tab is not None else None
 
 
+def force_hourly_slot(intent_path, intent):
+    new = intent["new"]
+    marker = intent_path.parent / f"{new['day']}.scheduled-slot.json"
+    reservation = {"day": new["day"], "launch": new["launch"], "slot": intent["slot"]}
+    return marker, reservation
+
+
+def reconcile_force_hourly(intent_path, intent):
+    from trend_v3.paper_authority import read_json
+
+    if intent["hourly_sent"] not in (False, "unknown"):
+        return
+    marker, reservation = force_hourly_slot(intent_path, intent)
+    try:
+        saved = read_json(marker)
+    except FileNotFoundError:
+        return
+    outcome = saved.get("outcome")
+    outcomes = {
+        "sent": True, "not_sent": False, "unknown": "unknown",
+        "skipped_paused": "skipped_paused", DEFERRED_INCIDENT: DEFERRED_INCIDENT,
+        INCIDENT_CLAIMED: DEFERRED_INCIDENT,
+    }
+    if not isinstance(outcome, str) or outcome not in outcomes:
+        return
+    disposition = outcomes[outcome]
+    if intent["hourly_sent"] != disposition and all(
+        saved.get(key) == value for key, value in reservation.items()
+    ):
+        intent["hourly_sent"] = disposition
+        reserve_slot(intent_path, intent)
+
+
 def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
-    from trend_v3.paper_authority import native_tab_matches, native_terminal, read_json
+    from trend_v3.paper_authority import native_tab_matches, native_terminal
     from trend_v3.paper_evidence import instant
 
     slot = instant(intent["slot"])
@@ -1174,21 +1210,9 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
         return "skipped_expired"
 
     new = intent["new"]
-    reservation = {"day": new["day"], "launch": new["launch"], "slot": intent["slot"]}
-    marker = intent_path.parent / f"{new['day']}.scheduled-slot.json"
     force = intent.get("mode") == "force"
     if force:
-        try:
-            saved = read_json(marker)
-        except FileNotFoundError:
-            saved = {}
-        if all(saved.get(key) == value for key, value in reservation.items()):
-            if saved.get("outcome") in ("unknown", "sent"):
-                intent["hourly_sent"] = (
-                    True if saved["outcome"] == "sent" else "unknown"
-                )
-                reserve_slot(intent_path, intent)
-                return intent["hourly_sent"] is True
+        marker, reservation = force_hourly_slot(intent_path, intent)
     terminal = new["terminal"]
     deadline = wait_started + 10
     while True:
@@ -1211,10 +1235,12 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
     builder = (
         forced_observation_prompt(home, new["day"], slot) if force else hourly_prompt
     )
-    if builder is None:
-        intent["hourly_sent"] = "skipped_paused"
+    if force and (builder is None or builder == DEFERRED_INCIDENT):
+        disposition = "skipped_paused" if builder is None else DEFERRED_INCIDENT
+        reserve_slot(marker, reservation | {"outcome": disposition})
+        intent["hourly_sent"] = disposition
         reserve_slot(intent_path, intent)
-        return "skipped_paused"
+        return disposition
     notice = builder(home, new["day"], new["launch"], slot)
     guards = ("--if", "idle") if status == "idle" else ()
     if skip_if_expired():
@@ -1225,6 +1251,24 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
     reserve_slot(intent_path, intent)
     if skip_if_expired():
         return "skipped_expired"
+    if force:
+        try:
+            verified = verify_force_session(
+                home, home / ".local/share/trend-animals", new,
+            )
+            status = (verified.get("status") or {}).get("state")
+            if status not in ("idle", "done"):
+                raise DispatchError(
+                    "replacement session is busy before hourly delivery",
+                )
+            guards = ("--if", "idle") if status == "idle" else ()
+        except DispatchError:
+            reserve_slot(marker, reservation | {"outcome": "not_sent"})
+            intent["hourly_sent"] = False
+            reserve_slot(intent_path, intent)
+            raise
+        if skip_if_expired():
+            return "skipped_expired"
     try:
         reply = herdr(
             home / ".local/bin/hc", "replacement hourly notice", "send", "--json",
@@ -1359,9 +1403,7 @@ def replacement_result(message, hourly_sent, old_tab_closed):
     else:
         delivery = hourly_sent
     return {
-        "complete": old_tab_closed and delivery in (
-            "sent", "skipped_expired", "skipped_paused",
-        ),
+        "complete": old_tab_closed and hourly_sent in COMPLETED_HOURLY,
         "hourly_delivery": delivery, "old_tab_closed": old_tab_closed,
         "message": message,
     }
@@ -2057,6 +2099,25 @@ def force_replacement_history(home, state, day, old):
     return history
 
 
+def force_delivery_transfer(day, current, new_launch, history):
+    from daily_sync import validate_delivery_history
+
+    if history is None or history["launch"] == new_launch:
+        return None
+    prior = history["launch"]
+    ancestors = [item["launch"] for item in current.get("prior_launches", ())]
+    prior_launches = list(dict.fromkeys([
+        *history.get("prior_launches", ()), *ancestors, prior,
+    ]))
+    proposed = history | {
+        "launch": new_launch,
+        "prior_launches": [launch for launch in prior_launches if launch != new_launch],
+        "entries": [{"launch": prior} | entry for entry in history["entries"]],
+    }
+    validate_delivery_history(proposed, day, new_launch, history["identity"])
+    return proposed
+
+
 def read_force_intent(home, root, day, path, current, space):
     from daily_sync import native_launch_id
 
@@ -2092,7 +2153,7 @@ def read_force_intent(home, root, day, path, current, space):
             or not isinstance(intent["tabs"], dict)
             or not (type(intent["hourly_sent"]) is bool
                     or intent["hourly_sent"] in (
-                        "unknown", "skipped_expired", "skipped_paused",
+                        "unknown", *COMPLETED_HOURLY[1:],
                     ))
             or ((phase in ("force-prepared", "force-opening")) != (new is None))
             or (phase != "force-committed" and intent["hourly_sent"] is not False)
@@ -2170,6 +2231,10 @@ def force_replace_tab(home, root, day, at, app, state, *, clock=None):
 
     with ExitStack() as stack:
         lock_replacement_file(stack, state_lock, create=True)
+        lock_replacement_file(
+            stack, state / f"{day}.host.lock", create=True,
+            busy="active companion lock prevents force replacement",
+        )
         take_replacement_paper_locks(stack, root, day)
         current = read_current()
         if current is not None and current["space"] != space:
@@ -2179,9 +2244,16 @@ def force_replace_tab(home, root, day, at, app, state, *, clock=None):
         history = force_replacement_history(home, state, day, current)
         if fresh:
             _, tabs = force_day_tabs(app, home, name)
+            old_tab_id = (current or {}).get("tab")
+            if any(
+                tab_id != old_tab_id and not tab["terminals"]
+                for tab_id, tab in tabs.items()
+            ):
+                raise DispatchError("empty same-day tab ownership is unverified")
             intent = prepare_force_intent(
                 home, root, day, at, space, tabs, current, history,
             )
+        force_delivery_transfer(day, current, intent["new_launch"], history)
         if intent["phase"] == "force-prepared":
             _, tabs = force_day_tabs(app, home, name)
             verify_force_outgoing(tabs, intent)
@@ -2203,8 +2275,11 @@ def force_replace_tab(home, root, day, at, app, state, *, clock=None):
         history = force_replacement_history(home, state, day, current)
         if intent["had_history"] and history is None:
             raise DispatchError("host delivery history disappeared during replacement")
+        transferred = force_delivery_transfer(
+            day, current, intent["new_launch"], history,
+        )
         return run_force_intent(
-            home, root, day, at, app, intent_path, intent, current, history,
+            home, root, day, at, app, intent_path, intent, current, transferred,
             clock=clock,
         )
 
@@ -2270,8 +2345,20 @@ def verify_force_new_tab(home, root, app, name, intent_path, intent):
     reserve_slot(intent_path, intent)
 
 
+def verify_force_session(home, root, launch):
+    from daily_handoff import original_owner
+
+    try:
+        session, info = original_owner(home, root, launch)
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+        raise DispatchError("replacement Codex session is unverified") from None
+    if session != launch["session"]:
+        raise DispatchError("replacement Codex session is unverified")
+    return info
+
+
 def run_force_intent(
-    home, root, day, at, app, intent_path, intent, current, history, *, clock=None,
+    home, root, day, at, app, intent_path, intent, current, transferred, *, clock=None,
 ):
     state = intent_path.parent
     name = f"trend507-{day}"
@@ -2290,6 +2377,7 @@ def run_force_intent(
         if any(not outgoing_finished(home, terminal)
                for terminal, _ in force_tab_terminals(tabs[tab_id])):
             raise DispatchError("outgoing tab changed before closure")
+        verify_force_session(home, root, new)
         herdr(app, "Herdr force old tab close", "do", "tab.close",
               json.dumps({"id": tab_id}))
     _, tabs = force_day_tabs(app, home, name)
@@ -2297,6 +2385,7 @@ def run_force_intent(
         raise DispatchError("old same-day tab closure is unverified")
     verify_replacement_tab(app, home, new, None, "new scheduled tab is unverified")
     if current != new:
+        verify_force_session(home, root, new)
         # Reserve before making the new launch visible to the scheduler, even
         # if the host stops between the receipt write and the hourly send.
         reserve_slot(state / f"{day}.scheduled-slot.json", {
@@ -2304,20 +2393,19 @@ def run_force_intent(
             "outcome": "planned",
         })
         reserve_slot(state / f"{day}.launch.json", new)
-    if history is not None and history["launch"] != new["launch"]:
-        prior = history["launch"]
-        for entry in history["entries"]:
-            entry.setdefault("launch", prior)
-        history.setdefault("prior_launches", []).append(prior)
-        history["launch"] = new["launch"]
-        reserve_slot(state / f"{day}.deliveries.json", history)
+    if transferred is not None:
+        reserve_slot(state / f"{day}.deliveries.json", transferred)
     if intent["phase"] != "force-committed":
         intent["phase"] = "force-committed"
         reserve_slot(intent_path, intent)
+    reconcile_force_hourly(intent_path, intent)
     if intent["hourly_sent"] is False:
         deliver_replacement_hourly(home, intent_path, intent, at, clock=clock)
-    if intent["hourly_sent"] not in (True, "skipped_expired", "skipped_paused"):
-        raise DispatchError("replacement is active; current hourly delivery unverified")
+    if intent["hourly_sent"] not in COMPLETED_HOURLY:
+        return replacement_result(
+            "replacement is active; current hourly delivery unverified",
+            intent["hourly_sent"], True,
+        )
     intent_path.unlink()
     sync_directory(state)
     return replacement_result(
@@ -2352,7 +2440,11 @@ def replace_tab(home, root, day, now, *, clock=None, force=False, result_json=Fa
                     outcome = replacement_launch(
                         home, root, day, at, app, *candidate, clock=clock,
                     )
-        return outcome if result_json else outcome["message"]
+        if result_json:
+            return outcome
+        if force and not outcome["complete"]:
+            raise DispatchError(outcome["message"])
+        return outcome["message"]
     except (
         OSError, ValueError, KeyError, TypeError, sqlite3.Error,
         subprocess.SubprocessError,
@@ -2464,6 +2556,12 @@ def forced_observation_prompt(home, day, at):
         return None
     if at.hour == 16 and not recovery_tab_available(home, root, at.date().isoformat()):
         return observation_only
+    if (
+        probe.status in daily_wechat_probe.UNAVAILABLE
+        and not probe_inconclusive(probe, probe_state)
+        and daily_wechat_probe.can_dispatch_incident_recovery(probe_state)
+    ):
+        return DEFERRED_INCIDENT
     return probe_observation_prompt(probe, probe_state, at)
 
 
@@ -2665,6 +2763,32 @@ def dispatch_starting_reverify(home, root, day, at, visual, probe, path, state):
         raise
 
 
+def scheduled_transfer_ready(home, root, state, day):
+    from trend_v3.paper_authority import read_json, scheduled_launch
+
+    records = {}
+    try:
+        for name in ("replace-intent", "deliveries"):
+            try:
+                records[name] = read_json(state / f"{day}.{name}.json")
+            except FileNotFoundError:
+                continue
+        if not records:
+            return True
+        launch = scheduled_launch(home, root, day)["launch"]
+        history = records.get("deliveries")
+        if history is not None and history["launch"] != launch:
+            return False
+        intent = records.get("replace-intent")
+        return intent is None or (
+            intent["phase"] in ("force-committed", "verified")
+            and intent["new"]["launch"] == launch
+            and (history is not None or not intent.get("had_history"))
+        )
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+
+
 def scheduled(home, now):
     at = now.astimezone(TAIPEI)
     if at.minute:
@@ -2682,10 +2806,10 @@ def scheduled(home, now):
             return "slot already in progress"
         slot = at.isoformat(timespec="minutes")
         marker = state / "scheduled-slot.json"
-        if marker.exists() and read_json(marker)["slot"] >= slot:
-            return "slot already handled"
+        force_marker = state / f"{day}.scheduled-slot.json"
+        deferred_incident = False
         try:
-            forced = read_json(state / f"{day}.scheduled-slot.json")
+            forced = read_json(force_marker)
             owner = scheduled_launch(home, root, day)
         except FileNotFoundError:
             pass
@@ -2694,7 +2818,17 @@ def scheduled(home, now):
                 (forced.get("day"), forced.get("launch"), forced.get("slot"))
                 == (day, owner["launch"], slot)
             ):
+                deferred_incident = forced.get("outcome") == DEFERRED_INCIDENT
+                if not deferred_incident:
+                    return "slot already handled"
+        if marker.exists():
+            handled = read_json(marker)["slot"]
+            if handled > slot or (handled == slot and not deferred_incident):
                 return "slot already handled"
+        if not scheduled_transfer_ready(home, root, state, day):
+            return "replacement ownership transfer pending"
+        if deferred_incident:
+            reserve_slot(force_marker, forced | {"outcome": INCIDENT_CLAIMED})
         reserve_slot(marker, {"slot": slot})
         try:
             visual = read_json(hourly_state(root))
@@ -2893,7 +3027,7 @@ def main():
         )
         return 1
     print(json.dumps(result) if args.result_json else f"{prefix} {result}")
-    return 0
+    return int(args.result_json and args.force and not result["complete"])
 
 
 if __name__ == "__main__":

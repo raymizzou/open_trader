@@ -206,6 +206,11 @@ def delivery_history(home, day, launch, identity):
             entries=[],
         )
     history = read_json(path)
+    validate_delivery_history(history, day, launch, identity)
+    return history
+
+
+def validate_delivery_history(history, day, launch, identity):
     if (
         history.get("schema") != 1
         or history.get("day") != day
@@ -249,7 +254,6 @@ def delivery_history(home, day, launch, identity):
             or not _valid_manual_events(entry.get("manual_events", []))
         ):
             raise ValueError("invalid host delivery state")
-    return history
 
 
 def save_history(home, history):

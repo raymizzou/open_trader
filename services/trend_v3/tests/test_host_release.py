@@ -1698,7 +1698,10 @@ def test_force_switch_reopens_after_verified_release(
         "from daily_release import PIN\n"
         f"assert PIN == {target!r}\n"
         f"assert Path({str(marker)!r}).read_text() == PIN\n"
-        "print(json.dumps(sys.argv[1:]))\n"
+        f"complete = {exit_code == 0!r}\n"
+        "print(json.dumps(dict(argv=sys.argv[1:], complete=complete, "
+        "old_tab_closed=complete, hourly_delivery='sent' if complete else 'unknown', "
+        "message='launcher result')))\n"
         f"sys.exit({exit_code})\n"
     )
     at = datetime(2026, 12, 15, hour, 0, tzinfo=TAIPEI)
@@ -1720,7 +1723,7 @@ def test_force_switch_reopens_after_verified_release(
     monkeypatch.setattr(release_cli, "verify", verify_switch)
     argv = ["--home", str(mini.home), "--repo", str(mini.repo),
             "switch", target, "--force", "--reopen-tab"]
-    expected_args = ["--replace-tab", "--force", "--day", expected_day]
+    expected_args = ["--replace-tab", "--result-json", "--force", "--day", expected_day]
 
     assert release_cli.main(argv) == 0
     plan = json.loads(capsys.readouterr().out)
@@ -1735,7 +1738,9 @@ def test_force_switch_reopens_after_verified_release(
     assert applied["verification"]["pin"] == target
     assert Path(applied["backup_dir"]).exists()
     assert applied["reopen_tab"]["returncode"] == exit_code
-    assert json.loads(applied["reopen_tab"]["stdout"]) == expected_args
+    assert applied["reopen_tab"]["completion"]["argv"] == expected_args
+    expected_delivery = "unknown" if exit_code else "sent"
+    assert applied["reopen_tab"]["hourly_delivery"] == expected_delivery
     if exit_code:
         assert "reopening" in applied["error"]
 
@@ -1745,7 +1750,9 @@ def test_reopen_recomputes_taipei_report_day_after_verify(
 ):
     target = next_release(mini)
     (mini.config / "run-daily.py").write_text(
-        "import json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+        "import json, sys\nprint(json.dumps(dict(argv=sys.argv[1:], complete=True, "
+        "old_tab_closed=True, hourly_delivery='sent', "
+        "message='replacement active')))\n",
     )
     at = datetime(2026, 12, 15, 15, 59, 50, tzinfo=TAIPEI)
     verify = release_cli.verify
@@ -1770,8 +1777,9 @@ def test_reopen_recomputes_taipei_report_day_after_verify(
     report = json.loads(capsys.readouterr().out)
     actual = report["reopen_tab"]
     assert actual["day"] == "2026-12-16"
-    assert json.loads(actual["stdout"]) == ["--replace-tab", "--force", "--day",
-                                            "2026-12-16"]
+    assert actual["completion"]["argv"] == [
+        "--replace-tab", "--result-json", "--force", "--day", "2026-12-16",
+    ]
 
 
 def test_force_switch_captures_blockers_and_bytes_at_mutation_boundary(
@@ -1814,3 +1822,35 @@ def test_force_switch_captures_blockers_and_bytes_at_mutation_boundary(
     assert {item.name: item.read_bytes() for item in copied.iterdir()} == {
         replaced.name: boundary_bytes, new_handoff.name: handoff_bytes,
     }
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_force_switch_rejects_fifo_without_blocking_or_mutation(mini, apply):
+    target = next_release(mini)
+    before = mini.pin.read_bytes(), mini.sop.read_bytes()
+    fifo = mini.state / f"{mini.today}.paper-handoff.json"
+    os.mkfifo(fifo, 0o600)
+
+    def invoke(*args):
+        return subprocess.run(
+            [sys.executable, str(HOST / "release.py"), "--home", str(mini.home),
+             "--repo", str(mini.repo), *args],
+            env=os.environ | {"HOME": str(mini.home), "PATH": mini.path},
+            text=True, capture_output=True, check=False, timeout=4,
+        )
+
+    argv = ["switch", target, "--force"]
+    if apply:
+        argv.append("--apply")
+    result = invoke(*argv)
+    assert result.returncode == 1, result.stdout
+    assert fifo.name in json.loads(result.stdout)["error"]
+    assert not (mini.releases / target).exists()
+    assert not (mini.config / "release-backups").exists()
+    assert (mini.pin.read_bytes(), mini.sop.read_bytes()) == before
+
+    status = invoke("status")
+    assert status.returncode == 0, status.stdout
+    assert {"file": fifo.name, "kind": "unknown"} in json.loads(
+        status.stdout,
+    )["blockers"]

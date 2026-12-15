@@ -408,13 +408,17 @@ def check_handoff(
     if upload["source_sha256"] != binding["source_sha256"]:
         return
     read_time = clock or (lambda: upload["timestamp"])
+    deferred_pending = False
+    evidence_errors = (
+        AttributeError, KeyError, OSError, OverflowError, RecursionError, TypeError,
+        ValueError, sqlite3.Error, subprocess.SubprocessError,
+    )
     try:
         require_private_dir(state)
         try:
             previous = read_json(path)
         except FileNotFoundError:
             previous = {}
-        deferred_pending = False
         was_suppressed = previous == binding | {
             "status": "suppressed", "phase": phase,
         }
@@ -443,37 +447,25 @@ def check_handoff(
 
         token = binding["token"]
         send_key = f"{token}:{phase}"
-        evidence_errors = (
-            KeyError, OSError, TypeError, ValueError, sqlite3.Error,
-            subprocess.SubprocessError,
-        )
-        try:
-            journal = read_send_journal(journal_path)
-            session, info = original_owner(home, root, launch)
-            idle = info["status"]["state"] in ("idle", "done")
-            scope = {"date": day, "id": session, "owner": launch["tab"]}
-            scope["prior_owners"] = tuple(
-                (item["tab"], item.get("session"))
-                for item in launch.get("prior_launches", ())
-            )
-            database = root / "reports/_evidence/.paper-entry/state.sqlite3"
-            plan_conflict = handoff_plan_conflict(database, scope)
-        except evidence_errors:
-            if deferred_pending:
-                atomic_json(path, previous)
-            raise
-        checked_at = datetime.fromtimestamp(read_time(), UTC)
+        journal = read_send_journal(journal_path)
+        session, info = original_owner(home, root, launch)
         if previous.get("session") not in (None, session):
             return
+        idle = info["status"]["state"] in ("idle", "done")
+        scope = {"date": day, "id": session, "owner": launch["tab"]}
+        scope["prior_owners"] = tuple(
+            (item["tab"], item.get("session"))
+            for item in launch.get("prior_launches", ())
+        )
+        database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+        plan_conflict = handoff_plan_conflict(database, scope)
+        checked_at = datetime.fromtimestamp(read_time(), UTC)
         displayed = previous.get("status") == "displayed"
         if displayed and plan_conflict is None:
             return
         saved_record = journal.get(send_key, {})
         recorded = verified_send(saved_record, binding, session, phase)
-        if not recorded and isinstance(saved_record, dict) and (
-            saved_record.get("request_outcome") == "unknown"
-            or saved_record.get("status") == "blocked"
-        ):
+        if send_key in journal and not recorded:
             if deferred_pending:
                 atomic_json(path, previous)
             return
@@ -531,15 +523,10 @@ def check_handoff(
             previous.get("status") == "blocked"
             and previous.get("blocked_reason") not in RECOVERABLE_BLOCKS
         )
-        try:
-            if plan_conflict is not None or displayed or permanent_block:
-                plan, created = None, None
-            else:
-                plan, created = handoff_plan(database, scope, verification)
-        except evidence_errors:
-            if deferred_pending and previous.get("status") == "pending":
-                atomic_json(path, previous)
-            raise
+        if plan_conflict is not None or displayed or permanent_block:
+            plan, created = None, None
+        else:
+            plan, created = handoff_plan(database, scope, verification)
         if plan is not None and created is not None:
             display_from = created
             if phase == "execution":
@@ -570,6 +557,7 @@ def check_handoff(
                 if outcome == "not_sent" or previous.get("status") == "blocked":
                     if outcome is not None:
                         notice["request_outcome"] = outcome
+                deferred_pending = False
                 save_displayed_handoff(
                     path, journal_path, journal, send_key, notice, authorize,
                 )
@@ -610,6 +598,7 @@ def check_handoff(
             return
         if deferred_pending and previous.get("status") == "pending":
             atomic_json(path, previous)
+        deferred_pending = False
         if not conflict and (
             (not blocked and not may_wake and not cap_exhausted)
             # Adopting a confirmed send is itself the recovery action for this scan.
@@ -666,7 +655,8 @@ def check_handoff(
                 return
             send_at = read_time()
             saved = read_send_journal(journal_path)
-            if saved.get(send_key) != journal.get(send_key):
+            absent = object()
+            if saved.get(send_key, absent) != journal.get(send_key, absent):
                 return
 
             def save(record):
@@ -739,14 +729,12 @@ def check_handoff(
                     "unsent_attempts": counts["unsent_attempts"] + 1,
                 })
 
-    except (
-        KeyError,
-        OSError,
-        TypeError,
-        ValueError,
-        sqlite3.Error,
-        subprocess.SubprocessError,
-    ):
+    except evidence_errors:
+        if deferred_pending and previous.get("status") == "pending":
+            try:
+                atomic_json(path, previous)
+            except (OSError, ValueError):
+                pass
         return
 
 
