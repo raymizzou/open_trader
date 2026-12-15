@@ -966,6 +966,7 @@ def test_later_member_strength_leaves_sibling_and_scheduled_danger_available(
         "official-valid", "official-score", "official-owner", "official-date",
         "official-version", "official-unversioned", "formatted-boundary",
         "formatted-weak", "formatted-malformed", "formatted-plus", "formatted-point",
+        "raw-local-weak", "raw-local-unversioned", "raw-local-valid",
     ],
 )
 def test_non_bridge_direct_strength_binds_receipt_before_broker(
@@ -1020,6 +1021,8 @@ def test_non_bridge_direct_strength_binds_receipt_before_broker(
     boundary = 20 if short else 80
     outside = 21 if short else 79
     asset["strength"] = outside if case == "outside" else boundary
+    if case.startswith("raw-local-"):
+        asset["strength"] = board_strength
     prefix = f"/{direction}/0/direct/0"
     evidence[f"{prefix}/strength"]["value"] = asset["strength"]
     if case == "missing":
@@ -1079,10 +1082,30 @@ def test_non_bridge_direct_strength_binds_receipt_before_broker(
         if case == "official-unversioned":
             del selection["field_records"]["global-strength"]["version"]
         selected["field_refs"]["trendStrengthGlobalCurr"] = "global-strength"
+    if case.startswith("raw-local-"):
+        [selected] = selection["instruments"]
+        raw_identity = {
+            "tmId": selected["id"], "asset": selected["market"],
+            "tickerSymbol": selected["code"], "asOfDate": DATA_DAY,
+        }
+        key = "trendStrengthLocalCurr"
+        value = outside if case == "raw-local-weak" else boundary
+        source = private_input(
+            edition, "local-strength.json", {"data": [raw_identity | {key: value}]},
+        )
+        proof = {
+            "identity": raw_identity,
+            "source": f"{DAY}/v02/{source.name}", "location": "$.data[0]",
+            "fields": [key], "sha256": sha256(source.read_bytes()).hexdigest(),
+        }
+        if case != "raw-local-unversioned":
+            proof["version"] = "v1"
+        selection["field_records"]["local-strength"] = proof
+        selected["field_refs"][key] = "local-strength"
 
     good_receipt = case in (
         "boundary", "raw-conflict", "formatted-boundary",
-    ) or case.startswith("official-")
+    ) or case.startswith(("official-", "raw-local-"))
     rows, skipped = candidates(report_data, facts)
     assert [row["instrument_id"] for row in rows] == (["ABC"] if good_receipt else [])
     assert skipped == ([] if good_receipt else [
@@ -1101,7 +1124,9 @@ def test_non_bridge_direct_strength_binds_receipt_before_broker(
         report_data, selection, info, edition.parents[1], broker, PREOPEN,
     )
     rows, skipped = candidates(produced, planned)
-    allowed = case in ("boundary", "official-valid", "formatted-boundary")
+    allowed = case in (
+        "boundary", "official-valid", "formatted-boundary", "raw-local-valid",
+    )
     expected = ["ABC"] if allowed else []
     assert [row["instrument_id"] for row in rows] == expected
     if not allowed:
@@ -1883,8 +1908,33 @@ def test_partial_subpool_requires_complete_proof_for_new_or_changed_members(
     assert [row["instrument_id"] for row in active["drilldown_candidates"]] == expected
 
 
+def test_partial_subpool_return_to_original_strength_reopens_pending(
+    visual, tmp_path,  # noqa: F811
+):
+    from test_t1_class_drilldown_gate import export_at
+
+    args, leaf, [hit] = subpool_leaf_replay(visual, tmp_path)
+    assert leaf([hit | {"strength": 79}], 34, tail_seen=False)["status"] == "partial"
+    weak = export_at(visual, args, "2026-12-14T17:34:30+08:00")["classes"]["港股"]
+    assert not weak["drilldown_candidates"]
+    assert leaf([hit], 35, tail_seen=False)["status"] == "partial"
+    pending = export_at(visual, args, "2026-12-14T17:35:30+08:00")["classes"]["港股"]
+    assert pending["complete"] is False
+    assert pending["subpool_coverage"]["zero_hit_complete"] is False
+    assert pending["pending_subpools"] == ["A"]
+    assert not pending["drilldown_candidates"]
+    assert leaf([hit], 36)["complete"] is True
+    complete = export_at(visual, args, "2026-12-14T17:36:30+08:00")["classes"]["港股"]
+    assert complete["complete"] is True
+    assert complete["pending_subpools"] == []
+    assert [row["instrument_id"] for row in complete["drilldown_candidates"]] == [
+        "0700.HK",
+    ]
+
+
 @pytest.mark.parametrize("temperature_proof", [
     "complete", "partial-with-baseline", "partial-without-baseline",
+    "partial-target-mismatch", "completed-target-match", "completed-target-mismatch",
 ])
 def test_pending_subpool_retains_only_healthy_paper_opening_and_exit(
     tmp_path, monkeypatch, capsys, delivery_host, visual, temperature_proof,  # noqa: F811
@@ -1967,6 +2017,9 @@ def test_pending_subpool_retains_only_healthy_paper_opening_and_exit(
         subpool_identity=["CN", "industry", "A"],
     )
     assert member_read(visual, state, args, name, rows, minute=33, **scope)["complete"]
+    if temperature_proof.startswith("completed-target-"):
+        early = export_at(visual, args, f"{DATA_DAY}T17:33:30+08:00")
+        completed = early["classes"][name]
     assert not member_read(
         visual, in_flight, args, name, [rows[0] | {"strength": None}, rows[1]],
         minute=34, **scope,
@@ -1976,6 +2029,8 @@ def test_pending_subpool_retains_only_healthy_paper_opening_and_exit(
     assert coverage["completed_subpools"] == []
     assert coverage["pending_subpools"] == ["A"]
     assert [hit["code"] for hit in coverage["direct_hits"]] == [code]
+    if temperature_proof.startswith("completed-target-"):
+        doc["classes"][name] = completed
 
     evidence = root / "reports/_evidence"
     edition = evidence / DAY / "v03"
@@ -1988,6 +2043,13 @@ def test_pending_subpool_retains_only_healthy_paper_opening_and_exit(
     if temperature_proof == "partial-without-baseline":
         doc["subpool_observations"].pop(0)
         sources.append(edition / "bridge-fixture-native.json")
+    elif "target-" in temperature_proof:
+        baseline, partial = doc["subpool_observations"]
+        targets = baseline.get("member_targets") or {}
+        baseline["member_targets"] = targets | {"HK": DATA_DAY}
+        partial["member_targets"] = targets | {
+            "HK": DAY if temperature_proof.endswith("mismatch") else DATA_DAY,
+        }
     sources.append(private_input(edition, "visual-session.json", doc))
     selection = json.loads((edition / "selection-evidence.json").read_bytes())
     report = json.loads((edition / "reader-projection.json").read_bytes())
@@ -2003,14 +2065,16 @@ def test_pending_subpool_retains_only_healthy_paper_opening_and_exit(
     if temperature_proof != "partial-without-baseline":
         row["facts"]["labels"]["source"] = f"{native}[1]#signals"
     temperature_source = native
-    if temperature_proof == "partial-with-baseline":
+    if temperature_proof == "partial-with-baseline" or "target-" in temperature_proof:
         temperature_source = native.replace(
             "subpool_observations[0]", "subpool_observations[1]",
         )
     row["facts"]["current"]["source"] = f"{temperature_source}[1]#temperature"
     update_selection(edition, selection)
     info = json.loads((edition / "report-verification.json").read_bytes())
-    if temperature_proof == "partial-without-baseline":
+    if temperature_proof == "partial-without-baseline" or temperature_proof.endswith(
+        "mismatch",
+    ):
         with pytest.raises(ValueError, match="daily observation evidence unverified"):
             retained_bridge(report, selection, info, evidence, for_paper=True)
         return
@@ -2114,6 +2178,7 @@ def test_direct_opening_strength_uses_the_exact_eligible_card(tmp_path, shadow):
     ("8__0", None), ("8__0 / 100", None), ("90/100", None), ("-1 / 100", None),
     ("101 / 100", None), ("NaN / 100", None), ("abc / 100", None), (False, None),
     ("+80 / 100", None), ("80. / 100", None),
+    (" 80 ", None), (" 80 / 100 ", None),
 ])
 def test_report_and_paper_share_the_exact_strength_scale_suffix(value, expected):
     from test_hourly_collection import control
@@ -2183,9 +2248,11 @@ def test_report_requires_explicit_inverse_subpool_proof(proof_gap, eligible):
     assert projected["short"][0]["direct"][0]["watch_eligible"] is eligible
 
 
-@pytest.mark.parametrize("product", ["stock", "future"])
+@pytest.mark.parametrize(("product", "contract_version"), [
+    ("stock", "v1"), ("future", "v1"), ("future", None), ("future", "stale"),
+])
 def test_generated_direct_opening_keeps_its_source_and_delivery_contract(
-    tmp_path, product,
+    tmp_path, product, contract_version,
 ):
     from copy import deepcopy
 
@@ -2220,7 +2287,14 @@ def test_generated_direct_opening_keeps_its_source_and_delivery_contract(
     edition = root / "reports/_evidence" / DAY / "v02"
     selection = json.loads((edition / "selection-evidence.json").read_bytes())
     info = json.loads((edition / "report-verification.json").read_bytes())
-    selection["field_records"][symbol]["version"] = "v1"
+    if contract_version == "v1":
+        selection["field_records"][symbol]["version"] = contract_version
+    elif contract_version is not None:
+        [selected] = selection["instruments"]
+        selected["field_refs"]["brokerContract"] = "broker-contract"
+        selection["field_records"]["broker-contract"] = (
+            selection["field_records"][symbol] | {"version": contract_version}
+        )
     display.update(selection_mode="threshold-v1", cutoff=info["cutoff"])
     [group] = display["long"]
     collection = display["collection"]
@@ -2259,7 +2333,17 @@ def test_generated_direct_opening_keeps_its_source_and_delivery_contract(
             paper_settings(), sdk=PlanningOpenD(),
         )
     else:
-        quote_broker = BridgeRouteBroker("US")
+        class FutureBroker(BridgeRouteBroker):
+            def planning_quote(self, method, **params):
+                lookups.append(method)
+                return super().planning_quote(method, **params)
+
+            def planning_account(self, *args):
+                lookups.append("account")
+                return super().planning_account(*args)
+
+        lookups = []
+        quote_broker = FutureBroker("US")
         plan_broker = Broker()
         plan_broker.accounts["synthetic-account"] = plan_broker.accounts.pop("paper-us")
         plan_broker.accounts["synthetic-account"]["products"] = ["future"]
@@ -2269,6 +2353,10 @@ def test_generated_direct_opening_keeps_its_source_and_delivery_contract(
     )
     entry = PaperEntry(tmp_path / "generated.sqlite3", plan_broker, session())
     plan = entry.plan(produced, facts, now=PREOPEN)
+    if contract_version != "v1":
+        assert plan["lines"] == []
+        assert lookups == []
+        return
     [line] = plan["lines"]
     assert line["code"] == ("US.MES2612" if product == "future" else "US.ABC")
     assert direct_opening_strengths_verified(
@@ -2358,6 +2446,91 @@ def test_bridge_rejects_unverified_member_strength_before_any_broker_lookup(
     assert broker.lookups == broker.quote_calls == broker.calls == []
 
 
+@pytest.mark.parametrize(("minute", "reason"), [
+    ("09:45", "observation_time_unverified"), ("10:05", None),
+])
+def test_future_observation_time_depends_on_verified_contract_open(
+    tmp_path, minute, reason,
+):
+    from datetime import datetime
+    from hashlib import sha256
+
+    from test_paper_entry import (
+        DAY,
+        BridgeRouteBroker,
+        private_input,
+        separate_bridge_route_evidence,
+    )
+
+    from trend_v3.paper_facts import preflight_observations
+
+    at = datetime.fromisoformat(f"{DAY}T{minute}:00-05:00")
+    report, row = separate_bridge_route_evidence(tmp_path, "future", at)
+    selection = {"revision": "v02", "cutoff": report["cutoff"]}
+    proof = row["sources"][0]
+    source = tmp_path / proof["path"]
+    document = json.loads(source.read_bytes())
+    del document["data"][0]["observed_at"]
+    proof["sha256"] = sha256(
+        private_input(source.parent, source.name, document).read_bytes(),
+    ).hexdigest()
+
+    broker = BridgeRouteBroker("US")
+    facts = preflight_observations(
+        [row], report, selection, tmp_path, broker, at, allow_late=True,
+    )
+    [outcome] = facts.values()
+    assert outcome.get("reason") == reason
+    if reason is None:
+        assert outcome["route"]["value"]["code"] == "US.MES2612"
+        assert outcome["session"]["opens_at"] == f"{DAY}T10:00:00-05:00"
+    else:
+        assert "route" not in outcome
+
+
+@pytest.mark.parametrize(("product", "reason"), [
+    ("crypto", "manual_crypto_preflight_required"),
+    ("option", "option_paper_unsupported"),
+])
+def test_nonautomated_products_keep_their_disposition_without_observation_time(
+    tmp_path, product, reason,
+):
+    from hashlib import sha256
+
+    from test_paper_crypto_plan import NOW, crypto_bridge
+    from test_paper_entry import frozen_bridge, private_input
+
+    from trend_v3.paper_facts import preflight_observations
+
+    if product == "crypto":
+        root, _, _, report, selection, _ = crypto_bridge(tmp_path)
+    else:
+        root, _, _, edition, selection = frozen_bridge(
+            tmp_path, [("ABC", "US", "qualified")], cutoff_at=NOW,
+        )
+        report = json.loads((edition / "reader-projection.json").read_bytes())
+    evidence = root / "reports/_evidence"
+    [row] = selection["daily_bridge"]["observations"]
+    if product == "option":
+        row["instrument_type"] = "option"
+    proof = row["sources"][0]
+    source = evidence / proof["path"]
+    document = json.loads(source.read_bytes())
+    del document["observed_at"]
+    proof["sha256"] = sha256(
+        private_input(source.parent, source.name, document).read_bytes(),
+    ).hexdigest()
+
+    facts = preflight_observations(
+        [row], report, selection, evidence, object(), NOW, allow_late=True,
+    )
+    [outcome] = facts.values()
+    assert outcome["reason"] == reason
+    assert "route" not in outcome
+    if product == "crypto":
+        assert outcome["manual"]["code"] == "BTC-USD"
+
+
 def bind_revocable_opening_strength(edition, report, selection):
     from hashlib import sha256
 
@@ -2390,8 +2563,9 @@ def bind_revocable_opening_strength(edition, report, selection):
     return revoke
 
 
+@pytest.mark.parametrize("endpoint", ["/fapi/v1/ticker/price", "/fapi/v2/positionRisk"])
 def test_crypto_strength_revoked_during_quote_prevents_leverage_and_order_writes(
-    tmp_path, monkeypatch, capsys,
+    tmp_path, monkeypatch, capsys, endpoint,
 ):
     from test_paper_crypto_exec import (
         binance_writes,
@@ -2403,29 +2577,40 @@ def test_crypto_strength_revoked_during_quote_prevents_leverage_and_order_writes
     from test_paper_crypto_plan import crypto_bridge
     from test_paper_entry import tab_record
 
+    from trend_v3.paper_store import readonly_store
+
     fixture = crypto_bridge(tmp_path)
     _, _, revision, report, selection, _ = fixture
     revoke = bind_revocable_opening_strength(revision, report, selection)
     http = demo_execution_http()
-    plan, _, clock = configure_tab(tmp_path, fixture, http, monkeypatch, capsys)
+    plan, database, clock = configure_tab(tmp_path, fixture, http, monkeypatch, capsys)
     [line] = plan["lines"]
     assert line["code"] == "CC.BTCUSDT"
-    quote_calls = []
-    price_key = ("GET", "/fapi/v1/ticker/price")
-    price = http.responses[price_key]
+    reads, leverage = [], []
+    key = ("GET", endpoint)
+    original = http.responses[key]
 
-    def quote(params):
-        quote_calls.append(params["symbol"])
-        revoke()
-        return price(params) if callable(price) else price
+    def read(params):
+        reads.append(params["symbol"])
+        response = original(params) if callable(original) else original
+        if len(reads) == 1:
+            if endpoint == "/fapi/v2/positionRisk":
+                leverage.append(response[0]["leverage"])
+            revoke()
+        return response
 
-    http.responses[price_key] = quote
+    http.responses[key] = read
     tab_record(tmp_path, "user", "确认全部", clock.at)
     assert tab_command("approve", plan["id"]) == 0
     [outcome] = tab_results(capsys)
-    assert outcome["reason"] == "report_revised_or_unverified"
-    assert quote_calls == ["BTCUSDT"]
     assert binance_writes(http) == []
+    assert leverage == (["20"] if endpoint == "/fapi/v2/positionRisk" else [])
+    assert (outcome["state"], outcome["reason"]) == (
+        "skipped", "report_revised_or_unverified",
+    )
+    with readonly_store(database) as store:
+        assert store.execute("SELECT 1 FROM attempts").fetchall() == []
+    assert reads == ["BTCUSDT"]
 
 
 @pytest.mark.parametrize(("previous", "status", "state"), [

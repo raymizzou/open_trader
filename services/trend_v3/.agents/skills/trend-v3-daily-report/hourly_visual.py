@@ -4029,28 +4029,30 @@ def manifest_member_withdrawn(
 
 
 def subpool_strength_reading_pending(leaf, readings, spec):
-    hits = {
+    active_hits = {
         candidate_member_identity(row): strength_score(row.get("strength"))
         for row in leaf["members"] if row.get("hit") is True
     }
     for later in observations_after(leaf, readings):
         if later["complete"]:
             continue
-        if any(
-            row.get("removed") is not True and row.get("withdrawn") is not True
-            and (
-                (score := strength_score(row.get("strength"))) is None
-                or (
-                    subpool_opening_member(row, spec)
-                    and score != hits.get(candidate_member_identity(row))
-                )
-            )
-            for row in later["members"]
-        ) or any(
-            row.get("status") == CONFLICTING_IDENTITY
-            for row in later.get("stale_members", ())
-        ):
-            return True
+        for field in ("stale_members", "missing_date_proof_members"):
+            for row in later.get(field, ()):
+                if row.get("status") == CONFLICTING_IDENTITY:
+                    return True
+                active_hits.pop(candidate_member_identity(row), None)
+        for row in later["members"]:
+            key = candidate_member_identity(row)
+            if row.get("removed") is True or row.get("withdrawn") is True:
+                active_hits.pop(key, None)
+                continue
+            score = strength_score(row.get("strength"))
+            if score is None or row.get("status") == CONFLICTING_IDENTITY:
+                return True
+            if not subpool_opening_member(row, spec):
+                active_hits.pop(key, None)
+            elif key not in active_hits or score != active_hits[key]:
+                return True
     return False
 
 

@@ -1113,6 +1113,7 @@ def build_route(
     bridge=False,
     allow_late=False,
     future=None,
+    future_mapping=None,
     inverse=None,
     verified_session=None,
 ):
@@ -1125,7 +1126,9 @@ def build_route(
         raise FactsMissing("route_unverified")
     if product == "future":
         if future is None:
-            future = actual_future(broker, raw, selected, asset, report_day)
+            future = actual_future(
+                broker, raw, selected, asset, report_day, mapping=future_mapping,
+            )
         extra = future["route"]
     quote_market = market
     if market == "CN" or (bridge and market in {"SH", "SZ"}):
@@ -2010,6 +2013,8 @@ def hourly_scan_scope(bucket):
             "subpool" if bucket == "subpool_observations" else "series",
             "manifest_observed_at", "manifest_page_timestamp",
         )
+    if bucket == "subpool_observations":
+        scope += ("member_targets",)
     return scope
 
 
@@ -2509,20 +2514,16 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
                 raw.read({}, "etfLeverage")
             if product == "future":
                 mapping = read_future_mapping(raw, {}, asset, report_day)
-            gap = previous_close_gap(report, row, root, defer_broker_close=True)
+            if product not in {"future", "crypto", "option"} and (
+                gap := previous_close_gap(report, row, root, defer_broker_close=True)
+            ):
+                item["reason"] = gap
+                continue
         except FactsMissing as error:
             item["reason"] = str(error)
             continue
         except (OSError, KeyError, IndexError, ValueError, TypeError):
             item["reason"] = "raw_or_route_evidence_unavailable"
-            continue
-        # Prior-close calendar and parent requirements apply only before the
-        # contract opens. Futures need the verified delivery session to tell.
-        needs_future_session = product == "future" and gap in {
-            "market_calendar_unverified", "parent_market_data_unverified",
-        }
-        if gap is not None and not needs_future_session:
-            item["reason"] = gap
             continue
         if not verify_member_page_strength(report, selection, row, root):
             item["reason"] = "observation_unverified"
@@ -2634,7 +2635,10 @@ def verify_direct_strength(
     field = direct_member_strength_field(asset, evidence, path)
     raw_fields = (
         ("trendStrengthLocalCurr",) if field == "local_strength"
-        else ("trendStrengthGlobalCurr", "trendStrengthCurr", "strength")
+        else (
+            "trendStrengthLocalCurr", "trendStrengthGlobalCurr",
+            "trendStrengthCurr", "strength",
+        )
     )
     score = strength_score(asset[field])
     refs = selected.get("field_refs") or {}
@@ -2645,8 +2649,9 @@ def verify_direct_strength(
             original = raw.read_bound(selected, key, expected, version)
         except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
             raise FactsMissing("member_strength_ineligible") from None
-        if strength_score(original) != score or not strength_meets_direction(
-            original, direction,
+        raw_local = field == "strength" and key == "trendStrengthLocalCurr"
+        if not strength_meets_direction(original, direction) or (
+            not raw_local and strength_score(original) != score
         ):
             raise FactsMissing("member_strength_ineligible")
 
@@ -2698,11 +2703,20 @@ def record_facts(
     if not entry:
         facts["gaps"][path] = "verified_no_signal"
         return
+    mapping = None
     if report.get("selection_mode") == "threshold-v1":
         verify_direct_strength(
             asset, evidence, path, owner, market, kind, when, signal["version"],
             direction, raw, selected,
         )
+        if product == "future":
+            try:
+                mapped = raw.read_bound(
+                    selected, "brokerContract", when, signal["version"],
+                )
+            except (OSError, KeyError, IndexError, ValueError, TypeError) as error:
+                raise FactsMissing("future_contract_unverified") from error
+            mapping = future_contract_mapping(mapped, asset, report_day)
     if product == "crypto":
         raise FactsMissing("crypto_route_unverified")
     route, session = build_route(
@@ -2716,6 +2730,7 @@ def record_facts(
         when,
         now,
         allow_late=allow_late,
+        future_mapping=mapping,
     )
     member = {
         "group": group["name"],

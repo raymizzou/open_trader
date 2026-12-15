@@ -78,7 +78,7 @@ def strength_score(value) -> Decimal | None:
     if isinstance(value, bool) or not isinstance(value, (int, float, Decimal, str)):
         return None
     if isinstance(value, str):
-        value = value.removesuffix(" / 100") if "/" in value else value.strip()
+        value = value.removesuffix(" / 100")
         if not STRENGTH_NUMBER.fullmatch(value):
             return None
     try:

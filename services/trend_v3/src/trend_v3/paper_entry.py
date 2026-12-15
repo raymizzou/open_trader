@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from .paper_broker import (
     attempt_route_reader,
     broker_deadline,
+    invoke_order_preparation,
     restore_target_scope,
     scoped_snapshot,
     valid_frozen_account,
@@ -1769,19 +1770,23 @@ class PaperEntry:
             return approved
         return None
 
-    def prepare_order(self, line, *, deadline=None):
+    def prepare_order(self, line, *, deadline=None, before_write=None):
         if not (
             line.get("product") == "crypto"
             and line.get("contract_type") == "PERPETUAL"
             and line.get("action") in (None, "entry")
         ):
             return
-        options = {"deadline": deadline} if deadline is not None else {}
         prepare = getattr(self.broker, "prepare_order", None)
         if prepare is not None:
-            prepare(line, **options)
+            invoke_order_preparation(
+                prepare, line, deadline=deadline, before_write=before_write,
+            )
         elif hasattr(self.broker, "configure_leverage_1x"):
-            self.broker.configure_leverage_1x(line["code"], **options)
+            invoke_order_preparation(
+                self.broker.configure_leverage_1x, line["code"],
+                deadline=deadline, before_write=before_write,
+            )
 
     def send(
         self, plan_id, line, token, quantity, deadline, *, now, mode, late_reply,
@@ -1845,16 +1850,19 @@ class PaperEntry:
                 unsent_before_order = True
             else:
 
+                def verify_opening_strength():
+                    if (
+                        line.get("action") not in EXIT_ACTIONS
+                        and self.check_opening_lines is not None
+                        and not self.check_opening_lines(current, (line,))
+                    ):
+                        raise OrderPreflightRejected(
+                            reason="report_revised_or_unverified",
+                        )
+
                 def mark_submission(at=None):
                     if verify_policy is None:
-                        if (
-                            line.get("action") not in EXIT_ACTIONS
-                            and self.check_opening_lines is not None
-                            and not self.check_opening_lines(current, (line,))
-                        ):
-                            raise OrderPreflightRejected(
-                                reason="report_revised_or_unverified",
-                            )
+                        verify_opening_strength()
                         if self.allow_wave is not None:
                             if not self.allow_wave(current, (line,)):
                                 raise OrderPreflightRejected(reason=WAVE_REASON)
@@ -1886,9 +1894,18 @@ class PaperEntry:
                         )
 
                 try:
-                    self.prepare_order(line, deadline=deadline if self.clock else None)
+                    before_write = (
+                        verify_opening_strength if verify_policy is None else None
+                    )
+                    self.prepare_order(
+                        line, deadline=deadline if self.clock else None,
+                        before_write=before_write,
+                    )
                 except MissedOpening:
                     result = ("skipped", None, 0, expired)
+                    unsent_before_order = True
+                except OrderPreflightRejected as error:
+                    result = ("skipped", None, 0, error.reason)
                     unsent_before_order = True
                 except Exception:
                     result = ("skipped", None, 0, "execution_conditions_unverified")
