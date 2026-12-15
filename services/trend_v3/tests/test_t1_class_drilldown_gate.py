@@ -248,9 +248,9 @@ def test_ac3_commodity_futures_without_dce_czce_calendar_keeps_iron_ore_not_stal
     hits = [
         member(code, market=market, instrument_type="future", data_date=fresh,
                signals=["凉转寒"], detail_source=f"details/{code}",
-               section_group="报价")
-        for code, market in (
-            ("ZN", "SHFE"), ("RB", "SHFE"), ("I", "DCE"), ("OI", "CZCE"),
+               section_group="报价", strength=strength)
+        for code, market, strength in (
+            ("ZN", "SHFE", 6), ("RB", "SHFE", 15), ("I", "DCE", 12), ("OI", "CZCE", 39),
         )
     ]
     stale = hits[0] | {"instrument_id": "ZN-old", "data_date": old}
@@ -303,6 +303,9 @@ def test_ac3_commodity_futures_without_dce_czce_calendar_keeps_iron_ore_not_stal
         )
 
     check_scan(scan)
+    assert [row["instrument_id"] for row in scan["drilldown_candidates"]] == [
+        "ZN", "RB", "I",
+    ]
     exported = host.run_offline(visual_export_command(
         host, f"{fresh}T17:10+08:00", day="2026-12-15",
         launched_at=f"{fresh}T16:00+08:00",
@@ -310,6 +313,8 @@ def test_ac3_commodity_futures_without_dce_czce_calendar_keeps_iron_ore_not_stal
     assert exported.returncode == 0, exported.stderr
     evidence = json.loads(exported.stdout)
     check_scan(evidence["classes"][name])
+    candidates = evidence["classes"][name]["drilldown_candidates"]
+    assert [row["instrument_id"] for row in candidates] == ["ZN", "RB", "I"]
     [record] = evidence["member_observations"]
     check_scan(record)
     assert counted_scan(record)
@@ -422,7 +427,8 @@ def test_ac4_real_hierarchy_no_unqualified_subpool_calls_and_channel_classificat
     def hit(code, market, kind, *, signal="温转热", **evidence):
         return member(
             code, market=market, instrument_type=kind, data_date=fresh,
-            detail_source=f"detail/{code}", signals=[signal], **evidence,
+            detail_source=f"detail/{code}", signals=[signal],
+            strength=15 if signal == "凉转寒" else 83, **evidence,
         ) | {"code": code}
 
     directory = scan("香港ETF", [
@@ -676,6 +682,7 @@ def test_candidate_route_requires_consistent_product_evidence(
     inverse = direction == "inverse_long"
     proof = member(
         owner, market=market, instrument_type=kind, data_date="2026-12-14",
+        strength=15 if direction == "short" else 83,
         signals=["凉转寒" if direction == "short" else "温转热"], **evidence,
     )
     if code is not None:
@@ -824,7 +831,7 @@ def test_dated_unmapped_member_requires_its_own_detail_source(visual, tmp_path):
     args = open_visual_class(visual, tmp_path, state, parent)
     hit = member(
         "I", market="DCE", instrument_type="future", data_date=basis,
-        signals=["凉转寒"],
+        strength=12, signals=["凉转寒"],
     )
     confirmed = hit | {"instrument_id": "J", "detail_source": "fixture/J-detail"}
     live = member_read(
@@ -1308,7 +1315,7 @@ def test_direct_short_candidate_channels(
     args = open_visual_class(visual, tmp_path, state, parent)
     hit = member(
         code, market=market, instrument_type=kind, data_date=basis,
-        signals=["凉转寒"], **flags,
+        strength=15, signals=["凉转寒"], **flags,
     ) | {"code": code}
     classified = classify_candidate_channel(hit, group=name, direction="short")
     live = member_read(

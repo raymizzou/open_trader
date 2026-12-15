@@ -583,10 +583,11 @@ def test_btc_parent_signals_survive_dated_projection(row_signals, archived, gap)
     for index, code in enumerate(("SOXL", "ONDO", "NVDA")):
         asset = dict(
             instrument_id=code, code=code, market=market, instrument_type=kind,
-            data_date=basis, trend="寒", signal_events=["凉转寒"], watch_eligible=True,
+            data_date=basis, trend="寒", local_strength=12,
+            signal_events=["凉转寒"], watch_eligible=True,
         )
         assets.append(asset)
-        for field in ("trend", "signal_events"):
+        for field in ("trend", "local_strength", "signal_events"):
             evidence[f"/short/0/direct/{index}/{field}"] = dict(
                 state="verified", identity=code, value=asset[field], market=market,
                 instrument_type=kind, data_date=basis, version="v1",

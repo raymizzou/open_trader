@@ -1,6 +1,16 @@
 """Classify opening signals on verified visual members without broker access."""
 
-from .paper_evidence import BRIDGE_MARKETS, SIGNALS, day, identity, text
+from .paper_evidence import (
+    BRIDGE_MARKETS,
+    SELECTION_RULE_VERSION,
+    SIGNALS,
+    day,
+    effective_direction,
+    identity,
+    strength_meets_direction,
+    strength_score,
+    text,
+)
 from .paper_facts import EQUITIES, FactsMissing, crypto_query_code, observation_product
 from .paper_hk_inverse import BROKER_CODES, PARENT, PRODUCTS, SUBPOOL
 
@@ -23,18 +33,41 @@ def classify_candidate_channel(
     proxy_mode="direct",
 ) -> dict | None:
     """Return channel evidence for a member already verified on its group path."""
-    target = "long" if direction == "inverse_long" else direction
+    candidate, _ = evaluate_candidate_channel(
+        member, group=group, direction=direction, subpool=subpool,
+        subpool_identity=subpool_identity, proxy_mode=proxy_mode,
+    )
+    return candidate
+
+
+def evaluate_candidate_channel(
+    member, *, group, direction, subpool=None, subpool_identity=None,
+    proxy_mode="direct",
+) -> tuple[dict | None, str]:
+    """Return channel evidence or the reason a verified member is ineligible."""
+    target = effective_direction(direction, proxy_mode=proxy_mode)
     market, kind = member.get("market"), member.get("instrument_type")
     instrument_id = identity(member.get("instrument_id"))
     data_date, signals = member.get("data_date"), member.get("signals")
+    if member.get("removed") is not False or member.get("withdrawn") is True:
+        return None, "member_removed"
     if not (
-        member.get("removed") is False and day(data_date)
-        and text(group) and (subpool is None or text(subpool))
+        text(group) and (subpool is None or text(subpool))
         and text(market) and text(kind) and instrument_id
-        and target in ("long", "short") and isinstance(signals, (list, tuple))
-        and SIGNALS[target][2] in signals
     ):
-        return None
+        return None, "identity_unverified"
+    if not day(data_date):
+        return None, "data_date_unverified"
+    if (
+        target is None or not isinstance(signals, (list, tuple))
+        or SIGNALS[target][2] not in signals
+    ):
+        return None, "signal_mismatch"
+    score = strength_score(member.get("strength"))
+    if score is None:
+        return None, "member_strength_missing"
+    if not strength_meets_direction(score, target):
+        return None, "member_strength_ineligible"
 
     code = identity(member.get("code"))
     market = BRIDGE_MARKETS.get(market, market)
@@ -90,7 +123,8 @@ def classify_candidate_channel(
         "instrument_id": instrument_id, "code": code, "market": market,
         "instrument_type": kind, "data_date": data_date, "group": group,
         "subpool": subpool, "direction": target, "proxy_mode": proxy_mode,
+        "strength": str(score), "selection_rule_version": SELECTION_RULE_VERSION,
         "channel": channel,
         "execution_mode": "connected_paper" if connected else "read_only",
         "action": f"{'open' if connected else 'observe'}_{target}", "reason": reason,
-    }
+    }, "selected"

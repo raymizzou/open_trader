@@ -17,10 +17,10 @@ from .paper_evidence import (
     board_seat_verified,
     board_verified,
     bridge_observations,
-    class_member_strength_threshold,
     continuous_target,
     day,
     decimal,
+    effective_direction,
     field,
     format_quantity,
     identity,
@@ -29,6 +29,7 @@ from .paper_evidence import (
     native_signal,
     observation_signal,
     opening_field_proofs_match,
+    opening_signal_with_strength,
     paper_report_projection,
     parent_board_requires_entry_check,
     parent_class_entry_gap,
@@ -39,6 +40,8 @@ from .paper_evidence import (
     same_raw_identity,
     signal_source_fields,
     step_size_for,
+    strength_meets_direction,
+    strength_score,
     target,
     text,
 )
@@ -105,84 +108,143 @@ def location_value(document, location):
     return document
 
 
-def verify_member_page_strength(report, selection, row, root):
-    threshold = class_member_strength_threshold(row.get("group"), row.get("direction"))
-    if threshold is None:
-        return True
+def checked_member_strength_bytes(root, path, sources):
+    digests = {source["sha256"] for source in sources if source["path"] == str(path)}
+    if len(digests) != 1:
+        raise ValueError("member strength evidence digest unverified")
+    original = private_bytes(root / path)
+    if digests != {sha256(original).hexdigest()}:
+        raise ValueError("member strength evidence digest mismatch")
+    return original
+
+
+def verify_component_strength(report, selection, row, root, cutoff):
     if not member_page_strength_eligible(row):
         return False
-    try:
-        proof = row["class_page_evidence"]
-        source, location = proof["evidence_source"].split("#", 1)
-        path = Path(source)
-        report_date, revision = report["date"], selection["revision"]
+    proof = row["class_page_evidence"]
+    source, location = proof["evidence_source"].split("#", 1)
+    path = Path(source)
+    report_date, revision = report["date"], selection["revision"]
+    if (
+        path.is_absolute() or ".." in path.parts
+        or len(path.parts) < 3 or path.parts[:2] != (report_date, revision)
+    ):
+        return False
+    sources = [
+        *selection["daily_bridge"].get("display_sources", []), *row["sources"],
+    ]
+    original = checked_member_strength_bytes(root, path, sources)
+    document = strict_json(original)
+    record = location_value(
+        document, location if location.startswith("$") else "$." + location,
+    )
+    envelope_times(document, cutoff)
+    observation_times(document, ("received_at",), cutoff)
+    observation_times(record, OBSERVATION_CLOCKS, cutoff)
+    observation_times(proof, OBSERVATION_CLOCKS, cutoff)
+    market = record.get("market")
+    row_market = row["market"]
+    owner, target_day = identity(row["identity"]), day(row["target_day"])
+    if not (
+        record.get("state") == "verified" and record.get("verified") is not False
+        and not observation_removed(record)
+        and record.get("withdrawn") is not True
+        and record.get("report_date") == report_date
+        and (record.get("group"), record.get("direction"))
+        == (row["group"], row["direction"])
+        and owner and identity(record.get("identity")) == owner
+        and record.get("code") == row["code"]
+        and BRIDGE_MARKETS.get(market, market)
+        == BRIDGE_MARKETS.get(row_market, row_market)
+        and product_for(record.get("instrument_type") or "", market or "")
+        == product_for(row["instrument_type"], row_market)
+        and target_day is not None and day(record.get("data_date")) == target_day
+        and (not text(report.get("board_version"))
+             or record.get("board_version", document.get("board_version"))
+             == report["board_version"])
+        and text(proof.get("class_page_version"))
+        and record.get("class_page_version") == proof["class_page_version"]
+        and strength_score(record.get("class_page_strength"))
+        == strength_score(proof["class_page_strength"])
+    ):
+        return False
+    if "class_page_source" in proof or "class_page_source" in record:
+        frame_source = record["class_page_source"]
+        if not text(frame_source) or proof["class_page_source"] != frame_source:
+            return False
+        frame = Path(frame_source.split("#", 1)[0])
         if (
-            path.is_absolute() or ".." in path.parts
-            or len(path.parts) < 3 or path.parts[:2] != (report_date, revision)
+            frame.parts[:1] != ("frames",)
+            or len(frame.parts) < 2 or ".." in frame.parts
         ):
             return False
-        sources = [
-            *selection["daily_bridge"].get("display_sources", []), *row["sources"],
-        ]
+        checked_member_strength_bytes(root, Path(report_date) / frame, sources)
+    return True
 
-        def checked_bytes(path):
-            digests = {
-                source["sha256"] for source in sources if source["path"] == str(path)
-            }
-            if len(digests) != 1:
-                raise ValueError("component evidence digest unverified")
-            original = private_bytes(root / path)
-            if digests != {sha256(original).hexdigest()}:
-                raise ValueError("component evidence digest mismatch")
-            return original
 
-        document = strict_json(checked_bytes(path))
+def verify_member_page_strength(report, selection, row, root):
+    inverse = hk_inverse_observation(row)
+    direction = effective_direction(
+        row.get("direction"), proxy_mode=row.get("proxy_mode", "direct"),
+        inverse=bool(inverse),
+    )
+    cutoff = instant(selection.get("cutoff"))
+    if (
+        direction is None or cutoff is None
+        or observation_removed(row) or row.get("withdrawn") is True
+    ):
+        return False
+    try:
+        component = row.get("class_page_evidence")
+        if component is not None and not verify_component_strength(
+            report, selection, row, root, cutoff,
+        ):
+            return False
+        labels = (row.get("facts") or {}).get("labels", {})
+        source, _, locator = (labels.get("source") or "").partition("#")
+        path = Path(source)
+        location = locator.partition("#")[0]
+        hourly = hourly_member_location(location)
+        if component is not None and hourly is None:
+            return True
+        if (
+            path.is_absolute() or ".." in path.parts or len(path.parts) < 3
+            or path.parts[:2] != (report["date"], selection["revision"])
+        ):
+            return False
+        if inverse:
+            verify_proxy(root / path.parent, report, selection, row)
+            return True
+        original = checked_member_strength_bytes(root, path, row["sources"])
+        document = strict_json(original)
+        envelope_times(document, cutoff)
+        observation_times(document, ("received_at",), cutoff)
+        observation_times(labels, OBSERVATION_CLOCKS, cutoff)
+        row_sources = {Path(source["path"]): source for source in row["sources"]}
+        read_observation_source(
+            row, "labels", row_sources, {path: original}, {path: document},
+            selection, for_paper=True,
+        )
         record = location_value(
             document, location if location.startswith("$") else "$." + location,
         )
-        cutoff = instant(selection["cutoff"])
-        if cutoff is None:
+        if record.get("withdrawn") is True:
             return False
-        envelope_times(document, cutoff)
-        observation_times(document, ("received_at",), cutoff)
-        observation_times(record, OBSERVATION_CLOCKS, cutoff)
-        observation_times(proof, OBSERVATION_CLOCKS, cutoff)
-        market = record.get("market")
-        row_market = row["market"]
-        owner, target_day = identity(row["identity"]), day(row["target_day"])
-        if not (
-            record.get("state") == "verified" and record.get("verified") is not False
-            and record.get("report_date") == report_date
-            and (record.get("group"), record.get("direction"))
-            == (row["group"], row["direction"])
-            and owner and identity(record.get("identity")) == owner
-            and record.get("code") == row["code"]
-            and BRIDGE_MARKETS.get(market, market)
-            == BRIDGE_MARKETS.get(row_market, row_market)
-            and product_for(record.get("instrument_type") or "", market or "")
-            == product_for(row["instrument_type"], row_market)
-            and target_day is not None and day(record.get("data_date")) == target_day
-            and (not text(report.get("board_version"))
-                 or record.get("board_version", document.get("board_version"))
-                 == report["board_version"])
-            and text(proof.get("class_page_version"))
-            and record.get("class_page_version") == proof["class_page_version"]
-            and decimal(record.get("class_page_strength"))
-            == decimal(proof["class_page_strength"])
-        ):
-            return False
-        if "class_page_source" in proof or "class_page_source" in record:
-            frame_source = record["class_page_source"]
-            if not text(frame_source) or proof["class_page_source"] != frame_source:
-                return False
-            frame = Path(frame_source.split("#", 1)[0])
-            if (
-                frame.parts[:1] != ("frames",)
-                or len(frame.parts) < 2 or ".." in frame.parts
-            ):
-                return False
-            checked_bytes(Path(report_date) / frame)
-        return True
+        if hourly:
+            if component is not None:
+                return "strength" not in record or (
+                    strength_score(record["strength"])
+                    == strength_score(component["class_page_strength"])
+                )
+            return strength_meets_direction(record.get("strength"), direction)
+        scores = [
+            record[field]
+            for field in ("class_page_strength", "strength", "trendStrengthLocalCurr")
+            if field in record
+        ]
+        return bool(scores) and all(
+            strength_meets_direction(score, direction) for score in scores
+        )
     except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
         return False
 
@@ -1262,8 +1324,6 @@ def envelope_times(document, cutoff, *, start=None):
 
 def member_strength_only_paths(row, report_date):
     """Defer class-page files that do not also prove the historical signal."""
-    if class_member_strength_threshold(row.get("group"), row.get("direction")) is None:
-        return set()
     proof = row.get("class_page_evidence")
     if not isinstance(proof, dict):
         return set()
@@ -1333,6 +1393,7 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
             if "inverse_factor" in row:
                 verify_proxy(
                     root / report["date"] / info["revision"], report, selection, row,
+                    require_strength=for_paper,
                 )
                 continue
             row_sources = {}
@@ -1537,12 +1598,16 @@ def is_option_manifest_member(member):
     )
 
 
-def hourly_option_series(members):
+def hourly_option_series(members, direction=None, *, require_strength=True):
     series = {}
     for member in members:
-        if is_option_manifest_member(member) and {"温转热", "凉转寒"}.intersection(
-            member.get("signals") or (),
-        ):
+        if not is_option_manifest_member(member):
+            continue
+        eligible = (
+            opening_signal_with_strength(member, direction) if require_strength
+            else {"温转热", "凉转寒"}.intersection(member.get("signals") or ())
+        )
+        if eligible:
             name = member.get("name", member.get("instrument_id"))
             if name in series:
                 raise ValueError("own observation option-series manifest is ambiguous")
@@ -1552,8 +1617,13 @@ def hourly_option_series(members):
     return series
 
 
-def resolved_option_series_matches(document, scan, active):
-    identities = hourly_option_series(active["members"])
+def resolved_option_series_matches(document, scan, active, direction, require_strength):
+    def series(entry):
+        return hourly_option_series(
+            entry["members"], direction, require_strength=require_strength,
+        )
+
+    identities = series(active)
     name = scan.get("series")
     if name not in identities or scan.get("series_identity") != identities[name]:
         return False
@@ -1574,20 +1644,23 @@ def resolved_option_series_matches(document, scan, active):
             and entry.get("page_timestamp") == anchor_page
             for entry in anchor_scans
         ) and all(
-            hourly_option_series(entry["members"]) == identities
+            series(entry) == identities
             for entry in anchor_scans
         ):
             manifest_at, manifest_page = manifest["manifest_observed_at"], anchor_page
     if any(
         instant(entry.get("observed_at")) == observed_at
-        and hourly_option_series(entry["members"]) != identities
+        and series(entry) != identities
         for entry in candidates
     ):
         return False
     return manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=False)
 
 
-def resolved_series_matches(document, scan, active, product, *, supplementary=False):
+def resolved_series_matches(
+    document, scan, active, product, *, supplementary=False, direction=None,
+    require_strength=True,
+):
     members, name = active.get("members"), scan.get("series")
     if (
         "subpool_coverage" in active or not isinstance(members, list)
@@ -1604,7 +1677,9 @@ def resolved_series_matches(document, scan, active, product, *, supplementary=Fa
         )
         or any(is_option_manifest_member(member) for member in members)
     ):
-        return resolved_option_series_matches(document, scan, active)
+        return resolved_option_series_matches(
+            document, scan, active, direction, require_strength,
+        )
     if text(name) and not any(
         isinstance(member, dict) and not observation_removed(member)
         and member.get("instrument_type") == "futures_series"
@@ -1640,12 +1715,14 @@ def matches_resolved_member(member, expected_identity, row, record):
 
 def resolved_hourly_member_matches(
     document, bucket, scan, active, row, record, *, supplementary=False,
+    require_strength=True,
 ):
     market = BRIDGE_MARKETS.get(row["market"], row["market"])
     product = observation_product(row["instrument_type"], market)
     if bucket == "series_observations":
         return resolved_series_matches(
             document, scan, active, product, supplementary=supplementary,
+            direction=row["direction"], require_strength=require_strength,
         )
     if bucket == "subpool_observations":
         candidates = resolved_subpool_hits(
@@ -1687,12 +1764,13 @@ def hourly_scan_is_later(observed, index, base_at, base_index):
 
 
 def resolved_hourly_supplement_matches(
-    document, bucket, scan_index, scan, active, row, record,
+    document, bucket, scan_index, scan, active, row, record, *, require_strength=True,
 ):
     observed = instant(scan.get("observed_at"))
     if scan.get("complete") is True or observed is None or not (
         resolved_hourly_member_matches(
             document, bucket, scan, active, row, record, supplementary=True,
+            require_strength=require_strength,
         )
     ):
         return False
@@ -1712,7 +1790,10 @@ def resolved_hourly_supplement_matches(
         and all(base.get(key) == scan.get(key) for key in scope)
         and (base_at := instant(base.get("observed_at"))) is not None
         and hourly_scan_is_later(observed, scan_index, base_at, base_index)
-        and resolved_hourly_member_matches(document, bucket, base, active, row, record)
+        and resolved_hourly_member_matches(
+            document, bucket, base, active, row, record,
+            require_strength=require_strength,
+        )
         and any(
             matches_resolved_member(member, expected_identity, row, record)
             for member in base.get("members", ())
@@ -1721,7 +1802,9 @@ def resolved_hourly_supplement_matches(
     )
 
 
-def verify_hourly_member_scope(document, match, row, record, cutoff, *, field="labels"):
+def verify_hourly_member_scope(
+    document, match, row, record, cutoff, *, field="labels", require_strength=True,
+):
     bucket, locator_index = match.groups()
     scan_index = int(locator_index)
     scan = location_value(document, f"$.{bucket}[{scan_index}]")
@@ -1749,10 +1832,14 @@ def verify_hourly_member_scope(document, match, row, record, cutoff, *, field="l
         ):
             raise ValueError("own observation class is inactive")
         if ("members" in active or "subpool_coverage" in active) and not (
-            resolved_hourly_member_matches(document, bucket, scan, active, row, record)
+            resolved_hourly_member_matches(
+                document, bucket, scan, active, row, record,
+                require_strength=require_strength,
+            )
             or (field in ("current", "previous", "eligibility")
                 and resolved_hourly_supplement_matches(
                     document, bucket, scan_index, scan, active, row, record,
+                    require_strength=require_strength,
                 ))
         ):
             raise ValueError("own observation member is not in the resolved class")
@@ -1784,6 +1871,11 @@ def verify_hourly_member_scope(document, match, row, record, cutoff, *, field="l
                 or member.get("status") == "conflicting_identity"
                 or member.get("signals") != record.get("signals")
                 or member.get("data_date") != record.get("data_date")
+                or (
+                    require_strength and ("strength" in member or "strength" in record)
+                    and strength_score(member.get("strength"))
+                    != strength_score(record.get("strength"))
+                )
                 or (
                     field == "current" and member.get("temperature") is not None
                     and member["temperature"] != record.get("temperature")
@@ -1850,7 +1942,10 @@ def read_observation_source(
         bucket, scan_index = match.groups()
         scan = location_value(document, f"$.{bucket}[{scan_index}]")
         verify_hourly_member_frames(row, record, scan, path, row_sources)
-        verify_hourly_member_scope(document, match, row, record, cutoff, field=field)
+        verify_hourly_member_scope(
+            document, match, row, record, cutoff, field=field,
+            require_strength=for_paper,
+        )
         if field == "eligibility":
             if proof.get("value") is not True or (
                 observation_product(row["instrument_type"], row["market"]) == "etf"

@@ -1584,6 +1584,8 @@ def test_repository_discipline_version_preserves_observation_rules(
     content = raw.decode()
     assert "多级下钻选池" in content
     assert "反向／杠杆 ETF" in content
+    assert "2026-12-15 细化：全大类统一逐层强度门槛" in content
+    assert "做多 ≥80 且温转热，做空 ≤20 且凉转寒" in content
 
 
 def record_manual_cohorts(home, *, newer=False):

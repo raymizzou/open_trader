@@ -6435,6 +6435,8 @@ def test_threshold_watch_eligibility_requires_verified_direction_label(
     }
     prefix = f"/{direction}/0/direct/0"
     evidence = collection["evidence"]
+    if short:
+        asset["strength"] = evidence[f"{prefix}/strength"]["value"] = 15
     events = [label] if label is not None else []
     asset["signal_events"] = evidence[f"{prefix}/signal_events"]["value"] = events
     temperature = asset["trend"]
@@ -6486,6 +6488,8 @@ def test_daily_reader_uses_cash_alias_for_calendar_only(tmp_path):
     assert api.assess(report)["pending"] == []
 
     report["selection_mode"] = "threshold-v1"
+    local_proof = collection["evidence"]["/long/1/searchable/0/local_strength"]
+    asset["local_strength"] = local_proof["value"] = 82
     parent = {"name": group["name"], "market": "CN", "row_date": basis,
               "strength": 83, "temperature": "温"}
     collection["parent_board"] = {

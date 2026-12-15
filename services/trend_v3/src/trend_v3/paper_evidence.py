@@ -21,6 +21,12 @@ PARENT_DIRECTION_TEMPERATURES = {
 }
 LEADER_DEAD_SIGNAL = "龙头已死"
 BOARD_SEATS = (1, 2)
+LONG_STRENGTH_MIN = Decimal("80")
+SHORT_STRENGTH_MAX = Decimal("20")
+SELECTION_RULE_VERSION = "unified-strength-v1"
+STRENGTH_NUMBER = re.compile(
+    r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
+)
 TAIPEI = ZoneInfo("Asia/Taipei")
 INTEGER_PRODUCTS = {"stock", "etf", "future"}
 REPORT_SCHEMA = "trend-v3-paper-evidence/v1"
@@ -70,22 +76,67 @@ def bridge_projection(report):
                     )
 
 
+def strength_score(value) -> Decimal | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal, str)):
+        return None
+    if isinstance(value, str) and not STRENGTH_NUMBER.fullmatch(value.strip()):
+        return None
+    try:
+        score = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return score if score.is_finite() and 0 <= score <= 100 else None
+
+
+def effective_direction(direction, *, proxy_mode="direct", inverse=False) -> str | None:
+    if direction == "inverse_long" or proxy_mode == "inverse_long" or inverse:
+        return "long"
+    return direction if direction in ("long", "short") else None
+
+
+def strength_meets_direction(
+    value, direction, *, proxy_mode="direct", inverse=False,
+) -> bool:
+    score = strength_score(value)
+    target = effective_direction(direction, proxy_mode=proxy_mode, inverse=inverse)
+    return score is not None and (
+        (target == "long" and score >= LONG_STRENGTH_MIN)
+        or (target == "short" and score <= SHORT_STRENGTH_MAX)
+    )
+
+
+def opening_signal_with_strength(row, direction=None):
+    directions = SIGNALS if direction is None else (direction,)
+    return any(
+        SIGNALS[target][2] in (row.get("signals") or ())
+        and strength_meets_direction(row.get("strength"), target)
+        for target in directions if target in SIGNALS
+    )
+
+
 def class_member_strength_threshold(group_name, direction):
-    """Return the required verified class-page strength for this entry group."""
-    if (group_name, direction) == ("老登资产代表", "long"):
-        return Decimal("80")
+    """Return the verified class-page threshold for a named group."""
+    if text(group_name):
+        target = effective_direction(direction)
+        if target == "long":
+            return LONG_STRENGTH_MIN
+        if target == "short":
+            return SHORT_STRENGTH_MAX
     return None
 
 
 def member_page_strength_eligible(row):
-    threshold = class_member_strength_threshold(row.get("group"), row.get("direction"))
-    if threshold is None:
-        return True
+    target = effective_direction(
+        row.get("direction"), proxy_mode=row.get("proxy_mode", "direct"),
+        inverse=bool(hk_inverse_observation(row)),
+    )
     proof = row.get("class_page_evidence")
-    if not isinstance(proof, dict) or proof.get("state") != "verified":
+    if (
+        not isinstance(proof, dict) or proof.get("state") != "verified"
+        or proof.get("withdrawn") is True
+    ):
         return False
-    score = decimal(proof.get("class_page_strength"))
-    return score is not None and threshold <= score <= 100
+    return strength_meets_direction(proof.get("class_page_strength"), target)
 
 
 def bridge_observations(report, selection, info):
@@ -551,11 +602,7 @@ def parent_class_entry_gap(report, row):
             if isinstance(group, dict) and group.get("name") == row.get("group")
             and group.get("board_strength") is not None
         ), None)
-    if (
-        strength is None or not 0 <= strength <= 100
-        or (direction == "long" and strength < 80)
-        or (direction == "short" and strength > 20)
-    ):
+    if not strength_meets_direction(strength, direction):
         return "parent_class_strength_ineligible"
 
     valid_signals, _ = parse_row_signals(parent_row)

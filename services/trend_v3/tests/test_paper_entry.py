@@ -5628,7 +5628,8 @@ def test_long_observation_signal_includes_boiling():
     assert not paper_evidence.observation_signal("long", "温", "热", ["温转热", ""])
 
 
-def test_dec8_bridge_qualifies_all_verified_laodeng_hits(tmp_path):
+@pytest.mark.parametrize("option_score", [79, 80])
+def test_dec8_bridge_qualifies_all_verified_laodeng_hits(tmp_path, option_score):
     stocks = [
         (code, name, score, current, "stock",
          ["温转热", "开香槟"] if code == "600887.SH" else ["温转热"], "qualified")
@@ -5638,14 +5639,19 @@ def test_dec8_bridge_qualifies_all_verified_laodeng_hits(tmp_path):
     projection, selection, info = dec8_bridge(tmp_path, [
         (LAODENG, 80, "green", stocks),
         ("股指期权", 87, None, [
-            ("90007852", "深证100ETF沽3月4100", 79,
+            ("90007852", "深证100ETF沽3月4100", option_score,
              "热", "option", ["温转热"], "qualified"),
         ]),
     ])
     rows = paper_evidence.bridge_observations(projection, selection, info)
     expected_codes = [stock[0] for stock in stocks] + ["90007852"]
     assert [row["code"] for row in rows] == expected_codes
-    assert all(paper_evidence.member_page_strength_eligible(row) for row in rows)
+    assert all(paper_evidence.member_page_strength_eligible(row) for row in rows[:-1])
+    option = rows[-1]
+    assert paper_evidence.member_page_strength_eligible(option) is (option_score == 80)
+    assert paper_facts.verify_member_page_strength(
+        projection, selection, option, tmp_path,
+    ) is (option_score == 80)
 
 
 @pytest.mark.parametrize(("member", "state"), [
@@ -5827,14 +5833,38 @@ def test_dec8_producer_versions_bind_independently_for_plan_and_handoff(
 
 
 def dec8_component_isolation_fixture(root):
-    return dec8_bridge(root, [
+    bundle = dec8_bridge(root, [
         (LAODENG, 80, "green", [
             ("000651.SZ", "格力电器", 89, "热", "stock", ["温转热"], "qualified"),
         ]),
         ("另一大类", 87, None, [
-            ("600887.SH", "伊利股份", None, "热", "stock", ["温转热"], "qualified"),
+            ("600887.SH", "伊利股份", 92, "热", "stock",
+             ["温转热"], "qualified"),
         ]),
     ])
+    _, selection, _ = bundle
+    bridge = selection["daily_bridge"]
+    _, sibling = bridge["observations"]
+    proof = sibling["class_page_evidence"]
+    relative, _ = proof["evidence_source"].split("#", 1)
+    document = json.loads((root / relative).read_bytes())
+    first, second = document["records"]
+    retain_dec8_component(root, selection, document | {"records": [first]})
+
+    frame = private_input(root / DEC8 / "frames", "sibling.png", {"sibling": True})
+    proof["class_page_source"] = second["class_page_source"] = "frames/sibling.png#row"
+    independent = root / DEC8 / "v02" / "sibling"
+    independent.mkdir(mode=0o700)
+    source = private_input(independent, "component-observations.json", {
+        **document, "records": [second],
+    })
+    proof["evidence_source"] = f"{source.relative_to(root)}#records[0]"
+    for path in (source, frame):
+        bridge["display_sources"].append({
+            "path": str(path.relative_to(root)),
+            "sha256": sha256(path.read_bytes()).hexdigest(),
+        })
+    return bundle
 
 
 @pytest.mark.parametrize(("place", "clock"), [
@@ -5918,7 +5948,7 @@ def test_dec8_certified_intersection_keeps_strength_frame_isolated(
 def test_dec8_mixed_bridge_skips_option_and_numbers_stock_lines(tmp_path):
     projection, selection, info = dec8_bridge(tmp_path, [
         ("股指期权", 87, None, [
-            ("90007852", "深证100ETF沽3月4100", None,
+            ("90007852", "深证100ETF沽3月4100", 80,
              "热", "option", ["温转热"], "qualified"),
         ]),
         (LAODENG, 80, "green", [
@@ -6063,6 +6093,7 @@ def frozen_bridge(
                 "asset": market,
                 "asOfDate": DATA_DAY,
                 "trendTemperatureCurr": "热",
+                "strength": 85,
                 "tickerLabels": ["温转热"] if state == "qualified" else [],
             }
         )

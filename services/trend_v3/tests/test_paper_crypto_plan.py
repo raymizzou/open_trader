@@ -100,6 +100,7 @@ def crypto_bridge(home, *, btc=True, eth=False, stock=False, cutoff=NOW):
                 trendTemperaturePrev="凉",
                 trendTemperatureCurr="寒",
                 tickerLabels=["凉转寒"],
+                strength=15,
             )
             row["facts"]["current"]["value"] = "寒"
             row["facts"]["labels"]["value"] = ["凉转寒"]
@@ -390,7 +391,8 @@ def test_retained_bridge_rechecks_frame_shared_by_strength_and_hourly_signal(
 @pytest.mark.parametrize("gap", [
     None, "removed", "isRemoved", "product", "group", "directory", "proxy",
     "target-signal", "scan-after-cutoff", "pending-class", "old-version", "wrong-date",
-    "later-removed", "later-signals", "later-date", "subpool-later", "series-later",
+    "later-removed", "later-signals", "later-date", "later-strength",
+    "subpool-later", "series-later",
     "other-manifest", "older-capture",
 ])
 def test_retained_visual_bridge_checks_member_and_active_scan(tmp_path, gap):
@@ -401,7 +403,7 @@ def test_retained_visual_bridge_checks_member_and_active_scan(tmp_path, gap):
     member = {
         "instrument_id": row["identity"], "code": row["code"], "market": "CC",
         "instrument_type": "platform_asset", "data_date": DATA_DAY,
-        "signals": ["凉转寒"], "removed": False,
+        "signals": ["凉转寒"], "removed": False, "strength": "15",
     }
     group_name = row["group"]
     earlier = (NOW - timedelta(minutes=2)).isoformat()
@@ -445,6 +447,8 @@ def test_retained_visual_bridge_checks_member_and_active_scan(tmp_path, gap):
             replacement = member | {"signals": []}
         elif gap == "later-date":
             replacement = member | {"data_date": DAY}
+        elif gap == "later-strength":
+            replacement = member | {"strength": "21"}
         newer = scan | {"observed_at": later, "members": [replacement]}
         if gap == "other-manifest":
             newer["manifest_observed_at"] = later
@@ -568,7 +572,7 @@ def test_retained_visual_bridge_respects_resolved_membership(tmp_path, case, all
         member["instrument_type"] = row["instrument_type"] = "option"
         asset["instrument_type"] = "option"
         l2 = {"instrument_id": "s2", "market": "US", "instrument_type": "option_series",
-              "name": "S2", "removed": False, "signals": ["温转热"]}
+              "name": "S2", "removed": False, "strength": 80, "signals": ["温转热"]}
         manifest = scan | {
             "members": [l2], "observed_at": start, "page_timestamp": start,
         }
@@ -685,7 +689,8 @@ def test_retained_bridge_checks_supplementary_visual_member_facts(
         )
     elif bucket == "series_observations":
         l2 = {"name": "S1", "market": "US", "instrument_type": "option_series",
-              "instrument_id": "s1", "removed": False, "signals": ["凉转寒"]}
+              "instrument_id": "s1", "removed": False, "strength": 20,
+              "signals": ["凉转寒"]}
         active.update(
             observed_at=start, page_timestamp=start, first_observed_at=start,
             members=[l2],

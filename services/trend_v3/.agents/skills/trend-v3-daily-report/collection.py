@@ -28,8 +28,10 @@ from trend_v3.paper_evidence import (  # noqa: E402
     SIGNALS,
     TEMPERATURES,
     count_reconciled,
+    effective_direction,
     parent_class_entry_gap,
     parse_row_signals,
+    strength_meets_direction,
 )
 from trend_v3.paper_public import PAPER_REASONS  # noqa: E402
 
@@ -495,6 +497,15 @@ def strength_fields(asset):
     )
 
 
+def gate_watch_strength(card, direction, *, require_local=False):
+    global_score, local_score = strength_fields(card)
+    score = local_score if local_score is not None or require_local else global_score
+    local_withdrawn = "local_strength" in (card.get("_strength_withdrawals") or {})
+    if local_withdrawn or not strength_meets_direction(score, direction):
+        card["watch_eligible"] = False
+        card.setdefault("reason", "标的强度未核实或未达到入选门槛。")
+
+
 def strength_scope(value):
     if not isinstance(value, dict):
         return None
@@ -633,6 +644,12 @@ def reconciled_instruments(group):
             reconciled = reconcile_lookup(asset, aliases)
             reconciled = reconcile_strengths(asset, reconciled, aliases)
             reconciled = dict(reconciled)
+            direction = asset.get("_watch_strength_direction")
+            if direction and reconciled.get("watch_eligible") is True:
+                original_local = strength_fields(asset)[1]
+                gate_watch_strength(
+                    reconciled, direction, require_local=original_local is not None,
+                )
             reconciled["_source_paths"] = list(
                 dict.fromkeys(
                     path for alias in aliases for path in source_paths[id(alias)]
@@ -874,6 +891,7 @@ def dated_projection(report):
                     # These annotations are derived anew from this report's proofs.
                     asset.pop("_strength_field_scopes", None)
                     asset.pop("_strength_withdrawals", None)
+                    asset.pop("_watch_strength_direction", None)
                     asset.pop("_card_current", None)
                     actual = valid_date(asset.get("data_date"))
                     market = asset.get("market")
@@ -1037,11 +1055,7 @@ def dated_projection(report):
                             )
                     if not evidence_bearing:
                         asset.pop("_signal_pending", None)
-                    opening_label = SIGNALS[direction][2]
-                    if not fields_current or (
-                        threshold_mode
-                        and opening_label not in (asset.get("signal_events") or ())
-                    ):
+                    if not fields_current:
                         asset["watch_eligible"] = False
                     if not actual or not target or actual != target:
                         asset["watch_eligible"] = False
@@ -1057,6 +1071,16 @@ def dated_projection(report):
                     })):
                         asset["watch_eligible"] = False
                         asset.setdefault("reason", PAPER_REASONS[gap])
+                    if threshold_mode:
+                        effective = effective_direction(
+                            direction, proxy_mode=asset.get("proxy_mode", "direct"),
+                            inverse=asset.get("inverse_proxy") is True,
+                        )
+                        opening_label = SIGNALS[effective][2]
+                        if opening_label not in (asset.get("signal_events") or ()):
+                            asset["watch_eligible"] = False
+                        asset["_watch_strength_direction"] = effective
+                        gate_watch_strength(asset, effective)
     # Annotate only the final identity/date/lookup-safe direct projection.
     planned = report_signal_plan(report) if "signal_search" in report else None
     for direction in ("long", "short"):

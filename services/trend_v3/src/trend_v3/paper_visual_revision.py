@@ -27,6 +27,7 @@ from .paper_evidence import (
     decimal,
     group_counts,
     instant,
+    opening_signal_with_strength,
     parent_temperature_direction_ok,
     parse_row_signals,
     target,
@@ -316,7 +317,7 @@ def required_children(manifest, direction, kind):
         if kind == "series":
             if (
                 instrument == "option_series" or row.get("requires_series_drilldown")
-            ) and {"温转热", "凉转寒"}.intersection(row.get("signals") or ()):
+            ) and opening_signal_with_strength(row, direction):
                 required[row.get("name", row.get("instrument_id"))] = identity
             continue
         target = direction

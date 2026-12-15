@@ -70,7 +70,12 @@ describes the private journal shared with the official daily report.
   to the short, long, simulation, and Kelly sections in that order.
   For threshold-v1 reports, keep every verified class with strength ≤20
   (short) or ≥80 (long), including zero and boundary values, from the
-  independently frozen financial-assets board at the edition cutoff.
+  independently frozen financial-assets board at the edition cutoff. Apply
+  the same direction thresholds to each subpool, option series, and member.
+  Under a short class, an inverse ETF subpool and its members use the long
+  threshold. Use the member’s verified opening label and strength for
+  eligibility. Preserve recorded observations for reconciliation. Candidate
+  output marks `unified-strength-v1`. The discipline version remains `v3.3`.
   Render individually verified rows from a partial board without ranks.
   Show the class's own verified date beside its strength in the collapsed row
   as `更新日期 YYYY-MM-DD`. Add `待更新` only when the actual date is earlier
