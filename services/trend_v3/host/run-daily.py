@@ -1190,6 +1190,19 @@ def force_hourly_slot(intent_path, intent):
     return marker, reservation
 
 
+def force_hourly_outcome(marker, intent):
+    outcome = marker.get("outcome")
+    if outcome == "not_sent" and "correction_token" in marker:
+        token = marker["correction_token"]
+        if (
+            not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token)
+            or intent.get("confirmed_not_sent") != token
+            or intent["hourly_sent"] is not False
+        ):
+            return "unknown"
+    return outcome
+
+
 def reconcile_force_hourly(intent_path, intent):
     from trend_v3.paper_authority import read_json
 
@@ -1200,7 +1213,9 @@ def reconcile_force_hourly(intent_path, intent):
         saved = read_json(marker)
     except FileNotFoundError:
         return
-    outcome = saved.get("outcome")
+    if any(saved.get(key) != value for key, value in reservation.items()):
+        return
+    outcome = force_hourly_outcome(saved, intent)
     outcomes = {
         "sent": True, "not_sent": False, "unknown": "unknown",
         "skipped_paused": "skipped_paused", DEFERRED_INCIDENT: DEFERRED_INCIDENT,
@@ -1209,10 +1224,11 @@ def reconcile_force_hourly(intent_path, intent):
     if not isinstance(outcome, str) or outcome not in outcomes:
         return
     disposition = outcomes[outcome]
-    if intent["hourly_sent"] != disposition and all(
-        saved.get(key) == value for key, value in reservation.items()
-    ):
+    if outcome != saved["outcome"]:
+        reserve_slot(marker, reservation | {"outcome": "unknown"})
+    if intent["hourly_sent"] != disposition:
         intent["hourly_sent"] = disposition
+        intent.pop("confirmed_not_sent", None)
         reserve_slot(intent_path, intent)
 
 
@@ -1232,16 +1248,20 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
     if read_at is None and callable(at):
         read_at = at
 
+    def restore_unknown_slot():
+        try:
+            reserve_slot(marker, reservation | {"outcome": "unknown"})
+        except OSError:
+            return False
+        return True
+
     def write_slot_outcome(outcome):
         try:
             reserve_slot(marker, reservation | {"outcome": outcome})
         except OSError:
             if outcome == "not_sent" and marked_for_submission:
                 # A failed directory sync can follow a successful replace.
-                try:
-                    reserve_slot(marker, reservation | {"outcome": "unknown"})
-                except OSError:
-                    pass
+                restore_unknown_slot()
             raise
 
     def record_hourly(disposition):
@@ -1253,8 +1273,30 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
             write_slot_outcome(outcome)
             marked_for_submission = outcome == "unknown"
         intent["hourly_sent"] = disposition
+        intent.pop("confirmed_not_sent", None)
         reserve_slot(intent_path, intent)
         return disposition
+
+    def confirm_pre_send_correction():
+        token = uuid.uuid4().hex
+        try:
+            reserve_slot(marker, reservation | {
+                "outcome": "not_sent", "correction_token": token,
+            })
+        except OSError:
+            restore_unknown_slot()
+            return
+        try:
+            reserve_slot(intent_path, intent | {
+                "hourly_sent": False, "confirmed_not_sent": token,
+            })
+        except OSError:
+            if not restore_unknown_slot():
+                # The failed acknowledgment may already be visible after rename.
+                try:
+                    reserve_slot(intent_path, intent | {"hourly_sent": "unknown"})
+                except OSError:
+                    pass
 
     @contextmanager
     def recover_pre_send_write():
@@ -1262,11 +1304,7 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
             yield
         except OSError:
             if marked_for_submission:
-                try:
-                    # Reconciliation treats the dated marker as authoritative.
-                    write_slot_outcome("not_sent")
-                except OSError:
-                    pass
+                confirm_pre_send_correction()
             raise
 
     def skip_if_expired():
@@ -2602,9 +2640,9 @@ def settle_prior_force_intent(home, root, state, day, at):
             saved = read_json(marker)
         except FileNotFoundError:
             saved = {}
-        outcome = saved.get("outcome")
         if any(saved.get(key) != value for key, value in reservation.items()):
             raise DispatchError("prior replacement hourly outcome is unverified")
+        outcome = force_hourly_outcome(saved, intent)
         if outcome == "sent":
             disposition = True
         elif outcome in ("skipped_paused", "skipped_expired"):

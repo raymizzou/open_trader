@@ -1522,7 +1522,8 @@ def test_forced_observation_rechecks_destination_after_reserving(
 @pytest.mark.parametrize("incident", [False, True])
 @pytest.mark.parametrize("failure", [
     "intent_write", "intent_after_write", "corrective_write", "corrective_after_write",
-    "send_timeout",
+    "correction_and_fallback", "correction_intent_write",
+    "correction_intent_after_write", "send_timeout",
 ])
 def test_force_retries_only_a_durably_corrected_pre_send_reservation(
     host, replacement, monkeypatch, incident, failure,
@@ -1541,13 +1542,30 @@ def test_force_retries_only_a_durably_corrected_pre_send_reservation(
             lambda: probe.ProbeResult("window_visible"),
         )
     before = probe.read_probe_state(probe_path)["active_incident"]
-    intent_failed = correction_failed = False
+    intent_failed = correction_failed = fallback_failed = confirmation_failed = False
+    intent_fault = failure.startswith("correction_intent_")
+    unconfirmed = failure == "correction_and_fallback" or intent_fault
+    sync_directory = host.launcher.sync_directory
 
     def fail_reservation_write(path):
-        nonlocal intent_failed, correction_failed
-        if path not in (intent, marker) or not marker.exists() or (
-            json.loads(marker.read_bytes())["outcome"] != "unknown"
+        nonlocal intent_failed, correction_failed, fallback_failed, confirmation_failed
+        if path not in (intent, marker) or not marker.exists():
+            return
+        outcome = json.loads(marker.read_bytes())["outcome"]
+        if (
+            path == marker and outcome == "not_sent" and not fallback_failed
+            and (correction_failed or confirmation_failed)
+            and unconfirmed
         ):
+            fallback_failed = True
+            raise OSError("test fallback marker write failed before replacement")
+        if (
+            path == intent and outcome == "not_sent" and intent_failed
+            and failure == "correction_intent_write" and not confirmation_failed
+        ):
+            confirmation_failed = True
+            raise OSError("test confirmation write failed before replacement")
+        if outcome != "unknown":
             return
         if path == intent and not intent_failed and failure != "intent_after_write":
             intent_failed = True
@@ -1559,7 +1577,7 @@ def test_force_retries_only_a_durably_corrected_pre_send_reservation(
             raise OSError("test corrective marker write failed")
 
     def fail_after_reservation_write(path):
-        nonlocal intent_failed, correction_failed
+        nonlocal intent_failed, correction_failed, confirmation_failed
         if (
             path == intent and failure == "intent_after_write" and not intent_failed
             and json.loads(intent.read_bytes())["hourly_sent"] == "unknown"
@@ -1573,6 +1591,24 @@ def test_force_retries_only_a_durably_corrected_pre_send_reservation(
         ):
             correction_failed = True
             raise OSError("test corrective marker sync failed after replacement")
+        if (
+            path == intent and failure == "correction_intent_after_write"
+            and not confirmation_failed
+            and "confirmed_not_sent" in json.loads(intent.read_bytes())
+        ):
+            confirmation_failed = True
+            raise OSError("test confirmation sync failed after replacement")
+
+    def fail_directory_sync(path):
+        nonlocal correction_failed
+        if (
+            failure == "correction_and_fallback" and path == marker.parent
+            and intent_failed and not correction_failed
+            and json.loads(marker.read_bytes())["outcome"] == "not_sent"
+        ):
+            correction_failed = True
+            raise OSError("test corrective marker directory sync failed")
+        sync_directory(path)
 
     def kill(terminal):
         host.actions.terminal_states[terminal] = "finished"
@@ -1591,24 +1627,39 @@ def test_force_retries_only_a_durably_corrected_pre_send_reservation(
     else:
         host.actions.on_write = fail_reservation_write
         host.actions.after_write = fail_after_reservation_write
+        monkeypatch.setattr(host.launcher, "sync_directory", fail_directory_sync)
         with pytest.raises(host.launcher.DispatchError, match="OSError"):
             force(at)
         assert intent_failed
-        assert correction_failed == failure.startswith("corrective_")
         assert host.actions.send_args == []
         assert probe.read_probe_state(probe_path)["active_incident"] == before
 
     corrected = failure.startswith("intent_")
-    assert json.loads(marker.read_bytes())["outcome"] == (
-        "not_sent" if corrected else "unknown"
-    )
+    saved_marker = json.loads(marker.read_bytes())
+    saved_intent = json.loads(intent.read_bytes())
     host.actions.on_write = lambda _: None
     host.actions.after_write = lambda _: None
+    monkeypatch.setattr(host.launcher, "sync_directory", sync_directory)
     host.actions.send_timeout = False
     result = force(at + timedelta(minutes=1))
     assert result["hourly_delivery"] == ("sent" if corrected else "unknown")
     assert len(host.actions.send_args) == int(corrected or failure == "send_timeout")
     assert intent.exists() != corrected
+    assert correction_failed == (
+        failure.startswith("corrective_") or failure == "correction_and_fallback"
+    )
+    assert confirmation_failed == intent_fault
+    assert fallback_failed == unconfirmed
+    assert saved_marker["outcome"] == (
+        "not_sent" if corrected or unconfirmed else "unknown"
+    )
+    if corrected:
+        assert saved_marker["correction_token"] == saved_intent["confirmed_not_sent"]
+    if unconfirmed:
+        token = saved_marker["correction_token"]
+        assert token != saved_intent.get("confirmed_not_sent")
+        assert json.loads(marker.read_bytes())["outcome"] == "unknown"
+        assert json.loads(intent.read_bytes())["hourly_sent"] == "unknown"
 
 
 def test_direct_recovery_retries_a_proven_pre_send_focus_failure(
@@ -1812,11 +1863,21 @@ def legacy_boot(host, monkeypatch):
     assert host.tick(f"{DAY}T08:00:00").startswith("tab created; terminal=")
     owner = json.loads(launch_file.read_bytes())
 
-    def sync(launch, when, *, rollback=False):
+    def sync(launch, when, *, rollback=False, history_fault=None):
         with monkeypatch.context() as checks, synthetic_delivery_host(checks) as helper:
             checks.setattr(subprocess, "run", run_delivery)
-            checks.setattr(sys.modules["daily_sync"], "metadata", metadata)
+            reader = sys.modules["daily_sync"]
+            checks.setattr(reader, "metadata", metadata)
             checks.setattr(helper, "metadata", metadata)
+            if history_fault is not None:
+                save_history = reader.save_history
+
+                def fail_history_write(home, history):
+                    if history_fault == "after_replace":
+                        save_history(home, history)
+                    raise OSError("test adoption history write failed")
+
+                checks.setattr(reader, "save_history", fail_history_write)
             if rollback:
                 checks.setattr(helper, "delivery_origin_launch", rollback_entry_launch)
                 checks.setattr(
@@ -1877,6 +1938,38 @@ def test_host_sync_rejects_conflicting_legacy_entry_before_adoption(host, legacy
             legacy_boot.owner["launch"], legacy_boot.at + timedelta(minutes=1),
         )
     assert legacy_boot.ledger.read_bytes() == original
+    assert not legacy_boot.wakes
+    assert not (host.state / f"{DAY}.paper-handoff.json").exists()
+
+
+@pytest.mark.parametrize("history_fault", ["before_replace", "after_replace"])
+def test_host_sync_preserves_legacy_confirmation_after_adoption_write_failure(
+    host, legacy_boot, history_fault,
+):
+    launch = legacy_boot.owner["launch"]
+    original_ledger = legacy_boot.ledger.read_bytes()
+    failed_at = legacy_boot.at + timedelta(minutes=1)
+    with pytest.raises(OSError, match="test adoption history write failed"):
+        legacy_boot.sync(launch, failed_at, history_fault=history_fault)
+
+    status = json.loads((host.state / f"{DAY}.host-status.json").read_bytes())
+    assert status["status"] == "pending"
+    sentinel = "0" * 32
+    receipt = json.loads(legacy_boot.upload.read_bytes())
+    if history_fault == "before_replace":
+        assert legacy_boot.ledger.read_bytes() == original_ledger
+        assert receipt == legacy_boot.receipt
+    else:
+        assert receipt == legacy_boot.receipt | {"launch": sentinel}
+    assert receipt["uploaded"] and receipt["bytes_verified"]
+    assert not legacy_boot.wakes
+
+    retried_at = failed_at + timedelta(minutes=1)
+    result = legacy_boot.sync(launch, retried_at)
+    assert result["uploaded"] and result["launch"] == sentinel
+    assert result["path"] == legacy_boot.receipt["path"]
+    assert result["timestamp"] == legacy_boot.receipt["timestamp"]
+    legacy_boot.assert_rollback_readable(legacy_boot.owner, retried_at)
     assert not legacy_boot.wakes
     assert not (host.state / f"{DAY}.paper-handoff.json").exists()
 

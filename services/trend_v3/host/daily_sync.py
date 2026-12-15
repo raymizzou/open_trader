@@ -247,15 +247,27 @@ def delivery_history(home, day, launch, identity, *, adopt_legacy=False):
             receipt = read_json(receipt_path)
         except FileNotFoundError:
             receipt = None
+        migrated = None
         if receipt is not None and receipt.get("day") == day and (
             receipt.get("launch") == legacy
         ):
-            from daily_lifecycle import atomic_json
-
-            atomic_json(receipt_path, receipt | {"launch": LEGACY_RECOVERY_LAUNCH_ID})
-            with directory(state) as fd:
-                os.fsync(fd)
-        save_history(home, history)
+            migrated = receipt | {"launch": LEGACY_RECOVERY_LAUNCH_ID}
+        try:
+            if migrated is not None:
+                save_delivery_state(receipt_path, migrated)
+            save_history(home, history)
+        except OSError:
+            if migrated is not None:
+                try:
+                    # A history sync error can also follow a successful rename.
+                    if read_json(path).get("launch") == legacy and (
+                        read_json(receipt_path) == migrated
+                    ):
+                        save_delivery_state(receipt_path, receipt)
+                except (OSError, ValueError):
+                    # Both receipt forms retain the original confirmation evidence.
+                    pass
+            raise
         return history
     validate_delivery_history(history, day, launch, identity)
     return history
@@ -329,15 +341,19 @@ def validate_delivery_history(history, day, launch, identity):
             raise ValueError("invalid host delivery state")
 
 
-def save_history(home, history):
+def save_delivery_state(path, record):
     from daily_lifecycle import atomic_json
 
+    atomic_json(path, record)
+    with directory(path.parent) as fd:
+        os.fsync(fd)
+
+
+def save_history(home, history):
     path = (
         home / ".config/trend-animals/daily-state" / f"{history['day']}.deliveries.json"
     )
-    atomic_json(path, history)
-    with directory(path.parent) as fd:
-        os.fsync(fd)
+    save_delivery_state(path, history)
 
 
 def file_identity(info):

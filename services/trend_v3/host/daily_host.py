@@ -21,6 +21,7 @@ from daily_lifecycle import atomic_json
 from daily_paper import acknowledge_manual_display, continuing, refresh_display
 from daily_support import SyncDenied, retry_sync, sync_allowed
 from daily_sync import (
+    LEGACY_RECOVERY_LAUNCH_ID,
     PIN,
     VersionedCopy,
     current_delivery,
@@ -299,6 +300,28 @@ def record_corrupt_plan_block(home, root, day, launch, folder, entry, authorize,
         verification,
         authorize_block,
         wake=False, phase=phase, clock=lambda: stamp,
+    )
+
+
+def preserve_historical_upload(path, day):
+    from trend_v3.paper_authority import read_json
+
+    try:
+        receipt = read_json(path)
+    except (FileNotFoundError, ValueError):
+        return False
+    except OSError:
+        # An unavailable receipt may still hold the only confirmation evidence.
+        return True
+    return (
+        receipt.get("day") == day
+        and receipt.get("launch") in (f"host-recovery-{day}", LEGACY_RECOVERY_LAUNCH_ID)
+        and receipt.get("uploaded") is True
+        and receipt.get("bytes_verified") is True
+        and receipt.get("source") == "host Foundation"
+        and isinstance(receipt.get("path"), str)
+        and Path(receipt["path"]).is_absolute()
+        and valid_confirmation(receipt.get("timestamp"))
     )
 
 
@@ -683,7 +706,9 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     upload_path, folder, existing, day, entry_launch, staging,
                 )
             )
-            if not preserve_invalidation:
+            if not preserve_invalidation and not preserve_historical_upload(
+                upload_path, day,
+            ):
                 atomic_json(
                     upload_path,
                     dict(day=day, launch=launch, uploaded=False, timestamp=stamp),
