@@ -574,7 +574,8 @@ def test_synced_rollback_rejects_dirty_prior_snapshot(
 
 
 @pytest.fixture
-def release_cli():
+def release_cli(monkeypatch):
+    monkeypatch.syspath_prepend(str(HOST))
     spec = importlib.util.spec_from_file_location(
         "release_under_test", HOST / "release.py",
     )
@@ -1641,3 +1642,216 @@ def test_invalid_uploaded_revision_blocks_release_with_pending_deliveries(
     assert result["blockers"] == expected
     assert mini.pin.read_bytes() == prior_pin
     assert not (mini.releases / target).exists()
+
+
+def test_force_switch_backs_up_blockers_and_supports_rollback(mini):
+    install_fake_launchd(mini)
+    target = next_release(mini)
+    paths = {
+        mini.state / f"{mini.today}.paper-handoff.json": {"status": "pending"},
+        mini.state / f"{mini.today}.deliveries.json": {
+            "entries": [{"status": "pending"}],
+        },
+        mini.state / f"{mini.today}.companion.json": {"status": "running"},
+    }
+    for path, value in paths.items():
+        write_json(path, value)
+    code, status = run(mini, "status")
+    assert code == 0, status
+    blockers = status["blockers"]
+    assert {item["file"] for item in blockers} == {path.name for path in paths}
+    for flags in ((), ("--apply",)):
+        code, blocked = run(mini, "switch", target, *flags)
+        assert code == 1 and blocked["blockers"] == blockers
+
+    code, plan = run(mini, "switch", target, "--force")
+    assert code == 0 and plan["dry_run"], plan
+    assert plan["overridden_blockers"] == blockers
+    assert not (mini.config / "release-backups").exists()
+    assert mini.sha in mini.pin.read_text()
+
+    code, applied = run(mini, "switch", target, "--force", "--apply")
+    assert code == 0, applied
+    assert applied["verification"]["pin"] == target
+    assert applied["overridden_blockers"] == blockers
+    backup = Path(applied["backup_dir"])
+    for path in paths:
+        assert (backup / "daily-state" / path.name).read_bytes() == path.read_bytes()
+        path.unlink()  # The work settled independently before rollback.
+    code, restored = run(mini, "rollback", str(backup), "--apply")
+    assert code == 0 and restored["verification"]["pin"] == mini.sha, restored
+
+    write_json(next(iter(paths)), {"status": "suppressed"})
+    code, status = run(mini, "status")
+    assert code == 0 and status["blockers"] == [], status
+
+
+@pytest.mark.parametrize(("hour", "exit_code"), [(15, 0), (16, 7)])
+def test_force_switch_reopens_after_verified_release(
+    mini, release_cli, monkeypatch, capsys, hour, exit_code,
+):
+    target = next_release(mini)
+    marker = mini.config / "post-switch-verified"
+    launcher = mini.config / "run-daily.py"
+    launcher.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from daily_release import PIN\n"
+        f"assert PIN == {target!r}\n"
+        f"assert Path({str(marker)!r}).read_text() == PIN\n"
+        f"complete = {exit_code == 0!r}\n"
+        "print(json.dumps(dict(argv=sys.argv[1:], complete=complete, "
+        "old_tab_closed=complete, hourly_delivery='sent' if complete else 'unknown', "
+        "message='launcher result')))\n"
+        f"sys.exit({exit_code})\n"
+    )
+    at = datetime(2026, 12, 15, hour, 0, tzinfo=TAIPEI)
+    expected_day = "2026-12-15" if hour == 15 else "2026-12-16"
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz) if tz is not None else at.replace(tzinfo=None)
+
+    verify = release_cli.verify
+
+    def verify_switch(*args, **kwargs):
+        verification = verify(*args, **kwargs)
+        marker.write_text(verification["pin"])
+        return verification
+
+    monkeypatch.setattr(release_cli, "datetime", FrozenDatetime)
+    monkeypatch.setattr(release_cli, "verify", verify_switch)
+    argv = ["--home", str(mini.home), "--repo", str(mini.repo),
+            "switch", target, "--force", "--reopen-tab"]
+    expected_args = ["--replace-tab", "--result-json", "--force", "--day", expected_day]
+
+    assert release_cli.main(argv) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["reopen_tab"] == {
+        "day": expected_day, "force": True,
+        "command": [sys.executable, str(launcher), *expected_args],
+    }
+    assert not marker.exists()
+
+    assert release_cli.main([*argv, "--apply"]) == bool(exit_code)
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["verification"]["pin"] == target
+    assert Path(applied["backup_dir"]).exists()
+    assert applied["reopen_tab"]["returncode"] == exit_code
+    assert applied["reopen_tab"]["completion"]["argv"] == expected_args
+    expected_delivery = "unknown" if exit_code else "sent"
+    assert applied["reopen_tab"]["hourly_delivery"] == expected_delivery
+    if exit_code:
+        assert "reopening" in applied["error"]
+
+
+def test_reopen_recomputes_taipei_report_day_after_verify(
+    mini, release_cli, monkeypatch, capsys,
+):
+    target = next_release(mini)
+    (mini.config / "run-daily.py").write_text(
+        "import json, sys\nprint(json.dumps(dict(argv=sys.argv[1:], complete=True, "
+        "old_tab_closed=True, hourly_delivery='sent', "
+        "message='replacement active')))\n",
+    )
+    at = datetime(2026, 12, 15, 15, 59, 50, tzinfo=TAIPEI)
+    verify = release_cli.verify
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz) if tz else at.replace(tzinfo=None)
+
+    def verify_across_cutover(*args, **kwargs):
+        nonlocal at
+        result = verify(*args, **kwargs)
+        at += timedelta(seconds=15)
+        return result
+
+    monkeypatch.setattr(release_cli, "datetime", Clock)
+    monkeypatch.setattr(release_cli, "verify", verify_across_cutover)
+    assert release_cli.main([
+        "--home", str(mini.home), "--repo", str(mini.repo), "switch", target,
+        "--force", "--reopen-tab", "--apply",
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    actual = report["reopen_tab"]
+    assert actual["day"] == "2026-12-16"
+    assert actual["completion"]["argv"] == [
+        "--replace-tab", "--result-json", "--force", "--day", "2026-12-16",
+    ]
+
+
+def test_force_switch_captures_blockers_and_bytes_at_mutation_boundary(
+    mini, release_cli, monkeypatch, capsys,
+):
+    target = next_release(mini)
+    originally_pending = mini.state / f"{mini.today}.deliveries.json"
+    new_handoff = mini.state / f"{mini.today}.paper-handoff.json"
+    replaced = mini.state / f"{mini.today}.companion.json"
+    write_json(originally_pending, {"entries": [{"status": "pending"}]})
+    write_json(replaced, {"status": "running", "generation": 1})
+    check_runtime = release_cli.check_runtime
+    boundary_bytes = b'{"status":"running","generation":2}\n'
+    handoff_bytes = b'{"status":"pending","generation":2}\n'
+    advanced = False
+
+    def advance_during_preparation(*args, **kwargs):
+        nonlocal advanced
+        result = check_runtime(*args, **kwargs)
+        if not advanced:
+            advanced = True
+            write_json(originally_pending, {"entries": [{"status": "uploaded"}]})
+            temporary = replaced.with_suffix(".tmp")
+            temporary.write_bytes(boundary_bytes)
+            temporary.replace(replaced)
+            new_handoff.write_bytes(handoff_bytes)
+        return result
+
+    monkeypatch.setattr(release_cli, "check_runtime", advance_during_preparation)
+    assert release_cli.main([
+        "--home", str(mini.home), "--repo", str(mini.repo), "switch", target,
+        "--force", "--apply",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["overridden_blockers"] == [
+        {"file": replaced.name, "kind": "companion"},
+        {"file": new_handoff.name, "kind": "paper-handoff"},
+    ]
+    copied = Path(result["backup_dir"]) / "daily-state"
+    assert {item.name: item.read_bytes() for item in copied.iterdir()} == {
+        replaced.name: boundary_bytes, new_handoff.name: handoff_bytes,
+    }
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_force_switch_rejects_fifo_without_blocking_or_mutation(mini, apply):
+    target = next_release(mini)
+    before = mini.pin.read_bytes(), mini.sop.read_bytes()
+    fifo = mini.state / f"{mini.today}.paper-handoff.json"
+    os.mkfifo(fifo, 0o600)
+
+    def invoke(*args):
+        return subprocess.run(
+            [sys.executable, str(HOST / "release.py"), "--home", str(mini.home),
+             "--repo", str(mini.repo), *args],
+            env=os.environ | {"HOME": str(mini.home), "PATH": mini.path},
+            text=True, capture_output=True, check=False, timeout=4,
+        )
+
+    argv = ["switch", target, "--force"]
+    if apply:
+        argv.append("--apply")
+    result = invoke(*argv)
+    assert result.returncode == 1, result.stdout
+    assert fifo.name in json.loads(result.stdout)["error"]
+    assert not (mini.releases / target).exists()
+    assert not (mini.config / "release-backups").exists()
+    assert (mini.pin.read_bytes(), mini.sop.read_bytes()) == before
+
+    status = invoke("status")
+    assert status.returncode == 0, status.stdout
+    assert {"file": fifo.name, "kind": "unknown"} in json.loads(
+        status.stdout,
+    )["blockers"]

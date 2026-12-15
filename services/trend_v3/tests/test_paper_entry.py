@@ -10300,7 +10300,8 @@ def test_operator_transcript_quotation_cannot_promote_execution_handoff(
     assert sdk.writes == []
 
     live["status"]["state"] = "done"
-    if proof in {"public-file", "symlink"}:
+    if proof != "absent":
+        # Unverified journal evidence must be cleared before a fresh request.
         assert scan(4)["status"] == "pending"
         assert boundary.wakes == []
         journal_path.unlink()

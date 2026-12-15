@@ -130,6 +130,22 @@ Use `--sync-host` when updating the installed launch and sync helpers. Add
 `--check-launchd` to verification. Use `--skip-checkout` to require an existing
 snapshot. Global `--home` and `--repo` overrides go before the subcommand.
 
+With explicit operator authorization, use
+`release.py switch <SHA> --force [--reopen-tab] [--sync-host] --apply` for a
+force cutover. Preview the same command without `--apply`. The output lists
+`overridden_blockers`, and the backup includes the blocker JSON files under
+`backup_dir/daily-state`. A held companion lock or live `daily_host.py --boot`
+writer blocks preview and apply. Apply checks both before creating its backup.
+Use `--reopen-tab` to run the installed launcher
+with the verified Python interpreter and the active Taipei report day after
+release verification. Reopening reads the launcher's `--result-json` status
+for tab closure and hourly delivery in both modes. Include `--sync-host` if
+the installed launcher lacks this option.
+If reopening fails, the command exits 1 and reports the verified switch,
+launcher output or error, and backup path. Rollback restores release files
+and skill links after in-flight work settles. The blocker copies remain
+available in the backup for inspection.
+
 The switch plan lists interactive skill changes in both `~/.codex/skills/`
 and `~/.gemini/config/skills/`. On apply, each managed skill points to
 `skill-releases/<PIN>/services/trend_v3/.agents/skills/<skill>`. The switch
@@ -161,6 +177,48 @@ An optional `--day YYYY-MM-DD` must equal that day. Use tomorrow's date from
 verified Herdr space, pinned SOP, idle original session, and dispatch and sync
 locks. It stops for protective markers, active processes, an unknown handoff,
 a running scheduled exit, an actionable plan or saved trading activity.
+
+For an explicitly authorized force replacement, use the installed
+`run-daily.py --replace-tab --force [--day YYYY-MM-DD]`. It verifies the active
+day, Codex, the pinned SOP and the local Herdr space. It stops verified
+same-day terminals, prepares the replacement, and closes the old tabs before
+committing the new launch and sending the current hourly observation. It
+archives the old launch, attempted marker, handoff, send journal and
+replacement intent with collision-safe names. It retains the delivery ledger,
+published report history, paper state and manual-trade SQLite databases. A
+running scheduled danger exit or unverifiable terminal stops the replacement.
+After the old terminals stop, the launcher waits up to five seconds for the
+hourly and same-day sync locks.
+
+The force launcher records the replacement intent before stopping old
+terminals. Repeat the force command on the active day to reconcile an
+interrupted replacement. After 16:00 Taipei, repeat it with `--day` set to the
+prior report day to settle a committed replacement with a proven terminal
+slot outcome, including a confirmed pause. Settlement uses the release
+recorded in the committed receipt and only updates local state. An unverified
+send remains reserved for inspection. Visual
+pauses and inconclusive WeChat probes use the corresponding scheduler
+restrictions. A detached companion checks the installed pin before a sync
+tick and releases its lock when superseded. A held companion lock or running
+boot writer blocks forced replacement. The force command delivers an eligible
+WeChat incident-recovery prompt directly to the verified replacement in the
+current slot. At 16:00 Taipei, recovery requires the outgoing report day's
+original tab to pass the scheduler's availability check. Ordinary mid-hour
+invocations preserve the normal hourly schedule. A retained unknown send
+reserves its own slot while later hours proceed after ownership commits. The
+next scheduled observation or host sync can adopt the first boot-recovery
+ledger under the sync lock. It stores the historical origin in
+`legacy_recovery_launch` and keeps the ledger readable by the rollback release.
+The force command records the active hourly slot before submission so the
+private no-QR notice uses the same hour and one-notice limit.
+
+When a first upload finds the original tab busy, the handoff retains
+`needs_notice` so a later holdings refresh can send it when the tab is idle.
+A refresh with no notice due, send history, or plan work records `suppressed`.
+That state clears the release blocker and grants no paper handoff authority.
+If owner, send-journal, or plan evidence is indeterminate, the handoff stays
+pending. The host preserves an invalid send journal for inspection. A
+confirmed send consumes the pending wake.
 
 The host records its replacement intent before opening the new tab. The new
 session waits for the hourly observation command until ownership and delivery

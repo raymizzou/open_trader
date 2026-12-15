@@ -265,6 +265,23 @@ checkout to inspect, plan, apply, and verify an authorized Mini release. Run
 switch. Record the reported backup directory and use it for an authorized
 rollback. Run the appropriate read-only checks below after either operation.
 
+For an explicitly authorized force cutover, preview
+`release.py switch <SHA> --force [--reopen-tab] [--sync-host]` and add
+`--apply` after checking `overridden_blockers` and the tab plan. The exact-SHA
+CI, clean snapshot, SOP, runtime, skill, and backup checks still apply. The
+backup includes any blocker JSON present when applying the switch. With
+`--reopen-tab`, the installed launcher runs after release verification,
+computes the active Taipei report day at that point, and replaces its tab on
+the new pin. The launcher delivers eligible incident recovery before the force
+command returns, including mid-hour. At 16:00 Taipei it checks the outgoing
+original tab before recovery. The launcher retains both historical SQLite
+ledgers and stops for an
+active scheduled danger exit. Force switch preview, apply, and tab replacement
+require free companion locks and no running `daily_host.py --boot` writer.
+A refusal for either condition during apply leaves the previous rollback backup
+as the latest one. If reopening is incomplete, preserve the verified release
+and backup details and inspect the replacement intent and hourly disposition.
+
 `release.py switch` links interactive Codex and AGY skills from
 `~/.codex/skills/` and `~/.gemini/config/skills/` to the active
 `skill-releases/<PIN>/services/trend_v3/.agents/skills/<skill>`. The backup
@@ -288,8 +305,9 @@ using their immutable launch-bound `skill-releases/<LAUNCH_SHA>` snapshot.
 3. Before changing the active pin or its runtime, perform a read-only check for
    pending uploads, holdings refreshes, and active or pending original-tab handoffs.
    Include any companion still running from the previous report day. Let work
-   bound to the active pin settle. Defer the switch if you cannot confirm that
-   this work has finished. Back up the installed files you will change. Point
+   bound to the active pin settle before an ordinary switch. Use the force
+   path above only with explicit authorization. Back up the installed files
+   you will change. Point
    `PIN` and `SERVICE_ROOT` in `daily_release.py` to the approved release. In the
    same switch, follow the scheduled SOP's full replacement rule. Update every
    release SHA reference in the SOP as one set, including all `skill-releases/<SHA>/`

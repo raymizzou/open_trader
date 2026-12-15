@@ -1,6 +1,7 @@
 """Trusted date-bound display sync and original-tab planning notifications."""
 
 import argparse
+import ast
 import fcntl
 import json
 import math
@@ -14,15 +15,19 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import daily_release
 from daily_handoff import check_handoff
 from daily_lifecycle import atomic_json
 from daily_paper import acknowledge_manual_display, continuing, refresh_display
 from daily_support import SyncDenied, retry_sync, sync_allowed
 from daily_sync import (
+    LEGACY_RECOVERY_LAUNCH_ID,
     PIN,
+    LegacyAdoptionError,
     VersionedCopy,
     current_delivery,
     delivery_history,
+    delivery_origin_launch,
     delivery_release,
     directory,
     folder_identity,
@@ -39,6 +44,35 @@ from daily_sync import (
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
+
+
+def installed_release_pin(home):
+    path = home / ".config/trend-animals/daily_release.py"
+    try:
+        source = read_file(path)
+    except FileNotFoundError:
+        if getattr(daily_release, "__file__", None) is None:
+            return None  # The offline host fixtures inject an in-memory release.
+        raise ValueError("installed daily release pin is unverified") from None
+    try:
+        pins = [
+            node.value for node in ast.parse(source).body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "PIN"
+                    for target in node.targets)
+        ]
+        [pin] = pins
+        value = ast.literal_eval(pin)
+        if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value):
+            return value
+    except (SyntaxError, ValueError):
+        pass
+    raise ValueError("installed daily release pin is unverified")
+
+
+def release_superseded(home):
+    installed = installed_release_pin(home)
+    return installed is not None and installed != PIN
 
 
 def report_day_edition(verification, day):
@@ -270,6 +304,28 @@ def record_corrupt_plan_block(home, root, day, launch, folder, entry, authorize,
     )
 
 
+def preserve_historical_upload(path, day):
+    from trend_v3.paper_authority import read_json
+
+    try:
+        receipt = read_json(path)
+    except (FileNotFoundError, ValueError):
+        return False
+    except OSError:
+        # An unavailable receipt may still hold the only confirmation evidence.
+        return True
+    return (
+        receipt.get("day") == day
+        and receipt.get("launch") in (f"host-recovery-{day}", LEGACY_RECOVERY_LAUNCH_ID)
+        and receipt.get("uploaded") is True
+        and receipt.get("bytes_verified") is True
+        and receipt.get("source") == "host Foundation"
+        and isinstance(receipt.get("path"), str)
+        and Path(receipt["path"]).is_absolute()
+        and valid_confirmation(receipt.get("timestamp"))
+    )
+
+
 def host_sync_once(home, day, launch, now=None, *, manual_only=False):
     from trend_v3.paper_authority import read_json
     from trend_v3.paper_store import handoff_plan_conflict
@@ -277,11 +333,15 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
     # Validate date before constructing any path.
     if datetime.fromisoformat(day).date().isoformat() != day:
         raise ValueError("invalid date")
+    if release_superseded(home):
+        raise SyncDenied("host release was superseded")
     root = home / ".local/share/trend-animals"
     state = home / ".config/trend-animals/daily-state"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / f"{day}.sync.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if release_superseded(home):
+            raise SyncDenied("host release was superseded")
         try:
             record = read_json(state / f"{day}.launch.json")
         except FileNotFoundError:
@@ -309,7 +369,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             if not pinned.exists():
                 atomic_json(pinned, {k: identity[k] for k in keys})
 
-            history = delivery_history(home, day, launch, identity)
+            history = delivery_history(home, day, launch, identity, adopt_legacy=True)
             staging = history.get("staging")
             at = (
                 datetime.fromtimestamp(now, TAIPEI)
@@ -317,7 +377,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             )
             rev_name = latest_revision_name(root, day)
             existing = current_delivery(history, rev_name)
-            entry_launch = existing.get("launch", launch) if existing else launch
+            entry_launch = delivery_origin_launch(existing, launch)
             expected_release = delivery_release(
                 folder, existing, active_release=PIN, active_launch=launch,
                 staging=staging, allow_staged_manual=manual_only,
@@ -647,7 +707,10 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     upload_path, folder, existing, day, entry_launch, staging,
                 )
             )
-            if not preserve_invalidation:
+            preserve_legacy = isinstance(error, LegacyAdoptionError) and (
+                preserve_historical_upload(upload_path, day)
+            )
+            if not preserve_invalidation and not preserve_legacy:
                 atomic_json(
                     upload_path,
                     dict(day=day, launch=launch, uploaded=False, timestamp=stamp),
@@ -680,9 +743,11 @@ def sync_manual_delivery(home, now):
 
 
 def companion(home, day, launch, window=86400, interval=60):
+    installed_release_pin(home)
     state = home / ".config/trend-animals/daily-state"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     root = home / ".local/share/trend-animals"
+    receipt = state / f"{day}.companion.json"
     with (state / f"{day}.host.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -690,34 +755,54 @@ def companion(home, day, launch, window=86400, interval=60):
             return "already running"
         deadline = time.monotonic() + window
         while time.monotonic() < deadline:
+            if release_superseded(home):
+                break
             launch_path = state / f"{day}.launch.json"
-            if launch_path.exists():
-                launch = json.loads(read_file(launch_path))["launch"]
             try:
-                host_sync_once(home, day, launch)
+                candidate = json.loads(read_file(launch_path))["launch"]
+            except FileNotFoundError:
+                candidate = launch
+            try:
+                host_sync_once(home, day, candidate)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                 pass
+            if release_superseded(home):
+                break
+            launch = candidate
             # Copy the last terminal update before stopping after midnight.
             # The original report identity and launch remain fixed.
             release = companion_release(home, root, day, launch)
             if not continuing(root, day, datetime.now(TAIPEI), release=release):
                 break
             atomic_json(
-                state / f"{day}.companion.json",
+                receipt,
                 dict(
                     day=day,
                     launch=launch,
                     pid=os.getpid(),
+                    release=PIN,
                     status="waiting",
                     next_check=time.time() + interval,
                     deadline=deadline,
                 ),
             )
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
-        atomic_json(
-            state / f"{day}.companion.json",
-            dict(day=day, launch=launch, status="stopped", timestamp=time.time()),
-        )
+        if release_superseded(home):
+            try:
+                previous = json.loads(read_file(receipt))
+            except FileNotFoundError:
+                previous = {"pid": os.getpid()}
+            except (OSError, ValueError):
+                return "stopped"
+            if (
+                not isinstance(previous, dict) or previous.get("pid") != os.getpid()
+                or previous.get("release", PIN) != PIN
+            ):
+                return "stopped"
+        atomic_json(receipt, dict(
+            day=day, launch=launch, pid=os.getpid(), release=PIN, status="stopped",
+            timestamp=time.time(),
+        ))
     return "stopped"
 
 
@@ -787,6 +872,8 @@ def boot_sync(home, now):
     for candidate in days:
         day = candidate.isoformat()
         try:
+            if release_superseded(home):
+                raise ValueError("host release was superseded")
             try:
                 launch = scheduled_launch(home, root, day)["launch"]
             except FileNotFoundError:

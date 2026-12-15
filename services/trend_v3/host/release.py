@@ -19,7 +19,7 @@ import sys
 import tempfile
 import tomllib
 from collections import Counter, defaultdict
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -164,10 +164,12 @@ def read_object(path):
     return value
 
 
+def active_report_day(at):
+    return at.date() + timedelta(days=int(at.hour >= 16))
+
+
 def report_cutoff_day():
-    at = datetime.now(TAIPEI)
-    active_day = at.date() + timedelta(days=1) if at.hour >= 16 else at.date()
-    return (active_day - timedelta(days=1)).isoformat()
+    return (active_report_day(datetime.now(TAIPEI)) - timedelta(days=1)).isoformat()
 
 
 def within_report_window(name, cutoff):
@@ -233,7 +235,15 @@ def host_lock_blocker(path):
     return None
 
 
-def inflight(config):
+def read_blocker_bytes(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ReleaseError(f"blocker is not a regular file: {path.name}")
+        return source.read()
+
+
+def inflight(config, *, captured_files=None, strict_files=False):
     specs = {
         "deliveries": deliveries_pending,
         "host-status": lambda entry: entry["status"] == "pending",
@@ -267,15 +277,29 @@ def inflight(config):
         ):
             continue
         try:
-            value = read_object(path)
+            data = read_blocker_bytes(path)
+        except FileNotFoundError:
+            continue
+        except (OSError, ReleaseError) as exc:
+            if strict_files or captured_files is not None:
+                raise ReleaseError(f"{path.name}: blocker file is unverified") from exc
+            blockers.append({"file": path.name, "kind": "unknown"})
+            continue
+        try:
+            value = json.loads(data.decode())
+            if not isinstance(value, dict):
+                raise ReleaseError("blocker must contain a JSON object")
             if kind in {"host-status", "paper-handoff", "companion"} and not isinstance(
                 value.get("status"), str
             ):
                 raise ReleaseError(f"{kind} status must be a string")
-            if specs[kind](value):
-                blockers.append({"file": path.name, "kind": kind})
+            if not specs[kind](value):
+                continue
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            blockers.append({"file": path.name, "kind": "unknown"})
+            kind = "unknown"
+        blockers.append({"file": path.name, "kind": kind})
+        if captured_files is not None:
+            captured_files[path.name] = data
     return blockers
 
 
@@ -1032,23 +1056,97 @@ def mutation_lock(config):
         yield
 
 
-def mutate(home, apply, action, *args):
+def mutate(home, apply, action, *args, force=False):
     config = home / CONFIG
-    blockers = inflight(config)
-    if blockers:
+    blockers = inflight(config, strict_files=force)
+    if blockers and not force:
         return {"error": "in-flight work must settle", "blockers": blockers}
     if not apply:
-        return action(home, *args)
+        overrides = {"overridden_blockers": blockers} if force else {}
+        return action(home, *args, **overrides)
     with mutation_lock(config):
-        blockers = inflight(config)
-        if blockers:
+        blockers = inflight(config, strict_files=force)
+        if blockers and not force:
             return {"error": "in-flight work must settle", "blockers": blockers}
-        return action(home, *args)
+        overrides = {"overridden_blockers": blockers} if force else {}
+        return action(home, *args, **overrides)
 
 
-def switch(home, repo, args):
+def backup_blockers(backup, files):
+    if not files:
+        return
+    folder = backup / "daily-state"
+    folder.mkdir(mode=0o700)
+    for name, data in files.items():
+        atomic_write(folder / name, data)
+
+
+def lock_cutover_companions(stack, state, blockers, *, create=True):
+    if create:
+        state.mkdir(mode=0o700, exist_ok=True)
+    elif not state.exists():
+        return
+    at = datetime.now(TAIPEI)
+    days = {at.date().isoformat(), (at.date() + timedelta(days=1)).isoformat()}
+    names = [path.name for path in state.iterdir()
+             if path.name.endswith((".host.lock", ".companion.json"))]
+    names.extend(blocker["file"] for blocker in blockers)
+    for name in names:
+        if match := re.match(r"(\d{4}-\d{2}-\d{2})\.", name):
+            days.add(match[1])
+    for day in sorted(days):
+        path = state / f"{day}.host.lock"
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if create:
+            flags |= os.O_CREAT
+        try:
+            fd = os.open(path, flags, 0o600)
+        except FileNotFoundError:
+            if create:
+                raise
+            continue
+        lock = stack.enter_context(os.fdopen(fd, "rb"))
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ReleaseError(f"companion lock is not a regular file: {path.name}")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # A receipt does not prove that its PID owns the kernel lock.
+            raise ReleaseError(
+                f"active companion lock prevents force switch: {day}",
+            ) from None
+
+
+def require_no_boot_writer(home):
+    from daily_wechat_probe import host_boot_running
+
+    try:
+        active = host_boot_running(home)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ReleaseError("daily host boot writer could not be verified") from None
+    if active:
+        raise ReleaseError("active daily host boot writer prevents force switch")
+
+
+def reopen_tab_plan(config, day, force, interpreter):
+    argv = [
+        *interpreter, str(config / "run-daily.py"), "--replace-tab", "--result-json",
+    ]
+    if force:
+        argv.append("--force")
+    return {"day": day, "force": force, "command": [*argv, "--day", day]}
+
+
+def switch(home, repo, args, *, overridden_blockers=None):
     config = home / CONFIG
     sha = require_sha(args.sha)
+    if overridden_blockers is not None:
+        require_no_boot_writer(home)
+        with ExitStack() as preview_locks:
+            lock_cutover_companions(
+                preview_locks, config / "daily-state", overridden_blockers,
+                create=False,
+            )
     if args.reload_launchd and not args.with_schedule:
         require_hourly_schedule(plistlib.loads(daily_plist(home).read_bytes()))
     releases = config / "skill-releases"
@@ -1118,11 +1216,32 @@ def switch(home, repo, args):
     plan = {"dry_run": not args.apply, "target_pin": sha, "prior_pin": prior,
             "checkout": checkout, "runtime": runtime, "files": sorted(planned_files),
             "reload_launchd": args.reload_launchd, "skills": skill_plan}
+    if overridden_blockers is not None:
+        plan["overridden_blockers"] = overridden_blockers
+    if args.reopen_tab:
+        day = active_report_day(datetime.now(TAIPEI)).isoformat()
+        interpreters = runtime if isinstance(runtime, list) else runtime["interpreters"]
+        plan["reopen_tab"] = reopen_tab_plan(
+            config, day, args.force, interpreters[0]["interpreter"],
+        )
     if not args.apply:
         return plan
-    backup, manifest = backup_release(home, files, prior, sha, skill_plan)
     paths = host_paths(home)
+    companion_locks = ExitStack()
+    backup = None
     try:
+        if overridden_blockers is not None:
+            captured_files = {}
+            plan["overridden_blockers"] = inflight(
+                config, captured_files=captured_files,
+            )
+            lock_cutover_companions(
+                companion_locks, config / "daily-state", plan["overridden_blockers"],
+            )
+            require_no_boot_writer(home)
+        backup, manifest = backup_release(home, files, prior, sha, skill_plan)
+        if overridden_blockers is not None:
+            backup_blockers(backup, captured_files)
         if args.reload_launchd:
             # Rollback must reload even if this switch stops during launchd work.
             manifest["launchd_reloaded"] = True
@@ -1136,9 +1255,53 @@ def switch(home, repo, args):
         if args.reload_launchd:
             bootstrap(home)
         plan["verification"] = verify(home, sha, prior, args.reload_launchd)
+        if args.reopen_tab:
+            companion_locks.close()
+            plan["switched"] = True
+            day = active_report_day(datetime.now(TAIPEI)).isoformat()
+            reopen = plan["reopen_tab"] = reopen_tab_plan(
+                config, day, args.force,
+                plan["verification"]["interpreters"][0]["interpreter"],
+            )
+            try:
+                result = command(
+                    *reopen["command"], check=False, timeout=120,
+                    env=os.environ | {
+                        "HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1",
+                    },
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ReleaseError(f"tab reopening failed: {exc}") from exc
+            reopen.update(returncode=result.returncode, stdout=result.stdout,
+                          stderr=result.stderr)
+            try:
+                completion = json.loads(result.stdout)
+            except ValueError:
+                completion = None
+            reopen["completion"] = completion
+            details = completion if isinstance(completion, dict) else {}
+            reopen["hourly_delivery"] = details.get("hourly_delivery", "unverified")
+            allowed = ("sent", "skipped_expired")
+            if args.force:
+                allowed += ("skipped_paused", "deferred_incident_recovery")
+            if (
+                details.get("complete") is not True
+                or details.get("old_tab_closed") is not True
+                or reopen["hourly_delivery"] not in allowed
+            ):
+                reason = details.get(
+                    "message", "launcher completion status unavailable",
+                )
+                raise ReleaseError(f"tab reopening incomplete: {reason}")
+            if result.returncode:
+                raise ReleaseError(f"tab reopening failed (exit {result.returncode})")
     except (OSError, ValueError) as exc:
         plan["error"] = str(exc)
-    return plan | {"backup_dir": str(backup)}
+    finally:
+        companion_locks.close()
+    if backup is not None:
+        plan["backup_dir"] = str(backup)
+    return plan
 
 
 
@@ -1545,7 +1708,7 @@ def main(argv=None):
     switch_args.add_argument("--apply", action="store_true")
     verify_args.add_argument("--check-launchd", action="store_true")
     for flag in ("sync-host", "with-lifecycle", "with-schedule", "reload-launchd",
-                 "skip-checkout"):
+                 "skip-checkout", "force", "reopen-tab"):
         switch_args.add_argument(f"--{flag}", action="store_true")
     rollback_args = commands.add_parser("rollback")
     rollback_args.add_argument("backup", type=Path, nargs="?")
@@ -1561,7 +1724,9 @@ def main(argv=None):
         elif args.command == "verify":
             report = verify(home, args.sha, args.prior_sha, args.check_launchd)
         elif args.command == "switch":
-            report = mutate(home, args.apply, switch, args.repo.resolve(), args)
+            report = mutate(
+                home, args.apply, switch, args.repo.resolve(), args, force=args.force,
+            )
         elif args.command == "rollback":
             report = mutate(home, args.apply, rollback, args.repo.resolve(), args)
         else:

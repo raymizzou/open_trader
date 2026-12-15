@@ -20,6 +20,10 @@ from daily_release import PIN
 from daily_support import SyncDenied
 
 
+class LegacyAdoptionError(OSError):
+    pass
+
+
 @contextmanager
 def directory(path):
     """Walk from / using descriptors; reject symlinks at every component."""
@@ -148,6 +152,7 @@ def latest_report(root, day, *, release=None):
 
 
 IDENTITY_KEYS = ("path", "device", "inode", "owner", "role")
+LEGACY_RECOVERY_LAUNCH_ID = "0" * 32
 
 
 def stable_identity(value):
@@ -188,9 +193,11 @@ def _valid_manual_events(value):
     )
 
 
-def delivery_history(home, day, launch, identity):
+def delivery_history(home, day, launch, identity, *, adopt_legacy=False):
     from trend_v3.paper_authority import read_json
 
+    if launch == LEGACY_RECOVERY_LAUNCH_ID:
+        raise SyncDenied("legacy delivery launch cannot be current")
     state = home / ".config/trend-animals/daily-state"
     with directory(state) as fd:
         info = os.fstat(fd)
@@ -206,6 +213,72 @@ def delivery_history(home, day, launch, identity):
             entries=[],
         )
     history = read_json(path)
+    legacy = f"host-recovery-{day}"
+    if adopt_legacy and native_launch_id(launch) and history.get("launch") == legacy:
+        from trend_v3.paper_authority import scheduled_launch
+
+        # Only callers holding the day's sync lock can transfer this ledger.
+        root = home / ".local/share/trend-animals"
+        owner = scheduled_launch(home, root, day)
+        if (
+            owner["launch"] != launch or owner.get("prior_launches")
+            or "prior_launches" in history
+            or os.path.lexists(state / f"{day}.replace-intent.json")
+            or history.get("legacy_recovery_launch", legacy) != legacy
+            or not isinstance(history.get("entries"), list)
+        ):
+            raise SyncDenied("legacy delivery ownership is unverified")
+        entries = []
+        for entry in history["entries"]:
+            if (
+                not isinstance(entry, dict)
+                or entry.get("launch", legacy) != legacy
+                or entry.get("legacy_recovery_launch", legacy) != legacy
+            ):
+                raise SyncDenied("legacy delivery ownership is unverified")
+            # Older readers use the launch field to separate historical delivery.
+            entries.append(entry | {
+                "launch": LEGACY_RECOVERY_LAUNCH_ID, "legacy_recovery_launch": legacy,
+            })
+        history |= {
+            "launch": launch, "prior_launches": [LEGACY_RECOVERY_LAUNCH_ID],
+            "legacy_recovery_launch": legacy, "entries": entries,
+        }
+        validate_delivery_history(history, day, launch, identity)
+        # Publish the receipt first so a retry can still adopt the old ledger.
+        receipt_path = state / f"{day}.upload.json"
+        migrated = None
+        try:
+            try:
+                receipt = read_json(receipt_path)
+            except FileNotFoundError:
+                receipt = None
+            if receipt is not None and receipt.get("day") == day and (
+                receipt.get("launch") == legacy
+            ):
+                migrated = receipt | {"launch": LEGACY_RECOVERY_LAUNCH_ID}
+                save_delivery_state(receipt_path, migrated)
+            save_history(home, history)
+        except OSError as error:
+            if migrated is not None:
+                try:
+                    # A history sync error can also follow a successful rename.
+                    if read_json(path).get("launch") == legacy and (
+                        read_json(receipt_path) == migrated
+                    ):
+                        save_delivery_state(receipt_path, receipt)
+                except (OSError, ValueError):
+                    # Both receipt forms retain the original confirmation evidence.
+                    pass
+            raise LegacyAdoptionError(str(error)) from error
+        return history
+    validate_delivery_history(history, day, launch, identity)
+    return history
+
+
+def validate_delivery_history(history, day, launch, identity):
+    if launch == LEGACY_RECOVERY_LAUNCH_ID:
+        raise SyncDenied("legacy delivery launch cannot be current")
     if (
         history.get("schema") != 1
         or history.get("day") != day
@@ -215,17 +288,37 @@ def delivery_history(home, day, launch, identity):
     ):
         raise SyncDenied("host delivery history scope changed")
     prior = history.get("prior_launches", [])
+    legacy = f"host-recovery-{day}"
     if not isinstance(prior, list) or not all(native_launch_id(item) for item in prior):
         raise ValueError("invalid host delivery launch history")
+    if "legacy_recovery_launch" in history and (
+        history["legacy_recovery_launch"] != legacy or not native_launch_id(launch)
+    ):
+        raise ValueError("invalid legacy delivery launch history")
+    has_legacy_origin = history.get("legacy_recovery_launch") == legacy
+    if LEGACY_RECOVERY_LAUNCH_ID in prior and not has_legacy_origin:
+        raise ValueError("invalid legacy delivery launch history")
+    allowed_launches = (launch, *prior)
     names = set()
     for entry in history["entries"]:
         if not isinstance(entry, dict):
             raise ValueError("invalid host delivery entry")
+        entry_launch = entry.get("launch")
         if (
-            "launch" in entry and not native_launch_id(entry["launch"])
-            or prior and entry.get("launch") not in (launch, *prior)
+            "launch" in entry and not native_launch_id(entry_launch)
+            or prior and entry_launch not in allowed_launches
         ):
             raise ValueError("invalid host delivery launch")
+        if (
+            "legacy_recovery_launch" in entry
+            or entry_launch == LEGACY_RECOVERY_LAUNCH_ID
+        ) and (
+            entry.get("legacy_recovery_launch") != legacy
+            or not has_legacy_origin
+            or entry_launch != LEGACY_RECOVERY_LAUNCH_ID
+            or entry_launch not in prior
+        ):
+            raise ValueError("invalid legacy delivery entry launch")
         name = entry.get("basename")
         delivery_number(day, name)
         if name in names or entry.get("origin") != "host Foundation":
@@ -249,18 +342,21 @@ def delivery_history(home, day, launch, identity):
             or not _valid_manual_events(entry.get("manual_events", []))
         ):
             raise ValueError("invalid host delivery state")
-    return history
+
+
+def save_delivery_state(path, record):
+    from daily_lifecycle import atomic_json
+
+    atomic_json(path, record)
+    with directory(path.parent) as fd:
+        os.fsync(fd)
 
 
 def save_history(home, history):
-    from daily_lifecycle import atomic_json
-
     path = (
         home / ".config/trend-animals/daily-state" / f"{history['day']}.deliveries.json"
     )
-    atomic_json(path, history)
-    with directory(path.parent) as fd:
-        os.fsync(fd)
+    save_delivery_state(path, history)
 
 
 def file_identity(info):
@@ -422,6 +518,12 @@ def current_delivery(history, revision):
     )
 
 
+def delivery_origin_launch(entry, active_launch):
+    if entry is None:
+        return active_launch
+    return entry.get("launch", active_launch)
+
+
 def delivery_release(
     folder, entry, *, active_release, active_launch=None, staging=None,
     allow_staged_manual=False,
@@ -430,7 +532,8 @@ def delivery_release(
         return active_release
     same_release = entry["release"] == active_release
     same_launch = (
-        active_launch is None or entry.get("launch", active_launch) == active_launch
+        active_launch is None
+        or delivery_origin_launch(entry, active_launch) == active_launch
     )
     if same_release and same_launch:
         return active_release
@@ -853,7 +956,7 @@ def receipt_destination(home, day, launch, receipt):
         or entry["sha256"] != digest
         or entry["source_sha256"] != receipt.get("source_sha256")
         or not entry["release"] == expected_release == receipt.get("release")
-        or receipt.get("launch") != entry.get("launch", launch)
+        or receipt.get("launch") != delivery_origin_launch(entry, launch)
         or receipt.get("path") != str(folder / name)
         or not target_matches(folder, entry)
         or read_json(state / f"{day}.upload.json") != receipt
@@ -920,7 +1023,7 @@ def sync_report(home, day, revision, proof, launch):
         return pending
     if revision != latest:
         raise ValueError("requested revision is stale")
-    entry_launch = (entry or {}).get("launch", launch)
+    entry_launch = delivery_origin_launch(entry, launch)
     stamp = receipt.get("timestamp", 0)
     verified_at = (
         receipt.get("verified_at", stamp)

@@ -408,15 +408,23 @@ def check_handoff(
     if upload["source_sha256"] != binding["source_sha256"]:
         return
     read_time = clock or (lambda: upload["timestamp"])
+    deferred_pending = False
+    evidence_errors = (
+        AttributeError, KeyError, OSError, OverflowError, RecursionError, TypeError,
+        ValueError, sqlite3.Error, subprocess.SubprocessError,
+    )
     try:
         require_private_dir(state)
         try:
             previous = read_json(path)
         except FileNotFoundError:
             previous = {}
+        was_suppressed = previous == binding | {
+            "status": "suppressed", "phase": phase,
+        }
         if any(previous.get(key) != value for key, value in binding.items()):
             previous = binding | {"status": "pending", "phase": phase}
-            atomic_json(path, previous)
+            deferred_pending = not wake
         elif previous.get("phase", "execution") == "execution" and phase == "planning":
             return  # A clock rollback cannot re-open the completed planning phase.
         elif previous.get("phase", "execution") != phase:
@@ -424,14 +432,26 @@ def check_handoff(
                 "status": "pending", "phase": phase, "needs_notice": True,
             }
             atomic_json(path, previous)
+        elif was_suppressed:
+            previous = binding | {"status": "pending", "phase": phase}
+            deferred_pending = not wake
+
+        if (
+            wake and previous.get("status") == "pending"
+            and previous.get("request_outcome") is None
+            and not previous.get("needs_notice")
+        ):
+            # A later scan must retain this wake even if evidence is unavailable.
+            # This scan can still recognize a plan already displayed by its owner.
+            atomic_json(path, previous | {"needs_notice": True})
 
         token = binding["token"]
         send_key = f"{token}:{phase}"
         journal = read_send_journal(journal_path)
-        checked_at = datetime.fromtimestamp(read_time(), UTC)
         session, info = original_owner(home, root, launch)
         if previous.get("session") not in (None, session):
             return
+        idle = info["status"]["state"] in ("idle", "done")
         scope = {"date": day, "id": session, "owner": launch["tab"]}
         scope["prior_owners"] = tuple(
             (item["tab"], item.get("session"))
@@ -439,15 +459,15 @@ def check_handoff(
         )
         database = root / "reports/_evidence/.paper-entry/state.sqlite3"
         plan_conflict = handoff_plan_conflict(database, scope)
+        checked_at = datetime.fromtimestamp(read_time(), UTC)
         displayed = previous.get("status") == "displayed"
         if displayed and plan_conflict is None:
             return
         saved_record = journal.get(send_key, {})
         recorded = verified_send(saved_record, binding, session, phase)
-        if not recorded and isinstance(saved_record, dict) and (
-            saved_record.get("request_outcome") == "unknown"
-            or saved_record.get("status") == "blocked"
-        ):
+        if send_key in journal and not recorded:
+            if deferred_pending:
+                atomic_json(path, previous)
             return
         status = previous.get("status")
         reconciled = recorded and (
@@ -471,6 +491,8 @@ def check_handoff(
             previous = previous | recorded | {
                 "status": recorded.get("status", "requested"),
             }
+            if recorded["request_outcome"] in ("sent", "not_sent"):
+                previous.pop("needs_notice", None)
             atomic_json(path, previous)
 
         if phase == "execution":
@@ -491,11 +513,8 @@ def check_handoff(
                 )
             )
             if (
-                (
-                    status == "pending"
-                    or reconciled
-                    or previous.get("request_outcome") == "not_sent"
-                )
+                (status == "pending" or reconciled)
+                and previous.get("request_outcome") not in ("sent", "not_sent")
                 and needs_notice and not previous.get("needs_notice")
             ):
                 previous = previous | {"needs_notice": True}
@@ -504,10 +523,10 @@ def check_handoff(
             previous.get("status") == "blocked"
             and previous.get("blocked_reason") not in RECOVERABLE_BLOCKS
         )
-        plan, created = (
-            (None, None) if plan_conflict is not None or displayed or permanent_block
-            else handoff_plan(database, scope, verification)
-        )
+        if plan_conflict is not None or displayed or permanent_block:
+            plan, created = None, None
+        else:
+            plan, created = handoff_plan(database, scope, verification)
         if plan is not None and created is not None:
             display_from = created
             if phase == "execution":
@@ -538,6 +557,7 @@ def check_handoff(
                 if outcome == "not_sent" or previous.get("status") == "blocked":
                     if outcome is not None:
                         notice["request_outcome"] = outcome
+                deferred_pending = False
                 save_displayed_handoff(
                     path, journal_path, journal, send_key, notice, authorize,
                 )
@@ -551,8 +571,13 @@ def check_handoff(
             or not displayed and outcome is not None and not verified_previous
         ):
             return
+        if (
+            outcome in ("sent", "not_sent") and verified_previous
+            and "needs_notice" in previous
+        ):
+            previous.pop("needs_notice")
+            atomic_json(path, previous)
         conflict = not blocked and plan_conflict is not None
-        idle = info["status"]["state"] in ("idle", "done")
         retry_unsent = outcome == "not_sent" and verified_previous
         counts = send_counts(previous)
         cap_exhausted = not blocked and (
@@ -564,6 +589,16 @@ def check_handoff(
             )
         )
         may_wake = wake or previous.get("needs_notice") or retry_unsent
+        if (
+            previous.get("status") == "pending" and not may_wake
+            and send_key not in journal and plan is None and plan_conflict is None
+        ):
+            if not was_suppressed:
+                atomic_json(path, binding | {"status": "suppressed", "phase": phase})
+            return
+        if deferred_pending and previous.get("status") == "pending":
+            atomic_json(path, previous)
+        deferred_pending = False
         if not conflict and (
             (not blocked and not may_wake and not cap_exhausted)
             # Adopting a confirmed send is itself the recovery action for this scan.
@@ -620,7 +655,8 @@ def check_handoff(
                 return
             send_at = read_time()
             saved = read_send_journal(journal_path)
-            if saved.get(send_key) != journal.get(send_key):
+            absent = object()
+            if saved.get(send_key, absent) != journal.get(send_key, absent):
                 return
 
             def save(record):
@@ -680,25 +716,25 @@ def check_handoff(
             save(send)
             outcome = send_native_notice(home, launch["terminal"], message)
             if outcome == "sent":
+                send.pop("needs_notice", None)
                 save(send | {
                     "request_outcome": outcome,
                     "sent_attempts": counts["sent_attempts"] + 1,
                     "completed_at": max(send_at, read_time()),
                 })
             elif outcome == "not_sent":
+                send.pop("needs_notice", None)
                 save(send | {
                     "request_outcome": outcome,
                     "unsent_attempts": counts["unsent_attempts"] + 1,
                 })
 
-    except (
-        KeyError,
-        OSError,
-        TypeError,
-        ValueError,
-        sqlite3.Error,
-        subprocess.SubprocessError,
-    ):
+    except evidence_errors:
+        if deferred_pending and previous.get("status") == "pending":
+            try:
+                atomic_json(path, previous)
+            except (OSError, ValueError):
+                pass
         return
 
 
