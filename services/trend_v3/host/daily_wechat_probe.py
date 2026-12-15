@@ -13,6 +13,7 @@ import os
 import queue
 import re
 import secrets
+import shlex
 import ssl
 import stat
 import subprocess
@@ -86,25 +87,77 @@ def call_before(deadline, operation):
     return value
 
 
+def boot_script(command, paths):
+    # macOS ps can render argv without quoting spaces in an absolute path.
+    for path in paths:
+        if " " in str(path):
+            command = re.sub(
+                rf"(?<!\S){re.escape(str(path))}(?=\s|$)",
+                lambda _: shlex.quote(str(path)), command, count=1,
+            )
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        argv = command.split()
+    args = iter(argv)
+    script = next(args, "")
+    if re.fullmatch(r"[Pp]ython[\d.]*", Path(script).name):
+        for script in args:
+            if script == "--":
+                script = next(args, "")
+                break
+            if script.startswith(("-c", "-m")) or script == "-":
+                return None
+            if not script.startswith("-"):
+                break
+            if script in ("-W", "-X", "--check-hash-based-pycs"):
+                next(args, None)
+        else:
+            return None
+    return Path(script) if "--boot" in args else None
+
+
+def process_cwd(pid):
+    if sys.platform.startswith("linux"):
+        return Path(f"/proc/{pid}/cwd").resolve(strict=True)
+    result = subprocess.run(
+        ["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+        capture_output=True, check=True, timeout=5,
+    )
+    [cwd] = [Path(row[1:]) for row in os.fsdecode(result.stdout).splitlines()
+             if row.startswith("n/")]
+    return cwd
+
+
 def host_boot_running(home):
     """Find this host's boot helper, including versions without a lifetime lock."""
     path = home / CONFIG_DIR / "daily_host.py"
-    scripts = "|".join(re.escape(str(script)) for script in (path, path.resolve()))
-    invocation = re.compile(
-        rf"^(?:(?:\S*/)?[Pp]ython[\d.]*(?: -\S+)* )?(?:{scripts})(?=\s|$)"
-    )
+    resolved = path.resolve()
     result = subprocess.run(
         ["/bin/ps", "-axww", "-o", "pid=,args="],
         capture_output=True, check=True, timeout=5,
     )
     for row in result.stdout.decode(errors="replace").splitlines():
         pid, command = row.split(None, 1)
-        if int(pid) == os.getpid():
+        if int(pid) == os.getpid() or "--boot" not in command:
             continue
-        if (match := invocation.match(command)) and (
-            "--boot" in command[match.end():].split()
-        ):
+        script = boot_script(command, (path, resolved))
+        if script is None:
+            continue
+        if not script.is_absolute():
+            if script.name != path.name:
+                continue
+            try:
+                script = process_cwd(int(pid)) / script
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return True
+        if script.resolve() == resolved:
             return True
+        try:
+            if script.samefile(resolved):
+                return True
+        except FileNotFoundError:
+            continue
     return False
 
 

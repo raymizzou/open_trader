@@ -194,16 +194,20 @@ The force launcher records the replacement intent before stopping old
 terminals. Repeat the force command on the active day to reconcile an
 interrupted replacement. After 16:00 Taipei, repeat it with `--day` set to the
 prior report day to settle a committed replacement with a proven terminal
-slot outcome. This settlement only updates local state. An unverified send
-remains reserved for inspection. Visual
+slot outcome, including a confirmed pause. Settlement uses the release
+recorded in the committed receipt and only updates local state. An unverified
+send remains reserved for inspection. Visual
 pauses and inconclusive WeChat probes use the corresponding scheduler
 restrictions. A detached companion checks the installed pin before a sync
-tick and releases its lock when superseded. Tab replacement waits for the
-operator to clear any held companion lock or running boot writer. A scheduler
-tick in the same hour can deliver deferred WeChat incident recovery once to
-the verified replacement, including during the 16:00 opening slot. The
-scheduler waits for the intent to clear and for any launch and delivery records
-that coexist to agree. An earlier boot delivery can still precede first launch.
+tick and releases its lock when superseded. A held companion lock or running
+boot writer blocks forced replacement. The force command delivers an eligible
+WeChat incident-recovery prompt directly to the verified replacement in the
+current slot. At 16:00 Taipei, recovery requires the outgoing report day's
+original tab to pass the scheduler's availability check. Ordinary mid-hour
+invocations preserve the normal hourly schedule. A retained unknown send
+reserves its own slot while later hours proceed after ownership commits. The
+next scheduled observation or host sync can adopt the first boot-recovery
+ledger under the sync lock, preserving each historical entry's launch.
 
 When a first upload finds the original tab busy, the handoff retains
 `needs_notice` so a later holdings refresh can send it when the tab is idle.

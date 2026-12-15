@@ -344,7 +344,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             if not pinned.exists():
                 atomic_json(pinned, {k: identity[k] for k in keys})
 
-            history = delivery_history(home, day, launch, identity)
+            history = delivery_history(home, day, launch, identity, adopt_legacy=True)
             staging = history.get("staging")
             at = (
                 datetime.fromtimestamp(now, TAIPEI)

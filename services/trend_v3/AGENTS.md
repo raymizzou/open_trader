@@ -272,8 +272,10 @@ CI, clean snapshot, SOP, runtime, skill, and backup checks still apply. The
 backup includes any blocker JSON present when applying the switch. With
 `--reopen-tab`, the installed launcher runs after release verification,
 computes the active Taipei report day at that point, and replaces its tab on
-the new pin. The hourly observation follows the scheduler's eligibility
-checks. The launcher retains both historical SQLite ledgers and stops for an
+the new pin. The launcher delivers eligible incident recovery before the force
+command returns, including mid-hour. At 16:00 Taipei it checks the outgoing
+original tab before recovery. The launcher retains both historical SQLite
+ledgers and stops for an
 active scheduled danger exit. Force switch preview, apply, and tab replacement
 require free companion locks and no running `daily_host.py --boot` writer.
 A refusal for either condition during apply leaves the previous rollback backup

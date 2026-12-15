@@ -188,7 +188,7 @@ def _valid_manual_events(value):
     )
 
 
-def delivery_history(home, day, launch, identity):
+def delivery_history(home, day, launch, identity, *, adopt_legacy=False):
     from trend_v3.paper_authority import read_json
 
     state = home / ".config/trend-animals/daily-state"
@@ -206,6 +206,27 @@ def delivery_history(home, day, launch, identity):
             entries=[],
         )
     history = read_json(path)
+    legacy = f"host-recovery-{day}"
+    if adopt_legacy and native_launch_id(launch) and history.get("launch") == legacy:
+        from trend_v3.paper_authority import scheduled_launch
+
+        # Only callers holding the day's sync lock can transfer this ledger.
+        root = home / ".local/share/trend-animals"
+        owner = scheduled_launch(home, root, day)
+        if (
+            owner["launch"] != launch or owner.get("prior_launches")
+            or "prior_launches" in history
+            or os.path.lexists(state / f"{day}.replace-intent.json")
+        ):
+            raise SyncDenied("legacy delivery ownership is unverified")
+        validate_delivery_history(history, day, legacy, identity)
+        history["launch"] = launch
+        history["prior_launches"] = [legacy]
+        for entry in history["entries"]:
+            entry.setdefault("launch", legacy)
+        validate_delivery_history(history, day, launch, identity)
+        save_history(home, history)
+        return history
     validate_delivery_history(history, day, launch, identity)
     return history
 
@@ -220,15 +241,24 @@ def validate_delivery_history(history, day, launch, identity):
     ):
         raise SyncDenied("host delivery history scope changed")
     prior = history.get("prior_launches", [])
-    if not isinstance(prior, list) or not all(native_launch_id(item) for item in prior):
+    legacy = f"host-recovery-{day}"
+    if not isinstance(prior, list) or not all(
+        native_launch_id(item) or item == legacy and native_launch_id(launch)
+        for item in prior
+    ):
         raise ValueError("invalid host delivery launch history")
+    allowed_launches = (launch, *prior)
     names = set()
     for entry in history["entries"]:
         if not isinstance(entry, dict):
             raise ValueError("invalid host delivery entry")
+        entry_launch = entry.get("launch")
+        valid_entry_launch = native_launch_id(entry_launch) or (
+            entry_launch == legacy and legacy in allowed_launches
+        )
         if (
-            "launch" in entry and not native_launch_id(entry["launch"])
-            or prior and entry.get("launch") not in (launch, *prior)
+            "launch" in entry and not valid_entry_launch
+            or prior and entry_launch not in allowed_launches
         ):
             raise ValueError("invalid host delivery launch")
         name = entry.get("basename")
