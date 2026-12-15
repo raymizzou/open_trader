@@ -3956,6 +3956,21 @@ def observations_after(scan, records):
     )
 
 
+def member_supersedes_candidate(row, member):
+    return (
+        row.get("removed") is True or row.get("withdrawn") is True
+        or strength_score(row.get("strength")) != strength_score(member.get("strength"))
+        or any(
+            (type(row.get(field)), row.get(field))
+            != (type(member.get(field)), member.get(field))
+            for field in (
+                *MEMBER_RISK_FLAGS, "signals", "data_date", "code",
+                "requires_series_drilldown", *MEMBER_CHANNEL_FIELDS,
+            )
+        )
+    )
+
+
 def unsuperseded_candidate_members(scan, records, *, members=None):
     current, seen = {}, set()
     for row in scan["members"] if members is None else members:
@@ -3972,20 +3987,7 @@ def unsuperseded_candidate_members(scan, records, *, members=None):
         for row in later["members"]:
             key = candidate_member_identity(row)
             member = current.get(key)
-            if member is not None and (
-                row.get("removed") is True or row.get("withdrawn") is True
-                or strength_score(row.get("strength")) != strength_score(
-                    member.get("strength"),
-                )
-                or any(
-                    (type(row.get(field)), row.get(field))
-                    != (type(member.get(field)), member.get(field))
-                    for field in (
-                        *MEMBER_RISK_FLAGS, "signals", "data_date", "code",
-                        "requires_series_drilldown", *MEMBER_CHANNEL_FIELDS,
-                    )
-                )
-            ):
+            if member is not None and member_supersedes_candidate(row, member):
                 del current[key]
     return list(current.values())
 
@@ -4030,7 +4032,7 @@ def manifest_member_withdrawn(
 
 def subpool_strength_reading_pending(leaf, readings, spec):
     active_hits = {
-        candidate_member_identity(row): strength_score(row.get("strength"))
+        candidate_member_identity(row): row
         for row in leaf["members"] if row.get("hit") is True
     }
     for later in observations_after(leaf, readings):
@@ -4051,7 +4053,9 @@ def subpool_strength_reading_pending(leaf, readings, spec):
                 return True
             if not subpool_opening_member(row, spec):
                 active_hits.pop(key, None)
-            elif key not in active_hits or score != active_hits[key]:
+            elif key not in active_hits or member_supersedes_candidate(
+                row, active_hits[key],
+            ):
                 return True
     return False
 

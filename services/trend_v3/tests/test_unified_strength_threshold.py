@@ -1866,13 +1866,14 @@ def test_class_withdrawal_revokes_the_hit_and_a_dated_member_can_return(
 
 @pytest.mark.parametrize("change", [
     "new-unreadable", "new-conflict", "passing-change", "crossing", "new-qualifying",
+    "extra-signal-tag",
 ])
 def test_partial_subpool_requires_complete_proof_for_new_or_changed_members(
     visual, tmp_path, change,  # noqa: F811
 ):
     from test_t1_class_drilldown_gate import export_at
 
-    score = 85 if change == "passing-change" else 79
+    score = 85 if change in {"passing-change", "extra-signal-tag"} else 79
     args, leaf, [original] = subpool_leaf_replay(
         visual, tmp_path, initial_strength=score,
     )
@@ -1880,6 +1881,9 @@ def test_partial_subpool_requires_complete_proof_for_new_or_changed_members(
     if change == "passing-change":
         partial = [original | {"strength": 86}]
         resolved = partial
+        expected = ["0700.HK"]
+    elif change == "extra-signal-tag":
+        partial = resolved = [original | {"signals": ["温转热", "开香槟"]}]
         expected = ["0700.HK"]
     elif change == "crossing":
         partial = resolved = [original | {"strength": 80}]
@@ -1935,6 +1939,7 @@ def test_partial_subpool_return_to_original_strength_reopens_pending(
 @pytest.mark.parametrize("temperature_proof", [
     "complete", "partial-with-baseline", "partial-without-baseline",
     "partial-target-mismatch", "completed-target-match", "completed-target-mismatch",
+    "manifest-target-mismatch",
 ])
 def test_pending_subpool_retains_only_healthy_paper_opening_and_exit(
     tmp_path, monkeypatch, capsys, delivery_host, visual, temperature_proof,  # noqa: F811
@@ -2045,11 +2050,21 @@ def test_pending_subpool_retains_only_healthy_paper_opening_and_exit(
         sources.append(edition / "bridge-fixture-native.json")
     elif "target-" in temperature_proof:
         baseline, partial = doc["subpool_observations"]
+        [manifest] = [
+            scan for scan in doc["member_observations"]
+            if scan.get("subpool_directory") is True and scan["group"] == name
+        ]
         targets = baseline.get("member_targets") or {}
         baseline["member_targets"] = targets | {"HK": DATA_DAY}
         partial["member_targets"] = targets | {
-            "HK": DAY if temperature_proof.endswith("mismatch") else DATA_DAY,
+            "HK": DAY if temperature_proof in {
+                "partial-target-mismatch", "completed-target-mismatch",
+            } else DATA_DAY,
         }
+        manifest["member_targets"] = targets | {
+            "HK": DAY if temperature_proof == "manifest-target-mismatch" else DATA_DAY,
+        }
+        doc["classes"][name]["member_targets"] = manifest["member_targets"]
     sources.append(private_input(edition, "visual-session.json", doc))
     selection = json.loads((edition / "selection-evidence.json").read_bytes())
     report = json.loads((edition / "reader-projection.json").read_bytes())
@@ -2179,6 +2194,7 @@ def test_direct_opening_strength_uses_the_exact_eligible_card(tmp_path, shadow):
     ("101 / 100", None), ("NaN / 100", None), ("abc / 100", None), (False, None),
     ("+80 / 100", None), ("80. / 100", None),
     (" 80 ", None), (" 80 / 100 ", None),
+    (-0.0, None), (0, "0"), (0.0, "0.0"), ("0", "0"),
 ])
 def test_report_and_paper_share_the_exact_strength_scale_suffix(value, expected):
     from test_hourly_collection import control

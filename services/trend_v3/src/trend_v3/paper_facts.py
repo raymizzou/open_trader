@@ -1756,7 +1756,9 @@ def resolved_subpool_hits(document, scan, active, *, supplementary=False):
     manifest_page = manifest.get(
         "manifest_page_timestamp", manifest.get("page_timestamp"),
     )
-    if not manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=True):
+    if scan.get("member_targets") != manifest.get("member_targets") or not (
+        manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=True)
+    ):
         return None
     completed = name in (coverage.get("completed_subpools") or ())
     if not completed:

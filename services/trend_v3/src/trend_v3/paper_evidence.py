@@ -85,7 +85,9 @@ def strength_score(value) -> Decimal | None:
         score = Decimal(str(value))
     except InvalidOperation:
         return None
-    return score if score.is_finite() and 0 <= score <= 100 else None
+    if not score.is_finite() or score.is_signed() or score > 100:
+        return None
+    return score
 
 
 def effective_direction(direction, *, proxy_mode="direct", inverse=False) -> str | None:
