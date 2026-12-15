@@ -271,9 +271,11 @@ For an explicitly authorized force cutover, preview
 CI, clean snapshot, SOP, runtime, skill, and backup checks still apply. The
 backup includes any blocker JSON present when applying the switch. With
 `--reopen-tab`, the installed launcher runs after release verification,
-replaces the active Taipei report day's tab on the new pin, and sends the
-current hourly observation. The launcher retains both historical SQLite
-ledgers and stops for an active scheduled danger exit.
+computes the active Taipei report day at that point, and replaces its tab on
+the new pin. The hourly observation follows the scheduler's eligibility
+checks. The launcher retains both historical SQLite ledgers and stops for an
+active scheduled danger exit. If reopening is incomplete, preserve the
+verified release and backup details and inspect the replacement intent.
 
 `release.py switch` links interactive Codex and AGY skills from
 `~/.codex/skills/` and `~/.gemini/config/skills/` to the active

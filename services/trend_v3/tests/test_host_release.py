@@ -1738,3 +1738,79 @@ def test_force_switch_reopens_after_verified_release(
     assert json.loads(applied["reopen_tab"]["stdout"]) == expected_args
     if exit_code:
         assert "reopening" in applied["error"]
+
+
+def test_reopen_recomputes_taipei_report_day_after_verify(
+    mini, release_cli, monkeypatch, capsys,
+):
+    target = next_release(mini)
+    (mini.config / "run-daily.py").write_text(
+        "import json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+    )
+    at = datetime(2026, 12, 15, 15, 59, 50, tzinfo=TAIPEI)
+    verify = release_cli.verify
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz) if tz else at.replace(tzinfo=None)
+
+    def verify_across_cutover(*args, **kwargs):
+        nonlocal at
+        result = verify(*args, **kwargs)
+        at += timedelta(seconds=15)
+        return result
+
+    monkeypatch.setattr(release_cli, "datetime", Clock)
+    monkeypatch.setattr(release_cli, "verify", verify_across_cutover)
+    assert release_cli.main([
+        "--home", str(mini.home), "--repo", str(mini.repo), "switch", target,
+        "--force", "--reopen-tab", "--apply",
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    actual = report["reopen_tab"]
+    assert actual["day"] == "2026-12-16"
+    assert json.loads(actual["stdout"]) == ["--replace-tab", "--force", "--day",
+                                            "2026-12-16"]
+
+
+def test_force_switch_captures_blockers_and_bytes_at_mutation_boundary(
+    mini, release_cli, monkeypatch, capsys,
+):
+    target = next_release(mini)
+    originally_pending = mini.state / f"{mini.today}.deliveries.json"
+    new_handoff = mini.state / f"{mini.today}.paper-handoff.json"
+    replaced = mini.state / f"{mini.today}.companion.json"
+    write_json(originally_pending, {"entries": [{"status": "pending"}]})
+    write_json(replaced, {"status": "running", "generation": 1})
+    check_runtime = release_cli.check_runtime
+    boundary_bytes = b'{"status":"running","generation":2}\n'
+    handoff_bytes = b'{"status":"pending","generation":2}\n'
+    advanced = False
+
+    def advance_during_preparation(*args, **kwargs):
+        nonlocal advanced
+        result = check_runtime(*args, **kwargs)
+        if not advanced:
+            advanced = True
+            write_json(originally_pending, {"entries": [{"status": "uploaded"}]})
+            temporary = replaced.with_suffix(".tmp")
+            temporary.write_bytes(boundary_bytes)
+            temporary.replace(replaced)
+            new_handoff.write_bytes(handoff_bytes)
+        return result
+
+    monkeypatch.setattr(release_cli, "check_runtime", advance_during_preparation)
+    assert release_cli.main([
+        "--home", str(mini.home), "--repo", str(mini.repo), "switch", target,
+        "--force", "--apply",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["overridden_blockers"] == [
+        {"file": replaced.name, "kind": "companion"},
+        {"file": new_handoff.name, "kind": "paper-handoff"},
+    ]
+    copied = Path(result["backup_dir"]) / "daily-state"
+    assert {item.name: item.read_bytes() for item in copied.iterdir()} == {
+        replaced.name: boundary_bytes, new_handoff.name: handoff_bytes,
+    }

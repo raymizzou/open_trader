@@ -235,7 +235,15 @@ def host_lock_blocker(path):
     return None
 
 
-def inflight(config):
+def read_blocker_bytes(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ReleaseError(f"blocker is not a regular file: {path.name}")
+        return source.read()
+
+
+def inflight(config, *, captured_files=None):
     specs = {
         "deliveries": deliveries_pending,
         "host-status": lambda entry: entry["status"] == "pending",
@@ -268,16 +276,29 @@ def inflight(config):
             path.name, cutoff
         ):
             continue
+        if captured_files is not None:
+            try:
+                data = read_blocker_bytes(path)
+            except FileNotFoundError:
+                continue
         try:
-            value = read_object(path)
+            value = (
+                read_object(path) if captured_files is None
+                else json.loads(data.decode())
+            )
+            if not isinstance(value, dict):
+                raise ReleaseError("blocker must contain a JSON object")
             if kind in {"host-status", "paper-handoff", "companion"} and not isinstance(
                 value.get("status"), str
             ):
                 raise ReleaseError(f"{kind} status must be a string")
-            if specs[kind](value):
-                blockers.append({"file": path.name, "kind": kind})
+            if not specs[kind](value):
+                continue
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            blockers.append({"file": path.name, "kind": "unknown"})
+            kind = "unknown"
+        blockers.append({"file": path.name, "kind": kind})
+        if captured_files is not None:
+            captured_files[path.name] = data
     return blockers
 
 
@@ -1050,21 +1071,12 @@ def mutate(home, apply, action, *args, force=False):
         return action(home, *args, **overrides)
 
 
-def backup_blockers(state, backup, blockers):
-    for blocker in blockers:
-        name = blocker["file"]
-        if not name.endswith(".json"):
-            continue
-        try:
-            fd = os.open(state / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            continue
-        with os.fdopen(fd, "rb") as source:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ReleaseError(f"blocker is not a regular file: {name}")
-            data = source.read()
-        folder = backup / "daily-state"
-        folder.mkdir(mode=0o700, exist_ok=True)
+def backup_blockers(backup, files):
+    if not files:
+        return
+    folder = backup / "daily-state"
+    folder.mkdir(mode=0o700)
+    for name, data in files.items():
         atomic_write(folder / name, data)
 
 
@@ -1072,6 +1084,8 @@ def reopen_tab_plan(config, day, force, interpreter):
     argv = [*interpreter, str(config / "run-daily.py"), "--replace-tab"]
     if force:
         argv.append("--force")
+    else:
+        argv.append("--result-json")
     return {"day": day, "force": force, "command": [*argv, "--day", day]}
 
 
@@ -1160,8 +1174,12 @@ def switch(home, repo, args, *, overridden_blockers=None):
     backup, manifest = backup_release(home, files, prior, sha, skill_plan)
     paths = host_paths(home)
     try:
-        if overridden_blockers:
-            backup_blockers(config / "daily-state", backup, overridden_blockers)
+        if overridden_blockers is not None:
+            captured_files = {}
+            plan["overridden_blockers"] = inflight(
+                config, captured_files=captured_files,
+            )
+            backup_blockers(backup, captured_files)
         if args.reload_launchd:
             # Rollback must reload even if this switch stops during launchd work.
             manifest["launchd_reloaded"] = True
@@ -1177,6 +1195,7 @@ def switch(home, repo, args, *, overridden_blockers=None):
         plan["verification"] = verify(home, sha, prior, args.reload_launchd)
         if args.reopen_tab:
             plan["switched"] = True
+            day = active_report_day(datetime.now(TAIPEI)).isoformat()
             reopen = plan["reopen_tab"] = reopen_tab_plan(
                 config, day, args.force,
                 plan["verification"]["interpreters"][0]["interpreter"],
@@ -1192,6 +1211,25 @@ def switch(home, repo, args, *, overridden_blockers=None):
                 raise ReleaseError(f"tab reopening failed: {exc}") from exc
             reopen.update(returncode=result.returncode, stdout=result.stdout,
                           stderr=result.stderr)
+            if not args.force:
+                try:
+                    completion = json.loads(result.stdout)
+                except ValueError:
+                    completion = None
+                reopen["completion"] = completion
+                if (
+                    not isinstance(completion, dict)
+                    or completion.get("complete") is not True
+                    or completion.get("old_tab_closed") is not True
+                    or completion.get("hourly_delivery") not in (
+                        "sent", "skipped_expired",
+                    )
+                ):
+                    reason = (
+                        completion.get("message") if isinstance(completion, dict)
+                        else "launcher completion status unavailable"
+                    )
+                    raise ReleaseError(f"tab reopening incomplete: {reason}")
             if result.returncode:
                 raise ReleaseError(f"tab reopening failed (exit {result.returncode})")
     except (OSError, ValueError) as exc:

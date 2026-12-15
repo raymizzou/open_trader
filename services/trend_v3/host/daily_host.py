@@ -1,6 +1,7 @@
 """Trusted date-bound display sync and original-tab planning notifications."""
 
 import argparse
+import ast
 import fcntl
 import json
 import math
@@ -39,6 +40,33 @@ from daily_sync import (
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
+
+
+def installed_release_pin(home):
+    path = home / ".config/trend-animals/daily_release.py"
+    try:
+        source = read_file(path)
+    except FileNotFoundError:
+        return None
+    try:
+        pins = [
+            node.value for node in ast.parse(source).body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "PIN"
+                    for target in node.targets)
+        ]
+        [pin] = pins
+        value = ast.literal_eval(pin)
+        if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value):
+            return value
+    except (SyntaxError, ValueError):
+        pass
+    raise ValueError("installed daily release pin is unverified")
+
+
+def release_superseded(home):
+    installed = installed_release_pin(home)
+    return installed is not None and installed != PIN
 
 
 def report_day_edition(verification, day):
@@ -282,6 +310,8 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / f"{day}.sync.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if release_superseded(home):
+            raise SyncDenied("host release was superseded")
         try:
             record = read_json(state / f"{day}.launch.json")
         except FileNotFoundError:
@@ -683,6 +713,7 @@ def companion(home, day, launch, window=86400, interval=60):
     state = home / ".config/trend-animals/daily-state"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     root = home / ".local/share/trend-animals"
+    receipt = state / f"{day}.companion.json"
     with (state / f"{day}.host.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -690,34 +721,54 @@ def companion(home, day, launch, window=86400, interval=60):
             return "already running"
         deadline = time.monotonic() + window
         while time.monotonic() < deadline:
+            if release_superseded(home):
+                break
             launch_path = state / f"{day}.launch.json"
-            if launch_path.exists():
-                launch = json.loads(read_file(launch_path))["launch"]
             try:
-                host_sync_once(home, day, launch)
+                candidate = json.loads(read_file(launch_path))["launch"]
+            except FileNotFoundError:
+                candidate = launch
+            try:
+                host_sync_once(home, day, candidate)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                 pass
+            if release_superseded(home):
+                break
+            launch = candidate
             # Copy the last terminal update before stopping after midnight.
             # The original report identity and launch remain fixed.
             release = companion_release(home, root, day, launch)
             if not continuing(root, day, datetime.now(TAIPEI), release=release):
                 break
             atomic_json(
-                state / f"{day}.companion.json",
+                receipt,
                 dict(
                     day=day,
                     launch=launch,
                     pid=os.getpid(),
+                    release=PIN,
                     status="waiting",
                     next_check=time.time() + interval,
                     deadline=deadline,
                 ),
             )
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
-        atomic_json(
-            state / f"{day}.companion.json",
-            dict(day=day, launch=launch, status="stopped", timestamp=time.time()),
-        )
+        if release_superseded(home):
+            try:
+                previous = json.loads(read_file(receipt))
+            except FileNotFoundError:
+                previous = {"pid": os.getpid()}
+            except (OSError, ValueError):
+                return "stopped"
+            if (
+                not isinstance(previous, dict) or previous.get("pid") != os.getpid()
+                or previous.get("release", PIN) != PIN
+            ):
+                return "stopped"
+        atomic_json(receipt, dict(
+            day=day, launch=launch, pid=os.getpid(), release=PIN, status="stopped",
+            timestamp=time.time(),
+        ))
     return "stopped"
 
 

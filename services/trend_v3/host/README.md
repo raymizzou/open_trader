@@ -135,7 +135,9 @@ With explicit operator authorization, use
 force cutover. Preview the same command without `--apply`. The output lists
 `overridden_blockers`, and the backup includes the blocker JSON files under
 `backup_dir/daily-state`. Use `--reopen-tab` to run the installed launcher
-with the verified Python interpreter after release verification. Include
+with the verified Python interpreter and the active Taipei report day after
+release verification. Ordinary reopening reads the launcher's
+`--result-json` status for tab closure and hourly delivery. Include
 `--sync-host` if the installed launcher needs the force-capable version.
 If reopening fails, the command exits 1 and reports the verified switch,
 launcher output or error, and backup path. Rollback restores release files
@@ -186,10 +188,20 @@ running scheduled danger exit or unverifiable terminal stops the replacement.
 After the old terminals stop, the launcher waits up to five seconds for the
 hourly and same-day sync locks.
 
+The force launcher records the replacement intent before stopping old
+terminals. Repeat the force command on the active day to reconcile an
+interrupted replacement. It retains an unverified hourly send for inspection
+and uses the scheduler's slot reservation to prevent a second send. Visual
+pauses and inconclusive WeChat probes use the corresponding scheduler
+restrictions. A detached companion checks the installed pin before a sync
+tick and releases its lock when superseded.
+
 When a first upload finds the original tab busy, the handoff retains
 `needs_notice` so a later holdings refresh can send it when the tab is idle.
 A refresh with no notice due, send history, or plan work records `suppressed`.
 That state clears the release blocker and grants no paper handoff authority.
+If owner, send-journal, or plan evidence is indeterminate, the handoff stays
+pending. A confirmed send consumes the pending wake.
 
 The host records its replacement intent before opening the new tab. The new
 session waits for the hourly observation command until ownership and delivery
