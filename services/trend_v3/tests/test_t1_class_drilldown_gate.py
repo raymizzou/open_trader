@@ -1875,7 +1875,9 @@ def test_wave_directory_readiness_matches_raw_and_exported_pool(
     else:
         scan["members"][0]["market"] = "JP"
         if needs_contracts:
-            scan["members"][0]["detail_source"] = "detail/jp-series"
+            scan["members"][0].update(
+                detail_source="detail/jp-series", strength=85, temperature="热",
+            )
     write_private_json(raw_path, pool)
     cutoff = f"{observed_day}T17:40+08:00"
     evidence = export_at(visual, args, cutoff)

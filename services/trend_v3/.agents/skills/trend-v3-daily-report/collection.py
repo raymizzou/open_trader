@@ -33,6 +33,8 @@ from trend_v3.paper_evidence import (  # noqa: E402
     parse_row_signals,
     strength_meets_direction,
 )
+from trend_v3.paper_hk_inverse import PARENT as HK_INVERSE_PARENT  # noqa: E402
+from trend_v3.paper_hk_inverse import PRODUCTS as HK_INVERSE_PRODUCTS  # noqa: E402
 from trend_v3.paper_public import PAPER_REASONS  # noqa: E402
 
 
@@ -497,13 +499,22 @@ def strength_fields(asset):
     )
 
 
+WATCH_STRENGTH_REASON = "标的强度未核实或未达到入选门槛。"
+INVALID_STRENGTH_REASON = "该强度证据已失效或存在冲突，待核。"
+
+
 def gate_watch_strength(card, direction, *, require_local=False):
     global_score, local_score = strength_fields(card)
     score = local_score if local_score is not None or require_local else global_score
-    local_withdrawn = "local_strength" in (card.get("_strength_withdrawals") or {})
-    if local_withdrawn or not strength_meets_direction(score, direction):
+    local_invalid = (
+        card.get("_local_strength_invalidated") is True
+        or "local_strength" in (card.get("_strength_withdrawals") or {})
+    )
+    if local_invalid or not strength_meets_direction(score, direction):
         card["watch_eligible"] = False
-        card.setdefault("reason", "标的强度未核实或未达到入选门槛。")
+        card.setdefault("reason", WATCH_STRENGTH_REASON)
+    elif card.get("reason") == WATCH_STRENGTH_REASON:
+        card.pop("reason")
 
 
 def strength_scope(value):
@@ -544,6 +555,9 @@ def reconcile_strengths(preferred, reconciled, aliases):
     if withdrawn:
         preferred = {**preferred, **{field: None for field in withdrawn}}
         reconciled = {**reconciled, **{field: None for field in withdrawn}}
+        if "local_strength" in withdrawn:
+            reconciled["_local_strength_invalidated"] = True
+            reconciled["local_strength_reason"] = INVALID_STRENGTH_REASON
     scope = strength_scope(preferred.get("strength_scope"))
     identifier = platform_id(preferred)
     identity_scope = instrument_scope(preferred)
@@ -581,6 +595,10 @@ def reconcile_strengths(preferred, reconciled, aliases):
                 or instrument_scope(row) != identity_scope
             ):
                 continue
+            withdrawal = row.get("_strength_withdrawals", {}).get(field)
+            if strength_scope(withdrawal) == scope:
+                invalidated = True
+                continue
             evidence = row.get("strength_evidence", {})
             proof = evidence.get(field) if isinstance(evidence, dict) else None
             if strength_scope(proof) != scope:
@@ -596,7 +614,9 @@ def reconcile_strengths(preferred, reconciled, aliases):
                     values.append(value)
         if invalidated or len({Decimal(value) for value in values}) > 1:
             result[field] = None
-            result[field + "_reason"] = "该强度证据已失效或存在冲突，待核。"
+            result[field + "_reason"] = INVALID_STRENGTH_REASON
+            if field == "local_strength":
+                result["_local_strength_invalidated"] = True
         elif values:
             # Equal values are compatible; preserve preferred precision, otherwise
             # choose the longest source representation independently of row order.
@@ -604,6 +624,8 @@ def reconcile_strengths(preferred, reconciled, aliases):
                 values, key=lambda value: (len(value), value)
             )
             result.pop(field + "_reason", None)
+            if field == "local_strength":
+                result.pop("_local_strength_invalidated", None)
     return result
 
 
@@ -645,11 +667,18 @@ def reconciled_instruments(group):
             reconciled = reconcile_strengths(asset, reconciled, aliases)
             reconciled = dict(reconciled)
             direction = asset.get("_watch_strength_direction")
-            if direction and reconciled.get("watch_eligible") is True:
-                original_local = strength_fields(asset)[1]
-                gate_watch_strength(
-                    reconciled, direction, require_local=original_local is not None,
+            if direction:
+                base_eligible = asset.get(
+                    "_watch_eligible_before_strength", reconciled.get("watch_eligible"),
                 )
+                reconciled["watch_eligible"] = (
+                    base_eligible is True and reconciled.get("lookup") is None
+                )
+                if reconciled["watch_eligible"]:
+                    original_local = strength_fields(asset)[1]
+                    gate_watch_strength(
+                        reconciled, direction, require_local=original_local is not None,
+                    )
             reconciled["_source_paths"] = list(
                 dict.fromkeys(
                     path for alias in aliases for path in source_paths[id(alias)]
@@ -846,6 +875,24 @@ def resolve_card_target(report_day, basis, targets, target_proofs, market):
     return target, target, False
 
 
+def verified_hk_inverse_card(group, asset, direction):
+    code = asset.get("code")
+    product = HK_INVERSE_PRODUCTS.get(code) if isinstance(code, str) else None
+    kind = asset.get("instrument_type")
+    factor = asset.get("inverse_factor")
+    return (
+        direction == "short" and group.get("name") == HK_INVERSE_PARENT
+        and asset.get("market") == "HK" and isinstance(kind, str)
+        and kind.lower() == "etf" and product is not None
+        and asset.get("instrument_id") in (None, code)
+        and type(factor) is int and factor == product.factor
+        and (
+            asset.get("inverse_proxy") is True
+            or asset.get("proxy_mode") == "inverse_long"
+        )
+    )
+
+
 def dated_projection(report):
     result = deepcopy(report)
     collection = report.get("collection") or {}
@@ -892,6 +939,8 @@ def dated_projection(report):
                     asset.pop("_strength_field_scopes", None)
                     asset.pop("_strength_withdrawals", None)
                     asset.pop("_watch_strength_direction", None)
+                    asset.pop("_watch_eligible_before_strength", None)
+                    asset.pop("_local_strength_invalidated", None)
                     asset.pop("_card_current", None)
                     actual = valid_date(asset.get("data_date"))
                     market = asset.get("market")
@@ -1073,13 +1122,18 @@ def dated_projection(report):
                         asset.setdefault("reason", PAPER_REASONS[gap])
                     if threshold_mode:
                         effective = effective_direction(
-                            direction, proxy_mode=asset.get("proxy_mode", "direct"),
-                            inverse=asset.get("inverse_proxy") is True,
+                            direction, inverse=verified_hk_inverse_card(
+                                group, asset, direction,
+                            ),
                         )
                         opening_label = SIGNALS[effective][2]
                         if opening_label not in (asset.get("signal_events") or ()):
                             asset["watch_eligible"] = False
                         asset["_watch_strength_direction"] = effective
+                        asset["_watch_eligible_before_strength"] = (
+                            asset.get("watch_eligible") is True
+                            and asset.get("lookup") is None
+                        )
                         gate_watch_strength(asset, effective)
     # Annotate only the final identity/date/lookup-safe direct projection.
     planned = report_signal_plan(report) if "signal_search" in report else None

@@ -470,7 +470,13 @@ def test_retained_visual_bridge_checks_member_and_active_scan(tmp_path, gap):
     save_bridge_fixture(revision, report, selection)
     info = json.loads((revision / "report-verification.json").read_bytes())
     evidence = root / "reports/_evidence"
-    if gap in {None, "other-manifest", "older-capture"}:
+    if gap == "later-strength":
+        from trend_v3.paper_facts import verify_member_page_strength
+
+        rows = retained_bridge(report, selection, info, evidence, for_paper=True)
+        assert rows == [row]
+        assert not verify_member_page_strength(report, selection, row, evidence)
+    elif gap in {None, "other-manifest", "older-capture"}:
         rows = retained_bridge(report, selection, info, evidence, for_paper=True)
         assert rows == [row]
     else:

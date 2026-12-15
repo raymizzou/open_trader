@@ -46,7 +46,7 @@ from trend_v3.paper_evidence import (  # noqa: E402
     BRIDGE_MARKETS,
     TEMPERATURES,
     group_counts,
-    opening_signal_with_strength,
+    option_series_opening_eligible,
     parent_temperature_direction_ok,
     parse_row_signals,
     row_has_leader_dead,
@@ -1726,12 +1726,14 @@ def member_channel_fields(row):
     return select_fields(row, MEMBER_CHANNEL_FIELDS)
 
 
-def subpool_row_fact(row, *, directory, spec):
+def subpool_row_fact(row, *, directory, spec, conflicting=False):
     removed, source = row.get("removed"), row.get("source")
     if type(removed) is not bool or not board_text(source):
         return None
     fact = {"removed": removed, "source": source}
-    if not removed:
+    if type(row.get("withdrawn")) is bool:
+        fact["withdrawn"] = row["withdrawn"]
+    if not removed and fact.get("withdrawn") is not True and not conflicting:
         temperature = row.get("temperature")
         strength = strength_value(row.get("strength"))
         if directory:
@@ -1775,7 +1777,8 @@ def subpool_opening_member(row, spec):
         or spec["target_signal"] == TARGET_SIGNAL["long"] else "short"
     )
     return (
-        spec["target_signal"] in (row.get("signals") or ())
+        row.get("withdrawn") is not True
+        and spec["target_signal"] in (row.get("signals") or ())
         and strength_meets_direction(row.get("strength"), direction)
     )
 
@@ -1789,7 +1792,8 @@ def member_strengths_complete(buckets):
     # Keep a readable identity when its strength is lost so a partial scan can
     # withdraw an older hit. An unreadable score cannot certify full coverage.
     return all(
-        fact["removed"] or fact.get("strength") is not None
+        fact["removed"] or fact.get("withdrawn") is True
+        or fact.get("strength") is not None
         for rows in buckets.values() for fact in rows.values()
     )
 
@@ -1869,6 +1873,10 @@ def member_identity_conflicts(rows):
     }
     canonical_counts = Counter(canonical.values())
     raw_conflicts = {identity for identity, count in raw_counts.items() if count > 1}
+    raw_conflicts.update(
+        identity for identity, row in rows
+        if row.get("status") == CONFLICTING_IDENTITY and "signals" not in row
+    )
     alias_conflicts = {
         identity for identity, key in canonical.items() if canonical_counts[key] > 1
     }
@@ -1878,7 +1886,7 @@ def member_identity_conflicts(rows):
     return raw_conflicts, alias_conflicts
 
 
-def quarantine_alias_conflicts(buckets, conflicts, *, subpool_leaf=False):
+def quarantine_member_conflicts(buckets, conflicts, *, subpool_leaf=False):
     if not conflicts:
         return
     quarantined = {}
@@ -1915,14 +1923,14 @@ def verified_subpool_rows(
             canonical = candidate_member_identity(dict(zip(IDENTITY, identity)))
             names.setdefault(row["name"].strip(), set()).add(canonical)
     buckets = {field: {} for field in MEMBER_BUCKETS}
+    conflicts = raw_conflicting | alias_conflicting
     page_date = page_stamp.date().isoformat()
     for identity, row in rows:
-        if identity in raw_conflicting or (
-            directory and len(names[row["name"].strip()]) != 1
-        ):
+        if directory and len(names[row["name"].strip()]) != 1:
             continue
         if (fact := subpool_row_fact(
             row, directory=directory, spec=spec,
+            conflicting=identity in raw_conflicting,
         )) is None:
             continue
         if (
@@ -1941,14 +1949,17 @@ def verified_subpool_rows(
             page_stamp=page_stamp, calendar_proofs=calendar_proofs,
             report_day=report_day, observed=observed,
             allow_unmapped_parent_match=allow_unmapped_parent_match,
-            has_detail_source=row["removed"] or board_text(row.get("detail_source")),
+            has_detail_source=(
+                row["removed"] or row.get("withdrawn") is True
+                or board_text(row.get("detail_source"))
+            ),
             directory=directory, subpool=True,
         )
         if bucket is not None:
             if bucket != "members" and not directory:
                 fact["hit"] = False
             buckets[bucket][identity] = fact | date_fields
-    quarantine_alias_conflicts(buckets, alias_conflicting, subpool_leaf=not directory)
+    quarantine_member_conflicts(buckets, conflicts, subpool_leaf=not directory)
     scanned_count = sum(map(len, buckets.values()))
     expected_count = proof.get("member_count")
     sections_match = True
@@ -2022,11 +2033,15 @@ def verified_members(
         and all(board_text(row.get(field)) for field in IDENTITY)
     ]
     raw_conflicting, alias_conflicting = member_identity_conflicts(rows)
+    conflicts = raw_conflicting | alias_conflicting
     for identity, row in rows:
-        if identity in raw_conflicting:
-            continue
         raw_date = row.get("data_date")
         data_date = valid_date(raw_date)
+        withdrawn = row.get("withdrawn") is True
+        series_manifest = (
+            row["instrument_type"] == "option_series"
+            or row.get("requires_series_drilldown") is True
+        )
         if (
             not board_text(row.get("source")) or type(row.get("removed")) is not bool
             or (
@@ -2042,18 +2057,16 @@ def verified_members(
                 data_date is not None
                 and data_date > min(max_date, page_date or max_date)
             )
-            or (data_date is None and (page != CLASS_COMPONENTS or row["removed"]))
+            or (data_date is None and (
+                page != CLASS_COMPONENTS or row["removed"] or withdrawn
+            ))
             or (page == SERIES_COMPONENTS and row["instrument_type"] != "option")
         ):
             continue
-        if row["removed"]:
-            fact = {"removed": True}
+        if row["removed"] or withdrawn or identity in raw_conflicting:
+            fact = {"removed": row["removed"]}
         else:
             temperature = row.get("temperature")
-            series_manifest = (
-                row["instrument_type"] == "option_series"
-                or row.get("requires_series_drilldown") is True
-            )
             strength = strength_value(row.get("strength"))
             signals = row.get("signals")
             if not (
@@ -2080,6 +2093,8 @@ def verified_members(
                     field: row[field] for field in ("code", "detail_source")
                     if board_text(row.get(field))
                 })
+        if type(row.get("withdrawn")) is bool:
+            fact["withdrawn"] = row["withdrawn"]
         if page == CLASS_COMPONENTS:
             flags = member_risk_flags(row)
             if flags is None:
@@ -2108,13 +2123,13 @@ def verified_members(
             report_day=report_day, observed=observed,
             allow_unmapped_parent_match=allow_unmapped_parent_match,
             has_detail_source=(
-                row["removed"] or page == SERIES_COMPONENTS
+                row["removed"] or withdrawn or page == SERIES_COMPONENTS
                 or board_text(row.get("detail_source"))
             ),
         )
         if bucket is not None:
             buckets[bucket][identity] = fact | date_fields
-    quarantine_alias_conflicts(buckets, alias_conflicting)
+    quarantine_member_conflicts(buckets, conflicts)
     scanned_count = sum(map(len, buckets.values()))
     expected_count = proof.get("member_count")
     if section_counts is not None and "member_count" not in proof:
@@ -2175,7 +2190,7 @@ def required_option_series_identities(facts, direction=None):
                 kind != "option_series"
                 and fact.get("requires_series_drilldown") is not True
             )
-            or not opening_signal_with_strength(fact, direction)
+            or not option_series_opening_eligible(fact, direction)
         ):
             continue
         name = fact.get("name", instrument_id)
@@ -2194,7 +2209,7 @@ def unfinished_drilldowns(progress):
 def required_subpool_specs(facts, direction):
     specs = {}
     for identity, fact in facts.items():
-        if fact["removed"]:
+        if fact["removed"] or fact.get("withdrawn") is True:
             continue
         target_direction, mode = direction, "direct"
         if fact.get("inverse_proxy") is True:
@@ -3258,7 +3273,7 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
             record["manifest_page_timestamp"] = progress["page_timestamp"]
         member_fields = (
             *IDENTITY, *FIELDS, *MEMBER_METADATA, *MEMBER_CHANNEL_FIELDS,
-            "data_date", "removed",
+            "data_date", "removed", "withdrawn",
         )
         if directory or is_subpool:
             member_fields += (*SUBPOOL_METADATA, "source")
@@ -3939,7 +3954,7 @@ def unsuperseded_candidate_members(scan, records, *, members=None):
             key = candidate_member_identity(row)
             member = current.get(key)
             if member is not None and (
-                row.get("removed") is True
+                row.get("removed") is True or row.get("withdrawn") is True
                 or strength_score(row.get("strength")) != strength_score(
                     member.get("strength"),
                 )
@@ -3975,19 +3990,44 @@ def manifest_member_withdrawn(
             if expected_spec is not None and expected_date is not None:
                 observed_date = observed_date or expected_date
                 original_date = original_date or expected_date
-            if row.get("removed") is True or observed_date != original_date:
+            if (
+                row.get("removed") is True or row.get("withdrawn") is True
+                or observed_date != original_date
+            ):
                 return True
             if expected_spec is None:
                 if not (
                     row.get("instrument_type") == "option_series"
                     or row.get("requires_series_drilldown") is True
-                ) or not opening_signal_with_strength(row, parent_direction):
+                ) or not option_series_opening_eligible(row, parent_direction):
                     return True
             elif subpool_spec_changed(
                 member["name"], expected_spec, tuple(row[field] for field in IDENTITY),
                 row, parent_direction,
             ):
                 return True
+    return False
+
+
+def subpool_strength_reading_pending(leaf, readings):
+    active_members = {
+        candidate_member_identity(row) for row in leaf["members"]
+        if row.get("removed") is not True and row.get("withdrawn") is not True
+    }
+    for later in observations_after(leaf, readings):
+        if later["complete"]:
+            continue
+        if any(
+            candidate_member_identity(row) in active_members
+            and row.get("removed") is not True and row.get("withdrawn") is not True
+            and strength_score(row.get("strength")) is None
+            for row in later["members"]
+        ) or any(
+            candidate_member_identity(row) in active_members
+            and row.get("status") == CONFLICTING_IDENTITY
+            for row in later.get("stale_members", ())
+        ):
+            return True
     return False
 
 
@@ -4050,23 +4090,26 @@ def project_subpool_coverage(
                 and floor_valid(record)
             ):
                 matched[record["subpool"]] = record
-    completed = [name for name in active_specs if name in matched]
-    pending = [name for name in active_specs if name not in matched]
+    completed = []
     direct_hits, inverse_hits, classified = [], [], []
-    for name in completed:
-        spec = active_specs[name]
+    for name, spec in active_specs.items():
+        if name not in matched:
+            continue
         mode = spec["proxy_mode"]
         direction = (
             "long" if spec["target_signal"] == TARGET_SIGNAL["long"] else "short"
         )
         leaf = matched[name]
-        current = unsuperseded_candidate_members(leaf, (
+        readings = [
             record for record in subpool_scans
             if all(record.get(field) == leaf.get(field) for field in (
                 "group", "subpool", "version", "row_date", "subpool_identity",
                 "manifest_observed_at", "manifest_page_timestamp", "member_targets",
             )) and subpool_directory_scope(record) == subpool_directory_scope(leaf)
-        ))
+        ]
+        if not subpool_strength_reading_pending(leaf, readings):
+            completed.append(name)
+        current = unsuperseded_candidate_members(leaf, readings)
         hits = [
             row for row in current
             if row.get("hit") is True and subpool_opening_member(row, spec)
@@ -4078,6 +4121,7 @@ def project_subpool_coverage(
             hits, scan["group"], direction,
             subpool=name, subpool_identity=spec["identity"], proxy_mode=mode,
         ))
+    pending = [name for name in active_specs if name not in completed]
     complete = (
         manifest_current and scan["complete"] and binding is not None and not pending
         and not roster_expanded and not scan.get("missing_date_proof_members")

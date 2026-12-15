@@ -17,9 +17,11 @@ from .paper_evidence import (
     board_seat_verified,
     board_verified,
     bridge_observations,
+    bridge_projection,
     continuous_target,
     day,
     decimal,
+    direct_member_strength_field,
     effective_direction,
     field,
     format_quantity,
@@ -29,7 +31,7 @@ from .paper_evidence import (
     native_signal,
     observation_signal,
     opening_field_proofs_match,
-    opening_signal_with_strength,
+    option_series_opening_eligible,
     paper_report_projection,
     parent_board_requires_entry_check,
     parent_class_entry_gap,
@@ -44,6 +46,7 @@ from .paper_evidence import (
     strength_score,
     target,
     text,
+    verified_direct_member_strength,
 )
 from .paper_futu import BrokerUnavailable, MissedOpening, integer
 from .paper_hk_inverse import BROKER_CODES as HK_INVERSE_CODES
@@ -184,10 +187,7 @@ def verify_component_strength(report, selection, row, root, cutoff):
 
 def verify_member_page_strength(report, selection, row, root):
     inverse = hk_inverse_observation(row)
-    direction = effective_direction(
-        row.get("direction"), proxy_mode=row.get("proxy_mode", "direct"),
-        inverse=bool(inverse),
-    )
+    direction = effective_direction(row.get("direction"), inverse=bool(inverse))
     cutoff = instant(selection.get("cutoff"))
     if (
         direction is None or cutoff is None
@@ -205,48 +205,114 @@ def verify_member_page_strength(report, selection, row, root):
         path = Path(source)
         location = locator.partition("#")[0]
         hourly = hourly_member_location(location)
-        if component is not None and hourly is None:
-            return True
         if (
             path.is_absolute() or ".." in path.parts or len(path.parts) < 3
             or path.parts[:2] != (report["date"], selection["revision"])
         ):
             return False
-        if inverse:
-            verify_proxy(root / path.parent, report, selection, row)
-            return True
         original = checked_member_strength_bytes(root, path, row["sources"])
         document = strict_json(original)
         envelope_times(document, cutoff)
         observation_times(document, ("received_at",), cutoff)
         observation_times(labels, OBSERVATION_CLOCKS, cutoff)
-        row_sources = {Path(source["path"]): source for source in row["sources"]}
-        read_observation_source(
-            row, "labels", row_sources, {path: original}, {path: document},
-            selection, for_paper=True,
-        )
+        if inverse:
+            verify_proxy(
+                root / report["date"] / selection["revision"], report, selection, row,
+            )
+        else:
+            row_sources = {Path(source["path"]): source for source in row["sources"]}
+            read_observation_source(
+                row, "labels", row_sources, {path: original}, {path: document},
+                selection, for_paper=True, require_strength=True,
+            )
         record = location_value(
             document, location if location.startswith("$") else "$." + location,
         )
         if record.get("withdrawn") is True:
             return False
-        if hourly:
-            if component is not None:
-                return "strength" not in record or (
-                    strength_score(record["strength"])
-                    == strength_score(component["class_page_strength"])
-                )
-            return strength_meets_direction(record.get("strength"), direction)
-        scores = [
-            record[field]
-            for field in ("class_page_strength", "strength", "trendStrengthLocalCurr")
-            if field in record
-        ]
-        return bool(scores) and all(
-            strength_meets_direction(score, direction) for score in scores
+        fields = ("strength",) if hourly else (
+            "class_page_strength", "strength", "trendStrengthLocalCurr",
+        )
+        scores = {strength_score(record[field]) for field in fields if field in record}
+        if component is not None:
+            scores.add(strength_score(component["class_page_strength"]))
+        return len(scores) == 1 and strength_meets_direction(
+            next(iter(scores)), direction,
         )
     except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
         return False
+
+
+def plan_opening_strengths_verified(
+    report, selection, observations, plan, evidence_root, info,
+):
+    from .paper_exit import EXIT_ACTIONS
+
+    openings = [
+        line for line in plan["lines"] if line.get("action") not in EXIT_ACTIONS
+    ]
+    if not openings:
+        return True
+    if observations is None:
+        return report.get("selection_mode") != "threshold-v1" or (
+            direct_opening_strengths_verified(
+                report, selection, openings, evidence_root, info,
+            )
+        )
+    by_path = {row["projection_path"]: row for row in observations}
+    for line in openings:
+        paths = line.get("observation_paths")
+        if not isinstance(paths, list) or not paths or not all(
+            isinstance(path, str) and path in by_path
+            and by_path[path]["state"] == "qualified"
+            and verify_member_page_strength(
+                report, selection, by_path[path], evidence_root,
+            )
+            for path in paths
+        ):
+            return False
+    return True
+
+
+def direct_opening_strengths_verified(report, selection, openings, evidence_root, info):
+    selection = normalize_field_sources(selection, report["date"])
+    report = paper_report_projection(report, selection, info)
+    collection = report["collection"]
+    evidence = collection["evidence"]
+    needed = {
+        (line["instrument_id"], line["market"], line["product"], line["direction"],
+         line["signal_date"])
+        for line in openings
+    }
+    raw = RawEvidence(evidence_root, selection)
+    for path, direction, group, _, asset in bridge_projection(report):
+        market, kind = asset.get("market"), asset.get("instrument_type")
+        owner = identity(asset.get("instrument_id"))
+        if "/direct/" not in path or not text(market) or not text(kind):
+            continue
+        expected = target(collection, market, day(report["date"]))
+        if expected is None or day(asset.get("data_date")) != expected:
+            continue
+        key = (
+            owner, market, product_for(kind, market), direction, expected.isoformat(),
+        )
+        if key not in needed or asset.get("watch_eligible") is not True:
+            continue
+        signal = native_signal(
+            selection, asset, group, expected,
+            evidence.get(f"{path}/signal_events") or evidence.get(f"{path}/trend"),
+        )
+        if signal is None:
+            continue
+        try:
+            verify_direct_strength(
+                asset, evidence, path, owner, market, kind, expected, signal["version"],
+                direction, raw, direct_selection(selection, asset, group),
+            )
+        except FactsMissing:
+            continue
+        needed.remove(key)
+    return not needed
 
 
 class RawEvidence:
@@ -1393,7 +1459,7 @@ def retained_bridge(report, selection, info, root, *, for_paper=False):
             if "inverse_factor" in row:
                 verify_proxy(
                     root / report["date"] / info["revision"], report, selection, row,
-                    require_strength=for_paper,
+                    require_strength=False,
                 )
                 continue
             row_sources = {}
@@ -1598,23 +1664,56 @@ def is_option_manifest_member(member):
     )
 
 
+OPTION_SERIES_IDENTITY = ("market", "instrument_type", "instrument_id")
+
+
 def hourly_option_series(members, direction=None, *, require_strength=True):
     series = {}
     for member in members:
         if not is_option_manifest_member(member):
             continue
         eligible = (
-            opening_signal_with_strength(member, direction) if require_strength
+            option_series_opening_eligible(member, direction) if require_strength
             else {"温转热", "凉转寒"}.intersection(member.get("signals") or ())
         )
         if eligible:
             name = member.get("name", member.get("instrument_id"))
             if name in series:
                 raise ValueError("own observation option-series manifest is ambiguous")
-            series[name] = [member.get(key) for key in (
-                "market", "instrument_type", "instrument_id",
-            )]
+            series[name] = [member.get(key) for key in OPTION_SERIES_IDENTITY]
     return series
+
+
+def later_option_series_withdrawal(document, manifest, name, identity, direction):
+    readings = document.get("member_observations")
+    observed = instant(manifest.get("observed_at"))
+    if not isinstance(readings, list) or observed is None:
+        return False
+    base_index = next(
+        (index for index, entry in enumerate(readings) if entry is manifest),
+        len(readings),
+    )
+    for index, entry in enumerate(readings):
+        if (
+            not isinstance(entry, dict) or entry.get("subpool_directory") is True
+            or any(entry.get(key) != manifest.get(key) for key in (
+                "group", "version", "row_date", "member_targets",
+            ))
+            or (later := instant(entry.get("observed_at"))) is None
+            or not hourly_scan_is_later(later, index, observed, base_index)
+        ):
+            continue
+        for bucket in ("members", "stale_members", "missing_date_proof_members"):
+            for member in entry.get(bucket, ()):
+                if [member.get(key) for key in OPTION_SERIES_IDENTITY] != identity:
+                    continue
+                if (
+                    bucket != "members" or not is_option_manifest_member(member)
+                    or member.get("name", member.get("instrument_id")) != name
+                    or not option_series_opening_eligible(member, direction)
+                ):
+                    return True
+    return False
 
 
 def resolved_option_series_matches(document, scan, active, direction, require_strength):
@@ -1652,6 +1751,10 @@ def resolved_option_series_matches(document, scan, active, direction, require_st
         instant(entry.get("observed_at")) == observed_at
         and series(entry) != identities
         for entry in candidates
+    ):
+        return False
+    if require_strength and later_option_series_withdrawal(
+        document, manifest, name, identities[name], direction,
     ):
         return False
     return manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=False)
@@ -1895,6 +1998,7 @@ def verify_hourly_member_scope(
 
 def read_observation_source(
     row, field, row_sources, originals, documents, info=None, *, for_paper=False,
+    require_strength=False,
 ):
     proof = row["facts"][field]
     source, locator = proof["source"].split("#", 1)
@@ -1944,7 +2048,7 @@ def read_observation_source(
         verify_hourly_member_frames(row, record, scan, path, row_sources)
         verify_hourly_member_scope(
             document, match, row, record, cutoff, field=field,
-            require_strength=for_paper,
+            require_strength=require_strength,
         )
         if field == "eligibility":
             if proof.get("value") is not True or (
@@ -2347,6 +2451,31 @@ def manual_crypto(item, asset, row):
     return "manual_crypto_preflight_required"
 
 
+def verify_direct_strength(
+    asset, evidence, path, owner, market, kind, expected, version, direction, raw,
+    selected,
+):
+    if not verified_direct_member_strength(
+        asset, evidence, path, owner, market, kind, expected, version, direction,
+    ):
+        raise FactsMissing("member_strength_ineligible")
+    field = direct_member_strength_field(asset, evidence, path)
+    raw_fields = (
+        ("trendStrengthLocalCurr",) if field == "local_strength"
+        else ("trendStrengthCurr", "strength")
+    )
+    score = strength_score(asset[field])
+    for key in raw_fields:
+        if key not in (selected.get("field_refs") or {}):
+            continue
+        try:
+            original = raw.read(selected, key)
+        except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
+            raise FactsMissing("member_strength_ineligible") from None
+        if strength_score(original) != score:
+            raise FactsMissing("member_strength_ineligible")
+
+
 def record_facts(
     report, facts, raw, broker, group, asset, path, direction, now, *, allow_late
 ):
@@ -2394,6 +2523,11 @@ def record_facts(
     if not entry:
         facts["gaps"][path] = "verified_no_signal"
         return
+    if report.get("selection_mode") == "threshold-v1":
+        verify_direct_strength(
+            asset, evidence, path, owner, market, kind, when, signal["version"],
+            direction, raw, selected,
+        )
     if product == "crypto":
         raise FactsMissing("crypto_route_unverified")
     route, session = build_route(

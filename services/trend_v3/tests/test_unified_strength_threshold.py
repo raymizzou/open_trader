@@ -92,7 +92,8 @@ def test_member_channel_enforces_unified_strength_boundaries_and_missing(
     [("long", 80, 79, "温", "温转热"), ("short", 20, 21, "凉", "凉转寒")],
 )
 def test_layered_board_subpool_member_and_inverse_mirror_boundaries(
-    visual, tmp_path, broker_calls, direction, boundary, outside, temperature, signal,
+    visual, tmp_path, broker_calls,  # noqa: F811
+    direction, boundary, outside, temperature, signal,
 ):
     from test_daily_tab_schedule import group, member
     from test_t1_class_drilldown_gate import (
@@ -277,11 +278,14 @@ def test_layered_board_subpool_member_and_inverse_mirror_boundaries(
 
 
 def test_replay_dec14_1740_77_commodity_members_and_v02_us_etf_without_expected_injection(  # noqa: E501
-    visual, tmp_path, broker_calls,
+    visual, tmp_path, broker_calls,  # noqa: F811
 ):
     from test_daily_tab_schedule import group, member
     from test_t1_class_drilldown_gate import (
-        board_read, export_at, member_read, replay_args,
+        board_read,
+        export_at,
+        member_read,
+        replay_args,
     )
 
     from trend_v3.market_calendars import builtin_applicability
@@ -397,9 +401,9 @@ def test_hk_inverse_proxy_requires_member_strength_ge_80(tmp_path, score):
     from trend_v3.paper_hk_inverse import PARENT, PRODUCTS, retain_proxies, verify_proxy
 
     fixture = archive(tmp_path)
-    revision, report, visual, _ = fixture
-    hits = visual["classes"][PARENT]["subpool_coverage"]["inverse_proxy_hits"]
-    scan = visual["subpool_observations"][0]
+    revision, report, visual_doc, _ = fixture
+    hits = visual_doc["classes"][PARENT]["subpool_coverage"]["inverse_proxy_hits"]
+    scan = visual_doc["subpool_observations"][0]
     for member, hit in zip(scan["members"], hits, strict=True):
         if score is None:
             del member["strength"]
@@ -440,7 +444,8 @@ def test_hk_inverse_proxy_requires_member_strength_ge_80(tmp_path, score):
     ],
 )
 def test_paper_bridge_and_handoff_enforce_member_strength_across_all_classes(
-    tmp_path, delivery_host, group, kind, market, code, direction, source_kind, case,
+    tmp_path, delivery_host,  # noqa: F811
+    group, kind, market, code, direction, source_kind, case,
 ):
     from datetime import datetime, timedelta
     from hashlib import sha256
@@ -567,17 +572,9 @@ def test_paper_bridge_and_handoff_enforce_member_strength_across_all_classes(
     assert _has_ready_wave_candidate(bundle, root, {group}) is ready
     if market != "CRYPTO":
         owner = {"day": DEC8, "created_ms": int(cutoff.timestamp() * 1000)}
-        if case == "later-strength":
-            with pytest.raises(
-                ValueError, match="daily observation evidence unverified",
-            ):
-                delivery_host.handoff_phase(
-                    tmp_path, tmp_path, owner, info, now, frozen=bundle,
-                )
-        else:
-            assert delivery_host.handoff_phase(
-                tmp_path, tmp_path, owner, info, now, frozen=bundle,
-            ) == ("planning" if ready else None)
+        assert delivery_host.handoff_phase(
+            tmp_path, tmp_path, owner, info, now, frozen=bundle,
+        ) == ("planning" if ready else None)
 
 
 @pytest.mark.parametrize(
@@ -601,26 +598,33 @@ def test_dated_projection_enforces_member_strength_without_breaking_legacy(
     from test_paper_entry import report
 
     short = direction == "short"
-    original, _ = report(code, short=short)
+    kind, market = ("etf", "HK") if inverse else ("stock", "US")
+    original, _ = report(code, short=short, product=kind)
     day, target = original["date"], original["board_date"]
     original.update(selection_mode="threshold-v1", cutoff=f"{day}T08:30:00+08:00")
     [group] = original[direction]
     [asset] = group["direct"]
     collection = original["collection"]
+    prefix = f"/{direction}/0/direct/0"
+    evidence = collection["evidence"]
+    if inverse:
+        group["name"] = "香港ETF"
+        asset.update(market=market, inverse_proxy=True, proxy_mode="inverse_long")
+        asset["inverse_factor"] = -1 if code == "7376.HK" else -2
+        collection["targets"][market] = target
+        collection["target_evidence"][market] = collection["target_evidence"]["US"]
+        for field in ("trend", "strength", "signal_events"):
+            evidence[f"{prefix}/{field}"]["market"] = market
     collection["parent_board"] = {
         "state": "verified", "source": "fixture parent", "version": "v1",
         "observed_at": f"{day}T08:00:00+08:00", "temperature_schema": 1,
         "groups": [{
-            "name": group["name"], "row_date": target, "market": "US",
+            "name": group["name"], "row_date": target, "market": market,
             "strength": 17 if short else 83, "temperature": "凉" if short else "温",
         }],
     }
-    prefix = f"/{direction}/0/direct/0"
-    evidence = collection["evidence"]
     events = ["凉转寒"] if short and not inverse else ["温转热"]
     asset["signal_events"] = evidence[f"{prefix}/signal_events"]["value"] = events
-    if inverse:
-        asset.update(inverse_proxy=True, proxy_mode="inverse_long")
     for field, score in (("local_strength", local), ("strength", global_score)):
         path = f"{prefix}/{field}"
         if score is None:
@@ -672,10 +676,10 @@ def test_discipline_v33_refinement_and_historical_rounds_preserved(
     from types import SimpleNamespace
 
     from test_manual_trade import (
-        D,
         GROUP,
         RELEASE,
         V33_METRICS,
+        D,
         cohort_edition,
         cohort_ledger,
         installed_pin,
@@ -740,3 +744,756 @@ def test_discipline_v33_refinement_and_historical_rounds_preserved(
     line = {"observation_paths": ["/long/0/direct/0"], "signal": "温转热"}
     assert right_side_opening(opening, line, "美股", evidence)
     assert discipline_for_release(RELEASE) == old
+
+
+@pytest.mark.parametrize("surface", ["interactive", "scheduled"])
+def test_execution_rechecks_opening_strength_after_component_proof_changes(
+    tmp_path, monkeypatch, capsys, surface,
+):
+    import sqlite3
+    from contextlib import closing
+    from datetime import timedelta
+    from hashlib import sha256
+
+    from test_paper_entry import (
+        DAY,
+        OPEN,
+        RELEASE,
+        PlanningOpenD,
+        frozen_bridge,
+        private_input,
+        save_bridge_fixture,
+        tab_cli,
+        tab_record,
+    )
+
+    from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+
+    root, live, now, revision, selection = frozen_bridge(
+        tmp_path, [("ABC", "US", "qualified"), ("XYZ", "US", "qualified")],
+    )
+    report = json.loads((revision / "reader-projection.json").read_bytes())
+    first, _ = selection["daily_bridge"]["observations"]
+    record = {
+        "state": "verified", "identity": first["identity"], "code": first["code"],
+        "market": "US", "instrument_type": "stock", "report_date": DAY,
+        "data_date": first["target_day"], "group": first["group"], "direction": "long",
+        "class_page_version": "fixture-v2", "class_page_strength": 85,
+    }
+    document = {"board_version": report["board_version"], "records": [record]}
+    source = private_input(revision, "component-observations.json", document)
+    path = str(source.relative_to(revision.parents[1]))
+    selection["daily_bridge"]["display_sources"] = [
+        {"path": path, "sha256": sha256(source.read_bytes()).hexdigest()},
+    ]
+    first["class_page_evidence"] = {
+        "state": "verified", "class_page_version": "fixture-v2",
+        "class_page_strength": 85,
+        "evidence_source": f"{path}#records[0]",
+    }
+    save_bridge_fixture(revision, report, selection)
+
+    sdk = PlanningOpenD()
+    clock, call = tab_cli(tmp_path, monkeypatch, sdk, live, start=now)
+    published = json.loads(capsys.readouterr().out)
+    assert {line["code"] for line in published["lines"]} == {"US.ABC", "US.XYZ"}
+    service = ApprovalService(
+        ApprovalConfig(home=tmp_path, data_root=root, release_pin=RELEASE),
+        ActionSigner(b"test-key" * 4),
+    )
+    db = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    with closing(sqlite3.connect(db)) as store:
+        plan = json.loads(store.execute(
+            "SELECT body FROM plans WHERE id = ?", (published["id"],),
+        ).fetchone()[0])
+    assert service.check_plan(plan, DAY)
+    record["class_page_strength"] = 79
+    private_input(revision, source.name, document)
+    if surface == "interactive":
+        assert not service.check_plan(plan, DAY)
+        healthy = [line for line in plan["lines"] if line["code"] == "US.XYZ"]
+        assert service.check_plan(plan | {"lines": healthy}, DAY)
+    else:
+        tab_record(
+            tmp_path, "assistant", published["display"], now + timedelta(seconds=1),
+            phase="final_answer",
+        )
+        clock.at = OPEN + timedelta(seconds=1)
+        sdk.snapshot_time = f"{DAY} 09:30:00"
+        weak = next(line for line in published["lines"] if line["code"] == "US.ABC")
+        tab_record(tmp_path, "user", f"只确认第{weak['item']}项", clock.at)
+        assert call("approve", published["id"]) == 2
+        assert json.loads(capsys.readouterr().out)["reason"] == (
+            "report_revised_or_unverified"
+        )
+        assert sdk.writes == []
+
+
+def test_later_member_strength_leaves_sibling_and_scheduled_danger_available(
+    tmp_path, monkeypatch, capsys, delivery_host,  # noqa: F811
+):
+    import sqlite3
+    from contextlib import closing
+    from datetime import timedelta
+    from hashlib import sha256
+
+    from test_held_exit import open_stock, publish_exit_edition, use_calendar_response
+    from test_paper_entry import (
+        DATA_DAY,
+        DAY,
+        NATIVE_LAUNCH,
+        RELEASE,
+        BridgeOpenD,
+        frozen_bridge,
+        private_input,
+        update_selection,
+    )
+
+    from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+
+    _, _, _, captured, _ = frozen_bridge(tmp_path / "openings", [
+        ("698887.SH", "CN", "qualified"), ("697776.SH", "CN", "qualified"),
+    ])
+    sdk = BridgeOpenD()
+    root, live, _, clock, call = open_stock(tmp_path, monkeypatch, capsys, cn_sdk=sdk)
+    use_calendar_response(sdk, monkeypatch)
+    clock.at += timedelta(seconds=4)
+    _, _ = publish_exit_edition(
+        tmp_path, root, live, clock.at, ["危险信号"], delivery_host, monkeypatch,
+        calendar_sdk=sdk, opening_source=captured, code="SH.699998", market="CN",
+        instrument_id="exact-CN-699998.SH", prepare_only=True,
+    )
+    edition = root / "reports/_evidence" / DAY / "v03"
+    selection = json.loads((edition / "selection-evidence.json").read_bytes())
+    weak, _ = selection["daily_bridge"]["observations"]
+    member = {
+        "instrument_id": weak["identity"], "code": weak["code"], "market": "CN",
+        "instrument_type": "stock", "data_date": DATA_DAY, "removed": False,
+        "signals": ["温转热"], "strength": 80, "temperature": "热",
+    }
+    scan = {
+        "group": weak["group"], "version": ["class", "fixture"], "row_date": DATA_DAY,
+        "observed_at": (clock.at - timedelta(seconds=2)).isoformat(),
+        "members": [member], "complete": True,
+    }
+    source = private_input(edition, "visual-session.json", {
+        "member_observations": [
+            scan,
+            scan | {
+                "complete": False, "observed_at": clock.at.isoformat(),
+                "members": [member | {"strength": 79}],
+            },
+        ],
+    })
+    where = f"{DAY}/v03/{source.name}"
+    weak["sources"] = [{
+        "path": where, "sha256": sha256(source.read_bytes()).hexdigest(),
+    }]
+    locator = f"{where}#$.member_observations[0].members[0]"
+    weak["facts"]["labels"]["source"] = f"{locator}#signals"
+    weak["facts"]["current"]["source"] = f"{locator}#temperature"
+    update_selection(edition, selection)
+    assert delivery_host.host_sync_once(
+        tmp_path, DAY, NATIVE_LAUNCH, clock.at.timestamp(),
+    )["uploaded"] is True
+    state = tmp_path / ".config/trend-animals/daily-state"
+    notice = state / f"{DAY}.paper-handoff.json"
+    token = json.loads(notice.read_bytes())["token"]
+    assert call("plan", "--handoff", token) == 0
+    published = json.loads(capsys.readouterr().out)
+    assert {line["code"]: line.get("action") for line in published["lines"]} == {
+        "SH.697776": None, "SH.699998": "exit-long",
+    }
+    service = ApprovalService(
+        ApprovalConfig(home=tmp_path, data_root=root, release_pin=RELEASE),
+        ActionSigner(b"test-key" * 4),
+    )
+    db = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    with closing(sqlite3.connect(db)) as store:
+        plan = json.loads(store.execute(
+            "SELECT body FROM plans WHERE id = ?", (published["id"],),
+        ).fetchone()[0])
+    assert service.check_plan(plan, DAY)
+    assert call("scheduled-danger", "--handoff", token) == 0
+    assert [(row["code"], row["trd_side"]) for row in sdk.writes] == [
+        ("SH.699998", "BUY"), ("SH.699998", "SELL"),
+    ]
+
+
+@pytest.mark.parametrize("direction", ["long", "short"])
+@pytest.mark.parametrize(
+    "case",
+    ["boundary", "outside", "missing", "withdrawn", "unverified", "raw-conflict"],
+)
+def test_non_bridge_direct_strength_binds_receipt_before_broker(
+    tmp_path, direction, case,
+):
+    from hashlib import sha256
+
+    from test_paper_entry import (
+        DATA_DAY,
+        DAY,
+        PREOPEN,
+        PlanningOpenD,
+        daily_files,
+        paper_settings,
+        private_input,
+        receipt,
+        report,
+    )
+
+    from trend_v3.paper_evidence import candidates
+    from trend_v3.paper_facts import plan_opening_strengths_verified, produce
+    from trend_v3.paper_futu import FutuPaperBroker
+
+    short = direction == "short"
+    initial, _ = report("ABC")
+    root, _, snapshot = daily_files(
+        tmp_path, initial,
+        supplemental={"ABC": {"trendStrengthCurr": 21 if short else 79}}
+        if case == "raw-conflict" else None,
+    )
+    edition = root / "reports/_evidence" / DAY / "v02"
+    selection = json.loads((edition / "selection-evidence.json").read_bytes())
+    info = json.loads((edition / "report-verification.json").read_bytes())
+    report_data, facts = report("ABC", short=short)
+    report_data.update(selection_mode="threshold-v1", cutoff=info["cutoff"])
+    [group] = report_data[direction]
+    [asset] = group["direct"]
+    board_strength, temperature = (15, "凉") if short else (85, "温")
+    group["board_strength"] = board_strength
+    collection = report_data["collection"]
+    collection["parent_board"] = {
+        "state": "verified", "source": "fixture board", "version": "v1",
+        "data_date": DATA_DAY, "observed_at": info["cutoff"], "row_count": 1,
+        "complete": True, "temperature_schema": 1,
+        "groups": [{
+            "name": group["name"], "strength": board_strength, "row_date": DATA_DAY,
+            "market": "US", "temperature": temperature,
+        }],
+    }
+    evidence = collection["evidence"]
+    evidence[f"/{direction}/0/board_strength"]["value"] = board_strength
+    boundary = 20 if short else 80
+    outside = 21 if short else 79
+    asset["strength"] = outside if case == "outside" else boundary
+    prefix = f"/{direction}/0/direct/0"
+    evidence[f"{prefix}/strength"]["value"] = asset["strength"]
+    if case == "missing":
+        asset["strength"] = evidence[f"{prefix}/strength"]["value"] = None
+    elif case == "withdrawn":
+        evidence[f"{prefix}/local_strength"] = receipt("ABC", None) | {
+            "state": "withdrawn",
+        }
+    elif case == "unverified":
+        evidence[f"{prefix}/strength"]["version"] = "wrong-version"
+    if short:
+        [selected] = selection["instruments"]
+        selected.update(previous="凉", current="寒", labels="凉转寒")
+        raw = json.loads(snapshot.read_bytes())
+        raw["data"][0].update(
+            trendTemperaturePrev="凉", trendTemperatureCurr="寒", tickerLabels="凉转寒",
+        )
+        private_input(snapshot.parent, snapshot.name, raw)
+        selection["field_records"]["ABC"]["sha256"] = sha256(
+            snapshot.read_bytes(),
+        ).hexdigest()
+
+    good_receipt = case in ("boundary", "raw-conflict")
+    rows, skipped = candidates(report_data, facts)
+    assert [row["instrument_id"] for row in rows] == (["ABC"] if good_receipt else [])
+    assert skipped == ([] if good_receipt else [
+        {"code": "ABC", "reason": "member_strength_ineligible"},
+    ])
+
+    class ShortOpenD(PlanningOpenD):
+        def get_market_snapshot(self, **params):
+            status, items = super().get_market_snapshot(**params)
+            items[0].update(enable_short_sell=True, short_available_volume=1000)
+            return status, items
+
+    sdk = ShortOpenD()
+    broker = FutuPaperBroker(paper_settings(), sdk=sdk)
+    produced, planned = produce(
+        report_data, selection, info, edition.parents[1], broker, PREOPEN,
+    )
+    rows, skipped = candidates(produced, planned)
+    expected = ["ABC"] if case == "boundary" else []
+    assert [row["instrument_id"] for row in rows] == expected
+    if case != "boundary":
+        assert {"code": "ABC", "reason": "member_strength_ineligible"} in skipped
+        assert sdk.quote_calls == sdk.calls == []
+    assert sdk.writes == []
+    opening = {"instrument_id": "ABC", "market": "US", "product": "stock",
+               "direction": direction, "signal_date": DATA_DAY}
+    assert plan_opening_strengths_verified(
+        report_data, selection, None, {"lines": [opening]}, edition.parents[1], info,
+    ) is (case == "boundary")
+    historical, _ = candidates(
+        report_data | {"selection_mode": "legacy-two-seat"}, facts,
+    )
+    assert [row["instrument_id"] for row in historical] == ["ABC"]
+
+
+@pytest.mark.parametrize(
+    ("component_score", "native_scores", "withdrawn", "allowed"),
+    [
+        (82, {"strength": 39}, False, False),
+        (82, {"strength": 91}, False, False),
+        (82, {"strength": 82}, True, False),
+        (None, {"strength": 82, "trendStrengthLocalCurr": 91}, False, False),
+        (82, {"strength": "82.0", "trendStrengthLocalCurr": 82}, False, True),
+        (None, {"strength": "82.0", "trendStrengthLocalCurr": 82}, False, True),
+    ],
+)
+def test_member_strength_proof_rejects_native_withdrawal_and_conflicting_scores(
+    tmp_path, component_score, native_scores, withdrawn, allowed,
+):
+    from hashlib import sha256
+
+    from test_paper_entry import dec8_bridge, private_input
+
+    from trend_v3.paper_facts import verify_member_page_strength
+
+    report, selection, _ = dec8_bridge(tmp_path, [("A股", 85, "green", [
+        (
+            "600887.SH", "伊利股份", component_score, "热", "stock",
+            ["温转热"], "qualified",
+        ),
+    ])])
+    [row] = selection["daily_bridge"]["observations"]
+    path = tmp_path / row["sources"][0]["path"]
+    raw = json.loads(path.read_bytes())
+    raw["data"][0].update(native_scores, withdrawn=withdrawn)
+    private_input(path.parent, path.name, raw)
+    row["sources"][0]["sha256"] = sha256(path.read_bytes()).hexdigest()
+    assert verify_member_page_strength(report, selection, row, tmp_path) is allowed
+
+
+@pytest.mark.parametrize(
+    ("group_name", "market", "kind", "code", "factor", "flag"),
+    [
+        ("美股", "US", "stock", "ABC", -1, {"inverse_proxy": True}),
+        ("香港ETF", "US", "etf", "7376.HK", -1, {"proxy_mode": "inverse_long"}),
+        ("港股", "HK", "etf", "7376.HK", -1, {"inverse_proxy": True}),
+        ("香港ETF", "HK", "etf", "7376.HK", -2, {"proxy_mode": "inverse_long"}),
+        ("香港ETF", "HK", "stock", "7376.HK", -1, {"inverse_proxy": True}),
+    ],
+)
+def test_spoofed_inverse_flags_cannot_flip_short_member_direction(
+    tmp_path, group_name, market, kind, code, factor, flag,
+):
+    from hashlib import sha256
+
+    from test_hourly_collection import control
+    from test_paper_entry import (
+        dec8_bridge,
+        private_input,
+        report,
+        retain_dec8_component,
+    )
+
+    from trend_v3.paper_evidence import member_page_strength_eligible
+    from trend_v3.paper_facts import verify_member_page_strength
+
+    display, _ = report(code, short=True, product=kind)
+    [group] = display["short"]
+    [asset] = group["direct"]
+    group["name"] = group_name
+    asset.update(
+        market=market, strength=80, signal_events=["温转热"], inverse_factor=factor,
+    )
+    asset.update(flag)
+    day, target = display["date"], display["board_date"]
+    display.update(selection_mode="threshold-v1", cutoff=f"{day}T08:30:00+08:00")
+    collection = display["collection"]
+    collection["targets"][market] = target
+    collection["target_evidence"][market] = collection["target_evidence"]["US"]
+    collection["parent_board"] = {
+        "state": "verified", "source": "fixture board", "version": "v1",
+        "observed_at": f"{day}T08:00:00+08:00", "temperature_schema": 1,
+        "groups": [{
+            "name": group_name, "row_date": target, "market": market,
+            "strength": 20, "temperature": "凉",
+        }],
+    }
+    for field in ("trend", "strength", "signal_events"):
+        proof = collection["evidence"][f"/short/0/direct/0/{field}"]
+        proof.update(market=market, value=asset[field])
+
+    projection, selection, _ = dec8_bridge(tmp_path, [(group_name, 20, "green", [
+        (code, code, 80, "热", kind, ["温转热"], "qualified"),
+    ])])
+    [row] = selection["daily_bridge"]["observations"]
+    row.update(market=market, direction="short", inverse_factor=factor, **flag)
+    row["proxy_mode"] = "inverse_long"
+    component_name = row["class_page_evidence"]["evidence_source"].split("#")[0]
+    component = json.loads((tmp_path / component_name).read_bytes())
+    component["records"][0].update(market=market, direction="short")
+    retain_dec8_component(tmp_path, selection, component)
+    labels = tmp_path / row["sources"][0]["path"]
+    document = json.loads(labels.read_bytes())
+    document["data"][0].update(asset=market, strength=80)
+    private_input(labels.parent, labels.name, document)
+    row["sources"][0]["sha256"] = sha256(labels.read_bytes()).hexdigest()
+
+    projected, _ = control().dated_projection(display)
+    assert projected["short"][0]["direct"][0]["watch_eligible"] is False
+    assert not member_page_strength_eligible(row)
+    assert not verify_member_page_strength(projection, selection, row, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("case", "global_score", "donor_scores", "allowed"),
+    [
+        ("alias-strength", 79, [85], True),
+        ("wrong-signal", 79, [85], False),
+        ("lookup-pending", 79, [85], False),
+        ("local-conflict", 85, [82, 91], False),
+        ("local-withdrawn", 85, [None], False),
+    ],
+)
+def test_reconciled_strength_reconsiders_only_the_strength_veto(
+    case, global_score, donor_scores, allowed,
+):
+    from test_hourly_collection import control
+    from test_paper_entry import report
+
+    display, _ = report("ABC")
+    day, target = display["date"], display["board_date"]
+    display.update(selection_mode="threshold-v1", cutoff=f"{day}T08:30:00+08:00")
+    [group] = display["long"]
+    [asset] = group["direct"]
+    collection = display["collection"]
+    collection["parent_board"] = {
+        "state": "verified", "source": "fixture board", "version": "v1",
+        "observed_at": f"{day}T08:00:00+08:00", "temperature_schema": 1,
+        "groups": [{
+            "name": group["name"], "row_date": target, "market": "US",
+            "strength": 85, "temperature": "温",
+        }],
+    }
+    evidence = collection["evidence"]
+    scope = {"version": "v1", "data_date": target}
+    asset.update(strength=global_score, strength_scope=scope)
+    evidence["/long/0/direct/0/strength"]["value"] = global_score
+    if case == "wrong-signal":
+        asset["signal_events"] = ["凉转寒"]
+        evidence["/long/0/direct/0/signal_events"]["value"] = ["凉转寒"]
+    if case == "lookup-pending":
+        asset["lookup"] = "pending"
+    group["related"] = []
+    for index, score in enumerate(donor_scores):
+        state = "withdrawn" if score is None else "verified"
+        donor = asset | {
+            "direct_verified": False, "platform_match_verified": True,
+            "local_strength": score, "signal_events": ["温转热"],
+            "strength_evidence": {"local_strength": scope | {"state": state}},
+        }
+        donor.pop("lookup", None)
+        group["related"].append(donor)
+        for field in ("trend", "signal_events", "strength", "local_strength"):
+            evidence[f"/long/0/related/{index}/{field}"] = (
+                evidence["/long/0/direct/0/trend"] | {"value": donor[field]}
+            )
+            if field == "local_strength":
+                evidence[f"/long/0/related/{index}/{field}"]["state"] = state
+    api = control()
+    projected, _ = api.dated_projection(display)
+    primary = projected["long"][0]["direct"][0]
+    if case == "alias-strength":
+        assert primary["watch_eligible"] is False
+    [card] = api.reconciled_instruments(projected["long"][0])[0]
+    assert card["watch_eligible"] is allowed
+    if case in ("local-conflict", "local-withdrawn"):
+        assert card["local_strength"] is None
+        assert card["strength"] == "85"
+    if allowed:
+        assert card["local_strength"] == "85"
+
+
+def subpool_leaf_replay(hourly_api, tmp_path, *, sibling=False, initial_strength=85):
+    from copy import deepcopy
+
+    from test_daily_tab_schedule import group, member
+    from test_t1_class_drilldown_gate import member_read, open_visual_class
+
+    name, day = "港股", "2026-12-14"
+    state = {}
+    args = open_visual_class(hourly_api, tmp_path, state, group(
+        name, market="HK", data_date=day, temperature="热", version="v2",
+    ))
+    manifest = member_read(hourly_api, state, args, name, [member(
+        "A", name="A", market="HK", instrument_type="industry",
+        data_date=day, temperature="热",
+    )], class_version="v2", archive=True, subpool_directory=True)
+    assert manifest["pending_subpools"] == ["A"]
+    reread_state = deepcopy(state)
+    hits = [
+        member(code, market="HK", instrument_type="stock", data_date=day,
+               strength=initial_strength, signals=["温转热"],
+               detail_source=f"detail/{code}")
+        for code in (["0700.HK", "3690.HK"] if sibling else ["0700.HK"])
+    ]
+
+    def leaf(rows, minute, *, rescan=True, **proof):
+        return member_read(
+            hourly_api, reread_state if rescan else state, args, name, rows,
+            class_version="v2", archive=True, page="subpool_components",
+            subpool="A", subpool_identity=["HK", "industry", "A"], minute=minute,
+            **proof,
+        )
+
+    assert leaf(hits, 33, rescan=False)["complete"] is True
+    return args, leaf, hits
+
+
+@pytest.mark.parametrize("change", [
+    "withdrawn", "withdrawn-tombstone", "duplicate", "duplicate-no-detail",
+])
+def test_subpool_later_withdrawal_or_conflict_revokes_only_affected_hit(
+    visual, tmp_path, change,  # noqa: F811
+):
+    from test_t1_class_drilldown_gate import export_at
+
+    args, leaf, (hit, sibling) = subpool_leaf_replay(visual, tmp_path, sibling=True)
+    if change.startswith("duplicate"):
+        duplicate = hit | {"strength": 88}
+        if change == "duplicate-no-detail":
+            hit = {key: value for key, value in hit.items() if key != "detail_source"}
+            del duplicate["detail_source"]
+        rows = [hit, duplicate, sibling]
+    else:
+        withdrawn = hit | {"withdrawn": True}
+        if change == "withdrawn-tombstone":
+            for field in ("strength", "signals", "temperature", "detail_source"):
+                del withdrawn[field]
+        rows = [withdrawn, sibling]
+    later = leaf(rows, 34, tail_seen=False)
+    assert later["status"] == "partial"
+    exported = export_at(visual, args, "2026-12-14T17:35+08:00")
+    active = exported["classes"]["港股"]
+    assert [
+        row["instrument_id"] for row in active["subpool_coverage"]["direct_hits"]
+    ] == ["3690.HK"]
+    assert [row["instrument_id"] for row in active["drilldown_candidates"]] == [
+        "3690.HK",
+    ]
+    assert active["subpool_coverage"]["inverse_proxy_hits"] == []
+    if change.startswith("duplicate"):
+        [conflict] = later["stale_members"]
+        assert conflict["instrument_id"] == hit["instrument_id"]
+        assert conflict["status"] == "conflicting_identity"
+        assert conflict["applicable"] is False
+        assert active["pending_subpools"] == ["A"]
+    else:
+        [withdrawn] = [row for row in later["members"] if row.get("withdrawn")]
+        assert withdrawn["removed"] is False
+        assert withdrawn["hit"] is False
+
+
+@pytest.mark.parametrize("initial_strength", [85, 79])
+def test_partial_unreadable_subpool_strength_reopens_coverage_until_complete(
+    visual, tmp_path, initial_strength,  # noqa: F811
+):
+    from test_t1_class_drilldown_gate import export_at
+
+    args, leaf, [hit] = subpool_leaf_replay(
+        visual, tmp_path, initial_strength=initial_strength,
+    )
+    before = export_at(visual, args, "2026-12-14T17:33:30+08:00")[
+        "classes"
+    ]["港股"]
+    assert before["complete"] is True
+    expected = [hit["instrument_id"]] if initial_strength == 85 else []
+    assert [row["instrument_id"] for row in before["drilldown_candidates"]] == expected
+    assert leaf([hit | {"strength": None}], 34)["status"] == "partial"
+    pending = export_at(visual, args, "2026-12-14T17:34:30+08:00")["classes"]["港股"]
+    assert pending["complete"] is False
+    assert pending["subpool_coverage"]["completed_subpools"] == []
+    assert pending["pending_subpools"] == ["A"]
+    assert pending["subpool_coverage"]["zero_hit_complete"] is False
+    assert pending["drilldown_candidates"] == []
+
+    assert leaf([hit | {"strength": 79}], 35)["complete"] is True
+    resolved = export_at(visual, args, "2026-12-14T17:35:30+08:00")["classes"]["港股"]
+    assert resolved["complete"] is True
+    assert resolved["pending_subpools"] == []
+    assert resolved["subpool_coverage"]["zero_hit_complete"] is True
+    assert resolved["drilldown_candidates"] == []
+
+
+def series_strength_evidence(tmp_path, temperature, signals):
+    from datetime import timedelta
+
+    from test_paper_crypto_plan import NOW
+    from test_paper_entry import DATA_DAY, frozen_bridge
+
+    root, _, _, revision, selection = frozen_bridge(
+        tmp_path, [("NVDA", "US", "qualified")], cutoff_at=NOW,
+    )
+    report = json.loads((revision / "reader-projection.json").read_bytes())
+    [row] = selection["daily_bridge"]["observations"]
+    report["long"][0]["direct"][0]["instrument_type"] = "option"
+    row["instrument_type"] = "option"
+    start, leaf_at = [
+        (NOW - timedelta(minutes=minutes)).isoformat() for minutes in (3, 2)
+    ]
+    wrapper = {
+        "instrument_id": "s2", "market": "US", "instrument_type": "option_series",
+        "name": "S2", "removed": False, "strength": 85, "signals": signals,
+        "temperature": temperature, "data_date": DATA_DAY,
+    }
+    manifest = {
+        "group": row["group"], "version": ["class", "v2"], "row_date": DATA_DAY,
+        "observed_at": start, "page_timestamp": start, "complete": True,
+        "members": [wrapper],
+    }
+    contract = {
+        "instrument_id": row["identity"], "code": row["code"], "market": "US",
+        "instrument_type": "option", "data_date": DATA_DAY, "removed": False,
+        "signals": ["温转热"], "strength": 85,
+    }
+    leaf = manifest | {
+        "observed_at": leaf_at, "page_timestamp": leaf_at, "members": [contract],
+        "series": "S2", "series_identity": ["US", "option_series", "s2"],
+        "manifest_observed_at": start, "manifest_page_timestamp": start,
+    }
+    visual_doc = {
+        "classes": {row["group"]: manifest | {"status": "complete"}},
+        "member_observations": [manifest],
+        "series_observations": [leaf],
+    }
+    return report, selection, root / "reports/_evidence", revision, visual_doc
+
+
+def bind_series_strength_evidence(report, selection, revision, visual_doc):
+    from hashlib import sha256
+
+    from test_paper_entry import DAY, private_input, save_bridge_fixture
+
+    [row] = selection["daily_bridge"]["observations"]
+    path = private_input(revision, "visual-session.json", visual_doc)
+    source = f"{DAY}/{revision.name}/{path.name}"
+    row["sources"] = [{"path": source, "sha256": sha256(path.read_bytes()).hexdigest()}]
+    row["facts"] = {"labels": {
+        "value": ["温转热"], "source": (
+            f"{source}#$.series_observations[0].members[0]#signals"
+        ),
+    }}
+    save_bridge_fixture(revision, report, selection)
+    return row
+
+
+@pytest.mark.parametrize("leader_dead", [False, True])
+def test_flat_option_series_requires_leader_dead_across_consumers(
+    visual, tmp_path, leader_dead,  # noqa: F811
+):
+    from test_daily_tab_schedule import group, member
+    from test_t1_class_drilldown_gate import member_read, open_visual_class
+
+    from trend_v3.paper_facts import verify_member_page_strength
+    from trend_v3.paper_visual_revision import required_children
+
+    signals = ["温转热", "龙头已死"] if leader_dead else ["温转热"]
+    report, selection, evidence, revision, doc = series_strength_evidence(
+        tmp_path, "平", signals,
+    )
+    row = bind_series_strength_evidence(report, selection, revision, doc)
+    manifest = doc["member_observations"][0]
+    state = {}
+    name, day = "港股期权", "2026-12-14"
+    args = open_visual_class(visual, tmp_path / "hourly", state, group(
+        name, market="HK", data_date=day, temperature="热", version="v2",
+    ), archive=False)
+    wrapper = member(
+        "hk-series", market="HK", data_date=day, instrument_type="option_series",
+        name="S2", temperature="平", strength=85, signals=signals,
+    )
+    observed = member_read(visual, state, args, name, [wrapper], class_version="v2")
+    assert (
+        bool(observed.get("pending_series")),
+        bool(required_children(manifest, "long", "series")),
+        verify_member_page_strength(report, selection, row, evidence),
+    ) == (leader_dead,) * 3
+
+
+@pytest.mark.parametrize(("change", "allowed"), [
+    ("weak", False), ("withdrawn", False), ("conflict", False),
+    ("other-identity", True), ("other-version", True),
+])
+def test_later_partial_option_series_revokes_only_current_strength_proof(
+    tmp_path, change, allowed,
+):
+    from datetime import timedelta
+
+    from test_paper_crypto_plan import NOW
+
+    from trend_v3.paper_facts import retained_bridge, verify_member_page_strength
+
+    report, selection, evidence, revision, doc = series_strength_evidence(
+        tmp_path, "热", ["温转热"],
+    )
+    [manifest] = doc["member_observations"]
+    [wrapper] = manifest["members"]
+    wrapper["strength"] = 80
+    later_at = (NOW - timedelta(minutes=1)).isoformat()
+    later = manifest | {
+        "observed_at": later_at, "page_timestamp": later_at, "complete": False,
+        "members": [wrapper | {"strength": 79}],
+    }
+    if change == "withdrawn":
+        later["members"] = [wrapper | {"withdrawn": True}]
+    elif change == "conflict":
+        later["members"] = []
+        later["stale_members"] = [wrapper | {"status": "conflicting_identity"}]
+    elif change == "other-identity":
+        later["members"][0].update(instrument_id="other-series", name="other")
+    elif change == "other-version":
+        later["version"] = ["class", "old"]
+    doc["member_observations"].append(later)
+    row = bind_series_strength_evidence(report, selection, revision, doc)
+    info = json.loads((revision / "report-verification.json").read_bytes())
+    assert retained_bridge(report, selection, info, evidence, for_paper=False) == [row]
+    assert retained_bridge(report, selection, info, evidence, for_paper=True) == [row]
+    assert verify_member_page_strength(report, selection, row, evidence) is allowed
+
+
+@pytest.mark.parametrize("parent_field", [True, False])
+def test_parent_class_rejects_underscore_strength_before_numeric_conversion(
+    parent_field,
+):
+    from test_hourly_collection import control
+    from test_paper_entry import report
+
+    from trend_v3.paper_evidence import (
+        parent_class_entry_gap,
+        strength_meets_direction,
+        strength_score,
+    )
+
+    display, _ = report("ABC")
+    day, target = display["date"], display["board_date"]
+    display.update(selection_mode="threshold-v1", cutoff=f"{day}T08:30:00+08:00")
+    [group] = display["long"]
+    row = {
+        "group": group["name"], "market": "US",
+        "target_day": target, "direction": "long",
+    }
+    parent_row = {
+        "name": group["name"], "row_date": target, "market": "US", "temperature": "温",
+    }
+    display["collection"]["parent_board"] = {
+        "state": "verified", "version": "v1", "source": "fixture board",
+        "observed_at": f"{day}T08:00:00+08:00", "groups": [parent_row],
+    }
+    if parent_field:
+        display["collection"]["parent_board"]["temperature_schema"] = 1
+        parent_row["strength"] = "8__0"
+        projected, _ = control().dated_projection(display)
+        assert not projected["long"][0]["direct"][0]["watch_eligible"]
+    else:
+        group["board_strength"] = "8__0"
+    assert strength_score("8__0") is None
+    assert not strength_meets_direction("8__0", "long")
+    assert parent_class_entry_gap(display, row) == "parent_class_strength_ineligible"

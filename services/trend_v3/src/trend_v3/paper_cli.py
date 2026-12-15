@@ -56,7 +56,12 @@ from .paper_exit import (
     matches_frozen_exit,
     retained_exits,
 )
-from .paper_facts import late_execution_terms, produce, retained_bridge
+from .paper_facts import (
+    late_execution_terms,
+    plan_opening_strengths_verified,
+    produce,
+    retained_bridge,
+)
 from .paper_futu import BrokerUnavailable, FutuPaperBroker
 from .paper_public import WAVE_REASON, WAVE_WAITING
 from .paper_report import prepare_report_evidence, refresh_report
@@ -754,8 +759,9 @@ def run_daily_once(args):
                 root, report_day, pin, source_only=True
             )
             upload_receipt(home, scope, info)
-            retained_bridge(
-                report, selection, info, root / "reports/_evidence", for_paper=True
+            evidence_root = root / "reports/_evidence"
+            observations = retained_bridge(
+                report, selection, info, evidence_root, for_paper=True,
             )
             digest = sha256(
                 (info["projection_sha256"] + info["selection_sha256"]).encode()
@@ -763,6 +769,9 @@ def run_daily_once(args):
             if (
                 plan["report_version"] != info["revision"]
                 or plan["report_hash"] != digest.hexdigest()
+                or not plan_opening_strengths_verified(
+                    report, selection, observations, plan, evidence_root, info,
+                )
             ):
                 return False
             exits = [

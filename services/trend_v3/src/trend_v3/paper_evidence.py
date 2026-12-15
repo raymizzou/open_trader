@@ -127,8 +127,7 @@ def class_member_strength_threshold(group_name, direction):
 
 def member_page_strength_eligible(row):
     target = effective_direction(
-        row.get("direction"), proxy_mode=row.get("proxy_mode", "direct"),
-        inverse=bool(hk_inverse_observation(row)),
+        row.get("direction"), inverse=bool(hk_inverse_observation(row)),
     )
     proof = row.get("class_page_evidence")
     if (
@@ -416,6 +415,15 @@ def parent_temperature_direction_ok(temperature, direction, row):
     )
 
 
+def option_series_opening_eligible(row, direction=None):
+    directions = SIGNALS if direction is None else (direction,)
+    return row.get("withdrawn") is not True and any(
+        opening_signal_with_strength(row, target)
+        and parent_temperature_direction_ok(row.get("temperature"), target, row)
+        for target in directions
+    )
+
+
 def identity(value):
     if text(value) or (type(value) is int and value >= 0):
         return str(value).strip()
@@ -595,10 +603,10 @@ def parent_class_entry_gap(report, row):
         return "parent_market_data_unverified"
     if gap := _parent_class_date_gap(collection, parent, parent_row, report_day, row):
         return gap
-    strength = decimal(parent_row.get("strength"))
+    strength = parent_row.get("strength")
     if "strength" not in parent_row and not strict:
         strength = next((
-            decimal(group["board_strength"]) for group in report.get(direction, [])
+            group["board_strength"] for group in report.get(direction, [])
             if isinstance(group, dict) and group.get("name") == row.get("group")
             and group.get("board_strength") is not None
         ), None)
@@ -688,6 +696,24 @@ def field(evidence, prefix, name, value, owner, market, kind, expected):
     proof = evidence.get(f"{prefix}/{name}")
     return receipt(proof, owner, market, kind, expected) and (
         type(proof["value"]) is type(value) and proof["value"] == value
+    )
+
+
+def direct_member_strength_field(asset, evidence, prefix):
+    if "local_strength" in asset or f"{prefix}/local_strength" in evidence:
+        return "local_strength"
+    return "strength"
+
+
+def verified_direct_member_strength(
+    asset, evidence, prefix, owner, market, kind, expected, version, direction,
+):
+    name = direct_member_strength_field(asset, evidence, prefix)
+    value = asset.get(name)
+    return (
+        strength_meets_direction(value, direction)
+        and field(evidence, prefix, name, value, owner, market, kind, expected)
+        and evidence[f"{prefix}/{name}"]["version"] == version
     )
 
 
@@ -993,7 +1019,8 @@ def product_for(kind, market):
 
 
 def read_candidate(
-    asset, group, prefix, direction, report_day, collection, evidence, facts
+    asset, group, prefix, direction, report_day, collection, evidence, facts, *,
+    threshold_mode=False,
 ):
     """Return a routed entry or its best established reason for skipping."""
     if prefix in facts.get("gaps", {}):
@@ -1067,6 +1094,11 @@ def read_candidate(
     ):
         return None, "signal_unverified"
 
+    if threshold_mode and not verified_direct_member_strength(
+        asset, evidence, prefix, owner, market, kind, expected, signal["version"],
+        direction,
+    ):
+        return None, "member_strength_ineligible"
     strength = decimal(asset.get("strength"))
     if not field(
         evidence,
@@ -1364,6 +1396,7 @@ def candidates(report, facts):
                         collection,
                         evidence,
                         facts,
+                        threshold_mode=report.get("selection_mode") == "threshold-v1",
                     )
                     if item is None:
                         skipped.append({"code": asset.get("code"), "reason": reason})

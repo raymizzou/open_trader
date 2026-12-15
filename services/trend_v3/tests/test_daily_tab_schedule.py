@@ -9932,7 +9932,7 @@ def test_hourly_subpool_directory_rejects_older_or_same_time_over_option_series(
     series = [
         member(
             name, market="HK", instrument_type="option_series", data_date=SUBPOOL_DAY,
-            strength=15, signals=["凉转寒"],
+            strength=15, temperature="凉", signals=["凉转寒"],
         )
         for name in series_names
     ]

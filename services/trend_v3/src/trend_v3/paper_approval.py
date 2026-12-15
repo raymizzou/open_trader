@@ -73,6 +73,7 @@ from .paper_exit import (
 )
 from .paper_facts import (
     late_execution_terms,
+    plan_opening_strengths_verified,
     previous_close_gap,
     produce,
     retained_bridge,
@@ -510,13 +511,18 @@ class ApprovalService:
     def check_plan(self, plan, report_date):
         try:
             report, selection, info = self.latest_report(report_date, source_only=True)
-            retained_bridge(report, selection, info, self.evidence, for_paper=True)
+            observations = retained_bridge(
+                report, selection, info, self.evidence, for_paper=True,
+            )
             digest = sha256(
                 (info["projection_sha256"] + info["selection_sha256"]).encode()
             )
             if (
                 plan["report_version"] != info["revision"]
                 or plan["report_hash"] != digest.hexdigest()
+                or not plan_opening_strengths_verified(
+                    report, selection, observations, plan, self.evidence, info,
+                )
             ):
                 return False
             exits = [
