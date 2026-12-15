@@ -466,6 +466,7 @@ def open_btc(
             trendTemperaturePrev="凉",
             trendTemperatureCurr="寒",
             tickerLabels=["凉转寒"],
+            strength=15,
         )
         for field, key in (
             ("previous", "trendTemperaturePrev"),

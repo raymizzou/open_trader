@@ -1175,6 +1175,8 @@ def test_required_series_scan_is_bound_to_the_member_manifest(tmp_path):
                 "market": "HK",
                 "instrument_type": "option_series",
                 "instrument_id": "series-fixture",
+                "strength": 80,
+                "temperature": "热",
                 "signals": ["温转热"],
             }
         ],

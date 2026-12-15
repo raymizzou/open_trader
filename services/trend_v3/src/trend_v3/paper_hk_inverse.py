@@ -158,7 +158,7 @@ def _proxy_directory_row(directory):
     return proxy
 
 
-def _materialize(directory, report, selection, row):
+def _materialize(directory, report, selection, row, *, require_strength=True):
     from .paper_evidence import (
         bridge_projection,
         day,
@@ -166,6 +166,7 @@ def _materialize(directory, report, selection, row):
         instant,
         parent_class_entry_gap,
         parent_temperature_direction_ok,
+        strength_meets_direction,
         target,
     )
     from .paper_facts import (
@@ -369,6 +370,8 @@ def _materialize(directory, report, selection, row):
         or observation_removed(member)
         or member.get("withdrawn") is True
         or member["hit"] is not True
+        or (require_strength
+            and not strength_meets_direction(member.get("strength"), "long"))
         or member["proxy_mode"] != "inverse_long"
         or member["temperature"] not in {"热", "沸"}
         or not isinstance(member["signals"], list)
@@ -458,7 +461,7 @@ def retain_proxies(directory, report, selection):
         row.pop("reason", None)
 
 
-def verify_proxy(directory, report, selection, row):
+def verify_proxy(directory, report, selection, row, *, require_strength=True):
     """Require the frozen proxy to match the currently retained original bytes."""
     if (
         row.get("removed") is True
@@ -468,7 +471,9 @@ def verify_proxy(directory, report, selection, row):
         )
         or any(
             row.get(key) != value
-            for key, value in _materialize(directory, report, selection, row).items()
+            for key, value in _materialize(
+                directory, report, selection, row, require_strength=require_strength,
+            ).items()
         )
     ):
         raise ValueError("unverified retained inverse proxy")

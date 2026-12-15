@@ -21,6 +21,10 @@ PARENT_DIRECTION_TEMPERATURES = {
 }
 LEADER_DEAD_SIGNAL = "龙头已死"
 BOARD_SEATS = (1, 2)
+LONG_STRENGTH_MIN = Decimal("80")
+SHORT_STRENGTH_MAX = Decimal("20")
+SELECTION_RULE_VERSION = "unified-strength-v1"
+STRENGTH_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 TAIPEI = ZoneInfo("Asia/Taipei")
 INTEGER_PRODUCTS = {"stock", "etf", "future"}
 REPORT_SCHEMA = "trend-v3-paper-evidence/v1"
@@ -70,22 +74,70 @@ def bridge_projection(report):
                     )
 
 
+def strength_score(value) -> Decimal | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal, str)):
+        return None
+    if isinstance(value, str):
+        value = value.removesuffix(" / 100")
+        if not STRENGTH_NUMBER.fullmatch(value):
+            return None
+    try:
+        score = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    if not score.is_finite() or score.is_signed() or score > 100:
+        return None
+    return score
+
+
+def effective_direction(direction, *, proxy_mode="direct", inverse=False) -> str | None:
+    if direction == "inverse_long" or proxy_mode == "inverse_long" or inverse:
+        return "long"
+    return direction if direction in ("long", "short") else None
+
+
+def strength_meets_direction(
+    value, direction, *, proxy_mode="direct", inverse=False,
+) -> bool:
+    score = strength_score(value)
+    target = effective_direction(direction, proxy_mode=proxy_mode, inverse=inverse)
+    return score is not None and (
+        (target == "long" and score >= LONG_STRENGTH_MIN)
+        or (target == "short" and score <= SHORT_STRENGTH_MAX)
+    )
+
+
+def opening_signal_with_strength(row, direction=None):
+    directions = SIGNALS if direction is None else (direction,)
+    return any(
+        SIGNALS[target][2] in (row.get("signals") or ())
+        and strength_meets_direction(row.get("strength"), target)
+        for target in directions if target in SIGNALS
+    )
+
+
 def class_member_strength_threshold(group_name, direction):
-    """Return the required verified class-page strength for this entry group."""
-    if (group_name, direction) == ("老登资产代表", "long"):
-        return Decimal("80")
+    """Return the verified class-page threshold for a named group."""
+    if text(group_name):
+        target = effective_direction(direction)
+        if target == "long":
+            return LONG_STRENGTH_MIN
+        if target == "short":
+            return SHORT_STRENGTH_MAX
     return None
 
 
 def member_page_strength_eligible(row):
-    threshold = class_member_strength_threshold(row.get("group"), row.get("direction"))
-    if threshold is None:
-        return True
+    target = effective_direction(
+        row.get("direction"), inverse=bool(hk_inverse_observation(row)),
+    )
     proof = row.get("class_page_evidence")
-    if not isinstance(proof, dict) or proof.get("state") != "verified":
+    if (
+        not isinstance(proof, dict) or proof.get("state") != "verified"
+        or proof.get("withdrawn") is True
+    ):
         return False
-    score = decimal(proof.get("class_page_strength"))
-    return score is not None and threshold <= score <= 100
+    return strength_meets_direction(proof.get("class_page_strength"), target)
 
 
 def bridge_observations(report, selection, info):
@@ -365,6 +417,15 @@ def parent_temperature_direction_ok(temperature, direction, row):
     )
 
 
+def option_series_opening_eligible(row, direction=None):
+    directions = SIGNALS if direction is None else (direction,)
+    return row.get("withdrawn") is not True and any(
+        opening_signal_with_strength(row, target)
+        and parent_temperature_direction_ok(row.get("temperature"), target, row)
+        for target in directions
+    )
+
+
 def identity(value):
     if text(value) or (type(value) is int and value >= 0):
         return str(value).strip()
@@ -544,18 +605,14 @@ def parent_class_entry_gap(report, row):
         return "parent_market_data_unverified"
     if gap := _parent_class_date_gap(collection, parent, parent_row, report_day, row):
         return gap
-    strength = decimal(parent_row.get("strength"))
+    strength = parent_row.get("strength")
     if "strength" not in parent_row and not strict:
         strength = next((
-            decimal(group["board_strength"]) for group in report.get(direction, [])
+            group["board_strength"] for group in report.get(direction, [])
             if isinstance(group, dict) and group.get("name") == row.get("group")
             and group.get("board_strength") is not None
         ), None)
-    if (
-        strength is None or not 0 <= strength <= 100
-        or (direction == "long" and strength < 80)
-        or (direction == "short" and strength > 20)
-    ):
+    if not strength_meets_direction(strength, direction):
         return "parent_class_strength_ineligible"
 
     valid_signals, _ = parse_row_signals(parent_row)
@@ -641,6 +698,24 @@ def field(evidence, prefix, name, value, owner, market, kind, expected):
     proof = evidence.get(f"{prefix}/{name}")
     return receipt(proof, owner, market, kind, expected) and (
         type(proof["value"]) is type(value) and proof["value"] == value
+    )
+
+
+def direct_member_strength_field(asset, evidence, prefix):
+    if "local_strength" in asset or f"{prefix}/local_strength" in evidence:
+        return "local_strength"
+    return "strength"
+
+
+def verified_direct_member_strength(
+    asset, evidence, prefix, owner, market, kind, expected, version, direction,
+):
+    name = direct_member_strength_field(asset, evidence, prefix)
+    value = asset.get(name)
+    return (
+        strength_meets_direction(value, direction)
+        and field(evidence, prefix, name, value, owner, market, kind, expected)
+        and evidence[f"{prefix}/{name}"]["version"] == version
     )
 
 
@@ -946,7 +1021,8 @@ def product_for(kind, market):
 
 
 def read_candidate(
-    asset, group, prefix, direction, report_day, collection, evidence, facts
+    asset, group, prefix, direction, report_day, collection, evidence, facts, *,
+    threshold_mode=False,
 ):
     """Return a routed entry or its best established reason for skipping."""
     if prefix in facts.get("gaps", {}):
@@ -1020,6 +1096,11 @@ def read_candidate(
     ):
         return None, "signal_unverified"
 
+    if threshold_mode and not verified_direct_member_strength(
+        asset, evidence, prefix, owner, market, kind, expected, signal["version"],
+        direction,
+    ):
+        return None, "member_strength_ineligible"
     strength = decimal(asset.get("strength"))
     if not field(
         evidence,
@@ -1032,9 +1113,12 @@ def read_candidate(
         expected,
     ):
         strength = None
-    return routed_candidate(
+    candidate, gap = routed_candidate(
         asset, direction, report_day, expected, supplement, facts, strength=strength
     )
+    if candidate is not None and threshold_mode:
+        candidate.update(group=group["name"], projection_path=prefix)
+    return candidate, gap
 
 
 def routed_candidate(
@@ -1317,6 +1401,7 @@ def candidates(report, facts):
                         collection,
                         evidence,
                         facts,
+                        threshold_mode=report.get("selection_mode") == "threshold-v1",
                     )
                     if item is None:
                         skipped.append({"code": asset.get("code"), "reason": reason})

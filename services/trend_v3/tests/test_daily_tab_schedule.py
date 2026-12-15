@@ -8599,7 +8599,8 @@ def test_flat_leader_dead_probe_and_partial_board_restart_direction_epoch(host):
     ])["pending_subpools"] == ["冷门行业"]
     hit = member(
         "0700.HK", market="HK", instrument_type="stock", data_date=SUBPOOL_DAY,
-        temperature="寒", signals=["凉转寒"], detail_source="frames/0700-detail.png",
+        temperature="寒", strength=15, signals=["凉转寒"],
+        detail_source="frames/0700-detail.png",
     )
     assert subpool_leaves(host, active, "21:04", "冷门行业", [hit])["complete"]
     assert export_subpools(host, "21:05")["classes"]["港股"]["complete"]
@@ -8665,7 +8666,7 @@ def complete_btc_subpool(host, parent, *, hour):
     hit = member(
         "ONDO", market="加密币", instrument_type="crypto spot",
         data_date=SUBPOOL_DAY, temperature="寒",
-        signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+        strength=15, signals=["凉转寒"], detail_source="frames/ondo-detail.png",
     )
     assert subpool_leaves(host, parent, f"{hour}:04", "币种", [hit])["complete"]
 
@@ -8805,7 +8806,7 @@ def test_subpool_provenance_change_rebinds_manifest_and_leaves(host, other_scope
     hit = member(
         "ONDO", market="加密币", instrument_type="spot",
         data_date=SUBPOOL_DAY, temperature="寒",
-        signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+        strength=15, signals=["凉转寒"], detail_source="frames/ondo-detail.png",
     )
     assert subpool_directory(
         host, parent, "20:02", rows, **original,
@@ -8857,7 +8858,8 @@ def test_partial_subpool_directory_change_requires_a_fresh_manifest(host):
     rows = [subpool_row(name, 5, "凉", market="加密币") for name in ("S1", "S2")]
     hit = member(
         "ONDO", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
-        temperature="寒", signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+        temperature="寒", strength=15, signals=["凉转寒"],
+        detail_source="frames/ondo-detail.png",
     )
     assert subpool_directory(
         host, parent, "20:02", rows, **scope_a,
@@ -8908,7 +8910,8 @@ def test_subpool_leaf_explicit_provenance_must_match_manifest(host, invalid_scop
     )["pending_subpools"] == ["S1"]
     hit = member(
         "ONDO", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
-        temperature="寒", signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+        temperature="寒", strength=15, signals=["凉转寒"],
+        detail_source="frames/ondo-detail.png",
     )
     leaf = {
         "page": "subpool_components", "subpool": "S1",
@@ -8938,7 +8941,8 @@ def test_offline_partial_subpool_directory_preserves_only_matching_completion(ho
     )["pending_subpools"] == ["S1"]
     hit = member(
         "ONDO", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
-        temperature="寒", signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+        temperature="寒", strength=15, signals=["凉转寒"],
+        detail_source="frames/ondo-detail.png",
     )
     assert subpool_leaves(host, parent, "20:03", "S1", [hit])["complete"]
 
@@ -9042,7 +9046,8 @@ def test_replacement_directory_rejects_replay_and_keeps_version_candidate(
     ]
     hit = member(
         "ONDO", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
-        temperature="寒", signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+        temperature="寒", strength=15, signals=["凉转寒"],
+        detail_source="frames/ondo-detail.png",
     )
 
     def leaf(clock, name, value):
@@ -9112,7 +9117,8 @@ def test_partial_direct_read_supersedes_directory_without_mixing_members(host, s
         host, parent, "20:02", rows, **directory,
     )["pending_subpools"] == ["S1", "S2"]
     leaf = btc | {
-        "instrument_id": "ONDO", "temperature": "寒", "signals": ["凉转寒"],
+        "instrument_id": "ONDO", "temperature": "寒", "strength": 15,
+        "signals": ["凉转寒"],
         "detail_source": "frames/ondo-detail.png",
     }
     assert subpool_leaves(
@@ -9267,7 +9273,8 @@ def test_parent_direction_cycle_keeps_superseded_direct_page_out_of_replay(host,
     )["pending_subpools"] == ["S1"]
     hit = member(
         "ONDO", market="加密币", instrument_type="spot", data_date=SUBPOOL_DAY,
-        temperature="寒", signals=["凉转寒"], detail_source="frames/ondo-detail.png",
+        temperature="寒", strength=15, signals=["凉转寒"],
+        detail_source="frames/ondo-detail.png",
     )
     assert subpool_leaves(host, parent, "21:04", "S1", [hit])["complete"]
     final = export_subpools(host, "21:05")["classes"]["BTC"]
@@ -9345,7 +9352,8 @@ def test_btc_breadcrumb_directory_exports_direct_crypto_hits(host):
             member(
                 code, market="加密币", instrument_type="crypto spot",
                 data_date=basis, temperature="冻" if code == "ONDO" else "寒",
-                signals=["凉转寒"], detail_source=f"frames/{code}-detail.png",
+                strength=15, signals=["凉转寒"],
+                detail_source=f"frames/{code}-detail.png",
             )
             for code in codes
         ]
@@ -9405,7 +9413,7 @@ def test_btc_expanded_class_components_bind_undated_non_hits_to_close(host, gap)
     rows = [
         member(
             code, data_date=basis, market="加密币", instrument_type="crypto spot",
-            temperature=temperature, signals=["凉转寒"],
+            temperature=temperature, strength=15, signals=["凉转寒"],
             detail_source=f"frames/{code}-detail.png", section_group="标的组0",
         ) | {"code": code}
         for code, temperature in hits.items()
@@ -9579,8 +9587,10 @@ def test_hourly_subpool_hketf_inverse_mirror_and_detail_date_gate(host):
     assert scan("20:05", inverse, hit, sibling)["pending_subpools"] == [
         tech, leveraged, commodity,
     ]
-    direct = member("3032.HK", market="HK", data_date=SUBPOOL_DAY,
-                    signals=["凉转寒"], detail_source="frames/3032-detail.png")
+    direct = member(
+        "3032.HK", market="HK", data_date=SUBPOOL_DAY, strength=15,
+        signals=["凉转寒"], detail_source="frames/3032-detail.png",
+    )
     stale = direct | {"instrument_id": "7226.HK", "data_date": "2026-12-08",
                       "detail_source": "frames/7226-detail.png", "leveraged": True}
     scan("20:06", tech, direct)
@@ -9735,7 +9745,7 @@ def test_hourly_subpool_direction_flip_invalidates_completion_and_export(host):
     )["pending_subpools"] == ["S1"]
     short_hit = member(
         "0700.HK", market="HK", instrument_type="stock", data_date=SUBPOOL_DAY,
-        signals=["凉转寒"], detail_source="frames/0700-detail.png",
+        strength=15, signals=["凉转寒"], detail_source="frames/0700-detail.png",
     )
     assert subpool_leaves(host, short, "20:03", "S1", [short_hit])["complete"] is True
     before = export_subpools(host, "20:04")["classes"]["港股"]["subpool_coverage"]
@@ -9754,7 +9764,7 @@ def test_hourly_subpool_direction_flip_invalidates_completion_and_export(host):
         host, long, "21:04", [subpool_row("S2", 90, "热")],
     )["pending_subpools"] == ["S2"]
     long_hit = short_hit | {
-        "instrument_id": "9988.HK", "signals": ["温转热"],
+        "instrument_id": "9988.HK", "strength": 85, "signals": ["温转热"],
         "detail_source": "frames/9988-detail.png",
     }
     assert subpool_leaves(host, long, "21:05", "S2", [long_hit])["complete"] is True
@@ -9882,7 +9892,8 @@ def test_hourly_direct_class_members_validate_leaf_fields(host, case):
     parent = open_subpool_board(host, "港股")
     row = member(
         "0700.HK", market="HK", instrument_type="ETF", data_date=SUBPOOL_DAY,
-        temperature="凉", signals=["凉转寒"], leveraged=True, inverse_proxy=False,
+        temperature="凉", strength=15, signals=["凉转寒"],
+        leveraged=True, inverse_proxy=False,
     )
     metadata = {"subpool_directory": False}
     if case == "bad-leveraged":
@@ -9921,7 +9932,7 @@ def test_hourly_subpool_directory_rejects_older_or_same_time_over_option_series(
     series = [
         member(
             name, market="HK", instrument_type="option_series", data_date=SUBPOOL_DAY,
-            signals=["凉转寒"],
+            strength=15, temperature="凉", signals=["凉转寒"],
         )
         for name in series_names
     ]
@@ -9959,7 +9970,8 @@ def test_hourly_subpool_aba_reversal_invalidates_stale_hits_and_live_state(
         "0700.HK", market="HK", instrument_type="stock", data_date=SUBPOOL_DAY,
     )
     short_hit = stock | {
-        "signals": ["凉转寒"], "detail_source": "frames/0700-detail.png",
+        "strength": 15, "signals": ["凉转寒"],
+        "detail_source": "frames/0700-detail.png",
     }
     assert subpool_leaves(host, short, "20:03", "S1", [short_hit])["complete"] is True
 
@@ -10010,7 +10022,7 @@ def complete_short_subpool(host, parent, *, hour="20"):
     assert directory["pending_subpools"] == ["S1"]
     hit = member(
         "0700.HK", market="HK", instrument_type="stock", data_date=SUBPOOL_DAY,
-        signals=["凉转寒"], detail_source="frames/0700-detail.png",
+        strength=15, signals=["凉转寒"], detail_source="frames/0700-detail.png",
     )
     assert subpool_leaves(host, parent, f"{hour}:03", "S1", [hit])["complete"] is True
 

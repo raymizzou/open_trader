@@ -56,7 +56,12 @@ from .paper_exit import (
     matches_frozen_exit,
     retained_exits,
 )
-from .paper_facts import late_execution_terms, produce, retained_bridge
+from .paper_facts import (
+    late_execution_terms,
+    produce,
+    retained_bridge,
+    retained_opening_strengths_verified,
+)
 from .paper_futu import BrokerUnavailable, FutuPaperBroker
 from .paper_public import WAVE_REASON, WAVE_WAITING
 from .paper_report import prepare_report_evidence, refresh_report
@@ -747,6 +752,7 @@ def run_daily_once(args):
         raise ValueError("original scheduled report date is unavailable")
     scope = scheduled_scope(home, root, report_day, args.session)
     pin = release_pin(home)
+    evidence_root = root / "reports/_evidence"
 
     def check_plan(plan):
         try:
@@ -754,9 +760,7 @@ def run_daily_once(args):
                 root, report_day, pin, source_only=True
             )
             upload_receipt(home, scope, info)
-            retained_bridge(
-                report, selection, info, root / "reports/_evidence", for_paper=True
-            )
+            retained_bridge(report, selection, info, evidence_root, for_paper=True)
             digest = sha256(
                 (info["projection_sha256"] + info["selection_sha256"]).encode()
             )
@@ -778,6 +782,21 @@ def run_daily_once(args):
             )
         except (KeyError, OSError, TypeError, ValueError):
             return False
+
+    opening_strength_blocked = False
+
+    def check_opening_lines(plan, lines):
+        nonlocal opening_strength_blocked
+        try:
+            artifacts = latest_report(root, report_day, pin, source_only=True)
+            if retained_opening_strengths_verified(
+                plan, lines, artifacts, evidence_root,
+            ):
+                return True
+        except (KeyError, OSError, TypeError, ValueError):
+            pass
+        opening_strength_blocked = True
+        return False
 
     artifacts = None
     readiness = None
@@ -954,9 +973,10 @@ def run_daily_once(args):
         return allowed
 
     def record_reply(service, plan, reply):
-        nonlocal authorized, wave_blocked
+        nonlocal authorized, opening_strength_blocked, wave_blocked
         authorized = reply
         dispatch_blocked = wave_blocked
+        opening_strength_blocked = False
         wave_blocked = False
         try:
             result = service.record_reply(plan["id"], reply, now=utc_now())
@@ -976,6 +996,7 @@ def run_daily_once(args):
             clock=utc_now,
             verify_reply=lambda reply: reply is authorized,
             check_plan=check_plan,
+            check_opening_lines=check_opening_lines,
             recheck_late=lambda line, now: late_execution_terms(broker, line, now),
             allow_wave=allow_wave,
         )
@@ -1057,6 +1078,7 @@ def run_daily_once(args):
                 record,
                 refresh=lambda: refresh_report(root, report_day, pin, utc_now()),
                 dispatch=dispatch,
+                strength_blocked=lambda: opening_strength_blocked,
             )
             if wave_blocked or (rejected_replies and not eligible_dispatched):
                 return 2
@@ -1132,6 +1154,7 @@ def public_results(plan_id, outcomes):
 
 def run_action(
     args, service, plan, replies, record, refresh=lambda: None, *, dispatch=None,
+    strength_blocked=lambda: False,
 ):
     dispatch = dispatch if dispatch is not None else service.submit
     if args.command in {"approve", "cycle"} or args.retry_item:
@@ -1175,7 +1198,10 @@ def run_action(
                 {
                     "plan": plan["id"],
                     "recorded": False,
-                    "reason": "approval_clarification_required",
+                    "reason": (
+                        "report_revised_or_unverified" if strength_blocked()
+                        else "approval_clarification_required"
+                    ),
                 }
             )
             return 2

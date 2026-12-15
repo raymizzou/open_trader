@@ -904,7 +904,9 @@ class BinanceDemoBroker:
             raise MissedOpening("Binance Demo admission deadline expired")
         return now
 
-    def configure_leverage_1x(self, code: str, *, deadline=None) -> int:
+    def configure_leverage_1x(
+        self, code: str, *, deadline=None, before_write=None,
+    ) -> int:
         """Prepare a Demo perpetual symbol separately from order admission."""
         self._admission_time(deadline)
         try:
@@ -919,6 +921,9 @@ class BinanceDemoBroker:
         if integer(risk.get("leverage")) == 1:
             return 1
         self._admission_time(deadline)
+        if before_write is not None:
+            before_write()
+            self._admission_time(deadline)
         result = self._request(
             "POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": "1"}
         )

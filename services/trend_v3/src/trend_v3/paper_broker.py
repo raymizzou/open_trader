@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
+from inspect import Parameter, signature
 
 from .paper_evidence import decimal, text
 from .paper_futu import FUTURES_MARKETS, SECURITIES_MARKETS, SIMULATE, BrokerUnavailable
@@ -307,6 +308,27 @@ def broker_deadline(broker, deadline):
     return nullcontext()
 
 
+def invoke_order_preparation(prepare, target, *, deadline=None, before_write=None):
+    options = {"deadline": deadline} if deadline is not None else {}
+    if before_write is not None:
+        try:
+            parameters = signature(prepare).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if any(
+            param.kind is Parameter.VAR_KEYWORD
+            or (
+                param.name == "before_write"
+                and param.kind in (
+                    Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY,
+                )
+            )
+            for param in parameters.values()
+        ):
+            options["before_write"] = before_write
+    return prepare(target, **options)
+
+
 def _restore_parts(routes, parts, *, partial=False):
     for route in routes:
         if route.name in parts:
@@ -533,20 +555,24 @@ class CompositePaperBroker:
     def exit_inventory(self, line):
         return self._line_broker(line).exit_inventory(line)
 
-    def prepare_order(self, line, *, deadline=None):
+    def prepare_order(self, line, *, deadline=None, before_write=None):
         broker = self._line_broker(line)
         if line.get("action") not in (None, "entry"):
             return None
-        options = {"deadline": deadline} if deadline is not None else {}
         prepare = getattr(broker, "prepare_order", None)
         if callable(prepare):
-            return prepare(line, **options)
+            return invoke_order_preparation(
+                prepare, line, deadline=deadline, before_write=before_write,
+            )
         if (
             line.get("product") == "crypto"
             and line.get("contract_type") == "PERPETUAL"
             and hasattr(broker, "configure_leverage_1x")
         ):
-            return broker.configure_leverage_1x(line["code"], **options)
+            return invoke_order_preparation(
+                broker.configure_leverage_1x, line["code"],
+                deadline=deadline, before_write=before_write,
+            )
         return None
 
     @contextmanager
