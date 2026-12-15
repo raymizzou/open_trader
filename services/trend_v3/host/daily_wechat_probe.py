@@ -106,7 +106,12 @@ def boot_script(command, paths):
             if script == "--":
                 script = next(args, "")
                 break
-            if script.startswith(("-c", "-m")) or script == "-":
+            if script.startswith("-m"):
+                module = script[2:] or next(args, "")
+                return Path("daily_host.py") if module == "daily_host" and (
+                    "--boot" in args
+                ) else None
+            if script.startswith("-c") or script == "-":
                 return None
             if not script.startswith("-"):
                 break

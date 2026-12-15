@@ -217,13 +217,24 @@ def delivery_history(home, day, launch, identity, *, adopt_legacy=False):
             owner["launch"] != launch or owner.get("prior_launches")
             or "prior_launches" in history
             or os.path.lexists(state / f"{day}.replace-intent.json")
+            or history.get("legacy_recovery_launch", legacy) != legacy
+            or not isinstance(history.get("entries"), list)
         ):
             raise SyncDenied("legacy delivery ownership is unverified")
-        validate_delivery_history(history, day, legacy, identity)
-        history["launch"] = launch
-        history["prior_launches"] = [legacy]
+        entries = []
         for entry in history["entries"]:
-            entry.setdefault("launch", legacy)
+            if (
+                not isinstance(entry, dict)
+                or entry.get("launch", legacy) != legacy
+                or entry.get("legacy_recovery_launch", legacy) != legacy
+            ):
+                raise SyncDenied("legacy delivery ownership is unverified")
+            adopted = entry | {"legacy_recovery_launch": legacy}
+            adopted.pop("launch", None)
+            entries.append(adopted)
+        history |= {
+            "launch": launch, "legacy_recovery_launch": legacy, "entries": entries,
+        }
         validate_delivery_history(history, day, launch, identity)
         save_history(home, history)
         return history
@@ -242,25 +253,29 @@ def validate_delivery_history(history, day, launch, identity):
         raise SyncDenied("host delivery history scope changed")
     prior = history.get("prior_launches", [])
     legacy = f"host-recovery-{day}"
-    if not isinstance(prior, list) or not all(
-        native_launch_id(item) or item == legacy and native_launch_id(launch)
-        for item in prior
-    ):
+    if not isinstance(prior, list) or not all(native_launch_id(item) for item in prior):
         raise ValueError("invalid host delivery launch history")
+    if "legacy_recovery_launch" in history and (
+        history["legacy_recovery_launch"] != legacy or not native_launch_id(launch)
+    ):
+        raise ValueError("invalid legacy delivery launch history")
     allowed_launches = (launch, *prior)
     names = set()
     for entry in history["entries"]:
         if not isinstance(entry, dict):
             raise ValueError("invalid host delivery entry")
         entry_launch = entry.get("launch")
-        valid_entry_launch = native_launch_id(entry_launch) or (
-            entry_launch == legacy and legacy in allowed_launches
-        )
         if (
-            "launch" in entry and not valid_entry_launch
+            "launch" in entry and not native_launch_id(entry_launch)
             or prior and entry_launch not in allowed_launches
         ):
             raise ValueError("invalid host delivery launch")
+        if "legacy_recovery_launch" in entry and (
+            entry["legacy_recovery_launch"] != legacy
+            or history.get("legacy_recovery_launch") != legacy
+            or ("launch" in entry and entry_launch not in prior)
+        ):
+            raise ValueError("invalid legacy delivery entry launch")
         name = entry.get("basename")
         delivery_number(day, name)
         if name in names or entry.get("origin") != "host Foundation":
@@ -456,6 +471,12 @@ def current_delivery(history, revision):
     )
 
 
+def delivery_origin_launch(entry, active_launch):
+    if entry is None:
+        return active_launch
+    return entry.get("legacy_recovery_launch") or entry.get("launch", active_launch)
+
+
 def delivery_release(
     folder, entry, *, active_release, active_launch=None, staging=None,
     allow_staged_manual=False,
@@ -464,7 +485,8 @@ def delivery_release(
         return active_release
     same_release = entry["release"] == active_release
     same_launch = (
-        active_launch is None or entry.get("launch", active_launch) == active_launch
+        active_launch is None
+        or delivery_origin_launch(entry, active_launch) == active_launch
     )
     if same_release and same_launch:
         return active_release
@@ -887,7 +909,7 @@ def receipt_destination(home, day, launch, receipt):
         or entry["sha256"] != digest
         or entry["source_sha256"] != receipt.get("source_sha256")
         or not entry["release"] == expected_release == receipt.get("release")
-        or receipt.get("launch") != entry.get("launch", launch)
+        or receipt.get("launch") != delivery_origin_launch(entry, launch)
         or receipt.get("path") != str(folder / name)
         or not target_matches(folder, entry)
         or read_json(state / f"{day}.upload.json") != receipt
@@ -954,7 +976,7 @@ def sync_report(home, day, revision, proof, launch):
         return pending
     if revision != latest:
         raise ValueError("requested revision is stale")
-    entry_launch = (entry or {}).get("launch", launch)
+    entry_launch = delivery_origin_launch(entry, launch)
     stamp = receipt.get("timestamp", 0)
     verified_at = (
         receipt.get("verified_at", stamp)

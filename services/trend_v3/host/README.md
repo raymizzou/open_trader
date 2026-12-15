@@ -207,7 +207,10 @@ original tab to pass the scheduler's availability check. Ordinary mid-hour
 invocations preserve the normal hourly schedule. A retained unknown send
 reserves its own slot while later hours proceed after ownership commits. The
 next scheduled observation or host sync can adopt the first boot-recovery
-ledger under the sync lock, preserving each historical entry's launch.
+ledger under the sync lock. It stores the historical origin in
+`legacy_recovery_launch` and keeps the ledger readable by the rollback release.
+The force command records the active hourly slot before submission so the
+private no-QR notice uses the same hour and one-notice limit.
 
 When a first upload finds the original tab busy, the handoff retains
 `needs_notice` so a later holdings refresh can send it when the tab is idle.

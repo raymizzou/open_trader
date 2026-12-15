@@ -3,7 +3,9 @@
 import fcntl
 import importlib.util
 import json
+import math
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -1184,7 +1186,7 @@ def set_confirmed_outage(host, day, at, monkeypatch):
     )
 
 
-def launcher_cli(host, monkeypatch, capsys, at, *argv):
+def launcher_cli(host, monkeypatch, capsys, at, *argv, expected_code=0):
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -1198,7 +1200,7 @@ def launcher_cli(host, monkeypatch, capsys, at, *argv):
         cli.setattr(os, "umask", lambda _: None)
         code = host.launcher.main()
     output = capsys.readouterr()
-    assert code == 0, output
+    assert code == expected_code, output
     return output.out
 
 
@@ -1332,9 +1334,164 @@ def test_midhour_without_deferred_claim_does_not_backfill(
     assert not host.actions.send_args
 
 
-def test_scheduler_catches_up_after_legacy_boot_delivery(host, monkeypatch):
-    from daily_sync import delivery_history
+@pytest.mark.parametrize("dest_change", ["session", "activity"])
+def test_direct_opening_recovery_rechecks_destination_after_outgoing_lookup(
+    host, replacement, monkeypatch, capsys, dest_change,
+):
+    at = replacement.at.replace(minute=0)
+    outgoing_day = at.date().isoformat()
+    assert host.launcher.run(
+        host.home, outgoing_day, f"trend507-{outgoing_day}", False,
+    ).startswith("tab created; terminal=")
+    outgoing = json.loads((host.state / f"{outgoing_day}.launch.json").read_bytes())
+    outgoing_pid = int(outgoing["terminal"][1:])
+    changed = False
+    probe = host.launcher.daily_wechat_probe
 
+    def change_destination(pid):
+        nonlocal changed
+        if pid != outgoing_pid or changed:
+            return
+        incident = probe.read_probe_state(
+            host.state / probe.PROBE_STATE,
+        )["active_incident"]
+        if incident.get("recovery_outcome") != "dispatched":
+            return
+        changed = True
+        if dest_change == "activity":
+            host.actions.status = "working"
+            return
+        owner = json.loads(replacement.launch_path.read_bytes())
+        [tab] = [item for item in host.actions.tabs if item["id"] == owner["tab"]]
+        transcript = tab["session_path"]
+        session = "00000000-0000-0000-0000-000000000099"
+        header, *events = transcript.read_text().splitlines()
+        header = json.loads(header)
+        header["payload"]["id"] = session
+        transcript = transcript.with_name(f"rollout-{session}.jsonl")
+        transcript.write_text("\n".join([json.dumps(header), *events]) + "\n")
+        tab["session_path"] = transcript
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    host.actions.on_kill = kill
+    host.actions.on_lsof = change_destination
+    set_confirmed_outage(host, replacement.day, at, monkeypatch)
+    launcher_cli(
+        host, monkeypatch, capsys, at, "--replace-tab", "--force", "--result-json",
+        expected_code=1,
+    )
+    assert changed
+    assert host.actions.send_args == []
+
+
+def test_direct_recovery_retries_a_proven_pre_send_focus_failure(
+    host, replacement, monkeypatch, capsys,
+):
+    at = replacement.at.replace(hour=17, minute=20)
+    day = replacement.day
+    set_confirmed_outage(host, day, at, monkeypatch)
+    native = subprocess.run
+    failure = True
+
+    def unavailable_focus(argv, **kwargs):
+        nonlocal failure
+        if failure and Path(argv[0]).name == "herdr-app" and argv[1:] == ["status"]:
+            failure = False
+            raise subprocess.CalledProcessError(1, argv)
+        return native(argv, **kwargs)
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    host.actions.on_kill = kill
+    monkeypatch.setattr(subprocess, "run", unavailable_focus)
+    args = ("--replace-tab", "--force", "--result-json")
+    launcher_cli(host, monkeypatch, capsys, at, *args, expected_code=1)
+    assert not failure
+    assert host.actions.send_args == []
+    marker = host.state / f"{day}.scheduled-slot.json"
+    intent = host.state / f"{day}.replace-intent.json"
+    assert json.loads(marker.read_bytes())["outcome"] == "not_sent"
+    assert json.loads(intent.read_bytes())["hourly_sent"] is False
+    result = json.loads(launcher_cli(
+        host, monkeypatch, capsys, at + timedelta(minutes=1), *args,
+    ))
+    assert result["hourly_delivery"] == "sent"
+    [notice] = host.actions.send_args
+    assert "恢复" in notice[-1]
+
+
+@pytest.mark.parametrize("stale_marker", [False, True])
+def test_force_cli_establishes_current_no_qr_notice_slot(
+    host, replacement, monkeypatch, capsys, stale_marker,
+):
+    scripts = HOST.parent / ".agents/skills/wechat-remote-recovery/scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import deliver_qr
+
+    at = replacement.at.replace(hour=17, minute=20)
+    current = at.replace(minute=0).isoformat(timespec="minutes")
+    stale = (at - timedelta(hours=1)).replace(minute=0).isoformat(timespec="minutes")
+    marker = host.state / "scheduled-slot.json"
+    if stale_marker:
+        host.write_private(marker, {"slot": stale})
+    else:
+        marker.unlink(missing_ok=True)
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    host.actions.on_kill = kill
+    set_confirmed_outage(host, replacement.day, at, monkeypatch)
+    result = json.loads(launcher_cli(
+        host, monkeypatch, capsys, at, "--replace-tab", "--force", "--result-json",
+    ))
+    assert result["hourly_delivery"] == "sent"
+    [notice] = host.actions.send_args
+    assert "open_trend_pro.swift" in notice[-1]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return at.astimezone(tz)
+
+    config = host.config / "wechat-alert.json"
+    host.write_private(config, {
+        "type": "feishu_app", "app_id": "fixture_app", "app_secret": "fixture_secret",
+        "receive_id_type": "open_id", "receive_id": "fixture_recipient",
+    })
+    messages = []
+
+    def transport(url, body, _headers, _timeout):
+        if url.endswith("/tenant_access_token/internal"):
+            return b'{"code":0,"tenant_access_token":"fixture_token"}'
+        assert url.endswith("/im/v1/messages?receive_id_type=open_id")
+        messages.append(json.loads(body))
+        return b'{"code":0,"data":{"message_id":"fixture-message"}}'
+
+    monkeypatch.setattr(deliver_qr, "datetime", Clock)
+    monkeypatch.setattr(deliver_qr, "_default_http_transport", transport)
+    monkeypatch.setenv("HOME", str(host.home))
+
+    def send(slot):
+        code = deliver_qr.main([
+            "feishu-notice", "--slot", slot, "--config", str(config),
+        ])
+        return code, json.loads(capsys.readouterr().out)["status"]
+
+    assert send(stale) == (1, "invalid_input")
+    assert send(current) == (0, "sent")
+    assert send(current) == (1, "slot_reserved")
+    assert len(messages) == 1
+
+
+@pytest.fixture
+def legacy_boot(host, monkeypatch):
     home = host.home
     at = datetime.fromisoformat(f"{DAY}T08:00+08:00")
     launch_file = host.state / f"{DAY}.launch.json"
@@ -1344,7 +1501,9 @@ def test_scheduler_catches_up_after_legacy_boot_delivery(host, monkeypatch):
             home, [("600001.SH", "CN", "qualified")],
             cutoff_at=at - timedelta(minutes=5),
         )
-        delivery_boundaries(home, root, live, helper, boot)
+        boundary = delivery_boundaries(home, root, live, helper, boot)
+        run_delivery = subprocess.run
+        metadata = helper.metadata
         launch_file.unlink()
         [result], code = helper.boot_sync(home, at)
         assert code == 0 and result["uploaded"]
@@ -1354,16 +1513,167 @@ def test_scheduler_catches_up_after_legacy_boot_delivery(host, monkeypatch):
     assert not launch_file.exists()
     assert not (host.state / f"{DAY}.replace-intent.json").exists()
     assert host.tick(f"{DAY}T08:00:00").startswith("tab created; terminal=")
-    launch = json.loads(launch_file.read_bytes())
+    owner = json.loads(launch_file.read_bytes())
+
+    def sync(launch, when):
+        with monkeypatch.context() as checks, synthetic_delivery_host(checks) as helper:
+            checks.setattr(subprocess, "run", run_delivery)
+            checks.setattr(sys.modules["daily_sync"], "metadata", metadata)
+            checks.setattr(helper, "metadata", metadata)
+            return helper.host_sync_once(home, DAY, launch, when.timestamp())
+
+    return SimpleNamespace(
+        at=at, ledger=ledger, history=legacy, owner=owner, launch_file=launch_file,
+        sync=sync, wakes=boundary.wakes,
+    )
+
+
+def test_host_sync_rejects_conflicting_legacy_entry_before_adoption(host, legacy_boot):
+    history = legacy_boot.history
+    history["entries"][0]["launch"] = legacy_boot.owner["launch"]
+    host.write_private(legacy_boot.ledger, history)
+    original = legacy_boot.ledger.read_bytes()
+    with pytest.raises(ValueError, match="legacy delivery ownership is unverified"):
+        legacy_boot.sync(
+            legacy_boot.owner["launch"], legacy_boot.at + timedelta(minutes=1),
+        )
+    assert legacy_boot.ledger.read_bytes() == original
+    assert not legacy_boot.wakes
+    assert not (host.state / f"{DAY}.paper-handoff.json").exists()
+
+
+def validate_rollback_delivery_history(history, day, launch, identity):
+    """Validate the ledger format accepted by daily_sync.py at 6e63d136."""
+
+    def native_launch_id(value):
+        return (
+            isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+        )
+
+    identity_keys = ("path", "device", "inode", "owner", "role")
+    if (
+        not isinstance(history, dict)
+        or history.get("schema") != 1
+        or history.get("day") != day
+        or history.get("launch") != launch
+        or history.get("identity") != {key: identity[key] for key in identity_keys}
+        or not isinstance(history.get("entries"), list)
+    ):
+        raise ValueError("host delivery history scope changed")
+    prior = history.get("prior_launches", [])
+    if not isinstance(prior, list) or not all(native_launch_id(item) for item in prior):
+        raise ValueError("invalid host delivery launch history")
+
+    basename_pattern = re.escape(day) + r"(?:-v([2-9]|[1-9][0-9]+))?\.html"
+    names = set()
+    for entry in history["entries"]:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid host delivery entry")
+        if (
+            "launch" in entry and not native_launch_id(entry["launch"])
+            or prior and entry.get("launch") not in (launch, *prior)
+        ):
+            raise ValueError("invalid host delivery launch")
+        name = entry.get("basename")
+        matched_name = re.fullmatch(basename_pattern, name or "")
+        if matched_name is None:
+            raise ValueError("invalid host delivery basename")
+        int(matched_name[1] or "1")
+        if name in names or entry.get("origin") != "host Foundation":
+            raise ValueError("invalid host delivery history")
+        names.add(name)
+        for field, length in (
+            ("sha256", 64),
+            ("source_sha256", 64),
+            ("release", 40),
+            ("projection_sha256", 64),
+            ("selection_sha256", 64),
+            ("fees_sha256", 64),
+        ):
+            if not re.fullmatch(rf"[0-9a-f]{{{length}}}", entry.get(field, "")):
+                raise ValueError("invalid host delivery binding")
+
+        confirmation = entry.get("preserved_confirmation", 0)
+        events = entry.get("manual_events", [])
+        if (
+            not re.fullmatch(r"v[0-9]{2,}", entry.get("revision", ""))
+            or entry.get("status") not in ("reserved", "pending", "uploaded")
+            or type(entry.get("manual_refreshed", False)) is not bool
+            or not (
+                type(confirmation) in (int, float)
+                and 0 <= confirmation <= sys.float_info.max
+                and math.isfinite(confirmation)
+            )
+            or not isinstance(events, list)
+            or not all(
+                isinstance(event, str) and re.fullmatch(r"[0-9a-f]{64}", event)
+                for event in events
+            )
+        ):
+            raise ValueError("invalid host delivery state")
+    return history
+
+
+def test_scheduler_adopts_legacy_delivery_readable_by_rollback(host, legacy_boot):
+    from daily_sync import delivery_history
+
+    from trend_v3.paper_authority import read_json
+
+    first = legacy_boot.owner
+    legacy = legacy_boot.history
     assert host.tick(f"{DAY}T09:00:00") == "scheduled notice submitted"
     [notice] = host.actions.send_args
-    assert notice[-2] == launch["terminal"]
-    history = delivery_history(host.home, DAY, launch["launch"], legacy["identity"])
-    assert history["launch"] == launch["launch"]
-    assert history["prior_launches"] == [legacy["launch"]]
+    assert notice[-2] == first["terminal"]
+    history = validate_rollback_delivery_history(
+        read_json(legacy_boot.ledger), DAY, first["launch"], legacy["identity"],
+    )
+    assert history == delivery_history(
+        host.home, DAY, first["launch"], legacy["identity"],
+    )
+    assert history["legacy_recovery_launch"] == legacy["launch"]
+    assert not history.get("prior_launches")
     assert history["entries"] == [
-        entry | {"launch": legacy["launch"]} for entry in legacy["entries"]
+        entry | {"legacy_recovery_launch": legacy["launch"]}
+        for entry in legacy["entries"]
     ]
+    with pytest.raises(ValueError, match="invalid host delivery launch history"):
+        validate_rollback_delivery_history(
+            history | {"prior_launches": [legacy["launch"]]},
+            DAY, first["launch"], legacy["identity"],
+        )
+    with pytest.raises(ValueError, match="invalid host delivery launch$"):
+        validate_rollback_delivery_history(
+            history | {"entries": [
+                entry | {"launch": legacy["launch"]} for entry in history["entries"]
+            ]},
+            DAY, first["launch"], legacy["identity"],
+        )
+    result = legacy_boot.sync(first["launch"], legacy_boot.at + timedelta(minutes=61))
+    assert result["uploaded"] and result["launch"] == legacy["launch"]
+    assert not legacy_boot.wakes
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    host.actions.on_kill = kill
+    at = legacy_boot.at + timedelta(hours=1, minutes=20)
+    assert "replacement active" in host.launcher.replace_tab(
+        host.home, host.root, DAY, at, force=True,
+    )
+    second = json.loads(legacy_boot.launch_file.read_bytes())
+    assert second["launch"] != first["launch"]
+    history = validate_rollback_delivery_history(
+        read_json(legacy_boot.ledger), DAY, second["launch"], legacy["identity"],
+    )
+    assert history["prior_launches"] == [first["launch"]]
+    for entry in history["entries"]:
+        assert entry["launch"] == first["launch"]
+        assert entry["legacy_recovery_launch"] == legacy["launch"]
+    result = legacy_boot.sync(second["launch"], at + timedelta(minutes=1))
+    assert result["uploaded"] and result["launch"] == legacy["launch"]
+    assert not legacy_boot.wakes
+    assert not (host.state / f"{DAY}.paper-handoff.json").exists()
 
 
 def test_scheduler_waits_for_launch_and_ledger_to_agree(host, replacement):
@@ -1379,8 +1689,9 @@ def test_scheduler_waits_for_launch_and_ledger_to_agree(host, replacement):
     assert len(host.actions.send_args) == 1
 
 
-def test_unknown_force_send_reserves_its_slot_and_allows_the_next_hour(
-    host, replacement,
+@pytest.mark.parametrize("ledger_removed", [False, True])
+def test_unknown_force_send_reserves_its_slot_and_requires_its_committed_history(
+    host, replacement, ledger_removed,
 ):
     at = replacement.at.replace(hour=17, minute=0)
     day = replacement.day
@@ -1410,13 +1721,46 @@ def test_unknown_force_send_reserves_its_slot_and_allows_the_next_hour(
     with pytest.raises(host.launcher.DispatchError, match="unverified"):
         force()
     assert len(host.actions.send_args) == 1
+    if ledger_removed:
+        replacement.history_path.unlink()
+    following_hour = host.launcher.scheduled(host.home, at + timedelta(hours=1))
+    if ledger_removed:
+        assert following_hour == "replacement ownership transfer pending"
+        assert len(host.actions.send_args) == 1
+    else:
+        assert following_hour == "scheduled notice submitted"
+        _, following = host.actions.send_args
+        assert following[-2] == current["terminal"] and "T18:00" in following[-1]
+    assert intent.read_bytes() == saved_intent
+    assert marker.read_bytes() == saved_marker
+
+
+def test_unknown_ordinary_send_reserves_its_slot_and_allows_the_next_hour(
+    host, replacement,
+):
+    at = replacement.at.replace(hour=17, minute=0)
+    intent = host.state / f"{replacement.day}.replace-intent.json"
+    host.actions.send_timeout = True
+    result = host.launcher.replace_tab(
+        host.home, host.root, replacement.day, at, result_json=True,
+    )
+    assert result["hourly_delivery"] == "unknown" and result["old_tab_closed"]
+    saved = intent.read_bytes()
+    record = json.loads(saved)
+    assert record["phase"] == "verified"
+    owner = json.loads(replacement.launch_path.read_bytes())
+    assert record["new"] == owner
+    history = json.loads(replacement.history_path.read_bytes())
+    assert history["launch"] == owner["launch"]
+    host.actions.send_timeout = False
+    host.launcher.scheduled(host.home, at)
+    assert len(host.actions.send_args) == 1
     assert host.launcher.scheduled(host.home, at + timedelta(hours=1)) == (
         "scheduled notice submitted"
     )
     _, following = host.actions.send_args
-    assert following[-2] == current["terminal"] and "T18:00" in following[-1]
-    assert intent.read_bytes() == saved_intent
-    assert marker.read_bytes() == saved_marker
+    assert following[-2] == owner["terminal"] and "T18:00" in following[-1]
+    assert intent.read_bytes() == saved
 
 
 def test_force_refuses_duplicate_when_its_pane_disappears_before_verification(
@@ -1477,7 +1821,9 @@ def test_force_switch_refuses_busy_companion_before_creating_backup(mini):
 
 
 @pytest.mark.parametrize("surface", ["release", "launcher"])
-@pytest.mark.parametrize("script_arg", ["absolute", "daily_host.py", "./daily_host.py"])
+@pytest.mark.parametrize("script_arg", [
+    "absolute", "daily_host.py", "./daily_host.py", "-m", "-mdaily_host",
+])
 def test_force_refuses_legacy_boot_writer_until_it_exits(
     mini, host, replacement, monkeypatch, surface, script_arg,
 ):
@@ -1531,9 +1877,11 @@ def test_force_refuses_legacy_boot_writer_until_it_exits(
             host.home, host.root, day, replacement.at, force=True,
         )
 
-    script_arg = str(script) if script_arg == "absolute" else script_arg
+    script_args = {
+        "absolute": [str(script)], "-m": ["-m", "daily_host"],
+    }.get(script_arg, [script_arg])
     with subprocess.Popen(
-        [sys.executable, "-u", script_arg, "--boot"],
+        [sys.executable, "-u", *script_args, "--boot"],
         cwd=config,
         env=os.environ | {"HOME": str(config.parent.parent)},
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,

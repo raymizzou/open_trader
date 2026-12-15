@@ -25,6 +25,7 @@ from daily_sync import (
     VersionedCopy,
     current_delivery,
     delivery_history,
+    delivery_origin_launch,
     delivery_release,
     directory,
     folder_identity,
@@ -352,7 +353,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             )
             rev_name = latest_revision_name(root, day)
             existing = current_delivery(history, rev_name)
-            entry_launch = existing.get("launch", launch) if existing else launch
+            entry_launch = delivery_origin_launch(existing, launch)
             expected_release = delivery_release(
                 folder, existing, active_release=PIN, active_launch=launch,
                 staging=staging, allow_staged_manual=manual_only,
