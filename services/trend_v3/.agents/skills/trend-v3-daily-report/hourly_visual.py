@@ -1958,6 +1958,11 @@ def verified_subpool_rows(
         if bucket is not None:
             if bucket != "members" and not directory:
                 fact["hit"] = False
+            if (
+                fact.get("proxy_mode") == "inverse_long"
+                and board_text(proof.get("subpool"))
+            ):
+                fact["subpool"] = proof["subpool"]
             buckets[bucket][identity] = fact | date_fields
     quarantine_member_conflicts(buckets, conflicts, subpool_leaf=not directory)
     scanned_count = sum(map(len, buckets.values()))
@@ -4036,8 +4041,8 @@ def subpool_strength_reading_pending(leaf, readings, spec):
             and (
                 (score := strength_score(row.get("strength"))) is None
                 or (
-                    (key := candidate_member_identity(row)) in hits
-                    and score != hits[key] and subpool_opening_member(row, spec)
+                    subpool_opening_member(row, spec)
+                    and score != hits.get(candidate_member_identity(row))
                 )
             )
             for row in later["members"]

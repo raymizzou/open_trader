@@ -887,6 +887,7 @@ def verified_inverse_etf_card(group, asset, direction):
             or asset.get("proxy_mode") == "inverse_long"
         )
         and isinstance(coverage, dict)
+        and ("members" in group or "inverse_subpools" in group)
     ):
         return False
     hits = coverage.get("inverse_proxy_hits")
@@ -898,49 +899,38 @@ def verified_inverse_etf_card(group, asset, direction):
         and all(asset.get(field) for field in fields)
     ):
         return False
-    for hit in hits:
-        if not (
-            isinstance(hit, dict) and hit.get("proxy_mode") == "inverse_long"
-            and isinstance(hit.get("instrument_type"), str)
-            and hit["instrument_type"].lower() == "etf"
-            and not any(hit.get(key) is True for key in ("removed", "withdrawn"))
-            and hit.get("hit") is not False
-            and hit.get("applicable") is not False
-            and all(hit.get(key) == asset[key] for key in fields)
-        ):
-            continue
-        subpool = hit.get("subpool", asset.get("subpool"))
-        if "subpool" in hit or "subpool" in asset:
-            if not (
-                isinstance(subpool, str) and subpool.strip()
-                and subpool == asset.get("subpool", subpool) and subpool in required
-            ):
-                continue
-        names = required if subpool is None else [subpool]
-        if "inverse_subpools" in group:
-            declared = group["inverse_subpools"]
-            if not isinstance(declared, list):
-                continue
-            names = [name for name in names if name in declared]
-        if "members" in group:
-            members = group["members"]
-            if not isinstance(members, list):
-                continue
-            names = [
-                name for name in names
-                if (rows := [row for row in members if (
-                    isinstance(row, dict) and row.get("name") == name
-                )]) and all(
-                    row.get("instrument_type") == "etf_group"
-                    and row.get("inverse_proxy") is True
-                    and row.get("removed") is not True
-                    and row.get("withdrawn") is not True
-                    for row in rows
-                )
-            ]
-        if names:
-            return True
-    return False
+    if "inverse_subpools" in group:
+        declared = group["inverse_subpools"]
+        if not isinstance(declared, list):
+            return False
+        required = [name for name in required if name in declared]
+    if "members" in group:
+        if not isinstance(members := group["members"], list):
+            return False
+        required = [
+            name for name in required
+            if (rows := [row for row in members if (
+                isinstance(row, dict) and row.get("name") == name
+            )]) and all(
+                row.get("instrument_type") == "etf_group"
+                and row.get("inverse_proxy") is True
+                and row.get("removed") is not True
+                and row.get("withdrawn") is not True
+                for row in rows
+            )
+        ]
+    return any(
+        isinstance(hit, dict) and hit.get("proxy_mode") == "inverse_long"
+        and (subpool := hit.get("subpool")) in required
+        and subpool == asset.get("subpool", subpool)
+        and hit.get("data_date") == asset.get("data_date")
+        and isinstance(hit.get("instrument_type"), str)
+        and hit["instrument_type"].lower() == "etf"
+        and hit.get("removed") is not True and hit.get("withdrawn") is not True
+        and hit.get("hit") is True and hit.get("applicable") is not False
+        and all(hit.get(key) == asset[key] for key in fields)
+        for hit in hits
+    )
 
 
 def dated_projection(report):

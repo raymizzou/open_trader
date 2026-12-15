@@ -1465,11 +1465,6 @@ class ApprovalService:
             )
             if line is None:
                 raise ApprovalStaleError("项目已从模拟盘计划移除")
-            if (
-                action == "approve" and line.get("action") not in EXIT_ACTIONS
-                and not self.check_opening_lines(plan, (line,), report_date)
-            ):
-                raise ApprovalStaleError("标的强度证据已失效，请刷新日报后再审批")
             projected = self._entry(scope, report_date)
             with readonly_store(self.database) as store:
                 store.row_factory = Row
@@ -1491,6 +1486,11 @@ class ApprovalService:
                     status="ok" if previous == action else "already_decided",
                     idempotent=True,
                 )
+            if (
+                action == "approve" and line.get("action") not in EXIT_ACTIONS
+                and not self.check_opening_lines(plan, (line,), report_date)
+            ):
+                raise ApprovalStaleError("标的强度证据已失效，请刷新日报后再审批")
             paths = wave_pool_paths(self.evidence, report_date, scope["launch"])
             readiness = wave_readiness(report_date, artifacts, now, paths)
             if not readiness["wave_ready"] or not wave_allows_line(

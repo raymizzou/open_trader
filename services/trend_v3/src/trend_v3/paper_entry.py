@@ -1836,6 +1836,13 @@ class PaperEntry:
                 exit_reason := self.exit_blocker(store, current, line, token, now)
             ):
                 result = ("skipped", None, 0, exit_reason)
+            elif (
+                verify_policy is None and line.get("action") not in EXIT_ACTIONS
+                and self.check_opening_lines is not None
+                and not self.check_opening_lines(current, (line,))
+            ):
+                result = ("skipped", None, 0, "report_revised_or_unverified")
+                unsent_before_order = True
             else:
 
                 def mark_submission(at=None):

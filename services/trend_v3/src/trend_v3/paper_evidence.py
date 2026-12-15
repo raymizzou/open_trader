@@ -24,9 +24,7 @@ BOARD_SEATS = (1, 2)
 LONG_STRENGTH_MIN = Decimal("80")
 SHORT_STRENGTH_MAX = Decimal("20")
 SELECTION_RULE_VERSION = "unified-strength-v1"
-STRENGTH_NUMBER = re.compile(
-    r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
-)
+STRENGTH_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 TAIPEI = ZoneInfo("Asia/Taipei")
 INTEGER_PRODUCTS = {"stock", "etf", "future"}
 REPORT_SCHEMA = "trend-v3-paper-evidence/v1"
@@ -1113,9 +1111,12 @@ def read_candidate(
         expected,
     ):
         strength = None
-    return routed_candidate(
+    candidate, gap = routed_candidate(
         asset, direction, report_day, expected, supplement, facts, strength=strength
     )
+    if candidate is not None and threshold_mode:
+        candidate.update(group=group["name"], projection_path=prefix)
+    return candidate, gap
 
 
 def routed_candidate(

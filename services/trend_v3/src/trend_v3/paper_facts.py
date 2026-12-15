@@ -45,6 +45,7 @@ from .paper_evidence import (
     strength_score,
     target,
     text,
+    tradable_contract,
     verified_direct_member_strength,
 )
 from .paper_futu import BrokerUnavailable, MissedOpening, integer
@@ -288,8 +289,23 @@ def plan_opening_strengths_verified(
     return True
 
 
-def direct_opening_code_matches(line, asset):
+def direct_opening_code_matches(
+    line, asset, *, raw, selected, expected, version, report_day,
+):
     market, code = asset["market"], asset["code"]
+    if line["product"] == "future":
+        contract = future_contract_mapping(
+            raw.read_bound(selected, "brokerContract", expected, version),
+            asset, report_day,
+        )
+        owner = identity(asset["instrument_id"])
+        return contract["code"] == line["code"] and tradable_contract(
+            contract | {
+                "contract_root": contract["root"], "underlying_id": owner,
+                "tradable_contract_verified": True,
+            },
+            owner, code, market, report_day,
+        )
     if line.get("code") == code:
         return True
     if market in {"CN", "SZ", "SH"}:
@@ -299,7 +315,7 @@ def direct_opening_code_matches(line, asset):
     return bool(market and code and line.get("code") == f"{market}.{code}")
 
 
-def direct_opening_cards(report, line, evidence):
+def direct_opening_cards(report, selection, line, evidence, raw):
     direction = line["direction"]
     if direction not in SIGNALS:
         return
@@ -322,7 +338,6 @@ def direct_opening_cards(report, line, evidence):
                 and product_for(kind, market) == line["product"]
                 and (owner := identity(asset.get("instrument_id"))) is not None
                 and owner == line["instrument_id"]
-                and direct_opening_code_matches(line, asset)
                 and not asset.get("lookup")
                 and all(asset.get(flag) is True for flag in (
                     "direct_verified", "platform_match_verified", "watch_eligible",
@@ -339,7 +354,27 @@ def direct_opening_cards(report, line, evidence):
                 }))
             ):
                 continue
-            yield group_path, offset, group, asset, expected
+            path = f"{group_path}/direct/{offset}"
+            if line.get("projection_path", path) != path:
+                continue
+            signal = native_signal(
+                selection, asset, group, expected,
+                evidence.get(f"{path}/signal_events") or evidence.get(f"{path}/trend"),
+            )
+            if signal is None:
+                continue
+            try:
+                verify_membership(report, asset, group, group_path)
+                selected = direct_selection(selection, asset, group)
+                if direct_opening_code_matches(
+                    line, asset, raw=raw, selected=selected, expected=expected,
+                    version=signal["version"], report_day=report_day,
+                ):
+                    yield path, asset, expected, signal["version"], selected
+            except (
+                AttributeError, IndexError, KeyError, OSError, TypeError, ValueError,
+            ):
+                continue
 
 
 def direct_opening_strengths_verified(report, selection, openings, evidence_root, info):
@@ -351,24 +386,16 @@ def direct_opening_strengths_verified(report, selection, openings, evidence_root
         return False
     raw = RawEvidence(evidence_root, selection)
     for line in openings:
-        cards = list(direct_opening_cards(report, line, evidence))
+        cards = list(direct_opening_cards(report, selection, line, evidence, raw))
         if len(cards) != 1:
             return False
-        [(group_path, offset, group, asset, expected)] = cards
-        path = f"{group_path}/direct/{offset}"
+        [(path, asset, expected, version, selected)] = cards
         market, kind = asset["market"], asset["instrument_type"]
         owner, direction = line["instrument_id"], line["direction"]
-        signal = native_signal(
-            selection, asset, group, expected,
-            evidence.get(f"{path}/signal_events") or evidence.get(f"{path}/trend"),
-        )
-        if signal is None:
-            return False
         try:
-            verify_membership(report, asset, group, group_path)
             verify_direct_strength(
-                asset, evidence, path, owner, market, kind, expected, signal["version"],
-                direction, raw, direct_selection(selection, asset, group),
+                asset, evidence, path, owner, market, kind, expected, version,
+                direction, raw, selected,
             )
         except FactsMissing:
             return False
@@ -379,8 +406,24 @@ class RawEvidence:
     def __init__(self, root, selection):
         self.root = root
         self.records = selection.get("field_records") or {}
-        self.require_version = selection.get("schema") == REPORT_SCHEMA
         self.cache = {}
+
+    def read_bound(self, selected, field, expected, version):
+        record = self.records.get((selected.get("field_refs") or {}).get(field))
+        expected_identity = {
+            "tmId": selected["id"], "asset": selected["market"],
+            "tickerSymbol": selected["code"], "asOfDate": expected.isoformat(),
+        }
+        if not (
+            isinstance(record, dict)
+            and same_raw_identity(record.get("identity"), expected_identity)
+            and isinstance(record.get("fields"), list) and field in record["fields"]
+            and all(text(record.get(key)) for key in ("source", "location", "sha256"))
+            and re.fullmatch(r"[0-9a-f]{64}", record["sha256"])
+            and record.get("version") == version
+        ):
+            raise FactsMissing("raw_signal_unverified")
+        return self.read(selected, field)
 
     def read(self, selected, field):
         proof = self.records.get(selected.get("field_refs", {}).get(field), {})
@@ -864,13 +907,7 @@ def future_session_terms(info, market, root, size):
     )
 
 
-def actual_future(broker, raw, selected, asset, report_day):
-    try:
-        mapped = raw.read(selected, "brokerContract")
-    except ObservationTimeUnverified:
-        raise
-    except (OSError, KeyError, TypeError, ValueError) as error:
-        raise FactsMissing("future_contract_unverified") from error
+def future_contract_mapping(mapped, asset, report_day):
     if not isinstance(mapped, dict):
         raise FactsMissing("future_contract_unverified")
     code, root, month = (mapped.get(key) for key in ("code", "root", "delivery_month"))
@@ -878,12 +915,31 @@ def actual_future(broker, raw, selected, asset, report_day):
     if (
         not isinstance(code, str)
         or not code.startswith(market + ".")
-        or not root
-        or not month
+        or not text(root)
+        or not text(month) or day(month + "-01") is None
         or mapped.get("underlying") != asset["code"]
         or day(mapped.get("as_of")) != report_day
     ):
         raise FactsMissing("future_contract_unverified")
+    return mapped
+
+
+def read_future_mapping(raw, selected, asset, report_day):
+    try:
+        mapped = raw.read(selected, "brokerContract")
+    except ObservationTimeUnverified:
+        raise
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise FactsMissing("future_contract_unverified") from error
+    return future_contract_mapping(mapped, asset, report_day)
+
+
+def actual_future(broker, raw, selected, asset, report_day, *, mapping=None):
+    mapped = mapping if mapping is not None else read_future_mapping(
+        raw, selected, asset, report_day,
+    )
+    code, root, month = (mapped[key] for key in ("code", "root", "delivery_month"))
+    market = asset["market"]
     info = exact_row(
         broker.planning_quote("get_future_info", code_list=[code]),
         code,
@@ -1058,6 +1114,7 @@ def build_route(
     allow_late=False,
     future=None,
     inverse=None,
+    verified_session=None,
 ):
     market = asset["market"]
     symbol = asset["code"]
@@ -1113,7 +1170,7 @@ def build_route(
             not allow_late or now.astimezone(zone).date() != report_day
         ):
             raise FactsMissing("missed_open")
-    session, currency = session_time(
+    session, currency = verified_session or session_time(
         broker,
         code,
         quote_market,
@@ -1685,13 +1742,6 @@ def resolved_subpool_hits(document, scan, active, *, supplementary=False):
         not isinstance(coverage, dict)
         or (not supplementary and scan.get("complete") is not True)
         or scan.get("proxy_mode") != "direct"
-        or (
-            name not in (coverage.get("completed_subpools") or ())
-            and (
-                scan.get("complete") is not True
-                or name not in (coverage.get("pending_subpools") or ())
-            )
-        )
         or any(scan.get(key) != coverage.get(key) for key in (
             "directory_group", "breadcrumb",
         ))
@@ -1699,12 +1749,32 @@ def resolved_subpool_hits(document, scan, active, *, supplementary=False):
         return None
     candidates = active_manifest_scans(document, scan, active, directory=True)
     manifest = resolved_manifest(candidates, active)
-    if not manifest_matches_leaf(
-        scan, manifest.get("manifest_observed_at", manifest.get("observed_at")),
-        manifest.get("manifest_page_timestamp", manifest.get("page_timestamp")),
-        require_fields=True,
-    ):
+    manifest_at = manifest.get("manifest_observed_at", manifest.get("observed_at"))
+    manifest_page = manifest.get(
+        "manifest_page_timestamp", manifest.get("page_timestamp"),
+    )
+    if not manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=True):
         return None
+    completed = name in (coverage.get("completed_subpools") or ())
+    if not completed:
+        if name not in (coverage.get("pending_subpools") or ()):
+            return None
+        if scan.get("complete") is not True:
+            observed = instant(scan.get("observed_at"))
+            scope = hourly_scan_scope("subpool_observations") + (
+                "subpool_identity", "directory_group", "breadcrumb", "proxy_mode",
+            )
+            if observed is None or not any(
+                isinstance(base, dict) and base.get("complete") is True
+                and all(base.get(key) == scan.get(key) for key in scope)
+                and (base_at := instant(base.get("observed_at"))) is not None
+                and base_at <= observed
+                and manifest_matches_leaf(
+                    base, manifest_at, manifest_page, require_fields=True,
+                )
+                for base in (document.get("subpool_observations") or ())
+            ):
+                return None
     members = active.get("members")
     if isinstance(members, list):
         directory_row = next((
@@ -1715,7 +1785,7 @@ def resolved_subpool_hits(document, scan, active, *, supplementary=False):
             directory_row is None or directory_row.get("inverse_proxy") is True
             or directory_row.get("withdrawn") is True
             or (
-                (not supplementary or "subpool_identity" in scan)
+                (not supplementary or not completed or "subpool_identity" in scan)
                 and [directory_row.get(key) for key in (
                     "market", "instrument_type", "instrument_id",
                 )] != scan.get("subpool_identity")
@@ -2423,7 +2493,6 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
         item["asset"] = asset
         product = product_for(kind, market)
         inverse = hk_inverse_observation(row)
-        manual = product == "crypto" and not has_crypto_perpetual_broker(broker)
         route_key = (
             market,
             row["identity"],
@@ -2434,38 +2503,45 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
             kind,
         )
         raw = ObservationRouteFacts(root, row, info={"cutoff": report["cutoff"]})
-        if product != "future" and not manual and product != "option":
-            try:
-                if (
-                    product == "etf" and inverse is None
-                    and "etfLeverage" in row["facts"]
-                ):
-                    raw.read({}, "etfLeverage")
-                gap = previous_close_gap(report, row, root, broker=broker)
-            except FactsMissing as error:
-                gap = str(error)
-            except (OSError, KeyError, IndexError, ValueError, TypeError):
-                gap = "raw_or_route_evidence_unavailable"
-            except BrokerUnavailable:
-                gap = "paper_market_facts_unavailable"
-            if gap is not None:
-                item["reason"] = gap
-                continue
-        if product != "future" and not verify_member_page_strength(
-            report, selection, row, root,
-        ):
+        mapping = None
+        try:
+            if product == "etf" and inverse is None and "etfLeverage" in row["facts"]:
+                raw.read({}, "etfLeverage")
+            if product == "future":
+                mapping = read_future_mapping(raw, {}, asset, report_day)
+            gap = previous_close_gap(report, row, root, defer_broker_close=True)
+        except FactsMissing as error:
+            item["reason"] = str(error)
+            continue
+        except (OSError, KeyError, IndexError, ValueError, TypeError):
+            item["reason"] = "raw_or_route_evidence_unavailable"
+            continue
+        # Prior-close calendar and parent requirements apply only before the
+        # contract opens. Futures need the verified delivery session to tell.
+        needs_future_session = product == "future" and gap in {
+            "market_calendar_unverified", "parent_market_data_unverified",
+        }
+        if gap is not None and not needs_future_session:
+            item["reason"] = gap
+            continue
+        if not verify_member_page_strength(report, selection, row, root):
             item["reason"] = "observation_unverified"
             continue
-        if manual:
+        if product == "crypto" and not has_crypto_perpetual_broker(broker):
             item["reason"] = manual_crypto(item, asset, row)
             continue
         if product == "option":
             item["reason"] = "option_paper_unsupported"
             continue
-        if route_key in stock_routes:
-            item.update(stock_routes[route_key], observation=row)
-            continue
         try:
+            if product != "future" and (
+                gap := previous_close_gap(report, row, root, broker=broker)
+            ) is not None:
+                item["reason"] = gap
+                continue
+            if route_key in stock_routes:
+                item.update(stock_routes[route_key], observation=row)
+                continue
             if product == "crypto":
                 _, base = crypto_query_code(asset["code"], asset["currency"])
                 crypto_key = (market, row["identity"], row["direction"], when, base)
@@ -2476,9 +2552,21 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
                 route, session = crypto_routes[crypto_key]
             else:
                 future = (
-                    actual_future(broker, raw, {}, asset, report_day)
+                    actual_future(broker, raw, {}, asset, report_day, mapping=mapping)
                     if product == "future" else None
                 )
+                verified_session = None
+                if future is not None:
+                    verified_session = session_time(
+                        broker, future["code"], market, report_day, when, now,
+                        future=future, allow_late=allow_late,
+                    )
+                    if gap := previous_close_gap(
+                        report, row, root, broker=broker, future=future,
+                        opens_at=verified_session[0]["opens_at"],
+                    ):
+                        item["reason"] = gap
+                        continue
                 route, session = build_route(
                     broker,
                     raw,
@@ -2493,18 +2581,8 @@ def preflight_observations(rows, report, selection, root, broker, now, *, allow_
                     allow_late=allow_late,
                     future=future,
                     inverse=inverse,
+                    verified_session=verified_session,
                 )
-                if product == "future":
-                    gap = previous_close_gap(
-                        report, row, root, broker=broker, opens_at=session["opens_at"],
-                        future=future,
-                    )
-                    if gap is not None:
-                        item["reason"] = gap
-                        continue
-                    if not verify_member_page_strength(report, selection, row, root):
-                        item["reason"] = "observation_unverified"
-                        continue
         except FactsMissing as error:
             item["reason"] = str(error)
         except (OSError, KeyError, IndexError, ValueError, TypeError):
@@ -2560,30 +2638,11 @@ def verify_direct_strength(
     )
     score = strength_score(asset[field])
     refs = selected.get("field_refs") or {}
-    expected_identity = {
-        "tmId": selected["id"], "asset": selected["market"],
-        "tickerSymbol": selected["code"], "asOfDate": expected.isoformat(),
-    }
     for key in raw_fields:
         if key not in refs:
             continue
         try:
-            record = raw.records.get(refs[key])
-            if not (
-                isinstance(record, dict)
-                and same_raw_identity(record.get("identity"), expected_identity)
-                and isinstance(record.get("fields"), list) and key in record["fields"]
-                and all(
-                    text(record.get(name)) for name in ("source", "location", "sha256")
-                )
-                and re.fullmatch(r"[0-9a-f]{64}", record["sha256"])
-                and (
-                    not (raw.require_version or "version" in record)
-                    or record.get("version") == version
-                )
-            ):
-                raise FactsMissing("member_strength_ineligible")
-            original = raw.read(selected, key)
+            original = raw.read_bound(selected, key, expected, version)
         except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
             raise FactsMissing("member_strength_ineligible") from None
         if strength_score(original) != score or not strength_meets_direction(
