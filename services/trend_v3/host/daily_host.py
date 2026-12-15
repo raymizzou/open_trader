@@ -844,6 +844,8 @@ def boot_sync(home, now):
     for candidate in days:
         day = candidate.isoformat()
         try:
+            if release_superseded(home):
+                raise ValueError("host release was superseded")
             try:
                 launch = scheduled_launch(home, root, day)["launch"]
             except FileNotFoundError:

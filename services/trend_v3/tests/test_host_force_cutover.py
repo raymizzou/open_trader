@@ -16,7 +16,15 @@ from types import SimpleNamespace
 
 import pytest
 from test_daily_tab_schedule import PIN, host, replacement
-from test_host_release import HOST, mini, next_release, release_cli, run, snapshot
+from test_host_release import (
+    HOST,
+    commit,
+    mini,
+    next_release,
+    release_cli,
+    run,
+    snapshot,
+)
 from test_paper_entry import (
     DAY,
     NATIVE_LAUNCH,
@@ -26,6 +34,7 @@ from test_paper_entry import (
     frozen_bridge,
     private_input,
     run_daily_plan,
+    synthetic_delivery_host,
 )
 
 __all__ = ["delivery_host", "host", "mini", "release_cli", "replacement"]
@@ -821,6 +830,80 @@ def test_force_resumes_after_durable_hourly_outcome_before_intent(
     assert len(host.actions.send_args) == (0 if expired else 1)
 
 
+@pytest.mark.parametrize("outcome", ["sent", "not_sent", "unknown"])
+def test_force_settles_proven_old_day_after_rollover(
+    host, replacement, monkeypatch, capsys, release_cli, outcome,
+):
+    day = replacement.day
+    before = datetime.fromisoformat(f"{day}T15:59+08:00")
+    after = before + timedelta(minutes=6)
+    marker = host.state / f"{day}.scheduled-slot.json"
+    intent = host.state / f"{day}.replace-intent.json"
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    def crash(path):
+        if (
+            outcome != "unknown" and path == marker
+            and json.loads(path.read_bytes())["outcome"] == outcome
+        ):
+            raise KeyboardInterrupt
+
+    def reject_send(argv, **kwargs):
+        if argv[1] == "send":
+            raise FileNotFoundError(2, "test send did not start", str(argv[0]))
+        return native(argv, **kwargs)
+
+    native = subprocess.run
+    host.actions.on_kill = kill
+    host.actions.after_write = crash
+    host.actions.send_timeout = outcome == "unknown"
+    with monkeypatch.context() as child:
+        if outcome == "not_sent":
+            child.setattr(subprocess, "run", reject_send)
+        error = (
+            host.launcher.DispatchError if outcome == "unknown" else KeyboardInterrupt
+        )
+        with pytest.raises(error):
+            host.launcher.replace_tab(host.home, host.root, day, before, force=True)
+    saved = intent.read_bytes()
+    assert json.loads(saved)["phase"] == "force-committed"
+    assert json.loads(marker.read_bytes())["outcome"] == outcome
+    untouched = (host.actions.tab_mutations.copy(), host.actions.core_mutations.copy(),
+                 host.actions.send_args.copy())
+    host.actions.after_write = lambda _: None
+    if outcome == "unknown":
+        with pytest.raises(host.launcher.DispatchError, match="unverified"):
+            host.launcher.replace_tab(host.home, host.root, day, after, force=True)
+        assert intent.read_bytes() == saved
+    else:
+        result = host.launcher.replace_tab(
+            host.home, host.root, day, after, force=True, result_json=True,
+        )
+        assert result["complete"] and "settled" in result["message"]
+        assert result["hourly_delivery"] == (
+            "sent" if outcome == "sent" else "skipped_expired"
+        )
+        assert not intent.exists()
+    assert (host.actions.tab_mutations, host.actions.core_mutations,
+            host.actions.send_args) == untouched
+
+    (host.config / "daily_release.py").write_text(
+        f"PIN = {PIN!r}\nSERVICE_ROOT = Path({str(HOST.parent)!r})\n"
+        f"SPACE_ID = {replacement.launch['space']!r}\n"
+    )
+    monkeypatch.setattr(release_cli, "inspect_snapshot", lambda _: {})
+    monkeypatch.setattr(release_cli, "verify_skills", lambda *_: {})
+    monkeypatch.setattr(release_cli.shutil, "which", lambda _: None)
+    assert release_cli.main(["--home", str(host.home), "status"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert (intent.name in {b["file"] for b in status["blockers"]}) == (
+        outcome == "unknown"
+    )
+
+
 def test_force_transfer_keeps_corroborated_three_generation_history(host, replacement):
     ancestor = "a" * 32
     old = replacement.launch
@@ -1083,11 +1166,15 @@ def set_confirmed_outage(host, day, at, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize(("hour", "interrupted"), [
+    (16, False), (17, False), (17, True),
+])
 def test_force_defers_eligible_incident_to_scheduler(
-    host, replacement, monkeypatch, interrupted,
+    host, replacement, monkeypatch, hour, interrupted,
 ):
-    at = replacement.at + timedelta(hours=1)
+    at = replacement.at.replace(hour=hour, minute=0 if hour == 16 else 20)
+    resumed_at = at + timedelta(minutes=1)
+    tick = at + timedelta(minutes=2 if interrupted else 1)
     day = replacement.day
     set_confirmed_outage(host, day, at, monkeypatch)
     slot = at.replace(minute=0)
@@ -1100,9 +1187,9 @@ def test_force_defers_eligible_incident_to_scheduler(
         host.actions.terminal_states[terminal] = "finished"
         host.actions.process_rows.clear()
 
-    def force():
+    def force(when):
         return host.launcher.replace_tab(
-            host.home, host.root, day, at, force=True, result_json=True,
+            host.home, host.root, day, when, force=True, result_json=True,
         )
 
     host.actions.on_kill = kill
@@ -1118,16 +1205,251 @@ def test_force_defers_eligible_incident_to_scheduler(
 
         host.actions.after_write = stop_after_defer
         with pytest.raises(KeyboardInterrupt):
-            force()
+            force(at)
         host.actions.after_write = lambda _: None
-        assert host.launcher.scheduled(host.home, slot) == "scheduled notice submitted"
-    result = force()
+        assert host.launcher.scheduled(host.home, resumed_at) == (
+            "replacement ownership transfer pending"
+        )
+        assert not host.actions.send_args
+    result = force(resumed_at if interrupted else at)
     assert result["complete"]
     assert result["hourly_delivery"] == "deferred_incident_recovery"
-    if not interrupted:
-        assert host.actions.send_args == []
-        assert host.launcher.scheduled(host.home, slot) == "scheduled notice submitted"
+    assert host.actions.send_args == []
+    assert host.launcher.scheduled(host.home, tick) == "scheduled notice submitted"
+    current = json.loads(replacement.launch_path.read_bytes())
     [notice] = host.actions.send_args
+    assert notice[-2] == current["terminal"]
     assert "恢复" in notice[-1] and "open_trend_pro.swift" in notice[-1]
-    assert host.launcher.scheduled(host.home, slot) == "slot already handled"
+    assert host.launcher.scheduled(host.home, tick + timedelta(minutes=4)) == (
+        "slot already handled"
+    )
     assert len(host.actions.send_args) == 1
+
+
+def test_midhour_without_deferred_claim_does_not_backfill(host, replacement):
+    at = replacement.at + timedelta(hours=1, minutes=5)
+    assert host.launcher.scheduled(host.home, at) == "outside scheduled slot"
+    assert not host.actions.send_args
+
+
+def test_scheduler_catches_up_after_legacy_boot_delivery(host, monkeypatch):
+    home = host.home
+    at = datetime.fromisoformat(f"{DAY}T08:00+08:00")
+    launch_file = host.state / f"{DAY}.launch.json"
+    host.state.rmdir()  # The boot fixture creates the initial state directory.
+    with monkeypatch.context() as boot, synthetic_delivery_host(boot) as helper:
+        root, live, _, _, _ = frozen_bridge(
+            home, [("600001.SH", "CN", "qualified")],
+            cutoff_at=at - timedelta(minutes=5),
+        )
+        delivery_boundaries(home, root, live, helper, boot)
+        launch_file.unlink()
+        [result], code = helper.boot_sync(home, at)
+        assert code == 0 and result["uploaded"]
+    ledger = host.state / f"{DAY}.deliveries.json"
+    assert json.loads(ledger.read_bytes())["launch"] == f"host-recovery-{DAY}"
+    assert not launch_file.exists()
+    assert not (host.state / f"{DAY}.replace-intent.json").exists()
+    assert host.tick(f"{DAY}T08:00:00").startswith("tab created; terminal=")
+    assert launch_file.exists()
+
+
+def test_scheduler_waits_for_launch_and_ledger_to_agree(host, replacement):
+    at = replacement.at.replace(hour=17, minute=0)
+    history = replacement.history
+    host.write_private(replacement.history_path, history | {"launch": "a" * 32})
+    assert host.launcher.scheduled(host.home, at) == (
+        "replacement ownership transfer pending"
+    )
+    assert not host.actions.send_args
+    host.write_private(replacement.history_path, history)
+    assert host.launcher.scheduled(host.home, at) == "scheduled notice submitted"
+    assert len(host.actions.send_args) == 1
+
+
+def test_force_refuses_duplicate_when_its_pane_disappears_before_verification(
+    host, replacement, monkeypatch,
+):
+    old = replacement.launch
+    host.actions.launches["t2"] = old["argv"].copy()
+    duplicate = {
+        "id": "duplicate", "name": old["name"],
+        "terminals": [{"terminal": "t2", "pane": "duplicate-pane"}],
+    }
+    host.actions.tabs.append(duplicate)
+    listings = 0
+    native = subprocess.run
+
+    def inventory(argv, **kwargs):
+        nonlocal listings
+        if str(argv[0]).endswith("/herdr-app") and argv[1:] == ["ls"]:
+            listings += 1
+            # Verify space, capture intake, then re-read before ownership checks.
+            if listings == 3:
+                duplicate["terminals"].clear()
+        return native(argv, **kwargs)
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    monkeypatch.setattr(subprocess, "run", inventory)
+    host.actions.on_kill = kill
+    with pytest.raises(host.launcher.DispatchError, match="changed during replacement"):
+        host.launcher.replace_tab(
+            host.home, host.root, replacement.day, replacement.at, force=True,
+        )
+    assert listings >= 3
+    assert host.actions.core_mutations == host.actions.tab_mutations == []
+
+
+def test_force_switch_refuses_busy_companion_before_creating_backup(mini):
+    target = next_release(mini)
+    code, first = run(mini, "switch", target, "--apply")
+    assert code == 0, first
+    (mini.service / "src/trend_v3/__init__.py").write_text("VERSION = 3\n")
+    later = commit(mini.repo, "later release")
+    backups = mini.config / "release-backups"
+    original = set(backups.iterdir())
+    with (mini.state / f"{mini.today}.host.lock").open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        preview = run(mini, "switch", later, "--force")
+        applied = run(mini, "switch", later, "--force", "--apply")
+        assert preview[0] == applied[0] == 1, (preview, applied)
+        assert all("companion lock" in result["error"] for _, result in (
+            preview, applied,
+        ))
+        assert set(backups.iterdir()) == original
+    code, rolled_back = run(mini, "rollback", "--apply")
+    assert code == 0 and rolled_back["verification"]["pin"] == mini.sha, rolled_back
+
+
+@pytest.mark.parametrize("surface", ["release", "launcher"])
+def test_force_refuses_legacy_boot_writer_until_it_exits(
+    mini, host, replacement, monkeypatch, surface,
+):
+    if surface == "release":
+        config = mini.config
+        day = host.launcher.active_report_day(datetime.now(host.launcher.TAIPEI))
+        receipt = mini.state / f"{day}.launch.json"
+        old_launch = "a" * 32
+        receipt.write_text(json.dumps({"launch": old_launch}))
+        with monkeypatch.context() as external:
+            external.setattr(subprocess, "run", host.run_offline)
+            target = next_release(mini)
+        pin_before = mini.pin.read_bytes()
+    else:
+        config, day = host.config, replacement.day
+        receipt = replacement.launch_path
+        old_launch = replacement.launch["launch"]
+
+    script = config / "daily_host.py"
+    script.write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        "assert sys.argv[1] == '--boot'\n"
+        "state = Path.home() / '.config/trend-animals/daily-state'\n"
+        "print('ready', flush=True)\n"
+        "for _ in sys.stdin:\n"
+        f"    owner = json.loads((state / '{receipt.name}').read_text())['launch']\n"
+        f"    (state / '{day}.boot-write').write_text(owner)\n"
+        "    print(owner, flush=True)\n"
+    )
+
+    def process_table(argv, **kwargs):
+        if argv[:2] == ["/bin/ps", "-axww"]:
+            return host.run_offline(argv, **kwargs)
+        return native(argv, **kwargs)
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    native = subprocess.run
+    host.actions.on_kill = kill
+    monkeypatch.setattr(subprocess, "run", process_table)
+
+    def switch_release(*options):
+        with monkeypatch.context() as external:
+            external.setattr(subprocess, "run", host.run_offline)
+            return run(mini, "switch", target, "--force", *options)
+
+    def replace():
+        return host.launcher.replace_tab(
+            host.home, host.root, day, replacement.at, force=True,
+        )
+
+    with subprocess.Popen(
+        [sys.executable, "-u", str(script), "--boot"],
+        env=os.environ | {"HOME": str(config.parent.parent)},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as legacy:
+        def read_tick():
+            ready, _, _ = select.select([legacy.stdout], [], [], 5)
+            assert ready, "legacy boot writer did not respond"
+            return legacy.stdout.readline().strip()
+
+        try:
+            assert read_tick() == "ready"
+            if surface == "release":
+                preview = switch_release()
+                applied = switch_release("--apply")
+                assert preview[0] == applied[0] == 1, (preview, applied)
+                assert all("boot writer" in result["error"] for _, result in (
+                    preview, applied,
+                ))
+                assert mini.pin.read_bytes() == pin_before
+                assert not (mini.config / "release-backups").exists()
+            else:
+                with pytest.raises(host.launcher.DispatchError, match="boot writer"):
+                    replace()
+                assert host.actions.core_mutations == host.actions.tab_mutations == []
+            legacy.stdin.write("tick\n")
+            legacy.stdin.flush()
+            assert read_tick() == old_launch
+            assert (receipt.parent / f"{day}.boot-write").read_text() == old_launch
+        finally:
+            legacy.stdin.close()
+            try:
+                legacy.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                legacy.kill()
+                raise
+    if surface == "release":
+        preview_code, preview = switch_release()
+        assert preview_code == 0 and preview["dry_run"], preview
+        code, switched = switch_release("--apply")
+        assert code == 0 and switched["verification"]["pin"] == target, switched
+    else:
+        assert "replacement active" in replace()
+        assert json.loads(receipt.read_bytes())["launch"] != old_launch
+
+
+def test_superseded_boot_does_not_reread_tomorrows_launch(
+    tmp_path, monkeypatch, delivery_host,
+):
+    from trend_v3 import paper_authority
+
+    now = datetime.fromisoformat(f"{DAY}T19:00+08:00")
+    tomorrow = (now.date() + timedelta(days=1)).isoformat()
+    home = tmp_path.resolve()
+    reports = home / ".local/share/trend-animals/reports"
+    reports.mkdir(parents=True)
+    (reports / f"{tomorrow}.html").touch()
+    installed = delivery_host.PIN
+    inspections = []
+
+    def scheduled(_home, _root, day):
+        inspections.append(day)
+        return {"launch": NATIVE_LAUNCH, "created_ms": int(now.timestamp() * 1000)}
+
+    def sync(_home, day, _launch):
+        nonlocal installed
+        installed = "b" * 40
+        return {"day": day, "uploaded": True}
+
+    monkeypatch.setattr(paper_authority, "scheduled_launch", scheduled)
+    monkeypatch.setattr(delivery_host, "installed_release_pin", lambda _: installed)
+    monkeypatch.setattr(delivery_host, "host_sync_once", sync)
+    results, code = delivery_host.boot_sync(home, now)
+    assert code == 0 and results[0] == {"day": DAY, "uploaded": True}
+    assert inspections == [tomorrow, DAY]

@@ -134,7 +134,9 @@ With explicit operator authorization, use
 `release.py switch <SHA> --force [--reopen-tab] [--sync-host] --apply` for a
 force cutover. Preview the same command without `--apply`. The output lists
 `overridden_blockers`, and the backup includes the blocker JSON files under
-`backup_dir/daily-state`. Use `--reopen-tab` to run the installed launcher
+`backup_dir/daily-state`. A held companion lock or live `daily_host.py --boot`
+writer blocks preview and apply. Apply checks both before creating its backup.
+Use `--reopen-tab` to run the installed launcher
 with the verified Python interpreter and the active Taipei report day after
 release verification. Reopening reads the launcher's `--result-json` status
 for tab closure and hourly delivery in both modes. Include `--sync-host` if
@@ -190,15 +192,18 @@ hourly and same-day sync locks.
 
 The force launcher records the replacement intent before stopping old
 terminals. Repeat the force command on the active day to reconcile an
-interrupted replacement. It retains an unverified hourly send for inspection
-and uses the scheduler's slot reservation to prevent a second send. Visual
+interrupted replacement. After 16:00 Taipei, repeat it with `--day` set to the
+prior report day to settle a committed replacement with a proven terminal
+slot outcome. This settlement only updates local state. An unverified send
+remains reserved for inspection. Visual
 pauses and inconclusive WeChat probes use the corresponding scheduler
 restrictions. A detached companion checks the installed pin before a sync
-tick and releases its lock when superseded. A held companion lock blocks a
-force switch or tab replacement until its owner has stopped. An eligible
-WeChat outage deferred by force replacement remains available for the
-scheduler's incident recovery. The scheduler waits for matching launch and
-delivery ownership before dispatching to a replacement tab.
+tick and releases its lock when superseded. Tab replacement waits for the
+operator to clear any held companion lock or running boot writer. A scheduler
+tick in the same hour can deliver deferred WeChat incident recovery once to
+the verified replacement, including during the 16:00 opening slot. The
+scheduler waits for the intent to clear and for any launch and delivery records
+that coexist to agree. An earlier boot delivery can still precede first launch.
 
 When a first upload finds the original tab busy, the handoff retains
 `needs_notice` so a later holdings refresh can send it when the tab is idle.

@@ -574,7 +574,8 @@ def test_synced_rollback_rejects_dirty_prior_snapshot(
 
 
 @pytest.fixture
-def release_cli():
+def release_cli(monkeypatch):
+    monkeypatch.syspath_prepend(str(HOST))
     spec = importlib.util.spec_from_file_location(
         "release_under_test", HOST / "release.py",
     )

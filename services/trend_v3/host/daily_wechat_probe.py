@@ -86,6 +86,28 @@ def call_before(deadline, operation):
     return value
 
 
+def host_boot_running(home):
+    """Find this host's boot helper, including versions without a lifetime lock."""
+    path = home / CONFIG_DIR / "daily_host.py"
+    scripts = "|".join(re.escape(str(script)) for script in (path, path.resolve()))
+    invocation = re.compile(
+        rf"^(?:(?:\S*/)?[Pp]ython[\d.]*(?: -\S+)* )?(?:{scripts})(?=\s|$)"
+    )
+    result = subprocess.run(
+        ["/bin/ps", "-axww", "-o", "pid=,args="],
+        capture_output=True, check=True, timeout=5,
+    )
+    for row in result.stdout.decode(errors="replace").splitlines():
+        pid, command = row.split(None, 1)
+        if int(pid) == os.getpid():
+            continue
+        if (match := invocation.match(command)) and (
+            "--boot" in command[match.end():].split()
+        ):
+            return True
+    return False
+
+
 def wechat_processes(run_ps, remaining, *, native_macos, expected_pid=None):
     result = run_ps(
         list(PS), capture_output=True, stdin=subprocess.DEVNULL,

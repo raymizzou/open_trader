@@ -274,10 +274,11 @@ backup includes any blocker JSON present when applying the switch. With
 computes the active Taipei report day at that point, and replaces its tab on
 the new pin. The hourly observation follows the scheduler's eligibility
 checks. The launcher retains both historical SQLite ledgers and stops for an
-active scheduled danger exit. Both force switch and force replacement require
-the affected companion locks to be free before making changes. If reopening
-is incomplete, preserve the verified release and backup details and inspect
-the replacement intent and recorded hourly disposition.
+active scheduled danger exit. Force switch preview, apply, and tab replacement
+require free companion locks and no running `daily_host.py --boot` writer.
+A refusal for either condition during apply leaves the previous rollback backup
+as the latest one. If reopening is incomplete, preserve the verified release
+and backup details and inspect the replacement intent and hourly disposition.
 
 `release.py switch` links interactive Codex and AGY skills from
 `~/.codex/skills/` and `~/.gemini/config/skills/` to the active

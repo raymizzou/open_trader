@@ -1081,8 +1081,11 @@ def backup_blockers(backup, files):
         atomic_write(folder / name, data)
 
 
-def lock_cutover_companions(stack, state, blockers):
-    state.mkdir(mode=0o700, exist_ok=True)
+def lock_cutover_companions(stack, state, blockers, *, create=True):
+    if create:
+        state.mkdir(mode=0o700, exist_ok=True)
+    elif not state.exists():
+        return
     at = datetime.now(TAIPEI)
     days = {at.date().isoformat(), (at.date() + timedelta(days=1)).isoformat()}
     names = [path.name for path in state.iterdir()
@@ -1093,8 +1096,16 @@ def lock_cutover_companions(stack, state, blockers):
             days.add(match[1])
     for day in sorted(days):
         path = state / f"{day}.host.lock"
-        flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-        lock = stack.enter_context(os.fdopen(os.open(path, flags, 0o600), "rb"))
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if create:
+            flags |= os.O_CREAT
+        try:
+            fd = os.open(path, flags, 0o600)
+        except FileNotFoundError:
+            if create:
+                raise
+            continue
+        lock = stack.enter_context(os.fdopen(fd, "rb"))
         if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
             raise ReleaseError(f"companion lock is not a regular file: {path.name}")
         try:
@@ -1104,6 +1115,17 @@ def lock_cutover_companions(stack, state, blockers):
             raise ReleaseError(
                 f"active companion lock prevents force switch: {day}",
             ) from None
+
+
+def require_no_boot_writer(home):
+    from daily_wechat_probe import host_boot_running
+
+    try:
+        active = host_boot_running(home)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ReleaseError("daily host boot writer could not be verified") from None
+    if active:
+        raise ReleaseError("active daily host boot writer prevents force switch")
 
 
 def reopen_tab_plan(config, day, force, interpreter):
@@ -1118,6 +1140,13 @@ def reopen_tab_plan(config, day, force, interpreter):
 def switch(home, repo, args, *, overridden_blockers=None):
     config = home / CONFIG
     sha = require_sha(args.sha)
+    if overridden_blockers is not None:
+        require_no_boot_writer(home)
+        with ExitStack() as preview_locks:
+            lock_cutover_companions(
+                preview_locks, config / "daily-state", overridden_blockers,
+                create=False,
+            )
     if args.reload_launchd and not args.with_schedule:
         require_hourly_schedule(plistlib.loads(daily_plist(home).read_bytes()))
     releases = config / "skill-releases"
@@ -1197,9 +1226,9 @@ def switch(home, repo, args, *, overridden_blockers=None):
         )
     if not args.apply:
         return plan
-    backup, manifest = backup_release(home, files, prior, sha, skill_plan)
     paths = host_paths(home)
     companion_locks = ExitStack()
+    backup = None
     try:
         if overridden_blockers is not None:
             captured_files = {}
@@ -1209,6 +1238,9 @@ def switch(home, repo, args, *, overridden_blockers=None):
             lock_cutover_companions(
                 companion_locks, config / "daily-state", plan["overridden_blockers"],
             )
+            require_no_boot_writer(home)
+        backup, manifest = backup_release(home, files, prior, sha, skill_plan)
+        if overridden_blockers is not None:
             backup_blockers(backup, captured_files)
         if args.reload_launchd:
             # Rollback must reload even if this switch stops during launchd work.
@@ -1267,7 +1299,9 @@ def switch(home, repo, args, *, overridden_blockers=None):
         plan["error"] = str(exc)
     finally:
         companion_locks.close()
-    return plan | {"backup_dir": str(backup)}
+    if backup is not None:
+        plan["backup_dir"] = str(backup)
+    return plan
 
 
 
