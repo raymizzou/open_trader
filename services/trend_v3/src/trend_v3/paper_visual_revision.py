@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
+from .collection_recovery import leaf_matches_retained_anchor, retained_subpool_anchor
 from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
     HEX_SHA,
@@ -60,6 +61,7 @@ class VerifiedClass(NamedTuple):
     direction: str
     child_bucket: str
     children: list
+    manifests: tuple = ()
 
 
 def bound_visual_pair(directory, selection):
@@ -330,7 +332,8 @@ def required_children(manifest, direction, kind):
     return required
 
 
-def confirmed_children(manifest, direction, leaves, *, later_manifests=()):
+def confirmed_children(manifest, direction, leaves, *, later_manifests=(),
+                       prior_manifests=(), since=None):
     """Return the latest unambiguous, complete reading of each required child."""
     kind = "subpool" if manifest.get("subpool_directory") else "series"
     required = required_children(manifest, direction, kind)
@@ -390,9 +393,16 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=()):
     manifest_page = manifest.get(
         "manifest_page_timestamp", manifest.get("page_timestamp")
     )
-    anchor = instant(manifest_at)
     selected = {}
     for name, identity in required.items():
+        binding = (manifest_at, manifest_page)
+        if kind == "subpool":
+            binding = retained_subpool_anchor(
+                manifest, prior_manifests, name, direction, since=since,
+            )
+        if binding is None:
+            return None
+        anchor = instant(binding[0])
         readings = [
             (stamp, leaf)
             for leaf in leaves
@@ -412,8 +422,7 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=()):
             or scan_has_identity_conflict(leaf)
             or leaf.get("withdrawn")
             or leaf.get("version") != manifest.get("version")
-            or leaf.get("manifest_observed_at") != manifest_at
-            or leaf.get("manifest_page_timestamp") != manifest_page
+            or not leaf_matches_retained_anchor(leaf, manifest, binding)
             or leaf.get("member_targets") != manifest.get("member_targets")
             or (all(identity) and leaf.get(f"{kind}_identity") != identity)
             or any(
@@ -551,7 +560,10 @@ def complete_class(visual, row, name, scope, start, cutoff):
         for scan in class_scans
     ):
         raise ValueError("original directory anchor is missing")
-    children = confirmed_children(base, direction, scans[f"{kind}_observations"])
+    children = confirmed_children(
+        base, direction, scans[f"{kind}_observations"],
+        prior_manifests=class_scans, since=instant(row.get("direction_since")),
+    )
     if children is None or not all(
         counted_scan(leaf, group_field="expiry_groups", member_field="expiry_group")
         if kind == "series"
@@ -842,5 +854,6 @@ def verified_visual_classes(day_dir, selection, cutoff, projected_rows):
             scope[-1],
             bucket,
             scans[bucket],
+            tuple(scans["member_observations"]),
         )
     return checked

@@ -7,6 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .collection_recovery import leaf_matches_retained_anchor, retained_subpool_anchor
 from .paper_authority import private_bytes, strict_json
 from .paper_evidence import (
     BRIDGE_MARKETS,
@@ -1752,12 +1753,21 @@ def resolved_subpool_hits(document, scan, active, *, supplementary=False):
         return None
     candidates = active_manifest_scans(document, scan, active, directory=True)
     manifest = resolved_manifest(candidates, active)
-    manifest_at = manifest.get("manifest_observed_at", manifest.get("observed_at"))
-    manifest_page = manifest.get(
-        "manifest_page_timestamp", manifest.get("page_timestamp"),
+    board = document.get("board") or {}
+    epoch = next((
+        instant(row.get("direction_since")) for row in board.get("rows", ())
+        if row.get("name") == manifest.get("group")
+    ), None)
+    binding = retained_subpool_anchor(
+        manifest, document.get("member_observations", ()), name,
+        manifest.get("direction"), since=epoch,
     )
-    if scan.get("member_targets") != manifest.get("member_targets") or not (
-        manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=True)
+    if binding is None or scan.get("member_targets") != manifest.get("member_targets"):
+        return None
+    manifest_at, manifest_page = binding
+    if not (
+        leaf_matches_retained_anchor(scan, manifest, binding)
+        and manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=True)
     ):
         return None
     completed = name in (coverage.get("completed_subpools") or ())
@@ -1774,6 +1784,7 @@ def resolved_subpool_hits(document, scan, active, *, supplementary=False):
                 and all(base.get(key) == scan.get(key) for key in scope)
                 and (base_at := instant(base.get("observed_at"))) is not None
                 and base_at <= observed
+                and leaf_matches_retained_anchor(base, manifest, binding)
                 and manifest_matches_leaf(
                     base, manifest_at, manifest_page, require_fields=True,
                 )

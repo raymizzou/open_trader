@@ -513,6 +513,8 @@ def test_verified_hk_proxy_plan(tmp_path):
     [
         ("board_reprobe", True),
         ("same_directory_reconfirmed", True),
+        ("retained_subpool_anchor", True),
+        ("forged_retained_subpool_anchor", False),
         ("direction_reversed", False),
         ("missing_epoch", False),
         ("superseded_manifest", False),
@@ -550,6 +552,8 @@ def test_hk_reobserved_parent_preserves_current_proxy(tmp_path, change, eligible
         parent.pop("direction_since")
     elif change in {
         "same_directory_reconfirmed",
+        "retained_subpool_anchor",
+        "forged_retained_subpool_anchor",
         "superseded_manifest",
         "mismatched_anchor",
     }:
@@ -581,7 +585,15 @@ def test_hk_reobserved_parent_preserves_current_proxy(tmp_path, change, eligible
                 for proxy in anchor["members"]
             ],
         }
-        if change != "superseded_manifest":
+        if change in {"retained_subpool_anchor", "forged_retained_subpool_anchor"}:
+            refresh["retained_manifest_anchors"] = {
+                SUBPOOL: [
+                    leaf["manifest_observed_at"], leaf["manifest_page_timestamp"],
+                ],
+            }
+            if change == "forged_retained_subpool_anchor":
+                anchor["breadcrumb"] = "金融资产 > 其他"
+        elif change != "superseded_manifest":
             refresh.update(
                 manifest_observed_at=leaf["manifest_observed_at"],
                 manifest_page_timestamp=leaf["manifest_page_timestamp"],

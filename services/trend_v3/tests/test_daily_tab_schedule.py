@@ -296,7 +296,7 @@ def host(tmp_path, monkeypatch):
             native.setattr(launcher.os, "umask", lambda _: None)
             assert launcher.main() == expected_code
 
-    def closeout(day, evidence):
+    def closeout(day, evidence, *, launched_at=None, completed_at=None):
         launch = json.loads((state / f"{day}.launch.json").read_bytes())["launch"]
         path = root / "reports/_evidence" / day
         proof = path / "board-acquisition.json"
@@ -306,7 +306,7 @@ def host(tmp_path, monkeypatch):
             "attempted": True, "board_api_calls": 0,
         })
         write_private(context, {
-            "mode": "fresh", "completed_at": f"{day}T23:59+08:00",
+            "mode": "fresh", "completed_at": completed_at or f"{day}T23:59+08:00",
             "session": "00000000-0000-0000-0000-000000000001",
         })
         result = offline([
@@ -314,7 +314,9 @@ def host(tmp_path, monkeypatch):
             str(SERVICE / ".agents/skills/trend-v3-daily-report/collection.py"),
             "closeout", str(context), "--proof", str(proof), "--day", day,
             "--launch", launch, "--launched-at",
-            f"{datetime.fromisoformat(day).date() - timedelta(days=1)}T16:00+08:00",
+            launched_at or (
+                f"{datetime.fromisoformat(day).date() - timedelta(days=1)}T16:00+08:00"
+            ),
             "--state", str(path / "daily-completion.json"),
         ], capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stderr
@@ -1235,6 +1237,37 @@ def export_option_hourly_class(host):
 
 def option_visual_pool(host):
     return visual_pool(host, visual_launch(host, OPTION_DATE), OPTION_DATE)
+
+
+def test_option_series_original_gap_only_reopens_affected_series(host):
+    open_option_hourly_board(host)
+    day_dir = option_visual_pool(host).parent
+    frames = day_dir / "originals"
+    frames.mkdir(mode=0o700)
+
+    def original(name):
+        path = frames / f"{name}.jpg"
+        path.write_bytes(b"offline original")
+        return f"originals/{path.name}#capture=1"
+
+    directory = original("directory")
+    first, second = original("first"), original("second")
+    members = [
+        option_series_member(name) | {"source": directory} for name in ("A", "B")
+    ]
+    assert host.skill("members", membership(
+        OPTION_CLASS, f"{OPTION_DATE}T08:02:00", members, source=directory,
+        tail_evidence=directory,
+    ))["pending_series"] == ["A", "B"]
+    for name, minute, ref in (("A", "08:03", first), ("B", "08:04", second)):
+        proof = option_contract_scan(name, minute, source=ref, tail_evidence=ref)
+        proof["members"][0]["source"] = ref
+        result = host.skill("members", proof)
+    assert result["complete"] is True
+    (frames / "first.jpg").unlink()
+    result = export_option_hourly_class(host)
+    assert result["complete"] is False
+    assert result["pending_series"] == ["A"]
 
 
 @pytest.mark.parametrize("missing", ["series_identity", "source"])
@@ -3461,6 +3494,8 @@ def test_replace_tab_preserves_single_tab_space_and_hands_over_state(host, repla
 
 
 def test_visual_pool_rejects_observations_outside_report_day_window(host, replacement):
+    from test_hourly_collection import control
+
     early = board(
         "2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [group("A")],
     )
@@ -3477,6 +3512,20 @@ def test_visual_pool_rejects_observations_outside_report_day_window(host, replac
     assert result.returncode == 0, result.stderr
     exported = json.loads(result.stdout)
     assert exported["board"]["first_observed_at"] == "2026-12-01T16:01:00+08:00"
+    acquisition = exported["board_acquisition"]
+    assert acquisition["launch"] == receipt["launch"]
+    assert acquisition["observed_launch"] == replacement.launch["launch"]
+    host.closeout(
+        replacement.day, acquisition, launched_at=replacement.at.isoformat(),
+        completed_at="2026-12-01T16:30+08:00",
+    )
+    closed = json.loads((pool.parent / "daily-completion.json").read_bytes())
+    assert closed["collection"] == "complete"
+    assert closed["acquisition"]["observed_at"] == "2026-12-01T16:01:00+08:00"
+    assert control().fresh_board(
+        acquisition | {"shared_day_pool": False}, replacement.day, receipt["launch"],
+        replacement.at.isoformat(), "2026-12-01T16:30+08:00",
+    ) == {"status": "workflow_failed", "reason": "observation_outside_launch"}
     for outside in ("2026-12-01T15:59:59+08:00", "2026-12-02T16:00:00+08:00"):
         invalid = write_pool_record(
             pool, replacement.day, "board_observations",

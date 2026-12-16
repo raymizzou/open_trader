@@ -87,7 +87,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 1. 用启动消息中固定 Python、同版 `hourly_visual.py` 及其 `--state`、`--day`、`--launch`、`--slot` 参数，先执行 `status`。无法读回就结束。暂停时仅执行第 6 步允许的复验或恢复。窗口缺失或出现常规登录提示时，先执行第 6 步。确认本次适用权限后，按[同版视觉技能的小时入口](../trend-animals-visual/SKILL.md#日报小时观察)实际核对母榜。每轮在 `probe` 或 `board` 取证前先点一次底栏中央「刷新」，等「更新日期」与可见行稳定。闪黄按视觉技能的等待和记录规则处理。小时观察只读官方可见 UI，零 API、零核价、零收藏修改、零交易；已核实事实经下述正常发布入口交付。
 
-   已有同启动完整母榜基线时，可先提交 `probe <首屏 JSON>`。首屏需记录步骤 2 的页面身份、页头时刻、灯色、行数、可见行及已有适用性证据。只有返回 `status: "unchanged"` 且 `scan_required: false` 才跳过其余母榜翻页。需要扫榜时在同一时段滚到组尾，并按步骤 2 提交 `board`。登录暂停、过时轮次和页面时刻倒退沿用既有停手规则。`held-exit-targets` 每轮仍独立按原流程核对。
+   已有同报告日完整母榜基线时，可先提交 `probe <首屏 JSON>`。首屏需记录步骤 2 的页面身份、页头时刻、灯色、行数、可见行及已有适用性证据。只有返回 `status: "unchanged"` 且 `scan_required: false` 才跳过其余母榜翻页。需要扫榜时在同一时段滚到组尾，并按步骤 2 提交 `board`。登录暂停、过时轮次和页面时刻倒退沿用既有停手规则。`held-exit-targets` 每轮仍独立按原流程核对。
 
 2. 当轮私有 JSON 传给 `board <输入文件>`。记录 `app: "趋势动物Pro"`、`page: "大类资产"`、`group: "金融资产"`、实际 `observed_at`、原样 `page_timestamp` 及 `page_indicator`。仅在日期和时区已核实时另填带时区 `page_time_iso`，原样时刻和标准时刻须一致。分别记录 `source`、`header_count`、`tail_seen`、`tail_evidence` 及所有 `rows: [{name, market, strength, temperature, signals, row_date, indicator, source}]`。行内明确可核实的类版次写 `version`。所见绿点用 `green`，当轮确认闪黄用 `flashing_yellow`，未证实写 null。行数据日照实填；观察日、页面时刻和行数据日不互相推导。
 
@@ -224,7 +224,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 真实 `observed_at` 与 `page_timestamp`、`rows` 或 `members` 及已核实的
 首尾和数量证明。组尾通过 `checkpoint --op finalize --scope-key "$key"`
 核对连续性与数量，以 `complete: true` 作为本次合并证明，再按原 `board` 或
-`members` 路径提交。断档时用 `checkpoint --op resume --scope-key "$key"`
+`members` 路径提交，并带 `--checkpoint-scope "$key"` 核对组别与版次。断档时用 `checkpoint --op resume --scope-key "$key"`
 读取最后核实锚点。续扫首屏必须与上一屏至少有一行身份和字段一致。
 
 每次滚动最多等 20 秒，导航或详情最多等 40 秒，自上一页成功保存起最多等 60 秒。

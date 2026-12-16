@@ -159,6 +159,7 @@ def _proxy_directory_row(directory):
 
 
 def _materialize(directory, report, selection, row, *, require_strength=True):
+    from .collection_recovery import retained_subpool_anchor
     from .paper_evidence import (
         bridge_projection,
         day,
@@ -277,8 +278,12 @@ def _materialize(directory, report, selection, row, *, require_strength=True):
         or any(manifest.get(key) != coverage.get(key) for key in scope_fields)
     ):
         raise ValueError("unverified inverse proxy directory manifest")
-    anchored_at = manifest.get("manifest_observed_at", manifest["observed_at"])
-    anchored_page = manifest.get("manifest_page_timestamp", manifest["page_timestamp"])
+    binding = retained_subpool_anchor(
+        manifest, visual.get("member_observations", ()), SUBPOOL, "short", since=epoch,
+    )
+    if binding is None:
+        raise ValueError("unverified inverse proxy manifest anchor")
+    anchored_at, anchored_page = binding
     anchor_time = _clock(anchored_at, epoch, class_at)
     manifest_page = instant(anchored_page)
     leaf_page = instant(scan["page_timestamp"])

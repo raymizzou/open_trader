@@ -2201,6 +2201,46 @@ def test_daemon_rechecks_wave_before_dispatching_approved_opening(
     assert [order["code"] for order in case.sdk.writes] == ["US.ABC"]
 
 
+@pytest.mark.parametrize("invalid", ["file", "dangling", "unreadable", "corrupt"])
+def test_invalid_daily_pool_refuses_inspection_and_execution(
+    tmp_path, monkeypatch, capsys, invalid,
+):
+    from trend_v3 import paper_approval
+
+    readiness = paper_approval.wave_readiness
+    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    initial = case.service.inspect_report(DAY)
+    [stock] = [item for item in initial["items"] if item["code"] == "US.ABC"]
+    assert case.service.decide(**request_for(stock, initial))["item"]["state"] == (
+        "queued_preopen"
+    )
+    monkeypatch.setattr(paper_approval, "wave_readiness", readiness)
+    directory = case.service.evidence / DAY
+    for legacy in directory.glob("visual-evidence-pool-*.json"):
+        legacy.unlink()
+    pool = directory / "pool"
+    if invalid == "file":
+        test_paper_entry.private_input(directory, "pool", {})
+    elif invalid == "dangling":
+        pool.symlink_to(directory / "missing")
+    else:
+        pool.mkdir(mode=0o700)
+        if invalid == "unreadable":
+            pool.chmod(0o300)
+        else:
+            test_paper_entry.private_input(pool, "corrupt.json", {})
+    try:
+        with pytest.raises(ValueError, match="pool"):
+            case.service.inspect_report(DAY)
+        case.clock.now = test_paper_entry.OPEN
+        [outcome] = case.service.dispatch_due_openings(DAY)
+        assert outcome["reason"] == "wave_not_ready"
+        assert not case.sdk.writes
+    finally:
+        if invalid == "unreadable":
+            pool.chmod(0o700)
+
+
 @pytest.mark.parametrize("command", ["cycle", "submit"])
 def test_cli_rejects_unrelated_waiting_reply_without_skipping_approved_opening(
     tmp_path, monkeypatch, capsys, command,

@@ -1837,11 +1837,26 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
     ):
         return {"status": "workflow_failed", "reason": "proof_identity_mismatch"}
     observed_at = confirmation_time(proof.get("observed_at"))
-    if not observed_by(launched_at, observed_at) or (
-        cutoff is not None and not observed_by(observed_at, cutoff)
-    ) or (
-        datetime.fromisoformat(observed_at).astimezone(TAIPEI)
-        >= datetime.fromisoformat(day + "T16:00:00").replace(tzinfo=TAIPEI)
+    end = datetime.fromisoformat(day + "T16:00:00").replace(tzinfo=TAIPEI)
+    start = end - timedelta(days=1)
+    shared = proof.get("shared_day_pool") is True
+    source_launch = proof.get("observed_launch")
+    in_launch = observed_by(launched_at, observed_at)
+    shared_scope = (
+        shared and confirmation_time(cutoff) is not None
+        and datetime.fromisoformat(cutoff) < end
+    )
+    if (
+        not observed_at
+        or not start <= datetime.fromisoformat(observed_at) < end
+        or not (in_launch or shared_scope)
+        or (cutoff is not None and not observed_by(observed_at, cutoff))
+        or (
+            "observed_launch" in proof and not (
+                shared and isinstance(source_launch, str)
+                and re.fullmatch(r"[a-f0-9]{32}", source_launch)
+            )
+        )
     ):
         return {"status": "workflow_failed", "reason": "observation_outside_launch"}
     if proof.get("attempted") is not True:
