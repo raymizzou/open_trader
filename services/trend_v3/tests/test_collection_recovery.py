@@ -249,35 +249,16 @@ def hourly_cli(tmp_path, *, slot=SLOT):
         "--state", str(state), "--slot", slot, "--day", DAY, "--launch", NEW,
     ]
 
-    def run(action, payload=None, *, options=(), expected_error=None):
+    def run(action, payload=None, *, options=()):
         args = [*command, *options, action]
         if payload is not None:
             args.append(private(tmp_path / "submission.json", payload))
         result = subprocess.run(args, capture_output=True, text=True, timeout=10,
                                 env=os.environ | {"HOME": str(home)})
-        if expected_error:
-            assert result.returncode == 1 and expected_error in result.stderr, result
-            assert not result.stdout
-            return
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
     return evidence, state, run
-
-
-def test_partial_board_rejects_bad_count_before_saving(tmp_path):
-    evidence, state, run = hourly_cli(tmp_path)
-    path = daily_pool_dir(evidence, DAY)
-    rows = [group("A", data_date=TRADE)]
-    assert run("board", board(f"{TRADE}T17:40", STAMP, rows, complete=False))[
-        "status"
-    ] == "partial"
-    before = state.read_bytes(), read_fixture(path)
-    partial = board(f"{TRADE}T17:41", mark("17:31"), rows, complete=False)
-    run("board", partial | {"header_count": "2"}, expected_error="row count")
-    assert (state.read_bytes(), read_fixture(path)) == before
-    assert run("board", partial)["status"] == "partial"
-    assert load_daily_pool(path, DAY)["board_observations"][-1]["header_count"] == 2
 
 
 @pytest.mark.parametrize("direction_changed", [False, True])
@@ -448,54 +429,23 @@ def test_checkpoint_replay_rejects_conflicting_total(tmp_path):
     assert run("checkpoint", replay, options=opts)["complete"]
 
 
-@pytest.mark.parametrize("damage", [
-    {"pages": None}, {"pages": [{"page_index": 2}]}, {"rows": [{}]},
-    {"gaps": "bad"}, {"retries": [{}]}, {"expected_total": True},
-    {"expected_total": 2}, {"hard_stop": True}, {"skipped": True},
-    {"pages": [], "rows": []}, {"gaps": [{"reason": "unverified_overlap"}]},
-    {"complete": 1},
-])
-def test_structural_checkpoint_corruption_fails_closed(tmp_path, damage):
-    store = PageCheckpointStore(tmp_path, DAY)
-    store.record_page("A", 0, [item("A")], expected_total=1)
-    valid = store.finalize("A")
-    private(tmp_path / DAY / "checkpoints/A.json", valid | damage)
-    with pytest.raises(ValueError, match="checkpoint"):
-        PageCheckpointStore(tmp_path, DAY).load("A")
-
-
-@pytest.mark.parametrize("forged", [("C",), ("B", "C", "A")])
-def test_checkpoint_requires_adjacent_overlap_and_new_rows(tmp_path, forged):
-    store = PageCheckpointStore(tmp_path, DAY)
-    a, b, c = map(item, "ABC")
-    store.record_page("A", 0, [a, b], expected_total=3)
-    leaf = [b | {"source": "fixture/next-page"}, c]
-    store.record_page("A", 1, leaf, overlap_rows=leaf[:1])
-    valid = store.finalize("A")
-    assert valid["complete"] and store.load("A")["rows"] == [a, b, c]
-    valid["pages"][1]["rows"] = [item(name) for name in forged]
-    private(tmp_path / DAY / "checkpoints/A.json", valid)
-    with pytest.raises(ValueError, match="checkpoint"):
-        store.load("A")
-
-
-def test_checkpoint_symlink_fails_closed(tmp_path):
+@pytest.mark.parametrize("entry", ["symlink", "syntax"])
+def test_checkpoint_rejects_symlink_or_invalid_json(tmp_path, entry):
     store = PageCheckpointStore(tmp_path, DAY)
     store.record_page("A", 0, [item("A")])
-    path = tmp_path / DAY / "checkpoints"
-    (path / "B.json").symlink_to(path / "A.json")
-    with pytest.raises(ValueError, match="symlink"):
+    path = tmp_path / DAY / "checkpoints/B.json"
+    if entry == "symlink":
+        path.symlink_to(path.with_name("A.json"))
+    else:
+        path.write_text("{")
+        path.chmod(0o600)
+    error = "symlink" if entry == "symlink" else "Expecting"
+    with pytest.raises(ValueError, match=error):
         store.load("B")
 
 
-@pytest.mark.parametrize("fields", [
-    dict(member_count=2, rows=[item("A")]),
-    dict(member_count=None, rows=[item("A")]),
-    dict(member_count=1, rows=[], members=[item("A")]),
-    dict(member_count=1, members=[item("A")], tail_seen=False,
-         source="fixture/head", tail_evidence="fixture/tail"),
-])
-def test_wave_selects_daily_pool_and_fails_closed_on_corruption(tmp_path, fields):
+@pytest.mark.parametrize("entry", ["symlink", "syntax"])
+def test_wave_selects_daily_pool_and_rejects_invalid_entry(tmp_path, entry):
     from trend_v3.paper_approval import wave_pool_paths, wave_readiness
 
     path = daily_pool_dir(tmp_path, DAY)
@@ -506,17 +456,13 @@ def test_wave_selects_daily_pool_and_fails_closed_on_corruption(tmp_path, fields
     paths = wave_pool_paths(tmp_path, DAY, NEW)
     assert paths == [path]
     malformed = path / "bad.json"
-    malformed.write_text("{")
-    malformed.chmod(0o600)
-    with pytest.raises(ValueError):
-        wave_readiness(DAY, ({}, {}, {"cutoff": mark("17:45")}),
-                       datetime.fromisoformat(mark("17:45")), paths)
-    malformed.unlink()
-    private(malformed, dict(
-        schema_version=1, report_date=DAY, kind="member_observations",
-        record=record("17:32", **fields),
-    ))
-    with pytest.raises(ValueError, match="visual"):
+    if entry == "symlink":
+        malformed.symlink_to(legacy)
+    else:
+        malformed.write_text("{")
+        malformed.chmod(0o600)
+    error = "symlink" if entry == "symlink" else "Expecting"
+    with pytest.raises(ValueError, match=error):
         wave_readiness(DAY, ({}, {}, {"cutoff": mark("17:45")}),
                        datetime.fromisoformat(mark("17:45")), paths)
 

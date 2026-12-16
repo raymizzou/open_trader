@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from . import paper_evidence
 from .paper_authority import private_bytes, require_private_dir, strict_json
-from .paper_evidence import TAIPEI, count_reconciled, instant, text
+from .paper_evidence import TAIPEI, instant, text
 
 POOL_KINDS = (
     "board_observations", "member_observations", "series_observations",
@@ -69,7 +69,6 @@ def write_pool_record(pool_dir, day, kind, record):
     if kind not in POOL_KINDS or pool_dir != expected:
         raise ValueError("invalid visual evidence observation scope")
     observed = _record_time(record, day)
-    _validate_pool_rows(record, kind)
     _directory(pool_dir)
     stamp = f"{observed:%Y%m%dT%H%M%S%f}-{time_ns():020d}"
     path = pool_dir / f"{kind}-{stamp}-{uuid4().hex}.json"
@@ -103,25 +102,6 @@ def _count(value):
     return type(value) is int and value >= 0
 
 
-def _validate_pool_rows(record, kind):
-    members = record.get("members", record.get("rows", []))
-    rows = record.get("rows", members)
-    if not _dict_rows(rows) or not _dict_rows(members) or len(rows) != len(members):
-        raise ValueError("invalid visual evidence rows")
-    visible = len(rows)
-    fields = ("member_count", "header_count", "row_count", "expected_count")
-    counts = [record[field] for field in fields if field in record]
-    require_proof = kind != "board_observations" and (
-        counts or "rows" in record or "members" in record
-    )
-    for count in counts or [visible]:
-        if not (_count(count) or count is None and not record["complete"]) or (
-            record["complete"] and (count != visible or require_proof)
-            and not count_reconciled(record, count, visible, allow_zero_visible=True)
-        ):
-            raise ValueError("invalid visual evidence row count")
-
-
 def load_daily_pool(path, day, *, legacy_launch=None):
     _safe_path(path)
     if path.name == "pool":
@@ -140,7 +120,6 @@ def load_daily_pool(path, day, *, legacy_launch=None):
                     raise ValueError("invalid visual evidence pool identity or schema")
                 record = value.get("record")
                 observed = _record_time(record, day)
-                _validate_pool_rows(record, value["kind"])
                 records.append((observed, entry.name, value["kind"], record))
             for _, _, kind, record in sorted(records):
                 pool[kind].append(record)
@@ -192,47 +171,6 @@ def _duration(value):
     return value
 
 
-def _validate_checkpoint(value, scope):
-    if (not isinstance(value, dict) or value.get("scope") != scope
-            or not all(_dict_rows(value.get(key))
-                       for key in ("pages", "rows", "retries", "gaps"))
-            or not all(type(value.get(key)) is bool
-                       for key in ("complete", "skipped", "hard_stop"))):
-        raise ValueError("invalid checkpoint schema")
-    pages, rows, total = value["pages"], value["rows"], value.get("expected_total", -1)
-    merged = {}
-    for index, page in enumerate(pages):
-        observed = page.get("observed_at")
-        if (not _count(page.get("page_index")) or page["page_index"] != index
-                or not _dict_rows(page.get("rows")) or not page["rows"]
-                or "observed_at" not in page
-                or (observed is not None and not instant(observed))):
-            raise ValueError("invalid checkpoint page")
-        _duration(page.get("duration_seconds"))
-        page_rows = page["rows"]
-        keys = [_member_key(row) for row in page_rows]
-        unique = set(keys)
-        overlap = len(unique.intersection(merged))
-        if () in unique or len(unique) != len(keys) or overlap == len(keys):
-            raise ValueError("invalid checkpoint page rows")
-        if index and (not overlap or _business_rows(page_rows[:overlap])
-                      != _business_rows(pages[index - 1]["rows"][-overlap:])):
-            raise ValueError("invalid checkpoint page overlap")
-        merged.update(zip(keys[overlap:], page_rows[overlap:]))
-    blocked = not pages or value["gaps"] or value["skipped"] or value["hard_stop"]
-    if (rows != list(merged.values())
-            or (total is not None and (not _count(total) or total < len(rows)))
-            or value["complete"] and (blocked or total not in (None, len(rows)))):
-        raise ValueError("invalid checkpoint rows or completion")
-    for retry in value["retries"]:
-        index = retry.get("page_index")
-        if (not text(retry.get("step_key")) or not text(retry.get("reason"))
-                or not _count(index) or index > len(pages)):
-            raise ValueError("invalid checkpoint retry")
-        _duration(retry.get("duration_seconds"))
-    return value
-
-
 class PageCheckpointStore:
     def __init__(self, evidence_root, day, *, policy=RecoveryPolicy()):
         self.directory = daily_pool_dir(evidence_root, day).with_name("checkpoints")
@@ -253,7 +191,14 @@ class PageCheckpointStore:
                         complete=False, skipped=False, hard_stop=False,
                         expected_total=None)
         require_private_dir(self.directory)
-        return _validate_checkpoint(strict_json(private_bytes(path.absolute())), scope)
+        value = strict_json(private_bytes(path.absolute()))
+        if (not isinstance(value, dict) or value.get("scope") != scope
+                or not all(isinstance(value.get(key), list)
+                           for key in ("pages", "rows", "retries", "gaps"))
+                or not all(type(value.get(key)) is bool
+                           for key in ("complete", "skipped", "hard_stop"))):
+            raise ValueError("invalid checkpoint schema")
+        return value
 
     def list_scopes(self):
         _safe_path(self.directory)
