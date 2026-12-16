@@ -510,21 +510,75 @@ def manifest_page_record(progress, market):
     return [progress["page_timestamp"], dates]
 
 
-def revalidate_pending_scan(
-    progress, name, market, report_day, observed, proofs, *, records_key,
+def pending_manifest_originals_available(
+    progress, name, report_day, originals, records_key,
 ):
+    if missing_frame_refs(originals, progress.get("directory_originals")):
+        return False
+    subpools = records_key == "subpool_records"
+    anchor_key = "reuse_bindings" if subpools else "retained_series_anchors"
+    observed_at = progress["observed_at"]
+    latest = instant(progress.get("latest_observed_at", observed_at))
+    bindings = [
+        [observed_at, progress["page_timestamp"]],
+        *(binding for child, binding in progress.get(anchor_key, {}).items()
+          if child in progress["completed"]),
+    ]
+    historical = set()
+    for binding in bindings:
+        if not isinstance(binding, list) or len(binding) != 2:
+            return False
+        at, page = map(instant, binding)
+        if at is None or page is None:
+            return False
+        if at != latest:
+            historical.add((at, page))
+    if not historical:
+        return True
+    pool = read_visual_pool(originals / "pool", report_day)
+    directory_scope = progress.get("directory_scope", {})
+    checked = set()
+    for record in pool["member_observations"]:
+        binding = (instant(record["observed_at"]), instant(record["page_timestamp"]))
+        if (
+            binding in historical and record.get("group") == name
+            and record.get("complete") is True
+            and bool(record.get("subpool_directory")) is subpools
+            and all(record.get(key) == progress.get(key)
+                    for key in ("version", "row_date", "member_targets"))
+            and normalized_directory_scope(record) == directory_scope
+        ):
+            if missing_frame_refs(originals, capture_original_refs(record)):
+                return False
+            checked.add(binding)
+    return checked == historical
+
+
+def revalidate_pending_scan(
+    progress, name, market, report_day, observed, proofs, *,
+    records_key, originals=None,
+):
+    if originals is not None and not pending_manifest_originals_available(
+        progress, name, report_day, originals, records_key,
+    ):
+        return False
     if not page_records_meet_close_floors(
         [manifest_page_record(progress, market)], name, report_day, observed, proofs,
     ):
         return False
     records = progress.setdefault(records_key, {})
+    child_originals = progress.get("originals", {})
     for child in list(progress["completed"]):
         record = records.get(child)
-        if record is None or not page_records_meet_close_floors(
+        missing_original = originals is not None and missing_frame_refs(
+            originals, child_originals.get(child),
+        )
+        if missing_original or record is None or not page_records_meet_close_floors(
             [record], name, report_day, observed, proofs,
         ):
             progress["completed"].remove(child)
             records.pop(child, None)
+            child_originals.pop(child, None)
     return True
 
 
@@ -2086,7 +2140,9 @@ def unfinished_drilldowns(progress):
     return [name for name in required if name not in completed]
 
 
-def retain_repaired_series(args, candidate, prior, progress, members, observed):
+def retain_repaired_series(
+    args, candidate, prior, progress, members, observed, calendars,
+):
     repair = candidate.get("detail_reuse", {}).get("")
     if not repair or any(prior.get(field) != progress.get(field) for field in (
         "version", "row_date", "member_targets", "directory_scope",
@@ -2109,8 +2165,8 @@ def retain_repaired_series(args, candidate, prior, progress, members, observed):
         if series_leaf_scope_matches(entry, proof)
         and instant(entry["observed_at"]) < observed
     ])
-    calendar_proofs = candidate.get("target_evidence", {})
-    if targets := proof.get("effective_member_targets"):
+    targets, calendar_proofs = calendars
+    if targets and targets != proof.get("member_targets"):
         history = [
             project_archived_series_calendars(
                 entry, args.day, (targets, calendar_proofs),
@@ -2137,6 +2193,8 @@ def retain_repaired_series(args, candidate, prior, progress, members, observed):
             "members": [dict(zip(IDENTITY, identity, strict=True)) | members[identity]],
             "retained_series_anchors": {child: binding},
         }
+        if targets is not None:
+            manifest["effective_member_targets"] = targets
         confirmed = confirmed_children(
             manifest, candidate["direction"], leaves, prior_manifests=history,
         )
@@ -2545,7 +2603,9 @@ def retained_subpools(progress, specs, candidate, args, observed, payload):
     ]
 
 
-def subpool_observation(state, scope, args, payload, candidate, page_stamp, observed):
+def subpool_observation(
+    state, scope, args, payload, candidate, page_stamp, observed, *, originals=None,
+):
     if candidate.get("parent_temperature_verified") is not True:
         return {"status": "unverified", "complete": False}
     direction_since = instant(candidate.get("direction_since"))
@@ -2580,7 +2640,7 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         return {"status": "unverified", "complete": False}
     if progress and not revalidate_pending_scan(
         progress, name, None, args.day, observed, candidate.get("target_evidence"),
-        records_key="subpool_records",
+        records_key="subpool_records", originals=originals,
     ):
         tracker.pop(name, None)
         candidate.pop("subpools", None)
@@ -2730,6 +2790,26 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
     return result
 
 
+def detail_repair_calendars(args, candidate, observed):
+    proof = candidate["detail_reuse"][""]["proof"]
+    targets = proof.get("reuse_member_targets", candidate.get("member_targets"))
+    proofs = proof.get("target_evidence")
+    path = daily_pool_dir(args.state.parent, args.day)
+    pool = read_visual_pool(path, args.day)
+    end = report_window_end(args.day)
+    boards = eligible_observations(
+        pool["board_observations"], end - timedelta(days=1), end, observed,
+    )
+    updates = reuse_calendar_updates(pool, observed)
+    board, _ = project_visual_board(
+        boards, args.day, calendar_updates=updates, originals=path.parent,
+    )
+    return projected_member_calendars(
+        candidate.get("market"), targets, proofs,
+        member_calendar_update(board, updates),
+    ) or (targets, candidate.get("target_evidence", proofs))
+
+
 def members_observation(state, args, payload, observed, *, require_originals=False):
     active = state.get("active", {})
     name = payload.get("group")
@@ -2755,10 +2835,13 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
         )
     ):
         return {"status": "version_unverified", "complete": False}
-    if require_originals:
-        day_dir = daily_pool_dir(args.state.parent, args.day).parent
+    originals = (
+        daily_pool_dir(args.state.parent, args.day).parent
+        if require_originals else None
+    )
+    if originals is not None:
         refs = capture_original_refs(payload)
-        if missing_frame_refs(day_dir, refs):
+        if missing_frame_refs(originals, refs):
             candidate["pending_originals"] = refs
             return {"status": "originals_missing", "complete": False}
         candidate.pop("pending_originals", None)
@@ -2768,6 +2851,7 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
     if page == SUBPOOL_COMPONENTS or is_subpool_directory(payload):
         return subpool_observation(
             state, scope, args, payload, candidate, page_stamp, observed,
+            originals=originals,
         )
     if page in (CLASS_COMPONENTS, SERIES_COMPONENTS) and not (
         valid_subpool_directory_fields(payload)
@@ -2793,9 +2877,15 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
     series_progress = scope.setdefault("pending_series", {})
     parent_scan = candidate.get("series") or {}
     market = candidate["market"]
+    member_targets = candidate.get("member_targets")
+    calendars = (member_targets, candidate.get("target_evidence"))
+    detail_repair = page == CLASS_COMPONENTS and payload.get("details_only") is True
+    if detail_repair:
+        calendars = detail_repair_calendars(args, candidate, observed)
+    effective_targets, calendar_proofs = calendars
     if parent_scan and not revalidate_pending_scan(
-        parent_scan, name, market, args.day, observed, candidate.get("target_evidence"),
-        records_key="series_records",
+        parent_scan, name, market, args.day, observed, calendar_proofs,
+        records_key="series_records", originals=originals,
     ):
         series_progress.pop(name, None)
         candidate.pop("series", None)
@@ -2817,7 +2907,6 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
             return {"status": "unverified", "complete": False}
     elif latest_manifest_read is not None and observed < latest_manifest_read:
         return {"status": "unverified", "complete": False}
-    member_targets = candidate.get("member_targets")
     class_direction = None
     if (
         page == CLASS_COMPONENTS and class_page_requires_member_detail(payload)
@@ -2832,16 +2921,16 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
     buckets, scan_complete = verified_members(
         payload, candidate["row_date"], observed.date().isoformat(),
         page=SERIES_COMPONENTS if page == SERIES_COMPONENTS else CLASS_COMPONENTS,
-        member_targets=member_targets,
+        member_targets=effective_targets,
         allow_unmapped_parent_match=candidate.get("lagging_composite") is not True,
         page_stamp=page_stamp,
-        calendar_proofs=candidate.get("target_evidence"), report_day=args.day,
+        calendar_proofs=calendar_proofs, report_day=args.day,
         class_direction=class_direction,
     )
     facts = buckets["members"]
     member_dates = {
         (market, fact.get("data_date") or member_target_for_market(
-            member_targets or {}, market, candidate["row_date"],
+            effective_targets or {}, market, candidate["row_date"],
         ))
         for (market, _, _), fact in facts.items()
     }
@@ -2903,9 +2992,10 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
                         "manifest_member_dates": page_record[1],
                         "series_records": {},
                     }
-                    if payload.get("details_only") is True:
+                    if detail_repair:
                         retain_repaired_series(
                             args, candidate, prior, parent_scan, facts, observed,
+                            calendars,
                         )
                 parent_scan["latest_observed_at"] = observed.isoformat()
                 parent_scan["directory_originals"] = capture_original_refs(
@@ -2918,6 +3008,8 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
                 candidate.pop("series", None)
                 parent_scan = {}
             candidate.get("detail_reuse", {}).pop("", None)
+            if detail_repair:
+                candidate["target_evidence"] = calendar_proofs or {}
         elif page == CLASS_COMPONENTS and parent_scan:
             withdraw_series_from_partial_manifest(
                 parent_scan, buckets, candidate["direction"],
@@ -5489,18 +5581,18 @@ def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leave
             child: leaf for child, leaf in leaves.items()
             if child not in details_by_leaf
         }
+        anchor_keys = ("manifest_observed_at", "manifest_page_timestamp")
+        manifest_anchor = [
+            manifest.get(anchor_keys[0], manifest["observed_at"]),
+            manifest.get(anchor_keys[1], manifest["page_timestamp"]),
+        ]
         progress = {
             "version": manifest["version"], "row_date": manifest["row_date"],
             "member_targets": manifest.get("member_targets"), "specs": specs,
             "required": list(specs), "direction": direction,
             "directory_scope": normalized_directory_scope(manifest),
             "completed": list(completed),
-            "observed_at": manifest.get(
-                "manifest_observed_at", manifest["observed_at"],
-            ),
-            "page_timestamp": manifest.get(
-                "manifest_page_timestamp", manifest["page_timestamp"],
-            ),
+            "observed_at": manifest_anchor[0], "page_timestamp": manifest_anchor[1],
             "latest_observed_at": manifest["observed_at"],
             "manifest_member_dates": subpool_close_pairs(candidate, {
                 identity: row for row in manifest["members"]
@@ -5512,7 +5604,10 @@ def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leave
                     for item in leaf["members"]
                 })] for child, leaf in completed.items()
             },
-            "reuse_bindings": manifest.get("retained_manifest_anchors", {}),
+            "reuse_bindings": {
+                child: anchor for child, leaf in completed.items()
+                if (anchor := [leaf[key] for key in anchor_keys]) != manifest_anchor
+            },
             "originals": {
                 child: capture_original_refs(leaf) for child, leaf in completed.items()
             },
@@ -5532,6 +5627,8 @@ def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leave
         ]
         if identities:
             candidate["detail_reuse"] = {"": {"proof": manifest, "members": identities}}
+    for entry in candidate.get("detail_reuse", {}).values():
+        entry["pending_detail_observed_at"] = at.isoformat()
     recomputed = result["recomputed_result"] or {}
     source_only_keys = set(recomputed.get("pending_source_only_keys", ()))
     for proposed in recomputed.get("pending_detail_rows", ()):
@@ -5621,6 +5718,12 @@ def merge_reused_details(args, payload, candidate):
     retained = candidate.get("detail_reuse", {}).get(child)
     if not retained or not isinstance(payload.get("members"), list):
         raise ValueError("member detail reuse has no pending proof")
+    correction_at = instant(retained.get("pending_detail_observed_at"))
+    observed_at = instant(payload.get("observed_at"))
+    if not (correction_at and observed_at and observed_at > correction_at):
+        raise ValueError(
+            "member detail repair must be later than the pending correction",
+        )
     expected = {tuple(identity) for identity in retained["members"]}
     proof = retained["proof"]
     if (

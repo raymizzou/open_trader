@@ -488,14 +488,14 @@ def test_reuse_requires_complete_anchored_option_series_with_originals(
 def option_reuse_case(
     visual_mod, tmp_path, strengths, *,
     dates=None, wrapper_details=True, unmapped=False, ordinary_hit=False, market="CN",
-    sibling_hit=False,
+    sibling_hit=False, launch="a" * 32,
 ):
     from test_daily_tab_schedule import hk_correction_calendar, membership
     from test_t1_class_drilldown_gate import open_visual_class
 
     from trend_v3.market_calendars import builtin_applicability
 
-    cli = offline_hourly_cli(tmp_path)
+    cli = offline_hourly_cli(tmp_path, launch=launch)
     original, _ = hk_frames(cli.evidence)
     parent = group(
         "股指期权", market=None if unmapped else market, version="v2",
@@ -531,7 +531,10 @@ def option_reuse_case(
     ordinary = member(
         "ordinary", market="HK" if unmapped else market, data_date=TRADE_DAY,
         source=frame, **(
-            {"strength": 83, "signals": ["温转热"], "detail_source": frame}
+            {
+                "strength": 83, "signals": ["温转热"],
+                "detail_source": original("ordinary-initial-detail"),
+            }
             if ordinary_hit else {}
         ),
     )
@@ -843,9 +846,12 @@ def test_reuse_checks_supplied_wrapper_originals(visual_mod, tmp_path, field, mo
         assert restored.get("detail_source") is None
 
 
-@pytest.mark.parametrize("sibling_available", [True, False])
+@pytest.mark.parametrize(("sibling_available", "lost_before_final", "lost_anchor"), [
+    (True, False, False), (False, False, False), (True, True, False),
+    (True, False, True),
+])
 def test_series_promotion_after_detail_repair_keeps_verified_sibling(
-    visual_mod, tmp_path, sibling_available,
+    visual_mod, tmp_path, sibling_available, lost_before_final, lost_anchor,
 ):
     from test_t1_class_drilldown_gate import export_at
 
@@ -887,20 +893,56 @@ def test_series_promotion_after_detail_repair_keeps_verified_sibling(
         stored = pending["member_observations"][-1]["retained_series_anchors"]
         assert stored["B"] == anchor
 
+    if lost_before_final:
+        (case.cli.day_dir / sibling["source"]).unlink()
+    if lost_anchor:
+        (case.cli.day_dir / "frames/ordinary-initial-detail.png").unlink()
     proof = case.series_proof(
         "ordinary", 43, case.original("ordinary-leaf"), instrument_type="ETF",
     )
     result = case.cli.call("members", case.cli.write(tmp_path / "new-leaf", proof))
-    assert result["complete"] is sibling_available
+    if lost_anchor:
+        assert result == {"status": "unverified", "complete": False}
+        state = json.loads((case.cli.evidence / ".hourly-visual.json").read_bytes())
+        assert name in state["active"]["candidates"]
+        return
+    assert result["complete"] is (sibling_available and not lost_before_final)
     if not sibling_available:
         assert result["pending_series"] == ["B"]
         return
+    if lost_before_final:
+        assert result["pending_series"] == ["B"]
+        cutoff = f"{TRADE_DAY}T17:44+08:00"
+        at = visual_mod.instant(cutoff)
+        incomplete = export_at(visual_mod, case.args, cutoff)
+        active = incomplete["classes"][name]
+        assert active["pending_series"] == ["B"] and not active["complete"]
+        assert [row["instrument_id"] for row in active["drilldown_candidates"]] == [
+            "contract-ordinary",
+        ]
+        manifests = incomplete["member_observations"]
+        assert confirmed_children(
+            manifests[-1], "long", incomplete["series_observations"],
+            prior_manifests=manifests,
+        ) is None
+        projection = {
+            "board_version": cutoff,
+            "collection": {"parent_board": {"groups": [case.parent]}},
+        }
+        wave = wave_readiness(
+            DAY, (projection, {}, {"cutoff": cutoff}), at, [case.pool],
+        )
+        assert wave["pending_drill_classes"] == [name]
+        replacement = case.series_proof("B", 45, case.original("recollected-B"))
+        submitted = case.cli.write(tmp_path / "recollected-sibling", replacement)
+        assert case.cli.call("members", submitted)["complete"]
     archive = collection_recovery.load_daily_pool(case.pool, DAY)
     siblings = [
         leaf for leaf in archive["series_observations"] if leaf["series"] == "B"
     ]
-    assert siblings == [sibling]
-    cutoff = f"{TRADE_DAY}T17:44+08:00"
+    assert siblings[0] == sibling
+    assert len(siblings) == (2 if lost_before_final else 1)
+    cutoff = f"{TRADE_DAY}T17:{46 if lost_before_final else 44}+08:00"
     at = visual_mod.instant(cutoff)
     doc = export_at(visual_mod, case.args, cutoff)
     assert doc["classes"][name]["complete"]
@@ -930,8 +972,9 @@ def test_series_promotion_after_detail_repair_keeps_verified_sibling(
     )
     assert wave["ready_classes"] == [name]
     assert wave["pending_drill_classes"] == []
-    for child in ("B", "ordinary"):
-        check_option_series_strength(case, doc, child)
+    if not lost_before_final:
+        for child in ("B", "ordinary"):
+            check_option_series_strength(case, doc, child)
 
 
 def test_wrapper_original_repair_accepts_an_approved_date_change(visual_mod, tmp_path):
@@ -1034,6 +1077,39 @@ def test_calendar_only_reuse_opens_unmapped_series(visual_mod, tmp_path):
     assert [row["instrument_id"] for row
             in resolved["classes"][name]["drilldown_candidates"]] == ["contract-A"]
     evaluate(39, pending=False)
+    series_original = case.cli.day_dir / leaf["source"]
+    original_bytes = series_original.read_bytes()
+    decision = case.reuse("apply", 44, [{
+        "instrument_id": "ordinary", "source": "frames/missing-ordinary.png",
+    }])
+    assert decision["action"] == "partial_refetch"
+    assert decision["pending_details"] == ["ordinary"]
+    assert decision["reused_series"] == ["A"]
+    repair = case.cli.write(tmp_path / "ordinary-repair", {
+        "group": name, "page": "class_components", "class_version": "v2",
+        "observed_at": f"{TRADE_DAY}T17:45+08:00", "details_only": True,
+        "members": [{
+            "market": "HK", "instrument_type": "ETF", "instrument_id": "ordinary",
+            "source": case.original("replacement-ordinary"),
+        }],
+    })
+    repaired = case.cli.call("members", repair)
+    assert repaired["complete"]
+    assert repaired.get("pending_series", []) == []
+    assert {row["instrument_id"] for row in repaired["members"]} == {"A", "ordinary"}
+    assert repaired["missing_date_proof_members"] == []
+    final = evaluate(46, pending=False)
+    assert final["series_observations"] == [leaf]
+    assert series_original.read_bytes() == original_bytes
+    current = final["member_observations"][-1]
+    assert current["member_targets"] == manifest["member_targets"]
+    assert current["manifest_observed_at"] == manifest["observed_at"]
+    confirmed = confirmed_children(
+        current, "long", final["series_observations"],
+        prior_manifests=final["member_observations"],
+    )
+    assert confirmed == {"A": leaf}
+    check_option_series_strength(case, final, "A")
 
 
 @pytest.mark.parametrize(("promotion", "retain_sibling"), [
@@ -1123,9 +1199,11 @@ def test_reuse_resolves_series_after_correcting_directory_members(
         )
 
 
-@pytest.mark.parametrize("missing_leaf_at_apply", [True, False])
+@pytest.mark.parametrize(("missing_leaf_at_apply", "missing_before_repair"), [
+    (True, False), (False, False), (False, True),
+])
 def test_wrapper_source_repair_keeps_verified_series_progress(
-    visual_mod, tmp_path, missing_leaf_at_apply,
+    visual_mod, tmp_path, missing_leaf_at_apply, missing_before_repair,
 ):
     from test_t1_class_drilldown_gate import export_at
 
@@ -1147,6 +1225,8 @@ def test_wrapper_source_repair_keeps_verified_series_progress(
         premature = case.series_proof("A", 41, case.original("too-early"))
         submitted = case.cli.write(tmp_path / "leaf-before-repair", premature)
         assert case.cli.call("members", submitted)["status"] == "unverified"
+    if missing_before_repair:
+        original_a.unlink()
     repair = {
         "group": name, "page": "class_components", "class_version": "v2",
         "observed_at": f"{TRADE_DAY}T17:42+08:00", "details_only": True,
@@ -1156,14 +1236,15 @@ def test_wrapper_source_repair_keeps_verified_series_progress(
         }],
     }
     response = case.cli.call("members", case.cli.write(tmp_path / "repair", repair))
-    assert response["complete"] is not missing_leaf_at_apply
-    pending = ["A"] if missing_leaf_at_apply else []
+    missing = missing_leaf_at_apply or missing_before_repair
+    assert response["complete"] is not missing
+    pending = ["A"] if missing else []
     assert response.get("pending_series", []) == pending
     state_path = case.cli.evidence / ".hourly-visual.json"
     state = json.loads(state_path.read_bytes())
     cli = case.cli
     cutoff = f"{TRADE_DAY}T17:46+08:00"
-    if not missing_leaf_at_apply:
+    if not missing:
         original = state["probe_scope"]["completed_originals"][name]
         assert original["kind"] == "series"
         assert set(original["children"]) == {"A", "B"}
@@ -1193,7 +1274,7 @@ def test_wrapper_source_repair_keeps_verified_series_progress(
         assert later["pending_series"] == ["A"] and later["reused_series"] == ["B"]
         cutoff = f"{TRADE_DAY}T18:06+08:00"
     leaf = case.series_proof("A", 45, case.original("replacement-leaf-a"))
-    if not missing_leaf_at_apply:
+    if not missing:
         leaf["observed_at"] = f"{TRADE_DAY}T18:05+08:00"
     assert cli.call("members", cli.write(tmp_path / "only-leaf-a", leaf))["complete"]
     document = export_at(visual_mod, case.args, cutoff)
@@ -2322,15 +2403,17 @@ def test_checkpoint_child_identity_and_manifest_anchor_bind_pages_and_submission
     identity_key = f"{kind}_identity"
     identity = ["HK", product, "A"]
     directory_scope = {"directory_group": "B", "breadcrumb": "家族 > B"}
+    directory_frame = original("directory")
     first = member_read(
         visual_mod, state, args, parent["name"], [
             member(
                 "A", name="同名", market="HK", instrument_type=product,
                 data_date=TRADE_DAY, temperature="热", signals=["温转热"],
-                detail_source=original("wrapper-detail"),
+                source=directory_frame, detail_source=original("wrapper-detail"),
             ),
         ],
-        class_version="v2", **directory_scope,
+        class_version="v2", source=directory_frame, tail_evidence=directory_frame,
+        **directory_scope,
         **({"subpool_directory": True} if kind == "subpool" else {}),
     )
     pending = "pending_subpools" if kind == "subpool" else "pending_series"
@@ -2621,10 +2704,13 @@ def test_concurrent_hourly_cli_preserves_private_checkpoint_and_pool_records(tmp
     assert not list(cli.day_dir.rglob("*.lock"))
 
 
-@pytest.mark.parametrize("inverse", [False, True])
+@pytest.mark.parametrize(("inverse", "sibling_loss"), [
+    (False, False), (True, False), (False, True),
+])
 def test_pending_original_blocks_subpool_zero_hit_completion(
-    visual_mod, tmp_path, inverse,
+    visual_mod, tmp_path, inverse, sibling_loss,
 ):
+    from test_daily_tab_schedule import membership
     from test_t1_class_drilldown_gate import export_at
 
     from trend_v3.paper_approval import wave_readiness
@@ -2641,14 +2727,16 @@ def test_pending_original_blocks_subpool_zero_hit_completion(
     code = "7376.HK" if inverse else "2001.HK"
     hit_bucket = "inverse_proxy_hits" if inverse else "direct_hits"
 
-    def verify(minute, *, pending, hit):
+    def verify(minute, *, pending, hit, pending_child=None):
         cutoff = f"{TRADE_DAY}T17:{minute}+08:00"
         at = visual_mod.instant(cutoff)
         document = export_at(visual_mod, args, cutoff)
         active = document["classes"][name]
         coverage = active["subpool_coverage"]
         assert active["complete"] is not pending
-        assert active["pending_subpools"] == ([child] if pending else [])
+        assert active["pending_subpools"] == (
+            [pending_child or child] if pending else []
+        )
         assert coverage["zero_hit_complete"] is (not pending and not hit)
         assert [row["instrument_id"] for row in coverage[hit_bucket]] == (
             [code] if hit else []
@@ -2688,8 +2776,135 @@ def test_pending_original_blocks_subpool_zero_hit_completion(
             "data_date": TRADE_DAY, "detail_source": original("withdrawal-proof"),
         }],
     })
-    assert cli.call("members", repair)["complete"]
-    verify("44", pending=False, hit=False)
+    if sibling_loss:
+        (cli.day_dir / "frames/leaf-3.png").unlink()
+    response = cli.call("members", repair)
+    assert response["complete"] is not sibling_loss
+    if sibling_loss:
+        sibling = "香港杠杆做多ETF"
+        assert response["pending_subpools"] == [sibling]
+        verify("44", pending=True, hit=False, pending_child=sibling)
+        frame = original("replacement-sibling")
+        proof = membership(
+            name, f"{TRADE_DAY}T17:45:00", [
+                member(
+                    f"3{index:03}.HK", market="HK", data_date=None, strength=50,
+                    source=frame,
+                )
+                for index in range(1, HK_SUBPOOLS[sibling] + 1)
+            ],
+            class_version="hk-v2", page="subpool_components", subpool=sibling,
+            subpool_identity=["HK", "etf_group", sibling],
+            page_timestamp=f"{TRADE_DAY}T17:30+08:00", source=frame,
+            tail_evidence=frame,
+        )
+        submitted = cli.write(tmp_path / "recollect-sibling", proof)
+        assert cli.call("members", submitted)["complete"]
+    verify("46" if sibling_loss else "44", pending=False, hit=False)
+
+
+@pytest.mark.parametrize("subpool", [False, True])
+@pytest.mark.parametrize("attempt", ["17:39", "17:40"])
+def test_details_only_must_follow_same_launch_correction(
+    visual_mod, tmp_path, subpool, attempt,
+):
+    from test_t1_class_drilldown_gate import export_at
+
+    from trend_v3.paper_approval import wave_readiness
+    from trend_v3.paper_facts import hourly_member_location, verify_hourly_member_scope
+
+    launch = "f" * 32
+    if subpool:
+        cli = offline_hourly_cli(tmp_path, launch=launch)
+        pool, args, state, parent, _, original = capture_hk(
+            visual_mod, cli.evidence, include_hit=True,
+        )
+        cli.write(cli.evidence / ".hourly-visual.json", state | {"slot": args.slot})
+        child = "香港港股宽基ETF"
+        market, code, version, direction = "HK", "2001.HK", "hk-v2", "short"
+        scope = {
+            "subpool": child, "page": "subpool_components",
+            "subpool_identity": ["HK", "etf_group", child],
+        }
+        bucket = "subpool_observations"
+    else:
+        case = option_reuse_case(
+            visual_mod, tmp_path, {}, ordinary_hit=True, launch=launch,
+        )
+        cli, pool, args, parent, original = (
+            case.cli, case.pool, case.args, case.parent, case.original,
+        )
+        market, code, version, direction = "CN", "ordinary", "v2", "long"
+        scope, bucket = {"page": "class_components"}, "member_observations"
+    name = parent["name"]
+    state_path = cli.evidence / ".hourly-visual.json"
+    assert json.loads(state_path.read_bytes())["active"]["launch"] == launch
+    identity = {"market": market, "instrument_type": "ETF", "instrument_id": code}
+    correction = identity | {"withdrawn": True, "detail_source": "frames/missing.png"}
+    if subpool:
+        correction["subpool"] = child
+    request = cli.write(tmp_path / "correction", {
+        "board_row": parent,
+        "observed_at": f"{TRADE_DAY}T17:40+08:00",
+        "page_timestamp": f"{TRADE_DAY}T17:30+08:00",
+        "manifest": {"member_changes": [correction]},
+    })
+    assert cli.call("reuse", "--op", "apply", request)["pending_details"] == [code]
+    original_state = state_path.read_bytes()
+    fact = {
+        "group": name, "direction": direction, "market": market,
+        "instrument_type": "ETF", "identity": code, "code": code,
+    }
+
+    def verify(clock, *, ready, hit):
+        cutoff = f"{TRADE_DAY}T{clock}+08:00"
+        at = visual_mod.instant(cutoff)
+        document = export_at(visual_mod, args, cutoff)
+        active = document["classes"][name]
+        assert active["complete"] is ready
+        assert [row["instrument_id"] for row in active["drilldown_candidates"]] == (
+            [code] if hit else []
+        )
+        index, row_index, record = next(
+            (index, index_row, row)
+            for index, scan in enumerate(document[bucket])
+            for index_row, row in enumerate(scan["members"])
+            if row["instrument_id"] == code
+        )
+        location = hourly_member_location(f"$.{bucket}[{index}].members[{row_index}]")
+        if hit:
+            verify_hourly_member_scope(document, location, fact, record, at)
+        else:
+            with pytest.raises(ValueError, match="inactive|resolved class|superseded"):
+                verify_hourly_member_scope(document, location, fact, record, at)
+        projection = {
+            "board_version": cutoff,
+            "collection": {"parent_board": {"groups": [parent]}},
+        }
+        wave = wave_readiness(DAY, (projection, {}, {"cutoff": cutoff}), at, [pool])
+        assert wave["ready_classes"] == ([name] if ready else [])
+        assert wave["pending_drill_classes"] == ([] if ready else [name])
+        return document
+
+    historical = verify("17:39:30", ready=True, hit=True)
+    repair = scope | {
+        "group": name, "class_version": version, "details_only": True,
+        "observed_at": f"{TRADE_DAY}T{attempt}+08:00",
+        "members": [identity | {
+            "data_date": TRADE_DAY, "detail_source": original("withdrawal-proof"),
+        }],
+    }
+    cli.call(
+        "members", cli.write(tmp_path / "repair", repair),
+        error="must be later than the pending correction",
+    )
+    assert state_path.read_bytes() == original_state
+    assert verify("17:39:30", ready=True, hit=True) == historical
+    verify("17:40:30", ready=False, hit=False)
+    repair["observed_at"] = f"{TRADE_DAY}T17:41+08:00"
+    assert cli.call("members", cli.write(tmp_path / "repair", repair))["complete"]
+    verify("17:41:30", ready=True, hit=False)
+    assert verify("17:39:30", ready=True, hit=True) == historical
 
 
 def test_reuse_apply_replays_withdrawal_then_accepts_only_pending_subpool(
