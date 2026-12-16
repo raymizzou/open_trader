@@ -1850,8 +1850,9 @@ def shared_board_observed(pool, day, launch, proof, observed_at, start, end):
         )
     except (OSError, ValueError, KeyError, StopIteration):
         return False
-    # Shared captures carry only the reconstructed visual acquisition proof.
-    return expected.get("shared_day_pool") is True and proof == expected
+    authority = {key: value for key, value in proof.items()
+                 if key != "hourly_comparison_members"}
+    return expected.get("shared_day_pool") is True and authority == expected
 
 
 def fresh_board(proof, day, launch, launched_at, cutoff, *, pool=None):

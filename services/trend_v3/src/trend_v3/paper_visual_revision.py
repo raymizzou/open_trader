@@ -336,8 +336,42 @@ def required_children(manifest, direction, kind):
     return required
 
 
+def _cross_pool_child(leaf, manifest, kind, identity, bindings):
+    """Resolve a foreign reading, or flag it when ownership remains ambiguous."""
+    claimed = leaf.get(f"{kind}_identity")
+    exact_identity = (
+        isinstance(claimed, list) and len(claimed) == len(identity)
+        and all(isinstance(value, str) and value for value in claimed)
+    )
+    if exact_identity and all(identity) and claimed != identity:
+        return None
+    scope = ("group", "version", "row_date", "directory_group", "breadcrumb")
+    if any(
+        leaf.get(key) is not None and leaf[key] != manifest.get(key) for key in scope
+    ):
+        return None
+    anchor_keys = ("manifest_observed_at", "manifest_page_timestamp")
+    actual = tuple(instant(leaf.get(key)) for key in anchor_keys)
+    binding = next((
+        pair for pair in bindings if pair is not None and all(
+            claimed is None or claimed == instant(expected)
+            for claimed, expected in zip(actual, pair, strict=True)
+        )
+    ), None)
+    if binding is None:
+        return None
+    if (
+        not exact_identity or claimed != identity or None in actual
+        or any(leaf.get(key) != manifest.get(key) for key in scope)
+        or any(manifest.get(key) is None for key in ("group", "version", "row_date"))
+    ):
+        return leaf | {"complete": False}
+    return leaf | dict(zip(anchor_keys, binding, strict=True))
+
+
+
 def confirmed_children(manifest, direction, leaves, *, later_manifests=(),
-                       prior_manifests=(), since=None):
+                       prior_manifests=(), since=None, other_leaves=()):
     """Return the latest unambiguous, complete reading of each required child."""
     kind = "subpool" if manifest.get("subpool_directory") else "series"
     required = required_children(manifest, direction, kind)
@@ -418,6 +452,20 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=(),
             and anchor is not None
             and stamp >= anchor
         ]
+        bindings = [binding]
+        if kind == "subpool" and name in manifest.get("retained_manifest_anchors", {}):
+            bindings.append((manifest_at, manifest_page))
+        for other in other_leaves:
+            stamp = instant(other.get("observed_at"))
+            if (
+                other.get(kind) == name and stamp is not None
+                and any(stamp >= at for candidate in bindings if candidate is not None
+                        if (at := instant(candidate[0])) is not None)
+                and (child := _cross_pool_child(
+                    other, manifest, kind, identity, bindings,
+                )) is not None
+            ):
+                readings.append((stamp, child))
         if not readings:
             return None
         latest = max(at for at, _ in readings)
@@ -430,7 +478,10 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=(),
             or leaf.get("withdrawn")
             or leaf.get("version") != manifest.get("version")
             or (
-                not direct and not leaf_matches_retained_anchor(leaf, manifest, binding)
+                not leaf_matches_retained_anchor(leaf, manifest, binding)
+                and not (kind == "subpool" and direct_subpool_binding(
+                    leaf, manifest, since,
+                ))
             )
             or leaf.get("member_targets") != manifest.get("member_targets")
             or (all(identity) and leaf.get(f"{kind}_identity") != identity)

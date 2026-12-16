@@ -3538,6 +3538,9 @@ def test_visual_pool_rejects_observations_outside_report_day_window(host, replac
     acquisition = exported["board_acquisition"]
     assert acquisition["launch"] == receipt["launch"]
     assert acquisition["observed_launch"] == replacement.launch["launch"]
+    acquisition |= {"hourly_comparison_members": [membership(
+        "A", "2026-12-01T16:02:00", [member("ETF")],
+    )]}
     host.closeout(
         replacement.day, acquisition, launched_at=replacement.at.isoformat(),
         completed_at="2026-12-01T16:30+08:00",

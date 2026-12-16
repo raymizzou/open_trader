@@ -1791,13 +1791,21 @@ def _cutoff_readings(records, parent, cutoff):
     )
 
 
-def _children_complete(pool, scan, parent, cutoff, direction, *, later_manifests=()):
+def _children_complete(pool, pools, scan, parent, cutoff, direction, *,
+                       later_manifests=()):
     kind = "subpool" if scan.get("subpool_directory") else "series"
     leaves = _cutoff_readings(pool.get(f"{kind}_observations", ()), parent, cutoff)
     return confirmed_children(
         scan, direction, leaves, later_manifests=later_manifests,
+        other_leaves=_cutoff_readings(
+            (leaf for source in pools if source is not pool
+             for leaf in source.get(f"{kind}_observations", ())),
+            parent, cutoff,
+        ),
         prior_manifests=_cutoff_readings(
-            pool.get("member_observations", ()), parent, cutoff,
+            (record for source in pools
+             for record in source.get("member_observations", ())),
+            parent, cutoff,
         ),
         since=parent.get("changed_at"),
     ) is not None
@@ -1921,7 +1929,8 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
                 for other, _ in scans
             )
             and _children_complete(
-                pool, scan, parent, cutoff, direction, later_manifests=later_manifests,
+                pool, pools, scan, parent, cutoff, direction,
+                later_manifests=later_manifests,
             )
         )
     if frozen_visual is not None:
@@ -2175,7 +2184,8 @@ def _retained_children_unchanged(proof, pools, cutoff):
         manifest, direction, original, prior_manifests=proof.manifests,
     )
     current = confirmed_children(
-        manifest, direction, [*original, *later], prior_manifests=proof.manifests,
+        manifest, direction, original, other_leaves=later,
+        prior_manifests=proof.manifests,
     )
     if current is None or initial is None:
         return False

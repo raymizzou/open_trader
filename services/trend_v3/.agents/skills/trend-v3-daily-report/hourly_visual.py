@@ -45,6 +45,7 @@ from trend_v3.collection_recovery import (  # noqa: E402
     load_daily_pool,
     market_calendar_target,
     pool_board_blocks,
+    preserve_unverified_market_targets,
     retained_subpool_anchor,
     verified_original_records,
     verify_original_files,
@@ -3976,12 +3977,16 @@ def project_visual_board(boards, report_day, *, calendar_updates=(), originals=N
             row["direction_since"] = since
     # Calendar proof follows observation order independently of the visual roster.
     calendar_boards = [
-        record for record in observed_boards
-        if "member_targets" in record and id(record) not in unavailable
+        record for record in observed_boards if "member_targets" in record
     ]
     calendar_context = {}
-    if calendar_boards:
-        latest_targets = calendar_boards[-1]["member_targets"]
+    latest_calendar = next(
+        (record for record in reversed(calendar_boards)
+         if id(record) not in unavailable),
+        None,
+    )
+    if latest_calendar is not None:
+        latest_targets = latest_calendar["member_targets"]
         for row in rows.values():
             if row.get("market") is None:
                 row["member_targets"] = latest_targets
@@ -4006,6 +4011,10 @@ def project_visual_board(boards, report_day, *, calendar_updates=(), originals=N
                 map(cash_calendar_market, record.get("withdrawn_markets", ()))
             )
             conflicting = set(record.get("conflicting_calendar_families", ()))
+            if id(record) in unavailable:
+                # An unreadable revision can invalidate a calendar, never prove one.
+                withdrawn.update(map(cash_calendar_market, record["member_targets"]))
+                updates = {}
             revoked = withdrawn | conflicting
             updated_families = set(map(cash_calendar_market, updates))
             withdrawn_families.difference_update(updated_families | revoked)
@@ -5317,13 +5326,34 @@ def require_complete_checkpoint(args, state, payload):
         ):
             raise ValueError("member version does not match finalized checkpoint scope")
         binding = payload | {"version": version, "row_date": candidate["row_date"]}
+        if payload.get("page") in (SUBPOOL_COMPONENTS, SERIES_COMPONENTS):
+            kind = "subpool" if payload["page"] == SUBPOOL_COMPONENTS else "series"
+            progress_key = "subpools" if kind == "subpool" else "series"
+            progress = candidate.get(progress_key) or {}
+            child = payload.get(kind)
+            identity = (
+                progress.get("specs", {}).get(child, {}).get("identity")
+                if kind == "subpool" else progress.get("identities", {}).get(child)
+            ) if isinstance(child, str) else None
+            anchor = store.manifest_anchor({"manifest_anchor": [
+                progress.get("observed_at"), progress.get("page_timestamp"),
+            ]})
+            submitted = store.manifest_anchor(payload)
+            if (
+                identity is None or payload.get(f"{kind}_identity") != identity
+                or not anchor or (submitted is not None and submitted != anchor)
+            ):
+                raise ValueError(
+                    "visual submission does not match finalized checkpoint scope",
+                )
+            binding["manifest_anchor"] = anchor
     actual = store.scope_binding(binding)
     if actual != saved["scope_binding"]:
         raise ValueError("visual submission does not match finalized checkpoint scope")
     row_field = "members" if args.action == "members" else "rows"
     stamp = page_time(payload)
     if stamp is None or not store.matches_submission(
-        saved, payload | {"page_timestamp": stamp.isoformat()}, row_field=row_field,
+        saved, binding | {"page_timestamp": stamp.isoformat()}, row_field=row_field,
     ):
         raise ValueError("visual submission does not match finalized checkpoint rows")
 
@@ -5384,7 +5414,12 @@ def prepare_local_recomputation(path, result, manifest, leaves, current, at, cal
         }
         record.update(
             members=rows, observed_at=at.isoformat(), originals_on_disk=True,
-            reuse_recomputed=True, reuse_member_targets=calendar.get("targets", {}),
+            reuse_recomputed=True,
+            reuse_member_targets=preserve_unverified_market_targets(
+                leaf, calendar.get("targets", {}),
+                calendar.get("withdrawn_markets", set())
+                | calendar.get("conflicting_calendar_families", set()),
+            ),
         )
         bucket = "subpool_observations" if name is not None else "member_observations"
         records.append((bucket, record))

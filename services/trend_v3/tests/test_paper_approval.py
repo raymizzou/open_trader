@@ -2245,11 +2245,17 @@ def test_daily_pool_metadata_preserves_legacy_flashing_opening_block(
     pool = legacy.parent / "pool"
     write_pool_record(pool, DAY, "collection_metrics", {"observed_at": updated})
     assert case.service.inspect_report(DAY)["openings_ready"] is False
+    future = f"{test_paper_entry.DATA_DAY}T17:05:00+08:00"
+    parent = group("A股", market="CN", strength=50, data_date=DAY)
+    proof = board(future[:19], future, [parent]) | {"complete": True}
+    record_fixture_originals(pool.parent, proof)
+    write_pool_record(pool, DAY, "board_observations", proof)
+    assert case.service.inspect_report(DAY)["openings_ready"] is False
     case.clock.now = test_paper_entry.OPEN
     [outcome] = case.service.dispatch_due_openings(DAY)
     assert outcome["reason"] == "wave_not_ready"
     assert not case.sdk.writes
-    green = f"{test_paper_entry.DATA_DAY}T17:05:00+08:00"
+    green = f"{test_paper_entry.DATA_DAY}T17:06:00+08:00"
     parent = group(
         "A股", market="CN", strength=50, data_date=test_paper_entry.DATA_DAY,
     )
@@ -2266,6 +2272,7 @@ def test_daily_pool_metadata_preserves_legacy_flashing_opening_block(
     ("flashing_yellow", "17:05", "empty", False),
     ("flashing_yellow", "17:05", "no-scope", False),
     ("flashing_yellow", "17:05", "missing-original", False),
+    ("flashing_yellow", "17:05", "future-row-date", False),
     ("flashing_yellow", "17:05", "valid", True),
 ])
 def test_wave_requires_newer_qualified_daily_board_to_supersede_legacy(
@@ -2295,6 +2302,8 @@ def test_wave_requires_newer_qualified_daily_board_to_supersede_legacy(
     proof = board(clock[:19], clock, [parent], indicator=indicator) | {
         "complete": daily_kind != "flashing",
     }
+    if daily_kind == "future-row-date":
+        proof["rows"] = [parent | {"row_date": DAY}]
     if daily_kind == "empty":
         proof["rows"] = []
     if daily_kind == "no-scope":

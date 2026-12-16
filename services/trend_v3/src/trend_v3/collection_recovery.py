@@ -22,6 +22,7 @@ from .market_calendars import (
 from .paper_authority import private_bytes, require_private_dir
 from .paper_evidence import (
     SIGNALS,
+    TEMPERATURES,
     count_reconciled,
     day,
     instant,
@@ -442,10 +443,40 @@ class PageCheckpointStore:
         return {"accepted": True}
 
     def scope_binding(self, page):
-        return {
+        binding = {
             "report_date": page.get("report_date", self.day_dir.name),
             **{key: page.get(key) for key in self.BINDING_FIELDS},
         }
+        for key in ("subpool_identity", "series_identity"):
+            if key in page:
+                binding[key] = page[key]
+        anchor = self.manifest_anchor(page)
+        if anchor is not None:
+            binding["manifest_anchor"] = anchor
+        return binding
+
+    @staticmethod
+    def manifest_anchor(page):
+        fields = (
+            ("manifest_observed_at", "directory_observed_at"),
+            ("manifest_page_timestamp", "directory_page_timestamp"),
+        )
+        aliases = [[page[key] for key in keys if key in page] for keys in fields]
+        if "manifest_anchor" in page:
+            anchor = page["manifest_anchor"]
+            if not isinstance(anchor, list) or len(anchor) != 2:
+                return False
+            for stamps, value in zip(aliases, anchor, strict=True):
+                stamps.append(value)
+        if not any(aliases):
+            return None
+        observed, updated = ({instant(value) for value in stamps} for stamps in aliases)
+        if len(observed) != 1 or len(updated) != 1 or None in observed | updated:
+            return False
+        observed_at, updated_at = next(iter(observed)), next(iter(updated))
+        if updated_at > observed_at:
+            return False
+        return [observed_at.isoformat(), updated_at.isoformat()]
 
     @staticmethod
     def _metadata(directory):
@@ -566,7 +597,8 @@ class PageCheckpointStore:
         pages = checkpoint["pages"]
         observed = instant(payload.get("observed_at"))
         return (
-            observed is not None
+            self.scope_binding(payload) == checkpoint["scope_binding"]
+            and observed is not None
             and observed >= max(instant(page["observed_at"]) for page in pages)
             and [_business_row(row) for row in rows]
             == [_business_row(row) for row in saved_rows]
@@ -598,8 +630,22 @@ class PageCheckpointStore:
         )
 
     def _page_problem(self, page, previous, merged):
-        if self.scope_binding(page)["report_date"] != self.day_dir.name:
+        binding = self.scope_binding(page)
+        if binding["report_date"] != self.day_dir.name:
             return {"reason": "scope_mismatch"}
+        anchor = binding.get("manifest_anchor")
+        if anchor is False:
+            return {"reason": "scope_mismatch"}
+        for kind in ("subpool", "series"):
+            if binding["page"] != f"{kind}_components":
+                continue
+            identity = binding.get(f"{kind}_identity")
+            if not (
+                binding[kind] and isinstance(identity, list) and len(identity) == 3
+                and all(isinstance(part, str) and part.strip() for part in identity)
+                and anchor is not None
+            ):
+                return {"reason": "scope_mismatch"}
         if page["page_index"] == 0 and page.get("head_seen") is not True:
             return {"reason": "missing_head"}
         try:
@@ -609,6 +655,8 @@ class PageCheckpointStore:
             return {"reason": "invalid_page_clock"}
         if updated.utcoffset() is None or updated > observed:
             return {"reason": "invalid_page_clock"}
+        if anchor and instant(anchor[0]) > observed:
+            return {"reason": "scope_mismatch"}
         fields = ["source"]
         if page.get("tail_seen") is True:
             fields.append("tail_evidence")
@@ -682,6 +730,9 @@ class PageCheckpointStore:
         _, recorded = _checkpoint_attempts(metadata)
         if recorded or "observed_at" in gap:
             gap = gap | {"retry_events_recorded": len(recorded)}
+        prior = metadata.get("gap")
+        if prior and prior != gap:
+            metadata["prior_gaps"] = [*metadata.get("prior_gaps", ()), prior]
         _atomic_json(path / "meta.json", metadata | {"status": status, "gap": gap})
         return self.load_checkpoint(scope_key)
 
@@ -817,7 +868,13 @@ def checkpoint_metrics(checkpoint):
     recovery_limits = {
         "session": policy.max_session_recoveries, "scroll": policy.max_scroll_retries,
     }
-    limits = [recovery_limits[family] for family in retries]
+    retry_counts_by_kind = {
+        family: {"used": retries[family], "limit": limit}
+        for family, limit in recovery_limits.items()
+    }
+    active_families = set(retries) | {
+        _retry_family(gap["reason"]) for gap in gaps if gap["retry_limit"]
+    }
     times = [*progress, *observed[-1:]]
     no_progress_ms = [
         round((after - before).total_seconds() * 1000)
@@ -831,8 +888,9 @@ def checkpoint_metrics(checkpoint):
         "duplicate_reads": len(sources) - len(set(sources)),
         "retry_counts": {
             "used": retries.total(),
-            "limit": max([0, *(gap["retry_limit"] for gap in gaps), *limits]),
+            "limit": sum(recovery_limits[family] for family in active_families),
         },
+        "retry_counts_by_kind": retry_counts_by_kind,
         "timeout_count": timeouts,
         "max_no_progress_ms": max(
             [0, *no_progress_ms, *(gap.get("max_no_progress_ms", 0) for gap in gaps)],
@@ -1067,15 +1125,18 @@ def pool_board_blocks(board, daily, day_dir):
 
 
 def _qualified_daily_board(day_dir, board):
+    observed = instant(board.get("observed_at"))
     rows = board.get("rows")
     if not (
-        board.get("complete") is True and board.get("page_indicator") in (None, "green")
+        observed is not None and board.get("complete") is True
+        and board.get("page_indicator") in (None, "green")
         and board.get("app") == "趋势动物Pro" and board.get("page") == "大类资产"
         and board.get("group") == "金融资产"
         and isinstance(rows, list) and rows
         and count_reconciled(board, board.get("header_count"), len(rows))
     ):
         return False
+    observation_day = observed.astimezone(ZoneInfo("Asia/Taipei")).date().isoformat()
     names = set()
     for row in rows:
         if not isinstance(row, dict):
@@ -1085,6 +1146,8 @@ def _qualified_daily_board(day_dir, board):
             isinstance(name, str) and name and name == name.strip()
             and name not in names
             and valid_date(row.get("row_date"))
+            and row["row_date"] <= observation_day
+            and row.get("temperature") in (None, *TEMPERATURES)
             and strength_score(row.get("strength")) is not None
             and parse_row_signals(row)[0]
             and _original_status(day_dir, row.get("source")) == "valid"
@@ -1315,6 +1378,21 @@ def _calendar_families(calendar):
     }
 
 
+def preserve_unverified_market_targets(record, verified_targets, invalidated=()):
+    """Keep explicit market gaps distinct from markets the scan never mapped."""
+    verified = {
+        market: target for market, target in verified_targets.items()
+        if cash_calendar_market(market) not in invalidated
+    }
+    verified_families = set(map(cash_calendar_market, verified))
+    declared = record.get("reuse_member_targets", record.get("member_targets")) or {}
+    unknown = {
+        market for market, target in declared.items()
+        if target is None and cash_calendar_market(market) not in verified_families
+    }
+    return verified | dict.fromkeys(unknown | set(invalidated))
+
+
 def market_calendar_target(targets, market, default=None):
     family = cash_calendar_market(market)
     dates = {
@@ -1476,7 +1554,17 @@ def build_same_edition_reuse_plan(
     directory_fields = ("directory_group", "breadcrumb")
     if any(manifest.get(key) != prior.get(key) for key in directory_fields):
         return result
-    original_check = verify_original_files(evidence_day_dir, [prior])
+    manifest_proofs = [prior]
+    manifest_rows = [row for bucket in MEMBER_BUCKETS for row in prior.get(bucket, ())]
+    if prior.get("subpool_directory") or any(
+        row.get("instrument_type") == "option_series"
+        or row.get("requires_series_drilldown") for row in manifest_rows
+    ):
+        manifest_proofs.extend(
+            row for row in manifest_rows
+            if any(row.get(field) is not None for field in ORIGINAL_FIELDS)
+        )
+    original_check = verify_original_files(evidence_day_dir, manifest_proofs)
     if original_check["affected"]:
         result["missing_originals"] = (
             original_check["missing"] + original_check["invalid"]
@@ -1515,7 +1603,9 @@ def build_same_edition_reuse_plan(
     proof_targets = (
         target_dates(report_day, original_calendars) if original_calendars else {}
     )
-    effective_targets = dict(calendar.get("targets", {}))
+    effective_targets = preserve_unverified_market_targets(
+        prior, calendar.get("targets", {}), _calendar_families(calendar),
+    )
     explicit_families = set(map(cash_calendar_market, effective_targets))
     effective_targets.update({
         market: target for market, target in proof_targets.items()
