@@ -30,6 +30,8 @@ from trend_v3.candidate_channel import classify_candidate_channel  # noqa: E402
 from trend_v3.collection_recovery import (  # noqa: E402
     DIRECTORY_SCOPE_FIELDS,
     HARD_STOPS,
+    MEMBER_CHANNEL_FIELDS,
+    MEMBER_RISK_FLAGS,
     ORIGINAL_FIELDS,
     TIMEOUTS,
     PageCheckpointStore,
@@ -53,6 +55,7 @@ from trend_v3.collection_recovery import (  # noqa: E402
     load_daily_pool,
     market_calendar_target,
     member_calendar_update,
+    member_supersedes_candidate,
     merge_calendar_families,
     normalized_directory_scope,
     pool_board_blocks,
@@ -1636,13 +1639,11 @@ def board_observation(state, args, board, observed):
 IDENTITY = ("market", "instrument_type", "instrument_id")
 FIELDS = ("temperature", "strength", "signals")
 MEMBER_METADATA = ("name", "requires_series_drilldown", "expiry_group")
-MEMBER_CHANNEL_FIELDS = ("currency", "inverse_factor")
 CLASS_COMPONENTS = "class_components"
 SERIES_COMPONENTS = "series_components"
 SUBPOOL_TYPES = frozenset({"industry", "etf_group", "futures_series", "crypto_group"})
 SUBPOOL_COMPONENTS = "subpool_components"
 TARGET_SIGNAL = {"long": "温转热", "short": "凉转寒"}
-MEMBER_RISK_FLAGS = ("inverse_proxy", "leveraged")
 SUBPOOL_METADATA = (
     "section_group", *MEMBER_RISK_FLAGS, "code", "detail_source",
     "date_verified_by", "hit", "proxy_mode",
@@ -2757,6 +2758,7 @@ def subpool_observation(
             payload,
         )
         progress.get("reuse_bindings", {}).pop(subpool, None)
+        clear_candidate_repair(scope, name, candidate, subpool)
         tracker[name] = progress
     if board_text(payload.get("source")):
         if directory:
@@ -3019,7 +3021,7 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
                 pending = []
                 candidate.pop("series", None)
                 parent_scan = {}
-            candidate.get("detail_reuse", {}).pop("", None)
+            clear_candidate_repair(scope, name, candidate, "")
             if detail_repair:
                 candidate["target_evidence"] = calendar_proofs or {}
         elif page == CLASS_COMPONENTS and parent_scan:
@@ -4109,21 +4111,6 @@ def observations_after(scan, records):
     return (
         record for i, record in enumerate(records)
         if hourly_scan_is_later(instant(record["observed_at"]), i, observed, index)
-    )
-
-
-def member_supersedes_candidate(row, member):
-    return (
-        row.get("removed") is True or row.get("withdrawn") is True
-        or strength_score(row.get("strength")) != strength_score(member.get("strength"))
-        or any(
-            (type(row.get(field)), row.get(field))
-            != (type(member.get(field)), member.get(field))
-            for field in (
-                *MEMBER_RISK_FLAGS, "signals", "data_date", "code",
-                "requires_series_drilldown", *MEMBER_CHANNEL_FIELDS,
-            )
-        )
     )
 
 
@@ -5464,8 +5451,61 @@ def reuse_series_member_dates(scan, market):
     ]
 
 
+def clear_candidate_repair(scope, name, candidate, child):
+    for pending in (candidate, scope.get("pending_candidates", {}).get(name, {})):
+        pending.get("detail_reuse", {}).pop(child, None)
+        pending.get("pending_repair_floors", {}).pop(child, None)
+
+
+def pending_repair_floors(pool, originals, name, candidate, prior):
+    floors = dict(prior.get("pending_repair_floors", {}))
+    floors.update({
+        child: repair.get("pending_detail_observed_at")
+        for child, repair in prior.get("detail_reuse", {}).items()
+    })
+    since = instant(candidate.get("direction_since"))
+    direction = candidate.get("direction")
+    subpools = candidate.get("subpools", {})
+    readings = {}
+    for bucket in ("member_observations", "subpool_observations"):
+        for record in pool.get(bucket, ()):
+            if (
+                record.get("group") != name
+                or record.get("subpool_directory") is True
+                or any(record.get(field) != candidate.get(field)
+                       for field in ("version", "row_date", "member_targets"))
+                or record.get("direction", direction) != direction
+                or (observed := instant(record.get("observed_at"))) is None
+                or (since is not None and observed < since)
+            ):
+                continue
+            child = record.get("subpool", "")
+            directory = normalized_directory_scope(record)
+            identity = record.get("subpool_identity") or ()
+            if child and subpools and (
+                directory != subpools.get("directory_scope", {})
+                or identity != subpools.get("specs", {}).get(child, {}).get("identity")
+            ):
+                continue
+            binding = child, tuple(directory.items()), tuple(identity)
+            readings.setdefault(binding, []).append((observed, record))
+    for (child, _, _), observations in readings.items():
+        pending = max((stamp for stamp, record in observations
+                       if record.get("pending_member_repairs") is True), default=None)
+        if pending is None or any(
+            stamp > pending and record.get("complete") is True
+            and not missing_frame_refs(originals, capture_original_refs(record))
+            for stamp, record in observations
+        ):
+            continue
+        prior_at = instant(floors.get(child))
+        if prior_at is None or pending > prior_at:
+            floors[child] = pending.isoformat()
+    return floors
+
+
 def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leaves,
-                           calendar):
+                           calendar, pool, originals):
     if result["action"] not in ("partial_refetch", "partial_series", "full_scan") or (
         not parent
     ):
@@ -5497,8 +5537,11 @@ def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leave
     scope = read_probe_scope(state, args)
     roster = scope.get("complete_roster", {})
     key, row_date = parent["version_key"], parent["row_date"]
-    pending = scope.get("pending_candidates", {}).get(name, {})
-    pending = pending_class_matches(pending, key, row_date)
+    saved = scope.get("pending_candidates", {}).get(name, {})
+    pending = pending_class_matches(saved, key, row_date)
+    prior = state.get("active", {}).get("candidates", {}).get(name, {})
+    if not pending_class_matches(prior, key, row_date):
+        prior = saved
     completed = state.get("completed", {}).get(name) == key and (
         state.get("completed_dates", {}).get(name) == row_date
     )
@@ -5651,6 +5694,14 @@ def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leave
             identity = tuple(proposed[field] for field in IDENTITY)
             if (*identity, proposed.get("subpool")) in source_only_keys:
                 entry.setdefault("source_only", []).append(list(identity))
+    if not pending_class_matches(prior, candidate["version"], row_date) or any(
+        prior.get(field) != candidate.get(field)
+        for field in ("direction", "direction_since", "member_targets")
+    ):
+        prior = {}
+    floors = pending_repair_floors(pool, originals, name, candidate, prior)
+    if floors:
+        candidate["pending_repair_floors"] = floors
     state.setdefault("completed", {})
     active["candidates"][name] = candidate
     scope["pending_candidates"][name] = candidate
@@ -5669,7 +5720,9 @@ def apply_reuse(args, path, payload, row, at):
         active_at = instant(state.get("active", {}).get("observed_at"))
         if (slot and slot > at) or (active_at and active_at > at):
             raise ValueError("reuse apply is older than the active visual scope")
-        parent, result, calendar, boards = plan_reuse(args, path, payload, row, at)
+        parent, result, calendar, boards, pool = plan_reuse(
+            args, path, payload, row, at,
+        )
         manifest = result.pop("verified_manifest", None)
         leaves = result.pop("verified_subpools", {})
         manifest, records = prepare_local_recomputation(
@@ -5687,7 +5740,8 @@ def apply_reuse(args, path, payload, row, at):
                 board_markets=pool_board_markets(boards), board_records=boards,
             )
         reopened = reopen_reuse_candidate(
-            state, args, at, parent, row, result, manifest, leaves, calendar,
+            state, args, at, parent, row, result, manifest, leaves,
+            calendar, pool, path.parent,
         )
         calendar_record = calendar.get("observation")
         if calendar_record and parent:
@@ -5723,9 +5777,23 @@ def apply_reuse(args, path, payload, row, at):
         return result
 
 
-def require_members_after_pending_correction(candidate, observed):
-    for repair in (candidate or {}).get("detail_reuse", {}).values():
-        correction_at = instant(repair.get("pending_detail_observed_at"))
+def require_members_after_pending_correction(args, payload, candidate, observed):
+    if candidate is None:
+        return
+    path = daily_pool_dir(args.state.parent, args.day)
+    pool = (
+        read_visual_pool(path, args.day) if path.exists() or path.is_symlink() else {}
+    )
+    floors = pending_repair_floors(
+        pool, path.parent, payload.get("group"), candidate, candidate,
+    )
+    subpool = (
+        payload.get("subpool") if payload.get("page") == SUBPOOL_COMPONENTS else None
+    )
+    for child, floor in floors.items():
+        if subpool is not None and child not in ("", subpool):
+            continue
+        correction_at = instant(floor)
         if correction_at is None or observed <= correction_at:
             raise ValueError(
                 "member detail repair must be later than the pending correction",
@@ -5818,7 +5886,7 @@ def reuse_command(args, slot):
     if args.op == "apply":
         result = apply_reuse(args, path, payload, row, at)
     else:
-        _, result, _, _ = plan_reuse(args, path, payload, row, at)
+        _, result, _, _, _ = plan_reuse(args, path, payload, row, at)
         result.pop("verified_manifest", None)
         result.pop("verified_subpools", None)
     result.pop("subpool_specs", None)
@@ -5958,7 +6026,7 @@ def plan_reuse(args, path, payload, row, at):
         "reused_members": len(result["reused_members"]),
         "reused_details": len((result["recomputed_result"] or {}).get("hits", ())),
     }
-    return parent, result, calendar, boards
+    return parent, result, calendar, boards, pool
 
 
 def main():
@@ -6067,8 +6135,10 @@ def main():
                 candidate = state.get("active", {}).get("candidates", {}).get(
                     payload.get("group")
                 ) if args.action == "members" else None
-                if args.action == "members":
-                    require_members_after_pending_correction(candidate, observed)
+                if args.action == "members" and not login_blocker(payload):
+                    require_members_after_pending_correction(
+                        args, payload, candidate, observed,
+                    )
                     if payload.get("details_only") is True:
                         payload = merge_reused_details(args, payload, candidate)
                 verified = (

@@ -7,7 +7,11 @@ from hashlib import sha256
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .collection_recovery import leaf_matches_retained_anchor, retained_subpool_anchor
+from .collection_recovery import (
+    leaf_matches_retained_anchor,
+    member_supersedes_candidate,
+    retained_subpool_anchor,
+)
 from .paper_authority import private_bytes, strict_json
 from .paper_evidence import (
     BRIDGE_MARKETS,
@@ -2172,6 +2176,7 @@ def verify_hourly_member_scope(
             if (
                 observation_removed(member)
                 or (ordinary and member.get("withdrawn") is True)
+                or (same_time and member_supersedes_candidate(member, record))
                 or member.get("status") == "conflicting_identity"
                 or member.get("signals") != record.get("signals")
                 or member.get("data_date") != record.get("data_date")

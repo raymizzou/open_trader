@@ -2835,11 +2835,61 @@ def test_pending_original_blocks_subpool_zero_hit_completion(
     verify("46" if sibling_loss else "44", pending=False, hit=False)
 
 
+@pytest.mark.parametrize("details_only", [False, True])
+@pytest.mark.parametrize("missing_clock", [False, True])
+def test_member_login_blocker_takes_precedence_over_pending_repair(
+    visual_mod, tmp_path, details_only, missing_clock,
+):
+    case = option_reuse_case(
+        visual_mod, tmp_path, {}, ordinary_hit=True, launch="f" * 32,
+    )
+    assert case.reuse("apply", 40, [{
+        "instrument_id": "ordinary", "withdrawn": True,
+        "detail_source": "frames/missing.png",
+    }])["pending_details"] == ["ordinary"]
+    name = case.parent["name"]
+    state_path = case.cli.evidence / ".hourly-visual.json"
+    state = json.loads(state_path.read_bytes())
+    repair = state["active"]["candidates"][name]["detail_reuse"][""]
+    assert repair["pending_detail_observed_at"] == f"{TRADE_DAY}T17:40:00+08:00"
+    if missing_clock:
+        del repair["pending_detail_observed_at"]
+        case.cli.write(state_path, state)
+    archived = collection_recovery.load_daily_pool(case.pool, DAY)
+    blocker = {
+        "group": name, "blocker": "login_security", "hard_stop": True,
+        "source": case.original("security-challenge"),
+    }
+    if details_only:
+        blocker["details_only"] = True
+    request = tmp_path / "login-blocker"
+    path = case.cli.write(
+        request, blocker | {"observed_at": f"{TRADE_DAY}T16:59+08:00"},
+    )
+    case.cli.call("members", path, error="outside its slot")
+    assert case.cli.call("status")["status"] == "ready"
+    path = case.cli.write(
+        request, blocker | {"observed_at": f"{TRADE_DAY}T17:40+08:00"},
+    )
+    response = case.cli.call("members", path)
+    assert response["status"] == "login_security" and response["complete"] is False
+    blocked = json.loads(state_path.read_bytes())
+    assert blocked["login_blocked"] is True
+    assert blocked["login_hard_stop"] is True
+    assert blocked["blocked_at"] == f"{TRADE_DAY}T17:40:00+08:00"
+    assert case.cli.call("status")["status"] == "login_security"
+    assert collection_recovery.load_daily_pool(case.pool, DAY) == archived
+
+
 @pytest.mark.parametrize("subpool", [False, True])
 @pytest.mark.parametrize("attempt", ["17:39", "17:40"])
-@pytest.mark.parametrize("details_only", [True, False], ids=["details", "full-page"])
+@pytest.mark.parametrize(("details_only", "second_apply"), [
+    (True, None), (False, None), (False, "with-state"),
+    (False, "archive-at-reapply"), (False, "archive-at-submit"),
+], ids=["details", "full-page", "after-reapply", "archive-at-reapply",
+        "archive-at-submit"])
 def test_member_repair_must_follow_same_launch_correction(
-    visual_mod, tmp_path, subpool, attempt, details_only,
+    visual_mod, tmp_path, subpool, attempt, details_only, second_apply,
 ):
     from test_daily_tab_schedule import membership
     from test_t1_class_drilldown_gate import export_at
@@ -2884,6 +2934,28 @@ def test_member_repair_must_follow_same_launch_correction(
         "manifest": {"member_changes": [correction]},
     })
     assert cli.call("reuse", "--op", "apply", request)["pending_details"] == [code]
+
+    def drop_local_repair():
+        state = json.loads(state_path.read_bytes())
+        for candidate in (
+            state["active"]["candidates"][name],
+            state["probe_scope"]["pending_candidates"][name],
+        ):
+            candidate.pop("detail_reuse", None)
+            candidate.pop("pending_repair_floors", None)
+        cli.write(state_path, state)
+
+    if second_apply:
+        if second_apply == "archive-at-reapply":
+            drop_local_repair()
+        request = cli.write(tmp_path / "reapply", {
+            "board_row": parent,
+            "observed_at": f"{TRADE_DAY}T17:41+08:00",
+            "page_timestamp": f"{TRADE_DAY}T17:30+08:00",
+        })
+        assert cli.call("reuse", "--op", "apply", request)["applied"]
+        if second_apply == "archive-at-submit":
+            drop_local_repair()
     original_state = state_path.read_bytes()
     fact = {
         "group": name, "direction": direction, "market": market,
@@ -2950,16 +3022,22 @@ def test_member_repair_must_follow_same_launch_correction(
     assert state_path.read_bytes() == original_state
     assert verify("17:39:30", ready=True, hit=True) == historical
     verify("17:40:30", ready=False, hit=False)
-    repair["observed_at"] = f"{TRADE_DAY}T17:41+08:00"
+    completed = "17:42" if second_apply else "17:41"
+    repair["observed_at"] = f"{TRADE_DAY}T{completed}+08:00"
     assert cli.call("members", cli.write(tmp_path / "repair", repair))["complete"]
-    verify("17:41:30", ready=True, hit=False)
+    verify(f"{completed}:30", ready=True, hit=False)
     assert verify("17:39:30", ready=True, hit=True) == historical
 
 
 @pytest.mark.parametrize("pending_first", [True, False])
-@pytest.mark.parametrize("invalidation", ["withdrawn", "removed"])
+@pytest.mark.parametrize(("field", "value"), [
+    ("withdrawn", True), ("removed", True), ("code", "different-code"),
+    ("inverse_proxy", True), ("leveraged", True), ("requires_series_drilldown", True),
+    ("currency", "CNH"), ("inverse_factor", 2), (None, None),
+], ids=["withdrawn", "removed", "code", "inverse", "leverage", "series",
+        "currency", "inverse-factor", "compatible"])
 def test_paper_facts_rejects_same_timestamp_member_conflict(
-    visual_mod, tmp_path, pending_first, invalidation,
+    visual_mod, tmp_path, pending_first, field, value,
 ):
     from test_t1_class_drilldown_gate import export_at
 
@@ -2981,15 +3059,18 @@ def test_paper_facts_rejects_same_timestamp_member_conflict(
         verify_hourly_member_scope(document, location, fact, record, at)
 
     verify(0)
-    pending = hit | {
-        "complete": False, "pending_member_repairs": True,
-        "members": [record | {invalidation: True}],
-    }
+    peer = hit | {"members": [record | ({field: value} if field else {})]}
+    if field in ("withdrawn", "removed"):
+        peer.update(complete=False, pending_member_repairs=True)
     document["member_observations"] = (
-        [pending, hit] if pending_first else [hit, pending]
+        [peer, hit] if pending_first else [hit, peer]
     )
-    with pytest.raises(ValueError, match="superseded"):
-        verify(int(pending_first))
+    if field is None:
+        verify(0)
+        verify(1)
+    else:
+        with pytest.raises(ValueError, match="superseded"):
+            verify(int(pending_first))
 
 
 def test_reuse_apply_replays_withdrawal_then_accepts_only_pending_subpool(

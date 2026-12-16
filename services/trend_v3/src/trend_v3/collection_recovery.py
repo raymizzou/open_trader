@@ -1403,6 +1403,23 @@ def direct_subpool_binding(leaf, manifest, since=None):
 
 MEMBER_BUCKETS = ("members", "stale_members", "missing_date_proof_members")
 MEMBER_SCOPE = ("market", "instrument_type", "instrument_id", "subpool")
+MEMBER_CHANNEL_FIELDS = ("currency", "inverse_factor")
+MEMBER_RISK_FLAGS = ("inverse_proxy", "leveraged")
+
+
+def member_supersedes_candidate(row, member):
+    return (
+        row.get("removed") is True or row.get("withdrawn") is True
+        or strength_score(row.get("strength")) != strength_score(member.get("strength"))
+        or any(
+            (type(row.get(field)), row.get(field))
+            != (type(member.get(field)), member.get(field))
+            for field in (
+                *MEMBER_RISK_FLAGS, "signals", "data_date", "code",
+                "requires_series_drilldown", *MEMBER_CHANNEL_FIELDS,
+            )
+        )
+    )
 
 
 def _calendar_families(calendar):
