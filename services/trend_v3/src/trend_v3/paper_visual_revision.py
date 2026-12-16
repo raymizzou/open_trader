@@ -11,8 +11,10 @@ from typing import NamedTuple
 
 from .collection_recovery import (
     direct_subpool_binding,
+    invalidated_calendar_families,
     leaf_matches_retained_anchor,
     retained_subpool_anchor,
+    scan_meets_close_floor,
     series_leaf_scope_matches,
 )
 from .market_calendars import builtin_applicability, cash_calendar_market
@@ -439,8 +441,10 @@ def _cross_pool_child(leaf, manifest, kind, identity, bindings):
 
 
 
-def confirmed_children(manifest, direction, leaves, *, later_manifests=(),
-                       prior_manifests=(), since=None, other_leaves=()):
+def confirmed_children(
+    manifest, direction, leaves, *, later_manifests=(), prior_manifests=(),
+    since=None, other_leaves=(), floor_valid=None,
+):
     """Return the latest unambiguous, complete reading of each required child."""
     kind = "subpool" if manifest.get("subpool_directory") else "series"
     required = required_children(manifest, direction, kind)
@@ -506,6 +510,7 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=(),
         if kind == "subpool":
             binding = retained_subpool_anchor(
                 manifest, prior_manifests, name, direction, since=since,
+                floor_valid=floor_valid,
             )
         elif name in manifest.get("retained_series_anchors", {}):
             binding = series_manifest_anchor(manifest, prior_manifests, name, direction)
@@ -707,9 +712,20 @@ def complete_class(visual, row, name, scope, start, cutoff):
         for scan in class_scans
     ):
         raise ValueError("original directory anchor is missing")
+    board = visual.get("board", {})
+    proofs = board.get("calendar_proofs")
+    invalidated = invalidated_calendar_families(board)
+
+    def floor_valid(scan):
+        return scan_meets_close_floor(
+            scan, scan.get("market", market), visual.get("report_date"), proofs,
+            board.get("calendar_observed_by_market"), invalidated=invalidated,
+        )
+
     children = confirmed_children(
         base, direction, scans[f"{kind}_observations"],
         prior_manifests=class_scans, since=instant(row.get("direction_since")),
+        floor_valid=floor_valid if proofs or invalidated else None,
     )
     if children is None or not all(
         counted_scan(leaf, group_field="expiry_groups", member_field="expiry_group")

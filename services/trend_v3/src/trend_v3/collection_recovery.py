@@ -1926,7 +1926,7 @@ def recompute_local_member_changes(evidence_day_dir, rows, changes, *,
     result = {
         "members": [], "hits": [], "pending_details": [], "missing_originals": [],
         "updated_rows": [], "pending_detail_keys": [], "pending_detail_rows": [],
-        "missing_date_proof_members": [],
+        "missing_date_proof_members": [], "pending_source_only_keys": [],
     }
     for index, old in enumerate(rows):
         member = old.get("instrument_id")
@@ -1935,23 +1935,24 @@ def recompute_local_member_changes(evidence_day_dir, rows, changes, *,
         if change:
             result["updated_rows"].append(row)
         wrapper = is_option_series_wrapper(row)
-        broken = [
-            ref for field in ("source", "detail_source")
+        broken = {
+            field: ref for field in ("source", "detail_source")
             if (wrapper or field in change)
             and (
                 (ref := row.get(field)) is not None
                 or field == "source" and field in change
             )
             and _original_status(evidence_day_dir, ref) != "valid"
-        ]
+        }
         if broken:
+            key = tuple(row.get(field) for field in MEMBER_SCOPE)
             result["pending_details"].append(member)
-            result["pending_detail_keys"].append(
-                tuple(row.get(k) for k in MEMBER_SCOPE),
-            )
+            result["pending_detail_keys"].append(key)
+            if "source" in broken and row.get("data_date") == old.get("data_date"):
+                result["pending_source_only_keys"].append(key)
             result["pending_detail_rows"].append(row)
             result["missing_originals"].extend(
-                ref for ref in broken if isinstance(ref, str)
+                ref for ref in broken.values() if isinstance(ref, str)
             )
             continue
         if row.get("removed") or row.get("withdrawn"):

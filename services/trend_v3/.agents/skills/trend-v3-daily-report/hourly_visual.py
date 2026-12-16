@@ -2685,6 +2685,8 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
             return {"status": "originals_missing", "complete": False}
         candidate.pop("pending_originals", None)
     page = payload.get("page")
+    if page == SERIES_COMPONENTS and candidate.get("detail_reuse", {}).get(""):
+        return {"status": "unverified", "complete": False}
     if page == SUBPOOL_COMPONENTS or is_subpool_directory(payload):
         return subpool_observation(
             state, scope, args, payload, candidate, page_stamp, observed,
@@ -2832,6 +2834,7 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
                 pending = []
                 candidate.pop("series", None)
                 parent_scan = {}
+            candidate.get("detail_reuse", {}).pop("", None)
         elif page == CLASS_COMPONENTS and parent_scan:
             withdraw_series_from_partial_manifest(
                 parent_scan, buckets, candidate["direction"],
@@ -2861,24 +2864,24 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
         "unconfirmed_roster_expansion",
     )
     if complete:
-        page_records = (
-            [
+        page_records = [page_record]
+        original = {"paths": capture_original_refs(payload)}
+        if parent_scan:
+            page_records = [
                 manifest_page_record(parent_scan, market),
                 *parent_scan["series_records"].values(),
             ]
-            if page == SERIES_COMPONENTS else [page_record]
-        )
-        complete_member_scan(
-            state, scope, name, candidate, page_records, direction=class_direction,
-            manifest_observed_at=observed.isoformat() if class_direction else None,
-        )
-        original = {"paths": capture_original_refs(payload)}
-        if page == SERIES_COMPONENTS:
+            if page == CLASS_COMPONENTS and page_record != page_records[0]:
+                page_records.append(page_record)
             original.update(
                 paths=parent_scan.get("directory_originals", []),
                 children=parent_scan.get("originals", {}),
                 kind="series", progress=parent_scan,
             )
+        complete_member_scan(
+            state, scope, name, candidate, page_records, direction=class_direction,
+            manifest_observed_at=observed.isoformat() if class_direction else None,
+        )
         scope.setdefault("completed_originals", {})[name] = original
     status = (
         "complete" if complete else "series_pending" if scan_complete else "partial"
@@ -4399,6 +4402,12 @@ def project_visual_classes(
             )
             if archived_originals_missing(originals, scan):
                 result.update(complete=False, drilldown_candidates=[])
+        if any(
+            entry.get("pending_member_repairs")
+            and instant(entry["observed_at"]) >= instant(scan["observed_at"])
+            for entry in active_readings
+        ):
+            result["complete"] = False
         if parent is None:
             historical[name] = result | {"status": "historical"}
         elif not matching:
@@ -5194,14 +5203,37 @@ def prepare_local_recomputation(path, result, manifest, leaves, current, at, cal
     recomputed = result["recomputed_result"] or {}
     pending = set(recomputed.get("pending_detail_keys", ()))
     by_leaf = {}
+    pending_by_leaf = {}
     for row in recomputed.get("updated_rows", ()):
         if (*[row.get(key) for key in IDENTITY], row.get("subpool")) not in pending:
             by_leaf.setdefault(row.get("subpool"), {})[
                 tuple(row[field] for field in IDENTITY)
             ] = row
-    for name, changes in by_leaf.items():
+    for row in recomputed.get("pending_detail_rows", ()):
+        if (
+            row.get("removed") is True or row.get("withdrawn") is True
+            or is_option_series_wrapper(row)
+        ):
+            pending_by_leaf.setdefault(row.get("subpool"), {})[
+                tuple(row[field] for field in IDENTITY)
+            ] = row
+    for name in dict.fromkeys((*by_leaf, *pending_by_leaf)):
+        changes = by_leaf.get(name, {})
         leaf = leaves.get(name) if name is not None else manifest
         if leaf is None:
+            continue
+        proposed = pending_by_leaf.get(name, {})
+        revoked = {}
+        for field in MEMBER_BUCKETS:
+            for old in leaf.get(field, ()):
+                identity = tuple(old[key] for key in IDENTITY)
+                row = proposed.get(identity)
+                if row and not (old.get("removed") or old.get("withdrawn")) and (
+                    row.get("removed") is True or row.get("withdrawn") is True
+                    or not is_option_series_wrapper(old)
+                ):
+                    revoked[identity] = old | {"withdrawn": True}
+        if not changes and not revoked:
             continue
         record = result.get("recomputed_member_capture") if name is None else None
         if record is None:
@@ -5218,11 +5250,19 @@ def prepare_local_recomputation(path, result, manifest, leaves, current, at, cal
             elif anchors:
                 record["retained_series_anchors"] = anchors
         bucket = "subpool_observations" if name is not None else "member_observations"
+        if changes:
+            if name is not None:
+                leaves[name] = record
+            else:
+                manifest = record
+        if revoked:
+            # Retained originals identify the affected row. The proposal's
+            # replacement proof belongs only to the pending repair.
+            record = recomputed_member_capture(
+                record, revoked, at.isoformat(), calendar,
+            )
+            record.update(complete=False, pending_member_repairs=True)
         records.append((bucket, record))
-        if name is not None:
-            leaves[name] = record
-        else:
-            manifest = record
     return manifest, records
 
 
@@ -5314,8 +5354,7 @@ def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leave
     elif "member_targets" in parent:
         candidate["member_targets"] = parent["member_targets"]
     if result["action"] == "partial_series" or (
-        result["action"] == "partial_refetch"
-        and result.get("reused_series") and not result.get("pending_series")
+        result["action"] == "partial_refetch" and result.get("reused_series")
     ):
         identities = result["series_identities"]
         completed = result["verified_series"]
@@ -5408,11 +5447,16 @@ def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leave
         ]
         if identities:
             candidate["detail_reuse"] = {"": {"proof": manifest, "members": identities}}
-    for proposed in (result["recomputed_result"] or {}).get("pending_detail_rows", ()):
+    recomputed = result["recomputed_result"] or {}
+    source_only_keys = set(recomputed.get("pending_source_only_keys", ()))
+    for proposed in recomputed.get("pending_detail_rows", ()):
         child = proposed.get("subpool") or ""
         entry = candidate.get("detail_reuse", {}).get(child)
         if entry is not None:
             entry.setdefault("proposed", []).append(proposed)
+            identity = tuple(proposed[field] for field in IDENTITY)
+            if (*identity, proposed.get("subpool")) in source_only_keys:
+                entry.setdefault("source_only", []).append(list(identity))
     state.setdefault("completed", {})
     active["candidates"][name] = candidate
     scope["pending_candidates"][name] = candidate
@@ -5506,6 +5550,7 @@ def merge_reused_details(args, payload, candidate):
     proposed = {
         tuple(row[key] for key in IDENTITY): row for row in retained.get("proposed", ())
     }
+    source_only_members = {tuple(item) for item in retained.get("source_only", ())}
     day_dir = daily_pool_dir(args.state.parent, args.day).parent
     retained_rows = {
         tuple(row[key] for key in IDENTITY): row
@@ -5518,11 +5563,13 @@ def merge_reused_details(args, payload, candidate):
         pending = original | proposed.get(identity, {})
         repaired = pending | replacement
         merged_proof = select_fields(repaired, ORIGINAL_FIELDS)
+        fixed_date = identity in source_only_members or (
+            pending.get("data_date") == original.get("data_date")
+            and missing_frame_refs(day_dir, [pending.get("source")])
+        )
         source_only = (
             board_text(replacement.get("source")) and "detail_source" not in replacement
-            and repaired.get("data_date") == pending.get("data_date")
-            == original.get("data_date")
-            and missing_frame_refs(day_dir, [pending.get("source")])
+            and fixed_date
         )
         detail_repair = (
             board_text(replacement.get("detail_source"))
@@ -5531,6 +5578,7 @@ def merge_reused_details(args, payload, candidate):
         )
         if (
             identity not in expected or identity in replacements
+            or (fixed_date and repaired.get("data_date") != pending.get("data_date"))
             or not (source_only or detail_repair)
             or verify_original_files(day_dir, [merged_proof])["affected"]
         ):

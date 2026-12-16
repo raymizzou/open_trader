@@ -2266,6 +2266,86 @@ def test_daily_pool_metadata_preserves_legacy_flashing_opening_block(
     assert restored["openings_ready"] is True, restored
 
 
+@pytest.mark.parametrize("composite", [False, True])
+def test_daily_pool_metadata_preserves_legacy_calendar_and_scope(tmp_path, composite):
+    from datetime import datetime
+
+    from test_daily_tab_schedule import board, group, record_fixture_originals
+    from test_paper_entry import DATA_DAY, NATIVE_LAUNCH
+
+    from trend_v3.collection_recovery import write_pool_record
+    from trend_v3.market_calendars import builtin_applicability
+    from trend_v3.paper_approval import wave_readiness
+
+    service, _, _ = approval_case(tmp_path)
+    parent = group(
+        "组合" if composite else "港股", market=None if composite else "HK",
+        version="v2", strength=86, temperature="热", data_date=DATA_DAY,
+    )
+    name = parent["name"]
+    market = "CN" if composite else "HK"
+    calendars = builtin_applicability(DAY)
+    targets = {market: DATA_DAY}
+
+    def reading(clock):
+        stamp = f"{DATA_DAY}T{clock}:00+08:00"
+        return board(stamp[:19], stamp, [parent]) | {
+            "complete": True, "member_targets": targets,
+            "target_evidence": {market: calendars["target_evidence"][market]},
+        }
+
+    def scan(clock, page, scope):
+        return {
+            "group": name, "version": ["class", "v2"], "direction": "long",
+            "market": parent["market"], "row_date": DATA_DAY, "complete": True,
+            "page": "class_components", "members": [{
+                "market": market, "data_date": DATA_DAY, "instrument_type": "ETF",
+                "instrument_id": "00005", "source": "fixture/member",
+            }],
+            "source": "fixture/member", "member_targets": scope,
+            "observed_at": f"{DATA_DAY}T{clock}:00+08:00",
+            "page_timestamp": f"{DATA_DAY}T{page}:00+08:00",
+        }
+
+    legacy = _wave_pool(
+        service, board_observations=[reading("17:00")],
+        member_observations=[scan(
+            "17:02", "16:30" if composite else "12:10",
+            targets | ({"HK": DATA_DAY} if composite else {}),
+        )],
+    )
+    pool = legacy.parent / "pool"
+    cutoff = f"{DATA_DAY}T18:00+08:00"
+    projection = {
+        "board_version": cutoff,
+        "collection": {"parent_board": {"groups": [parent]}},
+    }
+
+    def verify(paths, *, ready):
+        wave = wave_readiness(
+            DAY, (projection, {}, {"cutoff": cutoff}), datetime.fromisoformat(cutoff),
+            paths,
+        )
+        assert wave["ready_classes"] == ([name] if ready else [])
+        assert wave["pending_drill_classes"] == ([] if ready else [name])
+
+    verify([legacy], ready=False)
+    write_pool_record(pool, DAY, "collection_metrics", {
+        "observed_at": f"{DATA_DAY}T17:10:00+08:00",
+    }, launch=NATIVE_LAUNCH)
+    verify([pool, legacy], ready=False)
+    for clock in ("18:05", "17:20"):
+        daily = reading(clock)
+        record_fixture_originals(legacy.parent, daily)
+        write_pool_record(pool, DAY, "board_observations", daily, launch=NATIVE_LAUNCH)
+        if clock == "18:05":
+            verify([pool, legacy], ready=False)
+    fresh = scan("17:22", "16:30", targets)
+    record_fixture_originals(legacy.parent, fresh)
+    write_pool_record(pool, DAY, "member_observations", fresh, launch=NATIVE_LAUNCH)
+    verify([pool, legacy], ready=True)
+
+
 @pytest.mark.parametrize(("legacy_indicator", "daily_clock", "daily_kind", "ready"), [
     ("green", "17:05", "flashing", False),
     ("flashing_yellow", "16:59", "valid", False),

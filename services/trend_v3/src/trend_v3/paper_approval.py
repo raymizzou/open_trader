@@ -1798,6 +1798,12 @@ def _cutoff_readings(records, parent, cutoff):
     )
 
 
+def _meets_cutoff_floor(scan, floor_valid):
+    return not scan.get("calendar_pending") and (
+        floor_valid is None or floor_valid(scan)
+    )
+
+
 def _children_complete(pool, pools, scan, parent, cutoff, direction, *,
                        floor_valid, later_manifests=()):
     kind = "subpool" if scan.get("subpool_directory") else "series"
@@ -1815,8 +1821,11 @@ def _children_complete(pool, pools, scan, parent, cutoff, direction, *,
             parent, cutoff,
         ),
         since=parent.get("changed_at"),
+        floor_valid=floor_valid,
     )
-    return children is not None and all(floor_valid(leaf) for leaf in children.values())
+    return children is not None and all(
+        _meets_cutoff_floor(leaf, floor_valid) for leaf in children.values()
+    )
 
 
 def _newer_member_readings(pools, name, observed, cutoff):
@@ -1872,6 +1881,7 @@ def _continuing_manifests(scan, pools, cutoff):
             continue
         if (
             at in seen or later.get("complete") is not False or later.get("withdrawn")
+            or later.get("pending_member_repairs")
             or _directory_has_unproven_rows(later)
             or scan_has_identity_conflict(later)
             or any(later.get(field) != scan.get(field) for field in (
@@ -1941,7 +1951,7 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
             return False
         return (
             scan.get("complete") is True
-            and floor_valid(scan)
+            and _meets_cutoff_floor(scan, floor_valid)
             and not _directory_has_unproven_rows(scan)
             and not scan_has_identity_conflict(scan)
             and not scan.get("withdrawn")
@@ -2187,7 +2197,7 @@ def _retained_parent_unchanged(original, captured_at, boards, start, end):
 
 def _retained_children_unchanged(proof, pools, cutoff, floor_valid):
     manifest, direction, original = proof.manifest, proof.direction, proof.children
-    if not floor_valid(manifest) or any(
+    if not _meets_cutoff_floor(manifest, floor_valid) or any(
         other != manifest for other in _newer_member_readings(
             pools, proof.parent["name"], proof.observed_at, cutoff,
         )
@@ -2206,13 +2216,13 @@ def _retained_children_unchanged(proof, pools, cutoff, floor_valid):
     )
     current = confirmed_children(
         manifest, direction, original, other_leaves=later,
-        prior_manifests=proof.manifests,
+        prior_manifests=proof.manifests, floor_valid=floor_valid,
     )
     if current is None or initial is None:
         return False
     # A new complete scan cannot change the leaf facts in a frozen revision.
     return all(
-        floor_valid(current[name])
+        _meets_cutoff_floor(current[name], floor_valid)
         and current[name].get("members") == leaf.get("members")
         for name, leaf in initial.items()
     )
@@ -2330,9 +2340,7 @@ def wave_readiness(report_date, artifacts, now, paths):
         key=lambda reading: reading[0],
     )
     latest, latest_daily = latest_pool_board(readings, paths[0].parent)
-    calendar_boards = [
-        board for _, board, is_daily in readings if daily is None or is_daily
-    ]
+    calendar_boards = [board for _, board, _ in readings]
     calendar_boards.sort(key=lambda board: instant(board["observed_at"]))
     unavailable = {
         id(board) for board in calendar_boards
@@ -2345,10 +2353,6 @@ def wave_readiness(report_date, artifacts, now, paths):
     invalidated = invalidated_calendar_families(context)
 
     def floor_valid(scan, parent):
-        if scan.get("calendar_pending"):
-            return False
-        if not context:
-            return True
         return scan_meets_close_floor(
             {"row_date": parent["row_date"]} | scan,
             scan.get("market", parent.get("market")), report_date,
@@ -2374,7 +2378,8 @@ def wave_readiness(report_date, artifacts, now, paths):
             proof.parent, proof.observed_at, boards, start, end
         )
         and _retained_children_unchanged(
-            proof, pools, cutoff, lambda scan: floor_valid(scan, proof.parent),
+            proof, pools, cutoff,
+            (lambda scan: floor_valid(scan, proof.parent)) if context else None,
         )
     }
     visual_classes = visual.keys() | set(selection.get("visual_rebound_classes") or ())
@@ -2434,7 +2439,7 @@ def wave_readiness(report_date, artifacts, now, paths):
             cutoff,
             frozen_visual=name in visual_ready if name in visual_classes else None,
             calendar_scope=calendar_scope,
-            floor_valid=lambda scan: floor_valid(scan, row),
+            floor_valid=(lambda scan: floor_valid(scan, row)) if context else None,
         ):
             result["pending_drill_classes"].append(name)
         else:
