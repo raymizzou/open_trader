@@ -317,7 +317,7 @@ def test_replay_dec14_1740_77_commodity_members_and_v02_us_etf_without_expected_
         member(
             code, market=market, instrument_type="future", data_date=date,
             strength=score, signals=["凉转寒"], section_group="报价",
-            **({"detail_source": f"fixture/{code}/detail"} if code != "OI" else {}),
+            **({"detail_source": f"fixture/{code}-detail"} if code != "OI" else {}),
         )
         for code, market, score in [
             ("I", "DCE", 12), ("RB", "SHFE", 15), ("ZN", "SHFE", 6), ("OI", "CZCE", 39),
@@ -375,7 +375,7 @@ def test_replay_dec14_1740_77_commodity_members_and_v02_us_etf_without_expected_
     fund_rows = [
         member(
             code, market="US", instrument_type="etf", data_date=us_day,
-            strength=score, signals=["凉转寒"], detail_source=f"fixture/{code}/detail",
+            strength=score, signals=["凉转寒"], detail_source=f"fixture/{code}-detail",
             leveraged=False,
         )
         for code, score in [

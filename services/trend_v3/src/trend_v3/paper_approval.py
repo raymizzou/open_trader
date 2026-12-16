@@ -24,7 +24,11 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import paper_cli
-from .collection_recovery import load_daily_pool
+from .collection_recovery import (
+    archived_originals_missing,
+    load_daily_pool,
+    verified_original_records,
+)
 from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
     HEX_SHA,
@@ -1877,6 +1881,8 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
     if scans:
         scan, pool = max(scans, key=lambda pair: instant(pair[0]["observed_at"]))
         later_manifests = []
+        if scan.get("originals_missing"):
+            return False
         resume_manifest = frozen_visual is None and scan.get("complete") is not True
         if resume_manifest:
             complete = [
@@ -1937,22 +1943,13 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
 
 def wave_pool_paths(evidence, report_date, launch):
     daily_pool = evidence / report_date / "pool"
-    if os.path.lexists(daily_pool):
-        try:
-            if daily_pool.is_symlink() or not daily_pool.is_dir() or any(
-                path.is_symlink() or not path.name.startswith(".tmp")
-                for path in daily_pool.iterdir()
-            ):
-                return [daily_pool]
-            require_private_dir(daily_pool)
-        except OSError:
-            return [daily_pool]
     glob = (
         f"visual-evidence-pool-{launch}.json"
         if launch
         else "visual-evidence-pool-*.json"
     )
-    return sorted((evidence / report_date).glob(glob))
+    legacy = sorted((evidence / report_date).glob(glob))
+    return [daily_pool, *legacy] if os.path.lexists(daily_pool) else legacy
 
 
 def _board_time(raw, start, end):
@@ -2243,17 +2240,29 @@ def wave_readiness(report_date, artifacts, now, paths):
         return result
     projection, selection, verification = artifacts
     pools = []
+    daily = None
+    cutoff = instant(verification.get("cutoff"))
     for path in paths:
         if path.name == "pool":
             try:
                 if not path.is_dir():
                     raise ValueError("daily pool is not a directory")
-                pools.append(load_daily_pool(path, report_date))
+                daily = load_daily_pool(path, report_date)
+                for kind in (
+                    "member_observations", "series_observations",
+                    "subpool_observations",
+                ):
+                    daily[kind] = verified_original_records(path.parent, daily[kind])
+                pools.append(daily)
             except (OSError, ValueError) as error:
                 raise ValueError("invalid daily visual evidence pool") from error
-        else:
-            pools.append(read_json(path))
-    cutoff = instant(verification.get("cutoff"))
+    if daily is not None and any(
+        cutoff is not None and (at := instant(board.get("observed_at"))) is not None
+        and at <= cutoff for board in daily["board_observations"]
+    ):
+        pools = [daily]
+    else:
+        pools.extend(read_json(path) for path in paths if path.name != "pool")
     report_day = day(report_date)
     midnight = datetime.combine(report_day, time(0), TAIPEI)
     start, end = midnight - timedelta(hours=8), midnight + timedelta(hours=16)
@@ -2357,6 +2366,7 @@ def wave_readiness(report_date, artifacts, now, paths):
     )
     board_waiting = (
         latest.get("page_indicator") == "flashing_yellow"
+        or archived_originals_missing(paths[0].parent, latest)
         or board_timestamp is None
         or not start <= board_timestamp < end
         or (cutoff is not None and board_timestamp > cutoff)

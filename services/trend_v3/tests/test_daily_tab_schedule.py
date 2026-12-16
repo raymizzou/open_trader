@@ -16,7 +16,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from trend_v3.collection_recovery import POOL_KINDS, load_daily_pool, write_pool_record
+from trend_v3.collection_recovery import (
+    POOL_KINDS,
+    capture_original_refs,
+    load_daily_pool,
+    write_pool_record,
+)
 
 SERVICE = Path(__file__).resolve().parents[1]
 PIN = "f" * 40
@@ -265,6 +270,9 @@ def host(tmp_path, monkeypatch):
         command = [*shlex.split(entry[1]), *extra, action, str(evidence)]
         if slot:
             command[command.index("--slot") + 1] = slot
+        day = command[command.index("--day") + 1]
+        if action in ("board", "members"):
+            record_fixture_originals(root / "reports/_evidence" / day, payload)
         result = offline(
             command, capture_output=True, text=True, timeout=10,
             env=os.environ | {"HOME": str(home)},
@@ -1019,16 +1027,31 @@ def snapshot_pool(path):
     return {record.name: record.read_bytes() for record in path.glob("*.json")}
 
 
+def record_fixture_originals(day_dir, record):
+    for ref in capture_original_refs(record):
+        relative = Path(ref.split("#", 1)[0])
+        if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+            continue
+        path = day_dir / relative
+        if path.exists() or path.is_symlink():
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.write_bytes(b"{}" if path.suffix == ".json" else b"offline fixture frame")
+        path.chmod(0o600)
+
+
 def write_pool_fixture(path, pool):
     # Tests use this only to forge or replay observations in isolated evidence.
     for file in path.glob("*.json"):
         file.unlink()
     for kind in POOL_KINDS:
         for index, record in enumerate(pool.get(kind, ())):
+            record_fixture_originals(path.parent, record)
             file = path / f"{kind}-{index:04}.json"
             file.write_text(json.dumps({
                 "schema_version": pool["schema_version"],
                 "report_date": pool["report_date"], "kind": kind, "record": record,
+                "launch": record.get("launch"),
             }))
             file.chmod(0o600)
 
@@ -3526,6 +3549,19 @@ def test_visual_pool_rejects_observations_outside_report_day_window(host, replac
         acquisition | {"shared_day_pool": False}, replacement.day, receipt["launch"],
         replacement.at.isoformat(), "2026-12-01T16:30+08:00",
     ) == {"status": "workflow_failed", "reason": "observation_outside_launch"}
+    invalid_proofs = (
+        ({key: value for key, value in acquisition.items()
+          if key != "observed_launch"}, "2026-12-01T16:30+08:00"),
+        (acquisition | {"observed_launch": "e" * 32}, "2026-12-01T16:30+08:00"),
+        (acquisition | {"observed_at": "2026-12-01T16:02:00+08:00"},
+         "2026-12-01T16:30+08:00"),
+        (acquisition, "2026-12-01T16:10+08:00"),
+    )
+    for proof, cutoff in invalid_proofs:
+        assert control().fresh_board(
+            proof, replacement.day, receipt["launch"],
+            replacement.at.isoformat(), cutoff, pool=pool,
+        ) == {"status": "workflow_failed", "reason": "observation_outside_launch"}
     for outside in ("2026-12-01T15:59:59+08:00", "2026-12-02T16:00:00+08:00"):
         invalid = write_pool_record(
             pool, replacement.day, "board_observations",

@@ -9,7 +9,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
-from .collection_recovery import leaf_matches_retained_anchor, retained_subpool_anchor
+from .collection_recovery import (
+    direct_subpool_binding,
+    leaf_matches_retained_anchor,
+    retained_subpool_anchor,
+)
 from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
     HEX_SHA,
@@ -400,10 +404,13 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=(),
             binding = retained_subpool_anchor(
                 manifest, prior_manifests, name, direction, since=since,
             )
-        if binding is None:
-            return None
-        anchor = instant(binding[0])
-        readings = [
+        direct = [
+            (stamp, leaf) for leaf in leaves if leaf.get(kind) == name
+            and (stamp := instant(leaf.get("observed_at"))) is not None
+            and kind == "subpool" and direct_subpool_binding(leaf, manifest, since)
+        ]
+        anchor = instant(binding[0]) if binding else None
+        readings = direct or [
             (stamp, leaf)
             for leaf in leaves
             if leaf.get(kind) == name
@@ -422,7 +429,9 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=(),
             or scan_has_identity_conflict(leaf)
             or leaf.get("withdrawn")
             or leaf.get("version") != manifest.get("version")
-            or not leaf_matches_retained_anchor(leaf, manifest, binding)
+            or (
+                not direct and not leaf_matches_retained_anchor(leaf, manifest, binding)
+            )
             or leaf.get("member_targets") != manifest.get("member_targets")
             or (all(identity) and leaf.get(f"{kind}_identity") != identity)
             or any(

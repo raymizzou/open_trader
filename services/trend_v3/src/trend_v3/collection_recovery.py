@@ -13,7 +13,12 @@ from time import time_ns
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from .market_calendars import cash_calendar_market, market_component_floor
+from .market_calendars import (
+    cash_calendar_market,
+    market_component_floor,
+    target_dates,
+    valid_date,
+)
 from .paper_authority import private_bytes, require_private_dir
 from .paper_evidence import (
     SIGNALS,
@@ -23,13 +28,19 @@ from .paper_evidence import (
     parent_temperature_direction_ok,
     parse_row_signals,
     strength_meets_direction,
+    strength_score,
 )
 
 POOL_KINDS = (
     "board_observations", "member_observations", "series_observations",
     "subpool_observations",
 )
-POOL_METADATA = ("reuse_summary", "collection_metrics")
+POOL_METADATA = ("reuse_summary", "collection_metrics", "calendar_updates")
+ORIGINAL_FIELDS = (
+    "source", "original_ref", "page_evidence", "head_evidence", "tail_evidence",
+    "detail_source", "removed_evidence", "non_instrument_evidence",
+    "reconciliation_evidence",
+)
 
 
 def daily_pool_dir(evidence_root: Path, day: str) -> Path:
@@ -157,9 +168,12 @@ def load_daily_pool(path: Path, day: str, *, launch: str | None = None) -> dict:
             if type(record.get("complete")) is not bool:
                 raise ValueError("invalid visual evidence observation completeness")
         launch = envelope.get("launch")
-        if kind == "board_observations" and isinstance(launch, str):
-            if re.fullmatch(r"[a-f0-9]{32}", launch):
-                record = record | {"launch": launch}
+        if kind in POOL_KINDS:
+            record = record | {"originals_on_disk": True}
+        if kind == "board_observations":
+            record = {key: value for key, value in record.items() if key != "launch"}
+            if isinstance(launch, str) and re.fullmatch(r"[a-f0-9]{32}", launch):
+                record["launch"] = launch
         records.append((observed, entry.name, kind, record))
     for _, _, kind, record in sorted(records):
         if kind in POOL_KINDS:
@@ -280,10 +294,21 @@ def _overlap_problem(previous, current):
 def _business_row(row):
     fields = (
         "identity", "market", "instrument_type", "instrument_id", "code", "name",
-        "strength", "temperature", "signals", "data_date", "row_date", "removed",
+        "temperature", "data_date", "row_date", "removed",
         "withdrawn", "section_group", "expiry_group", "inverse_proxy", "leveraged",
+        "version", "indicator", "requires_series_drilldown", "currency",
+        "inverse_factor",
     )
-    return {key: row[key] for key in fields if key in row}
+    facts = {key: row[key] for key in fields if key in row}
+    if "strength" in row:
+        score = strength_score(row["strength"])
+        facts["strength"] = score if score is not None else row["strength"]
+    if "signals" in row or "labels" in row:
+        valid, signals = parse_row_signals(row)
+        facts["signals"] = signals if valid else {
+            key: row[key] for key in ("signals", "labels") if key in row
+        }
+    return facts
 
 
 def _consistent_value(pages, *keys):
@@ -389,6 +414,10 @@ class PageCheckpointStore:
             problem = {"reason": "scope_mismatch"}
         else:
             problem = self._page_problem(page, previous, merged)
+            if problem is None and page.get("tail_seen") is True:
+                rows = list((merged | _page_rows(page)).values())
+                if reason := self._tail_problem([*pages, page], rows):
+                    problem = {"reason": reason}
         if problem is not None:
             return self._reject_page(directory, index, problem)
         try:
@@ -399,7 +428,7 @@ class PageCheckpointStore:
                     directory, index, {"reason": "conflicting_page"},
                 )
         meta = self._metadata(directory)
-        if not pages or meta.get("status") == "skipped_with_gap":
+        if not pages or meta.get("status") in ("skipped_with_gap", "hard_stop"):
             _atomic_json(directory / "meta.json", {
                 "status": "collecting", "scope_binding": binding,
                 "rejected_attempts": meta.get("rejected_attempts", []),
@@ -481,15 +510,8 @@ class PageCheckpointStore:
         if not gaps:
             if not tail_seen:
                 gaps.append({"reason": "missing_tail"})
-            elif not _counts_match(pages, rows):
-                gaps.append({"reason": "count_mismatch"})
-            elif any(self._missing_adjustment_proof(pages, flag, proof)
-                     for flag, proof in (
-                         ("removed_count", "removed_evidence"),
-                         ("non_instrument_count", "non_instrument_evidence"),
-                         ("tail_reconciled", "reconciliation_evidence"),
-                     )):
-                gaps.append({"reason": "invalid_count_original"})
+            elif reason := self._tail_problem(pages, rows):
+                gaps.append({"reason": reason})
         if not isinstance(metadata, dict):
             gaps.append({"reason": "invalid_checkpoint_metadata"})
             metadata = {}
@@ -514,6 +536,48 @@ class PageCheckpointStore:
             "rejected_attempts": attempts,
             "prior_gaps": metadata.get("prior_gaps", []),
         }
+
+    def _tail_problem(self, pages, rows):
+        if not _counts_match(pages, rows):
+            return "count_mismatch"
+        if any(self._missing_adjustment_proof(pages, flag, proof) for flag, proof in (
+            ("removed_count", "removed_evidence"),
+            ("non_instrument_count", "non_instrument_evidence"),
+            ("tail_reconciled", "reconciliation_evidence"),
+        )):
+            return "invalid_count_original"
+        return None
+
+    def matches_submission(self, checkpoint, payload, *, row_field):
+        rows = payload.get(row_field)
+        if not isinstance(rows, list):
+            return False
+        identities = [_row_identity(row) for row in rows]
+        if None in identities or len(set(identities)) != len(rows):
+            return False
+        saved_rows = checkpoint["rows"]
+        coverage = (
+            "header_count", "member_count", "removed_count", "non_instrument_count",
+            "tail_reconciled", "section_groups", "expiry_groups", "page_indicator",
+        )
+        pages = checkpoint["pages"]
+        return (
+            [_business_row(row) for row in rows]
+            == [_business_row(row) for row in saved_rows]
+            and payload.get("tail_seen") is True
+            and instant(payload.get("page_timestamp"))
+            == instant(pages[-1]["page_timestamp"])
+            and all(payload.get(key) == _consistent_value(pages, key)
+                    for key in coverage)
+            and self._tail_problem([payload], rows) is None
+            and all(_original_status(self.day_dir, payload.get(key)) == "valid"
+                    for key in ("source", "tail_evidence"))
+            and all(
+                _original_status(self.day_dir, row[key]) == "valid"
+                for row in rows for key in ("source", "detail_source", "original_ref")
+                if key in row
+            )
+        )
 
     def _missing_adjustment_proof(self, pages, flag, proof):
         if not any(page.get(flag) for page in pages):
@@ -588,10 +652,29 @@ class PageCheckpointStore:
             result["checkpoint_status"] = "finalized"
         return result
 
+    def record_retry(self, scope_key, at, reason, index, cap):
+        directory = self._prepare_scope(scope_key)
+        checkpoint = self.load_checkpoint(scope_key)
+        if type(index) is not int or index != len(checkpoint["pages"]):
+            raise ValueError("checkpoint retry requires the current page index")
+        if checkpoint["tail_seen"]:
+            raise ValueError("checkpoint retry cannot follow a completed tail")
+        retries = sum(
+            attempt["page_index"] == index and "observed_at" in attempt
+            and (attempt["reason"] == "session_lost") == (reason == "session_lost")
+            for attempt in checkpoint["rejected_attempts"]
+        )
+        if retries >= cap:
+            raise ValueError("checkpoint retry exceeds the recovery limit")
+        return self._reject_page(directory, index, {
+            "reason": reason, "observed_at": at.isoformat(),
+        })
+
     def mark_skipped_gap(self, scope_key, gap):
+        status = "hard_stop" if gap.get("reason") in HARD_STOPS else "skipped_with_gap"
         path = self._prepare_scope(scope_key)
         _atomic_json(path / "meta.json", self._metadata(path) | {
-            "status": "skipped_with_gap", "gap": gap,
+            "status": status, "gap": gap,
         })
         return self.load_checkpoint(scope_key)
 
@@ -681,6 +764,15 @@ def checkpoint_metrics(checkpoint):
         gap for gap in (*checkpoint["prior_gaps"], *checkpoint["gaps"])
         if "retry_used" in gap
     ]
+    policy = RecoveryPolicy()
+    recovered = [
+        attempt for attempt in checkpoint["rejected_attempts"]
+        if attempt["page_index"] < len(pages)
+    ]
+    recovery_limits = [
+        policy.max_session_recoveries if attempt["reason"] == "session_lost"
+        else policy.max_scroll_retries for attempt in recovered
+    ]
     times = [*progress, *observed[-1:]]
     no_progress_ms = [
         round((after - before).total_seconds() * 1000)
@@ -693,10 +785,13 @@ def checkpoint_metrics(checkpoint):
         "frames_captured": len(set(sources)),
         "duplicate_reads": len(sources) - len(set(sources)),
         "retry_counts": {
-            "used": sum(gap["retry_used"] for gap in gaps),
-            "limit": max((gap["retry_limit"] for gap in gaps), default=0),
+            "used": len(recovered) + sum(gap["retry_used"] for gap in gaps),
+            "limit": max([0, *(gap["retry_limit"] for gap in gaps), *recovery_limits]),
         },
-        "timeout_count": sum(gap["timeout_count"] for gap in gaps),
+        "timeout_count": (
+            sum(gap["timeout_count"] for gap in gaps)
+            + sum(attempt["reason"] in TIMEOUTS for attempt in recovered)
+        ),
         "max_no_progress_ms": max(
             [0, *no_progress_ms, *(gap.get("max_no_progress_ms", 0) for gap in gaps)],
         ),
@@ -904,16 +999,38 @@ class BoundedCollectionRunner:
         return {**self.store.mark_skipped_gap(scope, gap), "status": "skipped_with_gap"}
 
 
+def capture_original_refs(record):
+    buckets = ("rows", *MEMBER_BUCKETS)
+    rows = [row for bucket in buckets for row in record.get(bucket, ())]
+    return list(dict.fromkeys(
+        value for proof in (record, *rows) if isinstance(proof, dict)
+        for key in ORIGINAL_FIELDS
+        if isinstance(value := proof.get(key), str) and value
+    ))
+
+
+def archived_originals_missing(day_dir, record):
+    if day_dir is None or record.get("originals_on_disk") is not True:
+        return False
+    refs = capture_original_refs(record)
+    return any(_original_status(day_dir, ref) != "valid" for ref in refs)
+
+
+def verified_original_records(day_dir, records):
+    return [
+        record | {"complete": False, "originals_missing": True}
+        if archived_originals_missing(day_dir, record) else record
+        for record in records
+    ]
+
+
 def verify_original_files(evidence_day_dir: Path, records: list[dict]) -> dict:
     result = {"valid": [], "missing": [], "invalid": [], "affected": []}
     checked = {}
     for record in records:
         paths = [
-            record[proof_field] for proof_field in (
-                "source", "page_evidence", "head_evidence", "tail_evidence",
-                "detail_source", "removed_evidence", "non_instrument_evidence",
-                "reconciliation_evidence",
-            ) if record.get(proof_field) is not None
+            record[proof_field] for proof_field in ORIGINAL_FIELDS
+            if record.get(proof_field) is not None
         ]
         affected = not paths
         for path in paths:
@@ -1038,7 +1155,7 @@ def retained_subpool_anchor(manifest, candidates, name, direction, *,
             stamp == anchor_at and instant(prior.get("page_timestamp")) == anchor_page
             and (
                 floor_valid(prior) if floor_valid is not None
-                else scan_after_close(prior, spec["identity"][0], {})
+                else scan_after_close(prior, spec["identity"][0], None)
             )
         ):
             found = True
@@ -1060,6 +1177,37 @@ def leaf_matches_retained_anchor(leaf, manifest, binding):
     return bool(at and page and at >= anchor_at and anchor_page <= page <= at)
 
 
+def direct_subpool_binding(leaf, manifest, since=None):
+    anchors = manifest.get("retained_manifest_anchors", {})
+    name = leaf.get("subpool")
+    if not isinstance(anchors, dict) or name not in anchors:
+        return None
+    direction = manifest.get("direction")
+    specs = _subpool_specs(manifest.get("members", ()), direction) or {}
+    spec = specs.get(name)
+    if (
+        spec is None or any(leaf.get(key) != manifest.get(key) for key in (
+            "group", "version", "row_date", "directory_group", "breadcrumb",
+            "member_targets",
+        ))
+        or leaf.get("subpool_identity") != spec["identity"]
+        or leaf.get("target_signal") != spec["target_signal"]
+        or leaf.get("proxy_mode") != spec["proxy_mode"]
+    ):
+        return None
+    binding = (
+        manifest.get("manifest_observed_at", manifest.get("observed_at")),
+        manifest.get("manifest_page_timestamp", manifest.get("page_timestamp")),
+    )
+    anchor, page = map(instant, binding)
+    epochs = (since, instant(manifest.get("direction_since")))
+    if not anchor or not page or page > anchor or any(
+        epoch is not None and epoch > anchor for epoch in epochs
+    ):
+        return None
+    return binding if leaf_matches_retained_anchor(leaf, manifest, binding) else None
+
+
 MEMBER_BUCKETS = ("members", "stale_members", "missing_date_proof_members")
 MEMBER_SCOPE = ("market", "instrument_type", "instrument_id", "subpool")
 
@@ -1072,13 +1220,33 @@ def _calendar_families(calendar):
     }
 
 
-def _calendar_target(calendar, market, default):
+def market_calendar_target(targets, market, default=None):
     family = cash_calendar_market(market)
     dates = {
-        target for name, target in calendar.get("targets", {}).items()
+        valid_date(target)
+        for name, target in targets.items()
         if cash_calendar_market(name) == family
     }
     return default if not dates else next(iter(dates)) if len(dates) == 1 else None
+
+
+def _verified_archived_calendars(record, report_day):
+    if not day(report_day):
+        return {}
+    observed = instant(record.get("observed_at"))
+    basis = (date.fromisoformat(report_day) - timedelta(days=1)).isoformat()
+    evidence = record.get("target_evidence", {})
+    return {
+        market: proof for market, proof in evidence.items()
+        if isinstance(proof, dict) and proof.get("state") == "verified"
+        and proof.get("report_date") == report_day and proof.get("basis_date") == basis
+        and isinstance(proof.get("source"), str) and proof["source"].strip()
+        and (
+            "observed_at" not in proof
+            or observed and (proof_at := instant(proof["observed_at"])) is not None
+            and proof_at <= observed
+        )
+    }
 
 
 def _matching_corrections(rows, changes):
@@ -1108,6 +1276,7 @@ def recompute_local_member_changes(evidence_day_dir, rows, changes, *,
     result = {
         "members": [], "hits": [], "pending_details": [], "missing_originals": [],
         "updated_rows": [], "pending_detail_keys": [], "pending_detail_rows": [],
+        "missing_date_proof_members": [],
     }
     for index, old in enumerate(rows):
         member = old.get("instrument_id")
@@ -1119,9 +1288,12 @@ def recompute_local_member_changes(evidence_day_dir, rows, changes, *,
             continue
         result["members"].append(row)
         market = row.get("market")
-        if cash_calendar_market(market) in invalidated:
+        target = market_calendar_target(calendar.get("targets", {}), market)
+        if not target or cash_calendar_market(market) in invalidated:
+            result["missing_date_proof_members"].append(row | {
+                "status": "missing_date_proof", "applicable": False,
+            })
             continue
-        target = _calendar_target(calendar, market, row_date)
         effective = "long" if row.get("proxy_mode") == "inverse_long" else direction
         if (
             not day(target)
@@ -1169,8 +1341,10 @@ def build_same_edition_reuse_plan(
         return result
     calendar = calendar_context or {}
     market = current_board_row.get("market")
-    if cash_calendar_market(market) in _calendar_families(calendar) or (
-        _calendar_target(calendar, market, row_date) != row_date
+    target = market_calendar_target(calendar.get("targets", {}), market, row_date)
+    if (
+        cash_calendar_market(market) in _calendar_families(calendar)
+        or target != row_date
     ):
         return result
     observations = [
@@ -1221,21 +1395,41 @@ def build_same_edition_reuse_plan(
     else:
         rows = [row for bucket in MEMBER_BUCKETS for row in prior.get(bucket, ())]
         changed = False
-    available = []
+    missing_rows = []
     for row in rows:
         check = verify_original_files(evidence_day_dir, [{
             key: value for key, value in row.items() if key != "detail_source"
         }])
         result["missing_originals"].extend(check["missing"] + check["invalid"])
         if check["affected"]:
-            result["pending_details"].append(row["instrument_id"])
-        else:
-            available.append(row)
+            missing_rows.append(row)
     corrections = manifest.get("member_changes", ())
-    recomputed = recompute_local_member_changes(
-        evidence_day_dir, available, corrections, direction=direction,
-        row_date=row_date, calendar_context=calendar,
+    report_day = evidence_day_dir.name
+    original_calendars = _verified_archived_calendars(prior, report_day)
+    proof_targets = (
+        target_dates(report_day, original_calendars) if original_calendars else {}
     )
+    effective_targets = dict(calendar.get("targets", {}))
+    explicit_families = set(map(cash_calendar_market, effective_targets))
+    effective_targets.update({
+        market: target for market, target in proof_targets.items()
+        if cash_calendar_market(market) not in explicit_families
+    })
+    recomputed = recompute_local_member_changes(
+        evidence_day_dir, rows, corrections, direction=direction,
+        row_date=row_date, calendar_context=calendar | {"targets": effective_targets},
+    )
+    for row in missing_rows:
+        identity = tuple(row.get(key) for key in MEMBER_SCOPE)
+        if identity not in recomputed["pending_detail_keys"]:
+            recomputed["pending_detail_keys"].append(identity)
+            recomputed["pending_detail_rows"].append(row)
+            recomputed["pending_details"].append(row["instrument_id"])
+    pending_identities = set(recomputed["pending_detail_keys"])
+    recomputed["hits"] = [
+        row for row in recomputed["hits"]
+        if tuple(row.get(key) for key in MEMBER_SCOPE) not in pending_identities
+    ]
     result["pending_details"].extend(recomputed["pending_details"])
     result["missing_originals"].extend(recomputed["missing_originals"])
     result["missing_originals"] = list(dict.fromkeys(result["missing_originals"]))
@@ -1255,6 +1449,15 @@ def build_same_edition_reuse_plan(
 
 
 def scan_after_close(scan, default_market, calendar):
+    if calendar is None:
+        observed = instant(scan.get("observed_at"))
+        local = observed.astimezone(ZoneInfo("Asia/Taipei")) if observed else None
+        report_day = (
+            (local.date() + timedelta(days=int(local.hour >= 16))).isoformat()
+            if local else None
+        )
+        proofs = _verified_archived_calendars(scan, report_day)
+        calendar = {"proofs": proofs}
     market = scan.get("market") or default_market
     family = cash_calendar_market(market)
     if family in _calendar_families(calendar):
@@ -1286,11 +1489,22 @@ def _reuse_subpool_rows(day_dir, prior, specs, prior_specs, pool, result, *,
             if leaf.get("subpool") == name and leaf.get("group") == prior["group"]
             and leaf.get("version") == prior["version"]
             and leaf.get("row_date") == prior["row_date"]
-            and leaf_matches_retained_anchor(leaf, prior, binding)
+            and (
+                direct_subpool_binding(leaf, prior, since)
+                or leaf_matches_retained_anchor(leaf, prior, binding)
+            )
+            and all(leaf.get(key) == prior.get(key) for key in (
+                "directory_group", "breadcrumb", "member_targets",
+            ))
             and leaf.get("subpool_identity") == spec["identity"]
             and leaf.get("target_signal") == spec["target_signal"]
             and leaf.get("proxy_mode") == spec["proxy_mode"]
         ] if spec == prior_specs.get(name) else []
+        direct = [
+            leaf for leaf in readings if direct_subpool_binding(leaf, prior, since)
+        ]
+        if direct:
+            readings = direct
         if not readings or not readings[-1].get("complete"):
             result["pending_subpools"].append(name)
             continue

@@ -1286,11 +1286,11 @@ def test_archived_flashing_board_waits_until_green_observation(tmp_path):
     import sys
     from pathlib import Path
 
-    from test_daily_tab_schedule import board, group
+    from test_daily_tab_schedule import board, group, record_fixture_originals
     from test_paper_crypto_plan import save_crypto_bridge
     from test_paper_entry import DATA_DAY, NATIVE_LAUNCH, private_input
 
-    from trend_v3.collection_recovery import load_daily_pool
+    from trend_v3.collection_recovery import load_daily_pool, write_pool_record
     from trend_v3.market_calendars import builtin_applicability
 
     root, _, revision, report, selection, native = crypto_bridge(tmp_path)
@@ -1307,17 +1307,13 @@ def test_archived_flashing_board_waits_until_green_observation(tmp_path):
     pool = service.evidence / DAY / "pool"
 
     def archive(hour, indicator, *, complete=True):
-        source = private_input(
-            service.evidence / DAY,
-            "board-input.json",
-            board(
-                f"{DATA_DAY}T{hour:02}:01:00",
-                f"{DATA_DAY}T{hour:02}:00:00+08:00",
-                [parent],
-                complete=complete,
-                indicator=indicator,
-            ),
+        payload = board(
+            f"{DATA_DAY}T{hour:02}:01:00",
+            f"{DATA_DAY}T{hour:02}:00:00+08:00", [parent],
+            complete=complete, indicator=indicator,
         )
+        record_fixture_originals(service.evidence / DAY, payload)
+        source = private_input(service.evidence / DAY, "board-input.json", payload)
         result = subprocess.run(
             [
                 sys.executable,
@@ -1347,6 +1343,17 @@ def test_archived_flashing_board_waits_until_green_observation(tmp_path):
     assert not service.database.exists() and not broker.calls
     flashing = load_daily_pool(pool, DAY)["board_observations"][-1]
     assert flashing["page_indicator"] == "flashing_yellow"
+    _wave_pool(service, board_observations=[flashing])
+    [original] = pool.glob("board_observations-*.json")
+    original.unlink()
+    write_pool_record(
+        pool, DAY, "collection_metrics", {"observed_at": flashing["observed_at"]},
+        launch=NATIVE_LAUNCH,
+    )
+    waiting = service.inspect_report(DAY)
+    assert waiting["ready_classes"] == ["A股"]
+    assert waiting["openings_ready"] is False and waiting["plan_id"] is None
+    assert not broker.calls
 
     archive(18, "green")
     ready = service.inspect_report(DAY)
@@ -2115,17 +2122,28 @@ def test_wave_expansion_preserves_pending_intraday_dispatch(
     )
 
 
-def cli_wave_case(home, monkeypatch, capsys, *, at=None, make_plan=True):
+def cli_wave_case(home, monkeypatch, capsys, *, at=None, make_plan=True,
+                  ready_board=False):
     import json
     from datetime import timedelta
     from types import SimpleNamespace
 
     from test_paper_crypto_exec import FilledOpenD
+    from test_paper_crypto_plan import save_crypto_bridge
 
     from trend_v3 import paper_approval, paper_cli
+    from trend_v3.market_calendars import builtin_applicability
 
     clock = SimpleNamespace(now=at or test_paper_entry.OPEN - timedelta(seconds=20))
-    root, live, *_ = crypto_bridge(home, eth=True, stock=True, cutoff=clock.now)
+    root, live, revision, report, selection, native = crypto_bridge(
+        home, eth=True, stock=True, cutoff=clock.now,
+    )
+    if ready_board:
+        report["collection"]["parent_board"]["groups"].append({
+            "name": "A股", "market": "CN", "strength": 50,
+            "row_date": builtin_applicability(DAY)["targets"]["CN"],
+        })
+        save_crypto_bridge(revision, report, selection, native)
     upload = home / ".config/trend-animals/daily-state" / f"{DAY}.upload.json"
     receipt = json.loads(upload.read_bytes())
     sdk = FilledOpenD()
@@ -2199,6 +2217,43 @@ def test_daemon_rechecks_wave_before_dispatching_approved_opening(
     [outcome] = case.service.dispatch_due_openings(DAY)
     assert outcome["state"] == "filled"
     assert [order["code"] for order in case.sdk.writes] == ["US.ABC"]
+
+
+def test_daily_pool_metadata_preserves_legacy_flashing_opening_block(
+    tmp_path, monkeypatch, capsys,
+):
+    from trend_v3 import paper_approval
+    from trend_v3.collection_recovery import write_pool_record
+
+    readiness = paper_approval.wave_readiness
+    case = cli_wave_case(tmp_path, monkeypatch, capsys, ready_board=True)
+    initial = case.service.inspect_report(DAY)
+    [stock] = [item for item in initial["items"] if item["code"] == "US.ABC"]
+    assert case.service.decide(**request_for(stock, initial))["item"]["state"] == (
+        "queued_preopen"
+    )
+    monkeypatch.setattr(paper_approval, "wave_readiness", readiness)
+    updated = f"{test_paper_entry.DATA_DAY}T17:00:00+08:00"
+    flashing = {
+        "page_indicator": "flashing_yellow", "page_timestamp": updated,
+        "observed_at": updated, "rows": [], "complete": False,
+    }
+    legacy = _wave_pool(case.service, board_observations=[flashing])
+    assert case.service.inspect_report(DAY)["openings_ready"] is False
+    pool = legacy.parent / "pool"
+    write_pool_record(pool, DAY, "collection_metrics", {"observed_at": updated})
+    assert case.service.inspect_report(DAY)["openings_ready"] is False
+    case.clock.now = test_paper_entry.OPEN
+    [outcome] = case.service.dispatch_due_openings(DAY)
+    assert outcome["reason"] == "wave_not_ready"
+    assert not case.sdk.writes
+    green = f"{test_paper_entry.DATA_DAY}T17:01:00+08:00"
+    write_pool_record(pool, DAY, "board_observations", flashing | {
+        "page_indicator": "green", "observed_at": green,
+        "page_timestamp": green, "complete": True,
+    })
+    restored = case.service.inspect_report(DAY)
+    assert restored["openings_ready"] is True, restored
 
 
 @pytest.mark.parametrize("invalid", ["file", "dangling", "unreadable", "corrupt"])

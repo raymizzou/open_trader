@@ -18,6 +18,10 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+from trend_v3.collection_recovery import (  # noqa: E402
+    archived_originals_missing,
+    load_daily_pool,
+)
 from trend_v3.market_calendars import (  # noqa: E402
     builtin_applicability,
     cash_calendar_market,
@@ -1829,7 +1833,28 @@ def unavailable_board(proof, observed, reason, cutoff):
     return result
 
 
-def fresh_board(proof, day, launch, launched_at, cutoff):
+def shared_board_observed(pool, day, observed_at, source_launch):
+    if (
+        observed_at is None or pool is None or not pool.is_dir()
+        or not isinstance(source_launch, str)
+    ):
+        return False
+    if re.fullmatch(r"[a-f0-9]{32}", source_launch) is None:
+        return False
+    try:
+        boards = load_daily_pool(pool, day)["board_observations"]
+    except (OSError, ValueError):
+        return False
+    observed = datetime.fromisoformat(observed_at)
+    return any(
+        datetime.fromisoformat(board["observed_at"]) == observed
+        and board.get("launch") == source_launch
+        and not archived_originals_missing(pool.parent, board)
+        for board in boards
+    )
+
+
+def fresh_board(proof, day, launch, launched_at, cutoff, *, pool=None):
     if (
         proof.get("mode") != "fresh"
         or proof.get("report_date") != day
@@ -1843,20 +1868,16 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
     source_launch = proof.get("observed_launch")
     in_launch = observed_by(launched_at, observed_at)
     shared_scope = (
-        shared and confirmation_time(cutoff) is not None
+        shared and observed_by(launched_at, cutoff)
         and datetime.fromisoformat(cutoff) < end
+        and shared_board_observed(pool, day, observed_at, source_launch)
     )
     if (
         not observed_at
         or not start <= datetime.fromisoformat(observed_at) < end
-        or not (in_launch or shared_scope)
+        or not (shared_scope if shared else in_launch)
         or (cutoff is not None and not observed_by(observed_at, cutoff))
-        or (
-            "observed_launch" in proof and not (
-                shared and isinstance(source_launch, str)
-                and re.fullmatch(r"[a-f0-9]{32}", source_launch)
-            )
-        )
+        or (not shared and "observed_launch" in proof)
     ):
         return {"status": "workflow_failed", "reason": "observation_outside_launch"}
     if proof.get("attempted") is not True:
@@ -1951,7 +1972,7 @@ def fresh_board(proof, day, launch, launched_at, cutoff):
     return result
 
 
-def read_board_result(path, day, launch, launched_at, cutoff):
+def read_board_result(path, day, launch, launched_at, cutoff, *, pool=None):
     if path is None:
         return {"status": "workflow_failed", "reason": "missing_acquisition_proof"}
     try:
@@ -1963,7 +1984,7 @@ def read_board_result(path, day, launch, launched_at, cutoff):
         return {"status": "workflow_failed", "reason": "invalid_acquisition_proof"}
     if not isinstance(proof, dict):
         return {"status": "workflow_failed", "reason": "invalid_acquisition_proof"}
-    result = fresh_board(proof, day, launch, launched_at, cutoff)
+    result = fresh_board(proof, day, launch, launched_at, cutoff, pool=pool)
     result["proof_sha256"] = hashlib.sha256(raw).hexdigest()
     return result
 
@@ -1992,6 +2013,7 @@ def closeout(args):
     if mode == "fresh":
         acquisition = read_board_result(
             args.proof, args.day, args.launch, launched_at, context.get("completed_at"),
+            pool=args.state.parent / "pool",
         )
         status = acquisition["status"]
     elif (

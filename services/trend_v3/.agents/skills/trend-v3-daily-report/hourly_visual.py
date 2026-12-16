@@ -30,14 +30,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 from trend_v3.candidate_channel import classify_candidate_channel  # noqa: E402
 from trend_v3.collection_recovery import (  # noqa: E402
     HARD_STOPS,
-    POOL_METADATA,
+    ORIGINAL_FIELDS,
+    TIMEOUTS,
     PageCheckpointStore,
+    RecoveryPolicy,
+    archived_originals_missing,
     build_same_edition_reuse_plan,
+    capture_original_refs,
     checkpoint_metrics,
     daily_pool_dir,
+    direct_subpool_binding,
     leaf_matches_retained_anchor,
     load_daily_pool,
+    market_calendar_target,
     retained_subpool_anchor,
+    verified_original_records,
     verify_original_files,
     write_pool_record,
 )
@@ -1643,14 +1650,7 @@ def strict_member_targets_for(row_date, member_targets):
 
 
 def member_target_for_market(member_targets, market, default=None):
-    family = cash_calendar_market(market)
-    matches = {
-        valid_date(target) for label, target in member_targets.items()
-        if cash_calendar_market(label) == family
-    }
-    if not matches:
-        return default
-    return matches.pop() if len(matches) == 1 else None
+    return market_calendar_target(member_targets, market, default)
 
 
 def allows_unmapped_parent_match(record, row_date, member_targets):
@@ -2563,21 +2563,6 @@ def record_member_watermark(
         }
 
 
-ORIGINAL_FIELDS = (
-    "source", "head_evidence", "page_evidence", "tail_evidence", "detail_source",
-    "removed_evidence", "non_instrument_evidence", "reconciliation_evidence",
-)
-
-
-def capture_original_refs(payload):
-    rows = [row for bucket in MEMBER_BUCKETS for row in payload.get(bucket, ())]
-    return list(dict.fromkeys(
-        value for proof in (payload, *rows) if isinstance(proof, dict)
-        for key in ORIGINAL_FIELDS
-        if isinstance(value := proof.get(key), str) and value
-    ))
-
-
 def tracked_original_refs(day_dir, payload):
     refs = capture_original_refs(payload)
     for ref in refs:
@@ -2594,15 +2579,6 @@ def missing_frame_refs(day_dir, refs):
     return bool(refs and verify_original_files(
         day_dir, [{"source": path} for path in refs],
     )["affected"])
-
-
-def archived_originals_missing(day_dir, record):
-    if day_dir is None:
-        return False
-    refs = capture_original_refs(record)
-    if record.get("originals_on_disk") is True:
-        return missing_frame_refs(day_dir, refs)
-    return False
 
 
 def reopen_missing_originals(state, scope, args):
@@ -3295,8 +3271,8 @@ COUNT_PROOF = (
 )
 BOARD_PROOF = ("app", "page", "group", "header_count", "page_indicator", *COUNT_PROOF)
 BOARD_ROW = (
-    "name", "strength", "row_date", "version", "source", "market", "indicator",
-    "temperature",
+    "name", "strength", "row_date", "version", "market", "indicator", "temperature",
+    *ORIGINAL_FIELDS,
 )
 
 
@@ -3364,7 +3340,7 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         # Keep the original per-row provenance for each verified fact.
         members = payload.get("members")
         sources = {
-            tuple(row[field] for field in IDENTITY): row["source"]
+            tuple(row[field] for field in IDENTITY): select_fields(row, ORIGINAL_FIELDS)
             for row in members if isinstance(row, dict)
             and all(board_text(row.get(field)) for field in (*IDENTITY, "source"))
         } if isinstance(members, list) else {}
@@ -3451,9 +3427,8 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
             normalized = select_fields(row, member_fields)
             if row.get("status") == CONFLICTING_IDENTITY:
                 normalized["status"] = CONFLICTING_IDENTITY
-            if "source" not in normalized:
-                normalized["source"] = sources[tuple(row[field] for field in IDENTITY)]
-            rows.append(normalized)
+            reference = sources.get(tuple(row[field] for field in IDENTITY), {})
+            rows.append(normalized | reference)
         record.update(version=candidate["version"], row_date=candidate["row_date"],
                       complete=status != "partial", members=rows)
     else:
@@ -3462,8 +3437,6 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         page_timestamp=page_time(payload).isoformat(), observed_at=observed.isoformat(),
     )
     path = daily_pool_dir(args.state.parent, args.day)
-    if tracked_original_refs(path.parent, record):
-        record["originals_on_disk"] = True
     if path.is_symlink() or (path.exists() and not path.is_dir()):
         raise ValueError(f"symlinked visual evidence path or invalid pool: {path}")
     pool = read_visual_pool(path, args.day) if path.exists() else {}
@@ -3540,6 +3513,7 @@ def pool_board_markets(boards):
 def eligible_observations(
     records, launched, end, cutoff, *,
     member_page=None, stale_watermarks=None, board_markets=None, board_records=(),
+    calendar_update=None,
 ):
     eligible = []
     report_day = end.date().isoformat()
@@ -3707,14 +3681,30 @@ def eligible_observations(
                     or record.get("expiry_group_schema") != 1
                 )
             )
+            targets_for_scan = record.get("reuse_member_targets", member_targets)
+            calendar_proofs = record.get("target_evidence")
+            if calendar_update and not directory:
+                update_targets, update_proofs = calendar_update
+                families = set(map(cash_calendar_market, update_targets))
+                targets_for_scan = (
+                    without_calendar_families(targets_for_scan or {}, families)
+                    | update_targets
+                )
+                calendar_proofs = (
+                    without_calendar_families(calendar_proofs or {}, families)
+                    | update_proofs
+                )
             buckets, complete = verified_members(
                 record, row_date, at.date().isoformat(), page=member_page,
-                legacy_series=legacy_series, member_targets=member_targets,
-                allow_unmapped_parent_match=allows_unmapped_parent_match(
-                    scan_scope, row_date, member_targets,
+                legacy_series=legacy_series, member_targets=targets_for_scan,
+                allow_unmapped_parent_match=(
+                    not calendar_update and not record.get("reuse_recomputed")
+                    and allows_unmapped_parent_match(
+                        scan_scope, row_date, targets_for_scan,
+                    )
                 ),
                 page_stamp=page,
-                calendar_proofs=record.get("target_evidence"), report_day=report_day,
+                calendar_proofs=calendar_proofs, report_day=report_day,
                 directory=directory, subpool_spec=subpool_spec,
                 class_direction=class_direction,
                 # Old pools used this type for unnamed outright futures.
@@ -3742,7 +3732,9 @@ def eligible_observations(
                 raise ValueError("invalid visual member rows or completeness proof")
             if cutoff is not None and at <= cutoff:
                 sources = {
-                    tuple(row[field] for field in IDENTITY): row["source"]
+                    tuple(row[field] for field in IDENTITY): select_fields(
+                        row, ORIGINAL_FIELDS,
+                    )
                     for row in members
                 }
                 record = record | ({"subpool_directory": True} if directory else {})
@@ -3753,7 +3745,7 @@ def eligible_observations(
                         dict(
                             zip(IDENTITY, identity),
                             data_date=fact.get("data_date", row_date),
-                            source=sources[identity], observed_at=record["observed_at"],
+                            observed_at=record["observed_at"], **sources[identity],
                         ) | fact
                         for identity, fact in rows.items()
                     ]
@@ -3853,7 +3845,7 @@ def same_page_board_subset(record, baseline):
     return True
 
 
-def project_visual_board(boards, report_day):
+def project_visual_board(boards, report_day, *, calendar_updates=(), originals=None):
     if not boards:
         return None, None
 
@@ -3865,8 +3857,14 @@ def project_visual_board(boards, report_day):
             instant(record["observed_at"]), instant(record["page_timestamp"]),
         ),
     )
+    unavailable = {
+        id(record) for record in observed_boards
+        if archived_originals_missing(originals, record)
+    }
     first_pages, first_rows, direction_history = {}, {}, {}
     for record in observed_boards:
+        if id(record) in unavailable:
+            continue
         page, at = record["page_timestamp"], record["observed_at"]
         first_pages.setdefault(page, at)
         for row in record["rows"]:
@@ -3888,9 +3886,16 @@ def project_visual_board(boards, report_day):
                 ))
 
     ordered = sorted(boards, key=page_order)
-    baseline = next((board for board in reversed(ordered) if board["complete"]), None)
+    baseline = next((
+        board for board in reversed(ordered)
+        if board["complete"] and id(board) not in unavailable
+    ), None)
     latest, rows = baseline or ordered[0], {}
     for record in ordered:
+        if id(record) in unavailable:
+            if baseline is None or page_order(record) >= page_order(baseline):
+                latest = record
+            continue
         if (
             baseline and record is not baseline
             and page_order(record) <= page_order(baseline)
@@ -3945,7 +3950,8 @@ def project_visual_board(boards, report_day):
             row["direction_since"] = since
     # Calendar proof follows observation order independently of the visual roster.
     calendar_boards = [
-        record for record in observed_boards if "member_targets" in record
+        record for record in observed_boards
+        if "member_targets" in record and id(record) not in unavailable
     ]
     calendar_context = {}
     if calendar_boards:
@@ -3953,9 +3959,14 @@ def project_visual_board(boards, report_day):
         for row in rows.values():
             if row.get("market") is None:
                 row["member_targets"] = latest_targets
+    calendar_reads = sorted(
+        [*calendar_boards, *calendar_updates],
+        key=lambda record: instant(record["observed_at"]),
+    )
+    if calendar_reads:
         proofs, proof_times, targets, withdrawn_families = {}, {}, {}, set()
         conflicting_families = set()
-        for record in calendar_boards:
+        for record in calendar_reads:
             readings = record.get("target_evidence", {})
             observed_at = record["observed_at"]
             updates = {
@@ -3995,13 +4006,17 @@ def project_visual_board(boards, report_day):
                 conflicting_families
             )
     complete = latest is baseline
+    if id(latest) in unavailable:
+        rows.clear()
     return select_fields(latest, (
         "app", "page", "group", "header_count", "source", "head_evidence",
         "page_evidence", "page_timestamp", "launch",
     )) | {
         "complete": complete, "status": "complete" if complete else "partial",
         "rows": list(rows.values()),
-        "first_observed_at": first_pages[latest["page_timestamp"]],
+        "first_observed_at": first_pages.get(
+            latest["page_timestamp"], latest["observed_at"],
+        ),
         "observed_at": max(
             (latest["observed_at"], *(row["observed_at"] for row in rows.values())),
             key=instant,
@@ -4249,6 +4264,7 @@ def project_subpool_coverage(
     binding = subpool_manifest_binding(
         scan, candidates, parent, specs, floor_valid, min_observed_at=min_observed_at,
     )
+    direct_matches = {}
     directory_ok = not archived_originals_missing(originals, scan)
     if manifest_current and binding is not None and directory_ok:
         bindings = {
@@ -4259,7 +4275,9 @@ def project_subpool_coverage(
             for name in active_specs
         }
         for record in subpool_scans:
-            spec = active_specs.get(record["subpool"])
+            child = record["subpool"]
+            spec = active_specs.get(child)
+            direct = direct_subpool_binding(record, scan, min_observed_at)
             if (
                 record["complete"] and spec is not None
                 and record["subpool_identity"] == spec["identity"]
@@ -4269,12 +4287,14 @@ def project_subpool_coverage(
                 and record.get("member_targets") == scan.get("member_targets")
                 and all(record[field] == scan[field]
                         for field in ("group", "version", "row_date"))
-                and leaf_matches_retained_anchor(
-                    record, scan, bindings[record["subpool"]],
+                and (
+                    direct
+                    or leaf_matches_retained_anchor(record, scan, bindings[child])
                 )
                 and floor_valid(record)
             ):
-                matched[record["subpool"]] = record
+                (direct_matches if direct else matched)[child] = record
+        matched.update(direct_matches)
     completed = []
     direct_hits, inverse_hits, classified = [], [], []
     for name, spec in active_specs.items():
@@ -4314,7 +4334,7 @@ def project_subpool_coverage(
         and directory_ok and not roster_expanded
         and not scan.get("missing_date_proof_members")
     )
-    return {
+    coverage = {
         "complete": complete,
         "pending_subpools": pending,
         "drilldown_candidates": classified,
@@ -4325,6 +4345,8 @@ def project_subpool_coverage(
             "zero_hit_complete": complete and not (direct_hits or inverse_hits),
         } | directory_scope,
     }
+
+    return coverage, direct_matches.keys() & set(completed)
 
 
 def class_member_page_identity(record):
@@ -4368,7 +4390,7 @@ def project_visual_classes(
     by_class = {}
     for scan in scans:
         by_class.setdefault(scan["group"], []).append(scan)
-    classes, historical = {}, {}
+    classes, historical, rebound_anchors = {}, {}, {}
     for name, readings in by_class.items():
         parent = parents.get(name)
         parent_ready = (
@@ -4433,12 +4455,19 @@ def project_visual_classes(
                     report_day, effective_proofs, proof_times,
                 )
 
-            result.update(project_subpool_coverage(
+            coverage, rebound = project_subpool_coverage(
                 scan, candidates, parent, subpool_scans,
                 manifest_current=scan in matching, floor_valid=floor_valid,
                 min_observed_at=direction_since, active_readings=active_readings,
                 originals=originals,
-            ))
+            )
+            result.update(coverage)
+            if rebound:
+                rebound_anchors[id(scan)] = {
+                    name: anchor
+                    for name, anchor in scan["retained_manifest_anchors"].items()
+                    if name not in rebound
+                }
         elif ambiguous_completion:
             result["complete"] = False
         elif scan["complete"]:
@@ -4551,7 +4580,7 @@ def project_visual_classes(
                 "status": "complete" if result["complete"] else "partial",
                 "pending_rescan": not result["complete"],
             }
-    return classes, historical
+    return classes, historical, rebound_anchors
 
 
 def scan_option_series_identities(scan, direction=None):
@@ -4601,12 +4630,22 @@ def matches_board_head(rows, baseline_rows, current):
 def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     path = daily_pool_dir(args.state.parent, args.day)
     legacy = args.state.parent / args.day / f"visual-evidence-pool-{args.launch}.json"
-    if not path.exists() and not path.is_symlink():
+    if path.exists() or path.is_symlink():
+        if not path.is_dir():
+            raise ValueError("invalid daily visual evidence pool")
+        daily = read_visual_pool(path, args.day)
+    else:
+        daily = None
+    if daily is not None and any(
+        instant(record["observed_at"]) <= observed
+        for record in daily["board_observations"]
+    ):
+        pool = daily
+    elif legacy.exists() or legacy.is_symlink():
         path = legacy
-    pool = (
-        read_visual_pool(path, args.day, args.launch)
-        if path.exists() or path.is_symlink() else None
-    )
+        pool = read_visual_pool(path, args.day, args.launch)
+    else:
+        pool = daily
     if not visual_scope(payload):
         return "unverified_scope"
     if updated is None or updated > observed:
@@ -4621,24 +4660,29 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     boards = [
         record for record in all_boards if instant(record["observed_at"]) <= observed
     ]
+    updates = reuse_calendar_updates(daily or {}, observed)
+    projected, baseline = project_visual_board(
+        boards, args.day, calendar_updates=updates, originals=path.parent,
+    )
+    calendar_update = member_calendar_update(projected, updates)
     stale_watermarks = pool_stale_class_watermarks(all_boards, args.day)
     board_markets = pool_board_markets(all_boards)
     member_scans = eligible_observations(
         pool["member_observations"], start, end, observed,
         member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
         board_markets=board_markets, board_records=all_boards,
+        calendar_update=calendar_update,
     )
     series_scans = eligible_observations(
         pool.get("series_observations", []), start, end, observed,
         member_page=SERIES_COMPONENTS, stale_watermarks=stale_watermarks,
-        board_markets=board_markets,
+        board_markets=board_markets, calendar_update=calendar_update,
     )
     subpool_scans = eligible_observations(
         pool.get("subpool_observations", []), start, end, observed,
         member_page=SUBPOOL_COMPONENTS, stale_watermarks=stale_watermarks,
-        board_markets=board_markets,
+        board_markets=board_markets, calendar_update=calendar_update,
     )
-    projected, baseline = project_visual_board(boards, args.day)
     if baseline is None or projected["complete"] is not True:
         return "incomplete_baseline"
     complete_rows = board_rows(baseline["rows"])
@@ -4667,6 +4711,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         return "pending_candidates"
     if (
         scope.get("unsettled_observed_at") is not None
+        or baseline.get("page_indicator") == "flashing_yellow"
         or any(row.get("indicator") not in (None, "green") for row in baseline["rows"])
     ):
         return "baseline_not_settled"
@@ -4718,7 +4763,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             archived_targets, {market: targets[market] for market in calendar_updates},
             withdrawn_now,
         )
-    classes, _ = project_visual_classes(
+    classes, _, _ = project_visual_classes(
         member_scans, projected, series_scans, subpool_scans=subpool_scans,
         report_day=args.day,
         effective_proofs=effective_proofs, proof_times=proof_times,
@@ -4926,8 +4971,9 @@ def probe_observation(state, args, payload, slot, observed, launched_at):
     return empty | {"status": "unchanged", "page_timestamp": updated.isoformat()}
 
 
-def projected_board_acquisition(board, baseline, day, launch, cutoff, *,
-                                shared_day_pool=False):
+def projected_board_acquisition(
+    board, baseline, day, launch, cutoff, *, daily_boards=(),
+):
     acquisition = {
         "mode": "fresh", "report_date": day, "launch": launch,
         "attempted": True, "board_api_calls": 0,
@@ -4958,10 +5004,6 @@ def projected_board_acquisition(board, baseline, day, launch, cutoff, *,
     acquisition.update(select_fields(
         proof, (*fields, "page_timestamp", "observed_at"),
     ))
-    if shared_day_pool:
-        acquisition["shared_day_pool"] = True
-        if re.fullmatch(r"[a-f0-9]{32}", proof.get("launch") or ""):
-            acquisition["observed_launch"] = proof["launch"]
     acquisition.update(
         coverage="complete" if complete else "partial", rows=list(rows.values()),
         page_evidence=next(
@@ -4979,7 +5021,29 @@ def projected_board_acquisition(board, baseline, day, launch, cutoff, *,
             tail_seen=False, tail_evidence=None,
             observed_at=max((board["observed_at"], *included_times), key=instant),
         )
+    source_launch = proof.get("launch") if complete else next((
+        reading.get("launch") for reading in reversed(daily_boards)
+        if reading["observed_at"] == acquisition["observed_at"]
+    ), None)
+    if (
+        daily_boards and source_launch != launch
+        and re.fullmatch(r"[a-f0-9]{32}", source_launch or "")
+    ):
+        acquisition.update(shared_day_pool=True, observed_launch=source_launch)
     return acquisition
+
+
+def reuse_calendar_updates(pool, cutoff):
+    readings = pool.get("_metadata_records", {}).get("calendar_updates", ())
+    return [entry for entry in readings if instant(entry["observed_at"]) <= cutoff]
+
+
+def member_calendar_update(board, updates):
+    if not board or not updates:
+        return None
+    targets = dict(board.get("calendar_targets", {}))
+    targets.update(dict.fromkeys(invalidated_calendar_families(board)))
+    return (targets, board.get("calendar_proofs", {})) if targets else None
 
 
 def export_visual_evidence(args):
@@ -5012,45 +5076,56 @@ def export_visual_evidence(args):
     boards = [
         record for record in all_boards if instant(record["observed_at"]) <= cutoff
     ]
+    updates = reuse_calendar_updates(pool, cutoff)
+    board, baseline = project_visual_board(
+        boards, day, calendar_updates=updates, originals=args.pool_input.parent,
+    )
+    calendar_update = member_calendar_update(board, updates)
     stale_watermarks = pool_stale_class_watermarks(all_boards, args.day)
     board_markets = pool_board_markets(all_boards)
     scans = eligible_observations(
         pool["member_observations"], start, end, cutoff,
         member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
         board_markets=board_markets, board_records=all_boards,
+        calendar_update=calendar_update,
     )
     series_scans = eligible_observations(
         pool.get("series_observations", []), start, end, cutoff,
         member_page=SERIES_COMPONENTS, stale_watermarks=stale_watermarks,
-        board_markets=board_markets,
+        board_markets=board_markets, calendar_update=calendar_update,
     )
     subpool_scans = eligible_observations(
         pool.get("subpool_observations", []), start, end, cutoff,
         member_page=SUBPOOL_COMPONENTS, stale_watermarks=stale_watermarks,
-        board_markets=board_markets,
+        board_markets=board_markets, calendar_update=calendar_update,
     )
-    board, baseline = project_visual_board(boards, day)
-    classes, historical = project_visual_classes(
+    classes, historical, rebound_anchors = project_visual_classes(
         scans, board, series_scans, subpool_scans=subpool_scans, report_day=day,
         originals=args.pool_input.parent,
     )
+    scans = [
+        record | {"retained_manifest_anchors": rebound_anchors[id(record)]}
+        if id(record) in rebound_anchors else record
+        for record in scans
+    ]
     result = {
         "schema_version": 1, "report_date": day, "launch": launch,
         "launched_at": launched.isoformat(), "cutoff": cutoff.isoformat(),
         "board_api_calls": 0, "board": board,
         "board_acquisition": projected_board_acquisition(
             board, baseline, day, launch, cutoff.isoformat(),
-            shared_day_pool=args.pool_input.is_dir(),
+            daily_boards=boards if args.pool_input.is_dir() else (),
         ),
         "classes": classes, "historical_classes": historical,
     }
-    if scans:
-        result["member_observations"] = scans
-    if series_scans:
-        result["series_observations"] = series_scans
-    if subpool_scans:
-        result["subpool_observations"] = subpool_scans
-    for field in POOL_METADATA:
+    for field, records in (
+        ("member_observations", scans),
+        ("series_observations", series_scans),
+        ("subpool_observations", subpool_scans),
+    ):
+        if records:
+            result[field] = verified_original_records(args.pool_input.parent, records)
+    for field in ("reuse_summary", "collection_metrics"):
         if field in pool.get("_metadata_records", {}):
             for summary in reversed(pool["_metadata_records"][field]):
                 at = instant(summary["observed_at"])
@@ -5070,9 +5145,26 @@ def export_visual_evidence(args):
     return result
 
 
+def checkpoint_hard_stop(state, args):
+    stop = state.get("checkpoint_hard_stop", {})
+    return (stop.get("day"), stop.get("launch")) == (args.day, args.launch)
+
+
+def checkpoint_retry_cap(reason):
+    policy = RecoveryPolicy()
+    if reason in HARD_STOPS:
+        return 0
+    if reason == "session_lost":
+        return policy.max_session_recoveries
+    return policy.max_scroll_retries
+
+
 def checkpoint_command(args, slot):
     store = PageCheckpointStore(args.state.parent, args.day)
     scope = args.scope_key
+    state = read_json(args.state) if args.state.exists() else {}
+    if args.op not in ("resume", "status") and checkpoint_hard_stop(state, args):
+        raise ValueError("checkpoint operation is blocked by a collection hard stop")
     if args.input is None:
         if args.op == "status":
             return store.load_checkpoint(scope)
@@ -5097,7 +5189,7 @@ def checkpoint_command(args, slot):
                 or any(type(value) is not int or value < 0 for value in (
                     used, limit, timeouts, elapsed, max_idle,
                 ))
-                or used > limit or (reason in HARD_STOPS and (used or limit))
+                or not used <= limit <= checkpoint_retry_cap(reason)
                 or max_idle > elapsed
             ):
                 raise ValueError("checkpoint skip requires retry and timeout counts")
@@ -5108,15 +5200,35 @@ def checkpoint_command(args, slot):
                 "last_verified_page": anchor.get("page_index"),
                 "last_verified_anchor": anchor.get("identity"),
             }
+            if reason in HARD_STOPS:
+                args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with state_lock(args.state):
+                    state = read_json(args.state) if args.state.exists() else {}
+                    if checkpoint_hard_stop(state, args):
+                        raise ValueError("checkpoint blocked by a collection hard stop")
+                    state["checkpoint_hard_stop"] = {
+                        "day": args.day, "launch": args.launch, "reason": reason,
+                    }
+                    save(args.state, state)
             snapshot = store.mark_skipped_gap(scope, gap)
             return publish_checkpoint_metrics(args, snapshot, payload, slot)
+        if state.get("login_blocked"):
+            raise ValueError("checkpoint append is blocked by login security")
+        reason = payload.get("reason")
+        if isinstance(reason, str) and (reason in TIMEOUTS or reason == "session_lost"):
+            at = instant(payload.get("observed_at"))
+            if not at or not slot <= at < slot + timedelta(hours=1):
+                raise ValueError("checkpoint retry observation is outside its slot")
+            response = store.record_retry(
+                scope, at, reason, payload.get("page_index"),
+                checkpoint_retry_cap(reason),
+            )
+            return store.load_checkpoint(scope) | response
         at = instant(payload.get("observed_at"))
         updated = page_time(payload)
         if not (at and slot <= at < slot + timedelta(hours=1) and updated
                 and updated <= at):
             raise ValueError("checkpoint page is outside its slot or page clock")
-        if args.state.exists() and read_json(args.state).get("login_blocked"):
-            raise ValueError("checkpoint append is blocked by login security")
         response = store.append_page(scope, payload)
         return store.load_checkpoint(scope) | response
     raise ValueError("checkpoint operation requires the matching input and scope")
@@ -5155,9 +5267,15 @@ def require_complete_checkpoint(args, state, payload):
     })
     if actual != saved["scope_binding"]:
         raise ValueError("visual submission does not match finalized checkpoint scope")
+    row_field = "members" if args.action == "members" else "rows"
+    stamp = page_time(payload)
+    if stamp is None or not store.matches_submission(
+        saved, payload | {"page_timestamp": stamp.isoformat()}, row_field=row_field,
+    ):
+        raise ValueError("visual submission does not match finalized checkpoint rows")
 
 
-def prepare_local_recomputation(path, result, manifest, leaves, current, at):
+def prepare_local_recomputation(path, result, manifest, leaves, current, at, calendar):
     """Append validated updated records at the correction cutoff."""
     if manifest is None:
         return None, []
@@ -5211,7 +5329,10 @@ def prepare_local_recomputation(path, result, manifest, leaves, current, at):
         record = {
             key: value for key, value in leaf.items() if key not in MEMBER_BUCKETS
         }
-        record.update(members=rows, observed_at=at.isoformat(), originals_on_disk=True)
+        record.update(
+            members=rows, observed_at=at.isoformat(), originals_on_disk=True,
+            reuse_recomputed=True, reuse_member_targets=calendar.get("targets", {}),
+        )
         bucket = "subpool_observations" if name is not None else "member_observations"
         records.append((bucket, record))
         if name is not None:
@@ -5223,12 +5344,60 @@ def prepare_local_recomputation(path, result, manifest, leaves, current, at):
 
 def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leaves,
                            calendar):
-    if result["action"] not in ("partial_refetch", "full_scan"):
-        return
+    if result["action"] not in ("partial_refetch", "full_scan") or not parent:
+        return False
+    name = row["name"]
+    updated = instant(row["reuse_page"])
+    update = update_status(parent.get("indicator"), updated.date() == at.date())
+    direction = verified_parent_direction(parent)
+    targets = calendar.get("targets", {})
+    proof = {
+        "page_timestamp": row["reuse_page"],
+        "applicability": {
+            "targets": targets, "target_evidence": calendar.get("proofs", {}),
+        },
+    }
+    revoked = set(calendar.get("withdrawn_markets", ())) | set(
+        calendar.get("conflicting_calendar_families", ()),
+    )
+    if (
+        cash_calendar_market(parent.get("market")) in revoked
+        or parent.get("withdrawn") or parent.get("removed")
+    ):
+        return False
+    lagging = (
+        parent.get("market") is None and manifest is not None
+        and manifest.get("lagging_composite") is True
+        and composite_lags_target(parent, max(targets.values(), default=None))
+    )
+    scope = read_probe_scope(state, args)
+    roster = scope.get("complete_roster", {})
+    key, row_date = parent["version_key"], parent["row_date"]
+    pending = scope.get("pending_candidates", {}).get(name, {})
+    pending = pending_class_matches(pending, key, row_date)
+    completed = state.get("completed", {}).get(name) == key and (
+        state.get("completed_dates", {}).get(name) == row_date
+    )
+    candidate = drilldown_candidate(
+        state | {"completed": {}}, parent, updated, key, row_date,
+        applicable=applicable_class(proof, parent, args.day, at), update=update,
+        changed_on_page=name in roster.get("changed_classes", ()),
+        drilldown_progress=bool(pending or completed or manifest),
+        member_targets=targets, lagging_composite=lagging,
+        require_temperature=True,
+    )
+    if candidate is None or not (
+        pending or completed or manifest
+        or (state.get("advanced") and state.get("page_timestamp") == row["reuse_page"])
+        or name in roster.get("changed_classes", ())
+    ):
+        return False
+    candidate.update(
+        direction_since=parent["direction_since"],
+        epoch_scope=[direction, parent["version_key"], parent["row_date"]],
+        target_evidence=calendar.get("proofs", {}),
+    )
     scope = write_probe_scope(state, args)
-    name = row.get("name")
-    if not board_text(name):
-        raise ValueError("reuse requires a named class")
     clear_completion(state, scope, name)
     for key in ("pending_series", "pending_subpools", "pending_candidates"):
         scope.get(key, {}).pop(name, None)
@@ -5243,25 +5412,10 @@ def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leave
         }
         state["active"] = active
         state["slot"] = args.slot
-    active["candidates"].pop(name, None)
-    if not parent:
-        return
-    direction = verified_parent_direction(parent)
-    revoked = set(calendar.get("withdrawn_markets", ())) | set(
-        calendar.get("conflicting_calendar_families", ()),
-    )
-    if cash_calendar_market(parent.get("market")) in revoked:
-        return
-    candidate = {
-        "direction": direction, "version": parent["version_key"],
-        "row_date": parent["row_date"], "market": parent.get("market"),
-        "parent_temperature_verified": True,
-        "direction_since": parent["direction_since"],
-        "epoch_scope": [direction, parent["version_key"], parent["row_date"]],
-        "target_evidence": calendar.get("proofs", {}),
-    }
     if manifest and manifest.get("member_targets") is not None:
         candidate["member_targets"] = manifest["member_targets"]
+    elif parent.get("market") is not None:
+        candidate.pop("member_targets", None)
     if manifest and manifest.get("subpool_directory") and "subpool_specs" in result:
         specs = result["subpool_specs"]
         pending_details = (result["recomputed_result"] or {}).get(
@@ -5326,24 +5480,26 @@ def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leave
     state.setdefault("completed", {})
     active["candidates"][name] = candidate
     scope["pending_candidates"][name] = candidate
+    return True
 
 
-def apply_reuse(args, path, payload, parent, row, result, calendar, at, boards):
-    manifest = result.pop("verified_manifest", None)
-    leaves = result.pop("verified_subpools", {})
-    if result["action"] == "reuse_complete":
-        return
+def apply_reuse(args, path, payload, row, at):
     args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with state_lock(args.state):
         state = read_json(args.state) if args.state.exists() else {}
         if state.get("login_blocked"):
             raise ValueError("reuse apply is blocked by login security")
+        if checkpoint_hard_stop(state, args):
+            raise ValueError("reuse apply is blocked by a collection hard stop")
         slot = instant(state.get("slot"))
         active_at = instant(state.get("active", {}).get("observed_at"))
         if (slot and slot > at) or (active_at and active_at > at):
             raise ValueError("reuse apply is older than the active visual scope")
+        parent, result, calendar, boards = plan_reuse(args, path, payload, row, at)
+        manifest = result.pop("verified_manifest", None)
+        leaves = result.pop("verified_subpools", {})
         manifest, records = prepare_local_recomputation(
-            path, result, manifest, leaves, payload.get("manifest"), at,
+            path, result, manifest, leaves, payload.get("manifest"), at, calendar,
         )
         end = report_window_end(args.day)
         for bucket, record in records:
@@ -5356,8 +5512,16 @@ def apply_reuse(args, path, payload, parent, row, result, calendar, at, boards):
                 stale_watermarks=pool_stale_class_watermarks(boards, args.day),
                 board_markets=pool_board_markets(boards), board_records=boards,
             )
-        reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leaves,
-                               calendar)
+        reopened = reopen_reuse_candidate(
+            state, args, at, parent, row, result, manifest, leaves, calendar,
+        )
+        calendar_record = calendar.get("observation")
+        if calendar_record and parent:
+            write_pool_record(path, args.day, "calendar_updates", calendar_record,
+                              launch=args.launch)
+        result["applied"] = bool(reopened or records)
+        if calendar_record and parent:
+            result["calendar_applied"] = True
         for bucket, record in records:
             write_pool_record(path, args.day, bucket, record, launch=args.launch)
         if manifest and result["action"] == "recompute_only" and records:
@@ -5370,7 +5534,19 @@ def apply_reuse(args, path, payload, parent, row, result, calendar, at, boards):
                         child: tracked_original_refs(path.parent, leaf)
                         for child, leaf in leaves.items()
                     }
-        save(args.state, state)
+        if result["applied"]:
+            save(args.state, state)
+        for kind, record in (
+            ("reuse_summary", {key: result[key] for key in (
+                "action", "reused_subpools", "pending_subpools", "pending_details",
+                "missing_originals",
+            )}),
+            ("collection_metrics", result["collection_metrics"]),
+        ):
+            write_pool_record(path, args.day, kind, record | {
+                "observed_at": at.isoformat(),
+            }, launch=args.launch)
+        return result
 
 
 def merge_reused_details(args, payload, candidate):
@@ -5393,18 +5569,25 @@ def merge_reused_details(args, payload, candidate):
         tuple(row[key] for key in IDENTITY): row for row in retained.get("proposed", ())
     }
     day_dir = daily_pool_dir(args.state.parent, args.day).parent
+    retained_rows = {
+        tuple(row[key] for key in IDENTITY): row
+        for bucket in MEMBER_BUCKETS for row in proof.get(bucket, ())
+    }
     for row in payload["members"]:
         identity = tuple(row.get(key) for key in IDENTITY)
-        detail = row.get("detail_source")
+        replacement = select_fields(row, ("data_date", "detail_source", "source"))
+        original = retained_rows.get(identity, {})
+        merged_proof = select_fields(original | replacement, ORIGINAL_FIELDS)
         if (
             identity not in expected or identity in replacements
             or not valid_date(row.get("data_date"))
-            or verify_original_files(day_dir, [{"detail_source": detail}])["affected"]
+            or not ("detail_source" in replacement or "source" in replacement)
+            or verify_original_files(day_dir, [merged_proof])["affected"]
         ):
             raise ValueError("member does not match the pending original detail")
         replacements[identity] = select_fields(
             proposed.get(identity, {}), ("strength", "temperature", "signals"),
-        ) | select_fields(row, ("data_date", "detail_source"))
+        ) | replacement
     if replacements.keys() != expected:
         raise ValueError("member detail reuse is incomplete")
     rows = [
@@ -5429,18 +5612,41 @@ def reuse_command(args, slot):
     ):
         raise ValueError("reuse requires an observed board row in the slot")
     path = daily_pool_dir(args.state.parent, args.day)
+    row = row | {
+        "version_key": class_version_key(row, updated.isoformat()),
+        "reuse_page": updated.isoformat(),
+    }
+    if args.op == "apply":
+        result = apply_reuse(args, path, payload, row, at)
+    else:
+        _, result, _, _ = plan_reuse(args, path, payload, row, at)
+        result.pop("verified_manifest", None)
+        result.pop("verified_subpools", None)
+    result.pop("subpool_specs", None)
+    result.pop("directory_changed", None)
+    return result
+
+
+def plan_reuse(args, path, payload, row, at):
     end = report_window_end(args.day)
     start = end - timedelta(days=1)
-    pool = read_visual_pool(path, args.day) if path.is_dir() else {
+    pool = read_visual_pool(path, args.day) if path.exists() or path.is_symlink() else {
         "board_observations": [], "member_observations": [],
     }
     boards = eligible_observations(pool["board_observations"], start, end, at)
-    board, _ = project_visual_board(boards, args.day)
+    updates = reuse_calendar_updates(pool, at)
+    if args.op == "apply" and any(
+        instant(record["observed_at"]) > at
+        for record in pool.get("_metadata_records", {}).get("reuse_summary", ())
+    ):
+        raise ValueError("reuse apply is older than an existing reuse observation")
+    board, _ = project_visual_board(
+        boards, args.day, calendar_updates=updates, originals=path.parent,
+    )
     [parent] = [
         archived for archived in (board or {}).get("rows", ())
         if archived["name"] == row.get("name")
     ] or [{}]
-    row = row | {"version_key": class_version_key(row, updated.isoformat())}
     current_scope = ("name", "market", "row_date", "version_key")
     direction = verified_parent_direction(row)
     if (
@@ -5477,6 +5683,15 @@ def reuse_command(args, slot):
     }
     calendar = {key: value for key, value in calendar.items() if value}
     calendar["recompute"] = bool(requested_proofs or revoked)
+    if calendar["recompute"]:
+        calendar["observation"] = {
+            "observed_at": at.isoformat(),
+            "member_targets": dict.fromkeys(withdrawn | conflicts) | requested_targets,
+            "target_evidence": requested_proofs,
+            "withdrawn_markets": sorted(withdrawn),
+            "conflicting_calendar_families": sorted(conflicts),
+        }
+    effective_update = member_calendar_update(board, updates)
     stale = pool_stale_class_watermarks(boards, args.day)
     markets = pool_board_markets(boards)
     for bucket, page in (
@@ -5486,6 +5701,7 @@ def reuse_command(args, slot):
         pool[bucket] = eligible_observations(
             pool.get(bucket, []), start, end, at, member_page=page,
             stale_watermarks=stale, board_markets=markets, board_records=boards,
+            calendar_update=effective_update,
         )
     result = build_same_edition_reuse_plan(
         path.parent, parent, payload.get("manifest"), pool, calendar_context=calendar,
@@ -5499,27 +5715,7 @@ def reuse_command(args, slot):
         "reused_members": len(result["reused_members"]),
         "reused_details": len((result["recomputed_result"] or {}).get("hits", ())),
     }
-    if args.op == "apply":
-        apply_reuse(
-            args, path, payload, parent, row | {"reuse_page": updated.isoformat()},
-            result, calendar, at, boards,
-        )
-        for kind, record in (
-            ("reuse_summary", {key: result[key] for key in (
-                "action", "reused_subpools", "pending_subpools", "pending_details",
-                "missing_originals",
-            )}),
-            ("collection_metrics", result["collection_metrics"]),
-        ):
-            write_pool_record(path, args.day, kind, record | {
-                "observed_at": at.isoformat(),
-            }, launch=args.launch)
-    else:
-        result.pop("verified_manifest", None)
-        result.pop("verified_subpools", None)
-    result.pop("subpool_specs", None)
-    result.pop("directory_changed", None)
-    return result
+    return parent, result, calendar, boards
 
 
 def main():
@@ -5580,6 +5776,9 @@ def main():
         if args.action == "status":
             state = read_json(args.state) if args.state.exists() else {}
             blocked = state.get("login_blocked")
+            if checkpoint_hard_stop(state, args):
+                print(json.dumps({"status": "hard_stop", "hard_stop": True}))
+                return 0
             status = {"status": "login_security" if blocked else "ready"}
             if blocked and state.get("login_hard_stop") is True:
                 status["hard_stop"] = True
@@ -5612,6 +5811,8 @@ def main():
                 probe_path, probe_state = read_locked_probe_state(home, locks)
             locks.enter_context(state_lock(args.state))
             state = read_json(args.state) if args.state.exists() else {}
+            if args.action != "recover" and checkpoint_hard_stop(state, args):
+                raise ValueError("visual collection blocked by a collection hard stop")
             if args.checkpoint_scope is not None:
                 require_complete_checkpoint(args, state, payload)
             verified = False
@@ -5636,8 +5837,10 @@ def main():
                 archive_visual(
                     args, payload, result, observed, candidate, launched_at, state,
                 )
-            save(args.state, state)
             status = result["status"]
+            if args.action == "recover" and verified and status == "recovered":
+                state.pop("checkpoint_hard_stop", None)
+            save(args.state, state)
             if probe_state is not None and (
                 status == "recovered" or (verified and status == "login_security")
             ):

@@ -14,6 +14,7 @@ from test_daily_tab_schedule import (
     member,
     membership,
     read_pool_fixture,
+    record_fixture_originals,
     visual_export_command,
     write_pool_fixture,
 )
@@ -59,6 +60,7 @@ def archive_read(
     visual, state, args, action, payload, result, observed, candidate=None,
 ):
     launch = visual.instant(f"{args.slot[:10]}T16:00+08:00")
+    record_fixture_originals(args.state.parent / args.day, payload)
     visual.archive_visual(
         SimpleNamespace(**vars(args), action=action),
         payload, result, observed, candidate, launch, state,
