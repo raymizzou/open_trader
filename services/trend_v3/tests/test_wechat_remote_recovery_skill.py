@@ -3969,6 +3969,52 @@ def test_capture_qr_resolves_quick_relogin_directly_or_switches_to_qr(
     assert res_alone.restarts == 0
 
 
+@pytest.mark.parametrize("cancelled_text", ["登录已取消", "Login cancelled"])
+def test_capture_qr_does_not_switch_on_cancelled_status_text_after_enter_wechat(
+    tmp_path: Path, skill_scripts, cancelled_text: str,
+) -> None:
+    from capture_wechat_qr import capture_qr
+
+    window = {
+        "layer": 0, "owner": "WeChat", "pid": 101, "name": "微信",
+        "window_number": 98, "is_onscreen": True, "width": 280, "height": 380,
+    }
+    clock = 0.0
+    actions: list[str] = []
+    out = tmp_path / "cancelled.png"
+
+    def sleep(seconds: float) -> None:
+        nonlocal clock
+        clock += seconds
+
+    def act(action: str, wid: int, pids: set[int]) -> bool:
+        assert (wid, pids) == (98, {101})
+        actions.append(action)
+        return True
+
+    result = capture_qr(
+        output_path=out,
+        max_restarts=2, login_window_timeout=5.0,
+        quick_relogin_timeout=2.0, poll_interval=1.0,
+        ps_runner=_fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n"),
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [window],
+        capture_runner=lambda _wid, path: path.write_bytes(b"\x89PNG\r\n\x1a\nfixture"),
+        qr_decoder=lambda _path: [],
+        screen_text_reader=lambda _path: (
+            [cancelled_text] if actions else ["进入微信", "切换账号", "仅传输文件"]
+        ),
+        quick_relogin_runner=act,
+        restart_runner=lambda _pids: pytest.fail("must not restart unknown screen"),
+        monotonic=lambda: clock,
+        sleep=sleep,
+    )
+    assert actions == ["enter_wechat"]
+    assert result.restarts == 0
+    assert result.status == "unknown_login_state"
+    assert result.output_path is None and not out.exists()
+
+
 @pytest.mark.parametrize("refresh", [False, True], ids=["capture", "refresh"])
 def test_capture_qr_switches_directly_to_qr_after_enter_wechat_retriggers_relogin_popup(
     tmp_path, skill_scripts, refresh,
@@ -4040,6 +4086,64 @@ def test_capture_qr_switches_directly_to_qr_after_enter_wechat_retriggers_relogi
     assert result.restarts == 1 and restarts == [{101}]
     assert result.qr_verified is True
     assert result.qr_host == "login.weixin.qq.com"
+
+
+@pytest.mark.parametrize(
+    ("ocr_lines", "payloads", "expected_status"),
+    [
+        (
+            ["SMS", "Verification", "扫码登录"],
+            ["https://login.weixin.qq.com/l/SmsFrame99"],
+            "security_challenge",
+        ),
+        (["SMS", "进入微信", "切换账号", "仅传输文件"], [], "security_challenge"),
+        (
+            ["cosmos", "扫码登录"],
+            ["https://login.weixin.qq.com/l/Cosmos99"],
+            "qr_ready",
+        ),
+    ],
+    ids=["sms-with-valid-qr", "sms-with-quick-relogin", "cosmos-with-valid-qr"],
+)
+def test_capture_qr_hard_stops_on_ocr_standalone_sms_even_with_valid_qr(
+    tmp_path: Path, skill_scripts, ocr_lines: list[str], payloads: list[str],
+    expected_status: str,
+) -> None:
+    from capture_wechat_qr import capture_qr
+
+    window = {
+        "layer": 0, "owner": "WeChat", "pid": 101, "name": "微信",
+        "window_number": 98, "is_onscreen": True, "width": 280, "height": 380,
+    }
+    actions: list[str] = []
+    out = tmp_path / "ocr-sms.png"
+    png = b"\x89PNG\r\n\x1a\nfixture"
+
+    def act(action: str, _wid: int, _pids: set[int]) -> bool:
+        actions.append(action)
+        return False
+
+    result = capture_qr(
+        output_path=out,
+        max_restarts=2, login_window_timeout=0.0,
+        ps_runner=_fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n"),
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [window],
+        capture_runner=lambda _wid, path: path.write_bytes(png),
+        qr_decoder=lambda _path: payloads,
+        screen_text_reader=lambda _path: ocr_lines,
+        quick_relogin_runner=act,
+        restart_runner=lambda _pids: pytest.fail("must not restart"),
+        monotonic=lambda: 0.0,
+    )
+    assert result.status == expected_status
+    assert result.restarts == 0
+    assert actions == []
+    if expected_status == "security_challenge":
+        assert result.output_path is None and not out.exists()
+    else:
+        assert result.output_path == str(out)
+        assert out.read_bytes() == png
 
 
 @pytest.mark.parametrize("scenario", ["reopened", "stuck", "partial_stuck"])
@@ -5627,13 +5731,20 @@ def test_quick_relogin_swift_dedupes_qt_nested_labels_and_activates_with_open_fa
         ".mouseMoved",
         "classifyLoginWindow",
         "postMouseDownUp",
-        "switch verifyTarget(target.actionNode, point)",
+        "var actionReadable: Bool",
+        "guard target.canPress || target.actionReadable",
+        "switch resolveUniqueTarget(labels, in: windowProvider(), bounds: bounds)",
+        "switch verifyTarget(refreshedTarget.actionNode, point)",
         r'#"\bsms\b"#',
     ):
         assert guard in source
     assert (
         source.index("hoverWait()")
-        < source.index("switch verifyTarget(target.actionNode, point)")
+        < source.index(
+            "switch resolveUniqueTarget(labels, in: windowProvider(), bounds: bounds)",
+            source.index("hoverWait()"),
+        )
+        < source.index("switch verifyTarget(refreshedTarget.actionNode, point)")
         < source.index("postMouseDownUp(point)")
     )
     for forbidden in ("Library/Containers", "Group Containers", "MMKV", "/Users/"):

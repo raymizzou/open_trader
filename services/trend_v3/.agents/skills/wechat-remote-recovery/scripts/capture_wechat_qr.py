@@ -353,6 +353,7 @@ struct LoginControl<Node: LoginNode> {
     let frame: CGRect
     let labels: [String]
     var pressNode: Node?
+    var actionReadable: Bool
     var canPress: Bool { pressNode != nil }
     var actionNode: Node { pressNode ?? node }
 }
@@ -401,25 +402,26 @@ func loginControls<Node: LoginNode>(
            let role = node.role, [kAXButtonRole, kAXStaticTextRole].contains(role),
            let frame = node.frame, !frame.isEmpty, controlBounds.contains(frame) {
             let (status, actions) = node.actions
-            if [.success, .actionUnsupported].contains(status) {
-                let canPress = status == .success && actions.contains(kAXPressAction)
-                var remainingLabels = normalized
-                if role == kAXStaticTextRole, let index = ancestorButtonIndex,
-                   matches[index].frame.insetBy(dx: -2.0, dy: -2.0).contains(frame) {
-                    let ancestorLabels = matches[index].labels
-                    remainingLabels.removeAll(where: ancestorLabels.contains)
-                    if remainingLabels.count < normalized.count,
-                       !matches[index].canPress, canPress {
-                        matches[index].pressNode = node
-                    }
+            let actionReadable = [.success, .actionUnsupported].contains(status)
+            let canPress = status == .success && actions.contains(kAXPressAction)
+            var remainingLabels = normalized
+            if role == kAXStaticTextRole, let index = ancestorButtonIndex,
+               matches[index].frame.insetBy(dx: -2.0, dy: -2.0).contains(frame) {
+                let ancestorLabels = matches[index].labels
+                remainingLabels.removeAll(where: ancestorLabels.contains)
+                if remainingLabels.count < normalized.count,
+                   !matches[index].canPress, canPress {
+                    matches[index].pressNode = node
+                    matches[index].actionReadable = true
                 }
-                if !remainingLabels.isEmpty {
-                    if role == kAXButtonRole { childButtonIndex = matches.count }
-                    matches.append(LoginControl(
-                        node: node, role: role, frame: frame,
-                        labels: remainingLabels, pressNode: canPress ? node : nil
-                    ))
-                }
+            }
+            if !remainingLabels.isEmpty {
+                if role == kAXButtonRole { childButtonIndex = matches.count }
+                matches.append(LoginControl(
+                    node: node, role: role, frame: frame,
+                    labels: remainingLabels, pressNode: canPress ? node : nil,
+                    actionReadable: actionReadable
+                ))
             }
         }
         pending.append(contentsOf: node.children.map { ($0, childButtonIndex) })
@@ -427,21 +429,17 @@ func loginControls<Node: LoginNode>(
     return .success(matches)
 }
 
-func pressControl<Node: LoginNode>(
-    _ labels: [String],
-    in window: Node,
-    bounds: CGRect,
-    verifyTarget: (Node, CGPoint?) -> Result<CGRect, LoginFailure>,
-    performAXPress: (Node) -> Bool,
-    moveCursor: (CGPoint) -> Bool,
-    hoverWait: () -> Void,
-    postMouseDownUp: (CGPoint) -> Bool
-) -> PressResult {
-    guard !labels.isEmpty, labels.allSatisfy(allowedLabels.contains)
-    else { return .blocked }
+enum TargetResolution<Node: LoginNode> {
+    case target(LoginControl<Node>), missing, blocked, securityChallenge
+}
+
+func resolveUniqueTarget<Node: LoginNode>(
+    _ labels: [String], in window: Node, bounds: CGRect
+) -> TargetResolution<Node> {
     let controls: [LoginControl<Node>]
     switch loginControls(in: window, bounds: bounds) {
-    case .failure(let failure): return failure.pressResult
+    case .failure(let failure):
+        return failure == .securityChallenge ? .securityChallenge : .blocked
     case .success(let matches): controls = matches
     }
     let matching = controls.filter { $0.labels.contains(where: labels.contains) }
@@ -456,8 +454,9 @@ func pressControl<Node: LoginNode>(
                 }
         }
         if containingButtons.count == 1, let index = containingButtons.first {
-            if !candidates[index].canPress {
+            if !candidates[index].canPress, control.canPress {
                 candidates[index].pressNode = control.pressNode
+                candidates[index].actionReadable = true
             }
         } else {
             candidates.append(control)
@@ -465,6 +464,29 @@ func pressControl<Node: LoginNode>(
     }
     guard candidates.count <= 1 else { return .blocked }
     guard let target = candidates.first else { return .missing }
+    guard target.canPress || target.actionReadable else { return .blocked }
+    return .target(target)
+}
+
+func pressControl<Node: LoginNode>(
+    _ labels: [String],
+    in windowProvider: () -> Node,
+    bounds: CGRect,
+    verifyTarget: (Node, CGPoint?) -> Result<CGRect, LoginFailure>,
+    performAXPress: (Node) -> Bool,
+    moveCursor: (CGPoint) -> Bool,
+    hoverWait: () -> Void,
+    postMouseDownUp: (CGPoint) -> Bool
+) -> PressResult {
+    guard !labels.isEmpty, labels.allSatisfy(allowedLabels.contains)
+    else { return .blocked }
+    let target: LoginControl<Node>
+    switch resolveUniqueTarget(labels, in: windowProvider(), bounds: bounds) {
+    case .target(let resolved): target = resolved
+    case .missing: return .missing
+    case .blocked: return .blocked
+    case .securityChallenge: return .securityChallenge
+    }
     let initialFrame: CGRect
     switch verifyTarget(target.actionNode, nil) {
     case .failure(let failure): return failure.pressResult
@@ -476,7 +498,14 @@ func pressControl<Node: LoginNode>(
     let point = CGPoint(x: initialFrame.midX, y: initialFrame.midY)
     guard moveCursor(point) else { return .blocked }
     hoverWait()
-    switch verifyTarget(target.actionNode, point) {
+    let refreshedTarget: LoginControl<Node>
+    switch resolveUniqueTarget(labels, in: windowProvider(), bounds: bounds) {
+    case .target(let resolved): refreshedTarget = resolved
+    case .missing, .blocked: return .blocked
+    case .securityChallenge: return .securityChallenge
+    }
+    guard closeBounds(refreshedTarget.frame, target.frame) else { return .blocked }
+    switch verifyTarget(refreshedTarget.actionNode, point) {
     case .failure(let failure): return failure.pressResult
     case .success(let refreshedFrame):
         guard closeBounds(refreshedFrame, initialFrame), refreshedFrame.contains(point)
@@ -520,7 +549,7 @@ func press(
     _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
 
     return pressControl(
-        labels, in: AXLoginNode(element: window), bounds: bounds,
+        labels, in: { AXLoginNode(element: window) }, bounds: bounds,
         verifyTarget: { node, clickPoint in
             verifiedBounds().flatMap { currentBounds in
                 guard let frame = node.frame, !frame.isEmpty,
@@ -622,7 +651,7 @@ func runSelfTest() {
     var clicks: [CGPoint] = []
     var moves: [CGPoint] = []
     func fakePress(
-        _ labels: [String], in window: TestLoginNode,
+        _ labels: [String], in windowProvider: () -> TestLoginNode,
         verify: ((TestLoginNode, CGPoint?) -> Result<CGRect, LoginFailure>)? = nil,
         onAXPress: (TestLoginNode) -> Bool = { _ in
             preconditionFailure("unexpected AXPress")
@@ -631,7 +660,7 @@ func runSelfTest() {
         onClick: (() -> Void)? = nil
     ) -> PressResult {
         pressControl(
-            labels, in: window, bounds: bounds,
+            labels, in: windowProvider, bounds: bounds,
             verifyTarget: verify ?? { node, _ in
                 guard let frame = node.frame else { return .failure(.blocked) }
                 return .success(frame)
@@ -651,10 +680,10 @@ func runSelfTest() {
     }
     let enterPoint = CGPoint(x: 270, y: 214)
     let changePoint = CGPoint(x: 270, y: 264)
-    precondition(fakePress(["进入微信"], in: routine) == .pressed)
+    precondition(fakePress(["进入微信"], in: { routine }) == .pressed)
     precondition(clicks == [enterPoint])
     clicks.removeAll()
-    precondition(fakePress(switchLabels, in: routine) == .pressed)
+    precondition(fakePress(switchLabels, in: { routine }) == .pressed)
     precondition(clicks == [changePoint])
 
     clicks.removeAll()
@@ -662,7 +691,7 @@ func runSelfTest() {
     let switched = performLoginAction(
         "switch_to_qr",
         press: { labels in
-            fakePress(labels, in: phoneScreen, onClick: {
+            fakePress(labels, in: { phoneScreen }, onClick: {
                 if labels == cancelLabels {
                     phoneScreen = TestLoginNode(children: [change])
                 }
@@ -677,8 +706,8 @@ func runSelfTest() {
     let ambiguousText = TestLoginNode(children: [
         text("切换账号", y: 250), text("切换账号", y: 300)
     ])
-    precondition(fakePress(switchLabels, in: ambiguousButtons) == .blocked)
-    precondition(fakePress(switchLabels, in: ambiguousText) == .blocked)
+    precondition(fakePress(switchLabels, in: { ambiguousButtons }) == .blocked)
+    precondition(fakePress(switchLabels, in: { ambiguousText }) == .blocked)
     precondition(clicks.isEmpty)
 
     var axPresses: [TestLoginNode] = []
@@ -693,10 +722,21 @@ func runSelfTest() {
         pressableChange, button("切换账号", y: 300)
     ])
     let mixedResult = fakePress(
-        switchLabels, in: mixedButtons, onAXPress: recordAXPress
+        switchLabels, in: { mixedButtons }, onAXPress: recordAXPress
     )
     precondition(mixedResult == .blocked)
     precondition(axPresses.isEmpty && moves.isEmpty && clicks.isEmpty)
+
+    var unreadableChange = button("切换账号", y: 300)
+    unreadableChange.actions = (.cannotComplete, [])
+    for window in [
+        TestLoginNode(children: [pressableChange, unreadableChange]),
+        TestLoginNode(children: [unreadableChange])
+    ] {
+        let result = fakePress(switchLabels, in: { window }, onAXPress: recordAXPress)
+        precondition(result == .blocked, "unreadable controls must block presses")
+        precondition(axPresses.isEmpty && moves.isEmpty && clicks.isEmpty)
+    }
 
     var pressableText = text("切换账号", y: 250)
     pressableText.actions = (.success, [kAXPressAction])
@@ -707,7 +747,7 @@ func runSelfTest() {
         TestLoginNode(children: [change, pressableText])
     ] {
         axPresses.removeAll()
-        let result = fakePress(switchLabels, in: window, onAXPress: recordAXPress)
+        let result = fakePress(switchLabels, in: { window }, onAXPress: recordAXPress)
         precondition(result == .pressed)
         precondition(axPresses.count == 1 && axPresses.first?.role == kAXStaticTextRole)
         precondition(axPresses.first?.frame == pressableText.frame)
@@ -723,7 +763,7 @@ func runSelfTest() {
         var hovered = false
         moves.removeAll()
         let result = fakePress(
-            switchLabels, in: routine,
+            switchLabels, in: { routine },
             verify: { node, clickPoint in
                 if hovered {
                     precondition(clickPoint == changePoint)
@@ -739,11 +779,27 @@ func runSelfTest() {
         if expected == .securityChallenge { precondition(result.exitCode == 3) }
         precondition(hovered && moves == [changePoint] && clicks.isEmpty)
     }
+    let hoverAdditions: [(TestLoginNode, PressResult)] = [
+        (text("安全验证", y: 180), .securityChallenge),
+        (button("切换账号", y: 300), .blocked)
+    ]
+    for (addedControl, expected) in hoverAdditions {
+        var dynamicWindow = routine
+        axPresses.removeAll()
+        moves.removeAll()
+        let result = fakePress(
+            switchLabels, in: { dynamicWindow }, onAXPress: recordAXPress,
+            hover: { dynamicWindow.children.append(addedControl) }
+        )
+        precondition(result == expected)
+        if expected == .securityChallenge { precondition(result.exitCode == 3) }
+        precondition(axPresses.isEmpty && moves == [changePoint] && clicks.isEmpty)
+    }
     for label in ["安全验证", "滑块"] {
         var challengedButton = change
         challengedButton.children.append(text(label, y: 250))
         let challenged = TestLoginNode(children: [challengedButton])
-        let result = fakePress(switchLabels, in: challenged)
+        let result = fakePress(switchLabels, in: { challenged })
         precondition(result == .securityChallenge && result.exitCode == 3)
         precondition(clicks.isEmpty)
     }
@@ -847,7 +903,7 @@ func runSelfTest() {
             if case .securityChallenge = classify(smsVisible ? [sms, login] : [login]) {
                 return .securityChallenge
             }
-            return fakePress(labels, in: cancelWindow, onAXPress: { node in
+            return fakePress(labels, in: { cancelWindow }, onAXPress: { node in
                 smsVisible = true
                 return recordAXPress(node)
             })
@@ -1262,9 +1318,7 @@ def _is_named_wechat_dialog(
 
 
 def _is_explicit_security_dialog_title(name: str) -> bool:
-    return _has_security_challenge([name]) or bool(
-        re.search(r"\bsms\b", name, re.IGNORECASE)
-    )
+    return _has_security_challenge([name])
 
 
 def _classify_frontmost_wechat_window(
@@ -1474,7 +1528,9 @@ class _VisionAnalyzer:
 
 def _has_security_challenge(lines: list[str]) -> bool:
     folded = "\n".join(lines).casefold()
-    return any(marker.casefold() in folded for marker in SECURITY_CHALLENGE_MARKERS)
+    return any(
+        marker.casefold() in folded for marker in SECURITY_CHALLENGE_MARKERS
+    ) or bool(re.search(r"\bsms\b", folded, re.IGNORECASE))
 
 
 def _has_routine_login_text(lines: list[str]) -> bool:
@@ -1489,11 +1545,26 @@ def _is_routine_relogin_popup(lines: list[str]) -> bool:
     )
 
 
-def _has_l1_control_text(lines: list[str]) -> bool:
-    folded = "\n".join(lines).casefold()
+def _has_switch_or_cancel_control_line(lines: list[str]) -> bool:
     return any(
-        marker in folded
-        for marker in ("进入微信", "切换账号", "switch account", "取消", "cancel")
+        line.strip().casefold() in ("切换账号", "switch account", "取消", "cancel")
+        for line in lines
+    )
+
+
+def _has_l1_control_line(lines: list[str]) -> bool:
+    return any(
+        line.strip().casefold()
+        in (
+            "进入微信",
+            "log in",
+            "login",
+            "切换账号",
+            "switch account",
+            "取消",
+            "cancel",
+        )
+        for line in lines
     )
 
 
@@ -2159,13 +2230,18 @@ def capture_qr(
                                                             ocr_lines
                                                         )
                                                     )
-                                                    has_l1_controls = (
-                                                        _has_l1_control_text(ocr_lines)
+                                                    has_switch_or_cancel = (
+                                                        _has_switch_or_cancel_control_line(
+                                                            ocr_lines
+                                                        )
+                                                    )
+                                                    has_l1_control_line = (
+                                                        _has_l1_control_line(ocr_lines)
                                                     )
                                                     switched_to_qr_page = (
                                                         switch_confirmed
                                                         and not is_quick_relogin
-                                                        and not has_l1_controls
+                                                        and not has_l1_control_line
                                                         and not is_relogin_popup
                                                         and any(
                                                             line.strip()
@@ -2252,12 +2328,13 @@ def capture_qr(
                                                     elif not is_relogin_popup and (
                                                         is_quick_relogin
                                                         or (
-                                                            (
-                                                                quick_relogin_deadline
-                                                                is not None
-                                                                or switch_attempted
-                                                            )
-                                                            and has_l1_controls
+                                                            quick_relogin_deadline
+                                                            is not None
+                                                            and has_switch_or_cancel
+                                                        )
+                                                        or (
+                                                            switch_attempted
+                                                            and has_l1_control_line
                                                         )
                                                     ):
                                                         last_login_wid = wid
