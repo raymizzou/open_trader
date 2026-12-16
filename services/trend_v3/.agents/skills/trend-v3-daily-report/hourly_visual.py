@@ -510,20 +510,24 @@ def manifest_page_record(progress, market):
     return [progress["page_timestamp"], dates]
 
 
-def pending_manifest_originals_available(
-    progress, name, report_day, originals, records_key,
+def historical_manifest_originals_available(
+    progress, name, report_day, originals, *, subpools,
 ):
-    if missing_frame_refs(originals, progress.get("directory_originals")):
-        return False
-    subpools = records_key == "subpool_records"
-    anchor_key = "reuse_bindings" if subpools else "retained_series_anchors"
     observed_at = progress["observed_at"]
     latest = instant(progress.get("latest_observed_at", observed_at))
-    bindings = [
-        [observed_at, progress["page_timestamp"]],
-        *(binding for child, binding in progress.get(anchor_key, {}).items()
-          if child in progress["completed"]),
-    ]
+    default = [observed_at, progress["page_timestamp"]]
+    if subpools:
+        # Pending subpool submissions use the current directory binding.
+        retained = progress.get("reuse_bindings", {})
+        completed = set(progress["completed"])
+        bindings = [
+            retained.get(child, default) if child in completed else default
+            for child in progress["required"]
+        ]
+    else:
+        # A pending series can still be submitted against its retained binding.
+        bindings = [series_progress_anchor(progress, child)
+                    for child in progress["required"]]
     historical = set()
     for binding in bindings:
         if not isinstance(binding, list) or len(binding) != 2:
@@ -558,8 +562,12 @@ def revalidate_pending_scan(
     progress, name, market, report_day, observed, proofs, *,
     records_key, originals=None,
 ):
-    if originals is not None and not pending_manifest_originals_available(
-        progress, name, report_day, originals, records_key,
+    if originals is not None and (
+        missing_frame_refs(originals, progress.get("directory_originals"))
+        or not historical_manifest_originals_available(
+            progress, name, report_day, originals,
+            subpools=records_key == "subpool_records",
+        )
     ):
         return False
     if not page_records_meet_close_floors(
@@ -2550,11 +2558,16 @@ def reopen_missing_originals(state, scope, args):
         if name not in state.get("completed", {}):
             continue
         progress = original.get("progress")
+        kind = original.get("kind", "subpools")
         bad_children = {
             child for child, paths in original.get("children", {}).items()
             if missing_frame_refs(day_dir, paths)
         }
-        missing_directory = missing_frame_refs(day_dir, original["paths"])
+        missing_directory = missing_frame_refs(day_dir, original["paths"]) or (
+            progress and not historical_manifest_originals_available(
+                progress, name, args.day, day_dir, subpools=kind == "subpools",
+            )
+        )
         if not missing_directory and not bad_children:
             continue
         clear_completion(state, scope, name)
@@ -2563,7 +2576,6 @@ def reopen_missing_originals(state, scope, args):
             progress["completed"] = [
                 child for child in progress["completed"] if child not in bad_children
             ]
-            kind = original.get("kind", "subpools")
             records = "series_records" if kind == "series" else "subpool_records"
             for child in bad_children:
                 for field in (records, "originals", "reuse_bindings"):
@@ -5711,6 +5723,15 @@ def apply_reuse(args, path, payload, row, at):
         return result
 
 
+def require_members_after_pending_correction(candidate, observed):
+    for repair in (candidate or {}).get("detail_reuse", {}).values():
+        correction_at = instant(repair.get("pending_detail_observed_at"))
+        if correction_at is None or observed <= correction_at:
+            raise ValueError(
+                "member detail repair must be later than the pending correction",
+            )
+
+
 def merge_reused_details(args, payload, candidate):
     if candidate is None:
         raise ValueError("member detail reuse has no active candidate")
@@ -5718,12 +5739,6 @@ def merge_reused_details(args, payload, candidate):
     retained = candidate.get("detail_reuse", {}).get(child)
     if not retained or not isinstance(payload.get("members"), list):
         raise ValueError("member detail reuse has no pending proof")
-    correction_at = instant(retained.get("pending_detail_observed_at"))
-    observed_at = instant(payload.get("observed_at"))
-    if not (correction_at and observed_at and observed_at > correction_at):
-        raise ValueError(
-            "member detail repair must be later than the pending correction",
-        )
     expected = {tuple(identity) for identity in retained["members"]}
     proof = retained["proof"]
     if (
@@ -6052,8 +6067,10 @@ def main():
                 candidate = state.get("active", {}).get("candidates", {}).get(
                     payload.get("group")
                 ) if args.action == "members" else None
-                if args.action == "members" and payload.get("details_only") is True:
-                    payload = merge_reused_details(args, payload, candidate)
+                if args.action == "members":
+                    require_members_after_pending_correction(candidate, observed)
+                    if payload.get("details_only") is True:
+                        payload = merge_reused_details(args, payload, candidate)
                 verified = (
                     args.reverify_token is not None and probe_state is not None
                     and reverify_grant(probe_state, state, args, observed)

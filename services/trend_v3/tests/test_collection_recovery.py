@@ -846,12 +846,13 @@ def test_reuse_checks_supplied_wrapper_originals(visual_mod, tmp_path, field, mo
         assert restored.get("detail_source") is None
 
 
-@pytest.mark.parametrize(("sibling_available", "lost_before_final", "lost_anchor"), [
-    (True, False, False), (False, False, False), (True, True, False),
-    (True, False, True),
+@pytest.mark.parametrize(("sibling_available", "lost_before_final", "anchor_loss"), [
+    (True, False, None), (False, False, None), (True, True, None),
+    (True, False, "before-ordinary"), (True, True, "before-sibling"),
+    (True, False, "board"), (True, False, "probe"),
 ])
 def test_series_promotion_after_detail_repair_keeps_verified_sibling(
-    visual_mod, tmp_path, sibling_available, lost_before_final, lost_anchor,
+    visual_mod, tmp_path, sibling_available, lost_before_final, anchor_loss,
 ):
     from test_t1_class_drilldown_gate import export_at
 
@@ -895,13 +896,14 @@ def test_series_promotion_after_detail_repair_keeps_verified_sibling(
 
     if lost_before_final:
         (case.cli.day_dir / sibling["source"]).unlink()
-    if lost_anchor:
-        (case.cli.day_dir / "frames/ordinary-initial-detail.png").unlink()
+    historical_original = case.cli.day_dir / "frames/ordinary-initial-detail.png"
+    if anchor_loss == "before-ordinary":
+        historical_original.unlink()
     proof = case.series_proof(
         "ordinary", 43, case.original("ordinary-leaf"), instrument_type="ETF",
     )
     result = case.cli.call("members", case.cli.write(tmp_path / "new-leaf", proof))
-    if lost_anchor:
+    if anchor_loss == "before-ordinary":
         assert result == {"status": "unverified", "complete": False}
         state = json.loads((case.cli.evidence / ".hourly-visual.json").read_bytes())
         assert name in state["active"]["candidates"]
@@ -935,6 +937,18 @@ def test_series_promotion_after_detail_repair_keeps_verified_sibling(
         assert wave["pending_drill_classes"] == [name]
         replacement = case.series_proof("B", 45, case.original("recollected-B"))
         submitted = case.cli.write(tmp_path / "recollected-sibling", replacement)
+        if anchor_loss == "before-sibling":
+            historical_original.unlink()
+            assert case.cli.call("members", submitted) == {
+                "status": "unverified", "complete": False,
+            }
+            final = export_at(visual_mod, case.args, f"{TRADE_DAY}T17:46+08:00")
+            assert final["classes"][name]["pending_series"] == ["B"]
+            assert [
+                scan for scan in final["series_observations"]
+                if scan.get("source") == replacement["source"]
+            ] == []
+            return
         assert case.cli.call("members", submitted)["complete"]
     archive = collection_recovery.load_daily_pool(case.pool, DAY)
     siblings = [
@@ -972,9 +986,26 @@ def test_series_promotion_after_detail_repair_keeps_verified_sibling(
     )
     assert wave["ready_classes"] == [name]
     assert wave["pending_drill_classes"] == []
-    if not lost_before_final:
-        for child in ("B", "ordinary"):
-            check_option_series_strength(case, doc, child)
+    for child in ("B", "ordinary"):
+        check_option_series_strength(case, doc, child)
+    if anchor_loss in ("board", "probe"):
+        from trend_v3.market_calendars import builtin_applicability
+
+        state_path = case.cli.evidence / ".hourly-visual.json"
+        assert name in json.loads(state_path.read_bytes())["completed"]
+        historical_original.unlink()
+        cli = offline_hourly_cli(
+            tmp_path, slot=f"{TRADE_DAY}T18:00+08:00", launch=case.cli.launch,
+        )
+        capture = board(
+            f"{TRADE_DAY}T18:01:00", f"{TRADE_DAY}T17:30+08:00", [case.parent],
+        ) | {"applicability": builtin_applicability(DAY)}
+        update = cli.call(anchor_loss, cli.write(tmp_path / "next-board", capture))
+        assert name not in json.loads(state_path.read_bytes())["completed"]
+        if anchor_loss == "board":
+            assert update["candidates"] == [name]
+        else:
+            assert update["scan_required"] and update["reason"] == "pending_candidates"
 
 
 def test_wrapper_original_repair_accepts_an_approved_date_change(visual_mod, tmp_path):
@@ -1434,9 +1465,10 @@ def check_option_series_strength(case, document, name, *, accepted=True):
     # The structured synthetic fixture is bound by a digest. Frames use their refs.
     digest = sha256(encode(document).encode()).hexdigest()
     sources = [{"path": source, "sha256": digest}]
+    leaves = document["series_observations"]
     index, leaf = next(
-        (i, scan) for i, scan in enumerate(document["series_observations"])
-        if scan["series"] == name
+        (i, leaves[i]) for i in range(len(leaves) - 1, -1, -1)
+        if leaves[i]["series"] == name
     )
     [contract] = leaf["members"]
     location = f"$.series_observations[{index}].members[0]"
@@ -2805,9 +2837,11 @@ def test_pending_original_blocks_subpool_zero_hit_completion(
 
 @pytest.mark.parametrize("subpool", [False, True])
 @pytest.mark.parametrize("attempt", ["17:39", "17:40"])
-def test_details_only_must_follow_same_launch_correction(
-    visual_mod, tmp_path, subpool, attempt,
+@pytest.mark.parametrize("details_only", [True, False], ids=["details", "full-page"])
+def test_member_repair_must_follow_same_launch_correction(
+    visual_mod, tmp_path, subpool, attempt, details_only,
 ):
+    from test_daily_tab_schedule import membership
     from test_t1_class_drilldown_gate import export_at
 
     from trend_v3.paper_approval import wave_readiness
@@ -2887,13 +2921,28 @@ def test_details_only_must_follow_same_launch_correction(
         return document
 
     historical = verify("17:39:30", ready=True, hit=True)
-    repair = scope | {
-        "group": name, "class_version": version, "details_only": True,
-        "observed_at": f"{TRADE_DAY}T{attempt}+08:00",
-        "members": [identity | {
-            "data_date": TRADE_DAY, "detail_source": original("withdrawal-proof"),
-        }],
-    }
+    frame = original("withdrawal-proof")
+    if details_only:
+        repair = scope | {
+            "group": name, "class_version": version, "details_only": True,
+            "observed_at": f"{TRADE_DAY}T{attempt}+08:00",
+            "members": [identity | {"data_date": TRADE_DAY, "detail_source": frame}],
+        }
+    else:
+        prior = next(scan for scan in historical[bucket] if any(
+            row["instrument_id"] == code for row in scan["members"]
+        ))
+        rows = [
+            row | {"source": frame, "detail_source": frame, "strength": 50,
+                   "temperature": "平", "signals": []}
+            if row["instrument_id"] == code else row
+            for row in prior["members"]
+        ]
+        repair = membership(
+            name, f"{TRADE_DAY}T{attempt}:00", rows, class_version=version,
+            source=frame, tail_evidence=frame,
+            page_timestamp=prior["page_timestamp"],
+        ) | scope
     cli.call(
         "members", cli.write(tmp_path / "repair", repair),
         error="must be later than the pending correction",
@@ -2905,6 +2954,42 @@ def test_details_only_must_follow_same_launch_correction(
     assert cli.call("members", cli.write(tmp_path / "repair", repair))["complete"]
     verify("17:41:30", ready=True, hit=False)
     assert verify("17:39:30", ready=True, hit=True) == historical
+
+
+@pytest.mark.parametrize("pending_first", [True, False])
+@pytest.mark.parametrize("invalidation", ["withdrawn", "removed"])
+def test_paper_facts_rejects_same_timestamp_member_conflict(
+    visual_mod, tmp_path, pending_first, invalidation,
+):
+    from test_t1_class_drilldown_gate import export_at
+
+    from trend_v3.paper_facts import hourly_member_location, verify_hourly_member_scope
+
+    case = option_reuse_case(visual_mod, tmp_path, {}, ordinary_hit=True)
+    cutoff = f"{TRADE_DAY}T17:40+08:00"
+    at = visual_mod.instant(cutoff)
+    document = export_at(visual_mod, case.args, cutoff)
+    [hit] = document["member_observations"]
+    [record] = hit["members"]
+    fact = {
+        "group": case.parent["name"], "direction": "long", "market": "CN",
+        "instrument_type": "ETF", "identity": "ordinary", "code": "ordinary",
+    }
+
+    def verify(index):
+        location = hourly_member_location(f"$.member_observations[{index}].members[0]")
+        verify_hourly_member_scope(document, location, fact, record, at)
+
+    verify(0)
+    pending = hit | {
+        "complete": False, "pending_member_repairs": True,
+        "members": [record | {invalidation: True}],
+    }
+    document["member_observations"] = (
+        [pending, hit] if pending_first else [hit, pending]
+    )
+    with pytest.raises(ValueError, match="superseded"):
+        verify(int(pending_first))
 
 
 def test_reuse_apply_replays_withdrawal_then_accepts_only_pending_subpool(

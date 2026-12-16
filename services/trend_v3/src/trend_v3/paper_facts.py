@@ -2145,11 +2145,18 @@ def verify_hourly_member_scope(
     market = BRIDGE_MARKETS.get(row["market"], row["market"])
     product = observation_product(row["instrument_type"], market)
     owner = identity(row["identity"])
+    ordinary = bucket == "member_observations"
     for index, later in enumerate(document[bucket]):
         if any(later.get(key) != scan.get(key) for key in scope):
             continue
         later_time = instant(later.get("observed_at"))
-        if not hourly_scan_is_later(later_time, index, source_time, scan_index):
+        same_time = (
+            ordinary and index != scan_index
+            and source_time is not None and later_time == source_time
+        )
+        if not same_time and not hourly_scan_is_later(
+            later_time, index, source_time, scan_index,
+        ):
             continue
         members = later.get("members", ())
         stale_members = later.get("stale_members", ())
@@ -2164,6 +2171,7 @@ def verify_hourly_member_scope(
                 continue
             if (
                 observation_removed(member)
+                or (ordinary and member.get("withdrawn") is True)
                 or member.get("status") == "conflicting_identity"
                 or member.get("signals") != record.get("signals")
                 or member.get("data_date") != record.get("data_date")
