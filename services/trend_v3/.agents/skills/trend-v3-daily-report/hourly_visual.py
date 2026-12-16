@@ -4997,6 +4997,7 @@ def reuse_command(state, args, payload, observed, launched_at):
              and instant(active["page_timestamp"]) == page_time(payload)
              and instant(active["observed_at"]) <= observed)
     scope = read_probe_scope(state, args)
+    parents = {row["name"]: row for row in board["rows"]}
     for name, decision in plan["classes"].items():
         proof = classes.get(name, {})
         if not proof.get("complete"):
@@ -5006,14 +5007,45 @@ def reuse_command(state, args, payload, observed, launched_at):
             decision["subpools"][child] = "collect"
         candidate = active.get("candidates", {}).get(name)
         reuse = "reuse" in (decision["action"], *decision["subpools"].values())
-        if not (apply and reuse and candidate):
+        reopen = (candidate is None and proof.get("status") == "partial"
+                  and proof.get("pending_subpools")
+                  and name in state.get("completed", {}))
+        if not (apply and (reuse and candidate or reopen)):
             continue
         at = proof.get("observed_at")
         manifest = next(scan for scan in evidence["member_observations"]
                         if scan["group"] == name and scan["observed_at"] == at)
+        if reopen:
+            parent = parents[name]
+            direction = verified_parent_direction(parent)
+            version, row_date = manifest["version"], manifest["row_date"]
+            targets = manifest.get("member_targets")
+            anchor = manifest.get("manifest_observed_at", at)
+            if (not direction or not manifest["complete"]
+                    or current["page_timestamp"] != board["page_timestamp"]
+                    or state.get("completed_manifest_at", {}).get(name) != anchor
+                    or not completed_matches(
+                        state, name, version, row_date, targets, direction=direction,
+                    )):
+                continue
+            market, proofs = parent.get("market"), board.get("calendar_proofs")
+            candidate = dict(
+                version=version, row_date=row_date, market=market, direction=direction,
+                parent_temperature_verified=True,
+                epoch_scope=[direction, version, row_date],
+                direction_since=parent.get("direction_since"),
+            )
+            candidate.update(select_fields(manifest, ("member_targets",)))
+            if market is not None:
+                proofs = close_market_proofs(proofs, market)
+            if proofs:
+                candidate["target_evidence"] = proofs
         if apply_retained_class(
             state, scope, name, candidate, manifest, evidence, decision,
         ):
+            if reopen:
+                clear_completion(state, scope, name)
+                active["candidates"][name] = candidate
             plan["applied"].append(name)
     return plan
 

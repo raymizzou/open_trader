@@ -10,7 +10,14 @@ from datetime import datetime
 from threading import Barrier
 
 import pytest
-from test_daily_tab_schedule import SERVICE, board, group, member, subpool_row
+from test_daily_tab_schedule import (
+    SERVICE,
+    board,
+    group,
+    member,
+    membership,
+    subpool_row,
+)
 from test_t1_class_drilldown_gate import board_read, member_read, replay_args
 from test_t1_class_drilldown_gate import visual as visual
 
@@ -242,16 +249,35 @@ def hourly_cli(tmp_path, *, slot=SLOT):
         "--state", str(state), "--slot", slot, "--day", DAY, "--launch", NEW,
     ]
 
-    def run(action, payload=None, *, options=()):
+    def run(action, payload=None, *, options=(), expected_error=None):
         args = [*command, *options, action]
         if payload is not None:
             args.append(private(tmp_path / "submission.json", payload))
         result = subprocess.run(args, capture_output=True, text=True, timeout=10,
                                 env=os.environ | {"HOME": str(home)})
+        if expected_error:
+            assert result.returncode == 1 and expected_error in result.stderr, result
+            assert not result.stdout
+            return
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
     return evidence, state, run
+
+
+def test_partial_board_rejects_bad_count_before_saving(tmp_path):
+    evidence, state, run = hourly_cli(tmp_path)
+    path = daily_pool_dir(evidence, DAY)
+    rows = [group("A", data_date=TRADE)]
+    assert run("board", board(f"{TRADE}T17:40", STAMP, rows, complete=False))[
+        "status"
+    ] == "partial"
+    before = state.read_bytes(), read_fixture(path)
+    partial = board(f"{TRADE}T17:41", mark("17:31"), rows, complete=False)
+    run("board", partial | {"header_count": "2"}, expected_error="row count")
+    assert (state.read_bytes(), read_fixture(path)) == before
+    assert run("board", partial)["status"] == "partial"
+    assert load_daily_pool(path, DAY)["board_observations"][-1]["header_count"] == 2
 
 
 @pytest.mark.parametrize("direction_changed", [False, True])
@@ -286,6 +312,41 @@ def test_replacement_board_reuses_completed_hk_subpools(
     assert current["completed_manifest_at"][NAME] == completed_at
     leaves = load_daily_pool(path, DAY)["subpool_observations"]
     assert sum(len(leaf["members"]) for leaf in leaves) == 53
+
+
+def test_replacement_recollects_only_missing_hk_subpool(visual, tmp_path):  # noqa: F811
+    evidence, state_path, run = hourly_cli(tmp_path, slot=mark("18:00"))
+    path, completed = hk_pool(visual, evidence, completed=True)
+    private(state_path, completed | {"slot": SLOT})
+    missing = "商品ETF"
+    for leaf in path.glob("subpool_observations-*.json"):
+        if json.loads(leaf.read_bytes())["record"]["subpool"] == missing:
+            leaf.unlink()
+            break
+    assert len(list(path.glob("subpool_observations-*.json"))) == 3
+    parent = group(NAME, market="HK", version="v2", strength=13, temperature="凉",
+                   data_date=TRADE)
+    payload = board(f"{TRADE}T18:01", STAMP, [parent]) | {
+        "applicability": {"builtin": True},
+    }
+    run("board", payload)
+    result = run("reuse", payload, options=("--op", "apply"))
+    assert result["classes"][NAME]["subpools"] == dict.fromkeys(COUNTS, "reuse") | {
+        missing: "collect",
+    }
+    assert result["applied"] == [NAME] and result["duplicate_reads_count"] == 0
+    members = [member(f"36{i:02}.HK", market="HK", data_date=None, strength=50)
+               for i in range(COUNTS[missing])]
+    before = read_fixture(path)
+    result = run("members", membership(
+        NAME, f"{TRADE}T18:02", members, page="subpool_components",
+        page_timestamp=STAMP, class_version="v2", subpool=missing,
+        subpool_identity=["HK", "etf_group", missing],
+    ))
+    assert result["complete"]
+    assert json.loads(state_path.read_bytes())["completed"][NAME] == ["class", "v2"]
+    after = read_fixture(path)
+    assert before.items() <= after.items() and len(after) == len(before) + 1
 
 
 @pytest.mark.parametrize("withdrawal", [False, True])
@@ -374,6 +435,19 @@ def test_undercounted_final_page_can_be_replaced(tmp_path):
     assert not corrected["gaps"]
 
 
+def test_checkpoint_replay_rejects_conflicting_total(tmp_path):
+    _, _, run = hourly_cli(tmp_path)
+    opts = ("--op", "record", "--scope-key", "A")
+    page = dict(page_index=0, rows=[item("A")], expected_total=1,
+                observed_at=mark("17:40"))
+    run("checkpoint", page, options=opts)
+    replay = page | {"finalize": True}
+    result = run("checkpoint", replay | {"expected_total": 2}, options=opts)
+    assert not result["complete"] and result["expected_total"] == 1
+    assert result["gaps"] == [{"page_index": 0, "reason": "unreconciled_count"}]
+    assert run("checkpoint", replay, options=opts)["complete"]
+
+
 @pytest.mark.parametrize("damage", [
     {"pages": None}, {"pages": [{"page_index": 2}]}, {"rows": [{}]},
     {"gaps": "bad"}, {"retries": [{}]}, {"expected_total": True},
@@ -390,6 +464,21 @@ def test_structural_checkpoint_corruption_fails_closed(tmp_path, damage):
         PageCheckpointStore(tmp_path, DAY).load("A")
 
 
+@pytest.mark.parametrize("forged", [("C",), ("B", "C", "A")])
+def test_checkpoint_requires_adjacent_overlap_and_new_rows(tmp_path, forged):
+    store = PageCheckpointStore(tmp_path, DAY)
+    a, b, c = map(item, "ABC")
+    store.record_page("A", 0, [a, b], expected_total=3)
+    leaf = [b | {"source": "fixture/next-page"}, c]
+    store.record_page("A", 1, leaf, overlap_rows=leaf[:1])
+    valid = store.finalize("A")
+    assert valid["complete"] and store.load("A")["rows"] == [a, b, c]
+    valid["pages"][1]["rows"] = [item(name) for name in forged]
+    private(tmp_path / DAY / "checkpoints/A.json", valid)
+    with pytest.raises(ValueError, match="checkpoint"):
+        store.load("A")
+
+
 def test_checkpoint_symlink_fails_closed(tmp_path):
     store = PageCheckpointStore(tmp_path, DAY)
     store.record_page("A", 0, [item("A")])
@@ -403,6 +492,8 @@ def test_checkpoint_symlink_fails_closed(tmp_path):
     dict(member_count=2, rows=[item("A")]),
     dict(member_count=None, rows=[item("A")]),
     dict(member_count=1, rows=[], members=[item("A")]),
+    dict(member_count=1, members=[item("A")], tail_seen=False,
+         source="fixture/head", tail_evidence="fixture/tail"),
 ])
 def test_wave_selects_daily_pool_and_fails_closed_on_corruption(tmp_path, fields):
     from trend_v3.paper_approval import wave_pool_paths, wave_readiness

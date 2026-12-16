@@ -69,6 +69,7 @@ def write_pool_record(pool_dir, day, kind, record):
     if kind not in POOL_KINDS or pool_dir != expected:
         raise ValueError("invalid visual evidence observation scope")
     observed = _record_time(record, day)
+    _validate_pool_rows(record, kind)
     _directory(pool_dir)
     stamp = f"{observed:%Y%m%dT%H%M%S%f}-{time_ns():020d}"
     path = pool_dir / f"{kind}-{stamp}-{uuid4().hex}.json"
@@ -102,16 +103,20 @@ def _count(value):
     return type(value) is int and value >= 0
 
 
-def _validate_pool_rows(record):
+def _validate_pool_rows(record, kind):
     members = record.get("members", record.get("rows", []))
     rows = record.get("rows", members)
     if not _dict_rows(rows) or not _dict_rows(members) or len(rows) != len(members):
         raise ValueError("invalid visual evidence rows")
     visible = len(rows)
-    for field in ("member_count", "header_count", "row_count", "expected_count"):
-        count = record.get(field, visible)
+    fields = ("member_count", "header_count", "row_count", "expected_count")
+    counts = [record[field] for field in fields if field in record]
+    require_proof = kind != "board_observations" and (
+        counts or "rows" in record or "members" in record
+    )
+    for count in counts or [visible]:
         if not (_count(count) or count is None and not record["complete"]) or (
-            record["complete"] and count != visible
+            record["complete"] and (count != visible or require_proof)
             and not count_reconciled(record, count, visible, allow_zero_visible=True)
         ):
             raise ValueError("invalid visual evidence row count")
@@ -135,7 +140,7 @@ def load_daily_pool(path, day, *, legacy_launch=None):
                     raise ValueError("invalid visual evidence pool identity or schema")
                 record = value.get("record")
                 observed = _record_time(record, day)
-                _validate_pool_rows(record)
+                _validate_pool_rows(record, value["kind"])
                 records.append((observed, entry.name, value["kind"], record))
             for _, _, kind, record in sorted(records):
                 pool[kind].append(record)
@@ -204,10 +209,18 @@ def _validate_checkpoint(value, scope):
                 or (observed is not None and not instant(observed))):
             raise ValueError("invalid checkpoint page")
         _duration(page.get("duration_seconds"))
-        for row in page["rows"]:
-            merged.setdefault(_member_key(row), row)
+        page_rows = page["rows"]
+        keys = [_member_key(row) for row in page_rows]
+        unique = set(keys)
+        overlap = len(unique.intersection(merged))
+        if () in unique or len(unique) != len(keys) or overlap == len(keys):
+            raise ValueError("invalid checkpoint page rows")
+        if index and (not overlap or _business_rows(page_rows[:overlap])
+                      != _business_rows(pages[index - 1]["rows"][-overlap:])):
+            raise ValueError("invalid checkpoint page overlap")
+        merged.update(zip(keys[overlap:], page_rows[overlap:]))
     blocked = not pages or value["gaps"] or value["skipped"] or value["hard_stop"]
-    if (not all(merged) or rows != list(merged.values())
+    if (rows != list(merged.values())
             or (total is not None and (not _count(total) or total < len(rows)))
             or value["complete"] and (blocked or total not in (None, len(rows)))):
         raise ValueError("invalid checkpoint rows or completion")
@@ -272,7 +285,18 @@ class PageCheckpointStore:
         overlap = len(overlap_rows) if isinstance(overlap_rows, list) else 0
         reason = None
         if page_index < index and rows == state["pages"][page_index]["rows"]:
-            return state
+            gap = dict(page_index=page_index, reason="unreconciled_count")
+            if expected_total is None:
+                return state
+            if not _count(total) or total != state["expected_total"]:
+                if gap not in state["gaps"]:
+                    state["gaps"].append(gap)
+                state["complete"] = False
+            elif gap in state["gaps"]:
+                state["gaps"].remove(gap)
+            else:
+                return state
+            return self._save(state)
         if page_index != index or not keys or () in keys or len(set(keys)) != len(keys):
             reason = "invalid_page" if page_index == index else "page_order"
         elif index and (
