@@ -56,6 +56,7 @@ from trend_v3.collection_recovery import (  # noqa: E402
     merge_calendar_families,
     normalized_directory_scope,
     pool_board_blocks,
+    project_archived_series_calendars,
     project_collection_calendars,
     projected_member_calendars,
     recomputed_member_capture,
@@ -94,6 +95,8 @@ from trend_v3.paper_evidence import (  # noqa: E402
 from trend_v3.paper_evidence import identity as evidence_identity  # noqa: E402
 from trend_v3.paper_facts import hourly_scan_is_later, observation_product  # noqa: E402
 from trend_v3.paper_visual_revision import (  # noqa: E402
+    confirmed_children,
+    counted_scan,
     directory_ambiguous_names,
     directory_has_ambiguous_names,
     series_manifest_anchor,
@@ -2083,6 +2086,81 @@ def unfinished_drilldowns(progress):
     return [name for name in required if name not in completed]
 
 
+def retain_repaired_series(args, candidate, prior, progress, members, observed):
+    repair = candidate.get("detail_reuse", {}).get("")
+    if not repair or any(prior.get(field) != progress.get(field) for field in (
+        "version", "row_date", "member_targets", "directory_scope",
+    )):
+        return
+    siblings = [
+        child for child in prior.get("completed", ())
+        if child in progress["identities"]
+        and progress["identities"][child] == prior["identities"].get(child)
+        and progress["series_dates"].get(child) == prior["series_dates"].get(child)
+    ]
+    if not siblings:
+        return
+
+    proof = repair["proof"]
+    path = daily_pool_dir(args.state.parent, args.day)
+    pool = read_visual_pool(path, args.day)
+    history = verified_original_records(path.parent, [
+        entry for entry in pool["member_observations"]
+        if series_leaf_scope_matches(entry, proof)
+        and instant(entry["observed_at"]) < observed
+    ])
+    calendar_proofs = candidate.get("target_evidence", {})
+    if targets := proof.get("effective_member_targets"):
+        history = [
+            project_archived_series_calendars(
+                entry, args.day, (targets, calendar_proofs),
+            )
+            for entry in history
+        ]
+    leaves = verified_original_records(path.parent, [
+        leaf for leaf in pool["series_observations"]
+        if series_leaf_scope_matches(leaf, proof)
+        and instant(leaf["observed_at"]) <= observed
+    ])
+    since = instant(candidate.get("direction_since"))
+    for child in siblings:
+        identity = tuple(progress["identities"][child])
+        binding = series_progress_anchor(prior, child)
+        if not isinstance(binding, list) or len(binding) != 2:
+            continue
+        anchor = instant(binding[0])
+        if anchor is None or since is not None and anchor < since:
+            continue
+        manifest = proof | {
+            "observed_at": progress["observed_at"],
+            "page_timestamp": progress["page_timestamp"],
+            "members": [dict(zip(IDENTITY, identity, strict=True)) | members[identity]],
+            "retained_series_anchors": {child: binding},
+        }
+        confirmed = confirmed_children(
+            manifest, candidate["direction"], leaves, prior_manifests=history,
+        )
+        if confirmed is None or child not in confirmed:
+            continue
+        leaf = confirmed[child]
+        refs = prior["originals"].get(child, ())
+        if (
+            not counted_scan(
+                leaf, group_field="expiry_groups", member_field="expiry_group",
+            )
+            or not scan_meets_close_floor(
+                leaf, leaf.get("market") or identity[0], args.day,
+                calendar_proofs, None,
+            )
+            or not refs or set(capture_original_refs(leaf)) != set(refs)
+        ):
+            continue
+        progress["completed"].append(child)
+        progress["series_records"][child] = prior["series_records"][child]
+        progress.setdefault("originals", {})[child] = refs
+        progress.setdefault("retained_series_anchors", {})[child] = binding
+
+
 def required_subpool_specs(facts, direction):
     specs = {}
     for identity, fact in facts.items():
@@ -2808,6 +2886,7 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
                 # An identical manifest continues the verified series scan.
                 # A changed roster supersedes that manifest's completion proof.
                 if roster_changed:
+                    prior = parent_scan
                     parent_scan = {
                         "version": candidate["version"],
                         "row_date": candidate["row_date"],
@@ -2824,6 +2903,10 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
                         "manifest_member_dates": page_record[1],
                         "series_records": {},
                     }
+                    if payload.get("details_only") is True:
+                        retain_repaired_series(
+                            args, candidate, prior, parent_scan, facts, observed,
+                        )
                 parent_scan["latest_observed_at"] = observed.isoformat()
                 parent_scan["directory_originals"] = capture_original_refs(
                     payload,
@@ -4005,6 +4088,12 @@ def manifest_member_withdrawn(
 
 
 def subpool_strength_reading_pending(leaf, readings, spec):
+    at = instant(leaf["observed_at"])
+    if any(
+        record.get("pending_member_repairs") and instant(record["observed_at"]) >= at
+        for record in readings
+    ):
+        return True
     active_hits = {
         candidate_member_identity(row): row
         for row in leaf["members"] if row.get("hit") is True
@@ -5210,13 +5299,9 @@ def prepare_local_recomputation(path, result, manifest, leaves, current, at, cal
                 tuple(row[field] for field in IDENTITY)
             ] = row
     for row in recomputed.get("pending_detail_rows", ()):
-        if (
-            row.get("removed") is True or row.get("withdrawn") is True
-            or is_option_series_wrapper(row)
-        ):
-            pending_by_leaf.setdefault(row.get("subpool"), {})[
-                tuple(row[field] for field in IDENTITY)
-            ] = row
+        pending_by_leaf.setdefault(row.get("subpool"), {})[
+            tuple(row[field] for field in IDENTITY)
+        ] = row
     for name in dict.fromkeys((*by_leaf, *pending_by_leaf)):
         changes = by_leaf.get(name, {})
         leaf = leaves.get(name) if name is not None else manifest
@@ -5228,9 +5313,9 @@ def prepare_local_recomputation(path, result, manifest, leaves, current, at, cal
             for old in leaf.get(field, ()):
                 identity = tuple(old[key] for key in IDENTITY)
                 row = proposed.get(identity)
-                if row and not (old.get("removed") or old.get("withdrawn")) and (
-                    row.get("removed") is True or row.get("withdrawn") is True
-                    or not is_option_series_wrapper(old)
+                if (
+                    row and not (old.get("removed") or old.get("withdrawn"))
+                    and member_supersedes_candidate(row, old)
                 ):
                     revoked[identity] = old | {"withdrawn": True}
         if not changes and not revoked:
@@ -5590,9 +5675,9 @@ def merge_reused_details(args, payload, candidate):
         row | replacements.get(tuple(row[key] for key in IDENTITY), {})
         for bucket in MEMBER_BUCKETS for row in proof.get(bucket, ())
     ]
-    return proof | select_fields(payload, ("class_version", "observed_at")) | {
-        "members": rows,
-    }
+    return proof | select_fields(
+        payload, ("class_version", "observed_at", "details_only"),
+    ) | {"members": rows}
 
 
 def reuse_command(args, slot):
