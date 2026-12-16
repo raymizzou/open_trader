@@ -17,11 +17,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
-from trend_v3.collection_recovery import (  # noqa: E402
-    archived_originals_missing,
-    load_daily_pool,
-)
 from trend_v3.market_calendars import (  # noqa: E402
     builtin_applicability,
     cash_calendar_market,
@@ -1833,25 +1830,28 @@ def unavailable_board(proof, observed, reason, cutoff):
     return result
 
 
-def shared_board_observed(pool, day, observed_at, source_launch):
-    if (
-        observed_at is None or pool is None or not pool.is_dir()
-        or not isinstance(source_launch, str)
-    ):
-        return False
-    if re.fullmatch(r"[a-f0-9]{32}", source_launch) is None:
-        return False
-    try:
-        boards = load_daily_pool(pool, day)["board_observations"]
-    except (OSError, ValueError):
+def shared_board_observed(pool, day, launch, proof, observed_at, start, end):
+    from hourly_visual import (
+        eligible_observations,
+        project_visual_board,
+        projected_board_acquisition,
+        read_visual_pool,
+    )
+
+    if observed_at is None or pool is None or not pool.is_dir():
         return False
     observed = datetime.fromisoformat(observed_at)
-    return any(
-        datetime.fromisoformat(board["observed_at"]) == observed
-        and board.get("launch") == source_launch
-        and not archived_originals_missing(pool.parent, board)
-        for board in boards
-    )
+    try:
+        records = read_visual_pool(pool, day)["board_observations"]
+        checked = eligible_observations(records, start, end, observed)
+        board, baseline = project_visual_board(checked, day, originals=pool.parent)
+        expected = projected_board_acquisition(
+            board, baseline, day, launch, observed_at, daily_boards=checked,
+        )
+    except (OSError, ValueError, KeyError, StopIteration):
+        return False
+    # Shared captures carry only the reconstructed visual acquisition proof.
+    return expected.get("shared_day_pool") is True and proof == expected
 
 
 def fresh_board(proof, day, launch, launched_at, cutoff, *, pool=None):
@@ -1865,12 +1865,11 @@ def fresh_board(proof, day, launch, launched_at, cutoff, *, pool=None):
     end = datetime.fromisoformat(day + "T16:00:00").replace(tzinfo=TAIPEI)
     start = end - timedelta(days=1)
     shared = proof.get("shared_day_pool") is True
-    source_launch = proof.get("observed_launch")
     in_launch = observed_by(launched_at, observed_at)
     shared_scope = (
         shared and observed_by(launched_at, cutoff)
         and datetime.fromisoformat(cutoff) < end
-        and shared_board_observed(pool, day, observed_at, source_launch)
+        and shared_board_observed(pool, day, launch, proof, observed_at, start, end)
     )
     if (
         not observed_at

@@ -25,8 +25,9 @@ from uuid import uuid4
 
 from . import paper_cli
 from .collection_recovery import (
-    archived_originals_missing,
+    latest_pool_board,
     load_daily_pool,
+    pool_board_blocks,
     verified_original_records,
 )
 from .market_calendars import builtin_applicability, cash_calendar_market
@@ -2256,29 +2257,37 @@ def wave_readiness(report_date, artifacts, now, paths):
                 pools.append(daily)
             except (OSError, ValueError) as error:
                 raise ValueError("invalid daily visual evidence pool") from error
-    if daily is not None and any(
-        cutoff is not None and (at := instant(board.get("observed_at"))) is not None
-        and at <= cutoff for board in daily["board_observations"]
-    ):
-        pools = [daily]
-    else:
-        pools.extend(read_json(path) for path in paths if path.name != "pool")
+    for path in paths:
+        if path.name == "pool":
+            continue
+        legacy = read_json(path)
+        launch = legacy.get("launch")
+        if (
+            path.name.startswith("visual-evidence-pool-") and "launch" in legacy
+            and path.name != f"visual-evidence-pool-{launch}.json"
+        ):
+            raise ValueError("invalid legacy visual evidence pool launch")
+        pools.append(legacy)
     report_day = day(report_date)
     midnight = datetime.combine(report_day, time(0), TAIPEI)
     start, end = midnight - timedelta(hours=8), midnight + timedelta(hours=16)
-    boards = sorted(
+    readings = sorted(
         (
-            (observed, board)
+            (
+                (_board_page(board, start, end) or observed, observed),
+                board, pool is daily,
+            )
             for pool in pools
             for board in pool.get("board_observations", ())
             if isinstance(board, dict)
             and cutoff is not None
             and (observed := instant(board.get("observed_at"))) is not None
-            and observed <= cutoff
+            and start <= observed < end and observed <= cutoff
         ),
-        key=lambda item: (_board_page(item[1], start, end) or item[0], item[0]),
+        key=lambda reading: reading[0],
     )
-    latest = boards[-1][1] if boards else {}
+    latest, latest_daily = latest_pool_board(readings, paths[0].parent)
+    boards = [(observed, board) for (_, observed), board, _ in readings]
     parents = _archived_parents(boards, start, end)
     collection = projection.get("collection") or {}
     rows = (collection.get("parent_board") or {}).get("groups", ())
@@ -2365,8 +2374,7 @@ def wave_readiness(report_date, artifacts, now, paths):
         end,
     )
     board_waiting = (
-        latest.get("page_indicator") == "flashing_yellow"
-        or archived_originals_missing(paths[0].parent, latest)
+        pool_board_blocks(latest, latest_daily, paths[0].parent)
         or board_timestamp is None
         or not start <= board_timestamp < end
         or (cutoff is not None and board_timestamp > cutoff)

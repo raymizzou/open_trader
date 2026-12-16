@@ -2222,6 +2222,8 @@ def test_daemon_rechecks_wave_before_dispatching_approved_opening(
 def test_daily_pool_metadata_preserves_legacy_flashing_opening_block(
     tmp_path, monkeypatch, capsys,
 ):
+    from test_daily_tab_schedule import board, group, record_fixture_originals
+
     from trend_v3 import paper_approval
     from trend_v3.collection_recovery import write_pool_record
 
@@ -2247,13 +2249,65 @@ def test_daily_pool_metadata_preserves_legacy_flashing_opening_block(
     [outcome] = case.service.dispatch_due_openings(DAY)
     assert outcome["reason"] == "wave_not_ready"
     assert not case.sdk.writes
-    green = f"{test_paper_entry.DATA_DAY}T17:01:00+08:00"
-    write_pool_record(pool, DAY, "board_observations", flashing | {
-        "page_indicator": "green", "observed_at": green,
-        "page_timestamp": green, "complete": True,
-    })
+    green = f"{test_paper_entry.DATA_DAY}T17:05:00+08:00"
+    parent = group(
+        "A股", market="CN", strength=50, data_date=test_paper_entry.DATA_DAY,
+    )
+    proof = board(green[:19], green, [parent]) | {"complete": True}
+    record_fixture_originals(pool.parent, proof)
+    write_pool_record(pool, DAY, "board_observations", proof)
     restored = case.service.inspect_report(DAY)
     assert restored["openings_ready"] is True, restored
+
+
+@pytest.mark.parametrize(("legacy_indicator", "daily_clock", "daily_kind", "ready"), [
+    ("green", "17:05", "flashing", False),
+    ("flashing_yellow", "16:59", "valid", False),
+    ("flashing_yellow", "17:05", "empty", False),
+    ("flashing_yellow", "17:05", "no-scope", False),
+    ("flashing_yellow", "17:05", "missing-original", False),
+    ("flashing_yellow", "17:05", "valid", True),
+])
+def test_wave_requires_newer_qualified_daily_board_to_supersede_legacy(
+    tmp_path, legacy_indicator, daily_clock, daily_kind, ready,
+):
+    from datetime import datetime
+
+    from test_daily_tab_schedule import board, group, record_fixture_originals
+    from test_paper_entry import DATA_DAY
+
+    from trend_v3.collection_recovery import write_pool_record
+    from trend_v3.market_calendars import builtin_applicability
+
+    service, _, _ = approval_case(tmp_path)
+    cutoff = datetime.fromisoformat(f"{DATA_DAY}T18:00+08:00")
+    parent = group(
+        "A股", market="CN", strength=50,
+        data_date=builtin_applicability(DAY)["targets"]["CN"],
+    )
+    old = f"{DATA_DAY}T17:00:00+08:00"
+    legacy = _wave_pool(service, board_observations=[board(
+        old[:19], old, [parent], indicator=legacy_indicator,
+    ) | {"complete": True}])
+    pool = legacy.parent / "pool"
+    clock = f"{DATA_DAY}T{daily_clock}:00+08:00"
+    indicator = "flashing_yellow" if daily_kind == "flashing" else "green"
+    proof = board(clock[:19], clock, [parent], indicator=indicator) | {
+        "complete": daily_kind != "flashing",
+    }
+    if daily_kind == "empty":
+        proof["rows"] = []
+    if daily_kind == "no-scope":
+        del proof["page"]
+    if daily_kind != "missing-original":
+        record_fixture_originals(pool.parent, proof)
+    write_pool_record(pool, DAY, "board_observations", proof)
+    artifacts = (
+        {"board_version": old, "collection": {"parent_board": {"groups": [parent]}}},
+        {}, {"cutoff": cutoff.isoformat()},
+    )
+    result = service.evaluate_wave_readiness(DAY, artifacts, None, cutoff)
+    assert result["openings_ready"] is ready
 
 
 @pytest.mark.parametrize("invalid", ["file", "dangling", "unreadable", "corrupt"])

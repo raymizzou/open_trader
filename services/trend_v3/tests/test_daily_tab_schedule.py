@@ -3562,6 +3562,13 @@ def test_visual_pool_rejects_observations_outside_report_day_window(host, replac
             proof, replacement.day, receipt["launch"],
             replacement.at.isoformat(), cutoff, pool=pool,
         ) == {"status": "workflow_failed", "reason": "observation_outside_launch"}
+    forged = acquisition | {
+        "rows": [acquisition["rows"][0] | {"strength": 15}],
+    }
+    assert control().fresh_board(
+        forged, replacement.day, receipt["launch"], replacement.at.isoformat(),
+        "2026-12-01T16:30+08:00", pool=pool,
+    )["status"] == "workflow_failed"
     for outside in ("2026-12-01T15:59:59+08:00", "2026-12-02T16:00:00+08:00"):
         invalid = write_pool_record(
             pool, replacement.day, "board_observations",

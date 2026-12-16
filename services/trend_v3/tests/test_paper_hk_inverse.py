@@ -514,6 +514,7 @@ def test_verified_hk_proxy_plan(tmp_path):
         ("board_reprobe", True),
         ("same_directory_reconfirmed", True),
         ("retained_subpool_anchor", True),
+        ("retained_partial_direct_rescan", False),
         ("forged_retained_subpool_anchor", False),
         ("direction_reversed", False),
         ("missing_epoch", False),
@@ -553,6 +554,7 @@ def test_hk_reobserved_parent_preserves_current_proxy(tmp_path, change, eligible
     elif change in {
         "same_directory_reconfirmed",
         "retained_subpool_anchor",
+        "retained_partial_direct_rescan",
         "forged_retained_subpool_anchor",
         "superseded_manifest",
         "mismatched_anchor",
@@ -585,7 +587,10 @@ def test_hk_reobserved_parent_preserves_current_proxy(tmp_path, change, eligible
                 for proxy in anchor["members"]
             ],
         }
-        if change in {"retained_subpool_anchor", "forged_retained_subpool_anchor"}:
+        if change in {
+            "retained_subpool_anchor", "retained_partial_direct_rescan",
+            "forged_retained_subpool_anchor",
+        }:
             refresh["retained_manifest_anchors"] = {
                 SUBPOOL: [
                     leaf["manifest_observed_at"], leaf["manifest_page_timestamp"],
@@ -605,6 +610,23 @@ def test_hk_reobserved_parent_preserves_current_proxy(tmp_path, change, eligible
             observed_at=manifest_at,
             source=manifest_frame,
             members=refresh["members"],
+        )
+
+    if change == "retained_partial_direct_rescan":
+        # The export resolved a newer direct read, while the retained leaf still exists.
+        visual["subpool_observations"].append(leaf | {
+            "manifest_observed_at": refresh["observed_at"],
+            "manifest_page_timestamp": refresh["page_timestamp"],
+            "observed_at": at("10:59").isoformat(), "complete": False,
+            "tail_seen": False, "tail_evidence": None,
+            "members": [leaf["members"][0] | {"withdrawn": True}],
+        })
+        active.update(
+            complete=False, status="partial", pending_rescan=True,
+            pending_subpools=[SUBPOOL],
+        )
+        active["subpool_coverage"].update(
+            completed_subpools=[], pending_subpools=[SUBPOOL], inverse_proxy_hits=[],
         )
 
     selection, info = freeze(tmp_path, fixture)

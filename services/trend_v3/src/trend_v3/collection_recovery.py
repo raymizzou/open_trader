@@ -22,6 +22,7 @@ from .market_calendars import (
 from .paper_authority import private_bytes, require_private_dir
 from .paper_evidence import (
     SIGNALS,
+    count_reconciled,
     day,
     instant,
     opening_signal_with_strength,
@@ -431,7 +432,8 @@ class PageCheckpointStore:
         if not pages or meta.get("status") in ("skipped_with_gap", "hard_stop"):
             _atomic_json(directory / "meta.json", {
                 "status": "collecting", "scope_binding": binding,
-                "rejected_attempts": meta.get("rejected_attempts", []),
+                "rejected_attempts": checkpoint["rejected_attempts"],
+                "retry_events": checkpoint["retry_events"],
                 "prior_gaps": [
                     *meta.get("prior_gaps", []),
                     *([meta["gap"]] if "gap" in meta else []),
@@ -517,7 +519,7 @@ class PageCheckpointStore:
             metadata = {}
         if metadata.get("scope_binding", binding) != binding:
             gaps.append({"reason": "scope_mismatch"})
-        attempts = metadata.get("rejected_attempts", [])
+        attempts, retry_events = _checkpoint_attempts(metadata)
         gaps.extend(gap for gap in attempts if gap["page_index"] >= len(pages))
         if metadata.get("gap"):
             gaps.append(metadata["gap"])
@@ -534,6 +536,7 @@ class PageCheckpointStore:
             "scope_binding": binding,
             "checkpoint_status": metadata.get("status", "collecting"),
             "rejected_attempts": attempts,
+            "retry_events": retry_events,
             "prior_gaps": metadata.get("prior_gaps", []),
         }
 
@@ -561,8 +564,11 @@ class PageCheckpointStore:
             "tail_reconciled", "section_groups", "expiry_groups", "page_indicator",
         )
         pages = checkpoint["pages"]
+        observed = instant(payload.get("observed_at"))
         return (
-            [_business_row(row) for row in rows]
+            observed is not None
+            and observed >= max(instant(page["observed_at"]) for page in pages)
+            and [_business_row(row) for row in rows]
             == [_business_row(row) for row in saved_rows]
             and payload.get("tail_seen") is True
             and instant(payload.get("page_timestamp"))
@@ -659,23 +665,24 @@ class PageCheckpointStore:
             raise ValueError("checkpoint retry requires the current page index")
         if checkpoint["tail_seen"]:
             raise ValueError("checkpoint retry cannot follow a completed tail")
-        retries = sum(
-            attempt["page_index"] == index and "observed_at" in attempt
-            and (attempt["reason"] == "session_lost") == (reason == "session_lost")
-            for attempt in checkpoint["rejected_attempts"]
-        )
-        if retries >= cap:
+        retries, _ = _checkpoint_retry_totals(checkpoint)
+        if retries[_retry_family(reason)] >= cap:
             raise ValueError("checkpoint retry exceeds the recovery limit")
-        return self._reject_page(directory, index, {
-            "reason": reason, "observed_at": at.isoformat(),
+        event = {"page_index": index, "reason": reason, "observed_at": at.isoformat()}
+        _atomic_json(directory / "meta.json", self._metadata(directory) | {
+            "retry_events": [*checkpoint["retry_events"], event],
+            "rejected_attempts": checkpoint["rejected_attempts"],
         })
+        return {"accepted": False, "gap": event}
 
     def mark_skipped_gap(self, scope_key, gap):
         status = "hard_stop" if gap.get("reason") in HARD_STOPS else "skipped_with_gap"
         path = self._prepare_scope(scope_key)
-        _atomic_json(path / "meta.json", self._metadata(path) | {
-            "status": status, "gap": gap,
-        })
+        metadata = self._metadata(path)
+        _, recorded = _checkpoint_attempts(metadata)
+        if recorded or "observed_at" in gap:
+            gap = gap | {"retry_events_recorded": len(recorded)}
+        _atomic_json(path / "meta.json", metadata | {"status": status, "gap": gap})
         return self.load_checkpoint(scope_key)
 
 
@@ -683,6 +690,47 @@ HARD_STOPS = {
     "login_security", "security_challenge", "ambiguous_window_ownership",
 }
 TIMEOUTS = {"scroll_unresponsive", "step_timeout", "no_progress"}
+
+
+def _retry_family(reason):
+    return "session" if reason == "session_lost" else "scroll"
+
+
+def _checkpoint_attempts(metadata):
+    rejections, legacy_retries = [], []
+    for item in metadata.get("rejected_attempts", ()):
+        if "observed_at" in item and item["reason"] in TIMEOUTS | {"session_lost"}:
+            legacy_retries.append(item)
+        else:
+            rejections.append(item)
+    return rejections, [*legacy_retries, *metadata.get("retry_events", ())]
+
+
+def _checkpoint_retry_totals(checkpoint):
+    events = checkpoint["retry_events"]
+    retries = Counter(_retry_family(event["reason"]) for event in events)
+    timeouts = sum(event["reason"] in TIMEOUTS for event in events)
+    unrecorded = Counter()
+    unrecorded_timeouts = 0
+    for gap in (*checkpoint["prior_gaps"], *checkpoint["gaps"]):
+        if "retry_used" not in gap:
+            continue
+        if "retry_events_recorded" in gap:
+            recorded = events[:gap["retry_events_recorded"]]
+        else:
+            at = instant(gap.get("observed_at"))
+            recorded = [
+                event for event in events
+                if at is None or instant(event["observed_at"]) <= at
+            ]
+        family = _retry_family(gap["reason"])
+        seen = sum(_retry_family(event["reason"]) == family for event in recorded)
+        seen_timeouts = sum(event["reason"] in TIMEOUTS for event in recorded)
+        unrecorded[family] = max(unrecorded[family], gap["retry_used"] - seen)
+        unrecorded_timeouts = max(
+            unrecorded_timeouts, gap["timeout_count"] - seen_timeouts,
+        )
+    return retries + unrecorded, timeouts + unrecorded_timeouts
 
 
 def _page_rows(page):
@@ -765,14 +813,11 @@ def checkpoint_metrics(checkpoint):
         if "retry_used" in gap
     ]
     policy = RecoveryPolicy()
-    recovered = [
-        attempt for attempt in checkpoint["rejected_attempts"]
-        if attempt["page_index"] < len(pages)
-    ]
-    recovery_limits = [
-        policy.max_session_recoveries if attempt["reason"] == "session_lost"
-        else policy.max_scroll_retries for attempt in recovered
-    ]
+    retries, timeouts = _checkpoint_retry_totals(checkpoint)
+    recovery_limits = {
+        "session": policy.max_session_recoveries, "scroll": policy.max_scroll_retries,
+    }
+    limits = [recovery_limits[family] for family in retries]
     times = [*progress, *observed[-1:]]
     no_progress_ms = [
         round((after - before).total_seconds() * 1000)
@@ -785,13 +830,10 @@ def checkpoint_metrics(checkpoint):
         "frames_captured": len(set(sources)),
         "duplicate_reads": len(sources) - len(set(sources)),
         "retry_counts": {
-            "used": len(recovered) + sum(gap["retry_used"] for gap in gaps),
-            "limit": max([0, *(gap["retry_limit"] for gap in gaps), *recovery_limits]),
+            "used": retries.total(),
+            "limit": max([0, *(gap["retry_limit"] for gap in gaps), *limits]),
         },
-        "timeout_count": (
-            sum(gap["timeout_count"] for gap in gaps)
-            + sum(attempt["reason"] in TIMEOUTS for attempt in recovered)
-        ),
+        "timeout_count": timeouts,
         "max_no_progress_ms": max(
             [0, *no_progress_ms, *(gap.get("max_no_progress_ms", 0) for gap in gaps)],
         ),
@@ -1014,6 +1056,59 @@ def archived_originals_missing(day_dir, record):
         return False
     refs = capture_original_refs(record)
     return any(_original_status(day_dir, ref) != "valid" for ref in refs)
+
+
+def pool_board_blocks(board, daily, day_dir):
+    return (
+        board.get("page_indicator") == "flashing_yellow"
+        or (not daily and board.get("complete") is False and not board.get("rows"))
+        or archived_originals_missing(day_dir, board)
+    )
+
+
+def _qualified_daily_board(day_dir, board):
+    rows = board.get("rows")
+    if not (
+        board.get("complete") is True and board.get("page_indicator") in (None, "green")
+        and board.get("app") == "趋势动物Pro" and board.get("page") == "大类资产"
+        and board.get("group") == "金融资产"
+        and isinstance(rows, list) and rows
+        and count_reconciled(board, board.get("header_count"), len(rows))
+    ):
+        return False
+    names = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        name = row.get("name")
+        if not (
+            isinstance(name, str) and name and name == name.strip()
+            and name not in names
+            and valid_date(row.get("row_date"))
+            and strength_score(row.get("strength")) is not None
+            and parse_row_signals(row)[0]
+            and _original_status(day_dir, row.get("source")) == "valid"
+        ):
+            return False
+        names.add(name)
+    return not archived_originals_missing(day_dir, board | {"originals_on_disk": True})
+
+
+def latest_pool_board(readings, day_dir):
+    """Keep a block until a chronologically newer qualified reading clears it."""
+    latest_key, latest, latest_daily = None, {}, False
+    for key, board, daily in sorted(readings, key=lambda reading: reading[0]):
+        if (
+            pool_board_blocks(latest, latest_daily, day_dir)
+            and not pool_board_blocks(board, daily, day_dir)
+            and (
+                key <= latest_key
+                or (daily and not _qualified_daily_board(day_dir, board))
+            )
+        ):
+            continue
+        latest_key, latest, latest_daily = key, board, daily
+    return latest, latest_daily
 
 
 def verified_original_records(day_dir, records):
@@ -1241,6 +1336,9 @@ def _verified_archived_calendars(record, report_day):
         if isinstance(proof, dict) and proof.get("state") == "verified"
         and proof.get("report_date") == report_day and proof.get("basis_date") == basis
         and isinstance(proof.get("source"), str) and proof["source"].strip()
+        and isinstance(sessions := proof.get("sessions", []), list)
+        and all(valid_date(session) and session <= basis for session in sessions)
+        and target_dates(report_day, {market: proof})[market] is not None
         and (
             "observed_at" not in proof
             or observed and (proof_at := instant(proof["observed_at"])) is not None
@@ -1289,6 +1387,14 @@ def recompute_local_member_changes(evidence_day_dir, rows, changes, *,
         result["members"].append(row)
         market = row.get("market")
         target = market_calendar_target(calendar.get("targets", {}), market)
+        if (
+            target is None
+            and old.get("date_verified_by") == "parent_row_date_unmapped_calendar"
+            and old.get("data_date") == row_date
+            and market_calendar_target(calendar.get("targets", {}), market, row_date)
+            == row_date
+        ):
+            target = row_date
         if not target or cash_calendar_market(market) in invalidated:
             result["missing_date_proof_members"].append(row | {
                 "status": "missing_date_proof", "applicable": False,
@@ -1449,6 +1555,8 @@ def build_same_edition_reuse_plan(
 
 
 def scan_after_close(scan, default_market, calendar):
+    if scan.get("calendar_pending"):
+        return False
     if calendar is None:
         observed = instant(scan.get("observed_at"))
         local = observed.astimezone(ZoneInfo("Asia/Taipei")) if observed else None
@@ -1457,7 +1565,10 @@ def scan_after_close(scan, default_market, calendar):
             if local else None
         )
         proofs = _verified_archived_calendars(scan, report_day)
-        calendar = {"proofs": proofs}
+        calendar = {
+            "proofs": proofs,
+            "targets": target_dates(report_day, proofs) if proofs else {},
+        }
     market = scan.get("market") or default_market
     family = cash_calendar_market(market)
     if family in _calendar_families(calendar):
@@ -1465,11 +1576,18 @@ def scan_after_close(scan, default_market, calendar):
     when = scan.get("row_date")
     if not day(when):
         return False
-    proof = next((
+    targets = calendar.get("targets", {})
+    proofs = [
         value for key, value in calendar.get("proofs", {}).items()
-        if cash_calendar_market(key) == family
-    ), None)
-    floor = market_component_floor(market, when, group=scan.get("group"), proof=proof)
+        if cash_calendar_market(key) == family and targets.get(key, when) == when
+    ]
+    floors = [
+        floor for proof in proofs or [None]
+        if (floor := market_component_floor(
+            market, when, group=scan.get("group"), proof=proof,
+        )) is not None
+    ]
+    floor = max(floors, default=None)
     page = instant(scan.get("page_timestamp"))
     return floor is None or (page is not None and page >= floor)
 
