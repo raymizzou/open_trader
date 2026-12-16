@@ -6,6 +6,70 @@ Read it before selecting development verification, acceptance, merge or
 deployment steps. Documentation and configuration-only work uses the
 scope-specific exemptions below.
 
+## Requirements and independent acceptance
+
+Use [requirements-acceptance.md](requirements-acceptance.md) as the procedure
+and [requirements-acceptance-cases.md](requirements-acceptance-cases.md) for
+synthetic examples. Main starts this workflow on the next eligible new
+development ticket.
+
+1. **Clarify expectations.** Before writing the plan, Main uses the existing
+   `grill-with-docs` skill for new features, changes to user-visible behavior,
+   interactions or business rules, and defects with unclear expected behavior.
+   Keep a short checklist with scenario IDs, sources, conditions, user
+   actions, observable outcomes, and applicable environment and evidence
+   requirements. For a fix that clearly restores existing behavior or a
+   behavior-preserving refactor, record the prior behavior or contract that
+   justifies skipping clarification. Resume clarification if a tradeoff
+   remains unresolved.
+2. **Review the plan and approve both records together.** Before requesting
+   approval, have an independent Review Agent compare the plan with the
+   original requirements and confirmed scenarios. Check normal, failure and
+   boundary paths, target environments, and how each scenario will be verified.
+   Main resolves gaps, then submits the expectations checklist and revised
+   development plan together to the decision-maker. Record both approved
+   versions, the source of approval, and its time. Worker starts only after
+   explicit approval.
+3. **Implement and review the code.** Worker implements the approved plan
+   and records evidence against the approved scenarios. Main gives the code
+   reviewer the fixed candidate, approved expectations checklist, approved plan,
+   and evidence. Check that the code satisfies the scenarios and preserves
+   the existing protections. The first code review uses a fresh independent
+   session under the existing route.
+4. **Accept in a fresh session.** For each independent acceptance round,
+   including a retest after fixes, Main opens a new visible pane in the owning
+   development tab and starts a fresh session. Give it only the fixed candidate,
+   permissions, original requirements, confirmed scenarios, and acceptance
+   criteria. Exclude previous conversations, findings, conclusions, and
+   workarounds. The acceptance agent derives checks from those inputs and
+   records the candidate, observed results, environment, evidence, and limits
+   for each scenario. Critical scenarios require target-environment evidence.
+   For an ordinary scenario, an equivalent environment is acceptable if the
+   evidence explains why any differences do not affect the result. Record
+   missing evidence and its owner. Missing proof for a critical scenario
+   blocks acceptance.
+
+When Mini Neon Main (AGY) has no automatic skill discovery or
+`/grill-with-docs` command, explicitly read these installed files within its
+existing read-only permissions:
+
+- `/Users/ray/.codex/skills/grill-with-docs/SKILL.md`
+- `/Users/ray/.codex/skills/grilling/SKILL.md`
+- `/Users/ray/.codex/skills/domain-modeling/SKILL.md` and its
+  `CONTEXT-FORMAT.md` and `ADR-FORMAT.md` files
+
+Keep skill installation and skill content as they are. Use only the existing
+document and repository write permissions.
+
+For the next eligible ticket, record which issues surfaced early and at which
+stage, what rework actually occurred, and the additional time and cost. A live
+pilot and any exception that carries a review session from one stage into
+another each require explicit approval from the decision-maker for that ticket.
+
+Before dispatching plan review, independent acceptance, or code review,
+Main checks all four document pins using the
+[candidate verification procedure](#parallel-post-publication-review-and-delivery).
+
 ## Implementation and TDD
 
 After plan approval, implement within the approved scope in the isolated task
@@ -428,9 +492,11 @@ Main collects external dots/Opus GitHub feedback in parallel.
 
 Main and the independent reviewer must apply
 [review-disposition.md](review-disposition.md) on each initial review and
-re-review. Before dispatch, Main verifies both pins as described below, prepares
+re-review. Before dispatch, Main verifies all four pins as described below, prepares
 the Section 1 fixed inputs and Section 4 brief, and attaches Sections 1–3 or
 directs the reviewer to the hash-verified candidate object or staged index.
+For changes that follow the requirements workflow, include both the approved
+user expectations checklist and the approved plan.
 The reviewer performs the Section 1 identity and context checks and submits
 one report per round grouped by root cause under Section 2.
 
@@ -442,51 +508,63 @@ one report per round grouped by root cause under Section 2.
   files in the Section 4 candidate and context fields.
 
 The following files are verbatim copies from Agent Harness commit
-`056ef6b38c8fe2c7beeeedae2a95f8486d57699f`:
+`c1708f0023242732ab20e079905e64f00d112df6`:
 
-- `docs/review-disposition.md` is installed at
-  [review-disposition.md](review-disposition.md). SHA256
-  `8721cd9def9a8bbaac6e67ca52e98e6627a3a4c6029b5ef3e103ea601c5ebc45`.
-- `docs/review-disposition-cases.md` is installed at
-  [review-disposition-cases.md](review-disposition-cases.md). SHA256
-  `dc53cd017a18a689a52d22d173710078f2c94d80434c009bb02a4bf50926232f`.
-  This is the synthetic offline acceptance companion. The disposition process
-  can run independently of it.
+| Agent Harness path | OpenTrader path | SHA256 |
+| --- | --- | --- |
+| `docs/requirements-acceptance.md` | [`docs/operations/requirements-acceptance.md`](requirements-acceptance.md) | `c2753d2489adf9dfa16b30d5180d7c35999f8b9baa5e066a8f5580ee74746b65` |
+| `docs/requirements-acceptance-cases.md` | [`docs/operations/requirements-acceptance-cases.md`](requirements-acceptance-cases.md) | `203c7cf54f9878bdd92aebf34b3914e23411ea326d0ae64a1d830ce842dbbdf2` |
+| `docs/review-disposition.md` | [`docs/operations/review-disposition.md`](review-disposition.md) | `b43c2aaf8f277e9ea79f12d710303a90e6f58b1aed68ea4d1ae174501aace090` |
+| `docs/review-disposition-cases.md` | [`docs/operations/review-disposition-cases.md`](review-disposition-cases.md) | `dc53cd017a18a689a52d22d173710078f2c94d80434c009bb02a4bf50926232f` |
 
-Before dispatch, run the pair of checks that matches the review target. For a
-committed candidate, set `review_head` to the full pinned head SHA. Enable
-`pipefail` so a failed Git read makes the pipeline fail. Stop before dispatch
-if either Git read fails or either SHA256 digest differs from its pin above.
+Before dispatching plan review, independent acceptance, or code review, run
+the four checks for the applicable target. For plan review before there is an
+implementation candidate, use the fixed project rules commit for the task. For
+a committed target, set `review_head` to the full pinned SHA. Enable `pipefail`
+so a failed Git read fails the pipeline. Stop immediately if any read or hash
+command fails, or any SHA256 digest differs from its pin above.
 
 ```bash
 set -o pipefail
 
 # Published or committed candidate
+git show "${review_head}:docs/operations/requirements-acceptance.md" | shasum -a 256
+git show "${review_head}:docs/operations/requirements-acceptance-cases.md" | shasum -a 256
 git show "${review_head}:docs/operations/review-disposition.md" | shasum -a 256
 git show "${review_head}:docs/operations/review-disposition-cases.md" | shasum -a 256
 
 # Explicitly unpublished local-only staged candidate
+git show :docs/operations/requirements-acceptance.md | shasum -a 256
+git show :docs/operations/requirements-acceptance-cases.md | shasum -a 256
 git show :docs/operations/review-disposition.md | shasum -a 256
 git show :docs/operations/review-disposition-cases.md | shasum -a 256
 ```
 
-**Offline update.** In an isolated OpenTrader branch and PR, replace both files
-together with exact byte copies from the selected Agent Harness commit. Verify
-byte parity and relative links offline. Hash the working-tree copies with
-`shasum -a 256` only during offline update maintenance before staging. Update
-the source commit and both pins in the same PR. Keep the copies verbatim.
-Personal rules and installed Skills require their own explicit updates.
+**Offline update.** In an isolated OpenTrader branch and PR, update the four
+files as a set from one selected Agent Harness commit. Copy changed files
+verbatim and verify byte parity for all four, including any unchanged file.
+Check relative links offline. Hash the working-tree copies with
+`shasum -a 256` only during offline update maintenance before staging. Record
+the source commit and all four pins together in the same PR. Keep personal
+rules and installed skills outside this update.
 
-**Rollback.** Use an isolated PR for either rollback.
+**Rollback.** Use an isolated PR for each type of rollback.
 
-- To roll back a later update, restore `docs/operations/review-disposition.md`,
-  `docs/operations/review-disposition-cases.md`, and the call-site pins together
-  from the previous OpenTrader commit. Verify both SHA256 digests from the
-  rollback candidate's Git objects and run `git diff --check`.
-- To roll back the initial adoption, remove both files and restore the
-  pre-adoption review handoff sections in `AGENTS.md` and
-  `docs/operations/agent-verification.md` together. Confirm both removed paths
-  are absent from the candidate tree and run `git diff --check`.
+- To roll back a later update, restore the four files, source commit, and all
+  pins from the previous OpenTrader commit. Verify all four SHA256 digests from
+  the rollback candidate's Git objects and run `git diff --check`.
+- To roll back only the `#36` adoption, remove `requirements-acceptance.md` and
+  `requirements-acceptance-cases.md` under `docs/operations/`. Restore
+  `review-disposition.md` and its pin to the previous OpenTrader locked
+  version, sourced from Agent Harness commit
+  `056ef6b38c8fe2c7beeeedae2a95f8486d57699f`. Restore the corresponding sections
+  and pins in `AGENTS.md` and `docs/operations/agent-verification.md`.
+  Verify the restored pair's digests, confirm both removed paths are absent
+  from the candidate tree, and run `git diff --check`.
+- To roll back both the `#20` and `#36` adoptions, remove all four files and
+  restore the pre-adoption sections of `AGENTS.md` and
+  `docs/operations/agent-verification.md`. Confirm all four paths are absent
+  from the candidate tree and run `git diff --check`.
 
 Record the observed Main model and reviewer model, effort or mode, applicable
 tier, read-only enforcement, session, pane, and brief ACK in task state, review
@@ -800,6 +878,12 @@ silently reduce scope. Respect the original task/tab and acceptance owner: a
 workflow-documentation task does not take over another task's live verification.
 CI, Deployment Preflight, deployment and Production Smoke each prove their own
 scope; their success alone is not business acceptance.
+
+Use evidence from each fresh-session independent acceptance round, including
+retests after fixes, when it supports an issue criterion. Follow
+[requirements and independent acceptance](#requirements-and-independent-acceptance)
+for the inputs and environment evidence. Main still checks every current issue
+criterion and applies the existing closure gates.
 
 This is a postdelivery step, not a premerge waiting gate, another backend suite,
 or the `acceptance`/`candidate-acceptance` Deployment Preflight aliases. Keep

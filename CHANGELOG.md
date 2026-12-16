@@ -1,3 +1,14 @@
+# 2026-12-16 — 接入用户预期、方案评审与独立验收流程（raymizzou/agent_harness#36）
+
+- 离线逐字节引入 Agent Harness 提交 `c1708f0023242732ab20e079905e64f00d112df6`（`raymizzou/agent_harness#40`）中的四份文档。
+  - 新增 `docs/operations/requirements-acceptance.md`，SHA256 `c2753d2489adf9dfa16b30d5180d7c35999f8b9baa5e066a8f5580ee74746b65`。
+  - 新增 `docs/operations/requirements-acceptance-cases.md`，SHA256 `203c7cf54f9878bdd92aebf34b3914e23411ea326d0ae64a1d830ce842dbbdf2`。
+  - 更新 `docs/operations/review-disposition.md`，SHA256 `b43c2aaf8f277e9ea79f12d710303a90e6f58b1aed68ea4d1ae174501aace090`。
+  - `docs/operations/review-disposition-cases.md` 内容不变，SHA256 `dc53cd017a18a689a52d22d173710078f2c94d80434c009bb02a4bf50926232f`。
+- 更新 `AGENTS.md` 与 `docs/operations/agent-verification.md`。适用的任务在制定方案前使用 `grill-with-docs` 澄清，方案经独立评审后与预期清单同批批准。方案评审、代码评审和独立验收派发前校验四份文档的散列，文档成组离线更新，并按变更范围回滚。
+- Mini Neon Main (AGY) 无自动发现或斜杠命令时，按既有只读权限显式读取现有技能和依赖。技能安装、技能内容及写入权限保持原状。从下一张符合条件的新开发票开始执行，并记录提前发现的问题、实际返工与额外耗时和成本。真实试点与复用评审会话的例外各需按票明确批准。
+- 首次代码评审与每轮独立验收（含复验）继续使用全新会话。保留三角色路由、`trend_v3` / `CI / required` 以及发布、合并、部署、关单的现有授权边界。本次仅改流程文档。
+
 # 2026-12-16 — 独立复核路由统一至 GPT-6.3 Astra `xhigh`
 
 - `AGENTS.md` 与 `docs/operations/agent-verification.md` 将 Gemini 4 Carbon (High) 与 Gemini 4 Neon (High) Main 的本地独立只读复核路由统一更新为 Codex `gpt-6.3-astra`、`model_reasoning_effort="xhigh"`、`service_tier="default"`、`--sandbox read-only --ask-for-approval never`；保留 GPT-6.3 Astra Main 对应 Gemini 4 Carbon (High) 与既有只读保护约束。
