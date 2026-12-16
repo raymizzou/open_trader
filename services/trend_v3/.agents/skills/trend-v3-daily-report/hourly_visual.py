@@ -23,7 +23,6 @@ from collection import (
     state_lock,
     strength_value,
     valid_date,
-    validate_targets,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
@@ -35,25 +34,37 @@ from trend_v3.collection_recovery import (  # noqa: E402
     TIMEOUTS,
     PageCheckpointStore,
     RecoveryPolicy,
+    allows_unmapped_parent_match,
     archived_originals_missing,
     build_same_edition_reuse_plan,
     capture_original_refs,
     checkpoint_metrics,
     class_page_requires_member_detail,
-    composite_scan_target_matches,
+    close_floor_proof,
+    close_market_proofs,
+    current_composite_scans,
     daily_pool_dir,
     direct_subpool_binding,
+    invalidated_calendar_families,
     is_option_series_wrapper,
     latest_pool_board,
     leaf_matches_retained_anchor,
     load_daily_pool,
     market_calendar_target,
+    member_calendar_update,
+    merge_calendar_families,
     normalized_directory_scope,
     pool_board_blocks,
+    project_collection_calendars,
+    projected_member_calendars,
     recomputed_member_capture,
+    resolve_member_date_status,
     retained_subpool_anchor,
+    series_leaf_scope_matches,
+    valid_market_calendar,
     verified_original_records,
     verify_original_files,
+    without_calendar_families,
     write_pool_record,
 )
 from trend_v3.market_calendars import (  # noqa: E402
@@ -196,21 +207,6 @@ def direction_epoch_state(entries):
     return latest_order, latest_scope, since
 
 
-def valid_market_calendar(market, target, proof, report_day, observed):
-    if target is None or report_day is None or not isinstance(proof, dict):
-        return False
-    try:
-        validate_targets(report_day, {
-            "targets": {market: target}, "target_evidence": {market: proof},
-        }, require_proof=(market,))
-    except (TypeError, ValueError):
-        return False
-    if "observed_at" in proof:
-        at = instant(proof["observed_at"])
-        return at is not None and observed is not None and at <= observed
-    return True
-
-
 def verified_market_calendar(board, market, report_day, observed):
     scope = board.get("applicability")
     if not board_text(market) or not isinstance(scope, dict):
@@ -260,23 +256,6 @@ def calendar_evidence_for_targets(board, targets):
     }
 
 
-def close_market_proofs(proofs, market):
-    if not isinstance(proofs, dict) or market is None:
-        return {}
-    family = cash_calendar_market(market)
-    return {
-        label: proof for label, proof in proofs.items()
-        if cash_calendar_market(label) == family
-    }
-
-
-def merge_calendar_families(values, updates, withdrawn):
-    replaced = withdrawn | set(map(cash_calendar_market, updates))
-    return without_calendar_families(values, replaced) | without_calendar_families(
-        updates, withdrawn,
-    )
-
-
 def explicit_calendar_withdrawals(board):
     scope = board.get("applicability")
     if not isinstance(scope, dict) or not isinstance(scope.get("targets"), dict):
@@ -296,11 +275,6 @@ def explicit_calendar_withdrawals(board):
             or isinstance(proof, dict) and proof.get("state") in (None, "unknown")
         )
     }
-
-
-def without_calendar_families(values, families):
-    return {market: value for market, value in values.items()
-            if cash_calendar_market(market) not in families}
 
 
 def calendar_days_by_family(targets):
@@ -326,28 +300,6 @@ def conflicting_calendar_families(board, report_day, observed):
     }
     return {family for family, days in calendar_days_by_family(verified).items()
             if len(days) > 1}
-
-
-def invalidated_calendar_families(board):
-    board = board or {}
-    return set(board.get("withdrawn_calendar_families", ())) | set(
-        board.get("conflicting_calendar_families", ())
-    )
-
-
-def close_floor_proof(
-    proofs, market, target, report_day, observed, *, proof_times=None,
-):
-    verified = {
-        market_component_floor(market, target, proof=proof): proof
-        for label, proof in close_market_proofs(proofs, market).items()
-        if valid_market_calendar(
-            label, target, proof, report_day,
-            instant(proof_times.get(label)) if proof_times is not None else observed,
-        )
-    }
-    dated_floors = [floor for floor in verified if floor is not None]
-    return verified.get(max(dated_floors, default=None))
 
 
 def with_builtin_applicability(payload, day, *, enabled):
@@ -1652,24 +1604,8 @@ def expiry_group_counts(proof):
     return group_counts(groups) if groups else None
 
 
-def strict_member_targets_for(row_date, member_targets):
-    if not member_targets:
-        return False
-    return set(member_targets) != {"BOARD"} or member_targets["BOARD"] != row_date
-
-
 def member_target_for_market(member_targets, market, default=None):
     return market_calendar_target(member_targets, market, default)
-
-
-def allows_unmapped_parent_match(record, row_date, member_targets):
-    lagging = record.get("lagging_composite")
-    if isinstance(lagging, bool):
-        return not lagging
-    return record.get("market") is not None or not any(
-        (target := valid_date(value)) is not None and target > row_date
-        for value in (member_targets or {}).values()
-    )
 
 
 def is_subpool_type(kind):
@@ -1790,7 +1726,6 @@ def subpool_opening_member(row, spec):
 
 MEMBER_BUCKETS = ("members", "stale_members", "missing_date_proof_members")
 CONFLICTING_IDENTITY = "conflicting_identity"
-UNMAPPED_MEMBER_TARGET = object()
 
 
 def member_strengths_complete(buckets):
@@ -1801,73 +1736,6 @@ def member_strengths_complete(buckets):
         or fact.get("strength") is not None
         for rows in buckets.values() for fact in rows.values()
     )
-
-
-def resolve_member_date_status(
-    proof, market, data_date, row_date, *, member_targets, page_stamp,
-    calendar_proofs, report_day, observed, allow_unmapped_parent_match,
-    has_detail_source, directory=False, subpool=False,
-):
-    """Classify a syntactically valid date that has passed the observation ceiling."""
-    default = (
-        UNMAPPED_MEMBER_TARGET
-        if strict_member_targets_for(row_date, member_targets) else row_date
-    )
-    expected = member_target_for_market(member_targets or {}, market, default)
-    page_date = page_stamp.date().isoformat() if page_stamp is not None else None
-    date_fields = {"data_date": data_date}
-    if expected is None or (
-        expected is UNMAPPED_MEMBER_TARGET
-        and (
-            not allow_unmapped_parent_match or data_date is None
-            or (data_date == row_date and not directory and not has_detail_source)
-        )
-    ):
-        if directory and data_date is None:
-            return None, {}
-        if data_date is None and (page_date is None or row_date > page_date):
-            return None, {}
-        return "missing_date_proof_members", date_fields | {
-            "status": "missing_date_proof", "applicable": False,
-        }
-    if expected is UNMAPPED_MEMBER_TARGET:
-        expected = row_date
-        if data_date > expected:
-            return "stale_members", date_fields | {
-                "status": "date_conflict", "applicable": False,
-            }
-        if data_date == expected:
-            date_fields.update(
-                date_verified_by="parent_row_date_unmapped_calendar",
-                calendar_proof="missing_calendar_mapping",
-            )
-    if data_date is not None and data_date != expected:
-        return "stale_members", date_fields | {
-            "status": "stale_date", "applicable": False,
-        }
-    if data_date is None and (page_date is None or expected > page_date):
-        return None, {}
-    calendar = close_floor_proof(
-        calendar_proofs, market, expected, report_day, observed,
-    )
-    floor = market_component_floor(
-        market, expected, group=proof.get("group"), proof=calendar,
-    )
-    if data_date is None and not (directory or subpool) and (
-        cash_calendar_market(market) == "CRYPTO" and calendar
-        and calendar.get("kind") == "continuous"
-    ):
-        # The verified continuous crypto day closes at Taipei midnight.
-        floor = (
-            datetime.fromisoformat(expected).replace(tzinfo=TAIPEI) + timedelta(days=1)
-        )
-    if page_stamp is not None and floor is not None and page_stamp < floor:
-        return None, {}
-    if data_date is None and not directory:
-        if floor is None:
-            return None, {}
-        date_fields["date_verified_by"] = "page_close_floor"
-    return "members", date_fields
 
 
 def member_identity_conflicts(rows):
@@ -3402,7 +3270,7 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
             if status != "partial" and manifest.get("reuse_bindings"):
                 record["retained_manifest_anchors"] = manifest["reuse_bindings"]
         elif progress and status in ("series_pending", "complete"):
-            if anchors := progress.get("retained_series_anchors"):
+            if progress.get("retained_series_anchors"):
                 record["retained_series_anchors"] = {
                     child: series_progress_anchor(progress, child)
                     for child in progress["required"]
@@ -3728,21 +3596,12 @@ def eligible_observations(
             ):
                 raise ValueError("invalid visual member rows or completeness proof")
             if cutoff is not None and at <= cutoff:
-                if calendar_update:
-                    update_targets, update_proofs = calendar_update
-                    families = set(map(cash_calendar_market, update_targets))
-                if calendar_update and not directory and (
-                    effective_market is None or cash_calendar_market(effective_market)
-                    in families
-                ):
-                    targets = (
-                        without_calendar_families(targets_for_scan or {}, families)
-                        | update_targets
-                    )
-                    proofs = (
-                        without_calendar_families(calendar_proofs or {}, families)
-                        | update_proofs
-                    )
+                calendars = projected_member_calendars(
+                    effective_market, targets_for_scan, calendar_proofs,
+                    calendar_update,
+                )
+                if calendars is not None and not directory:
+                    targets, proofs = calendars
                     projected, _ = verified_members(
                         record, row_date, at.date().isoformat(), **classification,
                         member_targets=targets, calendar_proofs=proofs,
@@ -3756,6 +3615,10 @@ def eligible_observations(
                         record = record | {"calendar_pending": True}
                     else:
                         buckets = projected
+                        if member_page == CLASS_COMPONENTS and any(
+                            map(is_option_series_wrapper, members)
+                        ):
+                            record = record | {"effective_member_targets": targets}
                 sources = {
                     tuple(row[field] for field in IDENTITY): select_fields(
                         row, ORIGINAL_FIELDS,
@@ -3987,91 +3850,13 @@ def project_visual_board(boards, report_day, *, calendar_updates=(), originals=N
             and row_date == row.get("row_date")
         ):
             row["direction_since"] = since
-    # Calendar proof follows observation order independently of the visual roster.
-    calendar_boards = [
-        record for record in observed_boards if "member_targets" in record
-    ]
-    calendar_context = {}
-    latest_calendar = next(
-        (record for record in reversed(calendar_boards)
-         if id(record) not in unavailable),
-        None,
+    calendar_context, latest_calendar = project_collection_calendars(
+        observed_boards, report_day, calendar_updates, unavailable=unavailable,
     )
-    board_calendar_ids = {id(record) for record in calendar_boards}
-    board_targets = {}
-    restored_by_latest_board = False
-    calendar_reads = sorted(
-        [*calendar_boards, *calendar_updates],
-        key=lambda record: instant(record["observed_at"]),
-    )
-    if calendar_reads:
-        proofs, proof_times, targets, withdrawn_families = {}, {}, {}, set()
-        conflicting_families, missing_families = set(), set()
-        for record in calendar_reads:
-            readings = record.get("target_evidence", {})
-            observed_at = record["observed_at"]
-            updates = {
-                market: proof for market, proof in readings.items()
-                if valid_market_calendar(
-                    market, record["member_targets"].get(market), proof,
-                    report_day, instant(observed_at),
-                )
-            }
-            withdrawn = set(
-                map(cash_calendar_market, record.get("withdrawn_markets", ()))
-            )
-            conflicting = set(record.get("conflicting_calendar_families", ()))
-            missing = set()
-            if id(record) in unavailable:
-                # An unreadable revision can invalidate a calendar, never prove one.
-                missing = set(map(cash_calendar_market, record["member_targets"]))
-                withdrawn.update(missing)
-                updates = {}
-            revoked = withdrawn | conflicting
-            updated_families = set(map(cash_calendar_market, updates))
-            if record is latest_calendar:
-                restored_by_latest_board = bool(updated_families & missing_families)
-            missing_families.difference_update(updated_families | revoked)
-            missing_families.update(missing)
-            withdrawn_families.difference_update(updated_families | revoked)
-            conflicting_families.difference_update(updated_families | revoked)
-            proofs = merge_calendar_families(proofs, updates, revoked)
-            proof_times = merge_calendar_families(
-                proof_times, dict.fromkeys(updates, observed_at), revoked,
-            )
-            new_targets = {
-                market: record["member_targets"][market] for market in updates
-            }
-            targets = merge_calendar_families(targets, new_targets, revoked)
-            if id(record) in board_calendar_ids:
-                board_targets = merge_calendar_families(
-                    board_targets, new_targets, revoked,
-                )
-            withdrawn_families.update(withdrawn)
-            conflicting_families.update(conflicting - withdrawn)
-        if proofs:
-            calendar_context = {
-                "calendar_proofs": proofs, "calendar_observed_by_market": proof_times,
-                "calendar_targets": targets,
-            }
-        if withdrawn_families:
-            calendar_context["withdrawn_calendar_families"] = sorted(withdrawn_families)
-        if conflicting_families:
-            calendar_context["conflicting_calendar_families"] = sorted(
-                conflicting_families
-            )
-        if missing_families:
-            calendar_context["missing_calendar_families"] = sorted(missing_families)
     if latest_calendar is not None:
-        declared = latest_calendar["member_targets"]
-        declared_families = set(map(cash_calendar_market, declared))
-        if restored_by_latest_board:
-            calendar_context["recovered_calendar_targets"] = (
-                without_calendar_families(board_targets, declared_families) | declared
-            )
         for row in rows.values():
             if row.get("market") is None:
-                row["member_targets"] = declared
+                row["member_targets"] = latest_calendar["member_targets"]
     complete = latest is baseline
     if id(latest) in unavailable:
         rows.clear()
@@ -4484,20 +4269,12 @@ def project_visual_classes(
             missing_families if parent_direction is not None
             and parent.get("market") is None else ()
         )
-        bound = [
-            scan for scan in current_scans
-            if "member_targets" not in parent
-            or composite_scan_target_matches(
-                scan.get("member_targets"), parent["member_targets"], gap_scope,
-            )
-        ]
-        if not bound and current_scans and parent.get("market") is None:
-            recovered = board.get("recovered_calendar_targets")
-            if recovered:
-                bound = [
-                    scan for scan in current_scans
-                    if scan.get("member_targets") == recovered
-                ]
+        recovered = (board or {}).get("recovered_calendar_targets")
+        composite_scope = parent is not None and "member_targets" in parent
+        bound = current_composite_scans(
+            current_scans, parent["member_targets"], direction=parent_direction,
+            missing=gap_scope, recovered=recovered,
+        ) if composite_scope else current_scans
         latest = readings[-1]
         scope_readings = bound or [
             scan for scan in readings if scan["version"] == latest["version"]
@@ -4506,7 +4283,8 @@ def project_visual_classes(
         latest_targets = scope_readings[-1].get("member_targets")
         active_readings, ambiguous_completion = active_class_page_readings([
             entry for entry in scope_readings
-            if (bound and gap_scope) or entry.get("member_targets") == latest_targets
+            if (bound and composite_scope)
+            or entry.get("member_targets") == latest_targets
         ])
         matching = [
             scan for scan in active_readings
@@ -4598,7 +4376,6 @@ def project_visual_classes(
             conflict = conflicting_series_manifest(
                 candidates, scan["observed_at"], series, parent_direction,
             )
-            directory_scope = normalized_directory_scope(scan)
             series_anchors = {
                 child: series_manifest_anchor(
                     scan, candidates, child, parent_direction,
@@ -4613,12 +4390,7 @@ def project_visual_classes(
                 record["series"]: record for record in series_scans
                 if record["complete"] and record["series"] in active_series
                 and record.get("series_identity") == active_series[record["series"]]
-                and record.get("member_targets") == scan.get("member_targets")
-                and normalized_directory_scope(record) == directory_scope
-                and all(
-                    record[field] == scan[field]
-                    for field in ("group", "version", "row_date")
-                )
+                and series_leaf_scope_matches(record, scan)
                 and (anchor := series_anchors[record["series"]]) is not None
                 and (
                     record.get("manifest_observed_at", anchor[0]),
@@ -5160,19 +4932,6 @@ def projected_board_acquisition(
 def reuse_calendar_updates(pool, cutoff):
     readings = pool.get("_metadata_records", {}).get("calendar_updates", ())
     return [entry for entry in readings if instant(entry["observed_at"]) <= cutoff]
-
-
-def member_calendar_update(board, updates):
-    if not board:
-        return None
-    targets = dict(board.get("calendar_targets", {})) if updates else {}
-    invalidated = (
-        invalidated_calendar_families(board) if updates
-        else board.get("missing_calendar_families", ())
-    )
-    targets.update(dict.fromkeys(invalidated))
-    proofs = board.get("calendar_proofs", {}) if updates else {}
-    return (targets, proofs) if targets else None
 
 
 def export_visual_evidence(args):
@@ -5932,6 +5691,16 @@ def plan_reuse(args, path, payload, row, at):
             "conflicting_calendar_families": sorted(conflicts),
         }
     effective_update = member_calendar_update(board, updates)
+    prospective_update = effective_update
+    if calendar["recompute"]:
+        prospective_updates = [*updates, calendar["observation"]]
+        prospective_board, _ = project_visual_board(
+            boards, args.day, calendar_updates=prospective_updates,
+            originals=path.parent,
+        )
+        prospective_update = member_calendar_update(
+            prospective_board, prospective_updates,
+        )
     stale = pool_stale_class_watermarks(boards, args.day)
     markets = pool_board_markets(boards)
     for bucket, page in (
@@ -5948,11 +5717,23 @@ def plan_reuse(args, path, payload, row, at):
         "recovered_calendar_targets",
     ):
         parent["recovered_member_targets"] = effective["recovered_calendar_targets"]
+
     def project_correction(manifest, changes):
-        capture = recomputed_member_capture(manifest, changes, at.isoformat(), calendar)
+        if changes:
+            capture = recomputed_member_capture(
+                manifest, changes, at.isoformat(), calendar,
+            )
+        else:
+            capture = {
+                key: value for key, value in manifest.items()
+                if key not in (*MEMBER_BUCKETS, "effective_member_targets")
+            } | {"members": [
+                row for bucket in MEMBER_BUCKETS for row in manifest.get(bucket, ())
+            ]}
         [classified] = eligible_observations(
             [capture], start, end, at, member_page=CLASS_COMPONENTS,
             stale_watermarks=stale, board_markets=markets, board_records=boards,
+            calendar_update=prospective_update,
         )
         return capture, classified
 

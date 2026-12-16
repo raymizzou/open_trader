@@ -1883,6 +1883,9 @@ def later_option_series_withdrawal(
 
 
 def resolved_option_series_matches(document, scan, active, direction, require_strength):
+    from .collection_recovery import series_leaf_scope_matches
+    from .paper_visual_revision import series_manifest_anchor
+
     def series(entry):
         return hourly_option_series(
             entry["members"], direction, require_strength=require_strength,
@@ -1897,6 +1900,8 @@ def resolved_option_series_matches(document, scan, active, direction, require_st
         return False
     candidates = active_manifest_scans(document, scan, active, directory=False)
     manifest = resolved_manifest(candidates, active)
+    if not series_leaf_scope_matches(scan, manifest):
+        return False
     manifest_at = manifest.get("observed_at")
     manifest_page = manifest.get("page_timestamp")
     observed_at = instant(manifest_at)
@@ -1904,8 +1909,6 @@ def resolved_option_series_matches(document, scan, active, direction, require_st
     if not isinstance(retained, dict):
         return False
     if name in retained:
-        from .paper_visual_revision import series_manifest_anchor
-
         history = [
             entry for entry in document.get("member_observations", ())
             if isinstance(entry, dict)

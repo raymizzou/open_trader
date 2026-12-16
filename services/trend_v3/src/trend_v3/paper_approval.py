@@ -25,9 +25,13 @@ from uuid import uuid4
 
 from . import paper_cli
 from .collection_recovery import (
+    archived_originals_missing,
     latest_pool_board,
     load_daily_pool,
+    member_calendar_update,
     pool_board_blocks,
+    project_archived_series_calendars,
+    project_collection_calendars,
     verified_original_records,
 )
 from .market_calendars import builtin_applicability, cash_calendar_market
@@ -1921,6 +1925,7 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
             return False
         return (
             scan.get("complete") is True
+            and not scan.get("calendar_pending")
             and not _directory_has_unproven_rows(scan)
             and not scan_has_identity_conflict(scan)
             and not scan.get("withdrawn")
@@ -2264,6 +2269,31 @@ def wave_readiness(report_date, artifacts, now, paths):
                 daily = load_daily_pool(path, report_date)
                 for kind in scan_buckets:
                     daily[kind] = verified_original_records(path.parent, daily[kind])
+                updates = [
+                    update for update in daily.get("_metadata_records", {}).get(
+                        "calendar_updates", (),
+                    )
+                    if cutoff is not None and instant(update["observed_at"]) <= cutoff
+                ]
+                if updates:
+                    boards = [
+                        board for board in daily["board_observations"]
+                        if instant(board["observed_at"]) <= cutoff
+                    ]
+                    unavailable = {
+                        id(board) for board in boards
+                        if archived_originals_missing(path.parent, board)
+                    }
+                    context, _ = project_collection_calendars(
+                        boards, report_date, updates, unavailable=unavailable,
+                    )
+                    member_update = member_calendar_update(context, updates)
+                    daily["member_observations"] = [
+                        project_archived_series_calendars(
+                            scan, report_date, member_update,
+                        )
+                        for scan in daily["member_observations"]
+                    ]
                 pools.append(daily)
             except (OSError, ValueError) as error:
                 raise ValueError("invalid daily visual evidence pool") from error

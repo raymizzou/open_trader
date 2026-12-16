@@ -13,6 +13,7 @@ from .collection_recovery import (
     direct_subpool_binding,
     leaf_matches_retained_anchor,
     retained_subpool_anchor,
+    series_leaf_scope_matches,
 )
 from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
@@ -289,6 +290,10 @@ def resolve_directory_member_target(declared, market):
 
 def required_children(manifest, direction, kind):
     declared = manifest.get("member_targets")
+    if kind == "series":
+        declared = manifest.get(
+            "effective_member_targets", manifest.get("reuse_member_targets", declared),
+        )
     declares_member_targets = isinstance(declared, dict) and any(
         market != "BOARD" for market in declared
     )
@@ -562,13 +567,16 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=(),
                     leaf, manifest, since,
                 ))
             )
-            or leaf.get("member_targets") != manifest.get("member_targets")
+            or (kind == "series" and not series_leaf_scope_matches(leaf, manifest))
             or (all(identity) and leaf.get(f"{kind}_identity") != identity)
-            or any(
-                leaf.get(key) != manifest[key]
-                for key in ("directory_group", "breadcrumb")
-                if key in manifest
-            )
+            or (kind == "subpool" and (
+                leaf.get("member_targets") != manifest.get("member_targets")
+                or any(
+                    leaf.get(key) != manifest[key]
+                    for key in ("directory_group", "breadcrumb")
+                    if key in manifest
+                )
+            ))
         ):
             return None
         selected[name] = leaf
