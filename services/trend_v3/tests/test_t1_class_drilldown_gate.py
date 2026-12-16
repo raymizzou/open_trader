@@ -13,7 +13,9 @@ from test_daily_tab_schedule import (
     group,
     member,
     membership,
+    read_pool_fixture,
     visual_export_command,
+    write_pool_fixture,
 )
 from test_daily_tab_schedule import host as host
 
@@ -523,7 +525,7 @@ def test_ac4_real_hierarchy_no_unqualified_subpool_calls_and_channel_classificat
         day=current.day, launch=current.launch, launched_at=f"{fresh}T16:00+08:00",
         cutoff=f"{fresh}T17:45+08:00",
         pool_input=(
-            tmp_path / current.day / f"visual-evidence-pool-{current.launch}.json"
+            tmp_path / current.day / "pool"
         ),
         output=None, input=None,
     ))
@@ -533,7 +535,7 @@ def test_ac4_real_hierarchy_no_unqualified_subpool_calls_and_channel_classificat
     assert leaf["subpool"] == inverse
 
     path = pool_path(current)
-    pool = json.loads(path.read_bytes())
+    pool = read_pool_fixture(path)
     if later_scan == "unchanged_inverse":
         bucket = "subpool_observations"
         group_name, instrument_id = "香港ETF", "7376.HK"
@@ -554,7 +556,7 @@ def test_ac4_real_hierarchy_no_unqualified_subpool_calls_and_channel_classificat
     pool[bucket].append(previous | {
         "members": [row], "complete": False, "observed_at": f"{fresh}T17:46+08:00",
     })
-    write_private_json(path, pool)
+    write_pool_fixture(path, pool)
     updated = export_at(visual, current, f"{fresh}T17:47+08:00")
     assert updated[bucket][-1]["complete"] is False
     assert {
@@ -597,7 +599,7 @@ def write_private_json(path, data):
 
 
 def pool_path(args):
-    return args.state.parent / args.day / f"visual-evidence-pool-{args.launch}.json"
+    return args.state.parent / args.day / "pool"
 
 
 def export_at(visual, args, cutoff):
@@ -630,11 +632,11 @@ def test_legacy_lagging_scan_keeps_unmapped_member_inactive(visual, tmp_path, su
         ),
     ], archive=True, class_version="v1")["complete"]
     path = pool_path(args)
-    pool = json.loads(path.read_bytes())
+    pool = read_pool_fixture(path)
     [legacy] = pool["member_observations"]
     del legacy["lagging_composite"]
     del legacy["market"]
-    write_private_json(path, pool)
+    write_pool_fixture(path, pool)
 
     cutoff = visual.instant(f"{basis}T17:40+08:00")
     if surface == "export":
@@ -740,13 +742,13 @@ def test_export_excludes_invalidated_opening_candidate(visual, tmp_path, change)
             "risk": {"leveraged": True},
         }[change]
         path = pool_path(args)
-        pool = json.loads(path.read_bytes())
+        pool = read_pool_fixture(path)
         [first_record] = pool["member_observations"]
         pool["member_observations"].append(first_record | {
             "members": [replacement], "complete": False,
             "observed_at": f"{basis}T17:34+08:00",
         })
-        write_private_json(path, pool)
+        write_pool_fixture(path, pool)
         verified = export_at(visual, args, f"{basis}T17:35+08:00")
         reading = verified["member_observations"][-1]
         assert reading["complete"] is False
@@ -890,13 +892,13 @@ def test_export_classifies_option_contracts_instead_of_series_wrapper(visual, tm
     assert manifest["drilldown_candidates"] == []
 
     path = pool_path(args)
-    pool = json.loads(path.read_bytes())
+    pool = read_pool_fixture(path)
     [complete] = pool["series_observations"]
     pool["series_observations"].append(complete | {
         "members": [hit | {"signals": ["平转温"]}], "complete": False,
         "observed_at": f"{basis}T17:41+08:00",
     })
-    write_private_json(path, pool)
+    write_pool_fixture(path, pool)
     later = export_at(visual, args, f"{basis}T17:45+08:00")["classes"][name]
     assert later["drilldown_candidates"] == []
 
@@ -989,19 +991,19 @@ def test_legacy_dated_unknown_directory_remains_readable(visual, tmp_path, surfa
         archive=True, class_version="v2",
     )["complete"]
     path = pool_path(args)
-    pool = json.loads(path.read_bytes())
+    pool = read_pool_fixture(path)
     [directory] = [
         scan for scan in pool["member_observations"] if scan["group"] == name
     ]
     assert directory["member_targets"] == {"HK": basis, "CN": None}
     directory["members"][0]["market"] = "CN"
     directory.pop("lagging_composite", None)
-    write_private_json(path, pool)
+    write_pool_fixture(path, pool)
 
     if surface == "append":
         args = replay_args(tmp_path, "18", day=day, observed_day=basis)
         board_read(visual, state, args, rows, applicability=applicability, archive=True)
-        assert len(json.loads(path.read_bytes())["board_observations"]) == 3
+        assert len(read_pool_fixture(path)["board_observations"]) == 3
     cutoff = f"{args.slot[:13]}:40+08:00"
     evidence = export_at(visual, args, cutoff)
     result = evidence["classes"]
@@ -1169,7 +1171,7 @@ def test_child_candidate_follows_its_own_manifest(visual, tmp_path, kind, change
     }
 
     path = pool_path(args)
-    pool = json.loads(path.read_bytes())
+    pool = read_pool_fixture(path)
     if change == "withdrawal":
         bucket = "member_observations"
         [original] = pool[bucket]
@@ -1190,7 +1192,7 @@ def test_child_candidate_follows_its_own_manifest(visual, tmp_path, kind, change
         "members": [replacement], "complete": False,
         "observed_at": f"{basis}T17:43:00+08:00",
     })
-    write_private_json(path, pool)
+    write_pool_fixture(path, pool)
     exported = export_at(visual, args, f"{basis}T17:45+08:00")
     assert exported[bucket][-1]["members"][0]["removed"] is True
     assert {
@@ -1858,7 +1860,7 @@ def test_wave_directory_readiness_matches_raw_and_exported_pool(
         archive=True, class_version="v2",
     )["complete"]
     raw_path = pool_path(args)
-    pool = json.loads(raw_path.read_bytes())
+    pool = read_pool_fixture(raw_path)
     [scan] = [scan for scan in pool["member_observations"] if scan["group"] == name]
     assert scan["complete"] is True
     if board_target:
@@ -1878,7 +1880,7 @@ def test_wave_directory_readiness_matches_raw_and_exported_pool(
             scan["members"][0].update(
                 detail_source="detail/jp-series", strength=85, temperature="热",
             )
-    write_private_json(raw_path, pool)
+    write_pool_fixture(raw_path, pool)
     cutoff = f"{observed_day}T17:40+08:00"
     evidence = export_at(visual, args, cutoff)
     exported = evidence["classes"][name]
@@ -1954,7 +1956,7 @@ def test_same_scan_etf_aliases_quarantine_conflicting_identity(
             row["status"] for row in result["stale_members"]
         } == {"conflicting_identity"}
     if future:
-        [archived] = json.loads(pool_path(args).read_bytes())["member_observations"]
+        [archived] = read_pool_fixture(pool_path(args))["member_observations"]
         [ordinary] = [
             row for row in archived["members"] if row["instrument_id"] == "ABC"
         ]
@@ -2007,11 +2009,11 @@ def test_alias_conflict_revokes_prior_hit_and_keeps_pool_readable(
 
     if legacy:
         path = pool_path(args)
-        pool = json.loads(path.read_bytes())
+        pool = read_pool_fixture(path)
         [scan] = [scan for scan in pool["member_observations"] if scan["group"] == name]
         scan.update(members=[*aliases, stock], member_count=3)
         assert scan["complete"] is True
-        write_private_json(path, pool)
+        write_pool_fixture(path, pool)
     else:
         later = member_read(
             visual, pending_state, args, name, aliases, class_version="v2",
@@ -2055,7 +2057,7 @@ def test_alias_conflict_revokes_prior_hit_and_keeps_pool_readable(
             assert wave_allows_class(wave, sibling) is True
         args = replay_args(tmp_path, "18")
         board_read(visual, state, args, parents, applicability=calendar, archive=True)
-        assert len(json.loads(path.read_bytes())["board_observations"]) == 3
+        assert len(read_pool_fixture(path)["board_observations"]) == 3
         appended = export_at(visual, args, f"{basis}T18:40+08:00")
         assert appended["classes"][sibling]["complete"] is True
 
@@ -2178,12 +2180,12 @@ def test_wave_rejects_legacy_subpool_leaf_with_conflicting_aliases(visual, tmp_p
         minute=33, archive=True,
     )["complete"]
     path = pool_path(args)
-    pool = json.loads(path.read_bytes())
+    pool = read_pool_fixture(path)
     [leaf] = pool["subpool_observations"]
     assert leaf["complete"] is True
     leaf["members"].append(leaf["members"][0] | {"instrument_type": "etf"})
     leaf["member_count"] = 2
-    write_private_json(path, pool)
+    write_pool_fixture(path, pool)
 
     cutoff = f"{basis}T17:40+08:00"
     evidence = export_at(visual, args, cutoff)
@@ -2271,13 +2273,13 @@ def test_removed_subpool_and_replacement_name_keep_directory_pending(visual, tmp
     ] == ["A-leaf", "C-leaf"]
 
     path = pool_path(args)
-    pool = json.loads(path.read_bytes())
+    pool = read_pool_fixture(path)
     [ambiguous_scan] = [
         scan for scan in pool["member_observations"]
         if "ambiguous_subpool_names" in scan
     ]
     ambiguous_scan["ambiguous_subpool_names"] = True
-    write_private_json(path, pool)
+    write_pool_fixture(path, pool)
     legacy_evidence = export_at(visual, args, cutoff)
     legacy = legacy_evidence["classes"][name]
     assert legacy["complete"] is False

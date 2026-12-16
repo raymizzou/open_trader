@@ -1716,13 +1716,6 @@ def check_evidence_path(path):
         raise ValueError(f"visual evidence path is not a regular file: {path}")
 
 
-@contextmanager
-def visual_pool_lock(path):
-    check_evidence_path(path.with_name(path.name + ".lock"))
-    with state_lock(path, nofollow=True):
-        yield
-
-
 def board_text(value):
     return isinstance(value, str) and bool(value.strip())
 
@@ -3013,7 +3006,10 @@ def main():
         "input", type=Path, nargs="?",
         help="Verified projection, or calendar JSON for targets",
     )
-    parser.add_argument("--input", dest="pool_input", type=Path)
+    parser.add_argument(
+        "--input", dest="pool_input", type=Path,
+        help="Daily visual pool directory or legacy JSON input",
+    )
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cutoff")
     parser.add_argument("--state", type=Path)

@@ -1,3 +1,9 @@
+# 2026-12-16 — Trend V3 采集中断恢复与同版复用（#674）
+
+- 同报告日的 tab 共享按条原子保存的私有视觉证据池。完结且原件仍有效的大类可直接复用。目录局部变化或原件丢失时只补受影响的范围。
+- 逐屏保存断点。中断后从最后核实的重叠锚点继续。单类用尽重试次数后保留缺口并继续其余类。遇登录、安全验证或窗口归属不明时立即停手。
+- 私有输出记录首采、复用和恢复的耗时、取图数、重试与覆盖差异。历史单文件证据池可继续只读导出。
+
 # 2026-12-16 — 独立复核路由统一至 GPT-6.3 Astra `xhigh`
 
 - `AGENTS.md` 与 `docs/operations/agent-verification.md` 将 Gemini 4 Carbon (High) 与 Gemini 4 Neon (High) Main 的本地独立只读复核路由统一更新为 Codex `gpt-6.3-astra`、`model_reasoning_effort="xhigh"`、`service_tier="default"`、`--sandbox read-only --ask-for-approval never`；保留 GPT-6.3 Astra Main 对应 Gemini 4 Carbon (High) 与既有只读保护约束。

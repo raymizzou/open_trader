@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import paper_cli
+from .collection_recovery import load_daily_pool
 from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
     HEX_SHA,
@@ -1931,6 +1932,11 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
 
 
 def wave_pool_paths(evidence, report_date, launch):
+    daily_pool = evidence / report_date / "pool"
+    if daily_pool.is_dir() and any(
+        not path.name.startswith(".tmp") for path in daily_pool.glob("*.json")
+    ):
+        return [daily_pool]
     glob = (
         f"visual-evidence-pool-{launch}.json"
         if launch
@@ -2222,7 +2228,10 @@ def wave_readiness(report_date, artifacts, now, paths):
     if not paths:
         return result
     projection, selection, verification = artifacts
-    pools = [read_json(path) for path in paths]
+    pools = [
+        load_daily_pool(path, report_date) if path.is_dir() else read_json(path)
+        for path in paths
+    ]
     cutoff = instant(verification.get("cutoff"))
     report_day = day(report_date)
     midnight = datetime.combine(report_day, time(0), TAIPEI)

@@ -113,7 +113,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
    大类首层是行业、ETF 分类、期货系列或加密币分组目录时，`page` 仍为 `"class_components"`，把目录逐行写入 `members` 数组。`rows` 仅用于母榜。子池目录提交 `subpool_directory: true`，目录的 `instrument_type` 取 `industry`、`etf_group`、`futures_series`、`crypto_group`（`SUBPOOL_TYPES`），每行有唯一 `name`、`market`、明确的 `removed` 布尔值和 `source`。每行查清标签，确认无标签才填 `signals: []`。未移出行还填 `temperature` 和 `strength`。`instrument_id` 无独立值时可省略，由程序用 `name`；无逐行 `data_date` 可省略，由成分页按该市场收盘门槛核实。多组目录填完整 `section_groups: [{name, count}]`，每行填写对应的 `section_group`；未见页头总数时可由各组行数合计。页头包含的「榜」等导航行填 `non_instrument_count` 和 `non_instrument_evidence`，与可见成员、已证明的未显示移出行共同对清总数。明确核实的反向或杠杆分类可填写布尔值 `inverse_proxy` 或 `leveraged`。
 
-   做多父类只下钻 ≥80 且温／热／沸的子池，做空父类只下钻 ≤20 且凉／寒／冻的子池。做空父类下的 `inverse_proxy: true` ETF 分类用 ≥80 且温／热／沸的镜像门槛，子池目标信号为「温转热」。三个门槛均允许平温带「龙头已死」的子池按对应强度入池。按返回的 `pending_subpools` 逐页提交 `members`，填写 `page: "subpool_components"`、父类 `group`、`subpool`、按子页实际核对的 `subpool_identity: [market, instrument_type, instrument_id]`、页面来源、时刻和类版次。每页在 `members` 中列明所有叶子行并对清组尾与总数。命中 `pending_subpool_specs` 中 `target_signal` 的未移出行必须从详情页取得真实 `data_date` 和 `detail_source`。其余行仅在成分页有适用市场收盘门槛（如 HK、CN、CFFEX、SHFE）且已达到该门槛时可省略 `data_date` 或填 `null`。美股和加密币等无固定收盘门槛的市场须逐行填写实际 `data_date`。BTC／加密币池中合格的 ONDO、SOXL、NVDA 等标的作为直属加密合约纳入正式观察仓名单，执行适用的合约模拟盘规则。证券账户的杠杆 ETF 观察限制适用于证券。旧日期的命中只计覆盖。当期全部合格子池查全后才结束该类，合格目录为空则可直接结束。重复确认同一目录时继续剩余子池，目录或适用范围变化时重新核对。
+   做多父类只下钻 ≥80 且温／热／沸的子池，做空父类只下钻 ≤20 且凉／寒／冻的子池。做空父类下的 `inverse_proxy: true` ETF 分类用 ≥80 且温／热／沸的镜像门槛，子池目标信号为「温转热」。三个门槛均允许平温带「龙头已死」的子池按对应强度入池。按返回的 `pending_subpools` 逐页提交 `members`，填写 `page: "subpool_components"`、父类 `group`、`subpool`、按子页实际核对的 `subpool_identity: [market, instrument_type, instrument_id]`、页面来源、时刻和类版次。每页在 `members` 中列明所有叶子行并对清组尾与总数。命中 `pending_subpool_specs` 中 `target_signal` 的未移出行必须从详情页取得真实 `data_date` 和 `detail_source`。其余行仅在成分页有适用市场收盘门槛（如 HK、CN、CFFEX、SHFE）且已达到该门槛时可省略 `data_date` 或填 `null`。美股和加密币等无固定收盘门槛的市场须逐行填写实际 `data_date`。BTC／加密币池中合格的 ONDO、SOXL、NVDA 等标的作为直属加密合约纳入正式观察仓名单，执行适用的合约模拟盘规则。证券账户的杠杆 ETF 观察限制适用于证券。旧日期的命中只计覆盖。当期全部合格子池查全后才结束该类，合格目录为空则可直接结束。同方向、同版次、同一目录下，未变化且原件与收盘门槛仍有效的子池可接续。目录增删时只补新增或变化项。方向变化、目录归属不明和撤回冲突仍按原规则重新核验。
 
    `collection.py export-visual-evidence` 在私有证据中保留 `subpool_observations`，并在相应 `classes` 条目提供 `subpool_coverage`。用 `required_subpools`、`completed_subpools`、`pending_subpools` 核对进度。`direct_hits` 和 `inverse_proxy_hits` 分别记录已核实的方向命中与反向代理命中。`zero_hit_complete` 为真时覆盖已完整且无命中，未齐或需按收盘门槛重核时保留待核。`drilldown_candidates` 仅列入真实成分页或子池中已核实且有当期开仓信号的标的。以标的本身的市场、品种、身份及风险标记判断通道。已接通的加密模拟盘为 `binance_demo`，适用的股票、单倍 ETF 与已批准的港股反向 ETF 代理为 `futu_simulate`。未接入模拟盘的期货（如国内商品期货）、期权、A 股与港股直接做空、A 股 ETF、杠杆或未证实为单倍的 ETF、未经批准的反向 ETF 及其他未支持品种列为 `read_only`。整点路线使用官方可见页面零 API 取证。
 
@@ -123,7 +123,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
    依「读取、修订与同步」通过同版私有 SOP 的 `generate.py publish-report` 正常入口发布完整 HTML。每一版独立暂存完整输入，重新绑定仍有效的旧原件和本轮新增、更正或撤回原件。报告日不变，版截至为本轮实际时刻，逐项保留真实观察时刻，页面更新时间另记。前版须在报告日锁内核实；重复观察、仅观察时刻／截至变化或重启沿用当前版，不预占新文件。撤回、适用性或事实实质变化才出下一版。旧版和旧文件保留，晚到旧轮不得覆盖新版。中断先对账冻结版、发布意图及主机回执，仅恢复该版未完成交付。
 
-   小时控制状态原子覆盖，仅保留最新可比页面时刻、类版次和当前版次完成状态。已核实的母榜和成分观察锁定写入当日私有目录内本启动独有的 `visual-evidence-pool-<launch>.json`。同日换 tab 后，新启动写自己的池，旧池按原启动 ID 保留。错日、错启动、损坏的池或符号链接使归档失败，并保留原控制状态。进入正式版的原件按版冻结。可用的既有日报比较证据来自当前或前一报告日同范围的母榜、同启动收尾回执及其匹配摘要。正式日报通过自己的视觉成分页流程取得可比成员时，可把同结构的类级证明写入私有 `board-acquisition.json` 的 `hourly_comparison_members`，保留独立源和时间，并在 `closeout` 前写好该证明。正式版仍绑定实际母榜与成员原件。
+   小时控制状态原子覆盖，仅保留最新可比页面时刻、类版次和当前版次完成状态。同报告日的 tab 共享 `reports/_evidence/<day>/pool/`。每次观察独立原子写入私有 JSON，同一时刻的观察不会互相覆盖。池与检查点均无锁。错日、损坏的记录或符号链接使归档失败，并保留原控制状态。正式报告以台北前一日 16:00 至当日 16:00（不含）为观察窗口。进入正式版的原件按版冻结。可用的既有日报比较证据来自当前或前一报告日同范围的母榜、同启动收尾回执及其匹配摘要。正式日报通过自己的视觉成分页流程取得可比成员时，可把同结构的类级证明写入私有 `board-acquisition.json` 的 `hourly_comparison_members`，保留独立源和时间，并在 `closeout` 前写好该证明。正式版仍绑定实际母榜与成员原件。
 6. 定时恢复使用同版 [wechat-remote-recovery](../wechat-remote-recovery/SKILL.md)。
    获准恢复的观察中首次遇微信退出、小程序关闭或常规登录提示时，当轮
    尝试一次。此后在原 tab 收到可信主机的恢复指令，且没有
@@ -204,16 +204,42 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 ### 离线复用小时视觉证据
 
-若需复用截至 08:30 或其他有效时刻的同启动小时证据，可在登录暂停时继续离线导出。令 `cutoff` 为实际带时区的截至，须在台北时间前一日 16:00 至报告日 16:00（不含）内，且不早于启动。输入池的启动 ID 须与 `--launch` 一致。母榜 API 调用数为零。
+登录暂停时可继续离线导出报告日内的已核实事实。令 `cutoff` 为实际带时区的截至，须在台北前一日 16:00 至报告日 16:00（不含）内且不早于当前启动。新池可复用该窗口内早于当前启动的观察。历史 `visual-evidence-pool-<launch>.json` 文件仍可用作只读输入，并须匹配原启动 ID 和起点。母榜 API 调用数为零。
 
 ```sh
 "$pinned_python" "$skill_dir/collection.py" export-visual-evidence \
   --day "$report_day" --launch "$launch_id" --launched-at "$launched_at" \
-  --cutoff "$cutoff" --input "$evidence_dir/visual-evidence-pool-${launch_id}.json" \
+  --cutoff "$cutoff" --input "$evidence_dir/pool" \
   --output "$evidence_dir/visual-evidence-export.json"
 ```
 
 导出保留截至内的原始观察时刻。用 `board_acquisition` 作为 `closeout` 的私有母榜证明，跟随其完整、部分或未取得状态。父类版次前移时，旧成分扫描标记为 `pending_rescan`；母榜不再包含的类保留在 `historical_classes`。正式成稿仍走本版正常发布及原件核验流程。
+
+### 小时采集断点与同版复用
+
+沿用启动消息的固定 Python、同版 `hourly_visual.py` 和 `--state`、`--day`、
+`--launch`、`--slot`。为每个类、目录或子页版次使用独立的 `--scope-key`。
+每保存一屏原件，用 `checkpoint --op append --scope-key "$key" "$page_json"`
+登记。页 JSON 包含从 0 开始的 `page_index`、报告日目录内的相对 `source`、
+真实 `observed_at` 与 `page_timestamp`、`rows` 或 `members` 及已核实的
+首尾和数量证明。组尾通过 `checkpoint --op finalize --scope-key "$key"`
+核对连续性与数量，以 `complete: true` 作为本次合并证明，再按原 `board` 或
+`members` 路径提交。断档时用 `checkpoint --op resume --scope-key "$key"`
+读取最后核实锚点。续扫首屏必须与上一屏至少有一行身份和字段一致。
+
+每次滚动最多等 20 秒，导航或详情最多等 40 秒，自上一页成功保存起最多等 60 秒。
+每类最多重试滚动两次，退避 2 秒，最多一次按同版已授权流程恢复会话。耗尽后用
+`checkpoint --op skip --scope-key "$key" "$gap_json"` 保存原因、重试次数和上限、
+超时次数及锚点，继续本轮其他类。缺首尾、重叠冲突、行数不符和原件缺失均保持未完成。
+登录、安全验证或窗口归属不明时立即停手，保留已存断点。
+
+同版目录或已核实成员日期有实质变化时，`reuse --op plan "$request_json"` 输出
+`reused_subpools`、`pending_subpools`、`pending_details` 和 `missing_originals`。
+请求包含真实观察与页面时刻、当期 `board_row`、独立 `applicability`，以及可选的
+`manifest.members`、`manifest.member_changes`。按清单只补缺失项。确认后运行
+`reuse --op apply "$request_json"`，将本轮复用统计写入私有证据池。原件须为报告日目录内
+可读、非空的常规文件，并拒绝符号链接。原件缺失只使相关项待核。
+正式发布仍校验适用日、方向和原件归属。
 
 ### 同日修订的视觉原件
 
