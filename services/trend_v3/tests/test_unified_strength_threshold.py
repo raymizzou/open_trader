@@ -7,6 +7,7 @@ from test_t1_class_drilldown_gate import broker_calls as broker_calls
 from test_t1_class_drilldown_gate import visual as visual
 
 from trend_v3.candidate_channel import classify_candidate_channel
+from trend_v3.collection_recovery import load_daily_pool
 
 
 @pytest.mark.parametrize(
@@ -95,7 +96,7 @@ def test_layered_board_subpool_member_and_inverse_mirror_boundaries(
     visual, tmp_path, broker_calls,  # noqa: F811
     direction, boundary, outside, temperature, signal,
 ):
-    from test_daily_tab_schedule import group, member
+    from test_daily_tab_schedule import group, member, write_pool_fixture
     from test_t1_class_drilldown_gate import (
         board_read,
         export_at,
@@ -103,7 +104,6 @@ def test_layered_board_subpool_member_and_inverse_mirror_boundaries(
         open_visual_class,
         pool_path,
         replay_args,
-        write_private_json,
     )
 
     date = "2026-12-14"
@@ -224,7 +224,7 @@ def test_layered_board_subpool_member_and_inverse_mirror_boundaries(
 
     # Replay a newer, incomplete scan that re-observes the same member.
     pool = pool_path(args)
-    archive = json.loads(pool.read_bytes())
+    archive = load_daily_pool(pool, args.day)
     original = archive["subpool_observations"][0]
     for revised_score in (outside, None):
         rescanned = original | {
@@ -232,7 +232,7 @@ def test_layered_board_subpool_member_and_inverse_mirror_boundaries(
             "complete": False,
             "observed_at": f"{date}T17:39+08:00",
         }
-        write_private_json(pool, archive | {
+        write_pool_fixture(pool, archive | {
             "subpool_observations": [*archive["subpool_observations"], rescanned],
         })
         revised = export_at(visual, args, cutoff)["classes"][group_name]
@@ -1821,7 +1821,7 @@ def test_class_withdrawal_revokes_the_hit_and_a_dated_member_can_return(
 
     def retain_comparison():
         path = pool_path(args)
-        pool = json.loads(path.read_bytes())
+        pool = load_daily_pool(path, args.day)
         acquisition = write_private_json(path.parent / "board-acquisition.json", {
             **pool["board_observations"][-1], "mode": "fresh", "report_date": args.day,
             "attempted": True, "launch": args.launch,

@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import paper_cli
+from .collection_recovery import daily_pool_has_records, load_daily_pool
 from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
     HEX_SHA,
@@ -1931,12 +1932,16 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
 
 
 def wave_pool_paths(evidence, report_date, launch):
+    directory = evidence / report_date
+    daily = directory / "pool"
+    if daily_pool_has_records(daily):
+        return [daily]
     glob = (
         f"visual-evidence-pool-{launch}.json"
         if launch
         else "visual-evidence-pool-*.json"
     )
-    return sorted((evidence / report_date).glob(glob))
+    return sorted(directory.glob(glob))
 
 
 def _board_time(raw, start, end):
@@ -2222,7 +2227,10 @@ def wave_readiness(report_date, artifacts, now, paths):
     if not paths:
         return result
     projection, selection, verification = artifacts
-    pools = [read_json(path) for path in paths]
+    pools = [
+        load_daily_pool(path, report_date) if path.name == "pool" else read_json(path)
+        for path in paths
+    ]
     cutoff = instant(verification.get("cutoff"))
     report_day = day(report_date)
     midnight = datetime.combine(report_day, time(0), TAIPEI)
@@ -2243,7 +2251,8 @@ def wave_readiness(report_date, artifacts, now, paths):
     parents = _archived_parents(boards, start, end)
     collection = projection.get("collection") or {}
     rows = (collection.get("parent_board") or {}).get("groups", ())
-    visual = verified_visual_classes(paths[0].parent, selection, cutoff, rows)
+    evidence_day = paths[0].parent
+    visual = verified_visual_classes(evidence_day, selection, cutoff, rows)
     visual_ready = {
         name
         for name, proof in visual.items()
@@ -2314,7 +2323,7 @@ def wave_readiness(report_date, artifacts, now, paths):
             result["ready_classes"].append(name)
             if direction:
                 ready_threshold_classes.add(name)
-    due_exit, pending = _wave_exits(artifacts, paths[0].parent)
+    due_exit, pending = _wave_exits(artifacts, evidence_day)
     if pending:
         result["pending_exit_codes"] = pending
     due_exit = due_exit and now >= midnight

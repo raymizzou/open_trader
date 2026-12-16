@@ -4,9 +4,7 @@ import argparse
 import hashlib
 import hmac
 import json
-import os
 import re
-import stat
 import sys
 from collections import Counter
 from contextlib import ExitStack
@@ -26,11 +24,18 @@ from collection import (
     strength_value,
     valid_date,
     validate_targets,
-    visual_pool_lock,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 from trend_v3.candidate_channel import classify_candidate_channel  # noqa: E402
+from trend_v3.collection_recovery import (  # noqa: E402
+    PageCheckpointStore,
+    build_same_edition_reuse_plan,
+    daily_pool_dir,
+    daily_pool_has_records,
+    load_daily_pool,
+    write_pool_record,
+)
 from trend_v3.market_calendars import (  # noqa: E402
     builtin_applicability,
     cash_calendar_market,
@@ -40,7 +45,6 @@ from trend_v3.paper_authority import (  # noqa: E402
     read_json,
     require_private_dir,
     scheduled_launch,
-    strict_json,
 )
 from trend_v3.paper_evidence import (  # noqa: E402
     BRIDGE_MARKETS,
@@ -1097,6 +1101,18 @@ def board_observation(state, args, board, observed):
     pending_series = scope.setdefault("pending_series", {})
     pending_subpools = scope.setdefault("pending_subpools", {})
     histories = scope.setdefault("class_observation_history", {})
+    if not histories:
+        path = daily_pool_dir(args.state.parent, args.day)
+        end = report_window_end(args.day)
+        boards = read_visual_pool(path, args.day)["board_observations"]
+        boards = eligible_observations(boards, end - timedelta(days=1), end, observed)
+        retained, _ = project_visual_board(boards, args.day)
+        for row in (retained or {}).get("rows", ()):
+            if since := row.get("direction_since"):
+                histories[row["name"]] = [[
+                    since, since, True, verified_parent_direction(row),
+                    row["version_key"], row["row_date"],
+                ]]
     epochs = {}
     stale_observed_classes = set()
     changed = set()
@@ -3168,27 +3184,15 @@ def board_roster(rows):
     return roster
 
 
-def read_visual_pool(path, day, launch):
-    check_evidence_path(path)
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ValueError("visual evidence pool is not a regular file")
-            pool = strict_json(stream.read())
-    except OSError as error:
-        raise ValueError(f"visual evidence pool could not be read: {error}") from error
-    if not (
-        isinstance(pool, dict) and type(pool.get("schema_version")) is int
-        and pool["schema_version"] == 1 and pool.get("report_date") == day
-        and pool.get("launch") == launch
-        and isinstance(pool.get("board_observations"), list)
-        and isinstance(pool.get("member_observations"), list)
-        and isinstance(pool.get("series_observations", []), list)
-        and isinstance(pool.get("subpool_observations", []), list)
-    ):
-        raise ValueError("visual evidence pool identity or schema is invalid")
-    return pool
+def read_visual_pool(path, day, launch=None):
+    return load_daily_pool(path, day, legacy_launch=launch)
+
+
+def collection_pool(args):
+    path = daily_pool_dir(args.state.parent, args.day)
+    return path if daily_pool_has_records(path) else path.with_name(
+        f"visual-evidence-pool-{args.launch}.json",
+    )
 
 
 def report_window_end(day):
@@ -3321,36 +3325,32 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
     record.update(
         page_timestamp=page_time(payload).isoformat(), observed_at=observed.isoformat(),
     )
-    path = args.state.parent / args.day / f"visual-evidence-pool-{args.launch}.json"
-    check_evidence_path(path)
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    with visual_pool_lock(path):
-        pool = read_visual_pool(path, args.day, args.launch) if path.exists() else {
-            "schema_version": 1, "report_date": args.day, "launch": args.launch,
-            "board_observations": [], "member_observations": [],
-        }
-        pool.setdefault(kind, []).append(record)
-        end = report_window_end(args.day)
-        start = max(end - timedelta(days=1), launched_at)
-        boards = eligible_observations(pool["board_observations"], start, end, end)
-        stale_watermarks = pool_stale_class_watermarks(boards, args.day)
-        board_markets = pool_board_markets(boards)
-        eligible_observations(
-            pool["member_observations"], start, end, cutoff=None,
-            member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
-            board_markets=board_markets, board_records=boards,
-        )
-        eligible_observations(
-            pool.get("series_observations", []), start, end, cutoff=None,
-            member_page=SERIES_COMPONENTS, stale_watermarks=stale_watermarks,
-            board_markets=board_markets,
-        )
-        eligible_observations(
-            pool.get("subpool_observations", []), start, end, cutoff=None,
-            member_page=SUBPOOL_COMPONENTS, stale_watermarks=stale_watermarks,
-            board_markets=board_markets,
-        )
-        save(path, pool)
+    if observed < launched_at:
+        raise ValueError("invalid visual evidence timestamp")
+    path = daily_pool_dir(args.state.parent, args.day)
+    pool = read_visual_pool(path, args.day, args.launch)
+    pool[kind] = [*pool.get(kind, ()), record]
+    end = report_window_end(args.day)
+    start = end - timedelta(days=1)
+    boards = eligible_observations(pool["board_observations"], start, end, end)
+    stale_watermarks = pool_stale_class_watermarks(boards, args.day)
+    board_markets = pool_board_markets(boards)
+    eligible_observations(
+        pool["member_observations"], start, end, cutoff=None,
+        member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
+        board_markets=board_markets, board_records=boards,
+    )
+    eligible_observations(
+        pool.get("series_observations", []), start, end, cutoff=None,
+        member_page=SERIES_COMPONENTS, stale_watermarks=stale_watermarks,
+        board_markets=board_markets,
+    )
+    eligible_observations(
+        pool.get("subpool_observations", []), start, end, cutoff=None,
+        member_page=SUBPOOL_COMPONENTS, stale_watermarks=stale_watermarks,
+        board_markets=board_markets,
+    )
+    write_pool_record(path, args.day, kind, record)
 
 
 def valid_member_targets(targets, at):
@@ -4433,12 +4433,11 @@ def matches_board_head(rows, baseline_rows, current):
 
 
 def probe_scan_reason(state, args, payload, updated, observed, launched_at):
-    path = args.state.parent / args.day / f"visual-evidence-pool-{args.launch}.json"
-    check_evidence_path(path)
-    pool = None
-    if path.exists():
-        with visual_pool_lock(path):
-            pool = read_visual_pool(path, args.day, args.launch)
+    path = collection_pool(args)
+    pool = (
+        read_visual_pool(path, args.day, args.launch)
+        if path.exists() or path.is_symlink() else None
+    )
     if not visual_scope(payload):
         return "unverified_scope"
     if updated is None or updated > observed:
@@ -4448,7 +4447,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
 
     current = updated.isoformat()
     end = report_window_end(args.day)
-    start = max(end - timedelta(days=1), launched_at)
+    start = end - timedelta(days=1) if path.name == "pool" else launched_at
     all_boards = eligible_observations(pool["board_observations"], start, end, end)
     boards = [
         record for record in all_boards if instant(record["observed_at"]) <= observed
@@ -4819,35 +4818,37 @@ def export_visual_evidence(args):
         launched and cutoff and end - timedelta(days=1) <= launched <= cutoff < end
     ):
         raise ValueError("launch and cutoff must be zoned and within the report window")
-    check_evidence_path(args.pool_input)
-    if not args.pool_input.is_file():
+    path = args.pool_input
+    if path.name == "pool" and not daily_pool_has_records(path):
+        path = path.with_name(f"visual-evidence-pool-{launch}.json")
+    if not path.exists() and not path.is_symlink():
         raise ValueError("visual evidence pool does not exist")
     if args.output:
         check_evidence_path(args.output)
-        if args.pool_input.resolve() == args.output.resolve() or (
-            args.output.exists() and args.pool_input.samefile(args.output)
+        if args.output.resolve().is_relative_to(path.resolve()) or (
+            args.output.exists() and path.samefile(args.output)
         ):
             raise ValueError("visual evidence input and output must differ")
-    with visual_pool_lock(args.pool_input):
-        pool = read_visual_pool(args.pool_input, day, launch)
-    all_boards = eligible_observations(pool["board_observations"], launched, end, end)
+    pool = read_visual_pool(path, day, launch)
+    start = end - timedelta(days=1) if path.name == "pool" else launched
+    all_boards = eligible_observations(pool["board_observations"], start, end, end)
     boards = [
         record for record in all_boards if instant(record["observed_at"]) <= cutoff
     ]
     stale_watermarks = pool_stale_class_watermarks(all_boards, args.day)
     board_markets = pool_board_markets(all_boards)
     scans = eligible_observations(
-        pool["member_observations"], launched, end, cutoff,
+        pool["member_observations"], start, end, cutoff,
         member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
         board_markets=board_markets, board_records=all_boards,
     )
     series_scans = eligible_observations(
-        pool.get("series_observations", []), launched, end, cutoff,
+        pool.get("series_observations", []), start, end, cutoff,
         member_page=SERIES_COMPONENTS, stale_watermarks=stale_watermarks,
         board_markets=board_markets,
     )
     subpool_scans = eligible_observations(
-        pool.get("subpool_observations", []), launched, end, cutoff,
+        pool.get("subpool_observations", []), start, end, cutoff,
         member_page=SUBPOOL_COMPONENTS, stale_watermarks=stale_watermarks,
         board_markets=board_markets,
     )
@@ -4875,6 +4876,180 @@ def export_visual_evidence(args):
     return result
 
 
+def checkpoint_command(args, payload):
+    store = PageCheckpointStore(args.state.parent, args.day)
+    scope = args.scope_key
+    if args.op == "status":
+        return store.load(scope) if scope else {"scopes": store.list_scopes()}
+    observed = payload["observed_at"]
+    if args.op == "skip":
+        return store.skip_scope(scope, payload["reason"], observed_at=observed,
+                                hard_stop=payload.get("hard_stop") is True)
+    if args.op != "record":
+        raise ValueError("checkpoint requires record, skip or status")
+    if "step_key" in payload:
+        return store.record_retry(
+            scope, payload["step_key"], payload["reason"],
+            duration_seconds=payload.get("duration_seconds", 0), observed_at=observed,
+        )
+    if "page_index" in payload:
+        state = store.record_page(scope, payload["page_index"], payload["rows"],
+                                  **select_fields(payload, (
+                                      "overlap_rows", "expected_total", "observed_at",
+                                      "duration_seconds", "finalize",
+                                  )))
+        if not payload.get("finalize") or state["gaps"]:
+            return state
+    elif payload.get("finalize") is not True:
+        raise ValueError("checkpoint needs a page, retry or finalization")
+    return store.finalize(scope, observed_at=observed)
+
+
+def apply_retained_class(state, scope, name, candidate, manifest, evidence, decision):
+    watermark = member_watermark(scope, name, candidate)
+    last = instant(watermark.get("observed_at"))
+    seen = instant(manifest["observed_at"])
+    if (not pending_class_matches(candidate, manifest["version"], manifest["row_date"])
+            or candidate.get("member_targets") != manifest.get("member_targets")
+            or name in scope.get("reopened_direction_classes", ())
+            or last == seen and watermark.get("invalidated") or last and last > seen):
+        return False
+    at = manifest.get("manifest_observed_at", manifest["observed_at"])
+    page = manifest.get("manifest_page_timestamp", manifest["page_timestamp"])
+    def pages(scan):
+        facts = {tuple(row[field] for field in IDENTITY): row
+                 for row in scan["members"]}
+        return [scan["page_timestamp"], subpool_close_pairs(candidate, facts)]
+
+    manifest_page = pages(manifest)
+    leaves = [scan for bucket in ("series_observations", "subpool_observations")
+              for scan in evidence.get(bucket, ()) if scan["group"] == name
+              and scan["complete"] and scan["version"] == manifest["version"]
+              and scan["row_date"] == manifest["row_date"]
+              and scan.get("member_targets") == manifest.get("member_targets")
+              and scan.get("manifest_observed_at") == at
+              and scan.get("manifest_page_timestamp") == page]
+    if decision["action"] == "reuse":
+        complete_member_scan(
+            state, scope, name, candidate, [manifest_page, *map(pages, leaves)],
+            direction=candidate["direction"], manifest_observed_at=at,
+        )
+        return True
+    if not manifest.get("subpool_directory") or candidate.get("series"):
+        return False
+    specs = subpool_scan_specs(manifest, None)
+    if specs.keys() != decision["subpools"].keys():
+        return False
+    progress = candidate.get("subpools") or dict(
+        version=manifest["version"], row_date=manifest["row_date"], specs=specs,
+        direction=candidate["direction"], required=list(specs), completed=[],
+        directory_scope=subpool_directory_scope(manifest),
+        member_targets=manifest.get("member_targets"),
+        subpool_records={}, observed_at=at, page_timestamp=page,
+        latest_observed_at=manifest["observed_at"],
+        manifest_member_dates=manifest_page[1],
+    )
+    if (progress["observed_at"] != at or progress["specs"] != specs
+            or progress.get("subpools_withdrawn")
+            or progress.get("unconfirmed_roster_expansion")):
+        return False
+    for leaf in leaves:
+        child = leaf.get("subpool")
+        if decision["subpools"].get(child) == "reuse":
+            progress["subpool_records"][child] = pages(leaf)
+    progress["completed"] = list(progress["subpool_records"])
+    scope.setdefault("pending_subpools", {})[name] = candidate["subpools"] = progress
+    return True
+
+
+def reuse_command(state, args, payload, observed, launched_at):
+    if state.get("login_blocked"):
+        return dict(status="login_security",
+                    hard_stop=state.get("login_hard_stop", False))
+    if args.op not in ("plan", "apply") or page_time(payload) is None:
+        raise ValueError("reuse requires plan or apply and a current board timestamp")
+    path = collection_pool(args)
+    empty = {"classes": {}, "duplicate_reads_count": 0, "applied": []}
+    if not path.exists() and not path.is_symlink():
+        return empty
+    request = argparse.Namespace(**(vars(args) | dict(
+        input=None, pool_input=path, output=None, launched_at=launched_at.isoformat(),
+        cutoff=observed.isoformat(),
+    )))
+    evidence = export_visual_evidence(request)
+    board = evidence.get("board")
+    if not board:
+        return empty
+    classes = evidence["classes"]
+    rows = [row | {"subpools": classes.get(row["name"], {}).get("subpool_coverage", {})
+                   .get("required_subpools", ())}
+            for row in payload.get("rows", board["rows"])]
+    current = board | {"page_timestamp": page_time(payload).isoformat(),
+                       "observed_at": observed.isoformat(), "rows": rows}
+    plan = build_same_edition_reuse_plan(
+        evidence | {"board_observations": [board]},
+        current, report_date=args.day,
+    ) | {"applied": []}
+    active = state.get("active", {})
+    apply = (args.op == "apply" and not state.get("login_blocked")
+             and (active.get("day"), active.get("launch"), active.get("slot"))
+             == (args.day, args.launch, args.slot)
+             and instant(active["page_timestamp"]) == page_time(payload)
+             and instant(active["observed_at"]) <= observed)
+    scope = read_probe_scope(state, args)
+    parents = {row["name"]: row for row in board["rows"]}
+    for name, decision in plan["classes"].items():
+        proof = classes.get(name, {})
+        if not proof.get("complete"):
+            decision["action"] = "collect"
+        completed = proof.get("subpool_coverage", {}).get("completed_subpools", ())
+        for child in decision["subpools"].keys() - set(completed):
+            decision["subpools"][child] = "collect"
+        candidate = active.get("candidates", {}).get(name)
+        reuse = "reuse" in (decision["action"], *decision["subpools"].values())
+        reopen = (candidate is None and proof.get("status") == "partial"
+                  and proof.get("pending_subpools")
+                  and name in state.get("completed", {}))
+        if not (apply and (reuse and candidate or reopen)):
+            continue
+        at = proof.get("observed_at")
+        manifest = next(scan for scan in evidence["member_observations"]
+                        if scan["group"] == name and scan["observed_at"] == at)
+        if reopen:
+            parent = parents[name]
+            direction = verified_parent_direction(parent)
+            version, row_date = manifest["version"], manifest["row_date"]
+            targets = manifest.get("member_targets")
+            anchor = manifest.get("manifest_observed_at", at)
+            if (not direction or not manifest["complete"]
+                    or current["page_timestamp"] != board["page_timestamp"]
+                    or state.get("completed_manifest_at", {}).get(name) != anchor
+                    or not completed_matches(
+                        state, name, version, row_date, targets, direction=direction,
+                    )):
+                continue
+            market, proofs = parent.get("market"), board.get("calendar_proofs")
+            candidate = dict(
+                version=version, row_date=row_date, market=market, direction=direction,
+                parent_temperature_verified=True,
+                epoch_scope=[direction, version, row_date],
+                direction_since=parent.get("direction_since"),
+            )
+            candidate.update(select_fields(manifest, ("member_targets",)))
+            if market is not None:
+                proofs = close_market_proofs(proofs, market)
+            if proofs:
+                candidate["target_evidence"] = proofs
+        if apply_retained_class(
+            state, scope, name, candidate, manifest, evidence, decision,
+        ):
+            if reopen:
+                clear_completion(state, scope, name)
+                active["candidates"][name] = candidate
+            plan["applied"].append(name)
+    return plan
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)
@@ -4883,8 +5058,11 @@ def main():
     parser.add_argument("--launch", required=True)
     parser.add_argument("--reverify-token")
     parser.add_argument("--builtin-calendars", action="store_true")
+    parser.add_argument("--op")
+    parser.add_argument("--scope-key")
     parser.add_argument(
-        "action", choices=("status", "probe", "board", "members", "recover"),
+        "action", choices=("status", "probe", "board", "members", "recover",
+                           "checkpoint", "reuse"),
     )
     parser.add_argument("input", type=Path, nargs="?")
     args = parser.parse_intermixed_args()
@@ -4923,6 +5101,9 @@ def main():
                 status["qr_cleanup_pending"] = True
             print(json.dumps(status))
             return 0
+        if args.action == "checkpoint" and args.op == "status" and args.input is None:
+            print(json.dumps(checkpoint_command(args, {}), ensure_ascii=False))
+            return 0
         if args.input is None:
             raise ValueError("visual evidence path is required")
         payload = read_json(args.input)
@@ -4941,6 +5122,11 @@ def main():
             raise ValueError("visual evidence is outside its slot")
         if args.state.resolve() == args.input.resolve():
             raise ValueError("visual input and state paths must differ")
+        if args.action == "reuse" and args.op == "plan" and not login_blocker(payload):
+            state = read_json(args.state) if args.state.exists() else {}
+            print(json.dumps(reuse_command(state, args, payload, observed, launched_at),
+                             ensure_ascii=False))
+            return 0
         args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with ExitStack() as locks:
             probe_state, probe_path = None, None
@@ -4948,10 +5134,16 @@ def main():
                 probe_path, probe_state = read_locked_probe_state(home, locks)
             locks.enter_context(state_lock(args.state))
             state = read_json(args.state) if args.state.exists() else {}
+            paused = state.get("login_blocked") or login_blocker(payload)
             verified = False
             if args.action == "probe":
                 result = probe_observation(
                     state, args, payload, slot, observed, launched_at,
+                )
+            elif args.action in ("checkpoint", "reuse") and not paused:
+                result = (
+                    checkpoint_command(args, payload) if args.action == "checkpoint"
+                    else reuse_command(state, args, payload, observed, launched_at)
                 )
             else:
                 candidate = state.get("active", {}).get("candidates", {}).get(
@@ -4969,7 +5161,9 @@ def main():
                     args, payload, result, observed, candidate, launched_at, state,
                 )
             save(args.state, state)
-            status = result["status"]
+            status = result.get("status")
+            if args.action == "reuse" and status == "login_security":
+                result["hard_stop"] = state.get("login_hard_stop", False)
             if probe_state is not None and (
                 status == "recovered" or (verified and status == "login_security")
             ):

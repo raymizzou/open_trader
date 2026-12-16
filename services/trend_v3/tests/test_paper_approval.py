@@ -1290,8 +1290,8 @@ def test_archived_flashing_board_waits_until_green_observation(tmp_path):
     from test_paper_crypto_plan import save_crypto_bridge
     from test_paper_entry import DATA_DAY, NATIVE_LAUNCH, private_input
 
+    from trend_v3.collection_recovery import load_daily_pool
     from trend_v3.market_calendars import builtin_applicability
-    from trend_v3.paper_authority import read_json
 
     root, _, revision, report, selection, native = crypto_bridge(tmp_path)
     target = builtin_applicability(DAY)["targets"]["CN"]
@@ -1304,7 +1304,7 @@ def test_archived_flashing_board_waits_until_green_observation(tmp_path):
         Path(__file__).resolve().parents[1]
         / ".agents/skills/trend-v3-daily-report/hourly_visual.py"
     )
-    pool = service.evidence / DAY / f"visual-evidence-pool-{NATIVE_LAUNCH}.json"
+    pool = service.evidence / DAY / "pool"
 
     def archive(hour, indicator, *, complete=True):
         source = private_input(
@@ -1345,20 +1345,25 @@ def test_archived_flashing_board_waits_until_green_observation(tmp_path):
     assert waiting["ready_classes"] == ["A股"]
     assert waiting["wave_ready"] is False and waiting["plan_id"] is None
     assert not service.database.exists() and not broker.calls
-    flashing = read_json(pool)["board_observations"][-1]
+    flashing = load_daily_pool(pool, DAY)["board_observations"][-1]
     assert flashing["page_indicator"] == "flashing_yellow"
 
     archive(18, "green")
     ready = service.inspect_report(DAY)
     assert ready["wave_ready"] is True and ready["ready_classes"] == ["A股"]
     assert ready["plan_id"]
-    assert read_json(pool)["board_observations"][-1]["page_indicator"] == "green"
+    assert (
+        load_daily_pool(pool, DAY)["board_observations"][-1]["page_indicator"]
+        == "green"
+    )
 
     archive(19, None)
-    assert read_json(pool)["board_observations"][-1]["page_indicator"] is None
+    assert (
+        load_daily_pool(pool, DAY)["board_observations"][-1]["page_indicator"] is None
+    )
 
     archive(20, "unrecognized")
-    assert "page_indicator" not in read_json(pool)["board_observations"][-1]
+    assert "page_indicator" not in load_daily_pool(pool, DAY)["board_observations"][-1]
 
 
 def _wave_report(home, *, unfinished=False, partial_note=True):

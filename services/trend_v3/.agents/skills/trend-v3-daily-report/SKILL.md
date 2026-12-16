@@ -123,7 +123,11 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
    依「读取、修订与同步」通过同版私有 SOP 的 `generate.py publish-report` 正常入口发布完整 HTML。每一版独立暂存完整输入，重新绑定仍有效的旧原件和本轮新增、更正或撤回原件。报告日不变，版截至为本轮实际时刻，逐项保留真实观察时刻，页面更新时间另记。前版须在报告日锁内核实；重复观察、仅观察时刻／截至变化或重启沿用当前版，不预占新文件。撤回、适用性或事实实质变化才出下一版。旧版和旧文件保留，晚到旧轮不得覆盖新版。中断先对账冻结版、发布意图及主机回执，仅恢复该版未完成交付。
 
-   小时控制状态原子覆盖，仅保留最新可比页面时刻、类版次和当前版次完成状态。已核实的母榜和成分观察锁定写入当日私有目录内本启动独有的 `visual-evidence-pool-<launch>.json`。同日换 tab 后，新启动写自己的池，旧池按原启动 ID 保留。错日、错启动、损坏的池或符号链接使归档失败，并保留原控制状态。进入正式版的原件按版冻结。可用的既有日报比较证据来自当前或前一报告日同范围的母榜、同启动收尾回执及其匹配摘要。正式日报通过自己的视觉成分页流程取得可比成员时，可把同结构的类级证明写入私有 `board-acquisition.json` 的 `hourly_comparison_members`，保留独立源和时间，并在 `closeout` 前写好该证明。正式版仍绑定实际母榜与成员原件。
+   小时控制状态原子覆盖，记录最新可比页面时刻、类版次和完成状态。各 tab 共用报告日私有 `pool/`，每条观察原子写入独立 JSON。旧 `visual-evidence-pool-<launch>.json` 仅供原启动只读回放。错日、损坏记录或符号链接会拒绝读写。正式版仍按原流程绑定母榜及成员原件。当前或前一报告日可用的成员比较资料仍取自同范围母榜、收尾回执及其匹配摘要；正式取证可于 `closeout` 前将有独立来源和时刻的可比成员加入 `board-acquisition.json` 的 `hourly_comparison_members`。
+
+   分页用小时命令的 `checkpoint --op record --scope-key <范围>` 提交实际 `observed_at`、`page_index`（从零起）、`rows`、可见重叠行 `overlap_rows` 及已核实总数 `expected_total`。确认尾屏后提交 `finalize: true`。用 `checkpoint --op status --scope-key <范围>` 接续。失败以 `record` 提交 `step_key`、`reason` 及 `duration_seconds`；达到重试上限或需要跳过时保留缺项，只继续其他类。安全阻断按原登录流程立即处理。
+
+   用 `reuse --op plan` 提交本轮实际 `observed_at` 和已核实母榜的 `page_timestamp`，读取各类和子池的 `reuse` 或 `collect` 决策。确认当前母榜后，`reuse --op apply` 可将已完成的同版范围并入当前状态。缺漏、换版或撤回应重新读对应范围。复用只判断 JSON 记录，正式日报继续独立核对原件。
 6. 定时恢复使用同版 [wechat-remote-recovery](../wechat-remote-recovery/SKILL.md)。
    获准恢复的观察中首次遇微信退出、小程序关闭或常规登录提示时，当轮
    尝试一次。此后在原 tab 收到可信主机的恢复指令，且没有
@@ -205,12 +209,12 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 ### 离线复用小时视觉证据
 
-若需复用截至 08:30 或其他有效时刻的同启动小时证据，可在登录暂停时继续离线导出。令 `cutoff` 为实际带时区的截至，须在台北时间前一日 16:00 至报告日 16:00（不含）内，且不早于启动。输入池的启动 ID 须与 `--launch` 一致。母榜 API 调用数为零。
+登录暂停时可继续离线导出同报告日的证据。令 `cutoff` 为实际带时区的截至，须在台北时间前一日 16:00 至报告日 16:00（不含）内，且不早于当前启动。共享池可读同一窗口内早于当前启动的观察。旧单文件输入保留启动 ID 验证。母榜 API 调用数为零。
 
 ```sh
 "$pinned_python" "$skill_dir/collection.py" export-visual-evidence \
   --day "$report_day" --launch "$launch_id" --launched-at "$launched_at" \
-  --cutoff "$cutoff" --input "$evidence_dir/visual-evidence-pool-${launch_id}.json" \
+  --cutoff "$cutoff" --input "$evidence_dir/pool" \
   --output "$evidence_dir/visual-evidence-export.json"
 ```
 
