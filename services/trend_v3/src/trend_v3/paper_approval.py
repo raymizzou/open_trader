@@ -26,12 +26,15 @@ from uuid import uuid4
 from . import paper_cli
 from .collection_recovery import (
     archived_originals_missing,
+    current_composite_scans,
+    invalidated_calendar_families,
     latest_pool_board,
     load_daily_pool,
     member_calendar_update,
     pool_board_blocks,
     project_archived_series_calendars,
     project_collection_calendars,
+    scan_meets_close_floor,
     verified_original_records,
 )
 from .market_calendars import builtin_applicability, cash_calendar_market
@@ -1796,10 +1799,10 @@ def _cutoff_readings(records, parent, cutoff):
 
 
 def _children_complete(pool, pools, scan, parent, cutoff, direction, *,
-                       later_manifests=()):
+                       floor_valid, later_manifests=()):
     kind = "subpool" if scan.get("subpool_directory") else "series"
     leaves = _cutoff_readings(pool.get(f"{kind}_observations", ()), parent, cutoff)
-    return confirmed_children(
+    children = confirmed_children(
         scan, direction, leaves, later_manifests=later_manifests,
         other_leaves=_cutoff_readings(
             (leaf for source in pools if source is not pool
@@ -1812,7 +1815,8 @@ def _children_complete(pool, pools, scan, parent, cutoff, direction, *,
             parent, cutoff,
         ),
         since=parent.get("changed_at"),
-    ) is not None
+    )
+    return children is not None and all(floor_valid(leaf) for leaf in children.values())
 
 
 def _newer_member_readings(pools, name, observed, cutoff):
@@ -1881,7 +1885,8 @@ def _continuing_manifests(scan, pools, cutoff):
     return later_manifests
 
 
-def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=None):
+def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=None,
+                    calendar_scope=None, floor_valid):
     if group.get("direct_partial_note"):
         return False
     scans = [
@@ -1891,6 +1896,17 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
             pool.get("member_observations", ()), parent, cutoff
         )
     ]
+    if scans and parent.get("market") is None and calendar_scope is not None:
+        targets, context = calendar_scope
+        compatible = current_composite_scans(
+            (scan for scan, _ in scans), targets, direction=direction,
+            missing=context.get("missing_calendar_families", ()),
+            recovered=context.get("recovered_calendar_targets"),
+        )
+        if not compatible:
+            return False
+        bound = {id(scan) for scan in compatible}
+        scans = [(scan, pool) for scan, pool in scans if id(scan) in bound]
     if scans:
         scan, pool = max(scans, key=lambda pair: instant(pair[0]["observed_at"]))
         later_manifests = []
@@ -1925,7 +1941,7 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
             return False
         return (
             scan.get("complete") is True
-            and not scan.get("calendar_pending")
+            and floor_valid(scan)
             and not _directory_has_unproven_rows(scan)
             and not scan_has_identity_conflict(scan)
             and not scan.get("withdrawn")
@@ -1935,7 +1951,7 @@ def _drill_complete(parent, direction, group, pools, cutoff, *, frozen_visual=No
             )
             and _children_complete(
                 pool, pools, scan, parent, cutoff, direction,
-                later_manifests=later_manifests,
+                floor_valid=floor_valid, later_manifests=later_manifests,
             )
         )
     if frozen_visual is not None:
@@ -2169,9 +2185,9 @@ def _retained_parent_unchanged(original, captured_at, boards, start, end):
     return True
 
 
-def _retained_children_unchanged(proof, pools, cutoff):
+def _retained_children_unchanged(proof, pools, cutoff, floor_valid):
     manifest, direction, original = proof.manifest, proof.direction, proof.children
-    if any(
+    if not floor_valid(manifest) or any(
         other != manifest for other in _newer_member_readings(
             pools, proof.parent["name"], proof.observed_at, cutoff,
         )
@@ -2196,7 +2212,8 @@ def _retained_children_unchanged(proof, pools, cutoff):
         return False
     # A new complete scan cannot change the leaf facts in a frozen revision.
     return all(
-        current[name].get("members") == leaf.get("members")
+        floor_valid(current[name])
+        and current[name].get("members") == leaf.get("members")
         for name, leaf in initial.items()
     )
 
@@ -2261,6 +2278,7 @@ def wave_readiness(report_date, artifacts, now, paths):
         "member_observations", "series_observations", "subpool_observations",
     )
     cutoff = instant(verification.get("cutoff"))
+    updates = []
     for path in paths:
         if path.name == "pool":
             try:
@@ -2275,25 +2293,6 @@ def wave_readiness(report_date, artifacts, now, paths):
                     )
                     if cutoff is not None and instant(update["observed_at"]) <= cutoff
                 ]
-                if updates:
-                    boards = [
-                        board for board in daily["board_observations"]
-                        if instant(board["observed_at"]) <= cutoff
-                    ]
-                    unavailable = {
-                        id(board) for board in boards
-                        if archived_originals_missing(path.parent, board)
-                    }
-                    context, _ = project_collection_calendars(
-                        boards, report_date, updates, unavailable=unavailable,
-                    )
-                    member_update = member_calendar_update(context, updates)
-                    daily["member_observations"] = [
-                        project_archived_series_calendars(
-                            scan, report_date, member_update,
-                        )
-                        for scan in daily["member_observations"]
-                    ]
                 pools.append(daily)
             except (OSError, ValueError) as error:
                 raise ValueError("invalid daily visual evidence pool") from error
@@ -2331,6 +2330,38 @@ def wave_readiness(report_date, artifacts, now, paths):
         key=lambda reading: reading[0],
     )
     latest, latest_daily = latest_pool_board(readings, paths[0].parent)
+    calendar_boards = [
+        board for _, board, is_daily in readings if daily is None or is_daily
+    ]
+    calendar_boards.sort(key=lambda board: instant(board["observed_at"]))
+    unavailable = {
+        id(board) for board in calendar_boards
+        if archived_originals_missing(paths[0].parent, board)
+    }
+    context, declaration = project_collection_calendars(
+        calendar_boards, report_date, updates, unavailable=unavailable,
+    )
+    calendar_scope = (declaration["member_targets"], context) if declaration else None
+    invalidated = invalidated_calendar_families(context)
+
+    def floor_valid(scan, parent):
+        if scan.get("calendar_pending"):
+            return False
+        if not context:
+            return True
+        return scan_meets_close_floor(
+            {"row_date": parent["row_date"]} | scan,
+            scan.get("market", parent.get("market")), report_date,
+            context.get("calendar_proofs"),
+            context.get("calendar_observed_by_market"), invalidated=invalidated,
+        )
+
+    if daily is not None:
+        member_update = member_calendar_update(context, updates)
+        daily["member_observations"] = [
+            project_archived_series_calendars(scan, report_date, member_update)
+            for scan in daily["member_observations"]
+        ]
     boards = [(observed, board) for (_, observed), board, _ in readings]
     parents = _archived_parents(boards, start, end)
     collection = projection.get("collection") or {}
@@ -2342,7 +2373,9 @@ def wave_readiness(report_date, artifacts, now, paths):
         if _retained_parent_unchanged(
             proof.parent, proof.observed_at, boards, start, end
         )
-        and _retained_children_unchanged(proof, pools, cutoff)
+        and _retained_children_unchanged(
+            proof, pools, cutoff, lambda scan: floor_valid(scan, proof.parent),
+        )
     }
     visual_classes = visual.keys() | set(selection.get("visual_rebound_classes") or ())
     targets = {
@@ -2400,6 +2433,8 @@ def wave_readiness(report_date, artifacts, now, paths):
             pools,
             cutoff,
             frozen_visual=name in visual_ready if name in visual_classes else None,
+            calendar_scope=calendar_scope,
+            floor_valid=lambda scan: floor_valid(scan, row),
         ):
             result["pending_drill_classes"].append(name)
         else:

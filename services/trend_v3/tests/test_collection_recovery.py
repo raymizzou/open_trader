@@ -483,9 +483,9 @@ def test_reuse_requires_complete_anchored_option_series_with_originals(
 
 def option_reuse_case(
     visual_mod, tmp_path, strengths, *,
-    dates=None, wrapper_details=True, unmapped=False, ordinary_hit=False,
+    dates=None, wrapper_details=True, unmapped=False, ordinary_hit=False, market="CN",
 ):
-    from test_daily_tab_schedule import membership
+    from test_daily_tab_schedule import hk_correction_calendar, membership
     from test_t1_class_drilldown_gate import open_visual_class
 
     from trend_v3.market_calendars import builtin_applicability
@@ -493,15 +493,19 @@ def option_reuse_case(
     cli = offline_hourly_cli(tmp_path)
     original, _ = hk_frames(cli.evidence)
     parent = group(
-        "股指期权", market=None if unmapped else "CN", version="v2",
+        "股指期权", market=None if unmapped else market, version="v2",
         strength=86, temperature="热",
         data_date=TRADE_DAY,
     )
     state = {}
-    if unmapped:
+    if unmapped or market == "HK":
         known = builtin_applicability(DAY)
         calendar = {field: {"HK": known[field]["HK"]}
                     for field in ("targets", "target_evidence")}
+        if market == "HK":
+            calendar["target_evidence"]["HK"] = hk_correction_calendar(
+                TRADE_DAY, DAY, half_day=True,
+            )
         board_read(
             visual_mod, state, replay_args(cli.evidence, "16"),
             [parent | {"version": "v1"}], applicability=calendar, archive=True,
@@ -515,12 +519,12 @@ def option_reuse_case(
     dates = dates or {}
     frame = original("series-directory")
     wrappers = [member(
-        name, name=name, market="CN", data_date=dates.get(name, TRADE_DAY),
+        name, name=name, market=market, data_date=dates.get(name, TRADE_DAY),
         strength=strength, instrument_type="option_series", signals=["温转热"],
         source=frame, **({"detail_source": frame} if wrapper_details else {}),
     ) for name, strength in strengths.items()]
     ordinary = member(
-        "ordinary", market="HK" if unmapped else "CN", data_date=TRADE_DAY,
+        "ordinary", market="HK" if unmapped else market, data_date=TRADE_DAY,
         source=frame, **(
             {"strength": 83, "signals": ["温转热"], "detail_source": frame}
             if ordinary_hit else {}
@@ -538,18 +542,21 @@ def option_reuse_case(
     assert directory.get("pending_series", []) == pending
     assert directory["complete"] is (not pending)
 
-    def series_proof(name, minute, frame, *, instrument_type="option_series"):
+    def series_proof(
+        name, minute, frame, *, instrument_type="option_series", page=None,
+    ):
         expiry = "2027年03月"
+        page = page or ("12:10" if market == "HK" else "17:30")
         return membership(
             parent["name"], f"{TRADE_DAY}T17:{minute:02d}:00", [member(
-                f"contract-{name}", market="CN", data_date=TRADE_DAY,
+                f"contract-{name}", market=market, data_date=TRADE_DAY,
                 instrument_type="option", signals=["温转热"], expiry_group=expiry,
                 source=frame, detail_source=frame,
             )],
             class_version="v2", page="series_components", series=name,
-            series_identity=["CN", instrument_type, name],
+            series_identity=[market, instrument_type, name],
             expiry_groups=[{"name": expiry, "count": 1}],
-            page_timestamp=f"{TRADE_DAY}T17:30+08:00",
+            page_timestamp=f"{TRADE_DAY}T{page}+08:00",
             source=frame, tail_evidence=frame,
         )
 
@@ -629,6 +636,77 @@ def test_reuse_promotes_ordinary_hit_to_series_wrapper(visual_mod, tmp_path):
     assert wave["ready_classes"] == [name]
 
 
+@pytest.mark.parametrize("correction", [
+    "requires_series_drilldown", "removed", "withdrawn",
+])
+def test_reuse_detail_repair_preserves_pending_member_correction(
+    visual_mod, tmp_path, correction,
+):
+    from test_t1_class_drilldown_gate import export_at
+
+    from trend_v3.paper_approval import wave_readiness
+
+    case = option_reuse_case(visual_mod, tmp_path, {}, ordinary_hit=True)
+    name = case.parent["name"]
+    series = correction == "requires_series_drilldown"
+
+    def export(minute):
+        return export_at(visual_mod, case.args, f"{TRADE_DAY}T17:{minute}+08:00")
+
+    assert [row["instrument_id"] for row
+            in export(39)["classes"][name]["drilldown_candidates"]] == ["ordinary"]
+    decision = case.reuse("apply", 40, [{
+        "instrument_id": "ordinary", correction: True,
+        "detail_source": "frames/invalid-detail.png",
+    }])
+    assert decision["action"] == "partial_refetch"
+    assert decision["pending_details"] == ["ordinary"]
+    repair = {
+        "group": name, "page": "class_components", "class_version": "v2",
+        "observed_at": f"{TRADE_DAY}T17:41+08:00", "details_only": True,
+        "members": [{
+            "market": "CN", "instrument_type": "ETF", "instrument_id": "ordinary",
+            "data_date": TRADE_DAY, "detail_source": "frames/absent.png",
+        }],
+    }
+    case.cli.call(
+        "members", case.cli.write(tmp_path / "repair", repair),
+        error="does not match the pending original detail",
+    )
+    repair["members"][0]["detail_source"] = case.original("replacement-detail")
+    repaired = case.cli.call("members", case.cli.write(tmp_path / "repair", repair))
+    assert repaired["complete"] is not series
+    assert repaired.get("pending_series", []) == (["ordinary"] if series else [])
+    document = export(42)
+    active = document["classes"][name]
+    assert active["complete"] is not series
+    assert active["drilldown_candidates"] == []
+    [member_row] = document["member_observations"][-1]["members"]
+    assert member_row[correction] is True
+
+    if series:
+        leaf = case.series_proof(
+            "ordinary", 43, case.original("replacement-series"), instrument_type="ETF",
+        )
+        submitted = case.cli.write(tmp_path / "series", leaf)
+        assert case.cli.call("members", submitted)["complete"]
+        active = export(44)["classes"][name]
+        assert active["complete"]
+        assert [row["instrument_id"] for row in active["drilldown_candidates"]] == [
+            "contract-ordinary",
+        ]
+    cutoff = f"{TRADE_DAY}T17:44+08:00"
+    projection = {
+        "board_version": cutoff,
+        "collection": {"parent_board": {"groups": [case.parent]}},
+    }
+    wave = wave_readiness(
+        DAY, (projection, {}, {"cutoff": cutoff}),
+        visual_mod.instant(cutoff), [case.pool],
+    )
+    assert wave["ready_classes"] == [name]
+
+
 @pytest.mark.parametrize("field", ["detail_source", "source"])
 @pytest.mark.parametrize("mode", ["missing", "empty", "symlink", "valid"])
 def test_reuse_checks_supplied_wrapper_originals(visual_mod, tmp_path, field, mode):
@@ -659,6 +737,40 @@ def test_reuse_checks_supplied_wrapper_originals(visual_mod, tmp_path, field, mo
         if row["instrument_id"] == "A"
     )
     assert (row.get(field) == proof) is (mode == "valid")
+    if field == "source" and mode != "valid":
+        replacement = case.original("repaired-wrapper")
+        repair = {
+            "group": case.parent["name"], "page": "class_components",
+            "class_version": "v2", "observed_at": f"{TRADE_DAY}T17:41+08:00",
+            "details_only": True,
+        }
+        expected = {
+            "market": "CN", "instrument_type": "option_series", "instrument_id": "A",
+            "data_date": TRADE_DAY, "source": replacement,
+        }
+        for invalid in (
+            {"instrument_id": "ordinary", "instrument_type": "ETF"},
+            {"source": proof},
+            {"data_date": "2026-12-11"},
+            {"source": proof, "detail_source": replacement},
+        ):
+            bad = case.cli.write(tmp_path / "repair", repair | {
+                "members": [expected | invalid],
+            })
+            case.cli.call(
+                "members", bad, error="does not match the pending original detail",
+            )
+        submitted = case.cli.write(
+            tmp_path / "repair", repair | {"members": [expected]},
+        )
+        assert case.cli.call("members", submitted)["complete"]
+        archived = collection_recovery.load_daily_pool(case.pool, DAY)
+        restored = next(
+            row for row in archived["member_observations"][-1]["members"]
+            if row["instrument_id"] == "A"
+        )
+        assert restored["source"] == replacement
+        assert restored.get("detail_source") is None
 
 
 def test_calendar_only_reuse_opens_unmapped_series(visual_mod, tmp_path):
@@ -2663,12 +2775,13 @@ def test_reuse_calendar_only_apply_changes_formal_hits_at_cutoff(visual_mod, tmp
 def test_stricter_reuse_calendar_invalidates_only_the_early_class(
     visual_mod, tmp_path,
 ):
-    from test_daily_tab_schedule import hk_correction_calendar
+    from test_daily_tab_schedule import hk_correction_calendar, membership
     from test_t1_class_drilldown_gate import export_at
 
     from trend_v3.market_calendars import builtin_applicability
+    from trend_v3.paper_approval import wave_readiness
 
-    cli = offline_hourly_cli(tmp_path)
+    cli = offline_hourly_cli(tmp_path, launch="f" * 32)
     original, _ = hk_frames(cli.evidence)
     state = {}
     args = replay_args(cli.evidence, "17")
@@ -2709,10 +2822,24 @@ def test_stricter_reuse_calendar_invalidates_only_the_early_class(
             tail_evidence=frame, page_timestamp=f"{TRADE_DAY}T{page}+08:00",
         )
         assert reading["complete"]
-    cli.write(args.state, state)
+    cli.write(cli.evidence / ".hourly-visual.json", state | {"slot": args.slot})
+
+    def verify_wave(cutoff, *, ready, pending):
+        projection = {
+            "board_version": cutoff,
+            "collection": {"parent_board": {"groups": [hk, cn]}},
+        }
+        wave = wave_readiness(
+            DAY, (projection, {}, {"cutoff": cutoff}), visual_mod.instant(cutoff),
+            [cli.day_dir / "pool"],
+        )
+        assert wave["ready_classes"] == ready
+        assert wave["pending_drill_classes"] == pending
+
     before = f"{TRADE_DAY}T17:41+08:00"
     historical = export_at(visual_mod, args, before)
     assert historical["classes"][hk["name"]]["complete"]
+    verify_wave(before, ready=[hk["name"], cn["name"]], pending=[])
     request = {
         "observed_at": f"{TRADE_DAY}T17:42+08:00",
         "page_timestamp": f"{TRADE_DAY}T17:30+08:00", "board_row": hk,
@@ -2725,11 +2852,79 @@ def test_stricter_reuse_calendar_invalidates_only_the_early_class(
         "reuse", "--op", "apply", cli.write(tmp_path / "full-day.json", request),
     )
     assert applied["calendar_applied"] is True
-    current = export_at(visual_mod, args, f"{TRADE_DAY}T17:43+08:00")["classes"]
+    assert applied["action"] == "full_scan"
+    cutoff = f"{TRADE_DAY}T17:43+08:00"
+    current = export_at(visual_mod, args, cutoff)["classes"]
     assert current[hk["name"]]["status"] == "pending_rescan"
     assert current[hk["name"]]["drilldown_candidates"] == []
     assert current[cn["name"]] == historical["classes"][cn["name"]]
     assert export_at(visual_mod, args, before) == historical
+    verify_wave(cutoff, ready=[cn["name"]], pending=[hk["name"]])
+    frame = original("new-hk-scan")
+    proof = membership(
+        hk["name"], f"{TRADE_DAY}T17:44:00", [member(
+            "00005", market="HK", data_date=TRADE_DAY, strength=90, temperature="热",
+            signals=["温转热"], source=frame, detail_source=frame,
+        )],
+        class_version="v2", page_timestamp=f"{TRADE_DAY}T16:10+08:00",
+        source=frame, tail_evidence=frame,
+    )
+    recollected = cli.call("members", cli.write(tmp_path / "new-hk-scan", proof))
+    assert recollected["complete"], recollected
+    cutoff = f"{TRADE_DAY}T17:45+08:00"
+    assert export_at(visual_mod, args, cutoff)["classes"][hk["name"]]["complete"]
+    verify_wave(cutoff, ready=[hk["name"], cn["name"]], pending=[])
+
+
+def test_stricter_reuse_calendar_invalidates_an_early_series_leaf(visual_mod, tmp_path):
+    from test_daily_tab_schedule import hk_correction_calendar
+    from test_t1_class_drilldown_gate import export_at
+
+    from trend_v3.paper_approval import wave_readiness
+
+    case = option_reuse_case(visual_mod, tmp_path, {"A": 83}, market="HK")
+    name = case.parent["name"]
+    revised = {
+        "targets": {"HK": TRADE_DAY},
+        "target_evidence": {"HK": hk_correction_calendar(TRADE_DAY, DAY)},
+    }
+
+    def verify(minute, *, ready):
+        cutoff = f"{TRADE_DAY}T17:{minute}+08:00"
+        document = export_at(visual_mod, case.args, cutoff)
+        scan = document["classes"][name]
+        assert scan["page_timestamp"] == f"{TRADE_DAY}T17:30:00+08:00"
+        assert scan["complete"] is ready
+        assert scan.get("pending_series", []) == ([] if ready else ["A"])
+        projection = {
+            "board_version": cutoff,
+            "collection": {"parent_board": {"groups": [case.parent]}},
+        }
+        wave = wave_readiness(
+            DAY, (projection, {}, {"cutoff": cutoff}),
+            visual_mod.instant(cutoff), [case.pool],
+        )
+        assert wave["ready_classes"] == ([name] if ready else [])
+        assert wave["pending_drill_classes"] == ([] if ready else [name])
+        return document
+
+    before = verify(39, ready=True)
+    [leaf] = before["series_observations"]
+    assert leaf["page_timestamp"] == f"{TRADE_DAY}T12:10:00+08:00"
+    for op in ("plan", "apply"):
+        result = case.reuse(op, 40, applicability=revised)
+        assert result["action"] == "partial_series"
+        assert result["pending_series"] == ["A"]
+    verify(41, ready=False)
+    recovered = case.series_proof(
+        "A", 42, case.original("new-series-leaf"), page="16:10",
+    )
+    path = case.cli.write(tmp_path / "new-leaf", recovered)
+    assert case.cli.call("members", path)["complete"]
+    final = verify(43, ready=True)
+    assert final["series_observations"][-1]["page_timestamp"] == (
+        f"{TRADE_DAY}T16:10:00+08:00"
+    )
 
 
 @pytest.mark.parametrize("explicit_unknown", [True, False])
@@ -2999,6 +3194,7 @@ def test_composite_export_applies_board_calendar_gap_without_reuse_updates(
     from test_t1_class_drilldown_gate import export_at
 
     from trend_v3.market_calendars import builtin_applicability
+    from trend_v3.paper_approval import wave_readiness
     from trend_v3.paper_facts import hourly_member_location, verify_hourly_member_scope
 
     cli = offline_hourly_cli(tmp_path)
@@ -3093,6 +3289,19 @@ def test_composite_export_applies_board_calendar_gap_without_reuse_updates(
             {row["instrument_id"] for row in scan["missing_date_proof_members"]},
         )
 
+    def verify_wave(at, *, ready):
+        cutoff = f"{TRADE_DAY}T{at}+08:00"
+        projection = {
+            "board_version": cutoff,
+            "collection": {"parent_board": {"groups": [parent]}},
+        }
+        wave = wave_readiness(
+            DAY, (projection, {}, {"cutoff": cutoff}), visual_mod.instant(cutoff),
+            [cli.day_dir / "pool"],
+        )
+        assert wave["ready_classes"] == ([parent["name"]] if ready else [])
+        assert wave["pending_drill_classes"] == ([] if ready else [parent["name"]])
+
     assert hits("19:30") == ({"00005", new_cn}, set())
     submit(20, parent, {"targets": {"HK": None}})
     entry, _ = submit(21, parent, supplement if supplement_cn or withdraw_cn else {})
@@ -3140,6 +3349,7 @@ def test_composite_export_applies_board_calendar_gap_without_reuse_updates(
     entry, _ = submit(22, parent, restore_hk)
     assert hits("22:05") == ({"00005", new_cn}, set())
     if withdraw_cn and supplement_cn:
+        verify_wave("22:05", ready=True)
         plan = entry.call(
             "reuse", "--op", "plan", entry.write(tmp_path / "restored-plan", {
                 "observed_at": f"{TRADE_DAY}T22:05+08:00",
@@ -3155,6 +3365,7 @@ def test_composite_export_applies_board_calendar_gap_without_reuse_updates(
     entry, observed = submit(23, scoped_parent, supplement)
     assert observed["candidates"] == [parent["name"]]
     if withdraw_cn and supplement_cn:
+        verify_wave("23:01:30", ready=False)
         cutoff = f"{TRADE_DAY}T23:01:30+08:00"
         exported = export_at(visual_mod, args, cutoff)
         active = exported["classes"][parent["name"]]
@@ -3189,6 +3400,8 @@ def test_composite_export_applies_board_calendar_gap_without_reuse_updates(
     assert result["complete"]
     cutoff = f"{TRADE_DAY}T23:05+08:00"
     assert hits("23:05") == ({"601318"}, set())
+    if withdraw_cn and supplement_cn:
+        verify_wave("23:05", ready=True)
     document = export_at(visual_mod, args, cutoff)
     [current] = document["board"]["rows"]
     assert current["member_targets"] == {"CN": TRADE_DAY}

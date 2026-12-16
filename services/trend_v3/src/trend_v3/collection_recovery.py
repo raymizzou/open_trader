@@ -1535,6 +1535,62 @@ def close_floor_proof(
     return verified.get(max(dated_floors, default=None))
 
 
+def latest_close_floor(
+    pairs, group, report_day, observed, proofs, prior_proofs=None, *,
+    proof_times=None, invalidated=(),
+):
+    floors = []
+    for market, target in pairs:
+        if cash_calendar_market(market) in invalidated or not valid_date(target):
+            continue
+        matching = close_market_proofs(proofs, market)
+        proof = close_floor_proof(
+            matching or prior_proofs, market, target, report_day, observed,
+            proof_times=proof_times if matching else None,
+        )
+        if floor := market_component_floor(market, target, group=group, proof=proof):
+            floors.append(floor)
+    return max(floors, default=None)
+
+
+def subpool_close_pairs(candidate, facts):
+    market, row_date = candidate.get("market"), candidate["row_date"]
+    pairs = set() if market is None else {(market, row_date)}
+    targets = candidate.get("member_targets")
+    for (market, _, _), fact in facts.items():
+        expected = market_calendar_target(targets or {}, market, row_date)
+        if when := fact.get("data_date") or expected:
+            pairs.add((market, when))
+    return [list(pair) for pair in sorted(pairs)]
+
+
+def scan_meets_close_floor(scan, market, report_day, proofs, proof_times, *,
+                          invalidated=()):
+    if scan.get("calendar_pending") or cash_calendar_market(market) in invalidated:
+        return False
+    page = scan.get("page")
+    if scan.get("subpool_directory") or page == "subpool_components" or (
+        page == "class_components" and class_page_requires_member_detail(scan)
+    ):
+        pairs = subpool_close_pairs(scan | {"market": market}, {
+            tuple(row.get(field) for field in MEMBER_SCOPE[:3]): row
+            for row in scan.get("members", ()) if row.get("market")
+        })
+    else:
+        pairs = (
+            [(market, scan["row_date"])] if market is not None
+            else [(row.get("market"), row.get("data_date"))
+                  for row in scan.get("members", ())]
+        )
+    floor = latest_close_floor(
+        pairs, scan["group"], report_day, instant(scan["observed_at"]),
+        proofs, prior_proofs=scan.get("target_evidence"), proof_times=proof_times,
+        invalidated=invalidated,
+    )
+    stamp = instant(scan.get("page_timestamp"))
+    return floor is None or (stamp is not None and stamp >= floor)
+
+
 def without_calendar_families(values, families):
     return {market: value for market, value in values.items()
             if cash_calendar_market(market) not in families}
@@ -1881,12 +1937,13 @@ def recompute_local_member_changes(evidence_day_dir, rows, changes, *,
         wrapper = is_option_series_wrapper(row)
         broken = [
             ref for field in ("source", "detail_source")
-            if (
+            if (wrapper or field in change)
+            and (
                 (ref := row.get(field)) is not None
                 or field == "source" and field in change
             )
             and _original_status(evidence_day_dir, ref) != "valid"
-        ] if wrapper else []
+        ]
         if broken:
             result["pending_details"].append(member)
             result["pending_detail_keys"].append(

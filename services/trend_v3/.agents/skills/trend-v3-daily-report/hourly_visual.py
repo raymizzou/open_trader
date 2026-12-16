@@ -47,6 +47,7 @@ from trend_v3.collection_recovery import (  # noqa: E402
     direct_subpool_binding,
     invalidated_calendar_families,
     is_option_series_wrapper,
+    latest_close_floor,
     latest_pool_board,
     leaf_matches_retained_anchor,
     load_daily_pool,
@@ -60,7 +61,9 @@ from trend_v3.collection_recovery import (  # noqa: E402
     recomputed_member_capture,
     resolve_member_date_status,
     retained_subpool_anchor,
+    scan_meets_close_floor,
     series_leaf_scope_matches,
+    subpool_close_pairs,
     valid_market_calendar,
     verified_original_records,
     verify_original_files,
@@ -483,24 +486,6 @@ def row_disqualified_without_strength(row):
         parent_temperature_direction_ok(row["temperature"], direction, row)
         for direction in ("long", "short")
     )
-
-
-def latest_close_floor(
-    pairs, group, report_day, observed, proofs, prior_proofs=None, *,
-    proof_times=None, invalidated=(),
-):
-    floors = []
-    for market, target in pairs:
-        if cash_calendar_market(market) in invalidated or not valid_date(target):
-            continue
-        matching = close_market_proofs(proofs, market)
-        proof = close_floor_proof(
-            matching or prior_proofs, market, target, report_day, observed,
-            proof_times=proof_times if matching else None,
-        )
-        if floor := market_component_floor(market, target, group=group, proof=proof):
-            floors.append(floor)
-    return max(floors, default=None)
 
 
 def page_records_meet_close_floors(
@@ -2389,16 +2374,6 @@ def complete_member_scan(
         reopened.remove(name)
 
 
-def subpool_close_pairs(candidate, facts):
-    market, row_date = candidate.get("market"), candidate["row_date"]
-    pairs = set() if market is None else {(market, row_date)}
-    targets = candidate.get("member_targets")
-    for (market, _, _), fact in facts.items():
-        expected = member_target_for_market(targets or {}, market, row_date)
-        pairs.add((market, fact.get("data_date") or expected))
-    return [list(pair) for pair in sorted(pairs)]
-
-
 def member_watermark_scope(candidate):
     return [
         candidate["version"], candidate["row_date"], candidate.get("direction_since"),
@@ -3876,29 +3851,6 @@ def project_visual_board(boards, report_day, *, calendar_updates=(), originals=N
     } | calendar_context, baseline
 
 
-def scan_meets_close_floor(scan, market, report_day, proofs, proof_times, *,
-                          invalidated=()):
-    if scan.get("calendar_pending") or cash_calendar_market(market) in invalidated:
-        return False
-    if scan.get("subpool_directory") or scan["page"] == SUBPOOL_COMPONENTS or (
-        scan["page"] == CLASS_COMPONENTS and class_page_requires_member_detail(scan)
-    ):
-        pairs = subpool_close_pairs(scan | {"market": market}, {
-            tuple(row[field] for field in IDENTITY): row for row in scan["members"]
-        })
-    else:
-        pairs = (
-            [(market, scan["row_date"])] if market is not None
-            else [(row["market"], row["data_date"]) for row in scan["members"]]
-        )
-    floor = latest_close_floor(
-        pairs, scan["group"], report_day, instant(scan["observed_at"]),
-        proofs, prior_proofs=scan.get("target_evidence"), proof_times=proof_times,
-        invalidated=invalidated,
-    )
-    return floor is None or instant(scan["page_timestamp"]) >= floor
-
-
 def named_market_target_matches(market, row_date, days_by_family, withdrawn):
     if market is None:
         return True
@@ -5361,7 +5313,10 @@ def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leave
         candidate.pop("member_targets", None)
     elif "member_targets" in parent:
         candidate["member_targets"] = parent["member_targets"]
-    if result["action"] == "partial_series":
+    if result["action"] == "partial_series" or (
+        result["action"] == "partial_refetch"
+        and result.get("reused_series") and not result.get("pending_series")
+    ):
         identities = result["series_identities"]
         completed = result["verified_series"]
         market = candidate.get("market")
@@ -5397,7 +5352,7 @@ def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leave
         }
         candidate["series"] = progress
         scope.setdefault("pending_series", {})[name] = progress
-    elif manifest and manifest.get("subpool_directory") and "subpool_specs" in result:
+    if manifest and manifest.get("subpool_directory") and "subpool_specs" in result:
         specs = result["subpool_specs"]
         pending_details = (result["recomputed_result"] or {}).get(
             "pending_detail_keys", (),
@@ -5560,15 +5515,19 @@ def merge_reused_details(args, payload, candidate):
         identity = tuple(row.get(key) for key in IDENTITY)
         replacement = select_fields(row, ("data_date", "detail_source", "source"))
         original = retained_rows.get(identity, {})
-        merged_proof = select_fields(original | replacement, ORIGINAL_FIELDS)
+        pending = original | proposed.get(identity, {})
+        repaired = pending | replacement
+        merged_proof = select_fields(repaired, ORIGINAL_FIELDS)
         source_only = (
-            "source" in replacement and "detail_source" not in replacement
-            and replacement.get("data_date", original.get("data_date"))
+            board_text(replacement.get("source")) and "detail_source" not in replacement
+            and repaired.get("data_date") == pending.get("data_date")
             == original.get("data_date")
-            and missing_frame_refs(day_dir, [original.get("source")])
+            and missing_frame_refs(day_dir, [pending.get("source")])
         )
         detail_repair = (
-            "detail_source" in replacement and valid_date(replacement.get("data_date"))
+            board_text(replacement.get("detail_source"))
+            and valid_date(replacement.get("data_date"))
+            and board_text(repaired.get("source"))
         )
         if (
             identity not in expected or identity in replacements
@@ -5576,9 +5535,7 @@ def merge_reused_details(args, payload, candidate):
             or verify_original_files(day_dir, [merged_proof])["affected"]
         ):
             raise ValueError("member does not match the pending original detail")
-        replacements[identity] = select_fields(
-            proposed.get(identity, {}), ("strength", "temperature", "signals"),
-        ) | replacement
+        replacements[identity] = repaired
     if replacements.keys() != expected:
         raise ValueError("member detail reuse is incomplete")
     rows = [
