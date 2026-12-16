@@ -406,10 +406,10 @@ cwd, foreground argv, and explicit brief ACK checks from
 [implementation setup](#implementation-and-tdd). Route by Main's verified live
 model.
 
-- For Gemini 4 Carbon (High) (`gemini-4-carbon-high`), use Codex
-  `gpt-6.3-astra` with `model_reasoning_effort="high"`,
-  `service_tier="default"`, `--sandbox read-only`, and
-  `--ask-for-approval never`.
+- For Gemini 4 Carbon (High) (`gemini-4-carbon-high`) and Gemini 4 Neon (High)
+  (`gemini-4-neon-high`), use Codex `gpt-6.3-astra` with
+  `model_reasoning_effort="xhigh"`, `service_tier="default"`,
+  `--sandbox read-only`, and `--ask-for-approval never`.
 - For GPT-6.3 Astra (`gpt-6.3-astra`), use
   `agy --mode plan --model gemini-4-carbon-high` without Main permission-bypass
   flags, including `--dangerously-skip-permissions`. Require external read-only
