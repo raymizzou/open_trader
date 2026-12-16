@@ -3969,8 +3969,9 @@ def test_capture_qr_resolves_quick_relogin_directly_or_switches_to_qr(
     assert res_alone.restarts == 0
 
 
+@pytest.mark.parametrize("refresh", [False, True], ids=["capture", "refresh"])
 def test_capture_qr_switches_directly_to_qr_after_enter_wechat_retriggers_relogin_popup(
-    tmp_path, skill_scripts,
+    tmp_path, skill_scripts, refresh,
 ) -> None:
     from capture_wechat_qr import capture_qr
 
@@ -3981,6 +3982,8 @@ def test_capture_qr_switches_directly_to_qr_after_enter_wechat_retriggers_relogi
     clock = 0.0
     screen = ["进入微信", "切换账号", "仅传输文件"]
     actions = []
+    restarts = []
+    out = tmp_path / "post-popup.png"
 
     def sleep(seconds):
         nonlocal clock
@@ -3991,7 +3994,10 @@ def test_capture_qr_switches_directly_to_qr_after_enter_wechat_retriggers_relogi
         assert (wid, pids) == (98, {101})
         actions.append(action)
         if action == "enter_wechat":
-            screen = ["为了你的账号安全，请重新登录。", "我知道了"]
+            screen = [
+                "为了你的账号安全，请重新登录。", "我知道了",
+                "进入微信", "切换账号", "仅传输文件",
+            ]
         else:
             assert action == "switch_to_qr"
             screen = ["扫码登录"]
@@ -4000,11 +4006,12 @@ def test_capture_qr_switches_directly_to_qr_after_enter_wechat_retriggers_relogi
     def restart(pids):
         nonlocal screen
         assert pids == {101}
+        restarts.append(pids)
         screen = ["进入微信", "切换账号", "仅传输文件"]
 
     result = capture_qr(
-        output_path=tmp_path / "post-popup.png",
-        max_restarts=2, login_window_timeout=5.0,
+        output_path=out,
+        refresh=refresh, max_restarts=2, login_window_timeout=5.0,
         quick_relogin_timeout=2.0, poll_interval=1.0,
         ps_runner=_fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n"),
         screen_capture_preflight=lambda: True,
@@ -4020,18 +4027,24 @@ def test_capture_qr_switches_directly_to_qr_after_enter_wechat_retriggers_relogi
         monotonic=lambda: clock,
         sleep=sleep,
     )
+    if refresh:
+        assert result.status == "qr_not_ready"
+        assert result.reason == "refresh_baseline_qr_not_found"
+        assert actions == ["enter_wechat"]
+        assert result.restarts == 0 and restarts == []
+        assert result.output_path is None and not out.exists()
+        return
+
+    assert result.status == "qr_ready", result
     assert actions == ["enter_wechat", "switch_to_qr"]
-    assert result.restarts == 1
-    assert result.status == "qr_ready"
+    assert result.restarts == 1 and restarts == [{101}]
     assert result.qr_verified is True
     assert result.qr_host == "login.weixin.qq.com"
 
 
-@pytest.mark.parametrize(
-    "switch_changes_screen", [True, False], ids=["reopened", "stuck"],
-)
+@pytest.mark.parametrize("scenario", ["reopened", "stuck", "partial_stuck"])
 def test_capture_qr_refresh_reswitches_when_blurry_qr_restart_reopens_l1(
-    tmp_path, skill_scripts, switch_changes_screen,
+    tmp_path, skill_scripts, scenario,
 ) -> None:
     from capture_wechat_qr import capture_qr
 
@@ -4054,8 +4067,11 @@ def test_capture_qr_refresh_reswitches_when_blurry_qr_restart_reopens_l1(
         nonlocal stage
         assert (wid, pids) == (98, {101})
         actions.append(action)
-        if action == "switch_to_qr" and switch_changes_screen:
-            stage = "qr_crisp" if restarts else "qr_blurry"
+        if action == "switch_to_qr":
+            if scenario == "reopened":
+                stage = "qr_crisp" if restarts else "qr_blurry"
+            elif scenario == "partial_stuck":
+                stage = "partial_l1"
         return True
 
     def capture(_wid, path):
@@ -4066,6 +4082,13 @@ def test_capture_qr_refresh_reswitches_when_blurry_qr_restart_reopens_l1(
         nonlocal stage
         restarts.append(pids)
         stage = "l1"
+
+    def read_screen(_path):
+        if stage == "l1":
+            return ["进入微信", "切换账号", "仅传输文件"]
+        if stage == "partial_l1":
+            return ["进入微信", "仅传输文件"]
+        return ["扫码登录", "仅传输文件"]
 
     result = capture_qr(
         output_path=out,
@@ -4079,21 +4102,18 @@ def test_capture_qr_refresh_reswitches_when_blurry_qr_restart_reopens_l1(
             ["https://login.weixin.qq.com/l/PostRestartSwitched99"]
             if stage == "qr_crisp" else []
         ),
-        screen_text_reader=lambda _path: (
-            ["进入微信", "切换账号", "仅传输文件"]
-            if stage == "l1" else ["扫码登录", "仅传输文件"]
-        ),
+        screen_text_reader=read_screen,
         quick_relogin_runner=act,
         restart_runner=restart,
         monotonic=lambda: clock,
         sleep=sleep,
     )
-    if not switch_changes_screen:
+    if scenario != "reopened":
         assert actions == ["enter_wechat", "switch_to_qr"]
         assert result.restarts == 0 and restarts == []
         assert result.status == "qr_not_ready"
         assert result.reason == "quick_relogin_incomplete"
-        assert not out.exists()
+        assert result.output_path is None and not out.exists()
         return
 
     assert actions == ["enter_wechat", "switch_to_qr", "switch_to_qr"]
@@ -5605,8 +5625,17 @@ def test_quick_relogin_swift_dedupes_qt_nested_labels_and_activates_with_open_fa
         '"--self-test"',
         '"/usr/bin/open"',
         ".mouseMoved",
+        "classifyLoginWindow",
+        "postMouseDownUp",
+        "switch verifyTarget(target.actionNode, point)",
+        r'#"\bsms\b"#',
     ):
         assert guard in source
+    assert (
+        source.index("hoverWait()")
+        < source.index("switch verifyTarget(target.actionNode, point)")
+        < source.index("postMouseDownUp(point)")
+    )
     for forbidden in ("Library/Containers", "Group Containers", "MMKV", "/Users/"):
         assert forbidden not in source
 
