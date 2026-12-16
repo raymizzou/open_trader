@@ -3969,6 +3969,143 @@ def test_capture_qr_resolves_quick_relogin_directly_or_switches_to_qr(
     assert res_alone.restarts == 0
 
 
+def test_capture_qr_switches_directly_to_qr_after_enter_wechat_retriggers_relogin_popup(
+    tmp_path, skill_scripts,
+) -> None:
+    from capture_wechat_qr import capture_qr
+
+    window = {
+        "layer": 0, "owner": "WeChat", "pid": 101, "name": "微信",
+        "window_number": 98, "is_onscreen": True, "width": 280, "height": 380,
+    }
+    clock = 0.0
+    screen = ["进入微信", "切换账号", "仅传输文件"]
+    actions = []
+
+    def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def act(action, wid, pids):
+        nonlocal screen
+        assert (wid, pids) == (98, {101})
+        actions.append(action)
+        if action == "enter_wechat":
+            screen = ["为了你的账号安全，请重新登录。", "我知道了"]
+        else:
+            assert action == "switch_to_qr"
+            screen = ["扫码登录"]
+        return True
+
+    def restart(pids):
+        nonlocal screen
+        assert pids == {101}
+        screen = ["进入微信", "切换账号", "仅传输文件"]
+
+    result = capture_qr(
+        output_path=tmp_path / "post-popup.png",
+        max_restarts=2, login_window_timeout=5.0,
+        quick_relogin_timeout=2.0, poll_interval=1.0,
+        ps_runner=_fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n"),
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [window],
+        capture_runner=lambda _wid, path: path.write_bytes(b"\x89PNG\r\n\x1a\nfixture"),
+        qr_decoder=lambda _path: (
+            ["https://login.weixin.qq.com/l/PostPopupSwitched88"]
+            if screen == ["扫码登录"] else []
+        ),
+        screen_text_reader=lambda _path: screen,
+        quick_relogin_runner=act,
+        restart_runner=restart,
+        monotonic=lambda: clock,
+        sleep=sleep,
+    )
+    assert actions == ["enter_wechat", "switch_to_qr"]
+    assert result.restarts == 1
+    assert result.status == "qr_ready"
+    assert result.qr_verified is True
+    assert result.qr_host == "login.weixin.qq.com"
+
+
+@pytest.mark.parametrize(
+    "switch_changes_screen", [True, False], ids=["reopened", "stuck"],
+)
+def test_capture_qr_refresh_reswitches_when_blurry_qr_restart_reopens_l1(
+    tmp_path, skill_scripts, switch_changes_screen,
+) -> None:
+    from capture_wechat_qr import capture_qr
+
+    window = {
+        "layer": 0, "owner": "WeChat", "pid": 101, "name": "微信",
+        "window_number": 98, "is_onscreen": True, "width": 280, "height": 380,
+    }
+    clock = 0.0
+    stage = "l1"
+    actions = []
+    restarts = []
+    out = tmp_path / "refresh-after-blurry-qr.png"
+    fresh_png = b"\x89PNG\r\n\x1a\nfresh-switched-frame"
+
+    def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def act(action, wid, pids):
+        nonlocal stage
+        assert (wid, pids) == (98, {101})
+        actions.append(action)
+        if action == "switch_to_qr" and switch_changes_screen:
+            stage = "qr_crisp" if restarts else "qr_blurry"
+        return True
+
+    def capture(_wid, path):
+        frame = fresh_png if stage == "qr_crisp" else b"\x89PNG\r\n\x1a\nno-qr"
+        path.write_bytes(frame)
+
+    def restart(pids):
+        nonlocal stage
+        restarts.append(pids)
+        stage = "l1"
+
+    result = capture_qr(
+        output_path=out,
+        refresh=True, max_restarts=2, login_window_timeout=3.0,
+        quick_relogin_timeout=1.0, poll_interval=1.0,
+        ps_runner=_fake_ps(f"101 1 {OFFICIAL_WECHAT} {OFFICIAL_WECHAT}\n"),
+        screen_capture_preflight=lambda: True,
+        window_list_provider=lambda: [window],
+        capture_runner=capture,
+        qr_decoder=lambda _path: (
+            ["https://login.weixin.qq.com/l/PostRestartSwitched99"]
+            if stage == "qr_crisp" else []
+        ),
+        screen_text_reader=lambda _path: (
+            ["进入微信", "切换账号", "仅传输文件"]
+            if stage == "l1" else ["扫码登录", "仅传输文件"]
+        ),
+        quick_relogin_runner=act,
+        restart_runner=restart,
+        monotonic=lambda: clock,
+        sleep=sleep,
+    )
+    if not switch_changes_screen:
+        assert actions == ["enter_wechat", "switch_to_qr"]
+        assert result.restarts == 0 and restarts == []
+        assert result.status == "qr_not_ready"
+        assert result.reason == "quick_relogin_incomplete"
+        assert not out.exists()
+        return
+
+    assert actions == ["enter_wechat", "switch_to_qr", "switch_to_qr"]
+    assert result.restarts == 1 and restarts == [{101}]
+    assert result.status == "qr_ready"
+    assert result.qr_verified is True
+    assert result.qr_host == "login.weixin.qq.com"
+    assert result.output_path == str(out)
+    assert out.read_bytes() == fresh_png
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+
+
 def test_routine_login_qr_fallback(tmp_path, skill_scripts) -> None:
     from capture_wechat_qr import capture_qr
 
@@ -5451,6 +5588,40 @@ def test_deliver_qr_icloud_fallback_and_cleanup(
             metadata_runner=kb_metadata,
         )
     assert not qr_ikb.exists()
+
+
+def test_quick_relogin_swift_dedupes_qt_nested_labels_and_activates_with_open_fallback(
+    skill_scripts,
+) -> None:
+    import capture_wechat_qr
+
+    source = capture_wechat_qr.QUICK_RELOGIN_SWIFT
+    for guard in (
+        '"com.tencent.xinWeChat"',
+        '"/Applications/WeChat.app"',
+        f'"{OFFICIAL_WECHAT}"',
+        "CGPreflightPostEventAccess",
+        "topmostWindowAt",
+        '"--self-test"',
+        '"/usr/bin/open"',
+        ".mouseMoved",
+    ):
+        assert guard in source
+    for forbidden in ("Library/Containers", "Group Containers", "MMKV", "/Users/"):
+        assert forbidden not in source
+
+    swift_bin = shutil.which("swift")
+    if sys.platform == "darwin" and swift_bin is not None:
+        result = subprocess.run(
+            [swift_bin, "-", "--self-test"],
+            input=source,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr or result.stdout
+        assert "PASS ui_events=0" in result.stdout
 
 
 def test_open_trend_pro_swift_self_test_and_static_audit() -> None:
