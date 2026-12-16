@@ -9,14 +9,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
-from .collection_recovery import (
-    direct_subpool_binding,
-    invalidated_calendar_families,
-    leaf_matches_retained_anchor,
-    retained_subpool_anchor,
-    scan_meets_close_floor,
-    series_leaf_scope_matches,
-)
 from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
     HEX_SHA,
@@ -68,7 +60,6 @@ class VerifiedClass(NamedTuple):
     direction: str
     child_bucket: str
     children: list
-    manifests: tuple = ()
 
 
 def bound_visual_pair(directory, selection):
@@ -292,10 +283,6 @@ def resolve_directory_member_target(declared, market):
 
 def required_children(manifest, direction, kind):
     declared = manifest.get("member_targets")
-    if kind == "series":
-        declared = manifest.get(
-            "effective_member_targets", manifest.get("reuse_member_targets", declared),
-        )
     declares_member_targets = isinstance(declared, dict) and any(
         market != "BOARD" for market in declared
     )
@@ -343,108 +330,7 @@ def required_children(manifest, direction, kind):
     return required
 
 
-def series_manifest_anchor(manifest, candidates, name, direction, *,
-                           originals_valid=None):
-    """Resolve an option series against the directory that actually qualified it."""
-    retained = manifest.get("retained_series_anchors", {})
-    if not isinstance(retained, dict):
-        return None
-    current = (manifest["observed_at"], manifest["page_timestamp"])
-    pair = retained.get(name, [
-        manifest.get("manifest_observed_at", current[0]),
-        manifest.get("manifest_page_timestamp", current[1]),
-    ])
-    if not isinstance(pair, list) or len(pair) != 2:
-        return None
-    binding = tuple(pair)
-    anchor, page = map(instant, binding)
-    current_at = instant(current[0])
-    if not anchor or not page or not current_at or not page <= anchor <= current_at:
-        return None
-    if binding == current:
-        return binding
-    if anchor >= current_at:
-        return None
-
-    required = required_children(manifest, direction, "series")
-    identity = required.get(name)
-    if identity is None:
-        return None
-    scope = ("group", "version", "row_date", "member_targets", "directory_group",
-             "breadcrumb")
-    history = [
-        reading for reading in candidates
-        if all(reading.get(key) == manifest.get(key) for key in scope)
-        and (stamp := instant(reading.get("observed_at"))) is not None
-        and anchor <= stamp < current_at
-    ]
-    anchors = [
-        reading for reading in history
-        if reading.get("complete") is True and reading.get("observed_at") == pair[0]
-    ]
-    if not anchors:
-        return None
-    for reading in anchors:
-        identities = required_children(reading, direction, "series")
-        if (
-            reading.get("page_timestamp") != pair[1]
-            or identities.get(name) != identity
-            or (name not in retained and identities != required)
-            or reading.get("originals_missing")
-            or (originals_valid is not None and not originals_valid(reading))
-        ):
-            return None
-    if name in retained and any(
-        required_children(reading, direction, "series").get(name) != identity
-        for reading in history
-        if reading.get("complete") is True or any(
-            row.get("name", row.get("instrument_id")) == name
-            for bucket in ("members", "stale_members", "missing_date_proof_members")
-            for row in reading.get(bucket, ())
-        )
-    ):
-        return None
-    return binding
-
-
-def _cross_pool_child(leaf, manifest, kind, identity, bindings):
-    """Resolve a foreign reading, or flag it when ownership remains ambiguous."""
-    claimed = leaf.get(f"{kind}_identity")
-    exact_identity = (
-        isinstance(claimed, list) and len(claimed) == len(identity)
-        and all(isinstance(value, str) and value for value in claimed)
-    )
-    if exact_identity and all(identity) and claimed != identity:
-        return None
-    scope = ("group", "version", "row_date", "directory_group", "breadcrumb")
-    if any(
-        leaf.get(key) is not None and leaf[key] != manifest.get(key) for key in scope
-    ):
-        return None
-    anchor_keys = ("manifest_observed_at", "manifest_page_timestamp")
-    actual = tuple(instant(leaf.get(key)) for key in anchor_keys)
-    binding = next((
-        pair for pair in bindings if pair is not None and all(
-            claimed is None or claimed == instant(expected)
-            for claimed, expected in zip(actual, pair, strict=True)
-        )
-    ), None)
-    if binding is None:
-        return None
-    if (
-        not exact_identity or claimed != identity or None in actual
-        or any(leaf.get(key) != manifest.get(key) for key in scope)
-        or any(manifest.get(key) is None for key in ("group", "version", "row_date"))
-    ):
-        return leaf | {"complete": False}
-    return leaf | dict(zip(anchor_keys, binding, strict=True))
-
-
-
-def confirmed_children(
-    manifest, direction, leaves, *, later_manifests=(), prior_manifests=(),
-    since=None, other_leaves=(), floor_valid=None,
-):
+def confirmed_children(manifest, direction, leaves, *, later_manifests=()):
     """Return the latest unambiguous, complete reading of each required child."""
     kind = "subpool" if manifest.get("subpool_directory") else "series"
     required = required_children(manifest, direction, kind)
@@ -504,57 +390,17 @@ def confirmed_children(
     manifest_page = manifest.get(
         "manifest_page_timestamp", manifest.get("page_timestamp")
     )
+    anchor = instant(manifest_at)
     selected = {}
     for name, identity in required.items():
-        binding = (manifest_at, manifest_page)
-        if kind == "subpool":
-            binding = retained_subpool_anchor(
-                manifest, prior_manifests, name, direction, since=since,
-                floor_valid=floor_valid,
-            )
-        elif name in manifest.get("retained_series_anchors", {}):
-            binding = series_manifest_anchor(manifest, prior_manifests, name, direction)
-        anchor = instant(binding[0]) if binding else None
         readings = [
             (stamp, leaf)
             for leaf in leaves
             if leaf.get(kind) == name
             and (stamp := instant(leaf.get("observed_at"))) is not None
-            and (
-                (anchor is not None and stamp >= anchor)
-                or (kind == "subpool" and direct_subpool_binding(leaf, manifest, since))
-            )
+            and anchor is not None
+            and stamp >= anchor
         ]
-        bindings = [binding]
-        retained_field = (
-            "retained_manifest_anchors" if kind == "subpool"
-            else "retained_series_anchors"
-        )
-        if name in manifest.get(retained_field, {}):
-            bindings.append((manifest_at, manifest_page))
-        for other in other_leaves:
-            stamp = instant(other.get("observed_at"))
-            if (
-                other.get(kind) == name and stamp is not None
-                and any(stamp >= at for candidate in bindings if candidate is not None
-                        if (at := instant(candidate[0])) is not None)
-                and (child := _cross_pool_child(
-                    other, manifest, kind, identity, bindings,
-                )) is not None
-            ):
-                readings.append((stamp, child))
-        if kind == "subpool" and any(
-            direct_subpool_binding(leaf, manifest, since) for _, leaf in readings
-        ):
-            current_anchor = (manifest_at, manifest_page)
-            current_at = instant(manifest_at)
-            # Keep current conflicts when a direct rescan supersedes old anchors.
-            readings = [
-                (stamp, child) for stamp, leaf in readings
-                if stamp >= current_at and (child := _cross_pool_child(
-                    leaf, manifest, kind, identity, (current_anchor,),
-                )) is not None
-            ]
         if not readings:
             return None
         latest = max(at for at, _ in readings)
@@ -566,22 +412,15 @@ def confirmed_children(
             or scan_has_identity_conflict(leaf)
             or leaf.get("withdrawn")
             or leaf.get("version") != manifest.get("version")
-            or (
-                not leaf_matches_retained_anchor(leaf, manifest, binding)
-                and not (kind == "subpool" and direct_subpool_binding(
-                    leaf, manifest, since,
-                ))
-            )
-            or (kind == "series" and not series_leaf_scope_matches(leaf, manifest))
+            or leaf.get("manifest_observed_at") != manifest_at
+            or leaf.get("manifest_page_timestamp") != manifest_page
+            or leaf.get("member_targets") != manifest.get("member_targets")
             or (all(identity) and leaf.get(f"{kind}_identity") != identity)
-            or (kind == "subpool" and (
-                leaf.get("member_targets") != manifest.get("member_targets")
-                or any(
-                    leaf.get(key) != manifest[key]
-                    for key in ("directory_group", "breadcrumb")
-                    if key in manifest
-                )
-            ))
+            or any(
+                leaf.get(key) != manifest[key]
+                for key in ("directory_group", "breadcrumb")
+                if key in manifest
+            )
         ):
             return None
         selected[name] = leaf
@@ -712,21 +551,7 @@ def complete_class(visual, row, name, scope, start, cutoff):
         for scan in class_scans
     ):
         raise ValueError("original directory anchor is missing")
-    board = visual.get("board", {})
-    proofs = board.get("calendar_proofs")
-    invalidated = invalidated_calendar_families(board)
-
-    def floor_valid(scan):
-        return scan_meets_close_floor(
-            scan, scan.get("market", market), visual.get("report_date"), proofs,
-            board.get("calendar_observed_by_market"), invalidated=invalidated,
-        )
-
-    children = confirmed_children(
-        base, direction, scans[f"{kind}_observations"],
-        prior_manifests=class_scans, since=instant(row.get("direction_since")),
-        floor_valid=floor_valid if proofs or invalidated else None,
-    )
+    children = confirmed_children(base, direction, scans[f"{kind}_observations"])
     if children is None or not all(
         counted_scan(leaf, group_field="expiry_groups", member_field="expiry_group")
         if kind == "series"
@@ -1017,6 +842,5 @@ def verified_visual_classes(day_dir, selection, cutoff, projected_rows):
             scope[-1],
             bucket,
             scans[bucket],
-            tuple(scans["member_observations"]),
         )
     return checked

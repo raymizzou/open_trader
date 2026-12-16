@@ -14,7 +14,6 @@ from test_daily_tab_schedule import (
     member,
     membership,
     read_pool_fixture,
-    record_fixture_originals,
     visual_export_command,
     write_pool_fixture,
 )
@@ -60,7 +59,6 @@ def archive_read(
     visual, state, args, action, payload, result, observed, candidate=None,
 ):
     launch = visual.instant(f"{args.slot[:10]}T16:00+08:00")
-    record_fixture_originals(args.state.parent / args.day, payload)
     visual.archive_visual(
         SimpleNamespace(**vars(args), action=action),
         payload, result, observed, candidate, launch, state,
@@ -1718,82 +1716,6 @@ def test_partial_manifest_withdrawal_completes_surviving_child(
         assert wave["pending_drill_classes"] == []
         assert wave_allows_class(wave, name) is True
 
-
-
-@pytest.mark.parametrize("kind", ["subpool", "series"])
-def test_wave_tracks_partial_children_from_another_authorized_pool(
-    visual, tmp_path, kind,
-):
-    from trend_v3.collection_recovery import load_daily_pool, write_pool_record
-
-    state = {}
-    day = "2026-12-14"
-    directory = kind == "subpool"
-    market = "HK" if directory else "CN"
-    product = "industry" if directory else "option_series"
-    name = "港股" if directory else "股指期权"
-    parent = group(name, market=market, data_date=day, temperature="热", version="v2")
-    args = open_visual_class(visual, tmp_path, state, parent)
-    manifest = [member(
-        "A", name="A", market=market, instrument_type=product, data_date=day,
-        signals=["温转热"], temperature="热",
-    )]
-    member_read(
-        visual, state, args, name, manifest, archive=True, class_version="v2",
-        **({"subpool_directory": True} if directory else {}),
-    )
-    hit = member(
-        "A-leaf", market=market, data_date=day, signals=["温转热"],
-        instrument_type="stock" if directory else "option", detail_source="detail/A",
-    )
-    fields = {}
-    if not directory:
-        hit["expiry_group"] = "2027年03月"
-        fields["expiry_groups"] = [{"name": "2027年03月", "count": 1}]
-    first = member_read(
-        visual, state, args, name, [hit], archive=True, minute=33,
-        class_version="v2", page=f"{kind}_components",
-        **{kind: "A", f"{kind}_identity": [market, product, "A"]}, **fields,
-    )
-    assert first["complete"] and first["drilldown_candidates"]
-    path = pool_path(args)
-    records = load_daily_pool(path, args.day)
-    legacy = write_private_json(
-        path.with_name(f"visual-evidence-pool-{args.launch}.json"), records,
-    )
-    bucket = f"{kind}_observations"
-    [leaf] = records[bucket]
-    for record in path.glob("*.json"):
-        record.unlink()
-    cutoff = f"{day}T17:40+08:00"
-    projection = {
-        "board_version": cutoff, "collection": {"parent_board": {"groups": [parent]}},
-    }
-
-    def wave(freeze=cutoff):
-        return wave_readiness(
-            args.day, (projection, {}, {"cutoff": freeze}),
-            visual.instant(cutoff), [legacy, path],
-        )
-
-    assert wave()["ready_classes"] == [name]
-    partial = leaf | {
-        "observed_at": f"{day}T17:35:00+08:00", "complete": False,
-        "members": [hit | {"removed": True}],
-    }
-    tests = (
-        ({f"{kind}_identity": [market, product, "other"]}, True),
-        ({"manifest_observed_at": f"{day}T17:31:59+08:00"}, True),
-        ({f"{kind}_identity": None}, False),
-        ({}, False),
-    )
-    for override, ready in tests:
-        recorded = write_pool_record(path, args.day, bucket, partial | override)
-        result = wave()
-        assert result["ready_classes"] == ([name] if ready else [])
-        assert result["pending_drill_classes"] == ([] if ready else [name])
-        assert wave(f"{day}T17:34+08:00")["ready_classes"] == [name]
-        recorded.unlink()
 
 
 @pytest.mark.parametrize("row_date", ["2026-12-11", "2026-12-13"])

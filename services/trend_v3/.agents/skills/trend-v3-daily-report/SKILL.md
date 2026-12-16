@@ -87,7 +87,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 1. 用启动消息中固定 Python、同版 `hourly_visual.py` 及其 `--state`、`--day`、`--launch`、`--slot` 参数，先执行 `status`。无法读回就结束。暂停时仅执行第 6 步允许的复验或恢复。窗口缺失或出现常规登录提示时，先执行第 6 步。确认本次适用权限后，按[同版视觉技能的小时入口](../trend-animals-visual/SKILL.md#日报小时观察)实际核对母榜。每轮在 `probe` 或 `board` 取证前先点一次底栏中央「刷新」，等「更新日期」与可见行稳定。闪黄按视觉技能的等待和记录规则处理。小时观察只读官方可见 UI，零 API、零核价、零收藏修改、零交易；已核实事实经下述正常发布入口交付。
 
-   已有同报告日完整母榜基线时，可先提交 `probe <首屏 JSON>`。首屏需记录步骤 2 的页面身份、页头时刻、灯色、行数、可见行及已有适用性证据。只有返回 `status: "unchanged"` 且 `scan_required: false` 才跳过其余母榜翻页。需要扫榜时在同一时段滚到组尾，并按步骤 2 提交 `board`。登录暂停、过时轮次和页面时刻倒退沿用既有停手规则。`held-exit-targets` 每轮仍独立按原流程核对。
+   已有同启动完整母榜基线时，可先提交 `probe <首屏 JSON>`。首屏需记录步骤 2 的页面身份、页头时刻、灯色、行数、可见行及已有适用性证据。只有返回 `status: "unchanged"` 且 `scan_required: false` 才跳过其余母榜翻页。需要扫榜时在同一时段滚到组尾，并按步骤 2 提交 `board`。登录暂停、过时轮次和页面时刻倒退沿用既有停手规则。`held-exit-targets` 每轮仍独立按原流程核对。
 
 2. 当轮私有 JSON 传给 `board <输入文件>`。记录 `app: "趋势动物Pro"`、`page: "大类资产"`、`group: "金融资产"`、实际 `observed_at`、原样 `page_timestamp` 及 `page_indicator`。仅在日期和时区已核实时另填带时区 `page_time_iso`，原样时刻和标准时刻须一致。分别记录 `source`、`header_count`、`tail_seen`、`tail_evidence` 及所有 `rows: [{name, market, strength, temperature, signals, row_date, indicator, source}]`。行内明确可核实的类版次写 `version`。所见绿点用 `green`，当轮确认闪黄用 `flashing_yellow`，未证实写 null。行数据日照实填；观察日、页面时刻和行数据日不互相推导。
 
@@ -113,7 +113,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
    大类首层是行业、ETF 分类、期货系列或加密币分组目录时，`page` 仍为 `"class_components"`，把目录逐行写入 `members` 数组。`rows` 仅用于母榜。子池目录提交 `subpool_directory: true`，目录的 `instrument_type` 取 `industry`、`etf_group`、`futures_series`、`crypto_group`（`SUBPOOL_TYPES`），每行有唯一 `name`、`market`、明确的 `removed` 布尔值和 `source`。每行查清标签，确认无标签才填 `signals: []`。未移出行还填 `temperature` 和 `strength`。`instrument_id` 无独立值时可省略，由程序用 `name`；无逐行 `data_date` 可省略，由成分页按该市场收盘门槛核实。多组目录填完整 `section_groups: [{name, count}]`，每行填写对应的 `section_group`；未见页头总数时可由各组行数合计。页头包含的「榜」等导航行填 `non_instrument_count` 和 `non_instrument_evidence`，与可见成员、已证明的未显示移出行共同对清总数。明确核实的反向或杠杆分类可填写布尔值 `inverse_proxy` 或 `leveraged`。
 
-   做多父类只下钻 ≥80 且温／热／沸的子池，做空父类只下钻 ≤20 且凉／寒／冻的子池。做空父类下的 `inverse_proxy: true` ETF 分类用 ≥80 且温／热／沸的镜像门槛，子池目标信号为「温转热」。三个门槛均允许平温带「龙头已死」的子池按对应强度入池。按返回的 `pending_subpools` 逐页提交 `members`，填写 `page: "subpool_components"`、父类 `group`、`subpool`、按子页实际核对的 `subpool_identity: [market, instrument_type, instrument_id]`、页面来源、时刻和类版次。每页在 `members` 中列明所有叶子行并对清组尾与总数。命中 `pending_subpool_specs` 中 `target_signal` 的未移出行必须从详情页取得真实 `data_date` 和 `detail_source`。其余行仅在成分页有适用市场收盘门槛（如 HK、CN、CFFEX、SHFE）且已达到该门槛时可省略 `data_date` 或填 `null`。美股和加密币等无固定收盘门槛的市场须逐行填写实际 `data_date`。BTC／加密币池中合格的 ONDO、SOXL、NVDA 等标的作为直属加密合约纳入正式观察仓名单，执行适用的合约模拟盘规则。证券账户的杠杆 ETF 观察限制适用于证券。旧日期的命中只计覆盖。当期全部合格子池查全后才结束该类，合格目录为空则可直接结束。同方向、同版次、同一目录下，未变化且原件与收盘门槛仍有效的子池可接续。目录增删时只补新增或变化项。方向变化、目录归属不明和撤回冲突仍按原规则重新核验。
+   做多父类只下钻 ≥80 且温／热／沸的子池，做空父类只下钻 ≤20 且凉／寒／冻的子池。做空父类下的 `inverse_proxy: true` ETF 分类用 ≥80 且温／热／沸的镜像门槛，子池目标信号为「温转热」。三个门槛均允许平温带「龙头已死」的子池按对应强度入池。按返回的 `pending_subpools` 逐页提交 `members`，填写 `page: "subpool_components"`、父类 `group`、`subpool`、按子页实际核对的 `subpool_identity: [market, instrument_type, instrument_id]`、页面来源、时刻和类版次。每页在 `members` 中列明所有叶子行并对清组尾与总数。命中 `pending_subpool_specs` 中 `target_signal` 的未移出行必须从详情页取得真实 `data_date` 和 `detail_source`。其余行仅在成分页有适用市场收盘门槛（如 HK、CN、CFFEX、SHFE）且已达到该门槛时可省略 `data_date` 或填 `null`。美股和加密币等无固定收盘门槛的市场须逐行填写实际 `data_date`。BTC／加密币池中合格的 ONDO、SOXL、NVDA 等标的作为直属加密合约纳入正式观察仓名单，执行适用的合约模拟盘规则。证券账户的杠杆 ETF 观察限制适用于证券。旧日期的命中只计覆盖。当期全部合格子池查全后才结束该类，合格目录为空则可直接结束。重复确认同一目录时继续剩余子池，目录或适用范围变化时重新核对。
 
    `collection.py export-visual-evidence` 在私有证据中保留 `subpool_observations`，并在相应 `classes` 条目提供 `subpool_coverage`。用 `required_subpools`、`completed_subpools`、`pending_subpools` 核对进度。`direct_hits` 和 `inverse_proxy_hits` 分别记录已核实的方向命中与反向代理命中。`zero_hit_complete` 为真时覆盖已完整且无命中，未齐或需按收盘门槛重核时保留待核。`drilldown_candidates` 仅列入真实成分页或子池中已核实且有当期开仓信号的标的。以标的本身的市场、品种、身份及风险标记判断通道。已接通的加密模拟盘为 `binance_demo`，适用的股票、单倍 ETF 与已批准的港股反向 ETF 代理为 `futu_simulate`。未接入模拟盘的期货（如国内商品期货）、期权、A 股与港股直接做空、A 股 ETF、杠杆或未证实为单倍的 ETF、未经批准的反向 ETF 及其他未支持品种列为 `read_only`。整点路线使用官方可见页面零 API 取证。
 
@@ -123,7 +123,11 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
    依「读取、修订与同步」通过同版私有 SOP 的 `generate.py publish-report` 正常入口发布完整 HTML。每一版独立暂存完整输入，重新绑定仍有效的旧原件和本轮新增、更正或撤回原件。报告日不变，版截至为本轮实际时刻，逐项保留真实观察时刻，页面更新时间另记。前版须在报告日锁内核实；重复观察、仅观察时刻／截至变化或重启沿用当前版，不预占新文件。撤回、适用性或事实实质变化才出下一版。旧版和旧文件保留，晚到旧轮不得覆盖新版。中断先对账冻结版、发布意图及主机回执，仅恢复该版未完成交付。
 
-   小时控制状态原子覆盖，仅保留最新可比页面时刻、类版次和当前版次完成状态。同报告日的 tab 共享 `reports/_evidence/<day>/pool/`。每次观察独立原子写入私有 JSON，同一时刻的观察不会互相覆盖。池与检查点均无锁。错日、损坏的记录或符号链接使归档失败，并保留原控制状态。正式报告以台北前一日 16:00 至当日 16:00（不含）为观察窗口。进入正式版的原件按版冻结。可用的既有日报比较证据来自当前或前一报告日同范围的母榜、同启动收尾回执及其匹配摘要。正式日报通过自己的视觉成分页流程取得可比成员时，可把同结构的类级证明写入私有 `board-acquisition.json` 的 `hourly_comparison_members`，保留独立源和时间，并在 `closeout` 前写好该证明。正式版仍绑定实际母榜与成员原件。
+   小时控制状态原子覆盖，记录最新可比页面时刻、类版次和完成状态。各 tab 共用报告日私有 `pool/`，每条观察原子写入独立 JSON。旧 `visual-evidence-pool-<launch>.json` 仅供原启动只读回放。错日、损坏记录或符号链接会拒绝读写。正式版仍按原流程绑定母榜及成员原件。当前或前一报告日可用的成员比较资料仍取自同范围母榜、收尾回执及其匹配摘要；正式取证可于 `closeout` 前将有独立来源和时刻的可比成员加入 `board-acquisition.json` 的 `hourly_comparison_members`。
+
+   分页用小时命令的 `checkpoint --op record --scope-key <范围>` 提交实际 `observed_at`、`page_index`（从零起）、`rows`、可见重叠行 `overlap_rows` 及已核实总数 `expected_total`。确认尾屏后提交 `finalize: true`。用 `checkpoint --op status --scope-key <范围>` 接续。失败以 `record` 提交 `step_key`、`reason` 及 `duration_seconds`；达到重试上限或需要跳过时保留缺项，只继续其他类。安全阻断按原登录流程立即处理。
+
+   用 `reuse --op plan` 提交本轮实际 `observed_at` 和已核实母榜的 `page_timestamp`，读取各类和子池的 `reuse` 或 `collect` 决策。确认当前母榜后，`reuse --op apply` 可将已完成的同版范围并入当前状态。缺漏、换版或撤回应重新读对应范围。复用只判断 JSON 记录，正式日报继续独立核对原件。
 6. 定时恢复使用同版 [wechat-remote-recovery](../wechat-remote-recovery/SKILL.md)。
    获准恢复的观察中首次遇微信退出、小程序关闭或常规登录提示时，当轮
    尝试一次。此后在原 tab 收到可信主机的恢复指令，且没有
@@ -204,7 +208,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 ### 离线复用小时视觉证据
 
-登录暂停时可继续离线导出报告日内的已核实事实。令 `cutoff` 为实际带时区的截至，须在台北前一日 16:00 至报告日 16:00（不含）内且不早于当前启动。新池可复用该窗口内早于当前启动的观察。历史 `visual-evidence-pool-<launch>.json` 文件仍可用作只读输入，并须匹配原启动 ID 和起点。母榜 API 调用数为零。
+登录暂停时可继续离线导出同报告日的证据。令 `cutoff` 为实际带时区的截至，须在台北时间前一日 16:00 至报告日 16:00（不含）内，且不早于当前启动。共享池可读同一窗口内早于当前启动的观察。旧单文件输入保留启动 ID 验证。母榜 API 调用数为零。
 
 ```sh
 "$pinned_python" "$skill_dir/collection.py" export-visual-evidence \
@@ -214,43 +218,6 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 ```
 
 导出保留截至内的原始观察时刻。用 `board_acquisition` 作为 `closeout` 的私有母榜证明，跟随其完整、部分或未取得状态。父类版次前移时，旧成分扫描标记为 `pending_rescan`；母榜不再包含的类保留在 `historical_classes`。正式成稿仍走本版正常发布及原件核验流程。
-
-### 小时采集断点与同版复用
-
-沿用启动消息的固定 Python、同版 `hourly_visual.py` 和 `--state`、`--day`、
-`--launch`、`--slot`。为每个类、目录或子页版次使用独立的 `--scope-key`。
-每保存一屏原件，用 `checkpoint --op append --scope-key "$key" "$page_json"`
-登记。页 JSON 包含从 0 开始的 `page_index`、报告日目录内的相对 `source`、
-真实 `observed_at` 与 `page_timestamp`、`rows` 或 `members` 及已核实的
-首尾和数量证明。组尾通过 `checkpoint --op finalize --scope-key "$key"`
-核对连续性与数量，以 `complete: true` 作为本次合并证明，再按原 `board` 或
-`members` 路径提交，并带 `--checkpoint-scope "$key"` 核对组别与版次。断档时用 `checkpoint --op resume --scope-key "$key"`
-读取最后核实锚点。续扫首屏必须与上一屏至少有一行身份和字段一致。
-
-子池或期权系列的每屏断点须填 `subpool_identity` 或 `series_identity`
-（`[market, instrument_type, instrument_id]`），以及目录的
-`manifest_anchor: [observed_at, page_timestamp]`。也可用
-`directory_observed_at` 和 `directory_page_timestamp`。时刻须带时区，
-等值时刻统一为台北时间。目录有 `directory_group` 或 `breadcrumb` 时，
-在各屏沿用其值。提交子页时可从当前目录继承省略的目录字段，显式字段必须与
-断点及当前目录相容。
-
-每次滚动最多等 20 秒，导航或详情最多等 40 秒，自上一页成功保存起最多等 60 秒。
-每类最多重试滚动两次，退避 2 秒，最多一次按同版已授权流程恢复会话。耗尽后用
-`checkpoint --op skip --scope-key "$key" "$gap_json"` 保存原因、重试次数和上限、
-超时次数及锚点，继续本轮其他类。缺首尾、重叠冲突、行数不符和原件缺失均保持未完成。
-登录、安全验证或窗口归属不明时立即停手，保留已存断点。
-
-同版目录或已核实成员日期有实质变化时，`reuse --op plan "$request_json"` 输出
-`reused_subpools`、`pending_subpools`、`pending_details` 和 `missing_originals`。
-期权系列目录可复用时，`partial_series` 会列出 `pending_series` 和
-`reused_series`。应用后只提交待补系列的 `series_components` 成员页，
-沿用当前绑定的目录和身份。目录原件缺失或目录失效时按 `full_scan` 重新采集。
-请求包含真实观察与页面时刻、当期 `board_row`、独立 `applicability`，以及可选的
-`manifest.members`、`manifest.member_changes`。按清单只补缺失项。确认后运行
-`reuse --op apply "$request_json"`，将本轮复用统计写入私有证据池。原件须为报告日目录内
-可读、非空的常规文件，并拒绝符号链接。原件缺失只使相关项待核。
-正式发布仍校验适用日、方向和原件归属。
 
 ### 同日修订的视觉原件
 

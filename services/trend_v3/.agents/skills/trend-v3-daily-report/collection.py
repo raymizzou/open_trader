@@ -17,7 +17,6 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 from trend_v3.market_calendars import (  # noqa: E402
     builtin_applicability,
@@ -1830,32 +1829,7 @@ def unavailable_board(proof, observed, reason, cutoff):
     return result
 
 
-def shared_board_observed(pool, day, launch, proof, observed_at, start, end):
-    from hourly_visual import (
-        eligible_observations,
-        project_visual_board,
-        projected_board_acquisition,
-        read_visual_pool,
-    )
-
-    if observed_at is None or pool is None or not pool.is_dir():
-        return False
-    observed = datetime.fromisoformat(observed_at)
-    try:
-        records = read_visual_pool(pool, day)["board_observations"]
-        checked = eligible_observations(records, start, end, observed)
-        board, baseline = project_visual_board(checked, day, originals=pool.parent)
-        expected = projected_board_acquisition(
-            board, baseline, day, launch, observed_at, daily_boards=checked,
-        )
-    except (OSError, ValueError, KeyError, StopIteration):
-        return False
-    authority = {key: value for key, value in proof.items()
-                 if key != "hourly_comparison_members"}
-    return expected.get("shared_day_pool") is True and authority == expected
-
-
-def fresh_board(proof, day, launch, launched_at, cutoff, *, pool=None):
+def fresh_board(proof, day, launch, launched_at, cutoff):
     if (
         proof.get("mode") != "fresh"
         or proof.get("report_date") != day
@@ -1863,21 +1837,11 @@ def fresh_board(proof, day, launch, launched_at, cutoff, *, pool=None):
     ):
         return {"status": "workflow_failed", "reason": "proof_identity_mismatch"}
     observed_at = confirmation_time(proof.get("observed_at"))
-    end = datetime.fromisoformat(day + "T16:00:00").replace(tzinfo=TAIPEI)
-    start = end - timedelta(days=1)
-    shared = proof.get("shared_day_pool") is True
-    in_launch = observed_by(launched_at, observed_at)
-    shared_scope = (
-        shared and observed_by(launched_at, cutoff)
-        and datetime.fromisoformat(cutoff) < end
-        and shared_board_observed(pool, day, launch, proof, observed_at, start, end)
-    )
-    if (
-        not observed_at
-        or not start <= datetime.fromisoformat(observed_at) < end
-        or not (shared_scope if shared else in_launch)
-        or (cutoff is not None and not observed_by(observed_at, cutoff))
-        or (not shared and "observed_launch" in proof)
+    if not observed_by(launched_at, observed_at) or (
+        cutoff is not None and not observed_by(observed_at, cutoff)
+    ) or (
+        datetime.fromisoformat(observed_at).astimezone(TAIPEI)
+        >= datetime.fromisoformat(day + "T16:00:00").replace(tzinfo=TAIPEI)
     ):
         return {"status": "workflow_failed", "reason": "observation_outside_launch"}
     if proof.get("attempted") is not True:
@@ -1972,7 +1936,7 @@ def fresh_board(proof, day, launch, launched_at, cutoff, *, pool=None):
     return result
 
 
-def read_board_result(path, day, launch, launched_at, cutoff, *, pool=None):
+def read_board_result(path, day, launch, launched_at, cutoff):
     if path is None:
         return {"status": "workflow_failed", "reason": "missing_acquisition_proof"}
     try:
@@ -1984,7 +1948,7 @@ def read_board_result(path, day, launch, launched_at, cutoff, *, pool=None):
         return {"status": "workflow_failed", "reason": "invalid_acquisition_proof"}
     if not isinstance(proof, dict):
         return {"status": "workflow_failed", "reason": "invalid_acquisition_proof"}
-    result = fresh_board(proof, day, launch, launched_at, cutoff, pool=pool)
+    result = fresh_board(proof, day, launch, launched_at, cutoff)
     result["proof_sha256"] = hashlib.sha256(raw).hexdigest()
     return result
 
@@ -2013,7 +1977,6 @@ def closeout(args):
     if mode == "fresh":
         acquisition = read_board_result(
             args.proof, args.day, args.launch, launched_at, context.get("completed_at"),
-            pool=args.state.parent / "pool",
         )
         status = acquisition["status"]
     elif (
@@ -3043,10 +3006,8 @@ def main():
         "input", type=Path, nargs="?",
         help="Verified projection, or calendar JSON for targets",
     )
-    parser.add_argument(
-        "--input", dest="pool_input", type=Path,
-        help="Daily visual pool directory or legacy JSON input",
-    )
+    parser.add_argument("--input", dest="pool_input", type=Path,
+                        help="Daily visual pool directory or legacy read-only JSON")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cutoff")
     parser.add_argument("--state", type=Path)

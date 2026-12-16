@@ -7,11 +7,6 @@ from hashlib import sha256
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .collection_recovery import (
-    leaf_matches_retained_anchor,
-    member_supersedes_candidate,
-    retained_subpool_anchor,
-)
 from .paper_authority import private_bytes, strict_json
 from .paper_evidence import (
     BRIDGE_MARKETS,
@@ -1757,21 +1752,12 @@ def resolved_subpool_hits(document, scan, active, *, supplementary=False):
         return None
     candidates = active_manifest_scans(document, scan, active, directory=True)
     manifest = resolved_manifest(candidates, active)
-    board = document.get("board") or {}
-    epoch = next((
-        instant(row.get("direction_since")) for row in board.get("rows", ())
-        if row.get("name") == manifest.get("group")
-    ), None)
-    binding = retained_subpool_anchor(
-        manifest, document.get("member_observations", ()), name,
-        manifest.get("direction"), since=epoch,
+    manifest_at = manifest.get("manifest_observed_at", manifest.get("observed_at"))
+    manifest_page = manifest.get(
+        "manifest_page_timestamp", manifest.get("page_timestamp"),
     )
-    if binding is None or scan.get("member_targets") != manifest.get("member_targets"):
-        return None
-    manifest_at, manifest_page = binding
-    if not (
-        leaf_matches_retained_anchor(scan, manifest, binding)
-        and manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=True)
+    if scan.get("member_targets") != manifest.get("member_targets") or not (
+        manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=True)
     ):
         return None
     completed = name in (coverage.get("completed_subpools") or ())
@@ -1788,7 +1774,6 @@ def resolved_subpool_hits(document, scan, active, *, supplementary=False):
                 and all(base.get(key) == scan.get(key) for key in scope)
                 and (base_at := instant(base.get("observed_at"))) is not None
                 and base_at <= observed
-                and leaf_matches_retained_anchor(base, manifest, binding)
                 and manifest_matches_leaf(
                     base, manifest_at, manifest_page, require_fields=True,
                 )
@@ -1887,9 +1872,6 @@ def later_option_series_withdrawal(
 
 
 def resolved_option_series_matches(document, scan, active, direction, require_strength):
-    from .collection_recovery import series_leaf_scope_matches
-    from .paper_visual_revision import series_manifest_anchor
-
     def series(entry):
         return hourly_option_series(
             entry["members"], direction, require_strength=require_strength,
@@ -1904,29 +1886,12 @@ def resolved_option_series_matches(document, scan, active, direction, require_st
         return False
     candidates = active_manifest_scans(document, scan, active, directory=False)
     manifest = resolved_manifest(candidates, active)
-    if not series_leaf_scope_matches(scan, manifest):
-        return False
     manifest_at = manifest.get("observed_at")
     manifest_page = manifest.get("page_timestamp")
     observed_at = instant(manifest_at)
-    retained = manifest.get("retained_series_anchors", {})
-    if not isinstance(retained, dict):
-        return False
-    if name in retained:
-        history = [
-            entry for entry in document.get("member_observations", ())
-            if isinstance(entry, dict)
-        ]
-        binding = series_manifest_anchor(manifest, history, name, direction)
-        if binding is None:
-            return False
-        manifest_at, manifest_page = binding
     anchor_at = instant(manifest.get("manifest_observed_at"))
     anchor_page = manifest.get("manifest_page_timestamp")
-    if (
-        name not in retained and anchor_at is not None and observed_at is not None
-        and anchor_at < observed_at
-    ):
+    if anchor_at is not None and observed_at is not None and anchor_at < observed_at:
         anchor_scans = [
             entry for entry in candidates
             if instant(entry.get("observed_at")) == anchor_at
@@ -1950,9 +1915,7 @@ def resolved_option_series_matches(document, scan, active, direction, require_st
         document, manifest, name, identities[name], direction,
     ):
         return False
-    return manifest_matches_leaf(
-        scan, manifest_at, manifest_page, require_fields=name in retained,
-    )
+    return manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=False)
 
 
 def resolved_series_matches(
@@ -2149,18 +2112,11 @@ def verify_hourly_member_scope(
     market = BRIDGE_MARKETS.get(row["market"], row["market"])
     product = observation_product(row["instrument_type"], market)
     owner = identity(row["identity"])
-    ordinary = bucket == "member_observations"
     for index, later in enumerate(document[bucket]):
         if any(later.get(key) != scan.get(key) for key in scope):
             continue
         later_time = instant(later.get("observed_at"))
-        same_time = (
-            ordinary and index != scan_index
-            and source_time is not None and later_time == source_time
-        )
-        if not same_time and not hourly_scan_is_later(
-            later_time, index, source_time, scan_index,
-        ):
+        if not hourly_scan_is_later(later_time, index, source_time, scan_index):
             continue
         members = later.get("members", ())
         stale_members = later.get("stale_members", ())
@@ -2175,8 +2131,6 @@ def verify_hourly_member_scope(
                 continue
             if (
                 observation_removed(member)
-                or (ordinary and member.get("withdrawn") is True)
-                or (same_time and member_supersedes_candidate(member, record))
                 or member.get("status") == "conflicting_identity"
                 or member.get("signals") != record.get("signals")
                 or member.get("data_date") != record.get("data_date")
