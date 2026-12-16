@@ -1900,9 +1900,26 @@ def resolved_option_series_matches(document, scan, active, direction, require_st
     manifest_at = manifest.get("observed_at")
     manifest_page = manifest.get("page_timestamp")
     observed_at = instant(manifest_at)
+    retained = manifest.get("retained_series_anchors", {})
+    if not isinstance(retained, dict):
+        return False
+    if name in retained:
+        from .paper_visual_revision import series_manifest_anchor
+
+        history = [
+            entry for entry in document.get("member_observations", ())
+            if isinstance(entry, dict)
+        ]
+        binding = series_manifest_anchor(manifest, history, name, direction)
+        if binding is None:
+            return False
+        manifest_at, manifest_page = binding
     anchor_at = instant(manifest.get("manifest_observed_at"))
     anchor_page = manifest.get("manifest_page_timestamp")
-    if anchor_at is not None and observed_at is not None and anchor_at < observed_at:
+    if (
+        name not in retained and anchor_at is not None and observed_at is not None
+        and anchor_at < observed_at
+    ):
         anchor_scans = [
             entry for entry in candidates
             if instant(entry.get("observed_at")) == anchor_at
@@ -1926,7 +1943,9 @@ def resolved_option_series_matches(document, scan, active, direction, require_st
         document, manifest, name, identities[name], direction,
     ):
         return False
-    return manifest_matches_leaf(scan, manifest_at, manifest_page, require_fields=False)
+    return manifest_matches_leaf(
+        scan, manifest_at, manifest_page, require_fields=name in retained,
+    )
 
 
 def resolved_series_matches(

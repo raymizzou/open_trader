@@ -39,15 +39,18 @@ from trend_v3.collection_recovery import (  # noqa: E402
     build_same_edition_reuse_plan,
     capture_original_refs,
     checkpoint_metrics,
+    class_page_requires_member_detail,
+    composite_scan_target_matches,
     daily_pool_dir,
     direct_subpool_binding,
+    is_option_series_wrapper,
     latest_pool_board,
     leaf_matches_retained_anchor,
     load_daily_pool,
     market_calendar_target,
     normalized_directory_scope,
     pool_board_blocks,
-    preserve_unverified_market_targets,
+    recomputed_member_capture,
     retained_subpool_anchor,
     verified_original_records,
     verify_original_files,
@@ -1693,19 +1696,6 @@ def valid_subpool_directory_fields(proof):
     )
 
 
-def direct_class_needs_direction(proof):
-    members = proof.get("members")
-    return (
-        (proof.get("subpool_directory") is False and "section_groups" in proof)
-        or any(key in proof for key in DIRECTORY_SCOPE_FIELDS)
-        or any(
-            isinstance(row, dict) and row.get("removed") is False
-            and row.get("data_date") is None
-            for row in (members if isinstance(members, list) else ())
-        )
-    )
-
-
 def same_subpool_directory(record, directory_scope):
     return (
         record.get("subpool_directory") is True
@@ -2034,7 +2024,7 @@ def verified_members(
     if page == CLASS_COMPONENTS:
         if not valid_subpool_directory_fields(proof):
             return dict.fromkeys(MEMBER_BUCKETS, {}), False
-        require_hit_detail = direct_class_needs_direction(proof)
+        require_hit_detail = class_page_requires_member_detail(proof)
         if require_hit_detail and class_direction not in TARGET_SIGNAL:
             return dict.fromkeys(MEMBER_BUCKETS, {}), False
         if "section_groups" in proof:
@@ -2058,10 +2048,7 @@ def verified_members(
         raw_date = row.get("data_date")
         data_date = valid_date(raw_date)
         withdrawn = row.get("withdrawn") is True
-        series_manifest = (
-            row["instrument_type"] == "option_series"
-            or row.get("requires_series_drilldown") is True
-        )
+        series_manifest = is_option_series_wrapper(row)
         if (
             not board_text(row.get("source")) or type(row.get("removed")) is not bool
             or (
@@ -2910,7 +2897,7 @@ def members_observation(state, args, payload, observed, *, require_originals=Fal
     member_targets = candidate.get("member_targets")
     class_direction = None
     if (
-        page == CLASS_COMPONENTS and direct_class_needs_direction(payload)
+        page == CLASS_COMPONENTS and class_page_requires_member_detail(payload)
         and candidate.get("parent_temperature_verified") is True
         and candidate.get("epoch_scope") == [
             candidate.get("direction"), candidate["version"], candidate["row_date"],
@@ -3651,7 +3638,7 @@ def eligible_observations(
                 raise ValueError("invalid visual subpool directory metadata")
             class_direction = None
             if member_page == CLASS_COMPONENTS and not directory and (
-                direct_class_needs_direction(record)
+                class_page_requires_member_detail(record)
             ):
                 if at not in parents_at:
                     board, _ = project_visual_board([
@@ -4109,7 +4096,7 @@ def scan_meets_close_floor(scan, market, report_day, proofs, proof_times, *,
     if scan.get("calendar_pending") or cash_calendar_market(market) in invalidated:
         return False
     if scan.get("subpool_directory") or scan["page"] == SUBPOOL_COMPONENTS or (
-        scan["page"] == CLASS_COMPONENTS and direct_class_needs_direction(scan)
+        scan["page"] == CLASS_COMPONENTS and class_page_requires_member_detail(scan)
     ):
         pairs = subpool_close_pairs(scan | {"market": market}, {
             tuple(row[field] for field in IDENTITY): row for row in scan["members"]
@@ -4493,26 +4480,24 @@ def project_visual_classes(
             if parent and scan["version"] == parent["version_key"]
             and scan["row_date"] == parent.get("row_date")
         ]
+        gap_scope = (
+            missing_families if parent_direction is not None
+            and parent.get("market") is None else ()
+        )
         bound = [
             scan for scan in current_scans
             if "member_targets" not in parent
-            or scan.get("member_targets") == parent["member_targets"]
+            or composite_scan_target_matches(
+                scan.get("member_targets"), parent["member_targets"], gap_scope,
+            )
         ]
         if not bound and current_scans and parent.get("market") is None:
             recovered = board.get("recovered_calendar_targets")
-            remaining = without_calendar_families(
-                parent.get("member_targets") or {}, missing_families,
-            )
-            bound = [
-                scan for scan in current_scans
-                if (recovered and scan.get("member_targets") == recovered)
-                or (
-                    parent_direction is not None and missing_families and remaining
-                    and without_calendar_families(
-                        scan.get("member_targets") or {}, missing_families,
-                    ) == remaining
-                )
-            ]
+            if recovered:
+                bound = [
+                    scan for scan in current_scans
+                    if scan.get("member_targets") == recovered
+                ]
         latest = readings[-1]
         scope_readings = bound or [
             scan for scan in readings if scan["version"] == latest["version"]
@@ -4521,13 +4506,13 @@ def project_visual_classes(
         latest_targets = scope_readings[-1].get("member_targets")
         active_readings, ambiguous_completion = active_class_page_readings([
             entry for entry in scope_readings
-            if entry.get("member_targets") == latest_targets
+            if (bound and gap_scope) or entry.get("member_targets") == latest_targets
         ])
         matching = [
             scan for scan in active_readings
             if (
                 not scan.get("subpool_directory")
-                and not direct_class_needs_direction(scan)
+                and not class_page_requires_member_detail(scan)
                 or (
                     parent_direction is not None
                     and direction_since is not None
@@ -5507,32 +5492,16 @@ def prepare_local_recomputation(path, result, manifest, leaves, current, at, cal
         leaf = leaves.get(name) if name is not None else manifest
         if leaf is None:
             continue
-        rows = [
-            changes.get(tuple(row[field] for field in IDENTITY), row)
-            for bucket in MEMBER_BUCKETS for row in leaf.get(bucket, ())
-        ]
-        record = {
-            key: value for key, value in leaf.items() if key not in MEMBER_BUCKETS
-        }
-        record.update(
-            members=rows, observed_at=at.isoformat(), originals_on_disk=True,
-            reuse_recomputed=True,
-            reuse_member_targets=preserve_unverified_market_targets(
-                leaf, calendar.get("targets", {}),
-                calendar.get("withdrawn_markets", set())
-                | calendar.get("conflicting_calendar_families", set()),
-            ),
-        )
+        record = result.get("recomputed_member_capture") if name is None else None
+        if record is None:
+            record = recomputed_member_capture(leaf, changes, at.isoformat(), calendar)
         if name is None and "series_identities" in result:
             for key in ("manifest_observed_at", "manifest_page_timestamp",
                         "retained_series_anchors"):
                 record.pop(key, None)
             anchors = result["series_anchors"]
-            unique = {tuple(anchor) for anchor in anchors.values()}
-            if result["series_roster_unchanged"] and len(unique) == 1 and (
-                anchors.keys() == result["series_identities"].keys()
-            ):
-                [(anchor_at, anchor_page)] = unique
+            if directory_anchor := result.get("series_directory_anchor"):
+                anchor_at, anchor_page = directory_anchor
                 record.update(manifest_observed_at=anchor_at,
                               manifest_page_timestamp=anchor_page)
             elif anchors:
@@ -5887,8 +5856,10 @@ def reuse_command(args, slot):
         result.pop("verified_subpools", None)
     result.pop("subpool_specs", None)
     result.pop("directory_changed", None)
-    for field in ("series_identities", "series_anchors", "verified_series",
-                  "series_roster_unchanged", "series_anchor_invalid"):
+    for field in (
+        "series_identities", "series_anchors", "series_directory_anchor",
+        "verified_series", "series_anchor_invalid", "recomputed_member_capture",
+    ):
         result.pop(field, None)
     return result
 
@@ -5949,6 +5920,9 @@ def plan_reuse(args, path, payload, row, at):
     }
     calendar = {key: value for key, value in calendar.items() if value}
     calendar["recompute"] = bool(requested_proofs or revoked)
+    calendar["missing_calendar_families"] = (
+        set(effective.get("missing_calendar_families", ())) - advanced - revoked
+    )
     if calendar["recompute"]:
         calendar["observation"] = {
             "observed_at": at.isoformat(),
@@ -5974,8 +5948,17 @@ def plan_reuse(args, path, payload, row, at):
         "recovered_calendar_targets",
     ):
         parent["recovered_member_targets"] = effective["recovered_calendar_targets"]
+    def project_correction(manifest, changes):
+        capture = recomputed_member_capture(manifest, changes, at.isoformat(), calendar)
+        [classified] = eligible_observations(
+            [capture], start, end, at, member_page=CLASS_COMPONENTS,
+            stale_watermarks=stale, board_markets=markets, board_records=boards,
+        )
+        return capture, classified
+
     result = build_same_edition_reuse_plan(
         path.parent, parent, payload.get("manifest"), pool, calendar_context=calendar,
+        project_correction=project_correction,
     )
     no_capture = result["action"] in ("reuse_complete", "recompute_only")
     result["collection_metrics"] = {

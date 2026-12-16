@@ -1419,6 +1419,22 @@ def preserve_unverified_market_targets(record, verified_targets, invalidated=())
     return verified | dict.fromkeys(unknown | set(invalidated))
 
 
+def composite_scan_target_matches(scan_targets, declared_targets, missing_families):
+    if scan_targets == declared_targets:
+        return True
+    if not missing_families:
+        return False
+
+    def unaffected(targets):
+        return {
+            market: target for market, target in (targets or {}).items()
+            if cash_calendar_market(market) not in missing_families
+        }
+
+    remaining = unaffected(declared_targets)
+    return bool(remaining) and unaffected(scan_targets) == remaining
+
+
 def market_calendar_target(targets, market, default=None):
     family = cash_calendar_market(market)
     dates = {
@@ -1469,8 +1485,44 @@ def _matching_corrections(rows, changes):
     return corrections
 
 
+def class_page_requires_member_detail(record):
+    rows = record.get("members")
+    return (
+        (record.get("subpool_directory") is False and "section_groups" in record)
+        or any(key in record for key in DIRECTORY_SCOPE_FIELDS)
+        or any(
+            isinstance(row, dict) and row.get("removed") is False
+            and row.get("data_date") is None
+            for row in (rows if isinstance(rows, list) else ())
+        )
+    )
+
+
+def is_option_series_wrapper(row):
+    return (
+        row.get("instrument_type") == "option_series"
+        or row.get("requires_series_drilldown") is True
+    )
+
+
+def recomputed_member_capture(scan, changes, observed_at, calendar):
+    capture = {key: value for key, value in scan.items() if key not in MEMBER_BUCKETS}
+    rows = [
+        changes.get(tuple(row[field] for field in MEMBER_SCOPE[:3]), row)
+        for bucket in MEMBER_BUCKETS for row in scan.get(bucket, ())
+    ]
+    return capture | {
+        "members": rows, "observed_at": observed_at, "originals_on_disk": True,
+        "reuse_recomputed": True,
+        "reuse_member_targets": preserve_unverified_market_targets(
+            scan, calendar.get("targets", {}), _calendar_families(calendar),
+        ),
+    }
+
+
 def recompute_local_member_changes(evidence_day_dir, rows, changes, *,
-                                   direction, row_date, calendar_context=None):
+                                   direction, row_date, calendar_context=None,
+                                   wrapper_details_required=True):
     """Reconcile exact member identities inside retained subpools."""
     calendar = calendar_context or {}
     corrections = _matching_corrections(rows, changes)
@@ -1512,6 +1564,8 @@ def recompute_local_member_changes(evidence_day_dir, rows, changes, *,
             or not parse_row_signals(row)[0]
             or not opening_signal_with_strength(row, effective)
         ):
+            continue
+        if is_option_series_wrapper(row) and not wrapper_details_required:
             continue
         detail = row.get("detail_source")
         checked = _original_status(evidence_day_dir, detail)
@@ -1560,7 +1614,6 @@ def _reuse_series_leaves(
     previous = required_children(manifest, direction, "series")
     if not required and not previous:
         return {}
-    result["series_roster_unchanged"] = previous == required
     scope = ("group", "version", "row_date", "member_targets", *DIRECTORY_SCOPE_FIELDS)
     candidates = pool.get("member_observations", ())
     selected = {}
@@ -1612,12 +1665,27 @@ def _reuse_series_leaves(
         else:
             selected[name] = leaf
     result["reused_series"] = list(selected)
+    unique = {tuple(anchor) for anchor in anchors.values()}
+    if required and anchors.keys() == required.keys() and len(unique) == 1:
+        [(observed_at, page_timestamp)] = unique
+        originals = [
+            reading for reading in candidates
+            if reading.get("observed_at") == observed_at
+            and reading.get("complete") is True
+            and all(reading.get(key) == manifest.get(key) for key in scope)
+        ]
+        if originals and all(
+            reading.get("page_timestamp") == page_timestamp
+            and required_children(reading, direction, "series") == required
+            for reading in originals
+        ):
+            result["series_directory_anchor"] = [observed_at, page_timestamp]
     return selected
 
 
 def build_same_edition_reuse_plan(
     evidence_day_dir: Path, current_board_row: dict, current_manifest: dict | None,
-    pool: dict, *, calendar_context: dict | None = None,
+    pool: dict, *, calendar_context: dict | None = None, project_correction=None,
 ) -> dict:
     result = {
         "action": "full_scan", "reused_subpools": [], "pending_subpools": [],
@@ -1651,7 +1719,10 @@ def build_same_edition_reuse_plan(
         ]
         observations = [
             scan for scan in current
-            if scan.get("member_targets") == current_board_row["member_targets"]
+            if composite_scan_target_matches(
+                scan.get("member_targets"), current_board_row["member_targets"],
+                calendar.get("missing_calendar_families", ()),
+            )
         ]
         recovered = current_board_row.get("recovered_member_targets")
         if not observations and recovered:
@@ -1727,6 +1798,7 @@ def build_same_edition_reuse_plan(
     recomputed = recompute_local_member_changes(
         evidence_day_dir, rows, corrections, direction=direction,
         row_date=row_date, calendar_context=calendar | {"targets": effective_targets},
+        wrapper_details_required=class_page_requires_member_detail(prior),
     )
     for row in missing_rows:
         identity = tuple(row.get(key) for key in MEMBER_SCOPE)
@@ -1734,22 +1806,29 @@ def build_same_edition_reuse_plan(
             recomputed["pending_detail_keys"].append(identity)
             recomputed["pending_detail_rows"].append(row)
             recomputed["pending_details"].append(row["instrument_id"])
+    pending_identities = set(recomputed["pending_detail_keys"])
     if not prior.get("subpool_directory"):
-        changes = {
-            tuple(row.get(key) for key in MEMBER_SCOPE): row
-            for row in recomputed["updated_rows"]
-        }
-        effective = prior | {"members": [
-            changes.get(tuple(row.get(key) for key in MEMBER_SCOPE), row)
-            for row in prior.get("members", ())
-        ]}
+        effective = prior
+        if any(map(is_option_series_wrapper, rows)):
+            changes = {
+                tuple(row.get(key) for key in MEMBER_SCOPE[:3]): row
+                for row in recomputed["updated_rows"]
+                if tuple(row.get(key) for key in MEMBER_SCOPE) not in pending_identities
+            }
+            if changes:
+                if project_correction is None:
+                    return result
+                capture, effective = project_correction(prior, changes)
+                result["recomputed_member_capture"] = capture
+                recomputed["missing_date_proof_members"] = effective.get(
+                    "missing_date_proof_members", [],
+                )
         series_leaves = _reuse_series_leaves(
             evidence_day_dir, prior, effective, pool, result,
             direction, calendar, since,
         )
         if result.get("series_identities"):
             result["verified_series"] = series_leaves
-    pending_identities = set(recomputed["pending_detail_keys"])
     recomputed["hits"] = [
         row for row in recomputed["hits"]
         if tuple(row.get(key) for key in MEMBER_SCOPE) not in pending_identities
