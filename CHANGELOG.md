@@ -9,6 +9,10 @@
 - Mini Neon Main (AGY) 无自动发现或斜杠命令时，按既有只读权限显式读取现有技能和依赖。技能安装、技能内容及写入权限保持原状。从下一张符合条件的新开发票开始执行，并记录提前发现的问题、实际返工与额外耗时和成本。真实试点与复用评审会话的例外各需按票明确批准。
 - 首次代码评审与每轮独立验收（含复验）继续使用全新会话。保留三角色路由、`trend_v3` / `CI / required` 以及发布、合并、部署、关单的现有授权边界。本次仅改流程文档。
 
+# 2026-12-16 — Trend V3 微信常规掉线自动切码恢复
+
+- `wechat-remote-recovery` 的 `capture_wechat_qr.py` 将 Qt 登录按钮与其同名内部文本视为同一控件，支持在 macOS 14+ 后台激活被忽略时通过官方客户端 `open -a` 回退拉起前台，并在已核实的「进入微信」「取消」「切换账号」控件缺少 `AXPress` 时执行有界前台点击；同次取码只尝试一次直登，重启回到常规快速重登页后直接切换到扫码并核验新二维码，保留全部安全验证硬停与窗口遮挡保护。
+
 # 2026-12-16 — 独立复核路由统一至 GPT-6.3 Astra `xhigh`
 
 - `AGENTS.md` 与 `docs/operations/agent-verification.md` 将 Gemini 4 Carbon (High) 与 Gemini 4 Neon (High) Main 的本地独立只读复核路由统一更新为 Codex `gpt-6.3-astra`、`model_reasoning_effort="xhigh"`、`service_tier="default"`、`--sandbox read-only --ask-for-approval never`；保留 GPT-6.3 Astra Main 对应 Gemini 4 Carbon (High) 与既有只读保护约束。
