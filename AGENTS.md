@@ -98,6 +98,33 @@ pulling this file alone does not synchronize global configuration or dependencie
 
 ## Plans and handoffs
 
+Follow [the requirements and independent acceptance procedure](docs/operations/agent-verification.md#requirements-and-independent-acceptance)
+and [requirements-acceptance.md](docs/operations/requirements-acceptance.md)
+starting with the next eligible new development ticket. Before planning a new
+feature, a change to user-visible behavior, interactions or business rules, or a
+defect with unclear expected behavior, use the existing `grill-with-docs`
+skill and record a short user expectations checklist. For a defect that
+clearly restores existing behavior or a refactor that preserves behavior, Main
+can skip clarification after recording the existing behavior or contract.
+Resume clarification if a tradeoff remains unresolved.
+
+When Mini Neon Main (AGY) has no automatic skill discovery or
+`/grill-with-docs` command, explicitly read the existing
+`/Users/ray/.codex/skills/grill-with-docs/SKILL.md`,
+`/Users/ray/.codex/skills/grilling/SKILL.md`, and
+`/Users/ray/.codex/skills/domain-modeling/SKILL.md` and its format files.
+Use existing read-only permissions. Keep skill installation, skill content,
+and document write permissions as they are.
+
+Before approval, an independent Review Agent checks the plan against the
+original requirements and confirmed scenarios. Main submits the expectations
+checklist and revised plan together for the decision-maker to approve. Record
+both approved versions, the source of approval, and its time. Worker starts
+after approval. Record issues found early, actual rework, and extra time and
+cost. A live pilot and any exception for review session continuity each need
+explicit approval for the specific ticket. The first code review uses a fresh
+independent session.
+
 The 2026-12-05 three-role workflow applies to `raymizzou/open_trader`. On Mini,
 launch Neon Main (AGY) with `agy --dangerously-skip-permissions` (without
 `--agent mini-main`, which drops shell/write tools in AGY CLI). At task start,
@@ -306,8 +333,14 @@ dots/Opus feedback, Main's disposition ledger, and exact-SHA CI separately.
 
 Both Main and the independent reviewer must apply
 [review-disposition.md](docs/operations/review-disposition.md). Before dispatch,
-Main verifies the pinned SHA256 digests from the candidate object or staged
-index and prepares the Section 1 fixed inputs and Section 4 reviewer brief.
+Main verifies the SHA256 digests of all four pinned documents from the
+candidate object or staged index and prepares the Section 1 fixed inputs and
+Section 4 reviewer brief. For an applicable change, include the approved user
+expectations checklist and plan so the reviewer can check the code against both.
+The first code review uses a fresh independent session. Keep the three-role
+routing in effect as of 2026-12-16, the standing PR publication authorization
+from 2026-10-09, the reply and thread resolution authority from 2026-10-23,
+`CI / required`, and separate merge and deployment approvals.
 Main records an evidence-based disposition for each finding in the Section 3
 ledger. The reviewer follows Section 2 to trace the approved flow and report
 once per round, grouped by root cause and affected consumers. Follow the
@@ -373,6 +406,16 @@ for that PR.
 Follow the [publication procedure](docs/operations/agent-verification.md#open-trader-pr-review-publication).
 
 ## Issue acceptance after delivery
+
+Run every round of independent acceptance, including retests after fixes, in
+a fresh session in a new visible pane in the owning development tab. Give the
+session only the fixed candidate, its permissions, original requirements,
+confirmed scenarios, and acceptance criteria. Exclude earlier conversations,
+findings, conclusions and workarounds. Follow
+[requirements-acceptance.md](docs/operations/requirements-acceptance.md) for
+target-environment evidence in critical scenarios and justified equivalent
+environments for ordinary scenarios. Use these results as evidence for
+criterion-by-criterion issue acceptance and apply the existing closure gates.
 
 After merge and any applicable authorized deployment, the existing task Main
 checks every criterion in the current associated issue and approved changes,
