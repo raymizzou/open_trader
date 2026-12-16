@@ -36,7 +36,8 @@ description: 用 Computer Use 在微信「趋势动物 Pro」中先读金融资�
 - 微信已登录或晚到扫码时先运行同版 `open_trend_pro.swift`，用只读
   `daily_wechat_probe.probe_wechat_window()` 核实 `window_visible`。
 - 常规登录提示使用 `capture_wechat_qr.py capture --max-restarts 2`，
-  尝试「进入微信」并在核实常规界面后最多切换一次账号。按日报刷新指令带
+  每次捕获最多尝试一次「进入微信」，每个已核实的常规登录轮次最多尝试一次
+  「切换账号」。受控重启后若回到该界面，核实后直接尝试「切换账号」。按日报刷新指令带
   `--refresh`。本轮取到 `qr_ready` 且 `qr_verified: true` 后，按同版日报
   技能登记 `qr_cleanup_pending: true` 并读回，再用 `deliver_qr.py feishu`
   私聊投递，确认送达后运行 `wait-login --timeout 120`。

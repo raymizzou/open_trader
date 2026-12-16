@@ -138,7 +138,8 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
    - 优先核实是否已登录，包括晚到扫码。已登录时用同版 `open_trend_pro.swift` 重开，并用
      `daily_wechat_probe.probe_wechat_window()` 确认 `window_visible`。
      遇常规登录提示时运行 `capture_wechat_qr.py capture --max-restarts 2`。
-     它先尝试「进入微信」，然后仅在确认常规界面时尝试一次「切换账号」。
+     每次调用最多尝试一次「进入微信」，每个已核实的常规登录轮次最多尝试一次
+     「切换账号」。受控重启后若回到该界面，核实后直接尝试「切换账号」。
      刷新指令先带 `--refresh`，仅在 `refresh_baseline_qr_not_found`
      时改用常规命令。
    - 返回 `already_logged_in` 后重开小程序。本轮返回 `qr_ready` 且
