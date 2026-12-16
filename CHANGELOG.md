@@ -1,3 +1,7 @@
+# 2026-12-16 — 独立复核路由统一至 GPT-6.3 Astra `xhigh`
+
+- `AGENTS.md` 与 `docs/operations/agent-verification.md` 将 Gemini 4 Carbon (High) 与 Gemini 4 Neon (High) Main 的本地独立只读复核路由统一更新为 Codex `gpt-6.3-astra`、`model_reasoning_effort="xhigh"`、`service_tier="default"`、`--sandbox read-only --ask-for-approval never`；保留 GPT-6.3 Astra Main 对应 Gemini 4 Carbon (High) 与既有只读保护约束。
+
 # 2026-12-15 — Trend V3 强制切换与日报交接
 
 - 强制切换的预览和执行均核对伴随进程锁及启动补同步进程。被这两项拦截的切换不会创建回滚备份。
