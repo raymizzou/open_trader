@@ -10,7 +10,7 @@ from datetime import datetime
 from threading import Barrier
 
 import pytest
-from test_daily_tab_schedule import SERVICE, group, member, subpool_row
+from test_daily_tab_schedule import SERVICE, board, group, member, subpool_row
 from test_t1_class_drilldown_gate import board_read, member_read, replay_args
 from test_t1_class_drilldown_gate import visual as visual
 
@@ -155,14 +155,16 @@ def test_bounded_retry_skips_only_affected_scope(tmp_path):
     store = PageCheckpointStore(tmp_path, DAY)
     assert not store.record_retry("A", "scroll", "timeout")["retry_cap_reached"]
     assert store.record_retry("A", "scroll", "timeout")["retry_cap_reached"]
-    store.skip_scope("A", "retry_cap")
+    restored = PageCheckpointStore(tmp_path, DAY).load("A")
+    assert restored["skipped"] and not restored["complete"]
+    assert restored["gaps"] == [{"reason": "retry_cap"}]
     assert not store.finalize("A")["complete"]
     store.record_page("B", 0, [item("B")])
     assert store.finalize("B")["complete"]
     assert store.load("A")["gaps"] == [{"reason": "retry_cap"}]
 
 
-def hk_pool(module, evidence):
+def hk_pool(module, evidence, *, completed=False):
     args = replay_args(evidence, "17")
     parent = group(NAME, market="HK", version="v2", strength=13, temperature="凉",
                    data_date=TRADE)
@@ -191,11 +193,13 @@ def hk_pool(module, evidence):
             subpool_identity=["HK", "etf_group", name],
         )
     assert result["complete"] is True
-    return daily_pool_dir(evidence, DAY), pending
+    return daily_pool_dir(evidence, DAY), state if completed else pending
 
 
 @pytest.mark.parametrize("defect", [None, "missing", "partial", "changed_edition"])
-def test_json_reuse_plans_only_affected_hk_subpool(visual, tmp_path, defect):  # noqa: F811
+def test_json_reuse_plans_only_affected_hk_subpool(
+    visual, tmp_path, defect,  # noqa: F811
+):
     path, _ = hk_pool(visual, tmp_path)
     pool = load_daily_pool(path, DAY)
     assert sum(len(scan["members"]) for scan in pool["subpool_observations"]) == 53
@@ -222,7 +226,7 @@ def test_json_reuse_plans_only_affected_hk_subpool(visual, tmp_path, defect):  #
                if action == "collect") == affected
 
 
-def hourly_cli(tmp_path):
+def hourly_cli(tmp_path, *, slot=SLOT):
     home = tmp_path.resolve()
     evidence = home / ".local/share/trend-animals/reports/_evidence"
     state = evidence / ".hourly-visual.json"
@@ -235,7 +239,7 @@ def hourly_cli(tmp_path):
     command = [
         sys.executable,
         str(SERVICE / ".agents/skills/trend-v3-daily-report/hourly_visual.py"),
-        "--state", str(state), "--slot", SLOT, "--day", DAY, "--launch", NEW,
+        "--state", str(state), "--slot", slot, "--day", DAY, "--launch", NEW,
     ]
 
     def run(action, payload=None, *, options=()):
@@ -248,6 +252,40 @@ def hourly_cli(tmp_path):
         return json.loads(result.stdout)
 
     return evidence, state, run
+
+
+@pytest.mark.parametrize("direction_changed", [False, True])
+def test_replacement_board_reuses_completed_hk_subpools(
+    visual, tmp_path, direction_changed,  # noqa: F811
+):
+    evidence, state_path, run = hourly_cli(tmp_path, slot=mark("18:00"))
+    path, completed = hk_pool(visual, evidence, completed=True)
+    assert completed["active"]["launch"] == OLD
+    assert completed["completed"][NAME] == ["class", "v2"]
+    private(state_path, completed | {"slot": SLOT})
+    strength, temperature = (85, "热") if direction_changed else (13, "凉")
+    parent = group(NAME, market="HK", version="v2", strength=strength,
+                   temperature=temperature, data_date=TRADE)
+    payload = board(f"{TRADE}T18:01", STAMP, [parent]) | {
+        "applicability": {"builtin": True},
+    }
+    run("board", payload)
+    before = read_fixture(path)
+    result = run("reuse", payload, options=("--op", "apply"))
+    current = json.loads(state_path.read_bytes())
+    assert result["duplicate_reads_count"] == 0 and read_fixture(path) == before
+    if direction_changed:
+        assert result["classes"][NAME]["action"] == "collect"
+        assert NAME not in current["completed"]
+        return
+    assert result["classes"][NAME] == {
+        "action": "reuse", "subpools": dict.fromkeys(COUNTS, "reuse"),
+    }
+    assert current["completed"][NAME] == ["class", "v2"]
+    completed_at = completed["completed_manifest_at"][NAME]
+    assert current["completed_manifest_at"][NAME] == completed_at
+    leaves = load_daily_pool(path, DAY)["subpool_observations"]
+    assert sum(len(leaf["members"]) for leaf in leaves) == 53
 
 
 @pytest.mark.parametrize("withdrawal", [False, True])
@@ -297,6 +335,9 @@ def test_login_security_precedes_checkpoint_and_reuse_checks(tmp_path):
         "page_index": 0, "rows": [item("B")], "observed_at": mark("17:41"),
     }, options=("--op", "record", "--scope-key", "B"))
     assert record_attempt["status"] == "login_security"
+    plan = run("reuse", {"page_timestamp": STAMP, "observed_at": mark("17:41")},
+               options=("--op", "plan"))
+    assert plan["status"] == "login_security" and plan["hard_stop"]
     assert not daily_pool_dir(evidence, DAY).exists()
     assert not (evidence / DAY / "checkpoints").exists()
 
@@ -317,7 +358,53 @@ def test_checkpoint_cli_retries_and_resumes_other_scopes(tmp_path):
     assert result["complete"] and result["rows"] == [item("B")]
 
 
-def test_wave_selects_daily_pool_and_fails_closed_on_corruption(tmp_path):
+def test_undercounted_final_page_can_be_replaced(tmp_path):
+    _, _, run = hourly_cli(tmp_path)
+    opts = ("--op", "record", "--scope-key", "A")
+    a, b, c, d = map(item, "ABCD")
+    first = dict(page_index=0, rows=[a, b], expected_total=4, observed_at=mark("17:40"))
+    run("checkpoint", first, options=opts)
+    final = dict(page_index=1, rows=[b, d], overlap_rows=[b], finalize=True,
+                 observed_at=mark("17:41"))
+    failed = run("checkpoint", final, options=opts)
+    assert not failed["complete"] and len(failed["pages"]) == 1
+    assert {"page_index": 1, "reason": "incomplete_count"} in failed["gaps"]
+    corrected = run("checkpoint", final | {"rows": [b, c, d]}, options=opts)
+    assert corrected["complete"] and corrected["rows"] == [a, b, c, d]
+    assert not corrected["gaps"]
+
+
+@pytest.mark.parametrize("damage", [
+    {"pages": None}, {"pages": [{"page_index": 2}]}, {"rows": [{}]},
+    {"gaps": "bad"}, {"retries": [{}]}, {"expected_total": True},
+    {"expected_total": 2}, {"hard_stop": True}, {"skipped": True},
+    {"pages": [], "rows": []}, {"gaps": [{"reason": "unverified_overlap"}]},
+    {"complete": 1},
+])
+def test_structural_checkpoint_corruption_fails_closed(tmp_path, damage):
+    store = PageCheckpointStore(tmp_path, DAY)
+    store.record_page("A", 0, [item("A")], expected_total=1)
+    valid = store.finalize("A")
+    private(tmp_path / DAY / "checkpoints/A.json", valid | damage)
+    with pytest.raises(ValueError, match="checkpoint"):
+        PageCheckpointStore(tmp_path, DAY).load("A")
+
+
+def test_checkpoint_symlink_fails_closed(tmp_path):
+    store = PageCheckpointStore(tmp_path, DAY)
+    store.record_page("A", 0, [item("A")])
+    path = tmp_path / DAY / "checkpoints"
+    (path / "B.json").symlink_to(path / "A.json")
+    with pytest.raises(ValueError, match="symlink"):
+        store.load("B")
+
+
+@pytest.mark.parametrize("fields", [
+    dict(member_count=2, rows=[item("A")]),
+    dict(member_count=None, rows=[item("A")]),
+    dict(member_count=1, rows=[], members=[item("A")]),
+])
+def test_wave_selects_daily_pool_and_fails_closed_on_corruption(tmp_path, fields):
     from trend_v3.paper_approval import wave_pool_paths, wave_readiness
 
     path = daily_pool_dir(tmp_path, DAY)
@@ -333,6 +420,37 @@ def test_wave_selects_daily_pool_and_fails_closed_on_corruption(tmp_path):
     with pytest.raises(ValueError):
         wave_readiness(DAY, ({}, {}, {"cutoff": mark("17:45")}),
                        datetime.fromisoformat(mark("17:45")), paths)
+    malformed.unlink()
+    private(malformed, dict(
+        schema_version=1, report_date=DAY, kind="member_observations",
+        record=record("17:32", **fields),
+    ))
+    with pytest.raises(ValueError, match="visual"):
+        wave_readiness(DAY, ({}, {}, {"cutoff": mark("17:45")}),
+                       datetime.fromisoformat(mark("17:45")), paths)
+
+
+@pytest.mark.parametrize("defect", ["missing", "incomplete", "withdrawn"])
+def test_reuse_requires_latest_qualified_option_series(defect):
+    key = ["class", "v2"]
+    wrapper = member("A", market="CN", instrument_type="option_series", data_date=TRADE,
+                     signals=["温转热"], temperature="热")
+    current = record("17:40", rows=[dict(name="指数", version="v2", row_date=TRADE)])
+    manifest = record("17:32", group="指数", version=key, row_date=TRADE,
+                      members=[wrapper], breadcrumb="指数 / 成分")
+    leaf = record("17:33", group="指数", version=key, row_date=TRADE, series="A",
+                  series_identity=["CN", "option_series", "A"],
+                  manifest_observed_at=manifest["observed_at"],
+                  manifest_page_timestamp=STAMP)
+    pool = dict(board_observations=[record("17:31")], member_observations=[manifest],
+                series_observations=[leaf])
+    plan = build_same_edition_reuse_plan(pool, current)
+    assert plan["classes"]["指数"]["action"] == "reuse"
+    pool["series_observations"] = [] if defect == "missing" else [leaf, leaf | record(
+        "17:34", complete=defect != "incomplete", withdrawn=defect == "withdrawn",
+    )]
+    plan = build_same_edition_reuse_plan(pool, current)
+    assert plan["classes"]["指数"]["action"] == "collect"
 
 
 def test_metrics_distinguish_scans_reuse_and_interrupted_resume(tmp_path):

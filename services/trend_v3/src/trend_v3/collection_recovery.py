@@ -6,14 +6,14 @@ import re
 import stat
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from math import isfinite
 from pathlib import Path
 from tempfile import mkstemp
 from time import time_ns
 from uuid import uuid4
 
+from . import paper_evidence
 from .paper_authority import private_bytes, require_private_dir, strict_json
-from .paper_evidence import TAIPEI, instant
+from .paper_evidence import TAIPEI, count_reconciled, instant, text
 
 POOL_KINDS = (
     "board_observations", "member_observations", "series_observations",
@@ -94,6 +94,29 @@ def _schema(value, day):
             and value["schema_version"] == 1 and value.get("report_date") == day)
 
 
+def _dict_rows(rows):
+    return isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+
+
+def _count(value):
+    return type(value) is int and value >= 0
+
+
+def _validate_pool_rows(record):
+    members = record.get("members", record.get("rows", []))
+    rows = record.get("rows", members)
+    if not _dict_rows(rows) or not _dict_rows(members) or len(rows) != len(members):
+        raise ValueError("invalid visual evidence rows")
+    visible = len(rows)
+    for field in ("member_count", "header_count", "row_count", "expected_count"):
+        count = record.get(field, visible)
+        if not (_count(count) or count is None and not record["complete"]) or (
+            record["complete"] and count != visible
+            and not count_reconciled(record, count, visible, allow_zero_visible=True)
+        ):
+            raise ValueError("invalid visual evidence row count")
+
+
 def load_daily_pool(path, day, *, legacy_launch=None):
     _safe_path(path)
     if path.name == "pool":
@@ -111,9 +134,9 @@ def load_daily_pool(path, day, *, legacy_launch=None):
                 if not _schema(value, day) or value.get("kind") not in POOL_KINDS:
                     raise ValueError("invalid visual evidence pool identity or schema")
                 record = value.get("record")
-                records.append(
-                    (_record_time(record, day), entry.name, value["kind"], record),
-                )
+                observed = _record_time(record, day)
+                _validate_pool_rows(record)
+                records.append((observed, entry.name, value["kind"], record))
             for _, _, kind, record in sorted(records):
                 pool[kind].append(record)
             return pool
@@ -159,8 +182,41 @@ def _business_rows(rows):
 
 
 def _duration(value):
-    if type(value) not in (int, float) or not isfinite(value) or value < 0:
+    if type(value) not in (int, float) or not 0 <= value < float("inf"):
         raise ValueError("invalid checkpoint duration")
+    return value
+
+
+def _validate_checkpoint(value, scope):
+    if (not isinstance(value, dict) or value.get("scope") != scope
+            or not all(_dict_rows(value.get(key))
+                       for key in ("pages", "rows", "retries", "gaps"))
+            or not all(type(value.get(key)) is bool
+                       for key in ("complete", "skipped", "hard_stop"))):
+        raise ValueError("invalid checkpoint schema")
+    pages, rows, total = value["pages"], value["rows"], value.get("expected_total", -1)
+    merged = {}
+    for index, page in enumerate(pages):
+        observed = page.get("observed_at")
+        if (not _count(page.get("page_index")) or page["page_index"] != index
+                or not _dict_rows(page.get("rows")) or not page["rows"]
+                or "observed_at" not in page
+                or (observed is not None and not instant(observed))):
+            raise ValueError("invalid checkpoint page")
+        _duration(page.get("duration_seconds"))
+        for row in page["rows"]:
+            merged.setdefault(_member_key(row), row)
+    blocked = not pages or value["gaps"] or value["skipped"] or value["hard_stop"]
+    if (not all(merged) or rows != list(merged.values())
+            or (total is not None and (not _count(total) or total < len(rows)))
+            or value["complete"] and (blocked or total not in (None, len(rows)))):
+        raise ValueError("invalid checkpoint rows or completion")
+    for retry in value["retries"]:
+        index = retry.get("page_index")
+        if (not text(retry.get("step_key")) or not text(retry.get("reason"))
+                or not _count(index) or index > len(pages)):
+            raise ValueError("invalid checkpoint retry")
+        _duration(retry.get("duration_seconds"))
     return value
 
 
@@ -170,9 +226,8 @@ class PageCheckpointStore:
         self.policy = policy
 
     def _path(self, scope):
-        if not isinstance(scope, str) or not re.fullmatch(
-            r"[\w-]+(?:\.[\w-]+)*", scope,
-        ):
+        if (not isinstance(scope, str)
+                or not re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", scope)):
             raise ValueError("invalid checkpoint scope")
         path = self.directory / f"{scope}.json"
         _safe_path(path)
@@ -185,10 +240,7 @@ class PageCheckpointStore:
                         complete=False, skipped=False, hard_stop=False,
                         expected_total=None)
         require_private_dir(self.directory)
-        value = strict_json(private_bytes(path.absolute()))
-        if not isinstance(value, dict) or value.get("scope") != scope:
-            raise ValueError("invalid checkpoint scope")
-        return value
+        return _validate_checkpoint(strict_json(private_bytes(path.absolute())), scope)
 
     def list_scopes(self):
         _safe_path(self.directory)
@@ -204,7 +256,8 @@ class PageCheckpointStore:
         return state
 
     def record_page(self, scope, page_index, rows, *, overlap_rows=None,
-                    expected_total=None, observed_at=None, duration_seconds=0.0):
+                    expected_total=None, observed_at=None, duration_seconds=0.0,
+                    finalize=False):
         state = self.load(scope)
         if state["skipped"] or state["hard_stop"]:
             return state
@@ -215,9 +268,7 @@ class PageCheckpointStore:
         previous = state["pages"][-1]["rows"] if index else []
         seen = {_member_key(row) for row in state["rows"]}
         total = state["expected_total"] if expected_total is None else expected_total
-        keys = [_member_key(row) for row in rows] if isinstance(rows, list) and all(
-            isinstance(row, dict) for row in rows
-        ) else []
+        keys = [_member_key(row) for row in rows] if _dict_rows(rows) else []
         overlap = len(overlap_rows) if isinstance(overlap_rows, list) else 0
         reason = None
         if page_index < index and rows == state["pages"][page_index]["rows"]:
@@ -233,11 +284,13 @@ class PageCheckpointStore:
         elif ((not index and overlap) or seen.intersection(keys[overlap:])
               or overlap >= len(keys)):
             reason = "duplicate_rows"
-        elif total is not None and (
-            type(total) is not int or total < len(seen) + len(keys) - overlap
-            or state["expected_total"] not in (None, total)
-        ):
-            reason = "unreconciled_count"
+        elif total is not None:
+            projected = len(seen) + len(keys) - overlap
+            if (not _count(total) or total < projected
+                    or state["expected_total"] not in (None, total)):
+                reason = "unreconciled_count"
+            elif finalize and projected != total:
+                reason = "incomplete_count"
         at = instant(observed_at)
         prior = instant(state["pages"][-1]["observed_at"]) if index else None
         if (observed_at is not None and at is None) or (prior and at and at < prior):
@@ -256,7 +309,10 @@ class PageCheckpointStore:
         state["complete"] = False
         return self._save(state)
 
-    def record_retry(self, scope, step_key, reason, *, duration_seconds=0.0):
+    def record_retry(self, scope, step_key, reason, *, duration_seconds=0.0,
+                     observed_at=None):
+        if not text(step_key) or not text(reason):
+            raise ValueError("invalid checkpoint retry")
         state = self.load(scope)
         if state["skipped"] or state["hard_stop"]:
             return state | {"retry_cap_reached": True}
@@ -272,6 +328,9 @@ class PageCheckpointStore:
                or duration >= self.policy.step_timeout_seconds
                or sum(retry["duration_seconds"] for retry in retries)
                >= self.policy.max_no_progress_seconds)
+        if cap:
+            state.update(skipped=True, complete=False, observed_at=observed_at)
+            state["gaps"].append({"reason": "retry_cap"})
         self._save(state)
         return state | {"retry_cap_reached": cap}
 
@@ -287,7 +346,7 @@ class PageCheckpointStore:
     def finalize(self, scope, *, observed_at=None):
         state = self.load(scope)
         state["gaps"] = [gap for gap in state["gaps"]
-                         if gap["reason"] != "incomplete_count"]
+                         if gap != {"reason": "incomplete_count"}]
         if state["expected_total"] not in (None, len(state["rows"])):
             state["gaps"].append({"reason": "incomplete_count"})
         state.update(complete=bool(state["pages"] and not state["gaps"]
@@ -306,6 +365,35 @@ def _latest(records):
 def _version(record):
     version = record.get("version_key", record.get("version"))
     return ["class", version] if isinstance(version, str) else version
+
+
+def _bound_leaf(leaf, prior, anchor, page, *, directory=False):
+    fields = ("group", "version", "row_date", "member_targets")
+    if directory:
+        fields += ("directory_group", "breadcrumb")
+    return (anchor and page and all(leaf.get(key) == prior.get(key) for key in fields)
+        and instant(leaf.get("manifest_observed_at")) == anchor
+        and instant(leaf.get("manifest_page_timestamp")) == page
+        and (seen := instant(leaf.get("observed_at"))) and seen >= anchor)
+
+
+def _series_complete(readings, prior, anchor, page, strength):
+    direction = next((d for d in ("long", "short")
+                      if paper_evidence.strength_meets_direction(strength, d)), None)
+    for row in prior.get("members", ()):
+        if (row.get("removed")
+                or not paper_evidence.option_series_opening_eligible(row, direction)
+                or (row.get("instrument_type") != "option_series"
+                    and row.get("requires_series_drilldown") is not True)):
+            continue
+        name = row.get("name") or row.get("instrument_id")
+        leaf = _latest(scan for scan in readings if scan.get("series") == name
+                       and _bound_leaf(scan, prior, anchor, page))
+        if not (leaf.get("complete") is True and not leaf.get("withdrawn")
+                and not leaf.get("removed")
+                and leaf.get("series_identity") == list(_member_key(row))):
+            return False
+    return True
 
 
 def build_same_edition_reuse_plan(pool, current_board, *, report_date=None):
@@ -350,18 +438,14 @@ def build_same_edition_reuse_plan(pool, current_board, *, report_date=None):
                 scan for scan in pool.get("subpool_observations", ())
                 if scan.get("group") == name and scan.get("subpool") == child
             )
-            bound = (
-                matched and leaf.get("complete") is True and anchor and page
-                and all(leaf.get(field) == prior.get(field) for field in (
-                    "version", "row_date", "directory_group", "breadcrumb",
-                    "member_targets",
-                ))
-                and instant(leaf.get("manifest_observed_at")) == anchor
-                and instant(leaf.get("manifest_page_timestamp")) == page
-                and (seen := instant(leaf.get("observed_at"))) and seen >= anchor
-            )
+            bound = (matched and leaf.get("complete") is True
+                     and _bound_leaf(leaf, prior, anchor, page, directory=True))
             children[child] = "reuse" if bound else "collect"
         reuse = matched and all(action == "reuse" for action in children.values())
+        if reuse and not prior.get("subpool_directory"):
+            strength = row.get("strength", archived.get(name, {}).get("strength"))
+            reuse = _series_complete(pool.get("series_observations", ()),
+                                     prior, anchor, page, strength)
         action = "reuse" if reuse else "collect"
         decisions[name] = dict(action=action, subpools=children)
     return {"classes": decisions, "duplicate_reads_count": 0}

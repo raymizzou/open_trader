@@ -1101,6 +1101,18 @@ def board_observation(state, args, board, observed):
     pending_series = scope.setdefault("pending_series", {})
     pending_subpools = scope.setdefault("pending_subpools", {})
     histories = scope.setdefault("class_observation_history", {})
+    if not histories:
+        path = daily_pool_dir(args.state.parent, args.day)
+        end = report_window_end(args.day)
+        boards = read_visual_pool(path, args.day)["board_observations"]
+        boards = eligible_observations(boards, end - timedelta(days=1), end, observed)
+        retained, _ = project_visual_board(boards, args.day)
+        for row in (retained or {}).get("rows", ()):
+            if since := row.get("direction_since"):
+                histories[row["name"]] = [[
+                    since, since, True, verified_parent_direction(row),
+                    row["version_key"], row["row_date"],
+                ]]
     epochs = {}
     stale_observed_classes = set()
     changed = set()
@@ -4876,17 +4888,15 @@ def checkpoint_command(args, payload):
     if args.op != "record":
         raise ValueError("checkpoint requires record, skip or status")
     if "step_key" in payload:
-        attempt = store.record_retry(
+        return store.record_retry(
             scope, payload["step_key"], payload["reason"],
-            duration_seconds=payload.get("duration_seconds", 0),
+            duration_seconds=payload.get("duration_seconds", 0), observed_at=observed,
         )
-        return (attempt | store.skip_scope(scope, "retry_cap", observed_at=observed)
-                if attempt["retry_cap_reached"] else attempt)
     if "page_index" in payload:
         state = store.record_page(scope, payload["page_index"], payload["rows"],
                                   **select_fields(payload, (
                                       "overlap_rows", "expected_total", "observed_at",
-                                      "duration_seconds",
+                                      "duration_seconds", "finalize",
                                   )))
         if not payload.get("finalize") or state["gaps"]:
             return state
@@ -4953,6 +4963,9 @@ def apply_retained_class(state, scope, name, candidate, manifest, evidence, deci
 
 
 def reuse_command(state, args, payload, observed, launched_at):
+    if state.get("login_blocked"):
+        return dict(status="login_security",
+                    hard_stop=state.get("login_hard_stop", False))
     if args.op not in ("plan", "apply") or page_time(payload) is None:
         raise ValueError("reuse requires plan or apply and a current board timestamp")
     path = collection_pool(args)
@@ -5078,7 +5091,8 @@ def main():
         if args.state.resolve() == args.input.resolve():
             raise ValueError("visual input and state paths must differ")
         if args.action == "reuse" and args.op == "plan" and not login_blocker(payload):
-            print(json.dumps(reuse_command({}, args, payload, observed, launched_at),
+            state = read_json(args.state) if args.state.exists() else {}
+            print(json.dumps(reuse_command(state, args, payload, observed, launched_at),
                              ensure_ascii=False))
             return 0
         args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -5116,6 +5130,8 @@ def main():
                 )
             save(args.state, state)
             status = result.get("status")
+            if args.action == "reuse" and status == "login_security":
+                result["hard_stop"] = state.get("login_hard_stop", False)
             if probe_state is not None and (
                 status == "recovered" or (verified and status == "login_security")
             ):
