@@ -243,6 +243,9 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 同版目录或已核实成员日期有实质变化时，`reuse --op plan "$request_json"` 输出
 `reused_subpools`、`pending_subpools`、`pending_details` 和 `missing_originals`。
+期权系列目录可复用时，`partial_series` 会列出 `pending_series` 和
+`reused_series`。应用后只提交待补系列的 `series_components` 成员页，
+沿用当前绑定的目录和身份。目录原件缺失或目录失效时按 `full_scan` 重新采集。
 请求包含真实观察与页面时刻、当期 `board_row`、独立 `applicability`，以及可选的
 `manifest.members`、`manifest.member_changes`。按清单只补缺失项。确认后运行
 `reuse --op apply "$request_json"`，将本轮复用统计写入私有证据池。原件须为报告日目录内

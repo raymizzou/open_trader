@@ -79,6 +79,7 @@ from trend_v3.paper_facts import hourly_scan_is_later, observation_product  # no
 from trend_v3.paper_visual_revision import (  # noqa: E402
     directory_ambiguous_names,
     directory_has_ambiguous_names,
+    series_manifest_anchor,
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -2230,6 +2231,12 @@ def required_option_series_identities(facts, direction=None):
     return identities
 
 
+def series_progress_anchor(progress, series):
+    return progress.get("retained_series_anchors", {}).get(
+        series, [progress.get("observed_at"), progress.get("page_timestamp")],
+    )
+
+
 def unfinished_drilldowns(progress):
     completed = set(progress.get("completed", []))
     required = progress.get("required", [])
@@ -3375,8 +3382,9 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         if is_series:
             record.update(select_fields(payload, ("series", "expiry_groups")))
             record.update(progress.get("directory_scope", {}))
-            record["manifest_page_timestamp"] = progress["page_timestamp"]
-            record["manifest_observed_at"] = progress["observed_at"]
+            at, page = series_progress_anchor(progress, payload["series"])
+            record["manifest_page_timestamp"] = page
+            record["manifest_observed_at"] = at
             record["series_identity"] = payload["series_identity"]
             record["expiry_group_schema"] = 1
         elif is_subpool:
@@ -3406,12 +3414,15 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
                 record["manifest_page_timestamp"] = manifest["page_timestamp"]
             if status != "partial" and manifest.get("reuse_bindings"):
                 record["retained_manifest_anchors"] = manifest["reuse_bindings"]
-        elif (
-            status == "series_pending"
-            and progress["observed_at"] != observed.isoformat()
-        ):
-            record["manifest_observed_at"] = progress["observed_at"]
-            record["manifest_page_timestamp"] = progress["page_timestamp"]
+        elif progress and status in ("series_pending", "complete"):
+            if anchors := progress.get("retained_series_anchors"):
+                record["retained_series_anchors"] = {
+                    child: series_progress_anchor(progress, child)
+                    for child in progress["required"]
+                }
+            elif progress["observed_at"] != observed.isoformat():
+                record["manifest_observed_at"] = progress["observed_at"]
+                record["manifest_page_timestamp"] = progress["page_timestamp"]
         member_fields = (
             *IDENTITY, *FIELDS, *MEMBER_METADATA, *MEMBER_CHANNEL_FIELDS,
             "data_date", "removed", "withdrawn",
@@ -4001,7 +4012,7 @@ def project_visual_board(boards, report_day, *, calendar_updates=(), originals=N
     )
     board_calendar_ids = {id(record) for record in calendar_boards}
     board_targets = {}
-    board_had_missing_calendar = bool(board_calendar_ids & unavailable)
+    restored_by_latest_board = False
     calendar_reads = sorted(
         [*calendar_boards, *calendar_updates],
         key=lambda record: instant(record["observed_at"]),
@@ -4031,6 +4042,8 @@ def project_visual_board(boards, report_day, *, calendar_updates=(), originals=N
                 updates = {}
             revoked = withdrawn | conflicting
             updated_families = set(map(cash_calendar_market, updates))
+            if record is latest_calendar:
+                restored_by_latest_board = bool(updated_families & missing_families)
             missing_families.difference_update(updated_families | revoked)
             missing_families.update(missing)
             withdrawn_families.difference_update(updated_families | revoked)
@@ -4065,9 +4078,8 @@ def project_visual_board(boards, report_day, *, calendar_updates=(), originals=N
     if latest_calendar is not None:
         declared = latest_calendar["member_targets"]
         declared_families = set(map(cash_calendar_market, declared))
-        if board_had_missing_calendar:
-            # A market-specific correction leaves the other verified targets in force.
-            declared = (
+        if restored_by_latest_board:
+            calendar_context["recovered_calendar_targets"] = (
                 without_calendar_families(board_targets, declared_families) | declared
             )
         for row in rows.values():
@@ -4476,25 +4488,31 @@ def project_visual_classes(
         )
         parent_direction = verified_parent_direction(parent) if parent else None
         direction_since = instant(parent.get("direction_since")) if parent else None
-        bound = [
+        current_scans = [
             scan for scan in readings
             if parent and scan["version"] == parent["version_key"]
             and scan["row_date"] == parent.get("row_date")
-            and (
-                "member_targets" not in parent
-                or scan.get("member_targets") == parent["member_targets"]
+        ]
+        bound = [
+            scan for scan in current_scans
+            if "member_targets" not in parent
+            or scan.get("member_targets") == parent["member_targets"]
+        ]
+        if not bound and current_scans and parent.get("market") is None:
+            recovered = board.get("recovered_calendar_targets")
+            remaining = without_calendar_families(
+                parent.get("member_targets") or {}, missing_families,
+            )
+            bound = [
+                scan for scan in current_scans
+                if (recovered and scan.get("member_targets") == recovered)
                 or (
-                    parent.get("market") is None and parent_direction is not None
-                    and missing_families
-                    and (remaining := without_calendar_families(
-                        parent["member_targets"], missing_families,
-                    ))
+                    parent_direction is not None and missing_families and remaining
                     and without_calendar_families(
                         scan.get("member_targets") or {}, missing_families,
                     ) == remaining
                 )
-            )
-        ]
+            ]
         latest = readings[-1]
         scope_readings = bound or [
             scan for scan in readings if scan["version"] == latest["version"]
@@ -4596,6 +4614,16 @@ def project_visual_classes(
                 candidates, scan["observed_at"], series, parent_direction,
             )
             directory_scope = normalized_directory_scope(scan)
+            series_anchors = {
+                child: series_manifest_anchor(
+                    scan, candidates, child, parent_direction,
+                    originals_valid=lambda manifest: not archived_originals_missing(
+                        originals, manifest,
+                    ),
+                ) if child in scan.get("retained_series_anchors", {})
+                else (manifest_at, manifest_page)
+                for child in active_series
+            }
             matched_series_scans = {
                 record["series"]: record for record in series_scans
                 if record["complete"] and record["series"] in active_series
@@ -4606,10 +4634,12 @@ def project_visual_classes(
                     record[field] == scan[field]
                     for field in ("group", "version", "row_date")
                 )
-                and record.get("manifest_page_timestamp", record["page_timestamp"])
-                == manifest_page
-                and record.get("manifest_observed_at", manifest_at) == manifest_at
-                and instant(record["observed_at"]) >= instant(manifest_at)
+                and (anchor := series_anchors[record["series"]]) is not None
+                and (
+                    record.get("manifest_observed_at", anchor[0]),
+                    record.get("manifest_page_timestamp", record["page_timestamp"]),
+                ) == anchor
+                and instant(record["observed_at"]) >= instant(anchor[0])
                 and scan_meets_close_floor(
                     record,
                     record.get("market", parent.get("market") if parent else None),
@@ -4641,7 +4671,8 @@ def project_visual_classes(
                 scan, active_readings, members=result["members"],
             )
             if matched_series_scans:
-                for leaf in matched_series_scans.values():
+                for child, leaf in matched_series_scans.items():
+                    anchor_at, anchor_page = series_anchors[child]
                     members.extend(unsuperseded_candidate_members(leaf, (
                         record for record in series_scans
                         if all(record.get(field) == leaf.get(field) for field in (
@@ -4650,9 +4681,9 @@ def project_visual_classes(
                         ))
                         and record.get(
                             "manifest_page_timestamp", record["page_timestamp"],
-                        ) == manifest_page
-                        and record.get("manifest_observed_at", manifest_at)
-                        == manifest_at
+                        ) == anchor_page
+                        and record.get("manifest_observed_at", anchor_at)
+                        == anchor_at
                     )))
             result["drilldown_candidates"] = drilldown_candidates(
                 members, name, parent_direction,
@@ -5395,9 +5426,12 @@ def require_complete_checkpoint(args, state, payload):
                 progress.get("specs", {}).get(child, {}).get("identity")
                 if kind == "subpool" else progress.get("identities", {}).get(child)
             ) if isinstance(child, str) else None
-            anchor = store.manifest_anchor({"manifest_anchor": [
-                progress.get("observed_at"), progress.get("page_timestamp"),
-            ]})
+            anchor = store.manifest_anchor({
+                "manifest_anchor": series_progress_anchor(progress, child)
+                if kind == "series" and isinstance(child, str) else [
+                    progress.get("observed_at"), progress.get("page_timestamp"),
+                ],
+            })
             submitted = store.manifest_anchor(payload)
             directory = normalized_directory_scope(progress.get("directory_scope", {}))
             checkpoint_scope = saved_binding.get("directory_scope", {})
@@ -5489,6 +5523,20 @@ def prepare_local_recomputation(path, result, manifest, leaves, current, at, cal
                 | calendar.get("conflicting_calendar_families", set()),
             ),
         )
+        if name is None and "series_identities" in result:
+            for key in ("manifest_observed_at", "manifest_page_timestamp",
+                        "retained_series_anchors"):
+                record.pop(key, None)
+            anchors = result["series_anchors"]
+            unique = {tuple(anchor) for anchor in anchors.values()}
+            if result["series_roster_unchanged"] and len(unique) == 1 and (
+                anchors.keys() == result["series_identities"].keys()
+            ):
+                [(anchor_at, anchor_page)] = unique
+                record.update(manifest_observed_at=anchor_at,
+                              manifest_page_timestamp=anchor_page)
+            elif anchors:
+                record["retained_series_anchors"] = anchors
         bucket = "subpool_observations" if name is not None else "member_observations"
         records.append((bucket, record))
         if name is not None:
@@ -5498,9 +5546,20 @@ def prepare_local_recomputation(path, result, manifest, leaves, current, at, cal
     return manifest, records
 
 
+def reuse_series_member_dates(scan, market):
+    if market is not None:
+        return [[market, scan["row_date"]]]
+    return [
+        [row["market"], row["data_date"]] for row in scan["members"]
+        if row.get("data_date")
+    ]
+
+
 def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leaves,
                            calendar):
-    if result["action"] not in ("partial_refetch", "full_scan") or not parent:
+    if result["action"] not in ("partial_refetch", "partial_series", "full_scan") or (
+        not parent
+    ):
         return False
     name = row["name"]
     updated = instant(row["reuse_page"])
@@ -5572,7 +5631,45 @@ def reopen_reuse_candidate(state, args, at, parent, row, result, manifest, leave
         candidate["member_targets"] = manifest["member_targets"]
     elif parent.get("market") is not None:
         candidate.pop("member_targets", None)
-    if manifest and manifest.get("subpool_directory") and "subpool_specs" in result:
+    elif "member_targets" in parent:
+        candidate["member_targets"] = parent["member_targets"]
+    if result["action"] == "partial_series":
+        identities = result["series_identities"]
+        completed = result["verified_series"]
+        market = candidate.get("market")
+        progress = {
+            "version": manifest["version"], "row_date": manifest["row_date"],
+            "member_targets": manifest.get("member_targets"),
+            "directory_scope": normalized_directory_scope(manifest),
+            "required": list(identities), "identities": identities,
+            "completed": list(completed),
+            "observed_at": manifest.get(
+                "manifest_observed_at", manifest["observed_at"],
+            ),
+            "page_timestamp": manifest.get(
+                "manifest_page_timestamp", manifest["page_timestamp"],
+            ),
+            "latest_observed_at": manifest["observed_at"],
+            "retained_series_anchors": manifest.get("retained_series_anchors", {}),
+            "directory_originals": capture_original_refs(manifest),
+            "manifest_member_dates": reuse_series_member_dates(manifest, market),
+            "series_dates": {
+                child: row["data_date"]
+                for child, identity in identities.items() for row in manifest["members"]
+                if [row.get(field) for field in IDENTITY] == identity
+                and row.get("data_date")
+            },
+            "series_records": {
+                child: [leaf["page_timestamp"], reuse_series_member_dates(leaf, market)]
+                for child, leaf in completed.items()
+            },
+            "originals": {
+                child: capture_original_refs(leaf) for child, leaf in completed.items()
+            },
+        }
+        candidate["series"] = progress
+        scope.setdefault("pending_series", {})[name] = progress
+    elif manifest and manifest.get("subpool_directory") and "subpool_specs" in result:
         specs = result["subpool_specs"]
         pending_details = (result["recomputed_result"] or {}).get(
             "pending_detail_keys", (),
@@ -5695,7 +5792,7 @@ def apply_reuse(args, path, payload, row, at):
         for kind, record in (
             ("reuse_summary", select_fields(result, (
                 "action", "reused_subpools", "pending_subpools", "pending_details",
-                "missing_originals", "pending_series",
+                "missing_originals", "pending_series", "reused_series",
             ))),
             ("collection_metrics", result["collection_metrics"]),
         ):
@@ -5790,6 +5887,9 @@ def reuse_command(args, slot):
         result.pop("verified_subpools", None)
     result.pop("subpool_specs", None)
     result.pop("directory_changed", None)
+    for field in ("series_identities", "series_anchors", "verified_series",
+                  "series_roster_unchanged", "series_anchor_invalid"):
+        result.pop(field, None)
     return result
 
 
@@ -5870,6 +5970,10 @@ def plan_reuse(args, path, payload, row, at):
             stale_watermarks=stale, board_markets=markets, board_records=boards,
             calendar_update=effective_update,
         )
+    if parent and parent.get("market") is None and effective.get(
+        "recovered_calendar_targets",
+    ):
+        parent["recovered_member_targets"] = effective["recovered_calendar_targets"]
     result = build_same_edition_reuse_plan(
         path.parent, parent, payload.get("manifest"), pool, calendar_context=calendar,
     )

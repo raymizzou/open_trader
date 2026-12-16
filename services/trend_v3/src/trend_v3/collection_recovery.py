@@ -1546,42 +1546,44 @@ def _verify_manifest_originals(day_dir, manifest):
     return verify_original_files(day_dir, manifest_proofs)
 
 
-def _reuse_series_leaves(day_dir, manifest, pool, result, direction, calendar, since):
+def _reuse_series_leaves(
+    day_dir, manifest, effective, pool, result, direction, calendar, since,
+):
     from .paper_visual_revision import (
         confirmed_children,
         counted_scan,
         required_children,
+        series_manifest_anchor,
     )
 
-    required = required_children(manifest, direction, "series")
-    if not required:
+    required = required_children(effective, direction, "series")
+    previous = required_children(manifest, direction, "series")
+    if not required and not previous:
         return {}
+    result["series_roster_unchanged"] = previous == required
     scope = ("group", "version", "row_date", "member_targets", *DIRECTORY_SCOPE_FIELDS)
-    anchor_at = manifest.get("manifest_observed_at", manifest["observed_at"])
-    anchor_page = manifest.get("manifest_page_timestamp", manifest["page_timestamp"])
-    if anchor_at != manifest["observed_at"]:
-        anchors = [
-            prior for prior in pool.get("member_observations", ())
-            if prior.get("complete") is True
-            and prior.get("observed_at") == anchor_at
-            and all(prior.get(key) == manifest.get(key) for key in scope)
-        ]
-        if not anchors or any(
-            prior.get("page_timestamp") != anchor_page
-            or required_children(prior, direction, "series") != required
-            for prior in anchors
-        ):
-            result["pending_series"] = list(required)
-            return {}
-        check = _verify_manifest_originals(day_dir, anchors[0])
-        if check["affected"]:
-            result["missing_originals"] = check["missing"] + check["invalid"]
-            result["pending_series"] = list(required)
-            return {}
-
+    candidates = pool.get("member_observations", ())
     selected = {}
     pending = result.setdefault("pending_series", [])
+    anchors = {}
+    result["series_identities"] = required
+    result["series_anchors"] = anchors
+
+    def originals_valid(prior):
+        check = _verify_manifest_originals(day_dir, prior)
+        result["missing_originals"].extend(check["missing"] + check["invalid"])
+        return not check["affected"]
+
     for name, identity in required.items():
+        binding = series_manifest_anchor(
+            manifest, candidates, name, direction, originals_valid=originals_valid,
+        ) if previous.get(name) == identity else None
+        if binding is None or (since is not None and instant(binding[0]) < since):
+            pending.append(name)
+            if previous.get(name) == identity:
+                result["series_anchor_invalid"] = True
+            continue
+        anchors[name] = list(binding)
         child_manifest = manifest | {"members": [
             row for row in manifest["members"]
             if [row.get(key) for key in MEMBER_SCOPE[:3]] == identity
@@ -1590,10 +1592,10 @@ def _reuse_series_leaves(day_dir, manifest, pool, result, direction, calendar, s
             leaf for leaf in pool.get("series_observations", ())
             if leaf.get("series") == name and leaf.get("series_identity") == identity
             and all(leaf.get(key) == manifest.get(key) for key in scope)
-            and (at := instant(leaf.get("observed_at"))) is not None
-            and (since is None or at >= since)
         ]
-        leaf = (confirmed_children(child_manifest, direction, readings) or {}).get(name)
+        leaf = (confirmed_children(
+            child_manifest, direction, readings, prior_manifests=candidates,
+        ) or {}).get(name)
         if (
             leaf is None or not scan_after_close(leaf, identity[0], calendar)
             or not counted_scan(
@@ -1609,6 +1611,7 @@ def _reuse_series_leaves(day_dir, manifest, pool, result, direction, calendar, s
             result["missing_originals"].extend(check["missing"] + check["invalid"])
         else:
             selected[name] = leaf
+    result["reused_series"] = list(selected)
     return selected
 
 
@@ -1641,6 +1644,19 @@ def build_same_edition_reuse_plan(
         record for record in pool.get("member_observations", ())
         if record.get("group") == name
     ]
+    if market is None and "member_targets" in current_board_row:
+        current = [
+            scan for scan in observations
+            if scan.get("version") == version and scan.get("row_date") == row_date
+        ]
+        observations = [
+            scan for scan in current
+            if scan.get("member_targets") == current_board_row["member_targets"]
+        ]
+        recovered = current_board_row.get("recovered_member_targets")
+        if not observations and recovered:
+            observations = [scan for scan in current
+                            if scan.get("member_targets") == recovered]
     if not observations:
         return result
     prior = observations[-1]
@@ -1684,13 +1700,6 @@ def build_same_edition_reuse_plan(
         changed = specs != prior_specs
         result["directory_changed"] = changed
     else:
-        series_leaves = _reuse_series_leaves(
-            evidence_day_dir, prior, pool, result, direction, calendar, since,
-        )
-        if result.get("pending_series"):
-            missing = result["missing_originals"]
-            result["missing_originals"] = list(dict.fromkeys(missing))
-            return result
         rows = [row for bucket in MEMBER_BUCKETS for row in prior.get(bucket, ())]
         changed = False
     missing_rows = []
@@ -1725,6 +1734,21 @@ def build_same_edition_reuse_plan(
             recomputed["pending_detail_keys"].append(identity)
             recomputed["pending_detail_rows"].append(row)
             recomputed["pending_details"].append(row["instrument_id"])
+    if not prior.get("subpool_directory"):
+        changes = {
+            tuple(row.get(key) for key in MEMBER_SCOPE): row
+            for row in recomputed["updated_rows"]
+        }
+        effective = prior | {"members": [
+            changes.get(tuple(row.get(key) for key in MEMBER_SCOPE), row)
+            for row in prior.get("members", ())
+        ]}
+        series_leaves = _reuse_series_leaves(
+            evidence_day_dir, prior, effective, pool, result,
+            direction, calendar, since,
+        )
+        if result.get("series_identities"):
+            result["verified_series"] = series_leaves
     pending_identities = set(recomputed["pending_detail_keys"])
     recomputed["hits"] = [
         row for row in recomputed["hits"]
@@ -1743,8 +1767,12 @@ def build_same_edition_reuse_plan(
         for leaf in series_leaves.values() for bucket in MEMBER_BUCKETS
         for row in leaf.get(bucket, ())
     ]
-    if result["pending_subpools"] or result["pending_details"]:
+    if result.get("series_anchor_invalid"):
+        result["action"] = "full_scan"
+    elif result["pending_subpools"] or result["pending_details"]:
         result["action"] = "partial_refetch"
+    elif result.get("pending_series"):
+        result["action"] = "partial_series"
     elif changed or corrections or calendar.get("recompute", bool(calendar)):
         result["action"] = "recompute_only"
     else:
