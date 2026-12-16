@@ -227,6 +227,14 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 `members` 路径提交，并带 `--checkpoint-scope "$key"` 核对组别与版次。断档时用 `checkpoint --op resume --scope-key "$key"`
 读取最后核实锚点。续扫首屏必须与上一屏至少有一行身份和字段一致。
 
+子池或期权系列的每屏断点须填 `subpool_identity` 或 `series_identity`
+（`[market, instrument_type, instrument_id]`），以及目录的
+`manifest_anchor: [observed_at, page_timestamp]`。也可用
+`directory_observed_at` 和 `directory_page_timestamp`。时刻须带时区，
+等值时刻统一为台北时间。目录有 `directory_group` 或 `breadcrumb` 时，
+在各屏沿用其值。提交子页时可从当前目录继承省略的目录字段，显式字段必须与
+断点及当前目录相容。
+
 每次滚动最多等 20 秒，导航或详情最多等 40 秒，自上一页成功保存起最多等 60 秒。
 每类最多重试滚动两次，退避 2 秒，最多一次按同版已授权流程恢复会话。耗尽后用
 `checkpoint --op skip --scope-key "$key" "$gap_json"` 保存原因、重试次数和上限、

@@ -2252,6 +2252,9 @@ def wave_readiness(report_date, artifacts, now, paths):
     projection, selection, verification = artifacts
     pools = []
     daily = None
+    scan_buckets = (
+        "member_observations", "series_observations", "subpool_observations",
+    )
     cutoff = instant(verification.get("cutoff"))
     for path in paths:
         if path.name == "pool":
@@ -2259,10 +2262,7 @@ def wave_readiness(report_date, artifacts, now, paths):
                 if not path.is_dir():
                     raise ValueError("daily pool is not a directory")
                 daily = load_daily_pool(path, report_date)
-                for kind in (
-                    "member_observations", "series_observations",
-                    "subpool_observations",
-                ):
+                for kind in scan_buckets:
                     daily[kind] = verified_original_records(path.parent, daily[kind])
                 pools.append(daily)
             except (OSError, ValueError) as error:
@@ -2277,6 +2277,10 @@ def wave_readiness(report_date, artifacts, now, paths):
             and path.name != f"visual-evidence-pool-{launch}.json"
         ):
             raise ValueError("invalid legacy visual evidence pool launch")
+        if path.parent.name == report_date:
+            for kind in scan_buckets:
+                if kind in legacy:
+                    legacy[kind] = verified_original_records(path.parent, legacy[kind])
         pools.append(legacy)
     report_day = day(report_date)
     midnight = datetime.combine(report_day, time(0), TAIPEI)

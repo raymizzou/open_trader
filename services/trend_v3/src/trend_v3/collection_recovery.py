@@ -38,6 +38,7 @@ POOL_KINDS = (
     "subpool_observations",
 )
 POOL_METADATA = ("reuse_summary", "collection_metrics", "calendar_updates")
+DIRECTORY_SCOPE_FIELDS = ("directory_group", "breadcrumb")
 ORIGINAL_FIELDS = (
     "source", "original_ref", "page_evidence", "head_evidence", "tail_evidence",
     "detail_source", "removed_evidence", "non_instrument_evidence",
@@ -374,6 +375,15 @@ class RecoveryPolicy:
     retry_backoff_s: float = 2.0
 
 
+def normalized_directory_scope(record):
+    declared = {}
+    for key in DIRECTORY_SCOPE_FIELDS:
+        if key in record:
+            value = record[key]
+            declared[key] = value.strip() if isinstance(value, str) else None
+    return declared
+
+
 class PageCheckpointStore:
     BINDING_FIELDS = ("page", "group", "version", "row_date", "subpool", "series")
 
@@ -453,6 +463,8 @@ class PageCheckpointStore:
         anchor = self.manifest_anchor(page)
         if anchor is not None:
             binding["manifest_anchor"] = anchor
+        if directory_scope := normalized_directory_scope(page):
+            binding["directory_scope"] = directory_scope
         return binding
 
     @staticmethod
@@ -476,7 +488,10 @@ class PageCheckpointStore:
         observed_at, updated_at = next(iter(observed)), next(iter(updated))
         if updated_at > observed_at:
             return False
-        return [observed_at.isoformat(), updated_at.isoformat()]
+        local = ZoneInfo("Asia/Taipei")
+        return [
+            stamp.astimezone(local).isoformat() for stamp in (observed_at, updated_at)
+        ]
 
     @staticmethod
     def _metadata(directory):
@@ -548,7 +563,14 @@ class PageCheckpointStore:
         if not isinstance(metadata, dict):
             gaps.append({"reason": "invalid_checkpoint_metadata"})
             metadata = {}
-        if metadata.get("scope_binding", binding) != binding:
+        stored_binding = metadata.get("scope_binding", binding)
+        if isinstance(stored_binding, dict):
+            stored_binding = stored_binding.copy()
+            if "manifest_anchor" in stored_binding:
+                stored_binding["manifest_anchor"] = self.manifest_anchor(stored_binding)
+            if binding and "directory_scope" in binding:
+                stored_binding.setdefault("directory_scope", binding["directory_scope"])
+        if stored_binding != binding:
             gaps.append({"reason": "scope_mismatch"})
         attempts, retry_events = _checkpoint_attempts(metadata)
         gaps.extend(gap for gap in attempts if gap["page_index"] >= len(pages))
@@ -634,7 +656,9 @@ class PageCheckpointStore:
         if binding["report_date"] != self.day_dir.name:
             return {"reason": "scope_mismatch"}
         anchor = binding.get("manifest_anchor")
-        if anchor is False:
+        if anchor is False or any(
+            not value for value in binding.get("directory_scope", {}).values()
+        ):
             return {"reason": "scope_mismatch"}
         for kind in ("subpool", "series"):
             if binding["page"] != f"{kind}_components":
@@ -1254,7 +1278,7 @@ def _subpool_specs(rows, direction):
 
 
 def retained_subpool_anchor(manifest, candidates, name, direction, *,
-                            since=None, floor_valid=None):
+                            since=None, floor_valid=None, originals_valid=None):
     """Resolve retained bindings against the complete directory they came from."""
     anchors = manifest.get("retained_manifest_anchors", {})
     if not isinstance(anchors, dict):
@@ -1311,6 +1335,8 @@ def retained_subpool_anchor(manifest, candidates, name, direction, *,
             return None
         if (
             stamp == anchor_at and instant(prior.get("page_timestamp")) == anchor_page
+            and not prior.get("originals_missing")
+            and (originals_valid is None or originals_valid(prior))
             and (
                 floor_valid(prior) if floor_valid is not None
                 else scan_after_close(prior, spec["identity"][0], None)
@@ -1506,6 +1532,86 @@ def recompute_local_member_changes(evidence_day_dir, rows, changes, *,
     return result
 
 
+def _verify_manifest_originals(day_dir, manifest):
+    manifest_proofs = [manifest]
+    manifest_rows = [row for key in MEMBER_BUCKETS for row in manifest.get(key, ())]
+    if manifest.get("subpool_directory") or any(
+        row.get("instrument_type") == "option_series"
+        or row.get("requires_series_drilldown") for row in manifest_rows
+    ):
+        manifest_proofs.extend(
+            row for row in manifest_rows
+            if any(row.get(field) is not None for field in ORIGINAL_FIELDS)
+        )
+    return verify_original_files(day_dir, manifest_proofs)
+
+
+def _reuse_series_leaves(day_dir, manifest, pool, result, direction, calendar, since):
+    from .paper_visual_revision import (
+        confirmed_children,
+        counted_scan,
+        required_children,
+    )
+
+    required = required_children(manifest, direction, "series")
+    if not required:
+        return {}
+    scope = ("group", "version", "row_date", "member_targets", *DIRECTORY_SCOPE_FIELDS)
+    anchor_at = manifest.get("manifest_observed_at", manifest["observed_at"])
+    anchor_page = manifest.get("manifest_page_timestamp", manifest["page_timestamp"])
+    if anchor_at != manifest["observed_at"]:
+        anchors = [
+            prior for prior in pool.get("member_observations", ())
+            if prior.get("complete") is True
+            and prior.get("observed_at") == anchor_at
+            and all(prior.get(key) == manifest.get(key) for key in scope)
+        ]
+        if not anchors or any(
+            prior.get("page_timestamp") != anchor_page
+            or required_children(prior, direction, "series") != required
+            for prior in anchors
+        ):
+            result["pending_series"] = list(required)
+            return {}
+        check = _verify_manifest_originals(day_dir, anchors[0])
+        if check["affected"]:
+            result["missing_originals"] = check["missing"] + check["invalid"]
+            result["pending_series"] = list(required)
+            return {}
+
+    selected = {}
+    pending = result.setdefault("pending_series", [])
+    for name, identity in required.items():
+        child_manifest = manifest | {"members": [
+            row for row in manifest["members"]
+            if [row.get(key) for key in MEMBER_SCOPE[:3]] == identity
+        ]}
+        readings = [
+            leaf for leaf in pool.get("series_observations", ())
+            if leaf.get("series") == name and leaf.get("series_identity") == identity
+            and all(leaf.get(key) == manifest.get(key) for key in scope)
+            and (at := instant(leaf.get("observed_at"))) is not None
+            and (since is None or at >= since)
+        ]
+        leaf = (confirmed_children(child_manifest, direction, readings) or {}).get(name)
+        if (
+            leaf is None or not scan_after_close(leaf, identity[0], calendar)
+            or not counted_scan(
+                leaf, group_field="expiry_groups", member_field="expiry_group",
+            )
+        ):
+            pending.append(name)
+            continue
+        proofs = [leaf, *({"source": ref} for ref in capture_original_refs(leaf))]
+        check = verify_original_files(day_dir, proofs)
+        if check["affected"]:
+            pending.append(name)
+            result["missing_originals"].extend(check["missing"] + check["invalid"])
+        else:
+            selected[name] = leaf
+    return selected
+
+
 def build_same_edition_reuse_plan(
     evidence_day_dir: Path, current_board_row: dict, current_manifest: dict | None,
     pool: dict, *, calendar_context: dict | None = None,
@@ -1554,17 +1660,7 @@ def build_same_edition_reuse_plan(
     directory_fields = ("directory_group", "breadcrumb")
     if any(manifest.get(key) != prior.get(key) for key in directory_fields):
         return result
-    manifest_proofs = [prior]
-    manifest_rows = [row for bucket in MEMBER_BUCKETS for row in prior.get(bucket, ())]
-    if prior.get("subpool_directory") or any(
-        row.get("instrument_type") == "option_series"
-        or row.get("requires_series_drilldown") for row in manifest_rows
-    ):
-        manifest_proofs.extend(
-            row for row in manifest_rows
-            if any(row.get(field) is not None for field in ORIGINAL_FIELDS)
-        )
-    original_check = verify_original_files(evidence_day_dir, manifest_proofs)
+    original_check = _verify_manifest_originals(evidence_day_dir, prior)
     if original_check["affected"]:
         result["missing_originals"] = (
             original_check["missing"] + original_check["invalid"]
@@ -1572,6 +1668,7 @@ def build_same_edition_reuse_plan(
         return result
     result["verified_manifest"] = prior
     result["verified_subpools"] = {}
+    series_leaves = {}
     if prior.get("subpool_directory"):
         prior_specs = _subpool_specs(prior.get("members", []), direction)
         specs = _subpool_specs(
@@ -1587,6 +1684,13 @@ def build_same_edition_reuse_plan(
         changed = specs != prior_specs
         result["directory_changed"] = changed
     else:
+        series_leaves = _reuse_series_leaves(
+            evidence_day_dir, prior, pool, result, direction, calendar, since,
+        )
+        if result.get("pending_series"):
+            missing = result["missing_originals"]
+            result["missing_originals"] = list(dict.fromkeys(missing))
+            return result
         rows = [row for bucket in MEMBER_BUCKETS for row in prior.get(bucket, ())]
         changed = False
     missing_rows = []
@@ -1634,6 +1738,10 @@ def build_same_edition_reuse_plan(
     result["reused_members"] = [
         row["instrument_id"] for row in recomputed["members"]
         if row["instrument_id"] not in pending
+    ] + [
+        row["instrument_id"]
+        for leaf in series_leaves.values() for bucket in MEMBER_BUCKETS
+        for row in leaf.get(bucket, ())
     ]
     if result["pending_subpools"] or result["pending_details"]:
         result["action"] = "partial_refetch"
@@ -1684,23 +1792,18 @@ def scan_after_close(scan, default_market, calendar):
 
 def _reuse_subpool_rows(day_dir, prior, specs, prior_specs, pool, result, *,
                        since, calendar, direction):
+    def originals_valid(manifest):
+        check = _verify_manifest_originals(day_dir, manifest)
+        result["missing_originals"].extend(check["missing"] + check["invalid"])
+        return not check["affected"]
+
     rows = []
     for name, spec in specs.items():
-        binding = retained_subpool_anchor(
-            prior, pool.get("member_observations", ()), name, direction, since=since,
-            floor_valid=lambda scan: scan_after_close(
-                scan, spec["identity"][0], calendar,
-            ),
-        )
-        readings = [
+        eligible = [
             leaf for leaf in pool.get("subpool_observations", ())
             if leaf.get("subpool") == name and leaf.get("group") == prior["group"]
             and leaf.get("version") == prior["version"]
             and leaf.get("row_date") == prior["row_date"]
-            and (
-                direct_subpool_binding(leaf, prior, since)
-                or leaf_matches_retained_anchor(leaf, prior, binding)
-            )
             and all(leaf.get(key) == prior.get(key) for key in (
                 "directory_group", "breadcrumb", "member_targets",
             ))
@@ -1708,11 +1811,22 @@ def _reuse_subpool_rows(day_dir, prior, specs, prior_specs, pool, result, *,
             and leaf.get("target_signal") == spec["target_signal"]
             and leaf.get("proxy_mode") == spec["proxy_mode"]
         ] if spec == prior_specs.get(name) else []
-        direct = [
-            leaf for leaf in readings if direct_subpool_binding(leaf, prior, since)
+        readings = [
+            leaf for leaf in eligible if direct_subpool_binding(leaf, prior, since)
         ]
-        if direct:
-            readings = direct
+        if not readings and spec == prior_specs.get(name):
+            binding = retained_subpool_anchor(
+                prior, pool.get("member_observations", ()), name, direction,
+                since=since, floor_valid=lambda scan: scan_after_close(
+                    scan, spec["identity"][0], calendar,
+                ),
+                originals_valid=originals_valid,
+            )
+            readings = [
+                leaf for leaf in eligible if leaf_matches_retained_anchor(
+                    leaf, prior, binding,
+                )
+            ]
         if not readings or not readings[-1].get("complete"):
             result["pending_subpools"].append(name)
             continue

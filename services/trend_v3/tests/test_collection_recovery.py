@@ -399,6 +399,88 @@ def test_reuse_requires_each_manifest_row_original(visual_mod, tmp_path):
     assert restored["collection_metrics"]["reused_members"] == 53
 
 
+def test_reuse_requires_complete_anchored_option_series_with_originals(
+    visual_mod, tmp_path,
+):
+    from test_t1_class_drilldown_gate import export_at, open_visual_class
+
+    from trend_v3.paper_approval import wave_readiness
+
+    cli = offline_hourly_cli(tmp_path)
+    original, _ = hk_frames(cli.evidence)
+    parent = group(
+        "股指期权", market="CN", version="v2", strength=86, temperature="热",
+        data_date=TRADE_DAY,
+    )
+    state = {}
+    args = open_visual_class(visual_mod, cli.evidence, state, parent)
+    name, series = parent["name"], "深证100ETF认沽"
+    directory = original("option-directory")
+    wrapper = member(
+        "sz100-put", name=series, market="CN", data_date=TRADE_DAY,
+        instrument_type="option_series", signals=["温转热"], source=directory,
+        detail_source=original("option-directory-detail"),
+    )
+    manifest = member_read(
+        visual_mod, state, args, name, [wrapper], archive=True, class_version="v2",
+        source=directory, tail_evidence=directory,
+    )
+    assert manifest["pending_series"] == [series]
+    cli.write(args.state, state)
+    pool_path = cli.day_dir / "pool"
+    page_time = f"{TRADE_DAY}T17:30+08:00"
+    projection = {
+        "board_version": page_time,
+        "collection": {"parent_board": {"groups": [parent]}},
+    }
+
+    def verify(minute, ready, *, missing=()):
+        cutoff = f"{TRADE_DAY}T17:{minute}+08:00"
+        plan = cli.call("reuse", "--op", "plan", cli.write(tmp_path / "series-plan", {
+            "observed_at": cutoff, "page_timestamp": page_time, "board_row": parent,
+        }))
+        assert (plan["action"] == "reuse_complete") is ready
+        assert plan.get("pending_series", []) == ([] if ready else [series])
+        assert plan["missing_originals"] == list(missing)
+        assert (plan["collection_metrics"]["frames_captured"] == 0) is ready
+        exported = export_at(visual_mod, args, cutoff)["classes"][name]
+        assert exported["complete"] is ready
+        assert exported.get("pending_series", []) == ([] if ready else [series])
+        wave = wave_readiness(
+            DAY, (projection, {}, {"cutoff": cutoff}),
+            visual_mod.instant(cutoff), [pool_path],
+        )
+        assert wave["pending_drill_classes"] == ([] if ready else [name])
+        assert wave["ready_classes"] == ([name] if ready else [])
+
+    verify(33, False)
+    frame, source = original("series-page"), original("series-row")
+    expiry = "2027年03月"
+    result = member_read(
+        visual_mod, state, args, name, [member(
+            "90007852", market="CN", data_date=TRADE_DAY, instrument_type="option",
+            signals=["温转热"], expiry_group=expiry, source=source,
+        )],
+        archive=True, minute=38, class_version="v2", page="series_components",
+        series=series, series_identity=["CN", "option_series", "sz100-put"],
+        expiry_groups=[{"name": expiry, "count": 1}], source=frame, tail_evidence=frame,
+    )
+    assert result["complete"]
+    [leaf] = collection_recovery.load_daily_pool(pool_path, DAY)["series_observations"]
+    for minute, fields in (
+        (34, {"manifest_observed_at": f"{TRADE_DAY}T17:31:00+08:00"}),
+        (36, {"complete": False, "tail_seen": False, "tail_evidence": None}),
+    ):
+        collection_recovery.write_pool_record(
+            pool_path, DAY, "series_observations",
+            leaf | fields | {"observed_at": f"{TRADE_DAY}T17:{minute}:00+08:00"},
+        )
+        verify(minute + 1, False)
+    verify(39, True)
+    (cli.day_dir / source).unlink()
+    verify(40, False, missing=(source,))
+
+
 def test_ac3_incremental_add_remove_withdrawal_date_correction_and_missing_original(
     visual_mod, tmp_path,
 ):
@@ -1071,14 +1153,16 @@ def test_checkpoint_child_identity_and_manifest_anchor_bind_pages_and_submission
     product = "industry" if kind == "subpool" else "option_series"
     identity_key = f"{kind}_identity"
     identity = ["HK", product, "A"]
+    directory_scope = {"directory_group": "B", "breadcrumb": "家族 > B"}
     first = member_read(
         visual_mod, state, args, parent["name"], [
             member(
                 "A", name="同名", market="HK", instrument_type=product,
                 data_date=TRADE_DAY, temperature="热", signals=["温转热"],
+                detail_source=original("wrapper-detail"),
             ),
         ],
-        class_version="v2",
+        class_version="v2", **directory_scope,
         **({"subpool_directory": True} if kind == "subpool" else {}),
     )
     pending = "pending_subpools" if kind == "subpool" else "pending_series"
@@ -1104,7 +1188,7 @@ def test_checkpoint_child_identity_and_manifest_anchor_bind_pages_and_submission
         "page_timestamp": f"{TRADE_DAY}T17:35+08:00", "members": [row],
         "member_count": 1, "source": saved, "head_seen": True, "tail_seen": True,
         "tail_evidence": saved,
-    } | scope | coverage
+    } | scope | coverage | directory_scope
     proof = membership(
         parent["name"], f"{TRADE_DAY}T17:40:00", [row | {"source": actual}],
         page_timestamp=screen["page_timestamp"], class_version="v2",
@@ -1113,6 +1197,7 @@ def test_checkpoint_child_identity_and_manifest_anchor_bind_pages_and_submission
     wrong_values = (
         {identity_key: ["HK", product, "B"]},
         {"manifest_anchor": [f"{TRADE_DAY}T17:33+08:00", anchor[1]]},
+        {"directory_group": "A"}, {"breadcrumb": "家族 > A"},
     )
 
     def submit(op, key, payload, *, error=None):
@@ -1136,10 +1221,16 @@ def test_checkpoint_child_identity_and_manifest_anchor_bind_pages_and_submission
         submit("members", "right", proof | wrong, error="finalized checkpoint scope")
     anchored_proof = proof.copy()
     del anchored_proof["manifest_anchor"]
+    utc_anchor = [f"{TRADE_DAY}T09:32:00Z", f"{TRADE_DAY}T09:30:00Z"]
     anchored_proof |= {
-        "directory_observed_at": anchor[0], "directory_page_timestamp": anchor[1],
+        "directory_observed_at": utc_anchor[0],
+        "directory_page_timestamp": utc_anchor[1],
     }
     assert submit("members", "right", anchored_proof)["complete"]
+    cli.write(cli.evidence / ".hourly-visual.json", state | {"slot": args.slot})
+    assert submit("members", "right", anchored_proof | {"directory_group": " B "})[
+        "complete"
+    ]
 
     head = screen | {"tail_seen": False, "tail_evidence": None}
     assert submit("checkpoint", "pages", head)["accepted"]
@@ -1149,7 +1240,12 @@ def test_checkpoint_child_identity_and_manifest_anchor_bind_pages_and_submission
     for wrong in wrong_values:
         response = submit("checkpoint", "pages", tail | wrong)
         assert response["gap"]["reason"] == "scope_mismatch"
-    assert submit("checkpoint", "pages", tail)["accepted"]
+    assert submit("checkpoint", "pages", tail | {"manifest_anchor": utc_anchor})[
+        "accepted"
+    ]
+    final = cli.call("checkpoint", "--op", "finalize", "--scope-key", "pages")
+    assert final["complete"]
+    assert final["scope_binding"]["manifest_anchor"] == anchor
 
 
 def test_hourly_checkpoint_cli_caps_hard_stops_and_successful_retries(tmp_path):
@@ -1522,13 +1618,56 @@ def test_reuse_apply_replays_withdrawal_then_accepts_only_pending_subpool(
     assert cli.call("reuse", "--op", "plan", cli.write(tmp_path / "final-plan", query))[
         "action"
     ] == "reuse_complete"
+    # Only the first directory capture is lost. The new directory and leaves survive.
+    (path.parent / "frames/directory.png").unlink()
+    assert (path.parent / "frames/new-directory.png").is_file()
+    cutoff = f"{TRADE_DAY}T17:53+08:00"
+    query["observed_at"] = cutoff
+    command = cli.write(tmp_path / "missing-anchor.json", query)
+    plan = cli.call("reuse", "--op", "plan", command)
+    retained = set(HK_SUBPOOLS) - {missing}
+    assert plan["action"] == "partial_refetch"
+    assert set(plan["pending_subpools"]) == retained
+    assert set(plan["reused_subpools"]) == {missing, added}
+    assert plan["missing_originals"] == ["frames/directory.png"]
+    assert set(export_at(
+        visual_mod, args, cutoff,
+    )["classes"][parent["name"]]["pending_subpools"]) == retained
+    assert wave_readiness(
+        DAY, (projection, {}, {"cutoff": cutoff}), visual_mod.instant(cutoff), [path],
+    )["pending_drill_classes"] == [parent["name"]]
 
+    reopened = cli.call("reuse", "--op", "apply", command)
+    assert set(reopened["pending_subpools"]) == retained
+    for minute, name in enumerate(sorted(retained), start=54):
+        frame = original(f"refreshed-{minute}")
+        current_leaf = leaf | {
+            "subpool": name, "subpool_identity": ["HK", "etf_group", name],
+            "observed_at": f"{TRADE_DAY}T17:{minute}:00+08:00",
+            "source": frame, "tail_evidence": frame, "member_count": 1,
+            "members": [member(f"5{minute:03}.HK", market="HK", data_date=None,
+                               strength=50, source=frame)],
+        }
+        submitted = cli.write(tmp_path / "direct.json", current_leaf)
+        complete = cli.call("members", submitted)
+    assert complete["complete"]
+    cutoff = f"{TRADE_DAY}T17:58+08:00"
+    query["observed_at"] = cutoff
+    restored = cli.call(
+        "reuse", "--op", "plan", cli.write(tmp_path / "direct-plan.json", query),
+    )
+    assert restored["action"] == "reuse_complete"
+    assert set(restored["reused_subpools"]) == {*HK_SUBPOOLS, added}
+    assert export_at(visual_mod, args, cutoff)["classes"][parent["name"]]["complete"]
+    assert wave_readiness(
+        DAY, (projection, {}, {"cutoff": cutoff}), visual_mod.instant(cutoff), [path],
+    )["ready_classes"] == [parent["name"]]
 
 
 def test_partial_direct_rescans_revoke_retained_direct_and_inverse_hits(
     visual_mod, tmp_path,
 ):
-    from test_t1_class_drilldown_gate import export_at
+    from test_t1_class_drilldown_gate import export_at, write_private_json
 
     from trend_v3.paper_approval import wave_readiness
     from trend_v3.paper_visual_revision import confirmed_children
@@ -1615,6 +1754,28 @@ def test_partial_direct_rescans_revoke_retained_direct_and_inverse_hits(
         DAY, (projection, {}, {"cutoff": cutoff}), visual_mod.instant(cutoff), [path],
     )
     assert parent["name"] in wave["pending_drill_classes"]
+    new_retained = [
+        retained[name] | {"observed_at": cutoff} for name in (direct, inverse)
+    ]
+    legacy = write_private_json(
+        path.with_name(f"visual-evidence-pool-{args.launch}.json"),
+        {"subpool_observations": new_retained},
+    )
+    raw = collection_recovery.load_daily_pool(path, DAY)
+    assert confirmed_children(
+        manifest, "short", raw["subpool_observations"], other_leaves=new_retained,
+        prior_manifests=raw["member_observations"],
+    ) is None
+    assert confirmed_children(
+        manifest, "short", new_retained, other_leaves=raw["subpool_observations"],
+        prior_manifests=raw["member_observations"],
+    ) is None
+    combined = wave_readiness(
+        DAY, (projection, {}, {"cutoff": cutoff}), visual_mod.instant(cutoff),
+        [legacy, path],
+    )
+    assert combined["pending_drill_classes"] == [parent["name"]]
+    assert combined["ready_classes"] == []
     query = {k: v for k, v in request.items() if k != "manifest"} | {
         "observed_at": cutoff,
     }
@@ -2148,6 +2309,80 @@ def test_missing_board_original_keeps_calendar_revision_invalidated(
     submit(22, [hk, cn], initial_targets)
     restored = export_at(visual_mod, args, f"{TRADE_DAY}T22:05+08:00")["classes"]
     assert restored[hk["name"]]["complete"]
+
+
+@pytest.mark.parametrize("supplement_cn", [False, True])
+def test_composite_export_applies_board_calendar_gap_without_reuse_updates(
+    visual_mod, tmp_path, supplement_cn,
+):
+    from test_daily_tab_schedule import membership, record_fixture_originals
+    from test_t1_class_drilldown_gate import export_at
+
+    from trend_v3.market_calendars import builtin_applicability
+
+    cli = offline_hourly_cli(tmp_path)
+    original, _ = hk_frames(cli.evidence)
+    parent = group(
+        "跨市场组合", market=None, version="v2", strength=86, temperature="热",
+        data_date=TRADE_DAY,
+    )
+    builtin = builtin_applicability(DAY)
+    initial = {
+        field: {market: builtin[field][market] for market in ("HK", "CN")}
+        for field in ("targets", "target_evidence")
+    }
+
+    def submit(hour, row, calendar):
+        entry = offline_hourly_cli(tmp_path, slot=f"{TRADE_DAY}T{hour}:00+08:00")
+        source = original(f"composite-board-{hour}")
+        at = f"{TRADE_DAY}T{hour}:01:00+08:00"
+        proof = board(at[:19], at, [row]) | {
+            "source": source, "tail_evidence": source, "applicability": calendar,
+        }
+        record_fixture_originals(entry.day_dir, proof)
+        request = entry.write(tmp_path / "calendar-board.json", proof)
+        result = entry.call("board", request)
+        return entry, result
+
+    submit(18, parent | {"version": "v1"}, initial)
+    entry, observed = submit(19, parent, initial)
+    assert observed["candidates"] == [parent["name"]]
+    frame = original("composite-members")
+    rows = [
+        member(
+            code, market=market, data_date=TRADE_DAY, strength=87, temperature="热",
+            signals=["温转热"], source=frame, detail_source=original(code),
+        )
+        for market, code in (("HK", "00005"), ("CN", "600519"))
+    ]
+    proof = membership(
+        parent["name"], f"{TRADE_DAY}T19:02:00", rows, class_version="v2",
+        page_timestamp=f"{TRADE_DAY}T19:01:00+08:00", source=frame, tail_evidence=frame,
+    )
+    result = entry.call("members", entry.write(tmp_path / "composite.json", proof))
+    assert result["complete"]
+    args = replay_args(cli.evidence, "21")
+
+    def hits(at):
+        exported = export_at(visual_mod, args, f"{TRADE_DAY}T{at}+08:00")
+        scan = exported["classes"][parent["name"]]
+        return (
+            {row["instrument_id"] for row in scan["drilldown_candidates"]},
+            {row["instrument_id"] for row in scan["missing_date_proof_members"]},
+        )
+
+    assert hits("19:30") == ({"00005", "600519"}, set())
+    submit(20, parent, {"targets": {"HK": None}})
+    supplement = {field: {"CN": initial[field]["CN"]} for field in initial}
+    submit(21, parent, supplement if supplement_cn else {})
+    (entry.day_dir / "frames/composite-board-20.png").unlink()
+    pool = collection_recovery.load_daily_pool(entry.day_dir / "pool", DAY)
+    assert not pool.get("_metadata_records", {}).get("calendar_updates")
+    assert hits("21:05") == ({"600519"}, {"00005"})
+    assert hits("19:30") == ({"00005", "600519"}, set())
+    restore_hk = {field: {"HK": initial[field]["HK"]} for field in initial}
+    submit(22, parent, restore_hk)
+    assert hits("22:05") == ({"00005", "600519"}, set())
 
 
 def test_missing_intermediate_board_original_does_not_restore_old_epoch(

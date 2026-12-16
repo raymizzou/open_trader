@@ -438,19 +438,16 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=(),
             binding = retained_subpool_anchor(
                 manifest, prior_manifests, name, direction, since=since,
             )
-        direct = [
-            (stamp, leaf) for leaf in leaves if leaf.get(kind) == name
-            and (stamp := instant(leaf.get("observed_at"))) is not None
-            and kind == "subpool" and direct_subpool_binding(leaf, manifest, since)
-        ]
         anchor = instant(binding[0]) if binding else None
-        readings = direct or [
+        readings = [
             (stamp, leaf)
             for leaf in leaves
             if leaf.get(kind) == name
             and (stamp := instant(leaf.get("observed_at"))) is not None
-            and anchor is not None
-            and stamp >= anchor
+            and (
+                (anchor is not None and stamp >= anchor)
+                or (kind == "subpool" and direct_subpool_binding(leaf, manifest, since))
+            )
         ]
         bindings = [binding]
         if kind == "subpool" and name in manifest.get("retained_manifest_anchors", {}):
@@ -466,6 +463,11 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=(),
                 )) is not None
             ):
                 readings.append((stamp, child))
+        direct = [
+            (stamp, leaf) for stamp, leaf in readings
+            if kind == "subpool" and direct_subpool_binding(leaf, manifest, since)
+        ]
+        readings = direct or readings
         if not readings:
             return None
         latest = max(at for at, _ in readings)
