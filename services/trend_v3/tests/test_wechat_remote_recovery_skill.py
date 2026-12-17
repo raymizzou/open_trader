@@ -5912,7 +5912,8 @@ def test_scheduled_recovery_rejects_other_round_state_paths(
     "normal", "two-targets", "foreground-changed", "login-alongside-main",
     "close-failed", "already-open", "open-timeout", "same-window",
     "interrupted", "pause-after-close", "legacy-first", "close-probe-unavailable",
-    "reopen-target-unverified", "different-window-number",
+    "reopen-target-unverified", "different-window-number", "async-close",
+    "close-target-unverified", "close-different-window",
 ])
 def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
     tmp_path, monkeypatch, condition,
@@ -5934,9 +5935,12 @@ def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
     login = main | {"window_number": 8, "width": 450, "height": 480}
     ui = SimpleNamespace(windows=[target, main], at=0.0, next_status=None)
     actions = []
+    absence_checks = []
 
     def probe(*, expected_pid, timeout=3.0, absent_window_key=None):
         assert expected_pid == 101
+        if absent_window_key is not None:
+            absence_checks.append((absent_window_key, ui.at))
         if ui.next_status:
             status = ui.next_status
             ui.next_status = None
@@ -5957,7 +5961,12 @@ def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
             raise KeyboardInterrupt
         if condition == "close-failed":
             return False
-        ui.windows = [main]
+        if condition == "close-target-unverified":
+            ui.windows = [target, target | {"window_number": 25}, main]
+        elif condition == "close-different-window":
+            ui.windows = [target | {"window_number": 25}, main]
+        elif condition != "async-close":
+            ui.windows = [main]
         if condition == "close-probe-unavailable":
             ui.next_status = "probe_unavailable"
         if condition == "pause-after-close":
@@ -5985,6 +5994,8 @@ def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
 
     def sleep(delay):
         ui.at += delay
+        if condition == "async-close" and ui.at == 0.5:
+            ui.windows = [main]
 
     claim = dict(
         executable=OFFICIAL_WECHAT, wechat_pid=101,
@@ -6019,7 +6030,7 @@ def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
         with pytest.raises(KeyboardInterrupt):
             recover()
         assert recover()["status"] == "stopped"
-    elif condition == "normal":
+    elif condition in {"normal", "async-close"}:
         assert recover() == {
             "status": "recovered", "old_window_key": "102:42",
             "new_window_key": "102:43",
@@ -6033,18 +6044,24 @@ def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
             "claim", state, claim, probe=probe, clock=lambda: now,
         )
     if condition in {
-        "normal", "already-open", "open-timeout", "same-window",
+        "normal", "async-close", "already-open", "open-timeout", "same-window",
         "reopen-target-unverified", "different-window-number",
     }:
         assert actions == ["close", "reopen"]
     elif condition in {
         "close-failed", "interrupted", "pause-after-close", "close-probe-unavailable",
+        "close-target-unverified", "close-different-window",
     }:
         assert actions == ["close"]
     else:
         assert actions == []
-    if condition in {"close-probe-unavailable", "reopen-target-unverified"}:
+    if condition in {
+        "close-probe-unavailable", "close-target-unverified", "close-different-window",
+        "reopen-target-unverified",
+    }:
         assert ui.at == 0
+    if condition == "async-close":
+        assert absence_checks == [("102:42", 0.5)]
 
     if condition == "normal":
         monkeypatch.setitem(sys.modules, "daily_release", None)

@@ -682,7 +682,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             stamp = time.time() if now is None else now
             if not authorize():
                 raise SyncDenied("report/share/destination changed after upload check")
-            if copier.cloud_state == "dataless" or not target_matches(folder, entry):
+            if copier.cloud_state == "dataless":
                 if (
                     entry["sha256"] != digest
                     or not target_confirmed_cold(folder, entry)
@@ -709,6 +709,13 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 if manual_only:
                     result["manual_delivery"] = "pending"
                 return result
+            if not target_matches(folder, entry):
+                if (
+                    entry["sha256"] == digest
+                    and target_confirmed_cold(folder, entry)
+                ):
+                    raise CloudDatalessError("existing cloud report is dataless")
+                raise SyncDenied("report/share/destination changed after upload check")
             if result["uploaded"]:
                 entry["status"] = "uploaded"
                 if manifest_matches:

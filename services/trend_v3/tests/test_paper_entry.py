@@ -6961,7 +6961,10 @@ def test_dataless_uploaded_report_preserves_receipt_without_sync_denied_or_fake_
     assert target.exists() and target.stat().st_nlink == 1
 
 
-@pytest.mark.parametrize("event", ["eviction", "after-upload", "tamper", "io-error"])
+@pytest.mark.parametrize("event", [
+    "mid-read-eviction", "post-upload-eviction", "tamper", "read-error",
+    "overwrite-and-evict",
+])
 def test_confirmed_cloud_target_changes_during_upload_verification(
     tmp_path, monkeypatch, delivery_host, event,
 ):
@@ -6981,28 +6984,36 @@ def test_confirmed_cloud_target_changes_during_upload_verification(
 
     def query(path):
         if path == target:
-            if event == "tamper":
+            if event in {"tamper", "overwrite-and-evict"}:
                 target.write_bytes(b"tampered bytes")
-            elif event != "after-upload":
+            if event not in {"tamper", "post-upload-eviction"}:
                 cloud_fs.evicted = True
-                if event == "io-error":
+                if event == "read-error":
                     cloud_fs.read_error = errno.EACCES
         return metadata(path)
 
     def final_poll(copier, **options):
         result = retry(copier, **options)
-        if event == "after-upload":
+        if event == "post-upload-eviction":
             cloud_fs.evicted = True
         return result
 
     monkeypatch.setattr(delivery_host, "metadata", query)
     monkeypatch.setattr(delivery_host, "retry_sync", final_poll)
-    if event in {"tamper", "io-error"}:
+    if event in {"tamper", "read-error"}:
         with pytest.raises(sync.SyncDenied):
             delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 1)
         assert json.loads(upload.read_bytes())["uploaded"] is False
         return
-    result = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 1)
+    with pytest.raises(sync.CloudDatalessError):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 1)
+    assert upload.read_bytes() == receipt
+    status = json.loads((state / f"{DAY}.host-status.json").read_bytes())
+    assert (status["status"], status["reason"]) == ("pending", "CloudDatalessError")
+    if event == "overwrite-and-evict":
+        assert target.read_bytes() == b"tampered bytes"
+        return
+    result = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 2)
     assert result["uploaded"] is True and result["bytes_verified"] is False
     assert result["cloud_state"] == "dataless" and upload.read_bytes() == receipt
 

@@ -1208,9 +1208,9 @@ def recover_unresponsive_window(
             raise ValueError("official logged-in WeChat is unverified")
         return observation
 
-    def wait_for(pid, accept, *, absent=None):
+    def wait_for(pid, accept):
         while True:
-            observation = observe(pid, absent=absent)
+            observation = observe(pid)
             if accept(observation):
                 return observation
             sleep(min(poll_interval, remaining()))
@@ -1274,10 +1274,10 @@ def recover_unresponsive_window(
             require_scheduled_recovery(path, home, clock())
             if not closer(pid, old.window_key, timeout=remaining()):
                 raise ValueError("verified mini-program window did not close")
-            wait_for(
-                pid, lambda value: value.status == "mini_program_closed",
-                absent=old.window_key,
-            )
+            while (observation := observe(pid)) == old:
+                sleep(min(poll_interval, remaining()))
+            if observation.status != "mini_program_closed":
+                raise ValueError("WeChat window changed while closing")
             require_ordinary_recovery(clock())
             recorded["status"] = "reopen_once"
             write_probe_state(path, recorded)

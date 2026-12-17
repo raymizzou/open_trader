@@ -988,7 +988,8 @@ class VersionedCopy:
 
     def upload(self, digest):
         self.cloud_state = None
-        if target_matches(self.dest.parent, self.entry):
+        started_hot = target_matches(self.dest.parent, self.entry)
+        if started_hot:
             if not self.uploaded(self.dest):
                 return False
             try:
@@ -1007,6 +1008,8 @@ class VersionedCopy:
             or not self.authorize()
         ):
             raise SyncDenied("current host destination changed")
+        if started_hot:
+            raise CloudDatalessError("existing cloud report is dataless")
         self.cloud_state = "dataless"
         return True
 
