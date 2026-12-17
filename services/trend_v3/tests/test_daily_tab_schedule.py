@@ -9,6 +9,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timedelta
+from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 from threading import Event
@@ -406,6 +407,465 @@ def test_previous_day_1600_opens_one_report_tab_and_sends_first_ui_action(host):
         "paper_cli", "board-data API fallback",
     ))
     assert list(host.root.glob("reports/*.html")) == []
+
+
+def capture_command(prompt):
+    entry = re.search(r"^(.*hourly_visual\.py .* prepare-capture(?: --frozen-only)?)$",
+                      prompt, re.M)
+    assert entry is not None, "hourly notice must include the complete capture command"
+    return shlex.split(entry[1])
+
+
+def run_capture_command(host, command, now, *, error=None):
+    clock = """
+import datetime
+import pathlib
+import runpy
+import sys
+
+now, script, *arguments = sys.argv[1:]
+sys.argv = [script, *arguments]
+sys.path.insert(0, str(pathlib.Path(script).parent))
+
+class Clock(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls.fromisoformat(now).astimezone(tz)
+
+main = runpy.run_path(script)["main"]
+main.__globals__["datetime"] = Clock
+raise SystemExit(main())
+"""
+    result = host.run_offline(
+        [command[0], "-B", "-c", clock, now, *command[1:]],
+        capture_output=True, text=True, timeout=10,
+        env=os.environ | {"HOME": str(host.home)},
+    )
+    if error:
+        assert result.returncode == 1 and error in result.stderr, result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def test_capture_from_scheduled_and_frozen_prompts(host):
+    captures = host.root / "report-captures"
+    for wake, now, mode in (
+        ("2026-12-01T16:00:00", "2026-12-01T16:05+08:00", "normal"),
+        ("2026-12-02T08:00:00", "2026-12-02T08:05+08:00", "frozen_only"),
+    ):
+        before = list(captures.iterdir()) if captures.exists() else []
+        host.tick(wake)
+        prompt = host.actions.events[-1][1]
+        if mode == "frozen_only":
+            assert "不要打开微信" in prompt
+        command = capture_command(prompt)
+        status = command[:command.index("prepare-capture")] + ["status"]
+        assert run_capture_command(host, status, now) == {"status": "ready"}
+        assert (list(captures.iterdir()) if captures.exists() else []) == before
+        prepared = run_capture_command(host, command, now)
+        capture_root = Path(prepared["capture_root"])
+        assert capture_root.parent == captures
+        assert prepared["mode"] == mode
+        assert Path(prepared["capture_revision"]) == (
+            capture_root / "reports/_evidence/2026-12-02/v01"
+        )
+        assert Path(prepared["frames"]) == (
+            capture_root / "reports/_evidence/2026-12-02/frames"
+        )
+        for key in ("capture_root", "capture_revision", "frames", "inbox"):
+            assert Path(prepared[key]).is_dir()
+            assert Path(prepared[key]).stat().st_mode & 0o777 == 0o700
+    assert not (host.root / "reports/_evidence/2026-12-02/v01").exists()
+
+
+def test_capture_preserves_unique_slot_and_launch(host, replacement):
+    first = capture_command(host.actions.events[-1][1])
+    original = run_capture_command(host, first, "2026-12-01T16:05+08:00")
+    host.tick("2026-12-02T08:00:00")
+    second = capture_command(host.actions.events[-1][1])
+    later = run_capture_command(host, second, "2026-12-02T08:10+08:00")
+    reopened_at = datetime.fromisoformat("2026-12-02T08:20+08:00")
+    assert host.launcher.replace_tab(
+        host.home, host.root, replacement.day, reopened_at,
+    ) == "replacement active; terminal=t2"
+    notice = host.actions.events[-1][1]
+    third = capture_command(notice)
+    reopened = run_capture_command(host, third, reopened_at.isoformat())
+    assert len({result["capture_root"] for result in (original, later, reopened)}) == 3
+    assert all(Path(result["capture_revision"]).is_dir()
+               for result in (original, later, reopened))
+    run_capture_command(
+        host, second, reopened_at.isoformat(), error="host launch receipt",
+    )
+    no_wake = third.copy()
+    no_wake[no_wake.index("--slot") + 1] = "2026-12-02T09:00+08:00"
+    run_capture_command(
+        host, no_wake, "2026-12-02T09:10+08:00", error="reserved hourly wake",
+    )
+    rounds = host.root / "reports/_evidence" / replacement.day / ".hourly-rounds"
+    current_launch = third[third.index("--launch") + 1]
+    assert str(rounds / current_launch / "2026-12-02T08:00+08:00") in notice
+    assert not rounds.exists()
+
+
+def frame_record(directory, name, data, observed_at):
+    frame = directory / name
+    frame.write_bytes(data)
+    frame.chmod(0o600)
+    return {
+        "path": name, "sha256": sha256(data).hexdigest(), "observed_at": observed_at,
+    }
+
+
+def stage_capture(host, command, capture, records, now, *, error=None, cutoff=None):
+    manifest = Path(capture["inbox"]) / "stage-input.json"
+    data = {"records": records}
+    if cutoff is not None:
+        data["cutoff"] = cutoff
+    host.write_private(manifest, data)
+    hourly = command[:command.index("prepare-capture")]
+    return run_capture_command(
+        host, [*hourly, "stage-frames", str(manifest)], now, error=error,
+    )
+
+
+def test_capture_archives_verified_frame_without_aliasing_history(host):
+    host.tick("2026-12-01T16:00:00")
+    command = capture_command(host.actions.events[-1][1])
+    now = "2026-12-01T16:15+08:00"
+    capture = run_capture_command(host, command, now)
+    originals = Path(capture["inbox"])
+    name = "board.png"
+    when = "2026-12-01T16:09+08:00"
+    record = frame_record(originals, name, b"new source frame", when)
+    history = host.root / "reports/_evidence/2026-12-02/frames"
+    history.mkdir(mode=0o700, parents=True)
+    frame_record(history, name, b"historical frame", "2026-12-01T16:03+08:00")
+    archived = history / name
+    historical_link = history / "existing-link.png"
+    historical_link.hardlink_to(archived)
+
+    staged = stage_capture(host, command, capture, [record], now)
+    [bound] = staged["records"]
+    assert len(Path(bound["path"]).parts) == 2
+    assert bound["path"] != f"frames/{name}"
+    assert staged["mapping"] == {name: bound["path"]}
+    assert bound["sha256"] == record["sha256"] and bound["observed_at"] == when
+    isolated = Path(capture["frames"]) / Path(bound["path"]).name
+    assert (
+        isolated.read_bytes() == (originals / name).read_bytes() == b"new source frame"
+    )
+    assert isolated.stat().st_mode & 0o777 == 0o600
+    assert isolated.stat().st_nlink == 1 and not isolated.samefile(originals / name)
+    assert archived.read_bytes() == historical_link.read_bytes() == b"historical frame"
+    assert archived.stat().st_nlink == 2 and archived.samefile(historical_link)
+
+
+def test_capture_rejects_invalid_source_before_publication(host):
+    host.tick("2026-12-01T16:00:00")
+    command = capture_command(host.actions.events[-1][1])
+    now = "2026-12-01T16:15+08:00"
+    capture = run_capture_command(host, command, now)
+    inbox = Path(capture["inbox"])
+    official = host.root / "reports/_evidence/2026-12-02/frames"
+    official.mkdir(mode=0o700, parents=True)
+    when = "2026-12-01T16:09+08:00"
+    original = frame_record(official, "official.png", b"official", when)
+    own = frame_record(inbox, "own.png", b"independent original", when)
+    (inbox / "link.png").symlink_to(official / "official.png")
+    for record, reason in (
+        (own | {"sha256": "0" * 64}, "unverified"),
+        (original | {"path": str(official / "official.png")}, "flat inbox"),
+        (original | {"path": "../official.png"}, "flat inbox"),
+        (original | {"path": "link.png"}, "symbolic link"),
+    ):
+        stage_capture(host, command, capture, [record], now, error=reason)
+    assert not list(Path(capture["frames"]).iterdir())
+    assert list(official.iterdir()) == [official / "official.png"]
+    assert (official / "official.png").read_bytes() == b"official"
+
+
+def test_capture_separates_rebind_from_formal_root(host):
+    case = same_day_revision_fixture(host, previous="v01")
+    # The fixture is an earlier verified revision. The installed normal entry
+    # receives the next notice at the real 11:00 wake for the same report day.
+    host.launcher.probe_wechat_window = lambda: (
+        host.launcher.daily_wechat_probe.ProbeResult("healthy")
+    )
+    host.tick("2026-12-14T11:00:00")
+    command = capture_command(host.actions.events[-1][1])
+    capture = run_capture_command(host, command, "2026-12-14T11:15+08:00")
+    candidate = Path(capture["capture_revision"])
+    capture_root = Path(capture["capture_root"])
+    output = Path(capture["rebind_output"])
+    assert capture["previous_revision"] == "v01"
+    assert candidate == capture_root / "reports/_evidence/2026-12-14/v02"
+    assert not output.exists() and output.parent.stat().st_mode & 0o777 == 0o700
+    assert not (output.is_relative_to(host.root) or output.is_relative_to(capture_root))
+    for source, destination in (
+        (case.candidate, candidate), (case.capture_frames, Path(capture["frames"])),
+    ):
+        for path in source.iterdir():
+            copy = destination / path.name
+            copy.write_bytes(path.read_bytes())
+            copy.chmod(0o600)
+    preserved = {path: path.read_bytes() for directory in (case.prior, candidate)
+                 for path in directory.iterdir() if path.is_file()}
+    result = host.run_offline(
+        [*case.command[:3], str(candidate), "--local", str(host.root),
+         "--reuse-revision", capture["previous_revision"], "--output", str(output)],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["visual_rebound_classes"] == ["BTC"]
+    rebound_frames = Path(capture["rebind_revision"]).parent / "frames"
+    assert (rebound_frames / "btc-members.jpg").read_bytes() == (
+        case.frames / "btc-members.jpg"
+    ).read_bytes()
+    assert all(path.read_bytes() == raw for path, raw in preserved.items())
+
+
+def test_capture_preflight_does_not_consume_or_reset_publication(host):
+    case = same_day_revision_fixture(host, previous="v01")
+    host.launcher.probe_wechat_window = lambda: (
+        host.launcher.daily_wechat_probe.ProbeResult("healthy")
+    )
+    host.tick("2026-12-14T11:00:00")
+    command = capture_command(host.actions.events[-1][1])
+    launch = command[command.index("--launch") + 1]
+    official = case.prior.parent
+    pointer = official / "latest-revision.json"
+    pending = official / "publication-pending.json"
+    publication_record = (
+        official / ".hourly-rounds" / launch / "2026-12-14T11:00+08:00"
+        / "publication.json"
+    )
+    host.write_private(pointer, {"report_date": case.day, "revision": "v01"})
+    host.write_private(pending, {"baseline": "v01", "target": "v02"})
+    host.write_private(publication_record, {"calls": 1, "retry_used": True})
+    preserved = {
+        path: path.read_bytes() for path in (pointer, pending, publication_record)
+    }
+    html = host.root / "reports" / f"{case.day}.html"
+    preserved[html] = html.read_bytes()
+    now = "2026-12-14T11:15+08:00"
+    run_capture_command(host, command, now, error="publication intent")
+    assert all(path.read_bytes() == raw for path, raw in preserved.items())
+    assert not (host.root / "report-captures").exists()
+    assert not (official / "v02").exists()
+
+    pending.unlink()
+    host.write_private(pointer, {"report_date": case.day, "revision": "v02"})
+    run_capture_command(host, command, now, error="pointer does not match")
+    assert publication_record.read_bytes() == preserved[publication_record]
+    assert html.read_bytes() == preserved[html] and not (official / "v02").exists()
+
+
+def test_capture_obeys_active_wake_and_recovery(host):
+    host.tick("2026-12-01T16:00:00")
+    opening = capture_command(host.actions.events[-1][1])
+    run_capture_command(
+        host, opening, "2026-12-01T17:00+08:00", error="outside the active hourly wake",
+    )
+    assert host.skill("board", {
+        "observed_at": "2026-12-01T16:03+08:00",
+        "blocker": "login_security", "source": "fixture/login-prompt",
+    })["status"] == "login_security"
+    probe = host.launcher.daily_wechat_probe
+    host.launcher.probe_wechat_window = lambda: probe.ProbeResult(
+        "window_visible", "18:20",
+    )
+    assert host.tick("2026-12-01T17:00:00") == "scheduled notice submitted"
+    notice = host.actions.events[-1][1]
+    command = capture_command(notice)
+    now = "2026-12-01T17:06+08:00"
+    run_capture_command(host, command, now, error="paused")
+    assert not (host.root / "report-captures").exists()
+    token = re.search(r"recover --reverify-token ([0-9a-f]{32})", notice)[1]
+    evidence = host.root / "reverify-evidence.json"
+    host.write_private(evidence, board(
+        "2026-12-01T17:05:00", "2026-12-01T17:00+08:00", [group("美元")],
+    ))
+    args = command[:command.index("prepare-capture")]
+    assert run_capture_command(host, [
+        *args, "recover", "--reverify-token", token, str(evidence),
+    ], now)["status"] == "recovered"
+    assert run_capture_command(host, command, now)["mode"] == "normal"
+
+    assert host.skill("board", {
+        "observed_at": "2026-12-01T17:12+08:00",
+        "blocker": "login_security", "source": "fixture/pending-qr",
+        "qr_cleanup_pending": True,
+    })["status"] == "login_security"
+    host.launcher.probe_wechat_window = lambda: probe.ProbeResult(
+        "mini_program_closed", login_window_visible=True,
+    )
+    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
+    notice = host.actions.events[-1][1]
+    assert "不要打开微信" in notice and "零趋势动物 API" in notice
+    frozen = capture_command(notice)
+    now = "2026-12-02T08:10+08:00"
+    capture = run_capture_command(host, frozen, now)
+    assert capture["mode"] == "frozen_only"
+    record = frame_record(Path(capture["inbox"]), "fresh.png", b"new", now)
+    stage_capture(host, frozen, capture, [record], now, error="only prior observations")
+
+    assert host.skill("board", {
+        "observed_at": now, "blocker": "login_security", "source": "fixture/challenge",
+        "hard_stop": True, "refresh_blocker": True,
+    })["status"] == "login_security"
+    run_capture_command(host, frozen, now, error="hard stop")
+
+
+def test_capture_stages_prior_verified_observations(host):
+    day = "2026-12-02"
+    host.tick("2026-12-01T16:00:00")
+    host.skill("board", board("2026-12-01T16:01:00", "2026-12-01T15:30+08:00", [
+        group("A", version="a0"), group("B", version="b0"),
+    ]))
+    host.tick("2026-12-01T21:00:00")
+    command = capture_command(host.actions.events[-1][1])
+    now = "2026-12-01T21:10+08:00"
+    capture = run_capture_command(host, command, now)
+    frames = Path(capture["frames"])
+    inbox = Path(capture["inbox"])
+    recorded = stage_capture(host, command, capture, [
+        frame_record(inbox, "board.png", b"same-day board", "2026-12-01T21:01+08:00"),
+        frame_record(inbox, "a.png", b"complete A", "2026-12-01T21:02+08:00"),
+        frame_record(inbox, "b.png", b"complete B", "2026-12-01T21:03+08:00"),
+    ], now)
+    refs = recorded["mapping"]
+    original_manifest = Path(capture["capture_revision"]) / "visual-originals.json"
+    host.write_private(original_manifest, {
+        "report_date": day, "revision": "v01", "source_release": PIN,
+        "cutoff": now, "records": recorded["records"],
+    })
+    original_manifest_bytes = original_manifest.read_bytes()
+    page = "2026-12-01T20:30+08:00"
+    rows = [group(name, version="published") | {"source": refs["board.png"]}
+            for name in ("A", "B")]
+    assert host.skill("board", board("2026-12-01T21:01:00", page, rows) | {
+        "source": refs["board.png"], "tail_evidence": refs["board.png"],
+    })["candidates"] == ["A", "B"]
+    for name, frame, time in (("A", "a.png", "21:02"), ("B", "b.png", "21:03")):
+        result = host.skill("members", membership(
+            name, f"2026-12-01T{time}:00", [member(f"{name}-ETF", source=refs[frame])],
+            source=refs[frame], tail_evidence=refs[frame],
+        ))
+        assert result["complete"] is True
+
+    # B's historical pointer still exists, but its original bytes are unavailable.
+    (frames.parent / refs["b.png"]).unlink()
+    host.tick("2026-12-02T08:00:00")
+    frozen = capture_command(host.actions.events[-1][1])
+    cutoff = "2026-12-02T08:08+08:00"
+    exported = host.run_offline(
+        visual_export_command(host, cutoff), capture_output=True, text=True, timeout=10,
+    )
+    assert exported.returncode == 0, exported.stderr
+    visual = json.loads(exported.stdout)
+    assert {name: fact["source"] for name, fact in visual["classes"].items()} == {
+        "A": refs["a.png"], "B": refs["b.png"],
+    }
+    next_capture = run_capture_command(host, frozen, cutoff)
+    result = stage_capture(
+        host, frozen, next_capture, recorded["records"], cutoff, cutoff=cutoff,
+    )
+    assert {name for name, fact in visual["classes"].items()
+            if fact["source"] in result["mapping"]} == {"A"}
+    assert set(result["pending"]) == {refs["b.png"]}
+    original = next(record for record in recorded["records"]
+                    if record["path"] == refs["a.png"])
+    rebound = next(record for record in result["records"]
+                   if record["path"] == result["mapping"][refs["a.png"]])
+    assert rebound["observed_at"] == original["observed_at"]
+    assert rebound["sha256"] == original["sha256"]
+    copy = Path(next_capture["frames"]).parent / rebound["path"]
+    assert copy.read_bytes() == b"complete A" and copy.stat().st_nlink == 1
+    assert original_manifest.read_bytes() == original_manifest_bytes
+    assert (frames.parent / refs["a.png"]).read_bytes() == b"complete A"
+
+
+@pytest.mark.parametrize("archive", [
+    "verified", "digest_conflict", "time_conflict", "unbound", "hardlink",
+    "both_missing", "staged_corrupt",
+])
+def test_capture_uses_verified_archive_when_prior_frame_missing(
+    host, monkeypatch, archive,
+):
+    day = "2026-12-14"
+    probe = host.launcher.daily_wechat_probe
+    monkeypatch.setattr(
+        host.launcher, "probe_wechat_window",
+        lambda: probe.ProbeResult("window_visible"),
+    )
+    host.tick("2026-12-13T16:00:00")
+    host.tick(f"{day}T10:00:00")
+    earlier_command = capture_command(host.actions.events[-1][1])
+    past_cutoff = f"{day}T10:15:00+08:00"
+    observed = f"{day}T10:02:00+08:00"
+    earlier = run_capture_command(host, earlier_command, past_cutoff)
+    image = b"verified BTC board"
+    frame = frame_record(Path(earlier["inbox"]), "board.png", image, observed)
+    earlier_result = stage_capture(host, earlier_command, earlier, [frame], past_cutoff)
+    [original] = earlier_result["records"]
+    ref = original["path"]
+    staged = Path(earlier["frames"]).parent / ref
+    staged_originals = Path(earlier["capture_revision"]) / "visual-originals.json"
+    host.write_private(staged_originals, {
+        "report_date": day, "revision": "v01", "source_release": PIN,
+        "cutoff": past_cutoff, "records": [original],
+    })
+    page = f"{day}T08:00:00+08:00"
+    host.skill("board", board(
+        f"{day}T10:02:00", page,
+        [group("BTC", data_date="2026-12-13") | {"source": ref}],
+    ) | {"source": ref, "tail_evidence": ref})
+
+    archived_bytes = b"different BTC board" if archive == "digest_conflict" else image
+    archived_record = original | {"sha256": sha256(archived_bytes).hexdigest()}
+    if archive == "time_conflict":
+        archived_record["observed_at"] = f"{day}T10:01:00+08:00"
+    case = same_day_revision_fixture(
+        host, previous="v01",
+        archived_board=None if archive == "unbound" else archived_record,
+    )
+    official = case.frames.parent / ref
+    if archive != "both_missing":
+        frame_record(case.frames, official.name, archived_bytes, observed)
+    if archive == "hardlink":
+        (case.frames / "historic-link.png").hardlink_to(official)
+    if archive == "staged_corrupt":
+        staged.write_bytes(b"invalid staged bytes")
+    else:
+        staged.unlink()
+
+    host.tick(f"{day}T11:00:00")
+    command = capture_command(host.actions.events[-1][1])
+    cutoff = f"{day}T11:05:00+08:00"
+    prepared = run_capture_command(host, command, cutoff)
+    assert prepared["previous_revision"] == "v01"
+    preserved = {
+        path: (path.read_bytes(), path.stat().st_nlink)
+        for path in (*case.prior.iterdir(), *case.frames.iterdir(), staged_originals)
+    }
+    result = stage_capture(host, command, prepared, [original], cutoff, cutoff=cutoff)
+    assert all((path.read_bytes(), path.stat().st_nlink) == before
+               for path, before in preserved.items())
+    if archive != "verified":
+        assert set(result["pending"]) == {ref} and not result["mapping"]
+        assert not list(Path(prepared["frames"]).iterdir())
+        return
+    assert not result["pending"]
+    [recovered] = result["records"]
+    assert result["mapping"] == {ref: recovered["path"]}
+    assert recovered["path"] != ref
+    assert recovered["sha256"] == sha256(image).hexdigest()
+    assert recovered["observed_at"] == observed
+    copy = Path(prepared["frames"]).parent / recovered["path"]
+    assert copy.read_bytes() == image
+    assert copy.stat().st_nlink == 1 and not copy.samefile(official)
 
 
 
@@ -3540,7 +4000,9 @@ def test_replace_tab_isolates_launch_scoped_visual_evidence_pools(host, replacem
     assert len(list(host.root.rglob("*hourly*.json"))) == 1
 
 
-def same_day_revision_fixture(host, gap=None, *, child_kind=None):
+def same_day_revision_fixture(
+    host, gap=None, *, child_kind=None, previous="v02", archived_board=None,
+):
     from hashlib import sha256
 
     from test_paper_entry import private_input
@@ -3550,12 +4012,13 @@ def same_day_revision_fixture(host, gap=None, *, child_kind=None):
 
     day = "2026-12-14"
     day_dir = host.root / "reports/_evidence" / day
-    prior = day_dir / "v02"
+    prior = day_dir / previous
+    next_revision = f"v{int(previous[1:]) + 1:02d}"
     frames = day_dir / "frames"
     frames.mkdir(parents=True, mode=0o700)
     prior.mkdir(mode=0o700)
     capture = host.home / "revision-input"
-    candidate = capture / "reports/_evidence" / day / "v03"
+    candidate = capture / "reports/_evidence" / day / next_revision
     candidate.mkdir(parents=True, mode=0o700)
     capture_frames = candidate.parent / "frames"
     capture_frames.mkdir(mode=0o700)
@@ -3571,7 +4034,10 @@ def same_day_revision_fixture(host, gap=None, *, child_kind=None):
             "observed_at": f"{day}T{clock}:00+08:00",
         }
 
-    old_row, old_scan = captured("btc-board", "10:02"), captured("btc-members", "10:08")
+    old_row = archived_board
+    if old_row is None:
+        old_row = captured("btc-board", "10:02")
+    old_scan = captured("btc-members", "10:08")
     new_board = captured("new-board", "11:05", capture_frames)
     hk_scan = captured("hk-members", "11:09", capture_frames)
     btc = {
@@ -3641,12 +4107,12 @@ def same_day_revision_fixture(host, gap=None, *, child_kind=None):
     }
     old_envelope = {
         "report_date": day,
-        "revision": "v02",
+        "revision": previous,
         "source_release": PIN,
         "cutoff": f"{day}T10:15:00+08:00",
     }
     current_envelope = old_envelope | {
-        "revision": "v03",
+        "revision": next_revision,
         "cutoff": f"{day}T11:12:00+08:00",
     }
     prior_session = old_envelope | {
@@ -3810,7 +4276,7 @@ def same_day_revision_fixture(host, gap=None, *, child_kind=None):
     raw = private_input(prior, "reader-projection.json", report).read_bytes()
     draft = {
         "report_date": day,
-        "revision": "v02",
+        "revision": previous,
         "cutoff": report["cutoff"],
         "source": {"commit": PIN},
         "sources": files,
@@ -3818,7 +4284,7 @@ def same_day_revision_fixture(host, gap=None, *, child_kind=None):
         "projection_sha256": sha256(raw).hexdigest(),
     }
     private_input(prior, "selection-draft.json", draft)
-    binding = prepare_report_evidence(host.root, day, "v02", PIN)
+    binding = prepare_report_evidence(host.root, day, previous, PIN)
     fees = private_input(prior, "fees.json", {})
     reader = host.root / "reports" / f"{day}.html"
     reader.write_text("<html>Synthetic verified revision</html>")
@@ -3857,7 +4323,7 @@ def same_day_revision_fixture(host, gap=None, *, child_kind=None):
         "--local",
         str(host.root),
         "--reuse-revision",
-        "v02",
+        previous,
         "--output",
         str(output_root),
     ]
@@ -3871,7 +4337,7 @@ def same_day_revision_fixture(host, gap=None, *, child_kind=None):
         prior_session=prior_session,
         command=command,
         output_root=output_root,
-        output=output_root / "reports/_evidence" / day / "v03",
+        output=output_root / "reports/_evidence" / day / next_revision,
         capture_frames=capture_frames,
         report=report,
         draft=draft,
@@ -5381,6 +5847,121 @@ def test_replacement_hourly_slot_expires_while_persisting_send_intent(
     assert "opening hour elapsed" in result
     assert [tab["id"] for tab in host.actions.tabs] == ["tab-t2"]
     assert not intent_path.exists()
+
+
+@pytest.mark.parametrize("route", ["ordinary", "force", "incident"])
+def test_replacement_hourly_slot_expires_while_reserving_capture(
+    host, replacement, monkeypatch, route,
+):
+    from test_host_force_cutover import set_confirmed_outage
+
+    day = replacement.day
+    at = datetime.fromisoformat(f"{day}T10:59:59.900+08:00")
+    clock = SimpleNamespace(at=at)
+    global_marker = host.state / "scheduled-slot.json"
+    probe = host.launcher.daily_wechat_probe
+    if route == "incident":
+        set_confirmed_outage(host, day, at, monkeypatch)
+        incident_before = probe.read_probe_state(host.state / probe.PROBE_STATE)
+    else:
+        monkeypatch.setattr(
+            host.launcher, "probe_wechat_window",
+            lambda: probe.ProbeResult("window_visible"),
+        )
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    def finish_capture_reservation(path):
+        if path == global_marker and json.loads(path.read_bytes()).get("mode"):
+            clock.at = at + timedelta(milliseconds=150)
+
+    host.actions.on_kill = kill
+    host.actions.after_write = finish_capture_reservation
+    result = host.launcher.replace_tab(
+        host.home, host.root, day, at, clock=lambda: clock.at,
+        force=route != "ordinary", result_json=True,
+    )
+    assert clock.at.hour == 11
+    assert host.actions.send_args == []
+    assert result["complete"] and result["hourly_delivery"] == "skipped_expired"
+    assert not (host.state / f"{day}.replace-intent.json").exists()
+    if route != "ordinary":
+        marker = host.state / f"{day}.scheduled-slot.json"
+        assert json.loads(marker.read_bytes())["outcome"] == "skipped_expired"
+    if route == "incident":
+        assert probe.read_probe_state(host.state / probe.PROBE_STATE) == incident_before
+
+
+@pytest.mark.parametrize(("route", "change"), [
+    ("scheduled", "session"), ("force", "busy"), ("incident", "turn"),
+])
+def test_capture_reservation_precedes_final_destination_check(
+    host, replacement, monkeypatch, route, change,
+):
+    from test_host_force_cutover import change_test_conversation, set_confirmed_outage
+
+    day = replacement.day
+    at = datetime.fromisoformat(f"{day}T10:00:00+08:00")
+    global_marker = host.state / "scheduled-slot.json"
+    probe = host.launcher.daily_wechat_probe
+    if route == "incident":
+        set_confirmed_outage(host, day, at, monkeypatch)
+        incident_before = probe.read_probe_state(host.state / probe.PROBE_STATE)
+    else:
+        monkeypatch.setattr(
+            host.launcher, "probe_wechat_window",
+            lambda: probe.ProbeResult("window_visible"),
+        )
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    changed_terminal = None
+
+    def change_destination_after_write(path):
+        nonlocal changed_terminal
+        if path != global_marker or not json.loads(path.read_bytes()).get("mode"):
+            return
+        owner = json.loads(replacement.launch_path.read_bytes())
+        changed_terminal = owner["terminal"]
+        if change == "session":
+            [tab] = [item for item in host.actions.tabs if item["id"] == owner["tab"]]
+            change_test_conversation(tab)
+        elif change == "busy":
+            host.actions.status = "working"
+        else:
+            host.actions.events.append((changed_terminal, "fixture new turn"))
+
+    host.actions.on_kill = kill
+    host.actions.after_write = change_destination_after_write
+    if route == "scheduled":
+        result = host.launcher.scheduled(host.home, at)
+    else:
+        result = host.launcher.replace_tab(
+            host.home, host.root, day, at, clock=lambda: at,
+            force=True, result_json=True,
+        )
+    assert changed_terminal == ("t1" if route == "scheduled" else "t2")
+    assert host.actions.send_args == []
+    if route == "scheduled":
+        assert result == "original tab activity changed"
+        assert host.launcher.scheduled(host.home, at) == "slot already handled"
+        assert host.actions.send_args == []
+        return
+
+    assert result["hourly_delivery"] == "not_sent"
+    marker = host.state / f"{day}.scheduled-slot.json"
+    intent = host.state / f"{day}.replace-intent.json"
+    disposition = json.loads(marker.read_bytes())
+    assert disposition["outcome"] == "not_sent"
+    recorded = json.loads(intent.read_bytes())
+    assert recorded["hourly_sent"] is False
+    assert disposition["correction_token"] == recorded["confirmed_not_sent"]
+    if route == "incident":
+        assert probe.read_probe_state(host.state / probe.PROBE_STATE) == incident_before
 
 
 @pytest.mark.parametrize(

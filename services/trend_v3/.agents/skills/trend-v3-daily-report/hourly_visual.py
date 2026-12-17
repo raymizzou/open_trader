@@ -4,14 +4,18 @@ import argparse
 import hashlib
 import hmac
 import json
+import os
 import re
 import sys
+import uuid
 from collections import Counter
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
 from time import sleep
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from collection import (
@@ -44,6 +48,9 @@ from trend_v3.market_calendars import (  # noqa: E402
     market_component_floor,
 )
 from trend_v3.paper_authority import (  # noqa: E402
+    REVISION,
+    latest_report,
+    private_bytes,
     read_json,
     require_private_dir,
     scheduled_launch,
@@ -62,8 +69,15 @@ from trend_v3.paper_evidence import (  # noqa: E402
 from trend_v3.paper_evidence import identity as evidence_identity  # noqa: E402
 from trend_v3.paper_facts import hourly_scan_is_later, observation_product  # noqa: E402
 from trend_v3.paper_visual_revision import (  # noqa: E402
+    FRAME_FIELDS,
+    OBSERVATIONS,
+    bound_visual_pair,
     directory_ambiguous_names,
     directory_has_ambiguous_names,
+    frame_path,
+    original_index,
+    verify_frame,
+    write_capture_file,
 )
 
 TAIPEI = ZoneInfo("Asia/Taipei")
@@ -5534,6 +5548,280 @@ def reuse_command(state, args, payload, observed, launched_at):
     return plan
 
 
+def previous_capture_revision(root, day):
+    official = root / "reports/_evidence" / day
+    if official.resolve() != official:
+        raise ValueError("formal report evidence is not canonical")
+    if os.path.lexists(official / "publication-pending.json"):
+        raise ValueError("formal publication intent is pending; check the receipt")
+    revisions = {}
+    if official.exists():
+        for path in official.iterdir():
+            if REVISION.fullmatch(path.name):
+                number = int(path.name[1:])
+                if number < 1 or number in revisions:
+                    raise ValueError("conflicting formal revision numbers")
+                revisions[number] = path.name
+    if not revisions:
+        if os.path.lexists(official / "latest-revision.json") or os.path.lexists(
+            root / "reports" / f"{day}.html",
+        ):
+            raise ValueError("formal report has no verified revision")
+        return None, "v01"
+    latest = max(revisions)
+    previous = revisions[latest]
+    if (official / "latest-revision.json").is_symlink():
+        raise ValueError("formal revision pointer is a symbolic link")
+    info = read_json(official / previous / "report-verification.json")
+    _, _, verified = latest_report(
+        root, day, info["source"]["commit"], source_only=True,
+    )
+    if verified["revision"] != previous:
+        raise ValueError("formal revision changed during capture preparation")
+    return previous, f"v{latest + 1:02d}"
+
+
+def capture_time(args, slot, mode):
+    now = current_time()
+    if not slot <= now < slot + timedelta(hours=1):
+        raise ValueError("capture is outside the active hourly wake")
+    try:
+        state = read_json(args.state)
+    except FileNotFoundError:
+        state = {}
+    if state.get("login_hard_stop") is True:
+        raise ValueError("visual checks have a hard stop")
+    if mode == "normal" and (
+        state.get("login_blocked") or state.get("qr_cleanup_pending")
+    ):
+        raise ValueError("visual checks are paused")
+    if mode == "frozen_only" and slot.hour != 8:
+        raise ValueError("frozen-only preparation requires the 08:00 wake")
+    return now
+
+
+def prepare_capture(home, root, args, slot):
+    mode = "frozen_only" if args.frozen_only else "normal"
+    capture_time(args, slot, mode)
+    marker = home / ".config/trend-animals/daily-state/scheduled-slot.json"
+    wake = read_json(marker)
+    if (
+        wake.get("day"), wake.get("launch"),
+        instant(wake.get("slot")), wake.get("mode"),
+    ) != (args.day, args.launch, slot, mode):
+        raise ValueError("capture does not match the reserved hourly wake")
+    if root.resolve() != root:
+        raise ValueError("report data root is not canonical")
+    previous, next_revision = previous_capture_revision(root, args.day)
+    captures = root / "report-captures"
+    captures.mkdir(mode=0o700, exist_ok=True)
+    require_private_dir(captures)
+    capture = Path(mkdtemp(
+        prefix=f"{args.day}-{slot:%Y%m%dT%H%M}-{args.launch}-", dir=captures,
+    ))
+    day_dir = capture
+    for name in ("reports", "_evidence", args.day):
+        day_dir /= name
+        day_dir.mkdir(mode=0o700)
+    revision = day_dir / next_revision
+    frames, inbox = day_dir / "frames", capture / "inbox"
+    for directory in (revision, frames, inbox):
+        directory.mkdir(mode=0o700)
+    prepared = {
+        "mode": mode,
+        "revision": next_revision,
+        "capture_root": str(capture),
+        "capture_revision": str(revision),
+        "frames": str(frames),
+        "inbox": str(inbox),
+        "stage_manifest": str(inbox / "stage-input.json"),
+    }
+    if previous is not None:
+        parent = Path(mkdtemp(prefix=f".rebind-{capture.name}-", dir=root.parent))
+        output = parent / "capture"
+        prepared.update(
+            previous_revision=previous,
+            rebind_output=str(output),
+            rebind_revision=str(
+                output / "reports/_evidence" / args.day / next_revision
+            ),
+        )
+    save(capture / "capture.json", prepared | {
+        "day": args.day,
+        "slot": slot.isoformat(timespec="minutes"),
+        "launch": args.launch,
+    })
+    return prepared
+
+
+def exported_frame_times(value, observed, references):
+    if isinstance(value, dict):
+        observed = instant(value.get("observed_at")) or observed
+        for key, entry in value.items():
+            if key in FRAME_FIELDS and isinstance(entry, str):
+                name = entry.split("#", 1)[0]
+                references[name] = min(references.get(name, observed), observed)
+            elif key != "target_evidence":
+                exported_frame_times(entry, observed, references)
+    elif isinstance(value, list):
+        for entry in value:
+            exported_frame_times(entry, observed, references)
+
+
+def prior_capture_frame(root, prepared, path):
+    day = prepared["day"]
+    capture_id, separator, _ = path.name.partition("--")
+    if separator and re.fullmatch(
+        rf"{day}-\d{{8}}T\d{{4}}-[0-9a-f]{{32}}-[a-z0-9_]{{8}}", capture_id,
+    ):
+        origin = root / "report-captures" / capture_id
+        try:
+            metadata = read_json(origin / "capture.json")
+            revision = Path(metadata["capture_revision"])
+            origin_day = origin / "reports/_evidence" / day
+            if (
+                metadata["day"] != day or revision.parent != origin_day
+                or not REVISION.fullmatch(revision.name)
+            ):
+                raise ValueError("prior capture is outside its report day")
+            originals = read_json(revision / "visual-originals.json")
+        except FileNotFoundError:
+            pass
+        else:
+            if (originals["report_date"], originals["revision"]) != (
+                day, revision.name,
+            ):
+                raise ValueError("prior capture original identity differs")
+            return origin_day / path, originals
+    return archived_capture_frame(root, prepared, path)
+
+
+def archived_capture_frame(root, prepared, path):
+    day = prepared["day"]
+    previous = prepared.get("previous_revision")
+    if previous is None:
+        raise ValueError("no verified prior frame source")
+    day_dir = root / "reports/_evidence" / day
+    metadata = read_json(day_dir / previous / "report-verification.json")
+    _, selection, verified = latest_report(
+        root, day, metadata["source"]["commit"], source_only=True,
+    )
+    if verified["revision"] != previous:
+        raise ValueError("official revision changed after capture preparation")
+    _, originals = bound_visual_pair(day_dir / previous, selection)
+    return day_dir / path, originals
+
+
+def read_prior_capture_frame(root, prepared, path, record, start, cutoff):
+    source, originals = prior_capture_frame(root, prepared, path)
+    proof = original_index(originals)[record["path"]]
+    fields = ("sha256", "observed_at")
+    if any(key in record and record[key] != proof[key] for key in fields):
+        raise ValueError("prior frame record disagrees with the original")
+    cutoff = min(cutoff, instant(originals["cutoff"]))
+    try:
+        raw = private_bytes(source)
+    except FileNotFoundError:
+        if not source.is_relative_to(root / "report-captures"):
+            raise
+        archive, archived_originals = archived_capture_frame(root, prepared, path)
+        archived_proof = original_index(archived_originals)[record["path"]]
+        if any(archived_proof[key] != proof[key] for key in fields):
+            raise ValueError("archived frame record disagrees with the prior capture")
+        cutoff = min(cutoff, instant(archived_originals["cutoff"]))
+        raw = private_bytes(archive)
+    verify_frame(raw, proof, start, cutoff)
+    return raw, proof
+
+
+def stage_capture_frames(root, args, slot, launched):
+    manifest = args.input
+    if manifest is None or not manifest.is_absolute():
+        raise ValueError("stage-frames requires an absolute inbox manifest")
+    inbox = manifest.parent
+    capture = inbox.parent
+    if capture.parent != root / "report-captures" or inbox.name != "inbox":
+        raise ValueError("frame manifest is outside the allocated inbox")
+    require_private_dir(capture)
+    require_private_dir(inbox)
+    prepared = read_json(capture / "capture.json")
+    if (prepared["day"], prepared["launch"], instant(prepared["slot"])) != (
+        args.day, args.launch, slot,
+    ):
+        raise ValueError("capture does not match the hourly command")
+    now = capture_time(args, slot, prepared["mode"])
+    frames = Path(prepared["frames"])
+    require_private_dir(frames)
+    request = read_json(manifest)
+    records = request["records"]
+    if not isinstance(records, list) or not records:
+        raise ValueError("frame manifest must contain selected records")
+    prior_refs = {}
+    start = report_window_end(args.day) - timedelta(days=1)
+    cutoff = instant(request["cutoff"]) if "cutoff" in request else now
+    if cutoff is None or not max(start, launched) <= cutoff <= now:
+        raise ValueError("frame cutoff is outside the current report window or launch")
+    if any(record["path"].startswith("frames/") for record in records):
+        exported = export_visual_evidence(SimpleNamespace(
+            day=args.day, launch=args.launch, input=None, output=None,
+            pool_input=daily_pool_dir(args.state.parent, args.day),
+            launched_at=max(start, launched).isoformat(), cutoff=cutoff.isoformat(),
+        ))
+        for key in ("board", "board_acquisition", "classes", *OBSERVATIONS):
+            exported_frame_times(exported.get(key), cutoff, prior_refs)
+    mapping, pending, staged = {}, {}, []
+    formal = root / "reports/_evidence" / args.day / "frames"
+    with TemporaryDirectory(prefix=".stage-frames-", dir=capture) as staging:
+        for record in records:
+            name = record["path"]
+            if name in mapping or name in pending:
+                raise ValueError("conflicting frame references")
+            if name.startswith("frames/"):
+                relative = frame_path(name)
+                if name not in prior_refs:
+                    raise ValueError(
+                        "prior frame is outside the selected visual export"
+                    )
+                try:
+                    raw, proof = read_prior_capture_frame(
+                        root, prepared, relative, record, start, prior_refs[name],
+                    )
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    pending[name] = str(error)
+                    continue
+            else:
+                if prepared["mode"] == "frozen_only":
+                    raise ValueError("a frozen wake accepts only prior observations")
+                if (
+                    not name or name in (".", "..")
+                    or Path(name).name != name or "#" in name
+                ):
+                    raise ValueError("frame source must be a flat inbox filename")
+                source = inbox / name
+                if source.is_symlink():
+                    raise ValueError("frame source is a symbolic link")
+                raw = private_bytes(source)
+                proof = record
+                verify_frame(raw, proof, max(slot, launched), cutoff)
+            suffix = Path(name).suffix
+            if not re.fullmatch(r"\.[a-zA-Z0-9]{1,12}", suffix):
+                raise ValueError("frame filename needs a valid extension")
+            filename = f"{capture.name}--{uuid.uuid4().hex}{suffix}"
+            reference = f"frames/{filename}"
+            if os.path.lexists(formal / filename) or os.path.lexists(frames / filename):
+                raise ValueError("frame output name is occupied")
+            write_capture_file(Path(staging) / filename, raw)
+            mapping[name] = reference
+            staged.append({
+                "path": reference, "sha256": proof["sha256"],
+                "observed_at": proof["observed_at"],
+            })
+        for path in Path(staging).iterdir():
+            # Preserve exclusive creation even if two stage commands overlap.
+            write_capture_file(frames / path.name, private_bytes(path))
+    return {"records": staged, "mapping": mapping, "pending": pending}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)
@@ -5544,9 +5832,10 @@ def main():
     parser.add_argument("--builtin-calendars", action="store_true")
     parser.add_argument("--op")
     parser.add_argument("--scope-key")
+    parser.add_argument("--frozen-only", action="store_true")
     parser.add_argument(
         "action", choices=("status", "probe", "board", "members", "recover",
-                           "checkpoint", "reuse"),
+                           "checkpoint", "reuse", "prepare-capture", "stage-frames"),
     )
     parser.add_argument("input", type=Path, nargs="?")
     args = parser.parse_intermixed_args()
@@ -5556,6 +5845,8 @@ def main():
     try:
         if args.reverify_token is not None and args.action != "recover":
             raise ValueError("reverify token is only valid for recovery")
+        if args.frozen_only and args.action != "prepare-capture":
+            raise ValueError("frozen-only mode is only valid for capture preparation")
         if slot is None:
             raise ValueError("visual observation needs a timezone-aware slot")
         report_day = slot.date() + timedelta(days=int(slot.hour >= 16))
@@ -5584,6 +5875,21 @@ def main():
             if blocked and state.get("qr_cleanup_pending") is True:
                 status["qr_cleanup_pending"] = True
             print(json.dumps(status))
+            return 0
+        if args.action in ("prepare-capture", "stage-frames"):
+            try:
+                if args.action == "prepare-capture":
+                    if args.input is not None:
+                        raise ValueError("capture preparation takes no input file")
+                    result = prepare_capture(home, root, args, slot)
+                else:
+                    launched = datetime.fromtimestamp(
+                        receipt["created_ms"] / 1000, tz=TAIPEI,
+                    )
+                    result = stage_capture_frames(root, args, slot, launched)
+            except KeyError as error:
+                raise ValueError(f"capture input is missing {error}") from None
+            print(json.dumps(result, ensure_ascii=False))
             return 0
         if args.action == "checkpoint" and args.op == "status" and args.input is None:
             print(json.dumps(checkpoint_command(args, {}), ensure_ascii=False))
