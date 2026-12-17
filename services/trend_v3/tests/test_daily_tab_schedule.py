@@ -513,7 +513,9 @@ def frame_record(directory, name, data, observed_at):
     frame = directory / name
     frame.write_bytes(data)
     frame.chmod(0o600)
-    return {"path": name, "sha256": sha256(data).hexdigest(), "observed_at": observed_at}
+    return {
+        "path": name, "sha256": sha256(data).hexdigest(), "observed_at": observed_at,
+    }
 
 
 def stage_capture(host, command, capture, records, now, *, error=None, cutoff=None):
@@ -523,7 +525,9 @@ def stage_capture(host, command, capture, records, now, *, error=None, cutoff=No
         data["cutoff"] = cutoff
     host.write_private(manifest, data)
     hourly = command[:command.index("prepare-capture")]
-    return run_capture_command(host, [*hourly, "stage-frames", str(manifest)], now, error=error)
+    return run_capture_command(
+        host, [*hourly, "stage-frames", str(manifest)], now, error=error,
+    )
 
 
 def test_capture_archives_verified_frame_without_aliasing_history(host):
@@ -549,7 +553,9 @@ def test_capture_archives_verified_frame_without_aliasing_history(host):
     assert staged["mapping"] == {name: bound["path"]}
     assert bound["sha256"] == record["sha256"] and bound["observed_at"] == when
     isolated = Path(capture["frames"]) / Path(bound["path"]).name
-    assert isolated.read_bytes() == (originals / name).read_bytes() == b"new source frame"
+    assert (
+        isolated.read_bytes() == (originals / name).read_bytes() == b"new source frame"
+    )
     assert isolated.stat().st_mode & 0o777 == 0o600
     assert isolated.stat().st_nlink == 1 and not isolated.samefile(originals / name)
     assert archived.read_bytes() == historical_link.read_bytes() == b"historical frame"
@@ -632,12 +638,15 @@ def test_capture_preflight_does_not_consume_or_reset_publication(host):
     pointer = official / "latest-revision.json"
     pending = official / "publication-pending.json"
     publication_record = (
-        official / ".hourly-rounds" / launch / "2026-12-14T11:00+08:00" / "publication.json"
+        official / ".hourly-rounds" / launch / "2026-12-14T11:00+08:00"
+        / "publication.json"
     )
     host.write_private(pointer, {"report_date": case.day, "revision": "v01"})
     host.write_private(pending, {"baseline": "v01", "target": "v02"})
     host.write_private(publication_record, {"calls": 1, "retry_used": True})
-    preserved = {path: path.read_bytes() for path in (pointer, pending, publication_record)}
+    preserved = {
+        path: path.read_bytes() for path in (pointer, pending, publication_record)
+    }
     html = host.root / "reports" / f"{case.day}.html"
     preserved[html] = html.read_bytes()
     now = "2026-12-14T11:15+08:00"
@@ -664,7 +673,9 @@ def test_capture_obeys_active_wake_and_recovery(host):
         "blocker": "login_security", "source": "fixture/login-prompt",
     })["status"] == "login_security"
     probe = host.launcher.daily_wechat_probe
-    host.launcher.probe_wechat_window = lambda: probe.ProbeResult("window_visible", "18:20")
+    host.launcher.probe_wechat_window = lambda: probe.ProbeResult(
+        "window_visible", "18:20",
+    )
     assert host.tick("2026-12-01T17:00:00") == "scheduled notice submitted"
     notice = host.actions.events[-1][1]
     command = capture_command(notice)
@@ -774,6 +785,87 @@ def test_capture_stages_prior_verified_observations(host):
     assert copy.read_bytes() == b"complete A" and copy.stat().st_nlink == 1
     assert original_manifest.read_bytes() == original_manifest_bytes
     assert (frames.parent / refs["a.png"]).read_bytes() == b"complete A"
+
+
+@pytest.mark.parametrize("archive", [
+    "verified", "digest_conflict", "time_conflict", "unbound", "hardlink",
+    "both_missing", "staged_corrupt",
+])
+def test_capture_uses_verified_archive_when_prior_frame_missing(
+    host, monkeypatch, archive,
+):
+    day = "2026-12-14"
+    probe = host.launcher.daily_wechat_probe
+    monkeypatch.setattr(
+        host.launcher, "probe_wechat_window",
+        lambda: probe.ProbeResult("window_visible"),
+    )
+    host.tick("2026-12-13T16:00:00")
+    host.tick(f"{day}T10:00:00")
+    earlier_command = capture_command(host.actions.events[-1][1])
+    past_cutoff = f"{day}T10:15:00+08:00"
+    observed = f"{day}T10:02:00+08:00"
+    earlier = run_capture_command(host, earlier_command, past_cutoff)
+    image = b"verified BTC board"
+    frame = frame_record(Path(earlier["inbox"]), "board.png", image, observed)
+    earlier_result = stage_capture(host, earlier_command, earlier, [frame], past_cutoff)
+    [original] = earlier_result["records"]
+    ref = original["path"]
+    staged = Path(earlier["frames"]).parent / ref
+    staged_originals = Path(earlier["capture_revision"]) / "visual-originals.json"
+    host.write_private(staged_originals, {
+        "report_date": day, "revision": "v01", "source_release": PIN,
+        "cutoff": past_cutoff, "records": [original],
+    })
+    page = f"{day}T08:00:00+08:00"
+    host.skill("board", board(
+        f"{day}T10:02:00", page,
+        [group("BTC", data_date="2026-12-13") | {"source": ref}],
+    ) | {"source": ref, "tail_evidence": ref})
+
+    archived_bytes = b"different BTC board" if archive == "digest_conflict" else image
+    archived_record = original | {"sha256": sha256(archived_bytes).hexdigest()}
+    if archive == "time_conflict":
+        archived_record["observed_at"] = f"{day}T10:01:00+08:00"
+    case = same_day_revision_fixture(
+        host, previous="v01",
+        archived_board=None if archive == "unbound" else archived_record,
+    )
+    official = case.frames.parent / ref
+    if archive != "both_missing":
+        frame_record(case.frames, official.name, archived_bytes, observed)
+    if archive == "hardlink":
+        (case.frames / "historic-link.png").hardlink_to(official)
+    if archive == "staged_corrupt":
+        staged.write_bytes(b"invalid staged bytes")
+    else:
+        staged.unlink()
+
+    host.tick(f"{day}T11:00:00")
+    command = capture_command(host.actions.events[-1][1])
+    cutoff = f"{day}T11:05:00+08:00"
+    prepared = run_capture_command(host, command, cutoff)
+    assert prepared["previous_revision"] == "v01"
+    preserved = {
+        path: (path.read_bytes(), path.stat().st_nlink)
+        for path in (*case.prior.iterdir(), *case.frames.iterdir(), staged_originals)
+    }
+    result = stage_capture(host, command, prepared, [original], cutoff, cutoff=cutoff)
+    assert all((path.read_bytes(), path.stat().st_nlink) == before
+               for path, before in preserved.items())
+    if archive != "verified":
+        assert set(result["pending"]) == {ref} and not result["mapping"]
+        assert not list(Path(prepared["frames"]).iterdir())
+        return
+    assert not result["pending"]
+    [recovered] = result["records"]
+    assert result["mapping"] == {ref: recovered["path"]}
+    assert recovered["path"] != ref
+    assert recovered["sha256"] == sha256(image).hexdigest()
+    assert recovered["observed_at"] == observed
+    copy = Path(prepared["frames"]).parent / recovered["path"]
+    assert copy.read_bytes() == image
+    assert copy.stat().st_nlink == 1 and not copy.samefile(official)
 
 
 
@@ -3908,7 +4000,9 @@ def test_replace_tab_isolates_launch_scoped_visual_evidence_pools(host, replacem
     assert len(list(host.root.rglob("*hourly*.json"))) == 1
 
 
-def same_day_revision_fixture(host, gap=None, *, child_kind=None, previous="v02"):
+def same_day_revision_fixture(
+    host, gap=None, *, child_kind=None, previous="v02", archived_board=None,
+):
     from hashlib import sha256
 
     from test_paper_entry import private_input
@@ -3940,7 +4034,10 @@ def same_day_revision_fixture(host, gap=None, *, child_kind=None, previous="v02"
             "observed_at": f"{day}T{clock}:00+08:00",
         }
 
-    old_row, old_scan = captured("btc-board", "10:02"), captured("btc-members", "10:08")
+    old_row = archived_board
+    if old_row is None:
+        old_row = captured("btc-board", "10:02")
+    old_scan = captured("btc-members", "10:08")
     new_board = captured("new-board", "11:05", capture_frames)
     hk_scan = captured("hk-members", "11:09", capture_frames)
     btc = {
@@ -5750,6 +5847,51 @@ def test_replacement_hourly_slot_expires_while_persisting_send_intent(
     assert "opening hour elapsed" in result
     assert [tab["id"] for tab in host.actions.tabs] == ["tab-t2"]
     assert not intent_path.exists()
+
+
+@pytest.mark.parametrize("route", ["ordinary", "force", "incident"])
+def test_replacement_hourly_slot_expires_while_reserving_capture(
+    host, replacement, monkeypatch, route,
+):
+    from test_host_force_cutover import set_confirmed_outage
+
+    day = replacement.day
+    at = datetime.fromisoformat(f"{day}T10:59:59.900+08:00")
+    clock = SimpleNamespace(at=at)
+    global_marker = host.state / "scheduled-slot.json"
+    probe = host.launcher.daily_wechat_probe
+    if route == "incident":
+        set_confirmed_outage(host, day, at, monkeypatch)
+        incident_before = probe.read_probe_state(host.state / probe.PROBE_STATE)
+    else:
+        monkeypatch.setattr(
+            host.launcher, "probe_wechat_window",
+            lambda: probe.ProbeResult("window_visible"),
+        )
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    def finish_capture_reservation(path):
+        if path == global_marker and json.loads(path.read_bytes()).get("mode"):
+            clock.at = at + timedelta(milliseconds=150)
+
+    host.actions.on_kill = kill
+    host.actions.after_write = finish_capture_reservation
+    result = host.launcher.replace_tab(
+        host.home, host.root, day, at, clock=lambda: clock.at,
+        force=route != "ordinary", result_json=True,
+    )
+    assert clock.at.hour == 11
+    assert host.actions.send_args == []
+    assert result["complete"] and result["hourly_delivery"] == "skipped_expired"
+    assert not (host.state / f"{day}.replace-intent.json").exists()
+    if route != "ordinary":
+        marker = host.state / f"{day}.scheduled-slot.json"
+        assert json.loads(marker.read_bytes())["outcome"] == "skipped_expired"
+    if route == "incident":
+        assert probe.read_probe_state(host.state / probe.PROBE_STATE) == incident_before
 
 
 @pytest.mark.parametrize(

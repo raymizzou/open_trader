@@ -5573,7 +5573,9 @@ def previous_capture_revision(root, day):
     if (official / "latest-revision.json").is_symlink():
         raise ValueError("formal revision pointer is a symbolic link")
     info = read_json(official / previous / "report-verification.json")
-    _, _, verified = latest_report(root, day, info["source"]["commit"], source_only=True)
+    _, _, verified = latest_report(
+        root, day, info["source"]["commit"], source_only=True,
+    )
     if verified["revision"] != previous:
         raise ValueError("formal revision changed during capture preparation")
     return previous, f"v{latest + 1:02d}"
@@ -5589,7 +5591,9 @@ def capture_time(args, slot, mode):
         state = {}
     if state.get("login_hard_stop") is True:
         raise ValueError("visual checks have a hard stop")
-    if mode == "normal" and (state.get("login_blocked") or state.get("qr_cleanup_pending")):
+    if mode == "normal" and (
+        state.get("login_blocked") or state.get("qr_cleanup_pending")
+    ):
         raise ValueError("visual checks are paused")
     if mode == "frozen_only" and slot.hour != 8:
         raise ValueError("frozen-only preparation requires the 08:00 wake")
@@ -5602,7 +5606,8 @@ def prepare_capture(home, root, args, slot):
     marker = home / ".config/trend-animals/daily-state/scheduled-slot.json"
     wake = read_json(marker)
     if (
-        wake.get("day"), wake.get("launch"), instant(wake.get("slot")), wake.get("mode"),
+        wake.get("day"), wake.get("launch"),
+        instant(wake.get("slot")), wake.get("mode"),
     ) != (args.day, args.launch, slot, mode):
         raise ValueError("capture does not match the reserved hourly wake")
     if root.resolve() != root:
@@ -5637,10 +5642,14 @@ def prepare_capture(home, root, args, slot):
         prepared.update(
             previous_revision=previous,
             rebind_output=str(output),
-            rebind_revision=str(output / "reports/_evidence" / args.day / next_revision),
+            rebind_revision=str(
+                output / "reports/_evidence" / args.day / next_revision
+            ),
         )
     save(capture / "capture.json", prepared | {
-        "day": args.day, "slot": slot.isoformat(timespec="minutes"), "launch": args.launch,
+        "day": args.day,
+        "slot": slot.isoformat(timespec="minutes"),
+        "launch": args.launch,
     })
     return prepared
 
@@ -5679,9 +5688,16 @@ def prior_capture_frame(root, prepared, path):
         except FileNotFoundError:
             pass
         else:
-            if (originals["report_date"], originals["revision"]) != (day, revision.name):
+            if (originals["report_date"], originals["revision"]) != (
+                day, revision.name,
+            ):
                 raise ValueError("prior capture original identity differs")
             return origin_day / path, originals
+    return archived_capture_frame(root, prepared, path)
+
+
+def archived_capture_frame(root, prepared, path):
+    day = prepared["day"]
     previous = prepared.get("previous_revision")
     if previous is None:
         raise ValueError("no verified prior frame source")
@@ -5694,6 +5710,28 @@ def prior_capture_frame(root, prepared, path):
         raise ValueError("official revision changed after capture preparation")
     _, originals = bound_visual_pair(day_dir / previous, selection)
     return day_dir / path, originals
+
+
+def read_prior_capture_frame(root, prepared, path, record, start, cutoff):
+    source, originals = prior_capture_frame(root, prepared, path)
+    proof = original_index(originals)[record["path"]]
+    fields = ("sha256", "observed_at")
+    if any(key in record and record[key] != proof[key] for key in fields):
+        raise ValueError("prior frame record disagrees with the original")
+    cutoff = min(cutoff, instant(originals["cutoff"]))
+    try:
+        raw = private_bytes(source)
+    except FileNotFoundError:
+        if not source.is_relative_to(root / "report-captures"):
+            raise
+        archive, archived_originals = archived_capture_frame(root, prepared, path)
+        archived_proof = original_index(archived_originals)[record["path"]]
+        if any(archived_proof[key] != proof[key] for key in fields):
+            raise ValueError("archived frame record disagrees with the prior capture")
+        cutoff = min(cutoff, instant(archived_originals["cutoff"]))
+        raw = private_bytes(archive)
+    verify_frame(raw, proof, start, cutoff)
+    return raw, proof
 
 
 def stage_capture_frames(root, args, slot, launched):
@@ -5741,19 +5779,12 @@ def stage_capture_frames(root, args, slot, launched):
             if name.startswith("frames/"):
                 relative = frame_path(name)
                 if name not in prior_refs:
-                    raise ValueError("prior frame is outside the selected visual export")
+                    raise ValueError(
+                        "prior frame is outside the selected visual export"
+                    )
                 try:
-                    source, originals = prior_capture_frame(root, prepared, relative)
-                    proof = original_index(originals)[name]
-                    if any(
-                        key in record and record[key] != proof[key]
-                        for key in ("sha256", "observed_at")
-                    ):
-                        raise ValueError("prior frame record disagrees with the original")
-                    raw = private_bytes(source)
-                    verify_frame(
-                        raw, proof, start,
-                        min(prior_refs[name], instant(originals["cutoff"])),
+                    raw, proof = read_prior_capture_frame(
+                        root, prepared, relative, record, start, prior_refs[name],
                     )
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     pending[name] = str(error)
@@ -5761,7 +5792,10 @@ def stage_capture_frames(root, args, slot, launched):
             else:
                 if prepared["mode"] == "frozen_only":
                     raise ValueError("a frozen wake accepts only prior observations")
-                if not name or name in (".", "..") or Path(name).name != name or "#" in name:
+                if (
+                    not name or name in (".", "..")
+                    or Path(name).name != name or "#" in name
+                ):
                     raise ValueError("frame source must be a flat inbox filename")
                 source = inbox / name
                 if source.is_symlink():
@@ -5849,7 +5883,9 @@ def main():
                         raise ValueError("capture preparation takes no input file")
                     result = prepare_capture(home, root, args, slot)
                 else:
-                    launched = datetime.fromtimestamp(receipt["created_ms"] / 1000, tz=TAIPEI)
+                    launched = datetime.fromtimestamp(
+                        receipt["created_ms"] / 1000, tz=TAIPEI,
+                    )
                     result = stage_capture_frames(root, args, slot, launched)
             except KeyError as error:
                 raise ValueError(f"capture input is missing {error}") from None

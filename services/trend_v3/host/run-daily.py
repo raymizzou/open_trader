@@ -706,6 +706,8 @@ def notify_original(
         return "notice was not sent"
     if capture_at is not None:
         reserve_capture_wake(home, launch["day"], launch["launch"], capture_at, notice)
+        if slot_expired is not None and slot_expired():
+            return "notice was not sent"
     try:
         reply = herdr(
             home / ".local/bin/hc", "scheduled notice", "send", "--json",
@@ -1515,6 +1517,8 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
             return record_hourly(False)
         with recover_pre_send_write():
             reserve_capture_wake(home, new["day"], new["launch"], slot, notice)
+            if skip_if_expired():
+                return "skipped_expired"
         try:
             reply = herdr(
                 home / ".local/bin/hc", "replacement hourly notice", "send", "--json",
@@ -3053,7 +3057,8 @@ def dispatch_reserved_recovery(
             slot = at.replace(minute=0, second=0, microsecond=0)
             notice = prompt_builder(home, day, replacement["launch"], slot)
             result = notify_original(
-                home, root, replacement, notice, before_send=before_send, capture_at=slot,
+                home, root, replacement, notice, before_send=before_send,
+                capture_at=slot,
             )
     except HerdrNotExecuted:
         mark_recovery_tab_busy(path, state, reservation, outcome_key)
@@ -3105,7 +3110,8 @@ def dispatch_incident_recovery(
         try:
             result = notify_original(
                 home, root, replacement, notice, before_send=before_send,
-                reserve_send=reserve_incident, slot_expired=slot_expired, capture_at=slot,
+                reserve_send=reserve_incident, slot_expired=slot_expired,
+                capture_at=slot,
             )
         except OSError:
             if claimed:
