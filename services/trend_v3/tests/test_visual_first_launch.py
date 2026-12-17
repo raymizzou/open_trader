@@ -140,11 +140,16 @@ def test_installed_space_and_config_guards_keep_ownership_symlink_and_other_size
             prepare.installed_space(config)
         launcher.chmod(0o700)
 
+    launcher.write_bytes(release_source + b"#" * 100_000)
+    launcher.chmod(0o700)
+    assert launcher.stat().st_size > 100_000
+    assert prepare.installed_space(config) == SPACE
     uid = os.geteuid()
     with monkeypatch.context() as patch:
         patch.setattr(os, "geteuid", lambda: uid + 1)
         with pytest.raises(ValueError, match=owner_error):
             prepare.installed_space(config)
+    launcher.write_bytes(source)
 
     original = config / "original-launcher.py"
     launcher.rename(original)
