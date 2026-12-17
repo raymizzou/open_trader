@@ -4674,6 +4674,7 @@ def test_daily_cycle_updates_first_market_before_next_open(
     clock = SimpleNamespace(at=hk_open - timedelta(minutes=1))
     started, release, closed = Event(), Event(), Event()
     partial_visible, full_visible = Event(), Event()
+    observer_timed_out = Event()
     signaled_at = {}
     reads = []
     placements = []
@@ -4694,11 +4695,14 @@ def test_daily_cycle_updates_first_market_before_next_open(
         def find_order(self, line, token, order_id, quantity):
             reads.append((line["code"], clock.at))
             if line["code"] == "HK.00005":
-                if slow_reader and len(reads) > 1:
+                # A read begun before the order ID is stored can be discarded.
+                if slow_reader and partial_visible.is_set():
                     self.blocked = True
                     signaled_at.setdefault(started, monotonic())
                     started.set()
-                    assert release.wait(5), "independent observer watchdog expired"
+                    if not release.wait(5):
+                        observer_timed_out.set()
+                        raise AssertionError("independent observer watchdog expired")
                 filled = quantity if clock.at >= hk_open + timedelta(minutes=1) else 7
                 placement.accounts["paper-hk"]["positions"] = [
                     {
@@ -4823,10 +4827,15 @@ def test_daily_cycle_updates_first_market_before_next_open(
         assert len(reads) > 1
         if not slow_reader:
             assert any("7 股".encode() in html for _, html in snapshots)
+        else:
+            assert signaled_at[partial_visible] <= signaled_at[started]
     finally:
         release.set()
         if slow_reader and started.is_set():
             assert closed.wait(5), "observer did not finish after release"
+            assert not observer_timed_out.is_set(), (
+                "independent observer watchdog expired"
+            )
 
 
 def test_attributed_position_uses_filled_quantity_and_weighted_entry(tmp_path):
