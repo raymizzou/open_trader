@@ -3046,9 +3046,9 @@ def main():
                 from hourly_visual import project_daily_class_snapshots
 
                 try:
-                    snapshots = project_daily_class_snapshots(evidence, args.day)
                     value = commit_rebuilt_daily_json(
-                        reports, evidence, args.day, snapshots,
+                        reports, evidence, args.day,
+                        lambda: project_daily_class_snapshots(evidence, args.day),
                     )
                 except (OSError, ValueError, TypeError):
                     value = {"status": "needs_verification", "report_date": args.day}

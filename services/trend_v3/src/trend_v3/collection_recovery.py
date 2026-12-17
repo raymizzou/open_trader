@@ -235,8 +235,12 @@ class PageCheckpointStore:
 
     def _save(self, state):
         _directory(self.directory)
-        value = state | {"binding": self.binding} if self.binding is not None else state
-        _atomic_json(self._path(state["scope"]), value)
+        path = self._path(state["scope"])
+        binding = self.binding
+        if binding is None and path.exists():
+            binding = strict_json(private_bytes(path.absolute())).get("binding")
+        value = state | {"binding": binding} if binding is not None else state
+        _atomic_json(path, value)
         return state
 
     def record_page(self, scope, page_index, rows, *, overlap_rows=None,

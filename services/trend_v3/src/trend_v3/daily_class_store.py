@@ -62,8 +62,8 @@ def _safe_text(value):
 
 def _safe_identity(value, market):
     return _safe_text(value) or (
-        market == "CRYPTO" and isinstance(value, str) and ".." not in value
-        and re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", value)
+        market == "CRYPTO" and isinstance(value, str)
+        and re.fullmatch(r"[A-Z0-9]+/[A-Z0-9]+", value)
         and all(map(_safe_text, value.split("/")))
     )
 
@@ -508,11 +508,6 @@ def _prior_binding(metadata, evidence_root, day, name, binding_id):
 
 def commit_rebuilt_daily_json(reports_root, evidence_root, day, snapshots):
     """Replace a damaged report using the Skill's checked pool projection."""
-    if not snapshots:
-        raise DailyJsonCorruptError("visual pool did not yield verified classes")
-    for snapshot, refs in snapshots.values():
-        _validate_snapshot(snapshot)
-        _validate_pool_files(refs)
     target, metadata = _paths(reports_root, evidence_root, day)
     with _daily_lock(metadata, day):
         try:
@@ -521,6 +516,12 @@ def commit_rebuilt_daily_json(reports_root, evidence_root, day, snapshots):
             pass
         else:
             raise ValueError("daily class JSON already reads successfully")
+        snapshots = snapshots() if callable(snapshots) else snapshots
+        if not snapshots:
+            raise DailyJsonCorruptError("visual pool did not yield verified classes")
+        for snapshot, refs in snapshots.values():
+            _validate_snapshot(snapshot)
+            _validate_pool_files(refs)
         _check_path(target.parent)
         watermark = _read_watermark(metadata, day)
         revision = watermark["revision"] if watermark else 0
