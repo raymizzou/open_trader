@@ -1,5 +1,6 @@
 """Observe the paper-entry service through its operator commands."""
 
+import errno
 import importlib
 import json
 import os
@@ -6655,6 +6656,378 @@ def delivery_boundaries(home, root, live, host, monkeypatch):
     return boundary
 
 
+@pytest.mark.parametrize("entry", ["once", "boot", "companion", "host_sync_once"])
+def test_local_handoff_and_paper_plan_succeed_when_icloud_sync_fails(
+    tmp_path, monkeypatch, capsys, delivery_host, entry,
+):
+    import fcntl
+
+    home = tmp_path.resolve()
+    root, live, now, revision, _ = cn_bridge(home)
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    boundary.cloud.rmdir()
+    state = home / ".config/trend-animals/daily-state"
+    handoff = state / f"{DAY}.paper-handoff.json"
+    authority = state / f"{DAY}.local-authority.json"
+    upload = state / f"{DAY}.upload.json"
+    clock = SimpleNamespace(at=now)
+    real_send = subprocess.run
+
+    def check_lock(argv, **kwargs):
+        if "send" in argv:
+            with (state / f"{DAY}.sync.lock").open("a") as other:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return real_send(argv, **kwargs)
+
+    class HostDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.at.astimezone(tz)
+
+    monkeypatch.setattr(subprocess, "run", check_lock)
+    monkeypatch.setattr(delivery_host, "datetime", HostDatetime)
+    monkeypatch.setattr(delivery_host, "time", SimpleNamespace(
+        time=lambda: clock.at.timestamp(), monotonic=lambda: 1, sleep=lambda _: None,
+    ))
+    if entry == "once":
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        installed = state.parent / "daily_host.py"
+        monkeypatch.setattr(delivery_host, "__file__", str(installed))
+        monkeypatch.setattr(sys, "argv", ["daily_host.py", "--once", "--day", DAY])
+        assert delivery_host.main() == 1
+        capsys.readouterr()
+    elif entry == "boot":
+        assert delivery_host.boot_sync(home, clock.at)[1] == 1
+    elif entry == "companion":
+        # The companion must stop after this iteration at the frozen cutoff.
+        ticks = iter((1, 1, 3, 3))
+        monkeypatch.setattr(delivery_host.time, "monotonic", lambda: next(ticks))
+        assert delivery_host.companion(home, DAY, NATIVE_LAUNCH, window=1) == "stopped"
+    else:
+        with pytest.raises((OSError, ValueError)):
+            delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, now.timestamp())
+    [wake] = boundary.wakes
+    notice = json.loads(handoff.read_bytes())
+    assert notice["revision"] == revision.name
+    assert notice["status"] == "requested"
+    assert "host receipt" not in wake
+    stamp = json.loads(authority.read_bytes())
+    assert stamp["verified_at"] == now.timestamp()
+    assert stamp["fees_sha256"] == json.loads(
+        (revision / "report-verification.json").read_bytes()
+    )["fees_sha256"]
+
+    upload.unlink()
+    sdk = BridgeOpenD(halted="SH.600003")
+    args = ("plan", "--handoff", notice["token"])
+
+    def invoke(at, command=args):
+        with monkeypatch.context() as tab:
+            return run_daily_plan(home, sdk, at, live, tab, command=command)
+
+    assert invoke(now + timedelta(seconds=1)) == 0
+    plan = json.loads(capsys.readouterr().out)
+    tab_record(home, "assistant", plan["display"], now + timedelta(seconds=2),
+               phase="final_answer")
+    clock.at = now + timedelta(minutes=1)
+    with pytest.raises((OSError, ValueError)):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, clock.at.timestamp())
+    assert json.loads(handoff.read_bytes())["status"] == "displayed"
+    clock.at = now + timedelta(hours=1)
+    with pytest.raises((OSError, ValueError)):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, clock.at.timestamp())
+    assert invoke(clock.at) == 0
+    assert invoke(clock.at, ("scheduled-danger", "--handoff", notice["token"])) == 0
+    record_test_holdings(home, sdk, live, monkeypatch, revision.name, "0.1", clock.at)
+    assert sdk.writes == []
+    assert boundary.wakes == [wake]
+
+    fresh = json.loads(authority.read_bytes())
+    for at in (clock.at + timedelta(seconds=301), clock.at - timedelta(seconds=1)):
+        with pytest.raises(SystemExit, match="2"):
+            invoke(at)
+    authority.unlink()
+    private_input(state, upload.name, {
+        "uploaded": True, "timestamp": clock.at.timestamp(),
+    })
+    with pytest.raises(SystemExit, match="2"):
+        invoke(clock.at)
+    assert fresh["verified_at"] == clock.at.timestamp()
+
+
+@pytest.mark.parametrize("previously_delivered", [False, True])
+def test_local_handoff_never_rebinds_older_launch_revision_under_same_pin(
+    tmp_path, monkeypatch, delivery_host, previously_delivered,
+):
+    home = tmp_path.resolve()
+    root, live, now, _, _ = cn_bridge(home)
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    state = home / ".config/trend-animals/daily-state"
+    authority = state / f"{DAY}.local-authority.json"
+    if previously_delivered:
+        assert delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, now.timestamp())[
+            "uploaded"
+        ]
+    old_stamp = authority.read_bytes() if authority.exists() else None
+    boundary.wakes.clear()
+    launch_path = state / f"{DAY}.launch.json"
+    prior = json.loads(launch_path.read_bytes())
+    new_launch = "4" * 32
+    started_at = now + timedelta(minutes=1)
+    argv = [part.replace(NATIVE_LAUNCH, new_launch) for part in prior["argv"]]
+    live.update(argv=argv, created_ms=int(started_at.timestamp() * 1000))
+    live["labels"]["herdr.tab"] = boundary.tab = "replacement-tab"
+    transcript = scheduled_rollout(home)
+    transcript.write_bytes(transcript.read_bytes().replace(
+        NATIVE_LAUNCH.encode(), new_launch.encode(),
+    ))
+    private_input(state, launch_path.name, prior | {
+        "launch": new_launch, "argv": argv, "tab": boundary.tab,
+        "created_ms": live["created_ms"], "prior_launches": [{
+            "launch": NATIVE_LAUNCH, "tab": prior["tab"], "terminal": "t1",
+            "session": None, "replaced_at": started_at.isoformat(),
+        }],
+    })
+    if previously_delivered:
+        ledger = state / f"{DAY}.deliveries.json"
+        history = json.loads(ledger.read_bytes())
+        private_input(state, ledger.name, history | {
+            "launch": new_launch, "prior_launches": [NATIVE_LAUNCH],
+        })
+        retained = delivery_host.host_sync_once(
+            home, DAY, new_launch, started_at.timestamp(),
+        )
+        assert retained["launch"] == NATIVE_LAUNCH
+    else:
+        boundary.cloud.rmdir()
+        with pytest.raises((OSError, ValueError)):
+            delivery_host.host_sync_once(home, DAY, new_launch, started_at.timestamp())
+    assert not boundary.wakes
+    assert (authority.read_bytes() if authority.exists() else None) == old_stamp
+
+    cutoff = started_at + timedelta(minutes=1)
+    versioned_edition(root, cutoff=cutoff)
+    boundary.cloud.mkdir(exist_ok=True)
+    assert delivery_host.host_sync_once(home, DAY, new_launch, cutoff.timestamp())[
+        "revision"
+    ] == "v03"
+    assert len(boundary.wakes) == 1
+    stamp = json.loads(authority.read_bytes())
+    assert (stamp["launch"], stamp["revision"]) == (new_launch, "v03")
+
+
+def simulate_cloud_eviction(sync, monkeypatch, target):
+    """Inject only the file-system behavior of a macOS evicted cloud inode."""
+    inode = target.stat().st_ino
+    parent = target.parent.stat()
+
+    class EvictedFile:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exception):
+            self.stream.close()
+
+        def fileno(self):
+            return self.stream.fileno()
+
+        def read(self):
+            raise OSError(fake_os.read_error, "simulated cloud read failure")
+
+    class CloudOS:
+        evicted = True
+        flag = 0x40000000
+        read_error = errno.EDEADLK
+        readable_opens = 0
+
+        def open(self, path, flags, *args, **kwargs):
+            directory_fd = kwargs.get("dir_fd")
+            if (
+                self.open_error is not None and path == target.name
+                and directory_fd is not None
+                and os.path.samestat(os.fstat(directory_fd), parent)
+            ):
+                raise OSError(self.open_error, "simulated cloud open failure")
+            return os.open(path, flags, *args, **kwargs)
+
+        open_error = None
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def fdopen(self, fd, mode):
+            stream = os.fdopen(fd, mode)
+            if mode == "rb" and self.evicted and os.fstat(fd).st_ino == inode:
+                if self.readable_opens:
+                    self.readable_opens -= 1
+                    return stream
+                return EvictedFile(stream)
+            return stream
+
+        def fstat(self, fd):
+            return self.stat_flags(os.fstat(fd))
+
+        def stat(self, *args, **kwargs):
+            return self.stat_flags(os.stat(*args, **kwargs))
+
+        def stat_flags(self, info):
+            if not self.evicted or info.st_ino != inode:
+                return info
+            return SimpleNamespace(
+                **{name: getattr(info, name) for name in dir(info)
+                   if name.startswith("st_") and name != "st_flags"},
+                st_flags=info.st_flags | self.flag,
+            )
+
+    fake_os = CloudOS()
+    monkeypatch.setattr(sync, "os", fake_os)
+    return fake_os
+
+
+def test_dataless_uploaded_report_preserves_receipt_without_sync_denied_or_fake_bytes(
+    tmp_path, monkeypatch, delivery_host,
+):
+    home = tmp_path.resolve()
+    root, _, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    at = PREOPEN.timestamp()
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at)
+    state = home / ".config/trend-animals/daily-state"
+    upload = state / f"{DAY}.upload.json"
+    ledger = state / f"{DAY}.deliveries.json"
+    status = state / f"{DAY}.host-status.json"
+    receipt = upload.read_bytes()
+    target = Path(first["path"])
+    sync = sys.modules["daily_sync"]
+    simulate_cloud_eviction(sync, monkeypatch, target)
+    monkeypatch.setattr(sync.time, "time", lambda: at + 360)
+    second = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at + 360)
+    assert second["cloud_state"] == "dataless"
+    assert second["uploaded"] is True and second["bytes_verified"] is False
+    assert second["timestamp"] == at and upload.read_bytes() == receipt
+    [entry] = json.loads(ledger.read_bytes())["entries"]
+    assert entry["confirmed_at"] == entry["timestamp"] == at
+    assert json.loads(status.read_bytes())["status"] != "denied"
+    assert sync.delivery_release(
+        boundary.cloud, entry, active_release="9" * 40, active_launch=NATIVE_LAUNCH,
+    ) == RELEASE
+    readback = sync.sync_report(home, DAY, "v02", None, NATIVE_LAUNCH)
+    assert readback["uploaded"] is True and readback["bytes_verified"] is False
+    assert readback["cloud_state"] == "dataless"
+    assert readback["path"] == readback["last_confirmed_path"] == str(target)
+    assert sync.receipt_destination(
+        home, DAY, NATIVE_LAUNCH, json.loads(receipt),
+    ) == target
+
+    versioned_edition(root, revision="v04")
+    new = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at + 361)
+    assert new["uploaded"] is True and new["bytes_verified"] is True
+    assert new["revision"] == "v04" and Path(new["path"]).name == f"{DAY}-v2.html"
+    assert target.exists() and target.stat().st_nlink == 1
+
+
+@pytest.mark.parametrize("condition", [
+    "ordinary-refresh", "manual-refresh", "no-dataless-flag", "different-bytes",
+    "mutation-during-metadata", "different-inode", "hardlink", "symlink",
+    "eacces", "enoent", "reserved", "pending",
+])
+def test_refresh_checks_dataless_before_invalidation_and_denies_real_violations(
+    tmp_path, monkeypatch, delivery_host, condition,
+):
+    home = tmp_path.resolve()
+    root, live, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    current = delivery_host.host_sync_once(
+        home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp(),
+    )
+    target = Path(current["path"])
+    original = target.read_bytes()
+    state = home / ".config/trend-animals/daily-state"
+    upload = state / f"{DAY}.upload.json"
+    receipt = upload.read_bytes()
+    sync = sys.modules["daily_sync"]
+    at = PREOPEN + timedelta(seconds=121)
+    cloud_fs = simulate_cloud_eviction(sync, monkeypatch, target)
+    cloud_fs.evicted = False
+    if condition.endswith("-refresh"):
+        sdk = PlanningOpenD()
+        with monkeypatch.context() as tab:
+            assert run_daily_plan(home, sdk, PREOPEN, live, tab) == 0
+        record_test_holdings(home, sdk, live, monkeypatch, "v02", "0.025", at)
+        assert b"0.025 BTC" in (root / "reports" / f"{DAY}.html").read_bytes()
+        cloud_fs.evicted = True
+        cloud_fs.readable_opens = 1
+        with pytest.raises(OSError) as denied:
+            delivery_host.host_sync_once(
+                home, DAY, NATIVE_LAUNCH, at.timestamp(),
+                manual_only=condition == "manual-refresh",
+            )
+        assert type(denied.value).__name__ == "CloudDatalessError"
+        status = json.loads((state / f"{DAY}.host-status.json").read_bytes())
+        assert (status["status"], status["reason"]) == ("pending", "CloudDatalessError")
+        assert upload.read_bytes() == receipt
+        assert target.read_bytes() == original
+        assert set(boundary.cloud.iterdir()) == {target}
+        return
+
+    if condition == "no-dataless-flag":
+        cloud_fs.evicted = True
+        cloud_fs.flag = 0
+    elif condition == "different-bytes":
+        target.write_bytes(b"altered" + original)
+    elif condition == "mutation-during-metadata":
+        cloud_fs.evicted = True
+        metadata = sync.metadata
+
+        def change_while_querying(path):
+            if path == target:
+                target.write_bytes(b"altered" + original)
+            return metadata(path)
+
+        monkeypatch.setattr(sync, "metadata", change_while_querying)
+    elif condition == "different-inode":
+        target.rename(home / "old.html")
+        target.write_bytes(original)
+    elif condition == "hardlink":
+        os.link(target, home / "alias.html")
+    elif condition == "symlink":
+        renamed = target.rename(home / "old.html")
+        target.symlink_to(renamed)
+    elif condition in {"eacces", "enoent"}:
+        cloud_fs.open_error = errno.EACCES if condition == "eacces" else errno.ENOENT
+    else:
+        cloud_fs.evicted = True
+        ledger = state / f"{DAY}.deliveries.json"
+        history = json.loads(ledger.read_bytes())
+        history["entries"][0]["status"] = condition
+        private_input(state, ledger.name, history)
+    with pytest.raises(sync.SyncDenied):
+        delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+    modified = condition in {"different-bytes", "mutation-during-metadata"}
+    assert target.read_bytes() == (b"altered" + original if modified else original)
+
+
+def test_private_bytes_rejects_hardlinked_frame_png(tmp_path):
+    frames = tmp_path.resolve() / "frames"
+    frames.mkdir(mode=0o700)
+    frame = frames / "observation.png"
+    image = bytes.fromhex("89504e470d0a1a0a")
+    frame.write_bytes(image)
+    frame.chmod(0o600)
+    assert paper_authority.private_bytes(frame) == image
+    alias = frames / "alias.png"
+    os.link(frame, alias)
+    assert frame.stat().st_nlink == 2
+    with pytest.raises(PermissionError):
+        paper_authority.private_bytes(frame)
+    alias.unlink()
+    frame.chmod(0o644)
+    with pytest.raises(PermissionError):
+        paper_authority.private_bytes(frame)
+
+
 def test_delivered_rerun_hands_all_seven_to_paper_plan(
     tmp_path, monkeypatch, capsys, delivery_host,
 ):
@@ -6739,30 +7112,30 @@ def test_revision_handoff_resumes_once_after_upload_and_restart(
         )
 
     boundary.uploaded = False
-    assert sync(0)["uploaded"] is False
-    assert not handoff.exists() and not boundary.wakes
-    boundary.uploaded = True
     boundary.tab = "unrelated-tab"
-    assert sync(1)["uploaded"] is True
+    assert sync(0)["uploaded"] is False
     assert json.loads(handoff.read_bytes())["status"] == "pending"
     assert not boundary.wakes
     boundary.tab = "official-tab"
-    assert sync(2)["uploaded"] is True
+    assert sync(2)["uploaded"] is False
     [wake] = boundary.wakes
+    boundary.uploaded = True
     pending = json.loads(handoff.read_bytes())
     assert pending["status"] == "requested" and pending["revision"] == revision.name
     assert sync(3)["uploaded"] is True and boundary.wakes == [wake]
     args = ("plan", "--handoff", pending["token"])
-    upload = handoff.with_name(f"{DAY}.upload.json")
-    genuine = json.loads(upload.read_bytes())
-    for changed in ({"source_sha256": "f" * 64}, {"timestamp": now.timestamp() - 301}):
-        private_input(upload.parent, upload.name, genuine | changed)
+    authority = handoff.with_name(f"{DAY}.local-authority.json")
+    genuine = json.loads(authority.read_bytes())
+    for changed in (
+        {"source_sha256": "f" * 64}, {"verified_at": now.timestamp() - 301},
+    ):
+        private_input(authority.parent, authority.name, genuine | changed)
         with monkeypatch.context() as tab, pytest.raises(SystemExit) as blocked:
             run_daily_plan(
                 home, sdk, now + timedelta(seconds=4), live, tab, command=args
             )
         assert blocked.value.code == 2
-    private_input(upload.parent, upload.name, genuine)
+    private_input(authority.parent, authority.name, genuine)
     assert not sdk.quote_calls and not sdk.writes
     capsys.readouterr()
     with monkeypatch.context() as tab:
@@ -7723,7 +8096,7 @@ def test_daily_bridge_incomplete_empty_report_is_not_verified_no_candidates(
             assert plan["skipped"] == []
 
 
-def versioned_edition(root, revision="v03", body=None, release=RELEASE):
+def versioned_edition(root, revision="v03", body=None, release=RELEASE, *, cutoff=None):
     reader = root / "reports" / f"{DAY}.html"
     body = (
         body
@@ -7742,6 +8115,8 @@ def versioned_edition(root, revision="v03", body=None, release=RELEASE):
             ("template", "privacy", "allowlist", "evidence_consistency"), True
         ),
     }
+    if cutoff is not None:
+        info["cutoff"] = cutoff.isoformat()
     for field, name, value in (
         ("projection_sha256", "reader-projection.json", {"date": DAY}),
         ("selection_sha256", "selection-evidence.json", {"date": DAY}),
@@ -7780,16 +8155,18 @@ def test_versioned_reports_preserve_previous_link_on_pending_upload(
     failure,
 ):
     home = tmp_path.resolve()
-    root, _, boundary = versioned_setup(home, delivery_host, monkeypatch)
+    root, live, boundary = versioned_setup(home, delivery_host, monkeypatch)
     old = (root / "reports" / f"{DAY}.html").read_bytes()
     first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
     original = boundary.cloud / f"{DAY}.html"
     assert first["uploaded"] is True and original.read_bytes() == old
     new_release = "a" * 40
-    new, info = versioned_edition(root, release=new_release)
+    new, info = versioned_edition(root, release=new_release, cutoff=PREOPEN)
     for name in ("daily_release", "daily_host", "daily_paper", "daily_sync"):
         monkeypatch.setattr(sys.modules[name], "PIN", new_release)
     wakes = list(boundary.wakes)
+    # The original tab is occupied during the first scan, independent of cloud status.
+    live["status"]["state"] = "working"
     boundary.uploaded = False
     if failure == "verification":
         target = root / "reports/_evidence" / DAY / "v03/report-verification.json"
@@ -7823,6 +8200,7 @@ def test_versioned_reports_preserve_previous_link_on_pending_upload(
             home, {"date": DAY, "launch": NATIVE_LAUNCH}, info
         )
     # A distinct host process reads persisted state, including the old release.
+    live["status"]["state"] = "done"
     boundary.uploaded = True
     ok, result = restarted_versioned_sync(home, PREOPEN.timestamp() + 2)
     assert ok, result
@@ -7896,7 +8274,7 @@ def record_test_holdings(home, sdk, live, monkeypatch, revision, quantity, at):
 
 
 def followup_planning_edition(root, prior, revision, body, cutoff):
-    _, info = versioned_edition(root, revision=revision, body=body)
+    _, info = versioned_edition(root, revision=revision, body=body, cutoff=cutoff)
     edition = root / "reports/_evidence" / DAY / revision
     for key, filename in (
         ("projection_sha256", "reader-projection.json"),
@@ -8043,7 +8421,7 @@ def test_versioned_report_retry_and_display_refresh(
     assert len(boundary.wakes) == original_wakes + 1
     refreshed = next_report.read_bytes()
     third_revision = "v05" if legacy else "v04"
-    candidate, _ = versioned_edition(root, revision=third_revision)
+    candidate, _ = versioned_edition(root, revision=third_revision, cutoff=later)
     later_report = boundary.cloud / (f"{DAY}-v4.html" if legacy else f"{DAY}-v3.html")
     third = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, later.timestamp())
     assert third["uploaded"] and third["path"] == str(later_report)
@@ -8172,7 +8550,8 @@ def test_ordinary_sync_of_existing_source_cannot_increment_version(
         delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
     assert original.stat().st_ino == foreign_inode
     assert original.read_bytes() == original_bytes
-    assert list(boundary.cloud.iterdir()) == [original] and boundary.wakes == []
+    assert list(boundary.cloud.iterdir()) == [original]
+    [wake] = boundary.wakes
 
     original.unlink()  # Test owns the synthetic file and clears the collision.
     initial = delivery_host.host_sync_once(
@@ -8200,18 +8579,17 @@ def test_ordinary_sync_of_existing_source_cannot_increment_version(
     assert not ledger.exists()
     assert json.loads(upload.read_bytes())["uploaded"] is False
     sdk = PlanningOpenD()
-    with monkeypatch.context() as tab, pytest.raises(SystemExit) as denied:
-        run_daily_plan(home, sdk, PREOPEN, live, tab)
-    assert denied.value.code == 2 and sdk.calls == sdk.writes == []
-    assert "upload receipt is unavailable" in capsys.readouterr().err
-    assert len(boundary.wakes) == 1
+    with monkeypatch.context() as tab:
+        assert run_daily_plan(home, sdk, PREOPEN, live, tab) == 0
+    assert json.loads(capsys.readouterr().out)["report_version"] == "v02"
+    assert sdk.writes == [] and boundary.wakes == [wake]
 
     # A distinct formal revision can advance the sequence even when the earlier
     # source is known only from the pre-ledger receipt and frozen evidence.
     prior = root / "reports/_evidence" / DAY / "v02/reader-original.html"
     prior.write_bytes(original_bytes)
     prior.chmod(0o600)
-    versioned_edition(root, body=original_bytes)
+    versioned_edition(root, body=original_bytes, cutoff=PREOPEN)
     published = delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 2
     )
@@ -8231,8 +8609,6 @@ def test_interrupted_first_reservation_refuses_changed_display_without_new_path(
     data, _ = report("ABC")
     root, live, _ = daily_files(home, data)
     state = home / ".config/trend-animals/daily-state"
-    upload = state / f"{DAY}.upload.json"
-    planning_fixture = json.loads(upload.read_bytes())
     boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
 
     def stop_before_link(*args, **kwargs):
@@ -8242,11 +8618,11 @@ def test_interrupted_first_reservation_refuses_changed_display_without_new_path(
         interruption.setattr(os, "link", stop_before_link)
         with pytest.raises(OSError, match="interrupted before first link"):
             delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
-    assert list(boundary.cloud.iterdir()) == [] and not boundary.wakes
+    assert not list(boundary.cloud.iterdir())
+    [wake] = boundary.wakes
+    assert "v02" in wake
 
-    # Supply the original isolated tab fixture to produce a valid changed
-    # display while the first reservation still has no proven target.
-    private_input(state, upload.name, planning_fixture)
+    # The original tab can update its local display even without a proven cloud target.
     sdk = PlanningOpenD()
     with monkeypatch.context() as tab:
         assert run_daily_plan(home, sdk, PREOPEN, live, tab) == 0
@@ -8263,7 +8639,7 @@ def test_interrupted_first_reservation_refuses_changed_display_without_new_path(
     assert not list(boundary.cloud.iterdir())
     ledger = json.loads((state / f"{DAY}.deliveries.json").read_bytes())
     assert [entry["basename"] for entry in ledger["entries"]] == [f"{DAY}.html"]
-    assert not boundary.wakes and not sdk.writes
+    assert boundary.wakes == [wake] and not sdk.writes
 
 
 def test_interrupted_holdings_refresh_keeps_version_and_verifies_upload(
@@ -8315,13 +8691,10 @@ def test_interrupted_holdings_refresh_keeps_version_and_verifies_upload(
     assert target.read_bytes() == new_bytes
     pending = read_delivery(delivery_host, home, "v02", monkeypatch)
     assert pending["uploaded"] is False and pending["path"] is None
-    calls = list(sdk.calls)
-    with monkeypatch.context() as tab, pytest.raises(SystemExit) as denied:
-        run_daily_plan(home, sdk, at, live, tab)
-    assert denied.value.code == 2
-    message = capsys.readouterr().err
-    assert "matching host report upload receipt is unavailable" in message
-    assert sdk.calls == calls and sdk.writes == []
+    with monkeypatch.context() as tab:
+        assert run_daily_plan(home, sdk, at, live, tab) == 0
+    assert json.loads(capsys.readouterr().out)["id"] == plan["id"]
+    assert sdk.writes == []
 
     boundary.uploaded = False
     ok, restored = restarted_versioned_sync(home, at.timestamp())
@@ -8446,7 +8819,7 @@ def test_versioned_report_refuses_foreign_destination(
     first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp())
     assert first["path"] == str(original)
     old = original.read_bytes()
-    new, _ = versioned_edition(root)
+    new, _ = versioned_edition(root, cutoff=PREOPEN)
     boundary.uploaded = False
     delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, PREOPEN.timestamp() + 1)
     candidate = boundary.cloud / f"{DAY}-v2.html"
@@ -9896,9 +10269,9 @@ def test_midnight_planning_card_cannot_complete_execution_handoff(
     assert notice["phase"] == "planning"
     [planning] = boundary.wakes
     tab_record(home, "user", planning, evening)
-    upload = state / f"{DAY}.upload.json"
-    private_input(state, upload.name, json.loads(upload.read_bytes()) | {
-        "timestamp": at(0).timestamp(),
+    authority = state / f"{DAY}.local-authority.json"
+    private_input(state, authority.name, json.loads(authority.read_bytes()) | {
+        "verified_at": at(0).timestamp(),
     })
     sdk = BridgeOpenD()
     assert run_daily_plan(home, sdk, at(1), live, monkeypatch, command=(
@@ -12290,7 +12663,9 @@ def test_handoff_backoff_cap_and_one_time_blocked_reminder(
             ):
                 launcher.require_known_handoff(state, DAY, NATIVE_LAUNCH)
             return
-        versioned_edition(root, revision="v03")
+        versioned_edition(
+            root, revision="v03", cutoff=PREOPEN + timedelta(seconds=1503),
+        )
         fresh = scan(1503, busy=True)
         assert fresh["status"] == "pending" and fresh["token"] != notice["token"]
         assert scan(1503)["status"] == "requested"
@@ -12787,6 +13162,8 @@ def test_historical_sync_cannot_repair_authority_of_foreign_receipt_path(
         root / "reports/_evidence" / DAY / "v02/report-verification.json"
     ).read_bytes())
     scope = {"date": DAY, "launch": NATIVE_LAUNCH, "id": NATIVE_SESSION}
+    authority = state / f"{DAY}.local-authority.json"
+    original_authority = authority.read_bytes()
     private_input(
         state, f"{DAY}.upload.json", first | {"path": str(home / "other.html")},
     )
@@ -12795,10 +13172,11 @@ def test_historical_sync_cannot_repair_authority_of_foreign_receipt_path(
     sync = sys.modules["daily_sync"]
     for module in (delivery_host, sync, sys.modules["daily_paper"]):
         monkeypatch.setattr(module, "PIN", "9" * 40)
-    result = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 5)
+    result = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 301)
+    assert authority.read_bytes() == original_authority
     assert result["uploaded"] and result["path"] == str(boundary.cloud / f"{DAY}.html")
     assert result["timestamp"] == 0
-    monkeypatch.setattr(paper_cli, "utc_now", lambda: PREOPEN + timedelta(seconds=5))
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: PREOPEN + timedelta(seconds=301))
     with pytest.raises(ValueError, match="matching host planning notice"):
         paper_cli.verify_host_handoff(
             home, scope, info, notice["token"], fresh=True, execution=True,

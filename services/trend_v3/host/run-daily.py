@@ -234,11 +234,33 @@ def remote_recovery_instructions(at, *, refresh=False):
     )
 
 
+def report_round(home, day, launch, at):
+    return (
+        home / ".local/share/trend-animals/reports/_evidence" / day
+        / ".hourly-rounds" / launch / at.isoformat(timespec="minutes")
+    )
+
+
+def hourly_publication_rules(round_dir):
+    return (
+        "截图归档及暂存一律用独立的 0600 单链接副本，禁止硬链接。"
+        "正式 frames/ 若已有历史同名硬链接，保留历史文件并核实原始来源和摘要；"
+        "本版用独立副本的新文件名及新引用，保留原观察时间和摘要。"
+        f"在本轮私有目录 {round_dir} 保存发布记录。首次调用前记录正式基线和目标槽位。"
+        "仅在提交前明确失败，并只读核实 latest-revision.json 与基线一致、"
+        "无 publication-pending.json、无目标 vNN/ 且无并发发布者时，"
+        "才可修正暂存并在本轮最多补跑一次。先在本轮记录已用额度，重启不重置。"
+        "结果未知、基线已变或发现发布意图时停止并查正式目录和回执；"
+        "已提交、结果未知或第二次失败均禁止重放及重复触发下游。"
+    )
+
+
 def hourly_prompt(
     home, day, launch, at, *, opening=False, recovery_allowed=True, refresh=False,
 ):
     skill = SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/SKILL.md"
     command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
+    round_dir = report_round(home, day, launch, at)
     origin = scheduled_origin(day, launch) if opening else ""
     if refresh:
         gate = (
@@ -267,6 +289,20 @@ def hourly_prompt(
     recovery = (
         remote_recovery_instructions(at, refresh=refresh) if recovery_allowed else ""
     )
+    if recovery_allowed:
+        recover = shlex.join([
+            sys.executable, str(SERVICE_ROOT / "host/daily_wechat_probe.py"),
+            "recover-unresponsive", "--state",
+            str(round_dir / "unresponsive-recovery.json"),
+        ])
+        recovery += (
+            "已登录且无安全提示时，若母榜、成分下钻或持仓搜索连续两次无响应，"
+            "且最小化调出一次仍无效，核实本轮目录为原路径及属主私有 0700，再只运行一次：\n"
+            f"{recover}\n"
+            "新旧入口共享该状态及一次额度，中断或结果未知也消耗额度。"
+            "返回 recovered 后，母榜已读全即直接续搜未完成项。"
+            "新窗口首次操作仍无响应，或恢复未确认时立即停手并留 pending。"
+        )
     fallback = (
         "恢复未完成时检查已有冻结视觉证据池，用现有原件执行 held-exit-targets，"
         "已有适用事实则 publish-report，零 API。"
@@ -296,10 +332,11 @@ def hourly_prompt(
         "generate.py held-exit-targets；独立于母榜阈值、类更新与 08:00；"
         "无持仓跳过，只补未解决标的，"
         "复用同版已核实原件；旧日期仍 pending，登录暂停则停手。"
+        f"{hourly_publication_rules(round_dir)}"
         f"{fallback}"
         "先完成本时段返回的 candidates 下钻与 held-exit-targets 核查。"
         "本轮已有可核实且适用报告日的事实时，按同版 Skill 的正常 "
-        "generate.py publish-report 正式入口发布完整日报，本时段只调用一次。"
+        "generate.py publish-report 正式入口发布完整日报，补跑仅按上述条件执行。"
         "首次发布不等第二个页面版次；"
         "缺少成分或日历只在受影响项待核。后续仅实质事实或有效性变化出新版本，"
         "重复观察、采集时刻变化和重启沿用原版。保留未被推翻事实的原件和观察时间。"
@@ -340,6 +377,7 @@ def available_evidence_prompt(home, day, launch, at, probe_status, *, opening=Fa
         f"小时视觉观察 {at.isoformat(timespec='minutes')}。先读小时暂停状态。"
         f"08:00 主机检查：{reason}。不要打开微信、操作登录或截取空白画面。\n"
         f"小时命令: {command}\n"
+        f"{hourly_publication_rules(report_round(home, day, launch, at))}"
         "按同版 Skill 检查已有冻结视觉证据池，运行 generate.py held-exit-targets，"
         "仅使用现有已授权的原件，缺失项留待核。已有经核实且适用于报告日的事实时，"
         "用 generate.py publish-report 正常入口刊发完整日报。零趋势动物 API。"

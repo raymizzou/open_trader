@@ -128,6 +128,29 @@ Use this flow for a logged-in official WeChat session during the current authori
 report round. A host reverify token, unknown window identity, a changed foreground
 window, or any login or security prompt stops this flow.
 
+For scheduled observations, use the command issued in the hourly prompt after two
+unresponsive board, member, or holdings navigation actions and one unsuccessful
+minimize/restore. Confirm the official WeChat session is logged in and shows no
+login or security prompt. Create the exact owner-only round directory from the
+prompt if it is absent. Keep the same path across interruptions and tab moves.
+
+```sh
+"$pinned_python" "$service_root/host/daily_wechat_probe.py" recover-unresponsive \
+  --state "$round_evidence/unresponsive-recovery.json"
+```
+
+The command rechecks the official main PID and unique foreground mini-program,
+closes only that window and calls the fixed same-release opener once. It checks
+that the main window survives and a different mini-program window is visible
+without a login prompt. On `recovered`, continue unfinished searches. Reuse the
+current round's complete Financial Assets reading if it is already complete.
+If the first action in the new window remains unresponsive, stop and record it
+as pending. A stop, interruption or unknown action outcome consumes the round's
+one recovery. Read-only or recovery-disabled rounds must not run this command.
+
+The manual phases below share that exact round state and the same one-attempt
+limit. They remain available to an authorized manual round.
+
 1. Minimize the approved foreground 「趋势动物Pro」 window once and restore it from
    the official WeChat Window menu. If normal scrolling works, continue using
    the current window. If the app is still unresponsive or loading, verify the

@@ -13,6 +13,7 @@ import zlib
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import HTTPError
 
 import pytest
@@ -5850,6 +5851,151 @@ def test_daily_visual_skills_document_safe_wechat_reopen() -> None:
         assert "performClose:" in skill
         assert "close_once" in skill and "reopen_once" in skill and "recovered" in skill
     assert "unresponsive claim" in recovery
+
+
+@pytest.mark.parametrize("condition", [
+    "normal", "two-targets", "foreground-changed", "login-alongside-main",
+    "close-failed", "already-open", "open-timeout", "same-window",
+    "interrupted", "pause-after-close", "legacy-first",
+])
+def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
+    tmp_path, monkeypatch, condition,
+):
+    monkeypatch.syspath_prepend(str(SERVICE_ROOT / "host"))
+    import daily_wechat_probe as helper
+
+    home = tmp_path.resolve()
+    home.chmod(0o700)
+    monkeypatch.setenv("HOME", str(home))
+    state = home / "unresponsive-recovery.json"
+    now = datetime.fromisoformat("2026-12-14T11:00:00+08:00")
+    target = dict(
+        pid=102, window_number=42, layer=0, owner="WeChat", name="趋势动物Pro",
+        is_onscreen=True,
+    )
+    main = target | {"pid": 101, "window_number": 7, "name": "微信",
+                     "width": 920, "height": 680}
+    login = main | {"window_number": 8, "width": 450, "height": 480}
+    ui = SimpleNamespace(windows=[target, main], at=0.0)
+    actions = []
+
+    def probe(*, expected_pid, timeout=3.0, absent_window_key=None):
+        assert expected_pid == 101
+        processes = f"101 1 {OFFICIAL_WECHAT} official\n102 101 helper helper\n"
+        return helper.probe_wechat_window(
+            timeout=timeout, expected_pid=expected_pid,
+            absent_window_key=absent_window_key, ps_runner=_fake_ps(processes),
+            screen_capture_preflight=lambda: True,
+            window_list_provider=lambda: ui.windows,
+        )
+
+    def close(pid, key, *, timeout):
+        assert 0 < timeout <= 1
+        assert (pid, key) == (101, "102:42")
+        actions.append("close")
+        if condition == "interrupted":
+            raise KeyboardInterrupt
+        if condition == "close-failed":
+            return False
+        ui.windows = [main]
+        if condition == "pause-after-close":
+            evidence = home / ".local/share/trend-animals/reports/_evidence"
+            visual = evidence / ".hourly-visual.json"
+            visual.parent.mkdir(mode=0o700, parents=True)
+            visual.write_text('{"qr_cleanup_pending":true}')
+            visual.chmod(0o600)
+        return True
+
+    def reopen(script, *, timeout):
+        assert 0 < timeout <= 1
+        assert script == SCRIPTS_DIR / "open_trend_pro.swift"
+        actions.append("reopen")
+        if condition == "open-timeout":
+            raise subprocess.TimeoutExpired("swift", timeout)
+        number = 42 if condition == "same-window" else 43
+        ui.windows = [target | {"window_number": number}, main]
+        return {"status": "already_open" if condition == "already-open" else "opened"}
+
+    def sleep(delay):
+        ui.at += delay
+
+    claim = dict(
+        executable=OFFICIAL_WECHAT, wechat_pid=101,
+        authorized=True, logged_in=True, security_prompt=False, host_reverify=False,
+        target="趋势动物Pro", approved_window_key="102:42",
+        foreground_window_key="102:42",
+        minimize_restore_attempts=1, symptom="unresponsive",
+        close_menu_action="performClose:",
+    )
+    if condition == "legacy-first":
+        assert helper.unresponsive_recovery(
+            "claim", state, claim, probe=probe, clock=lambda: now,
+        ) == "close_once"
+    elif condition == "two-targets":
+        ui.windows.insert(1, target | {"window_number": 25})
+    elif condition == "foreground-changed":
+        ui.windows.reverse()
+    elif condition == "login-alongside-main":
+        ui.windows.append(login)
+
+    options = dict(
+        probe=probe, main_pid_resolver=lambda **kwargs: 101,
+        closer=close, reopener=reopen,
+        open_script=SCRIPTS_DIR / "open_trend_pro.swift", clock=lambda: now,
+        monotonic_clock=lambda: ui.at, sleep=sleep,
+        total_timeout=1, poll_interval=0.25,
+    )
+    def recover():
+        return helper.recover_unresponsive_window(state, **options)
+
+    if condition == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            recover()
+        assert recover()["status"] == "stopped"
+    elif condition == "normal":
+        assert recover() == {
+            "status": "recovered", "old_window_key": "102:42",
+            "new_window_key": "102:43",
+        }
+        assert recover()["status"] == "stopped"
+    else:
+        assert recover()["status"] == "stopped"
+    with pytest.raises(ValueError):
+        helper.unresponsive_recovery(
+            "claim", state, claim, probe=probe, clock=lambda: now,
+        )
+    if condition in {"normal", "already-open", "open-timeout", "same-window"}:
+        assert actions == ["close", "reopen"]
+    elif condition in {"close-failed", "interrupted", "pause-after-close"}:
+        assert actions == ["close"]
+    else:
+        assert actions == []
+
+    if condition == "normal":
+        monkeypatch.setitem(sys.modules, "daily_release", None)
+        calls = []
+
+        def fixed_script(path, *, open_script):
+            calls.append((path, open_script))
+            return {"status": "recovered"}
+
+        monkeypatch.setattr(helper, "recover_unresponsive_window", fixed_script)
+        monkeypatch.setattr(sys, "argv", [
+            "daily_wechat_probe.py", "recover-unresponsive", "--state", str(state),
+        ])
+        assert helper.main() == 0
+        assert calls == [(state, SCRIPTS_DIR / "open_trend_pro.swift")]
+        monkeypatch.setitem(sys.modules, "daily_release", SimpleNamespace(
+            SERVICE_ROOT=SERVICE_ROOT,
+        ))
+        monkeypatch.setattr(
+            helper, "__file__", str(home / helper.CONFIG_DIR / "daily_wechat_probe.py"),
+        )
+        assert helper.main() == 0
+        assert calls == [(state, SCRIPTS_DIR / "open_trend_pro.swift")] * 2
+        sys.argv.extend(["--open-script", "/tmp/foreign.swift"])
+        with pytest.raises(SystemExit, match="2"):
+            helper.main()
 
 
 def test_unresponsive_window_recovery_is_bounded_and_identity_checked(

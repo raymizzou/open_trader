@@ -166,7 +166,9 @@ def host_boot_running(home):
     return False
 
 
-def wechat_processes(run_ps, remaining, *, native_macos, expected_pid=None):
+def wechat_processes(
+    run_ps, remaining, *, native_macos, expected_pid=None, roots_only=False,
+):
     result = run_ps(
         list(PS), capture_output=True, stdin=subprocess.DEVNULL,
         check=True, timeout=remaining,
@@ -202,6 +204,8 @@ def wechat_processes(run_ps, remaining, *, native_macos, expected_pid=None):
         raise OSError("process identity lookup failed")
     if expected_pid is not None and roots != {expected_pid}:
         return set()
+    if roots_only:
+        return roots
     children = {}
     for pid, parent in parents.items():
         children.setdefault(parent, []).append(pid)
@@ -328,7 +332,7 @@ def window_key(windows, pids):
     return None
 
 
-def visible_login_window(windows, pids):
+def visible_login_window(windows, pids, *, strict=False):
     has_login = False
     for window in windows:
         pid = window.get("pid")
@@ -346,8 +350,9 @@ def visible_login_window(windows, pids):
         ):
             continue
         if width >= 700 and height >= 500:
-            return False
-        if width >= 150 and height >= 150:
+            if not strict:
+                return False
+        elif width >= 150 and height >= 150:
             has_login = True
     return has_login
 
@@ -381,7 +386,7 @@ def probe_wechat_window(
 
         def inspect_windows():
             windows = list(get_windows())
-            login = visible_login_window(windows, pids)
+            login = visible_login_window(windows, pids, strict=expected_pid is not None)
             if expected_pid is not None:
                 targets = mini_program_windows(windows, pids)
                 if login:
@@ -1033,13 +1038,269 @@ def unresponsive_recovery(
         os.close(directory)
 
 
+def recovery_opener():
+    helper = Path(__file__).resolve()
+    if helper.parent == Path.home() / CONFIG_DIR:
+        from daily_release import SERVICE_ROOT
+
+        service_root = SERVICE_ROOT
+    else:
+        service_root = helper.parents[1]
+
+    return (
+        service_root / ".agents/skills/wechat-remote-recovery/scripts"
+        / "open_trend_pro.swift"
+    )
+
+
+def official_wechat_main(*, timeout):
+    roots = wechat_processes(
+        subprocess.run, timeout, native_macos=True, roots_only=True,
+    )
+    if len(roots) != 1:
+        raise ValueError("official WeChat main process is unverified")
+    return roots.pop()
+
+
+def ax_close_window(main_pid, key, deadline):
+    """Close only the AX window that owns the independently verified CG window ID."""
+    pid, number = map(int, key.split(":"))
+    ax = macos_framework("ApplicationServices")
+    cf = macos_framework("CoreFoundation")
+    ptr, integer = ctypes.c_void_p, ctypes.c_int
+    get_window = getattr(ax, "_AXUIElementGetWindow", None)
+    if get_window is None:
+        return False
+    for function, args, result in (
+        (ax.AXUIElementCreateApplication, [integer], ptr),
+        (ax.AXUIElementCopyAttributeValue, [ptr, ptr, ctypes.POINTER(ptr)], integer),
+        (ax.AXUIElementPerformAction, [ptr, ptr], integer),
+        (get_window, [ptr, ctypes.POINTER(ctypes.c_uint32)], integer),
+        (cf.CFStringCreateWithCString, [ptr, ctypes.c_char_p, ctypes.c_uint32], ptr),
+        (cf.CFEqual, [ptr, ptr], ctypes.c_bool),
+        (cf.CFRelease, [ptr], None),
+    ):
+        function.argtypes, function.restype = args, result
+    owned = []
+
+    def retain(value):
+        if not value:
+            raise ValueError("WeChat accessibility target is unverified")
+        owned.append(value)
+        return value
+
+    def label(name):
+        return retain(cf.CFStringCreateWithCString(None, name.encode(), 0x08000100))
+
+    def attribute(element, name):
+        value = ptr()
+        if ax.AXUIElementCopyAttributeValue(element, label(name), ctypes.byref(value)):
+            raise ValueError("WeChat accessibility attribute is unavailable")
+        return retain(value.value)
+
+    try:
+        application = retain(ax.AXUIElementCreateApplication(pid))
+        focused = attribute(application, "AXFocusedWindow")
+        ref = ctypes.c_uint32()
+        if (
+            get_window(focused, ctypes.byref(ref)) or ref.value != number
+            or not cf.CFEqual(attribute(focused, "AXTitle"), label("趋势动物Pro"))
+        ):
+            return False
+        close = attribute(focused, "AXCloseButton")
+        press = label("AXPress")
+        require_ordinary_recovery(datetime.now().astimezone())
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        observed = probe_wechat_window(expected_pid=main_pid, timeout=remaining)
+        return (
+            observed.status == "window_visible" and observed.window_key == key
+            and not observed.login_window_visible and time.monotonic() < deadline
+            and ax.AXUIElementPerformAction(close, press) == 0
+        )
+    finally:
+        for value in reversed(owned):
+            cf.CFRelease(value)
+
+
+def close_verified_window(main_pid, key, *, timeout):
+    # Keep the AX call in a bounded subprocess, so a wedged UI cannot act late
+    # after the supervisor returns. The child rechecks the exact window ID.
+    start = (
+        "import runpy, sys; "
+        "close = runpy.run_path(sys.argv[1])['ax_close_window']; "
+        "raise SystemExit(0 if close(int(sys.argv[2]), sys.argv[3], "
+        "float(sys.argv[4])) else 2)"
+    )
+    result = subprocess.run(
+        [
+            sys.executable, "-I", "-c", start, str(Path(__file__).resolve()),
+            str(main_pid), key, str(time.monotonic() + timeout),
+        ],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+    )
+    return result.returncode == 0
+
+
+def reopen_verified_window(script, *, timeout):
+    result = subprocess.run(
+        ["/usr/bin/swift", str(script)], stdin=subprocess.DEVNULL,
+        capture_output=True, timeout=timeout,
+    )
+    if result.returncode:
+        raise ValueError("same-release mini-program opener failed")
+    return json.loads(result.stdout)
+
+
+def recover_unresponsive_window(
+    path, *, probe=probe_wechat_window, main_pid_resolver=official_wechat_main,
+    closer=close_verified_window, reopener=reopen_verified_window, open_script=None,
+    clock=lambda: datetime.now().astimezone(), total_timeout=25.0, poll_interval=0.25,
+    monotonic_clock=time.monotonic, sleep=time.sleep,
+):
+    """Consume one round grant and supervise the close/reopen sequence."""
+    deadline = monotonic_clock() + total_timeout
+
+    def remaining():
+        seconds = deadline - monotonic_clock()
+        if seconds <= 0:
+            raise TimeoutError("window recovery deadline expired")
+        return seconds
+
+    def observe(pid, *, absent=None):
+        observation = probe(
+            expected_pid=pid, timeout=remaining(), absent_window_key=absent,
+        )
+        if (
+            observation.login_window_visible
+            or observation.status == "wechat_not_running"
+        ):
+            raise ValueError("official logged-in WeChat is unverified")
+        return observation
+
+    def wait_for(pid, accept, *, absent=None):
+        while True:
+            observation = observe(pid, absent=absent)
+            if accept(observation):
+                return observation
+            sleep(min(poll_interval, remaining()))
+
+    canonical_path(path)
+    if path.parent.resolve() != path.parent:
+        raise ValueError("recovery round directory is not canonical")
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    recorded = {}
+    try:
+        parent = os.fstat(fd)
+        if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
+            raise ValueError("recovery round directory must be private")
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                sleep(min(poll_interval, remaining()))
+        if os.path.lexists(path):
+            existing = read_object(path)
+            if existing.get("status") in {"close_once", "reopen_once"}:
+                write_probe_state(path, existing | {
+                    "status": "stopped", "reason": "previous recovery already claimed",
+                })
+            return {
+                "status": "stopped",
+                "reason": "window recovery has no remaining action",
+            }
+
+        try:
+            remaining()
+            script = canonical_path(
+                open_script if open_script is not None else recovery_opener()
+            )
+            info = script.lstat()
+            if (
+                script.resolve(strict=True) != script or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o022 or info.st_nlink != 1
+            ):
+                raise ValueError("same-release opener is unverified")
+            require_ordinary_recovery(clock())
+            pid = main_pid_resolver(timeout=remaining())
+            if type(pid) is not int or pid <= 0:
+                raise ValueError("official WeChat main process is unverified")
+            old = observe(pid)
+            if (
+                old.status != "window_visible"
+                or not recovery_window_key(old.window_key)
+            ):
+                raise ValueError("unresponsive foreground window is unverified")
+            recorded = {
+                "main_pid": pid, "window_key": old.window_key,
+                "granted_at": clock().isoformat(), "status": "close_once",
+            }
+            write_probe_state(path, recorded)
+            require_ordinary_recovery(clock())
+            if (
+                observe(pid) != old
+                or not closer(pid, old.window_key, timeout=remaining())
+            ):
+                raise ValueError("verified mini-program window did not close")
+            wait_for(
+                pid, lambda value: value.status == "mini_program_closed",
+                absent=old.window_key,
+            )
+            require_ordinary_recovery(clock())
+            recorded["status"] = "reopen_once"
+            write_probe_state(path, recorded)
+            if observe(pid, absent=old.window_key).status != "mini_program_closed":
+                raise ValueError("WeChat window changed before reopening")
+            opened = reopener(script, timeout=remaining())
+            if not isinstance(opened, dict) or opened.get("status") != "opened":
+                raise ValueError("same-release opener did not open a new window")
+            new = wait_for(pid, lambda value: (
+                value.status == "window_visible"
+                and recovery_window_key(value.window_key)
+                and value.window_key != old.window_key
+            ))
+            result = {
+                "status": "recovered", "old_window_key": old.window_key,
+                "new_window_key": new.window_key,
+            }
+            write_probe_state(path, recorded | result)
+            return result
+        except (
+            OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt,
+        ) as error:
+            interrupted = isinstance(error, KeyboardInterrupt)
+            reason = "interrupted" if interrupted else str(error)
+            result = {"status": "stopped", "reason": reason}
+            write_probe_state(path, recorded | result)
+            if interrupted:
+                raise
+            return result
+    finally:
+        os.close(fd)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("unresponsive",))
-    parser.add_argument("phase", choices=("claim", "closed", "verify"))
-    parser.add_argument("--state", required=True, type=Path)
-    parser.add_argument("--proof", required=True, type=Path)
+    operations = parser.add_subparsers(dest="operation", required=True)
+    legacy = operations.add_parser("unresponsive")
+    legacy.add_argument("phase", choices=("claim", "closed", "verify"))
+    legacy.add_argument("--state", required=True, type=Path)
+    legacy.add_argument("--proof", required=True, type=Path)
+    single = operations.add_parser("recover-unresponsive")
+    single.add_argument("--state", required=True, type=Path)
     args = parser.parse_args()
+    if args.operation == "recover-unresponsive":
+        try:
+            result = recover_unresponsive_window(
+                args.state, open_script=recovery_opener(),
+            )
+        except (OSError, ValueError, KeyboardInterrupt) as error:
+            result = {"status": "stopped", "reason": str(error) or "interrupted"}
+        print(json.dumps(result))
+        return 0 if result["status"] == "recovered" else 2
     if args.state == args.proof:
         parser.error("recovery proof and state must be different files")
     try:

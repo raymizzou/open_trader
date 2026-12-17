@@ -2195,15 +2195,10 @@ def test_safety_guards_tab_only_policy_unknown_no_replay_inventory_mismatch_and_
         "US.ABC",
     }
     state = home / ".config/trend-animals/daily-state"
-    upload_path = state / f"{cli[-1]}.upload.json"
-    upload = json.loads(upload_path.read_bytes())
-    private_input(
-        state,
-        upload_path.name,
-        upload
-        | {"source": "host Foundation", "timestamp": opened.clock.at.timestamp()},
-    )
     handoff = paper_authority.handoff_identity(cli[-1], NATIVE_LAUNCH, info)
+    private_input(state, f"{cli[-1]}.local-authority.json", handoff | {
+        "fees_sha256": info["fees_sha256"], "verified_at": opened.clock.at.timestamp(),
+    })
     private_input(
         state,
         f"{cli[-1]}.paper-handoff.json",

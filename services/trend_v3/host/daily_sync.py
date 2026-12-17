@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import json
 import math
@@ -22,6 +23,10 @@ from daily_support import SyncDenied
 
 class LegacyAdoptionError(OSError):
     pass
+
+
+class CloudDatalessError(OSError):
+    """A confirmed delivery must be readable before a refresh can replace it."""
 
 
 @contextmanager
@@ -367,7 +372,14 @@ def named_identity(fd, name):
     return file_identity(os.stat(name, dir_fd=fd, follow_symlinks=False))
 
 
-def target_matches_at(fd, name, entry):
+def target_snapshot(st):
+    return (
+        st.st_dev, st.st_ino, st.st_nlink, st.st_size, st.st_ctime_ns,
+        st.st_mtime_ns, st.st_mode, st.st_uid, getattr(st, "st_flags", 0),
+    )
+
+
+def checked_target_at(fd, name, entry):
     try:
         handle = os.open(
             name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
@@ -381,16 +393,58 @@ def target_matches_at(fd, name, entry):
                 or st.st_mode & 0o022
                 or entry.get("file_identity") != file_identity(st)
             ):
-                return False
-            digest = hashlib.sha256(stream.read()).hexdigest()
+                return "mismatch", None
+            try:
+                digest = hashlib.sha256(stream.read()).hexdigest()
+            except OSError as error:
+                if error.errno != errno.EDEADLK or not (
+                    getattr(st, "st_flags", 0) & 0x40000000  # Darwin SF_DATALESS
+                ):
+                    return "mismatch", None
+                status = "dataless"
+            else:
+                status = "matched" if digest == entry["sha256"] else "mismatch"
+            before = target_snapshot(st)
             current = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            return (
-                digest == entry["sha256"]
-                and file_identity(st) == file_identity(current)
-                and st.st_nlink == current.st_nlink
-                and st.st_ctime_ns == current.st_ctime_ns
-                and st.st_mtime_ns == current.st_mtime_ns
-            )
+            if before != target_snapshot(current):
+                return "mismatch", None
+            return status, before
+    except (OSError, ValueError):
+        return "mismatch", None
+
+
+def target_status_at(fd, name, entry):
+    return checked_target_at(fd, name, entry)[0]
+
+
+def target_matches_at(fd, name, entry):
+    return target_status_at(fd, name, entry) == "matched"
+
+
+def target_confirmed_cold(folder, entry, meta_fn=None):
+    if entry.get("status") != "uploaded":
+        return False
+    meta_fn = metadata if meta_fn is None else meta_fn
+    name = entry["basename"]
+    try:
+        with directory(folder) as fd:
+            status, before = checked_target_at(fd, name, entry)
+            if status != "dataless":
+                return False
+            cloud = meta_fn(folder / name)
+            if not (
+                cloud.get("uploaded") is True
+                and cloud.get("uploading") is False
+                and cloud.get("upload_error") is False
+            ):
+                return False
+            with directory(folder) as after:
+                return (
+                    file_identity(os.fstat(fd)) == file_identity(os.fstat(after))
+                    and before == target_snapshot(
+                        os.stat(name, dir_fd=after, follow_symlinks=False)
+                    )
+                )
     except (OSError, ValueError):
         return False
 
@@ -428,7 +482,9 @@ def previous_delivery(folder, history):
     confirmed = history.get("last_confirmed")
     entries.sort(key=lambda entry: entry["basename"] != confirmed)
     for entry in entries:
-        if entry["status"] == "uploaded" and target_matches(folder, entry):
+        if entry["status"] == "uploaded" and (
+            target_matches(folder, entry) or target_confirmed_cold(folder, entry)
+        ):
             return str(folder / entry["basename"])
     return None
 
@@ -551,7 +607,10 @@ def delivery_release(
         and status in ("uploaded", "pending")
     )
     # Staging only selects the release. Recovery still verifies both files.
-    if not (can_verify and target_matches(folder, entry)) and not staged_manual:
+    if not (
+        can_verify
+        and (target_matches(folder, entry) or target_confirmed_cold(folder, entry))
+    ) and not staged_manual:
         raise SyncDenied(
             "interrupted older-release or superseded-launch delivery requires "
             "active-release revision or reconciliation"
@@ -632,6 +691,7 @@ class VersionedCopy:
         self.source, self.dest = source, folder / entry["basename"]
         self.authorize, self.uploaded = authorize, uploaded
         self.expected = expected
+        self.cloud_state = None
         self.invalidate_receipt = invalidate_receipt
         self.entry, self.remember = entry, remember
         self.stage, self.history = staging_path, history
@@ -778,6 +838,14 @@ class VersionedCopy:
         ):
             raise SyncDenied("destination changed during exchange recovery")
 
+    def check_refresh_target(self, fd):
+        status = target_status_at(fd, self.dest.name, self.entry)
+        if status == "matched":
+            return
+        if status == "dataless" and target_confirmed_cold(self.dest.parent, self.entry):
+            raise CloudDatalessError("existing cloud report is dataless")
+        raise SyncDenied("cannot prove current report destination")
+
     def publish(self, fd, private, body, refresh):
         self.history["staging"] = {"basename": self.entry["basename"]}
         self.remember()  # reserve the controlled private slot before creation
@@ -820,6 +888,7 @@ class VersionedCopy:
                     raise SyncDenied("staging file changed before publication")
                 if refresh:
                     if not self.manual_refresh:
+                        self.check_refresh_target(fd)
                         self.invalidate_receipt()
                     intent["refresh_sha256"] = self.expected
                     if self.manual_refresh:
@@ -833,6 +902,7 @@ class VersionedCopy:
                     self.remember()
                     if self.manual_refresh:
                         # Persist the old confirmation before revoking the old receipt.
+                        self.check_refresh_target(fd)
                         self.invalidate_receipt()
                     self.check_source(fd, body)
                     if not target_matches_at(fd, self.dest.name, self.entry):
@@ -868,7 +938,10 @@ class VersionedCopy:
         elif self.expected != self.entry["sha256"]:
             raise SyncDenied("retained report delivery bytes changed")
         if (
-            not target_matches(self.dest.parent, self.entry)
+            not (
+                target_matches(self.dest.parent, self.entry)
+                or target_confirmed_cold(self.dest.parent, self.entry)
+            )
             or read_file(self.source) != body
             or not self.authorize()
         ):
@@ -890,8 +963,7 @@ class VersionedCopy:
             self.clear_stage(private)
             refresh = self.expected != self.entry["sha256"]
             if refresh:
-                if not target_matches_at(fd, self.dest.name, self.entry):
-                    raise SyncDenied("cannot prove current report destination")
+                self.check_refresh_target(fd)
                 self.publish(fd, private, body, refresh=True)
             else:
                 try:
@@ -902,6 +974,16 @@ class VersionedCopy:
                     self.publish(fd, private, body, refresh=False)
 
     def upload(self, digest):
+        self.cloud_state = None
+        if not target_matches(self.dest.parent, self.entry):
+            if (
+                self.entry["sha256"] != digest
+                or not target_confirmed_cold(self.dest.parent, self.entry)
+                or not self.authorize()
+            ):
+                raise SyncDenied("current host destination changed")
+            self.cloud_state = "dataless"
+            return True
         return (
             target_matches(self.dest.parent, self.entry)
             and self.uploaded(self.dest)
@@ -958,7 +1040,7 @@ def receipt_destination(home, day, launch, receipt):
         or not entry["release"] == expected_release == receipt.get("release")
         or receipt.get("launch") != delivery_origin_launch(entry, launch)
         or receipt.get("path") != str(folder / name)
-        or not target_matches(folder, entry)
+        or not (target_matches(folder, entry) or target_confirmed_cold(folder, entry))
         or read_json(state / f"{day}.upload.json") != receipt
     ):
         raise SyncDenied("current host destination changed")
@@ -1038,7 +1120,7 @@ def sync_report(home, day, revision, proof, launch):
         or type(stamp) not in (int, float)
         or type(verified_at) not in (int, float)
         or not stamp <= verified_at
-        or not 0 <= time.time() - verified_at <= 300
+        or not 0 <= time.time() - verified_at
     ):
         return pending
     name = receipt.get("basename")
@@ -1066,13 +1148,18 @@ def sync_report(home, day, revision, proof, launch):
         )
         or stable_identity(receipt["identity"]) != history["identity"]
         or receipt.get("path") != str(folder / name)
-        or not target_matches(folder, entry)
     ):
         raise SyncDenied("current delivery changed")
+    cold = target_confirmed_cold(folder, entry)
+    if not cold:
+        if time.time() - verified_at > 300:
+            return pending
+        if not target_matches(folder, entry):
+            raise SyncDenied("current delivery changed")
     if read_json(receipt_path) != receipt:
         return pending | {"path": None, "last_confirmed_path": None}
-    return dict(
-        bytes_verified=True,
+    result = dict(
+        bytes_verified=not cold,
         uploaded=True,
         sha256=digest,
         revision=latest,
@@ -1082,6 +1169,9 @@ def sync_report(home, day, revision, proof, launch):
         other_device_receipt="UNVERIFIED",
         source="trusted host receipt",
     )
+    if cold:
+        result["cloud_state"] = "dataless"
+    return result
 
 
 def main():
