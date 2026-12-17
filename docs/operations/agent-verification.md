@@ -22,20 +22,44 @@ development ticket.
    behavior-preserving refactor, record the prior behavior or contract that
    justifies skipping clarification. Resume clarification if a tradeoff
    remains unresolved.
+   When external inputs, persistent state, caches, or recovery flows are
+   involved, record the data trust boundary and failure-recovery strategy.
+   Strictly validate untrusted external inputs, including user input, external
+   API or web responses, and model-extracted output. For state files, caches,
+   and internal parameters that only controlled local processes write and read,
+   rely on code invariants by default. Guard only the explicitly listed cases
+   of interrupted partial writes, missing files, or version migrations. Exclude
+   deliberate edits to one syntactically valid field and manual mixing of files
+   from different histories unless Ray explicitly includes them. If state is
+   corrupt or prerequisites do not match, fail fast with an error or discard the
+   invalid state and rerun. Get Ray's explicit confirmation before designing
+   local state stitching, multi-stage withdrawal recalculation, or scaffolding
+   with no callers.
 2. **Review the plan and approve both records together.** Before requesting
    approval, have an independent Review Agent compare the plan with the
-   original requirements and confirmed scenarios. Check normal, failure and
-   boundary paths, target environments, and how each scenario will be verified.
-   Main resolves gaps, then submits the expectations checklist and revised
-   development plan together to the decision-maker. Record both approved
-   versions, the source of approval, and its time. Worker starts only after
-   explicit approval.
-3. **Implement and review the code.** Worker implements the approved plan
-   and records evidence against the approved scenarios. Main gives the code
-   reviewer the fixed candidate, approved expectations checklist, approved plan,
-   and evidence. Check that the code satisfies the scenarios and preserves
-   the existing protections. The first code review uses a fresh independent
-   session under the existing route.
+   original requirements and confirmed scenarios, including the trust boundary
+   and exclusions. Check normal, failure and boundary paths, target
+   environments, and verification for each scenario. Flag redundant state
+   stitching and structures with no callers that fail-fast errors or a clean
+   retry can replace. Keep excluded internal tampering and unconfirmed repair
+   state machines outside the plan. Main resolves gaps, then submits the
+   expectations checklist and revised plan together to the decision-maker.
+   Record both approved versions, the source of approval, and its time.
+   Worker starts only after explicit approval.
+3. **Implement and review the code.** Worker implements the approved scenarios
+   and design architecture and records the verification evidence. If the
+   existing architecture prevents the approved design or Worker considers an
+   architecture change, Worker pauses and reports it to Main for Ray's
+   confirmation before changing course. Main gives the code reviewer the fixed
+   candidate, approved expectations checklist with its trust boundary and
+   exclusions, approved plan, and evidence. The reviewer verifies the
+   scenarios, approved design architecture, and existing protections. Keep any
+   divergence from the approved architecture as a `P0` blocker even when tests
+   pass and outputs match. Main pauses automatic worker dispatch and asks Ray
+   to choose whether to redo the work under the approved architecture or
+   formally approve a design change. Keep the approved baseline until Ray
+   decides. The first code review uses a fresh independent session under the
+   existing route.
 4. **Accept in a fresh session.** For each independent acceptance round,
    including a retest after fixes, Main opens a new visible pane in the owning
    development tab and starts a fresh session. Give it only the fixed candidate,
@@ -495,10 +519,20 @@ Main and the independent reviewer must apply
 re-review. Before dispatch, Main verifies all four pins as described below, prepares
 the Section 1 fixed inputs and Section 4 brief, and attaches Sections 1–3 or
 directs the reviewer to the hash-verified candidate object or staged index.
+Include the data trust boundary, exclusions, and failure-recovery strategy in
+the fixed inputs and brief.
 For changes that follow the requirements workflow, include both the approved
 user expectations checklist and the approved plan.
 The reviewer performs the Section 1 identity and context checks and submits
 one report per round grouped by root cause under Section 2.
+
+For findings about trusted internal state or parameters, cite the actual
+producer or lifecycle code path that can create the state. Check normal
+interruption, scheduled cleanup, and migration where applicable. This evidence
+requirement has two exceptions. The brief can explicitly require the case, or
+the reviewer can show that the candidate introduced an unapproved regression
+to an existing `base` protection or negative assertion. Omit unsupported
+internal-tampering scenarios from the report, including advisory items.
 
 - Published PR reviews pin the PR URL, state, and full base and head SHAs. Use
   `git diff <base>...<head>`.
@@ -508,14 +542,14 @@ one report per round grouped by root cause under Section 2.
   files in the Section 4 candidate and context fields.
 
 The following files are verbatim copies from Agent Harness commit
-`c1708f0023242732ab20e079905e64f00d112df6`:
+`95f4efe504c6926df099c86a29538076b2ae433f`:
 
 | Agent Harness path | OpenTrader path | SHA256 |
 | --- | --- | --- |
-| `docs/requirements-acceptance.md` | [`docs/operations/requirements-acceptance.md`](requirements-acceptance.md) | `c2753d2489adf9dfa16b30d5180d7c35999f8b9baa5e066a8f5580ee74746b65` |
-| `docs/requirements-acceptance-cases.md` | [`docs/operations/requirements-acceptance-cases.md`](requirements-acceptance-cases.md) | `203c7cf54f9878bdd92aebf34b3914e23411ea326d0ae64a1d830ce842dbbdf2` |
-| `docs/review-disposition.md` | [`docs/operations/review-disposition.md`](review-disposition.md) | `b43c2aaf8f277e9ea79f12d710303a90e6f58b1aed68ea4d1ae174501aace090` |
-| `docs/review-disposition-cases.md` | [`docs/operations/review-disposition-cases.md`](review-disposition-cases.md) | `dc53cd017a18a689a52d22d173710078f2c94d80434c009bb02a4bf50926232f` |
+| `docs/requirements-acceptance.md` | [`docs/operations/requirements-acceptance.md`](requirements-acceptance.md) | `6be6ea185f81feba70e8e37d32e3e6b7e0b58050a6220a0b0108fb98d2021c10` |
+| `docs/requirements-acceptance-cases.md` | [`docs/operations/requirements-acceptance-cases.md`](requirements-acceptance-cases.md) | `14eeca3c3539eefb8e633dc0287ef9003093f6e95a6ff4c72369b40633e8a256` |
+| `docs/review-disposition.md` | [`docs/operations/review-disposition.md`](review-disposition.md) | `e7f059ae6b2c6669f3829efbe538c5c403b7d66c5d0291794f3adfebfb3f7a26` |
+| `docs/review-disposition-cases.md` | [`docs/operations/review-disposition-cases.md`](review-disposition-cases.md) | `41ed29a21fed0bf0547490a118a0ecce460b7b50b82ca86c1be16727df500c15` |
 
 Before dispatching plan review, independent acceptance, or code review, run
 the four checks for the applicable target. For plan review before there is an
@@ -545,26 +579,34 @@ files as a set from one selected Agent Harness commit. Copy changed files
 verbatim and verify byte parity for all four, including any unchanged file.
 Check relative links offline. Hash the working-tree copies with
 `shasum -a 256` only during offline update maintenance before staging. Record
-the source commit and all four pins together in the same PR. Keep personal
-rules and installed skills outside this update.
+the source commit and all four pins together in the same PR. When upstream
+rules change, update the corresponding workflow sections in `AGENTS.md` and
+`docs/operations/agent-verification.md` in that PR. Keep personal rules and
+installed skills outside this update.
 
 **Rollback.** Use an isolated PR for each type of rollback.
 
-- To roll back a later update, restore the four files, source commit, and all
-  pins from the previous OpenTrader commit. Verify all four SHA256 digests from
-  the rollback candidate's Git objects and run `git diff --check`.
+- To roll back a later update, restore the four files, source commit, all pins,
+  and corresponding workflow sections in `AGENTS.md` and
+  `docs/operations/agent-verification.md` together from the previous OpenTrader
+  commit. Verify all four SHA256 digests from the rollback candidate's Git
+  objects and run `git diff --check`.
 - To roll back only the `#36` adoption, remove `requirements-acceptance.md` and
   `requirements-acceptance-cases.md` under `docs/operations/`. Restore
-  `review-disposition.md` and its pin to the previous OpenTrader locked
-  version, sourced from Agent Harness commit
+  `review-disposition.md`, `review-disposition-cases.md`, and both pins to the
+  pre-`#36` OpenTrader versions, sourced from Agent Harness commit
   `056ef6b38c8fe2c7beeeedae2a95f8486d57699f`. Restore the corresponding sections
   and pins in `AGENTS.md` and `docs/operations/agent-verification.md`.
   Verify the restored pair's digests, confirm both removed paths are absent
   from the candidate tree, and run `git diff --check`.
 - To roll back both the `#20` and `#36` adoptions, remove all four files and
   restore the pre-adoption sections of `AGENTS.md` and
-  `docs/operations/agent-verification.md`. Confirm all four paths are absent
-  from the candidate tree and run `git diff --check`.
+  `docs/operations/agent-verification.md`. Restore the affected sections in
+  direct consumers such as `services/trend_v3/AGENTS.md` to their pre-adoption
+  versions. Remove any remaining links or section references to the removed
+  documents. Confirm all four paths are absent from the candidate tree, check
+  relative links and anchors across all restored or updated files, and run
+  `git diff --check`.
 
 Record the observed Main model and reviewer model, effort or mode, applicable
 tier, read-only enforcement, session, pane, and brief ACK in task state, review
@@ -607,21 +649,66 @@ disposition with its source URL, evidence, blocking decision, and owner. Record
 inline thread state separately. Track top-level and review-body findings in the
 ledger.
 
-Assign one repair batch to the existing worker. Automatically fix confirmed
-P0/P1 blockers and real bugs that fit the approved scope and design flow, even
-when labeled P2 or advisory. Preserve TDD and directly affected consumer checks.
-Record advisory-only P2/P3 items without a blanket fix round when behavior is
-verified and proof is complete. Confirmed regressions the current diff introduces
-to existing contracts or protections always block, including regressions in
-financial, identity, `UNKNOWN` resource ownership, no-replay protections, and
-negative assertions. Severity labels, unchanged lines, and non-goal subsystems
-do not waive this rule. Fix and re-verify these regressions or obtain Ray's
-explicit disposition.
+First check the trust boundary and the trigger path. Reject internal tampering
+outside the approved boundary and demands to extend approved fail-fast or
+clean-retry behavior into local state stitching. Reject internal-state
+combinations with no real producer or lifecycle path unless the brief explicitly
+requires the case or the candidate regresses an existing `base` protection or
+negative assertion. Record verifiable evidence for each rejection, such as the
+locations of all checked writers and which values they can produce. Do not
+dispatch a repair or relabel a rejected scenario as `P2` or optional, even for a
+few-line patch. Keep the evidence for re-review. In every readiness or escalation
+handoff to Ray, list each rejected original `P0` or `P1` on its own line with
+a summary and evidence that disproves it.
+
+Apply the existing blocker rules to missing validation of untrusted external
+input and to defects reachable through real producers, interruptions, cleanup,
+or migrations. The trust boundary and low probability do not justify rejecting
+these findings or a confirmed regression to an existing `base` protection.
+Regressions introduced by the current diff to existing contracts or protections
+always block, including financial, identity, `UNKNOWN` resource ownership,
+no-replay, and negative assertions. Severity labels, unchanged lines, and
+non-goal subsystems do not waive this rule. Fix and re-verify these regressions
+or obtain Ray's explicit disposition.
+
+Subject to the circuit breaker below, automatically assign one batch to the
+existing worker for confirmed `P1` blockers and real bugs that fit the approved
+scope, design architecture, and trust boundary. Include valid `P2` findings
+that an active Skill or project rule requires fixing. Preserve TDD and directly
+affected consumer checks. Record valid advisory-only `P2` or `P3` findings
+without a blanket fix round when behavior is verified and proof is complete.
+
+An implementation that diverges from the approved design architecture or an
+existing architecture that prevents the approved design is a `P0` blocker.
+Main immediately pauses automatic worker dispatch and asks Ray whether to
+redo the work under the approved architecture or explicitly approve an
+architecture change. Passing tests and matching outputs leave the blocker open.
+Keep the approved baseline until Ray decides.
+
+**Review circuit breaker.** Main immediately pauses dispatch of a new repair
+round and keeps the candidate blocked when any of these conditions applies.
+
+1. Three consecutive code-review rounds (the initial review and two repair
+   re-reviews) leave one or more blockers in round three.
+2. The cumulative review-repair diff from the initial review head to the
+   current head, including tests, has net additions (insertions minus deletions)
+   greater than 50% of the initial review candidate's insertions or greater
+   than 500 lines, whichever threshold is crossed first. For a candidate that
+   only deletes lines, use its initial deletions for the percentage.
+3. The candidate has a `P0` design-architecture mismatch, a proposed repair
+   would touch a downstream file outside the approved plan, or a repair patch
+   introduces a new confirmed regression.
+
+Send Ray the ledger with pending findings, one line of summary and verifiable
+evidence for each rejected original `P0` or `P1`, and cumulative diff statistics.
+Keep confirmed blockers open, including design-architecture mismatches.
+Wait for Ray's decision before dispatching another repair round. While the
+circuit breaker is active, the candidate cannot pass review or merge.
 
 Reviewer `PASS` or "no blockers", empty comments, outdated markers, and green CI
 do not establish resolution or replace missing current-candidate verification.
 Supply any missing material proof before requesting merge approval. When Main
-declines out-of-scope hypothetical enhancements or unplanned subsystems, Main
+declines an out-of-scope enhancement or unplanned subsystem, Main
 records the nonblocking rationale in the Section 3 ledger and clarifies the
 approved design intent to the reviewer through the existing local or PR channel.
 Reopen those findings only on new candidate evidence. Confirm with Ray in
@@ -669,6 +756,9 @@ for the current PR candidate.
    exact current PR candidate.
 
 Record fresh complete feedback and concise dispositions in the merge handoff.
+Include declined out-of-scope and nonblocking advisory items. List every
+rejected original `P0` or `P1` on its own line with a summary and verifiable
+evidence that disproves it.
 Main owns unfinished verification, review, and repairs. Continue pending
 dots/Opus collection alongside delivery.
 

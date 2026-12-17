@@ -4,6 +4,17 @@
 - iCloud 驱逐已上传文件后，保留历史确认并标明本轮未读回字节。同版持仓刷新延期，新正式修订继续使用新文件名。
 - 普通整点会话可在导航无响应时安全关闭并重开已核实的小程序窗口一次。归档截图须使用独立单链接副本，确认提交前失败时同轮最多补跑一次。
 
+# 2026-12-17 — 升级预期验收与评审防过度防御、架构偏离确认及膨胀熔断规范（raymizzou/agent_harness#41）
+
+- 从 Agent Harness 提交 `95f4efe504c6926df099c86a29538076b2ae433f`（`raymizzou/agent_harness#41`）离线逐字节更新四份文档，并记录 SHA256。
+  - `docs/operations/requirements-acceptance.md`，`6be6ea185f81feba70e8e37d32e3e6b7e0b58050a6220a0b0108fb98d2021c10`。
+  - `docs/operations/requirements-acceptance-cases.md`，`14eeca3c3539eefb8e633dc0287ef9003093f6e95a6ff4c72369b40633e8a256`。
+  - `docs/operations/review-disposition.md`，`e7f059ae6b2c6669f3829efbe538c5c403b7d66c5d0291794f3adfebfb3f7a26`。
+  - `docs/operations/review-disposition-cases.md`，`41ed29a21fed0bf0547490a118a0ecce460b7b50b82ca86c1be16727df500c15`。
+- `AGENTS.md` 与 `docs/operations/agent-verification.md` 明确信任边界及异常时默认硬停或丢弃重跑。受信任内部状态的评审意见须有真实写入或生命周期路径、任务明确要求，或 `base` 既有保护回归证据。无论补丁大小，均驳回越界或不可达的假设，并向 Ray 逐条列出被驳回的原 `P0/P1` 意见及可核验反证。
+- 架构偏离始终保留为 `P0` 阻塞并交 Ray 确认。第三轮评审仍有阻塞、累计修复净增超过首审基准的 50% 或 500 行（先触发者），或出现 `P0` 架构不符、拟修改未批准的下游文件、修复引入新回归时，冻结自动派修。候选保持阻塞，直至 Ray 决定。
+- 保留首次代码评审与每轮独立验收的全新会话、三角色路由（`gpt-6.2-sol` Worker、Gemini Main 对应 `gpt-6.3-astra` `xhigh` 只读评审）、`trend_v3` / `CI / required`、资金与身份保护、`UNKNOWN` 资源归属保护及防重放，并保留合并、部署、关单各自的授权边界。
+
 # 2026-12-16 — Trend V3 同日报告采集复用
 
 - 同报告日的小时观察写入共享私有 JSON 池。换 tab 可复用同版已完成的大类和子池，或从已核实重叠行的分页断点接续。复用只读 JSON，旧单文件池仍可只读回放，正式版的原件核验按既有流程执行。

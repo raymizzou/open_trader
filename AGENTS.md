@@ -108,6 +108,12 @@ clearly restores existing behavior or a refactor that preserves behavior, Main
 can skip clarification after recording the existing behavior or contract.
 Resume clarification if a tradeoff remains unresolved.
 
+When external inputs, persistent state, caches, or recovery flows are involved,
+record the data trust boundary and the fail-fast or clean-retry strategy in the
+expectations checklist. If the existing architecture prevents the approved
+design or the implementation diverges from it, keep a `P0` blocker and pause
+automatic worker dispatch for Ray's decision, even when tests pass.
+
 When Mini Neon Main (AGY) has no automatic skill discovery or
 `/grill-with-docs` command, explicitly read the existing
 `/Users/ray/.codex/skills/grill-with-docs/SKILL.md`,
@@ -335,8 +341,9 @@ Both Main and the independent reviewer must apply
 [review-disposition.md](docs/operations/review-disposition.md). Before dispatch,
 Main verifies the SHA256 digests of all four pinned documents from the
 candidate object or staged index and prepares the Section 1 fixed inputs and
-Section 4 reviewer brief. For an applicable change, include the approved user
-expectations checklist and plan so the reviewer can check the code against both.
+Section 4 reviewer brief with the trust boundary and failure-recovery strategy.
+For an applicable change, include the approved user expectations checklist and
+plan so the reviewer can verify the scenarios and the approved architecture.
 The first code review uses a fresh independent session. Keep the three-role
 routing in effect as of 2026-12-16, the standing PR publication authorization
 from 2026-10-09, the reply and thread resolution authority from 2026-10-23,
@@ -356,21 +363,48 @@ and next check. Empty comments establish only that no feedback was observed.
 A missing head CI run is unverified. Follow the
 [authorized PR delivery loop](docs/operations/agent-verification.md#authorized-pr-delivery-loop).
 
-Main assigns one batch of repairs to the existing worker. Automatically fix
-confirmed P0/P1 blockers and real bugs that fit the approved scope and design
-flow. Preserve TDD, negative assertions, and directly affected consumer checks.
-Record advisory P2/P3 items without a blanket fix round when behavior is verified
-and the required proof is complete. When Main declines an out-of-scope demand,
-Main records the rationale and clarifies the approved design intent to the
-reviewer. Treat any confirmed regression introduced
-by the current diff to existing contracts or protections as a blocker. This
-includes financial, identity, `UNKNOWN` resource ownership, and no-replay
-protections, regardless of severity label, changed lines, or subsystem scope.
-Fix the regression or obtain Ray's explicit disposition. Confirm with Ray in
-normal chat before expanding the approved design or changing any design
-expectation, contract, or existing test expectation. Reviewer `PASS` or
-"no blockers" output does not substitute for Main's disposition. A material
-proof gap on the current candidate blocks the approval request.
+For findings about trusted internal state or parameters, require a real
+producer or lifecycle path, an explicit requirement in the brief, or evidence
+of an unapproved regression to an existing `base` protection or negative
+assertion. Reject out-of-boundary tampering assumptions, unreachable
+combinations without either exception, and demands to expand approved
+fail-fast or clean-retry behavior into local state stitching. Record verifiable
+evidence for the rejection and clarify the approved design intent to the reviewer.
+Patch size never justifies dispatching a repair or reclassifying the claim
+as advisory. Retain the evidence for re-review and list each rejected original
+`P0` or `P1` on its own line with its summary and evidence in readiness, merge,
+and escalation handoffs.
+
+Apply the blocker rules to validation gaps for untrusted input, reachable
+lifecycle defects, and regressions the current diff introduces to existing
+contracts or protections. Financial, identity, `UNKNOWN` resource ownership,
+no-replay, and negative-assertion regressions block regardless of severity
+label, changed lines, or subsystem scope. Fix and re-verify regressions or
+obtain Ray's explicit disposition.
+
+Subject to the circuit breaker, automatically batch confirmed in-scope `P1`
+blockers and real bugs within the approved design and trust boundary with the
+existing worker. Include valid `P2` findings that active Skill or project rules
+require fixing. Preserve TDD,
+negative assertions, and directly affected consumer checks. Record valid
+advisory-only `P2` or `P3` items when behavior is verified and required proof is
+complete. Confirm with Ray in normal chat before expanding the approved design
+or changing a design expectation, contract, or existing test expectation.
+
+Pause automatic worker dispatch and keep the candidate blocked if blockers
+remain after three consecutive reviews (initial review plus two re-reviews),
+or if cumulative repair net additions including tests exceed +50% of initial
+candidate insertions (deletions for a pure-delete candidate) or +500 lines,
+whichever threshold is crossed first. Apply the same pause for a `P0` mismatch
+with the approved architecture, a repair that would touch an unapproved
+downstream file, or a repair that introduces a confirmed regression. Give Ray
+the ledger and cumulative diff statistics for a decision. For architecture,
+Ray decides whether to redo the work under the approved design or formally
+approve a change. Keep confirmed blockers open while dispatch is paused. See the
+[feedback and repair procedure](docs/operations/agent-verification.md#feedback-ci-and-conflict-repair).
+
+Main completes the disposition ledger even if the reviewer reports `PASS` or
+"no blockers". A material proof gap on the candidate blocks the approval request.
 
 Under the 2026-10-23 reply and resolution authority, Main posts the fix commit
 and focused-check evidence in each relevant thread. Resolve inline threads only
@@ -383,7 +417,8 @@ confirmed blocker, real in-scope bug, and protected regression needs a published
 fix with focused verification and refreshed review, or Ray's explicit disposition.
 Close material proof gaps and verify `CI / required` is `SUCCESS` on the
 current PR candidate. Record declined out-of-scope and nonblocking items in the
-merge handoff.
+merge handoff, including the line-by-line evidence for rejected original
+`P0` and `P1` findings.
 
 After explicit authorization, verify the repository, base `main`, open PR
 state, expected head SHA, absence of conflicts, and `CI / required` success on
