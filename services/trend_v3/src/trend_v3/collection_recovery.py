@@ -6,6 +6,7 @@ import re
 import stat
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from tempfile import mkstemp
 from time import time_ns
@@ -103,6 +104,17 @@ def _count(value):
 
 
 def load_daily_pool(path, day, *, legacy_launch=None):
+    return _load_daily_pool(path, day, legacy_launch=legacy_launch, files=None)
+
+
+def load_daily_pool_with_files(path, day, *, legacy_launch=None):
+    """Read the pool and its immutable record references in the same order."""
+    files = {kind: [] for kind in POOL_KINDS}
+    pool = _load_daily_pool(path, day, legacy_launch=legacy_launch, files=files)
+    return pool, files
+
+
+def _load_daily_pool(path, day, *, legacy_launch, files):
     _safe_path(path)
     if path.name == "pool":
         pool = dict(schema_version=1, report_date=day)
@@ -115,14 +127,20 @@ def load_daily_pool(path, day, *, legacy_launch=None):
                 _safe_path(entry)
                 if entry.suffix != ".json" or not entry.is_file():
                     raise ValueError("invalid visual evidence pool entry")
-                value = strict_json(private_bytes(entry.absolute()))
+                raw = private_bytes(entry.absolute())
+                value = strict_json(raw)
                 if not _schema(value, day) or value.get("kind") not in POOL_KINDS:
                     raise ValueError("invalid visual evidence pool identity or schema")
                 record = value.get("record")
                 observed = _record_time(record, day)
-                records.append((observed, entry.name, value["kind"], record))
-            for _, _, kind, record in sorted(records):
+                digest = sha256(raw).hexdigest() if files is not None else None
+                records.append((observed, entry.name, value["kind"], record, digest))
+            for _, filename, kind, record, digest in sorted(records):
                 pool[kind].append(record)
+                if files is not None:
+                    files[kind].append(
+                        {"kind": kind, "file": filename, "sha256": digest}
+                    )
             return pool
         if legacy_launch is None:
             return pool

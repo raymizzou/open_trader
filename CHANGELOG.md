@@ -1,3 +1,8 @@
+# 2026-12-17 — Trend V3 每大类采完立即写入当日报告日 JSON（#675）
+
+- 小时采集和同版复用按报告日更新本机脱敏 JSON。每个大类独立记录完成、未入选、待更新或中断，失效时立即清除旧候选。
+- `collection.py read-daily-json --day YYYY-MM-DD` 可独立读回；正式文件损坏或提交后缺失时明确提示待核。使用 `rebuild-daily-json --day YYYY-MM-DD` 可从通过校验的私有原件池显式重建。
+
 # 2026-12-17 — 升级预期验收与评审防过度防御、架构偏离确认及膨胀熔断规范（raymizzou/agent_harness#41）
 
 - 从 Agent Harness 提交 `95f4efe504c6926df099c86a29538076b2ae433f`（`raymizzou/agent_harness#41`）离线逐字节更新四份文档，并记录 SHA256。

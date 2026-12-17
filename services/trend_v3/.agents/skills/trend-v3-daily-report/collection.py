@@ -3000,6 +3000,7 @@ def main():
             "targets", "init", "claim", "assess", "confirm", "search-plan", "closeout",
             "component-observations", "favorite-membership", "favorite-seal",
             "export-visual-evidence", "rebind-visual-evidence", "builtin-calendars",
+            "read-daily-json", "rebuild-daily-json",
         ),
     )
     parser.add_argument(
@@ -3031,6 +3032,32 @@ def main():
     parser.add_argument("--observation", type=Path)
     args = parser.parse_args()
     try:
+        if args.action in {"read-daily-json", "rebuild-daily-json"}:
+            from trend_v3.daily_class_store import (
+                commit_rebuilt_daily_json,
+                inspect_daily_json,
+            )
+
+            if not valid_date(args.day) or args.input is not None:
+                parser.error(f"{args.action} requires an ISO --day")
+            reports = Path.home() / ".local/share/trend-animals/reports"
+            evidence = reports / "_evidence"
+            if args.action == "rebuild-daily-json":
+                from hourly_visual import project_daily_class_snapshots
+
+                try:
+                    snapshots = project_daily_class_snapshots(evidence, args.day)
+                    value = commit_rebuilt_daily_json(
+                        reports, evidence, args.day, snapshots,
+                    )
+                except (OSError, ValueError, TypeError):
+                    value = {"status": "needs_verification", "report_date": args.day}
+            else:
+                value = inspect_daily_json(reports, evidence, args.day)
+            print(json.dumps(value, ensure_ascii=False))
+            if "status" in value:
+                raise SystemExit(1)
+            return
         if args.action == "builtin-calendars":
             if args.day is None or args.input is not None:
                 parser.error("builtin-calendars requires --day and accepts --input")

@@ -34,8 +34,10 @@ from trend_v3.collection_recovery import (  # noqa: E402
     daily_pool_dir,
     daily_pool_has_records,
     load_daily_pool,
+    load_daily_pool_with_files,
     write_pool_record,
 )
+from trend_v3.daily_class_store import read_daily_json, upsert_class  # noqa: E402
 from trend_v3.market_calendars import (  # noqa: E402
     builtin_applicability,
     cash_calendar_market,
@@ -2109,7 +2111,7 @@ def verified_members(
                 and not (data_date is not None and board_text(row.get("detail_source")))
             ):
                 continue
-            if page == CLASS_COMPONENTS:
+            if page in (CLASS_COMPONENTS, SERIES_COMPONENTS):
                 fact.update({
                     field: row[field] for field in ("code", "detail_source")
                     if board_text(row.get(field))
@@ -2199,10 +2201,14 @@ def serialize_member_buckets(buckets):
 
 def drilldown_candidates(
     members, group, direction, *, subpool=None, subpool_identity=None,
-    proxy_mode="direct",
+    proxy_mode="direct", delivery_path=None,
 ):
     return [
-        candidate for member in members
+        (candidate | {
+            "path": delivery_path, "name": member.get("name"),
+            "signals": member["signals"],
+        } if delivery_path is not None else candidate)
+        for member in members
         if member.get("instrument_type") != "option_series"
         and member.get("requires_series_drilldown") is not True
         and (candidate := classify_candidate_channel(
@@ -3207,6 +3213,13 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
             "rows": list(board_roster(payload.get("rows")).values()),
             "complete": status != "partial",
         }
+        decisions = {
+            row["name"]: row["reason"] for row in result.get("class_decisions", ())
+            if row["reason"] in DAILY_PENDING_REASONS
+            or row["reason"] == "ineligible_strength_or_temperature"
+        }
+        if decisions:
+            record["daily_class_decisions"] = decisions
         if record.get("page_indicator") not in (None, "green", "flashing_yellow"):
             del record["page_indicator"]
         if targets := declared_member_targets(payload, args.day, observed):
@@ -3296,7 +3309,7 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
             record["manifest_page_timestamp"] = progress["page_timestamp"]
         member_fields = (
             *IDENTITY, *FIELDS, *MEMBER_METADATA, *MEMBER_CHANNEL_FIELDS,
-            "data_date", "removed", "withdrawn",
+            "data_date", "removed", "withdrawn", "code", "detail_source",
         )
         if directory or is_subpool:
             member_fields += (*SUBPOOL_METADATA, "source")
@@ -3307,7 +3320,7 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
             if group_counts(payload.get("section_groups")) is not None:
                 record["section_groups"] = payload["section_groups"]
             member_fields += (
-                "section_group", "date_verified_by", "code", "detail_source",
+                "section_group", "date_verified_by",
                 *MEMBER_RISK_FLAGS,
             )
         rows = []
@@ -4060,9 +4073,39 @@ def subpool_strength_reading_pending(leaf, readings, spec):
     return False
 
 
+def daily_member_gaps(readings, direction, path):
+    latest = {}
+    for reading in readings:
+        for bucket in MEMBER_BUCKETS:
+            for member in reading.get(bucket, ()):
+                latest[candidate_member_identity(member)] = bucket, member
+    gaps = []
+    for bucket, member in latest.values():
+        reason = None
+        if member.get("status") == CONFLICTING_IDENTITY:
+            reason = "conflicting_identity"
+        elif (
+            bucket in {"stale_members", "missing_date_proof_members"}
+            and direction in TARGET_SIGNAL
+            and TARGET_SIGNAL[direction] in member.get("signals", ())
+            and member.get("removed") is False
+            and member.get("withdrawn") is not True
+            and (strength_score(member.get("strength")) is None
+                 or strength_meets_direction(member["strength"], direction))
+        ):
+            reason = "missing_date_proof_on_signal"
+        if reason:
+            gaps.append({
+                "scope": "/".join([*path, member["instrument_id"]]),
+                "reason": reason, "detected_at": member["observed_at"],
+            })
+    return gaps
+
+
 def project_subpool_coverage(
     scan, candidates, parent, subpool_scans, *,
     manifest_current, floor_valid, min_observed_at, active_readings,
+    daily_delivery=False,
 ):
     specs = subpool_scan_specs(scan, parent) if scan["complete"] else {}
     scan_direction = scan.get("direction") or verified_parent_direction(parent or {})
@@ -4097,7 +4140,7 @@ def project_subpool_coverage(
             )
         }
     directory_scope = subpool_directory_scope(scan)
-    matched = {}
+    matched, pending_readings = {}, {}
     binding = subpool_manifest_binding(
         scan, candidates, parent, specs, floor_valid, min_observed_at=min_observed_at,
     )
@@ -4106,8 +4149,7 @@ def project_subpool_coverage(
         for record in subpool_scans:
             spec = active_specs.get(record["subpool"])
             if (
-                record["complete"] and spec is not None
-                and record["subpool_identity"] == spec["identity"]
+                spec is not None and record["subpool_identity"] == spec["identity"]
                 and record["target_signal"] == spec["target_signal"]
                 and record["proxy_mode"] == spec["proxy_mode"]
                 and subpool_directory_scope(record) == directory_scope
@@ -4118,16 +4160,27 @@ def project_subpool_coverage(
                 and record["manifest_observed_at"] == manifest_at
                 and floor_valid(record)
             ):
-                matched[record["subpool"]] = record
+                if record["complete"]:
+                    matched[record["subpool"]] = record
+                elif daily_delivery:
+                    pending_readings.setdefault(record["subpool"], []).append(record)
     completed = []
     direct_hits, inverse_hits, classified = [], [], []
+    completion_times = [scan["observed_at"]]
+    daily_gaps, daily_readings = [], []
     for name, spec in active_specs.items():
-        if name not in matched:
-            continue
         mode = spec["proxy_mode"]
         direction = (
             "long" if spec["target_signal"] == TARGET_SIGNAL["long"] else "short"
         )
+        if name not in matched:
+            if daily_delivery:
+                readings = pending_readings.get(name, ())
+                daily_readings.extend(readings)
+                daily_gaps.extend(daily_member_gaps(
+                    readings, direction, daily_class_path(scan["group"], scan) + [name],
+                ))
+            continue
         leaf = matched[name]
         readings = [
             record for record in subpool_scans
@@ -4138,6 +4191,12 @@ def project_subpool_coverage(
         ]
         if not subpool_strength_reading_pending(leaf, readings, spec):
             completed.append(name)
+            completion_times.append(leaf["observed_at"])
+        if daily_delivery:
+            daily_readings.extend(readings)
+            daily_gaps.extend(daily_member_gaps(
+                readings, direction, daily_class_path(scan["group"], scan) + [name],
+            ))
         current = unsuperseded_candidate_members(leaf, readings)
         hits = [
             row for row in current
@@ -4149,6 +4208,8 @@ def project_subpool_coverage(
         classified.extend(drilldown_candidates(
             hits, scan["group"], direction,
             subpool=name, subpool_identity=spec["identity"], proxy_mode=mode,
+            delivery_path=daily_class_path(scan["group"], scan) + [name]
+            if daily_delivery else None,
         ))
     pending = [name for name in active_specs if name not in completed]
     complete = (
@@ -4165,7 +4226,10 @@ def project_subpool_coverage(
             "inverse_proxy_hits": inverse_hits,
             "zero_hit_complete": complete and not (direct_hits or inverse_hits),
         } | directory_scope,
-    }
+    } | ({
+        "completed_at": max(completion_times, key=instant), "daily_gaps": daily_gaps,
+        "daily_readings": [*active_readings, *daily_readings],
+    } if daily_delivery else {})
 
 
 def class_member_page_identity(record):
@@ -4196,6 +4260,7 @@ def project_visual_classes(
     scans, board, series_scans, *, subpool_scans=(), report_day=None,
     effective_proofs=None,
     proof_times=None, effective_withdrawn=None, effective_targets=None,
+    daily_delivery=False,
 ):
     if effective_proofs is None and board:
         effective_proofs = board.get("calendar_proofs")
@@ -4266,6 +4331,12 @@ def project_visual_classes(
             "source", *MEMBER_BUCKETS, "lagging_composite",
         )) | {"first_observed_at": candidates[0]["observed_at"]}
         result["drilldown_candidates"] = []
+        if daily_delivery:
+            result["path"] = daily_class_path(name, scan)
+            result["daily_readings"] = list(active_readings)
+            result["daily_gaps"] = daily_member_gaps(
+                active_readings, parent_direction, result["path"],
+            )
         matched_series_scans = {}
         if scan.get("subpool_directory"):
             def floor_valid(record):
@@ -4278,6 +4349,7 @@ def project_visual_classes(
                 scan, candidates, parent, subpool_scans,
                 manifest_current=scan in matching, floor_valid=floor_valid,
                 min_observed_at=direction_since, active_readings=active_readings,
+                daily_delivery=daily_delivery,
             ))
         elif ambiguous_completion:
             result["complete"] = False
@@ -4355,23 +4427,40 @@ def project_visual_classes(
             members = unsuperseded_candidate_members(
                 scan, active_readings, members=result["members"],
             )
-            if matched_series_scans:
-                for leaf in matched_series_scans.values():
-                    members.extend(unsuperseded_candidate_members(leaf, (
-                        record for record in series_scans
-                        if all(record.get(field) == leaf.get(field) for field in (
-                            "group", "series", "version", "row_date",
-                            "series_identity", "member_targets",
-                        ))
-                        and record.get(
-                            "manifest_page_timestamp", record["page_timestamp"],
-                        ) == manifest_page
-                        and record.get("manifest_observed_at", manifest_at)
-                        == manifest_at
-                    )))
             result["drilldown_candidates"] = drilldown_candidates(
                 members, name, parent_direction,
+                delivery_path=result.get("path"),
             )
+            for series_name, leaf in matched_series_scans.items():
+                series_readings = [
+                    record for record in series_scans
+                    if all(record.get(field) == leaf.get(field) for field in (
+                        "group", "series", "version", "row_date",
+                        "series_identity", "member_targets",
+                    ))
+                    and record.get(
+                        "manifest_page_timestamp", record["page_timestamp"],
+                    ) == manifest_page
+                    and record.get("manifest_observed_at", manifest_at) == manifest_at
+                ]
+                current = unsuperseded_candidate_members(leaf, series_readings)
+                if daily_delivery:
+                    result["daily_readings"].extend(series_readings)
+                    result["daily_gaps"].extend(daily_member_gaps(
+                        series_readings, parent_direction,
+                        result["path"] + [series_name],
+                    ))
+                result["drilldown_candidates"].extend(drilldown_candidates(
+                    current, name, parent_direction,
+                    delivery_path=result["path"] + [series_name]
+                    if daily_delivery else None,
+                ))
+            if daily_delivery and matched_series_scans:
+                result["completed_at"] = max(
+                    (scan["observed_at"], *(
+                        leaf["observed_at"] for leaf in matched_series_scans.values()
+                    )), key=instant,
+                )
         if parent is None:
             historical[name] = result | {"status": "historical"}
         elif not matching:
@@ -4876,6 +4965,295 @@ def export_visual_evidence(args):
     return result
 
 
+def daily_class_path(name, scan):
+    breadcrumb = scan.get("breadcrumb")
+    if isinstance(breadcrumb, str):
+        path = [part.strip() for part in breadcrumb.split(">") if part.strip()]
+    elif isinstance(breadcrumb, list):
+        path = list(breadcrumb)
+    else:
+        path = []
+    directory = scan.get("directory_group")
+    if directory and (not path or path[-1] != directory) and directory != name:
+        path.append(directory)
+    if not path or path[-1] != name:
+        path.append(name)
+    return path
+
+
+def daily_candidate_items(projected):
+    candidates, gaps = {}, list(projected.get("daily_gaps", ()))
+    for row in projected.get("drilldown_candidates", ()):
+        item = select_fields(row, (
+            "path", "name", "signals", "channel", "instrument_id", "market",
+            "code", "instrument_type", "data_date", "direction", "action", "reason",
+        ))
+        score = strength_score(row["strength"])
+        item["strength"] = int(score) if score == int(score) else float(score)
+        if not item["code"] and item["instrument_type"] in ("future", "futures"):
+            item["code"] = item["instrument_id"]
+        if not item["code"] and row["execution_mode"] == "connected_paper":
+            gaps.append({
+                "scope": "/".join([*row["path"], row["instrument_id"]]),
+                "reason": "missing_candidate_code",
+                "detected_at": projected["observed_at"],
+            })
+        key = item["market"], item["instrument_type"], item["instrument_id"]
+        candidates.setdefault(key, {})[tuple(item["path"])] = item
+
+    assets, observations = [], []
+    if gaps or not projected.get("complete"):
+        return assets, observations, gaps
+    for matches in candidates.values():
+        paths = sorted(matches)
+        item = matches[paths[0]]
+        if len(paths) > 1:
+            item["paths"] = [list(path) for path in paths]
+        (observations if item["channel"] == "read_only" else assets).append(item)
+    for items in (assets, observations):
+        items.sort(key=lambda row: (
+            row["strength"] if row["direction"] == "short" else -row["strength"],
+            row["market"], row["instrument_id"], row["path"],
+        ))
+    return assets, observations, gaps
+
+
+def project_daily_class_snapshots(evidence, day):
+    pool, files = load_daily_pool_with_files(daily_pool_dir(evidence, day), day)
+    end = report_window_end(day)
+    start = end - timedelta(days=1)
+    for kind, refs in files.items():
+        pool[kind] = [
+            entry | {"daily_pool_ref": ref}
+            for entry, ref in zip(pool[kind], refs, strict=True)
+        ]
+    boards = eligible_observations(pool["board_observations"], start, end, end)
+    board, _ = project_visual_board(boards, day)
+    if board is None:
+        return {}
+    stale = pool_stale_class_watermarks(boards, day)
+    markets = pool_board_markets(boards)
+    scans = {
+        kind: eligible_observations(
+            pool[kind], start, end, end, member_page=page, stale_watermarks=stale,
+            board_markets=markets, board_records=boards if page == CLASS_COMPONENTS
+            else (),
+        )
+        for kind, page in (
+            ("member_observations", CLASS_COMPONENTS),
+            ("series_observations", SERIES_COMPONENTS),
+            ("subpool_observations", SUBPOOL_COMPONENTS),
+        )
+    }
+    classes, _ = project_visual_classes(
+        scans["member_observations"], board, scans["series_observations"],
+        subpool_scans=scans["subpool_observations"], report_day=day,
+        daily_delivery=True,
+    )
+    snapshots = {}
+    for parent in board["rows"]:
+        name = parent["name"]
+        projected = classes.get(name, {})
+        assets, observations, gaps = daily_candidate_items(projected)
+        complete = projected.get("complete", False) and not gaps
+        readings = projected.get("daily_readings", ())
+        relevant_boards = [
+            entry for entry in boards
+            if any(row["name"] == name for row in entry["rows"])
+        ]
+        calendar_boards = [
+            entry for entry in boards if "member_targets" in entry
+        ]
+        at = max(
+            (parent["observed_at"], *(entry["observed_at"] for entry in readings)),
+            key=instant,
+        )
+        completed = (
+            projected.get("completed_at", projected["observed_at"])
+            if complete else None
+        )
+        score = strength_score(parent.get("strength"))
+        snapshot = {
+            "class_id": name, "path": projected.get("path", [name]),
+            "data_date": parent.get("row_date"),
+            "source_version": parent["version_key"][1],
+            "version_key": parent["version_key"],
+            "board_page_timestamp": parent["page_timestamp"],
+            "observed_at": at, "completed_at": completed,
+            "status": "complete" if complete else "interrupted",
+            "temperature": parent.get("temperature"),
+            "strength": float(score) if score is not None else None,
+            "direction": verified_parent_direction(parent),
+            "assets": assets, "observations": observations, "gaps": [],
+        }
+        if not complete:
+            reason = "partial_scan"
+            if projected.get("status") == "pending_rescan":
+                reason = "pending_rescan"
+            elif projected.get("pending_series"):
+                reason = "series_pending"
+            elif projected.get("pending_subpools"):
+                reason = "subpools_pending"
+            snapshot = incomplete_daily_snapshot(snapshot, "interrupted", reason, at)
+            if gaps:
+                snapshot["gaps"] = sorted(
+                    gaps, key=lambda gap: (gap["scope"], gap["reason"]),
+                )
+        decision = next((
+            entry for entry in reversed(relevant_boards)
+            if instant(entry["page_timestamp"]) == instant(parent["page_timestamp"])
+            and instant(entry["observed_at"]) >= instant(at)
+            and name in entry.get("daily_class_decisions", {})
+        ), None)
+        if decision:
+            reason = decision["daily_class_decisions"][name]
+            if reason in DAILY_PENDING_REASONS:
+                snapshot = incomplete_daily_snapshot(
+                    snapshot, "pending_update", reason, decision["observed_at"],
+                )
+            elif reason == "ineligible_strength_or_temperature":
+                snapshot = incomplete_daily_snapshot(
+                    snapshot, "not_selected", None, decision["observed_at"],
+                )
+        refs = {
+            entry["daily_pool_ref"]["file"]: entry["daily_pool_ref"]
+            for entry in (*relevant_boards, *calendar_boards, *readings)
+        }
+        snapshots[name] = (snapshot, list(refs.values()))
+    return snapshots
+
+
+def incomplete_daily_snapshot(snapshot, status, reason, observed):
+    return snapshot | {
+        "status": status, "observed_at": observed,
+        "completed_at": observed if status == "not_selected" else None,
+        "assets": [], "observations": [],
+        "gaps": [{"scope": snapshot["class_id"], "reason": reason,
+                  "detected_at": observed}] if reason else [],
+    }
+
+
+DAILY_PENDING_REASONS = {
+    "updating", "waiting_update", "date_conflict", "calendar_withdrawn",
+}
+
+
+def daily_checkpoint_target(args, payload, result, state):
+    active = state.get("active", {})
+    if (active.get("day"), active.get("launch"), active.get("slot")) != (
+        args.day, args.launch, args.slot,
+    ) or instant(payload["observed_at"]) < instant(active["observed_at"]):
+        return None
+    candidates = active["candidates"]
+    scope = args.scope_key
+    name = scope
+    if name not in candidates:
+        if not scope or "/" not in scope:
+            return None
+        name, child = scope.rsplit("/", 1)
+        pending = candidates.get(name, {}).get("subpools", {})
+        if (
+            child not in pending.get("specs", {})
+            or child in pending.get("completed", ())
+        ):
+            return None
+    if result.get("hard_stop"):
+        reason = "checkpoint_hard_stop"
+    elif result.get("retry_cap_reached"):
+        reason = "retry_cap"
+    elif result.get("skipped") and args.op == "skip":
+        reason = "checkpoint_skipped"
+    else:
+        return None
+    return name, candidates[name]["version"], candidates[name]["row_date"], reason
+
+
+def sync_daily_json_from_hourly(args, payload, result, state):
+    action, status = args.action, result.get("status")
+    if action == "members" and status in {
+        "complete", "partial", "series_pending", "subpools_pending",
+    }:
+        names = [payload["group"]]
+    elif action == "reuse" and args.op == "apply":
+        active = state.get("active", {})
+        if (
+            (active.get("day"), active.get("launch"), active.get("slot"))
+            != (args.day, args.launch, args.slot)
+            or instant(active.get("page_timestamp")) != page_time(payload)
+            or instant(payload["observed_at"]) < instant(active["observed_at"])
+        ):
+            return
+        names = set(result.get("applied", ())) | {
+            name for name, info in result.get("classes", {}).items()
+            if info["action"] == "reuse" and name in state.get("completed", {})
+        }
+    elif action == "checkpoint" and status != "login_security":
+        checkpoint = daily_checkpoint_target(args, payload, result, state)
+        if checkpoint is None:
+            return
+        names = [checkpoint[0]]
+    elif action == "board" and status in {"baseline", "current", "partial"}:
+        decisions = {row["name"]: row for row in result.get("class_decisions", ())}
+        names = [
+            name for name, row in decisions.items()
+            if row["drilldown"] or row["reason"] in DAILY_PENDING_REASONS
+            or row["reason"] == "ineligible_strength_or_temperature"
+            or (status == "current" and row["reason"] in {
+                "baseline_recorded", "unchanged_class_version",
+            })
+        ]
+    else:
+        return
+    if not names:
+        return
+    evidence = args.state.parent
+    projected = project_daily_class_snapshots(evidence, args.day)
+    if action == "board":
+        try:
+            previous = read_daily_json(evidence.parent, evidence, args.day)["classes"]
+        except FileNotFoundError:
+            previous = {}
+    for name in sorted(names):
+        if name not in projected:
+            continue
+        snapshot, refs = projected[name]
+        if action == "board":
+            observed = instant(payload["observed_at"])
+            if observed < instant(snapshot["observed_at"]):
+                continue
+            at = observed.isoformat()
+            decision = decisions[name]
+            reason = decision["reason"]
+            if reason in DAILY_PENDING_REASONS:
+                snapshot = incomplete_daily_snapshot(
+                    snapshot, "pending_update", reason, at,
+                )
+            elif reason == "ineligible_strength_or_temperature":
+                snapshot = incomplete_daily_snapshot(snapshot, "not_selected", None, at)
+            elif (name not in previous or snapshot["status"] == "complete"
+                  or previous[name]["status"] != "complete"):
+                continue
+            else:
+                snapshot = incomplete_daily_snapshot(snapshot, "interrupted",
+                                                     "pending_rescan", at)
+        elif action == "checkpoint":
+            _, version, row_date, reason = checkpoint
+            at = instant(payload["observed_at"])
+            if (
+                snapshot["version_key"] != version or snapshot["data_date"] != row_date
+                or at < instant(snapshot["observed_at"])
+            ):
+                continue
+            snapshot = incomplete_daily_snapshot(
+                snapshot, "interrupted", reason, at.isoformat(),
+            )
+            snapshot["gaps"][0]["scope"] = args.scope_key
+        upsert_class(
+            evidence.parent, evidence, args.day, snapshot, pool_files=refs,
+            from_projection=True,
+        )
+
+
 def checkpoint_command(args, payload):
     store = PageCheckpointStore(args.state.parent, args.day)
     scope = args.scope_key
@@ -5170,6 +5548,8 @@ def main():
                 finish_probe_recovery(
                     probe_path, probe_state, status, verified=verified,
                 )
+        if args.state.parent.name == "_evidence":
+            sync_daily_json_from_hourly(args, payload, result, state)
     except (OSError, ValueError, TypeError, AttributeError) as error:
         print(f"Hourly visual evidence rejected: {error}", file=sys.stderr)
         return 1
