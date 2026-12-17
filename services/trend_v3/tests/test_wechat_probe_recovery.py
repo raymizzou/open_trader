@@ -21,6 +21,44 @@ from test_daily_tab_schedule import host as schedule_host
 host = schedule_host
 
 
+def test_hourly_and_fallback_prompts_enforce_recovery_gating_single_link_and_precommit_retry(  # noqa: E501
+    host,
+):
+    launcher = host.launcher
+    at = datetime.fromisoformat("2026-12-02T08:00:00+08:00")
+    day, launch = "2026-12-02", "1" * 32
+    args = host.home, day, launch, at
+    normal = launcher.hourly_prompt(*args)
+    disabled = launcher.hourly_prompt(*args, recovery_allowed=False)
+    reverify = launcher.reverify_prompt(*args, token="verified-token")
+    fallback = launcher.available_evidence_prompt(*args, "mini_program_closed")
+    commands = [
+        shlex.split(line) for line in normal.splitlines()
+        if " recover-unresponsive --state " in line
+    ]
+    [command] = commands
+    assert Path(command[1]).name == "daily_wechat_probe.py"
+    state = Path(command[-1])
+    assert state.is_absolute() and state.name == "unresponsive-recovery.json"
+    assert day in str(state) and launch in str(state)
+    delayed = launcher.hourly_prompt(host.home, day, launch, at + timedelta(minutes=8))
+    assert next(line for line in delayed.splitlines()
+                if " recover-unresponsive --state " in line) == shlex.join(command)
+    assert "连续两次" in normal and "最小化调出一次" in normal
+    assert "母榜已读全" in normal and "pending" in normal
+    for prompt in (disabled, reverify, fallback):
+        assert "recover-unresponsive" not in prompt
+    for prompt in (normal, fallback):
+        assert "独立的 0600 单链接" in prompt and "禁止硬链接" in prompt
+        assert "历史同名硬链接" in prompt and "保留历史文件" in prompt
+        assert "新文件名" in prompt and "观察时间和摘要" in prompt
+        assert "首次调用前" in prompt and "提交前明确失败" in prompt
+        assert "latest-revision.json" in prompt and "publication-pending.json" in prompt
+        assert "目标 vNN/" in prompt and "无并发发布者" in prompt
+        assert "最多补跑一次" in prompt and "重启不重置" in prompt
+        assert "结果未知" in prompt and "已提交" in prompt and "禁止重放" in prompt
+
+
 def pause_visual(host):
     host.tick("2026-12-01T16:00:00")
     result = host.skill("board", {

@@ -1440,9 +1440,10 @@ def test_duplicate_scheduled_exit_requests_are_serialized(
             private_input(state, f"{DAY}.launch.json", launch | {"tab": "foreign"})
         elif case == "stale":
             state = tmp_path / ".config/trend-animals/daily-state"
-            notice = json.loads((state / f"{DAY}.upload.json").read_bytes())
-            private_input(state, f"{DAY}.upload.json",
-                          notice | {"timestamp": clock.at.timestamp() - 301})
+            authority = state / f"{DAY}.local-authority.json"
+            notice = json.loads(authority.read_bytes())
+            private_input(state, authority.name,
+                          notice | {"verified_at": clock.at.timestamp() - 301})
     finally:
         for signal in start:
             signal.set()

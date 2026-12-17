@@ -51,8 +51,10 @@ crash leaves at most one empty reserved private slot. The host rejects a
 nonempty unbound slot, a replaced stage inode, and staging symlinks.
 
 The host publishes new formal versions with an atomic no-clobber link.
-For a holdings refresh it revalidates the previous file identity and bytes,
-invalidates the old upload proof, and atomically exchanges the complete files.
+For a holdings refresh it revalidates the previous file identity and bytes before
+invalidating the old upload proof and exchanging the complete files. A previously
+confirmed macOS dataless file defers a refresh before invalidation. The host keeps
+the existing receipt and records the attempt as pending.
 It keeps the displaced file in private staging until verification and journal
 commit. On a racing identity change it attempts to restore the displaced file
 using both observed names. Ambiguous recovery preserves the remaining files
@@ -76,13 +78,20 @@ at the same path.
 `upload.json` describes the current attempt. The reader returns the actual
 verified delivery `path`. A pending upload returns `uploaded=false` and can
 offer a still-matching confirmed path for historical reading. The old receipt
-cannot verify replaced bytes at the same path or authorize the current plan.
+cannot verify replaced bytes at the same path. A previously uploaded file with
+a stable owner-controlled inode, the macOS dataless flag and an eviction read
+error keeps its historical confirmation when Foundation confirms upload. A
+reader reports this as `cloud_state=dataless` and `bytes_verified=false`.
 Upload, handoff and other-device receipt remain separate facts. Installing this
 candidate set and its matching SOP is still required; these sources do not change
 the active scheduled release.
 
-The host records every uploaded current day's immutable revision as pending for
-the original scheduled tab. It checks launch, process, space/tab/pane and
+Under the report day's sync lock, the host independently verifies the current
+release and launch against the local frozen revision and records the pending
+handoff for the original scheduled tab. Cloud failure leaves this route
+available. The trusted `DATE.local-authority.json` binds the revision, launch,
+release and evidence hashes for 300 seconds. Older releases and launches
+cannot renew that stamp. It checks launch, process, space/tab/pane and
 original transcript identity before sending a planning notice. A verified
 transcript final reply must match the stored plan display before the host marks
 it displayed. The next existing host run can recover a pending notice.
@@ -212,7 +221,7 @@ ledger under the sync lock. It stores the historical origin in
 The force command records the active hourly slot before submission so the
 private no-QR notice uses the same hour and one-notice limit.
 
-When a first upload finds the original tab busy, the handoff retains
+When the first local handoff finds the original tab busy, the handoff retains
 `needs_notice` so a later holdings refresh can send it when the tab is idle.
 A refresh with no notice due, send history, or plan work records `suppressed`.
 That state clears the release blocker and grants no paper handoff authority.
@@ -329,8 +338,8 @@ execution handoff can reuse that edition and plan until T 16:00 while its eviden
 still qualifies. An edition frozen on T can receive its execution handoff at or
 after its cutoff on T. Openings require a fresh T-day original-tab reply and a
 verified market window. The applicable exchange opening time governs the
-pre-open previous-close evidence checks. Verified legacy reports with no cutoff
-field retain the T-day route. A present invalid cutoff fails closed. Default
+pre-open previous-close evidence checks. An unrecorded revision needs a valid cutoff at or after the current launch. An
+existing ledger entry must belong to the same release and launch. Default
 boot keeps today's top-level result and return codes (0 uploaded, 2 pending,
 1 host error). A discovered next-day result is listed separately in
 `additional_deliveries`.

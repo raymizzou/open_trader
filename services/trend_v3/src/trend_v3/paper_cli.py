@@ -36,7 +36,6 @@ from .paper_authority import (
     scheduled_scope,
     session_records,
     transcript_replies,
-    upload_receipt,
 )
 from .paper_binance import BinanceDemoBroker, binance_route, validate_futures_demo_url
 from .paper_broker import CompositePaperBroker, futu_route
@@ -614,7 +613,6 @@ def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
         f"{scope['date']}.paper-handoff.json"
     )
     notice = read_json(path)
-    upload = upload_receipt(home, scope, info)
     checked_at = utc_now()
     now_ts = checked_at.timestamp()
     if (
@@ -624,9 +622,6 @@ def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
         or notice.get("status") not in {"requested", "displayed"}
         or notice.get("request_outcome") == "not_sent"
         or (execution and notice.get("phase", "execution") != "execution")
-        or upload.get("source") != "host Foundation"
-        or not 0 <= now_ts - upload.get("timestamp", 0)
-        or (fresh and now_ts - upload["timestamp"] > 300)
     ):
         raise ValueError("matching host planning notice is unavailable")
     journal_path = path.with_name(f"{scope['date']}.paper-handoff-sends.json")
@@ -635,7 +630,7 @@ def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
     try:
         journal = read_json(journal_path)
     except FileNotFoundError:
-        return binding
+        journal = {}
     except (OSError, ValueError):
         raise ValueError("matching host planning notice is unavailable") from None
     if not isinstance(journal, dict):
@@ -644,6 +639,31 @@ def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
         journal[key], binding, scope["id"], phase, notice, now_ts,
     ):
         raise ValueError("matching host planning notice is unavailable")
+    if fresh:
+        def recent(stamp):
+            return type(stamp) in (int, float) and 0 <= now_ts - stamp <= 300
+
+        try:
+            authority = read_json(
+                path.with_name(f"{scope['date']}.local-authority.json")
+            )
+        except FileNotFoundError:
+            record = journal.get(key, {})
+            stamps = (
+                record.get("completed_at"), record.get("requested_at"),
+                notice.get("requested_at"),
+            )
+            valid = any(recent(stamp) for stamp in stamps)
+        except (OSError, ValueError):
+            valid = False
+        else:
+            expected = binding | {"fees_sha256": info["fees_sha256"]}
+            valid = all(
+                authority.get(field) == value for field, value in expected.items()
+            )
+            valid = valid and recent(authority.get("verified_at"))
+        if not valid:
+            raise ValueError("matching host planning notice is unavailable")
     return binding
 
 
@@ -742,6 +762,44 @@ def allowed_report_days(today, command):
     return allowed
 
 
+def verify_local_revision_owner(home, root, scope, pin, info):
+    report_day, launch = scope["date"], scope["launch"]
+    owner = scheduled_launch(home, root, report_day)
+    error = "local report revision does not belong to the scheduled launch"
+    if owner["launch"] != launch:
+        raise ValueError(error)
+    state = home / ".config/trend-animals/daily-state"
+    try:
+        history = read_json(state / f"{report_day}.deliveries.json")
+    except FileNotFoundError:
+        history = {"entries": []}
+    same_launch_delivery = False
+    for entry in history["entries"]:
+        if entry["revision"] != info["revision"]:
+            continue
+        origin = entry.get("origin_launch", entry.get("launch", history.get("launch")))
+        if entry.get("release") != pin or origin != launch:
+            raise ValueError(error)
+        same_launch_delivery |= entry.get("origin_verified", True) is True
+
+    evidence = root / "reports/_evidence" / report_day / info["revision"]
+    for name in ("held-exit-window.json", "visual-session.json"):
+        try:
+            document = read_json(evidence / name)
+        except FileNotFoundError:
+            continue
+        if name == "held-exit-window.json":
+            bound_launch = document["launch"]["launch"]
+        else:
+            bound_launch = document.get("launch", launch)
+        if bound_launch != launch:
+            raise ValueError(error)
+    if owner.get("prior_launches") and not same_launch_delivery:
+        cutoff = instant(info.get("cutoff"))
+        if cutoff is None or cutoff.timestamp() * 1000 < owner["created_ms"]:
+            raise ValueError(error)
+
+
 def run_daily_once(args):
     home = Path.home().resolve(strict=True)
     root = home / ".local/share/trend-animals"
@@ -759,7 +817,6 @@ def run_daily_once(args):
             report, selection, info = latest_report(
                 root, report_day, pin, source_only=True
             )
-            upload_receipt(home, scope, info)
             retained_bridge(report, selection, info, evidence_root, for_paper=True)
             digest = sha256(
                 (info["projection_sha256"] + info["selection_sha256"]).encode()
@@ -815,7 +872,8 @@ def run_daily_once(args):
 
     if args.command in {"plan", "scheduled-danger"}:
         artifacts = latest_report(root, report_day, pin)
-        upload_receipt(home, scope, artifacts[2])
+        if args.command == "plan" and not args.handoff:
+            verify_local_revision_owner(home, root, scope, pin, artifacts[2])
         cutoff = instant(artifacts[2].get("cutoff"))
         report_midnight = datetime.fromisoformat(report_day).replace(tzinfo=TAIPEI)
         if cutoff is not None and cutoff < report_midnight:
@@ -908,7 +966,6 @@ def run_daily_once(args):
     if args.command == "manual-holdings":
         snapshot = read_json(args.snapshot)
         info = latest_report(root, report_day, pin, source_only=True)[2]
-        upload_receipt(home, scope, info)
         if snapshot.get("report_version") != info["revision"]:
             emit({"recorded": False})
             return 2

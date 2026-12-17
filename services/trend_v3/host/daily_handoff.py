@@ -1,4 +1,4 @@
-"""Notify the verified original report session after a trusted upload."""
+"""Notify the verified original session about a trusted report."""
 
 import argparse
 import fcntl
@@ -8,6 +8,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -391,23 +392,29 @@ def save_displayed_handoff(path, journal_path, journal, key, notice, authorize):
 
 def check_handoff(
     home, root, launch, upload, verification, authorize, *,
-    wake=True, phase="execution", clock=None,
+    wake=True, phase="execution", clock=None, local_context=None,
 ):
     """Record verified display and optionally request the formal plan handoff."""
-    if (
+    upload = upload or {}
+    if local_context is None and (
         upload.get("uploaded") is not True
         or "basename" not in upload
         or "path" not in upload
     ):
         return
-    day, revision = upload["day"], upload["revision"]
+    context = upload if local_context is None else local_context
+    day, revision = launch["day"], verification["revision"]
     state = home / ".config/trend-animals/daily-state"
     path = state / f"{day}.paper-handoff.json"
     journal_path = state / f"{day}.paper-handoff-sends.json"
     binding = handoff_identity(day, launch["launch"], verification)
-    if upload["source_sha256"] != binding["source_sha256"]:
+    if any(context.get(key) != binding[key] for key in (
+        "day", "revision", "source_sha256",
+    )):
         return
-    read_time = clock or (lambda: upload["timestamp"])
+    read_time = clock or (
+        time.time if local_context is not None else (lambda: upload["timestamp"])
+    )
     deferred_pending = False
     evidence_errors = (
         AttributeError, KeyError, OSError, OverflowError, RecursionError, TypeError,
@@ -619,8 +626,9 @@ def check_handoff(
         message = (
             f"Trend V3 host delivery {day} {revision} {token}. "
             "Open the pinned daily report skill's "
-            "original-tab handoff section. Verify the latest revision and host "
-            f"receipt, then run paper_cli --report-date {day} plan --handoff {token}. "
+            "original-tab handoff section. Verify the local frozen revision and "
+            "local handoff, then run "
+            f"paper_cli --report-date {day} plan --handoff {token}. "
             "Show the exact plan display by itself in a final reply. "
             "All opening, closing, and take-profit items require an explicit user "
             "decision in the interactive report, Feishu card, or this original tab. "
@@ -630,7 +638,7 @@ def check_handoff(
             message = (
                 f"Trend V3 host delivery {day} {revision} {token}. planning-only. "
                 "Open the pinned daily report skill's original-tab handoff section. "
-                "Verify the latest revision and host receipt, then run "
+                "Verify the local frozen revision and local handoff, then run "
                 f"paper_cli --report-date {day} plan --handoff {token}. "
                 "Show the exact plan display by itself in a final reply. "
                 "This notice permits generation and display only. No execution "
