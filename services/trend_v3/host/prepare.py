@@ -24,7 +24,7 @@ LEGACY_MORNING = {"Hour": 8, "Minute": 30}
 LEGACY_HOURLY = [*HOURLY_CALENDAR, LEGACY_MORNING]
 
 
-def trusted_config_bytes(path):
+def trusted_config_bytes(path, *, max_bytes=100_000):
     if path.resolve(strict=True) != path:
         raise ValueError("existing host configuration path is not canonical")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -34,14 +34,14 @@ def trusted_config_bytes(path):
             not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.geteuid()
             or info.st_mode & 0o022
-            or info.st_size > 100_000
+            or (max_bytes is not None and info.st_size > max_bytes)
         ):
             raise ValueError("existing host configuration is not owner controlled")
         return stream.read()
 
 
-def trusted_config_tree(path):
-    return ast.parse(trusted_config_bytes(path)).body
+def trusted_config_tree(path, *, max_bytes=100_000):
+    return ast.parse(trusted_config_bytes(path, max_bytes=max_bytes)).body
 
 
 def space_assignments(tree):
@@ -57,7 +57,7 @@ def space_assignments(tree):
 
 
 def installed_space(config):
-    launcher = trusted_config_tree(config / "run-daily.py")
+    launcher = trusted_config_tree(config / "run-daily.py", max_bytes=None)
     assignments = space_assignments(launcher)
     imports = [
         node
