@@ -83,7 +83,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 主机以 Asia/Taipei 的整点发送本轮指令。T−1 日 16:00 开 T 的原日报 tab；若漏开，在该报告日下一个合资格整点自动补建一次。16–23 时归次日报告日，00–15 时归当日报告日。已有启动保留、结果不明、同名 tab、回执或身份无法核实时，不建替代 tab。共享视觉状态无法核实时，后续小时指令停发，16:00 开场仅允许核实当前可见窗口。普通掉线或登录暂停按第 6 步处理，此后每个合资格整点至多一轮，跨夜继续。16:00 由次日报告日的原 tab 接手，先读暂停状态。每轮只观察该整点起的 60 分钟，首次取得适用于 T 的已核实事实即按正常入口出版。原 tab 被选中且空闲时，主机用带空闲检查的原生发送等候输入草稿清空。会话忙碌、运行状态或归属不确定、错过整点或发送结果未知时保留该时段记录，不补发。
 
-收到 08:00 的冻结证据指令时，用同版入口检查已冻结的视觉证据，运行 `held-exit-targets`，仅使用已有已授权原件。缺失项目保留待核。已有核实且适用于 T 的事实时，按本节的归档与补跑规则走正常 `publish-report` 入口。本轮不打开微信、不操作登录、不截取空白画面。
+收到 08:00 的冻结证据指令时，先读暂停状态。若无 `hard_stop`，运行主机给出的 `prepare-capture --frozen-only`，按下文暂存已核实的同日报告原件。持仓只核对本地已有原件及适用日历。缺项保留待核。已有核实且适用于 T 的事实时，按本节的归档与补跑规则走正常 `publish-report` 入口。本轮不打开微信、不操作登录、零 API 且不新增观察。
 
 1. 用启动消息中固定 Python、同版 `hourly_visual.py` 及其 `--state`、`--day`、`--launch`、`--slot` 参数，先执行 `status`。无法读回就结束。暂停时仅执行第 6 步允许的复验或恢复。窗口缺失或出现常规登录提示时，先执行第 6 步。确认本次适用权限后，按[同版视觉技能的小时入口](../trend-animals-visual/SKILL.md#日报小时观察)实际核对母榜。每轮在 `probe` 或 `board` 取证前先点一次底栏中央「刷新」，等「更新日期」与可见行稳定。闪黄按视觉技能的等待和记录规则处理。小时观察只读官方可见 UI，零 API、零核价、零收藏修改、零交易；已核实事实经下述正常发布入口交付。
 
@@ -169,8 +169,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
      登录超时或投递失败时核实清理后记录同一阻断，但省略 `hard_stop`。
      已暂停的恢复重试通过 `recover` 提交阻断并加 `refresh_blocker: true`。
      需要介入的安全挑战立即提示 Ray。
-     未恢复时检查冻结已核实视觉证据，并用原件运行 `held-exit-targets`。
-     已有适用事实即可走正常 `publish-report`，零趋势动物 API。
+     未恢复时只读核对冻结视觉证据，并保留待核。收到主机明确的 08:00 冻结证据指令后，才按本节冻结入口处理。
    - 已暂停且恢复成功后，用 `recover <输入文件>` 提交当前金融资产母榜、
      页面更新时间和实际观察时刻。直登提交
      `remote_recovery: {"mode": "direct", "window_visible": true}`，
@@ -187,6 +186,31 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 普通授权整点中，已登录小程序的母榜、成分下钻或持仓搜索连续两次无响应，且最小化调出一次无效时，运行当轮指令中的 `recover-unresponsive`。助手记录 `close_once`、`reopen_once` 并核验新窗口。读回 `recovered` 后，母榜已读全则直接续搜未完成项；未读全仍按正常覆盖规则。新窗口首次操作仍无响应则立即停手并保留待核。与[同版窗口恢复](../wechat-remote-recovery/SKILL.md#unresponsive-mini-program-in-an-authorized-report-round)的手工 `performClose:` 入口共享同一路径与一次额度，结果未知同样耗尽额度。只读、禁恢复及持复验令牌时禁止运行。
 
 ## 定时会话
+
+### 自动分配本轮暂存
+
+在原 tab 通过本轮状态检查后，直接运行主机通知中的完整 `prepare-capture` 命令，在保留首张画面、执行 `held-exit-targets` 或准备发布输入前取得私有目录。复验先读回 `recovered`。08:00 仅冻结路线使用主机给出的 `--frozen-only` 命令。准备失败时保留原因，等待符合原授权的下一步。轮次收尾及发布额度记录继续用主机给出的原路径。
+
+将命令的完整标准输出保存为 shell 变量 `capture_json`。所有步骤使用同一份结果。下例的 `pinned_python` 为主机命令中的 Python；用以下方式分别读取 JSON 字段，避免把输出解释成 shell 命令。
+
+```sh
+capture_value() {
+  printf '%s' "$capture_json" | "$pinned_python" -c \
+    'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
+}
+capture_root="$(capture_value capture_root)"
+capture_revision="$(capture_value capture_revision)"
+new_revision="$(capture_value revision)"
+inbox="$(capture_value inbox)"
+frames="$(capture_value frames)"
+stage_manifest="$(capture_value stage_manifest)"
+```
+
+将本轮选用的画面原件保存到 `inbox`，每张使用独立文件名和 `0600` 权限。向 `stage_manifest` 写入 `{"records": [...]}`。每个本轮新原件填 `path`（收件区内的单个文件名）、原件的完整 `sha256` 和实际带时区的 `observed_at`。为先前观察准备新输入时，先按「离线复用小时视觉证据」导出同日实际截至的适用观察。在 manifest 顶层填同一个 `cutoff`，在 `records` 逐项填选用的原 `frames/...` 相对引用。程序从原 `visual-originals.json` 读取时刻和摘要，若同时提供这两项，须与原记录一致。原件只从该引用对应的本机暂存记录或经核实的正式前版读取。
+
+沿用主机 `小时命令` 的脚本及全部参数。在末尾加 `stage-frames "$stage_manifest"` 执行。成功结果的 `mapping` 把本轮收件名或先前相对引用映射到新 `frames/...` 引用。用它填写本次的 `probe`、`board`、`members` 或新投影中的图片引用，保留原引用的片段标识。在 `capture_revision` 的 `visual-originals.json` 中保存 `records`，连同本次报告日、版次、原采集 release 及实际截至。每批画面均保留记录，包括本轮无须发布的情况，供同日恢复核实原件。
+
+检查 `pending` 及没有返回映射的引用。依赖这些原件的事实保留待核，不填零，不改此前的草稿、原观察或冻结版。原同名正式帧即使已被硬链接，仍保留原样。校验失败后按现有规则检查本轮原件与正式回执；准备及暂存均不计入提交次数。
 
 ### 母榜采集回执
 
@@ -222,16 +246,25 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 ### 同日修订的视觉原件
 
-定时和手工同日修订，在创建投影及 `selection-draft.json` 前执行以下步骤。用本轮正常视觉输入生成 `visual-session.json` 和 `visual-originals.json`。把两份文件和本轮其他独立观察输入写入 `$capture_root/reports/_evidence/$report_day/$new_revision`，本轮画面留在同日的 `frames/`。待稿绑定报告日、新修订、源码 release 和实际截至。定时从当前启动的 `export-visual-evidence` 取本轮事实。手工修订从同版的正常视觉取证取事实。
+同日修订在创建投影及 `selection-draft.json` 前执行以下步骤。用本轮正常视觉输入生成 `visual-session.json` 和 `visual-originals.json`。将文件写入 `capture_revision`，本轮画面留在同日的 `frames/`。待稿绑定报告日、新修订、源码 release 和实际截至。定时从当前启动的 `export-visual-evidence` 取本轮事实，从同一 `capture_json` 读取 `previous_revision`、`rebind_output` 和 `rebind_revision`，分别赋给下列命令使用的变量。手工修订沿用原私有暂存和同版视觉取证流程。
 
 ```sh
 "$pinned_python" "$skill_dir/collection.py" rebind-visual-evidence \
-  "$capture_root/reports/_evidence/$report_day/$new_revision" \
+  "$capture_revision" \
   --local "$data_root" --reuse-revision "$previous_verified_revision" \
   --output "$staged_capture_root"
 ```
 
-`data_root` 对应原认证日报的 `reports/` 父目录。`staged_capture_root` 须是独立、尚不存在的私有暂存目录。助手从两处各自的 `frames/` 核对摘要，在输出根中生成同一 `reports/_evidence/$report_day/$new_revision` 结构，并将本轮输入和通过核对的前版画面一并暂存。仅在原件来源和摘要都匹配、画面为单链接且权限通过时才使用同名画面。历史同名硬链接按本节归档规则处理。成功后，在输出修订目录根据该目录的 `visual-session.json` 构建投影。用返回的 `sources`、`source_sha256` 两条绑定和 `visual_rebound_classes` 构建草稿，保留其他正常来源。让既有 `publish-report` 读取这个输出修订目录及同日兄弟 `frames/`。命令失败时保留原因，只按正常入口使用已核实的本轮事实，缺证类待核。
+`data_root` 对应原认证日报的 `reports/` 父目录。定时 `staged_capture_root` 直接取 `rebind_output`，保持该路径尚不存在，让重绑命令创建。检查返回的 `visual_rebound_classes`，逐项核对输出目录中的观察、原件及摘要。命令成功但缺少的类仍待核。核实后用 `rebind_revision` 指向的 `visual-session.json` 构建投影，按返回的 `sources`、`source_sha256` 和 `visual_rebound_classes` 构建草稿，保留其他正常来源。将这个目录用作下文的 `publish_capture`。命令失败时保留原因，只按正常入口使用已核实的本轮事实，缺证类待核。
+
+首版或无需重绑时，令 `publish_capture="$capture_revision"`。在原流程需要收藏预裁定时使用第一个命令，正常发布使用第二个命令。两者都读取本轮实际采用的同一份证据。`report_sha` 和 `capture_sha` 分别取私有 SOP 已核实的发布版和原采集版。成分页文件按私有 SOP 在命令末尾追加 `--visual` 和实际文件路径。
+
+```sh
+"$trend_python" "$private_entry_groups_dir/generate.py" --service-dir "$service_dir" \
+  favorite-targets "$root" "$publish_capture" --release "$report_sha" --source-release "$capture_sha"
+"$trend_python" "$private_entry_groups_dir/generate.py" --service-dir "$service_dir" \
+  publish-report "$root" "$publish_capture" --release "$report_sha" --source-release "$capture_sha"
+```
 
 原始观察时刻、原件引用、原采集 release 和前版绑定保留在新修订证据中。新母榜、同类本轮扫描、待重扫、撤回、冲突和市场日期均以当前证据为准。只重绑前版已认证且仍适用的完整大类，不续写前版、导入旧池或复制前版审批裁定。
 
@@ -562,7 +595,7 @@ T 为报告日。沿用 T−1 16:00 启动的唯一原 tab 和已允许的现有
 
 #### 可运行的持仓补缺入口
 
-现有整点通知到达原 tab 后，读暂停状态，沿用该报告同一采集目录。先运行下列正常入口；从真实原会话取得 `session_id`，从可信主机原启动通知取得 `launch_id`，`slot` 必须是本轮已有主机通知的时段（整点），`inventory_at` 是本轮真实盘点时刻且不晚于本版截至。已有晚版无事实变化时沿用原版，较晚证据只在正常新修订使用真实截至。
+现有整点通知到达原 tab 后，读暂停状态，取本轮 `prepare-capture` 返回的 `capture_revision`。按下列正常入口传入同一个目录。从真实原会话取得 `session_id`，从可信主机原启动通知取得 `launch_id`，`slot` 必须是本轮已有主机通知的时段（整点），`inventory_at` 是本轮真实盘点时刻且不晚于本版截至。冻结分支仅在能使用已有本地日历和原件时执行，缺少本地证据留待核。已有晚版无事实变化时沿用原版，较晚证据只在正常新修订使用真实截至。
 
 ```sh
 "$trend_python" "$private_entry_groups_dir/generate.py" --service-dir "$service_dir" \

@@ -329,6 +329,22 @@ Repeated observations and clock-only changes reuse the current edition. Keep
 each edition's true cutoff, original observations and readable prior files,
 including historical editions frozen at 08:30.
 
+The hourly notice includes the complete same-release `prepare-capture`
+command. The host binds the dispatched wake in `daily-state/scheduled-slot.json`
+to the Taipei hour, report day, current launch and capture mode. A replacement
+must have its own dispatched wake. Status reads, prompt builders and rehearsal
+leave capture directories untouched.
+
+The command returns the private inbox, candidate revision, frame directory and
+stage manifest under `report-captures/`. It checks the formal baseline before
+allocating. When rebind is available, it also returns an absent output path
+inside a private directory beside the data root. Pass these paths directly to
+the existing report commands. Keep the round ledger in its existing
+`.hourly-rounds/` location. Failed preflight consumes no publication attempt.
+An unresolved publication intent stops preparation until the formal receipt is
+checked. Follow the [daily report skill](../.agents/skills/trend-v3-daily-report/SKILL.md#自动分配本轮暂存)
+for frame receipts and the publishing inputs.
+
 The existing `daily_host.py --boot` also discovers a generated next-day report
 after 16:00 from its trusted launch receipt. It reconciles today's and tomorrow's
 files under separate day locks and retains pending uploads. It creates no report

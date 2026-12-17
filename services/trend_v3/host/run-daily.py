@@ -168,12 +168,22 @@ def hourly_state(root):
 
 def hourly_command(root, day, launch, at):
     skill = SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/hourly_visual.py"
+    slot = at.astimezone(TAIPEI).replace(minute=0, second=0, microsecond=0)
     command = [
         sys.executable, str(skill),
         "--state", str(hourly_state(root)), "--day", day, "--launch", launch,
-        "--slot", at.isoformat(timespec="minutes"),
+        "--slot", slot.isoformat(timespec="minutes"),
     ]
     return shlex.join(command)
+
+
+def hourly_capture_prompt(command, *, frozen_only=False):
+    option = " --frozen-only" if frozen_only else ""
+    return (
+        "按状态和恢复限制，在保留本轮画面、核查持仓或准备发布输入前，运行一次以下命令。"
+        "保留其 JSON，按同版 Skill 直接使用返回路径贯穿本轮。\n"
+        f"{command} prepare-capture{option}\n"
+    )
 
 
 def scheduled_origin(day, launch):
@@ -181,6 +191,29 @@ def scheduled_origin(day, launch):
         f"Initialize the scheduled daily session for {day} (Asia/Taipei). "
         f"Original immutable host launch ID: {launch}. "
     )
+
+
+def reserve_capture_wake(home, day, launch, at, notice):
+    from trend_v3.paper_authority import read_json
+
+    command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
+    lines = notice.splitlines()
+    if f"{command} prepare-capture --frozen-only" in lines:
+        mode = "frozen_only"
+    elif f"{command} prepare-capture" in lines:
+        mode = "normal"
+    else:
+        return
+    marker = home / ".config/trend-animals/daily-state/scheduled-slot.json"
+    slot = at.astimezone(TAIPEI).replace(minute=0, second=0, microsecond=0)
+    slot_key = slot.isoformat(timespec="minutes")
+    try:
+        recorded = read_json(marker)
+    except FileNotFoundError:
+        recorded = {}
+    if recorded.get("slot", "") > slot_key:
+        raise DispatchError("hourly capture wake has been superseded")
+    reserve_slot(marker, {"slot": slot_key, "day": day, "launch": launch, "mode": mode})
 
 
 def remote_recovery_instructions(at, *, refresh=False):
@@ -306,7 +339,8 @@ def hourly_prompt(
             "新窗口首次操作仍无响应，或恢复未确认时立即停手并留 pending。"
         )
     fallback = (
-        "恢复未完成时检查已有冻结视觉证据池，用现有原件执行 held-exit-targets，"
+        "恢复未完成时检查已有冻结视觉证据池，缺项留待核。"
+        "仅收到主机 08:00 冻结指令时，可使用原件执行 held-exit-targets；"
         "已有适用事实则 publish-report，零 API。"
     ) if recovery_allowed else ""
     return origin + (
@@ -325,6 +359,7 @@ def hourly_prompt(
         "成稿方向区另按同版冻结母榜显示已证阈值行，保留该类真实行情日和母榜强度。\n"
         f"小时命令: {command}\n"
         f"{gate}{recovery}\n"
+        f"{hourly_capture_prompt(command)}"
         "已有同启动完整母榜基线时可先交首屏给 probe，"
         "返回 unchanged 跳过其余母榜翻页；仅无基线或返回 scan_required: true 时"
         "滚完整榜交 board 和本轮画面 JSON，遇暂停或无效状态立即停手。"
@@ -379,6 +414,7 @@ def available_evidence_prompt(home, day, launch, at, probe_status, *, opening=Fa
         f"小时视觉观察 {at.isoformat(timespec='minutes')}。先读小时暂停状态。"
         f"08:00 主机检查：{reason}。不要打开微信、操作登录或截取空白画面。\n"
         f"小时命令: {command}\n"
+        f"{hourly_capture_prompt(command, frozen_only=True)}"
         f"{hourly_publication_rules(report_round(home, day, launch, at))}"
         "按同版 Skill 检查已有冻结视觉证据池，运行 generate.py held-exit-targets，"
         "仅使用现有已授权的原件，缺失项留待核。已有经核实且适用于报告日的事实时，"
@@ -495,6 +531,7 @@ def dispatch(
     report.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     permission_args = ["--yolo"]
     launch = uuid.uuid4().hex
+    scheduled_at = observation_at
     if smoke:
         permission_args = [
             "--sandbox",
@@ -551,6 +588,8 @@ def dispatch(
     }
     # Reserve the date before requesting a side effect. Keep the reservation if
     # Herdr might have received the request or if this process is interrupted.
+    if not smoke and scheduled_at is not None:
+        reserve_capture_wake(home, day, launch, scheduled_at, prompt)
     with attempted.open("x") as marker:
         marker.write(datetime.now(TAIPEI).isoformat(timespec="seconds") + "\n")
         marker.flush()
@@ -622,7 +661,7 @@ def recipient_activity_changed(initial, confirmed, current):
 
 def notify_original(
     home, root, launch, notice, *,
-    before_send=None, reserve_send=None, slot_expired=None,
+    before_send=None, reserve_send=None, slot_expired=None, capture_at=None,
 ):
     from daily_handoff import original_owner
 
@@ -665,6 +704,8 @@ def notify_original(
     guards = ("--if", "idle") if status == "idle" else ()
     if slot_expired is not None and slot_expired():
         return "notice was not sent"
+    if capture_at is not None:
+        reserve_capture_wake(home, launch["day"], launch["launch"], capture_at, notice)
     try:
         reply = herdr(
             home / ".local/bin/hc", "scheduled notice", "send", "--json",
@@ -1472,6 +1513,8 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
                     return "skipped_expired"
         if force and not still_ready:
             return record_hourly(False)
+        with recover_pre_send_write():
+            reserve_capture_wake(home, new["day"], new["launch"], slot, notice)
         try:
             reply = herdr(
                 home / ".local/bin/hc", "replacement hourly notice", "send", "--json",
@@ -2948,7 +2991,7 @@ def dispatch_reverify(home, root, launch, day, at, visual, probe, path, state):
             home, root, launch, reverify_prompt(
                 home, day, launch["launch"], at, token,
                 cleanup_pending=visual.get("qr_cleanup_pending") is True,
-            ),
+            ), capture_at=at,
         )
     except Exception:
         result = "notice was not sent"
@@ -2971,7 +3014,7 @@ def dispatch_hourly(home, root, day, at, prompt_builder):
             pass
         else:
             notice = prompt_builder(home, day, launch["launch"], at)
-            return notify_original(home, root, launch, notice)
+            return notify_original(home, root, launch, notice, capture_at=at)
     return run(
         home, day, f"trend507-{day}", False, observation_at=at,
         prompt_builder=prompt_builder,
@@ -3010,7 +3053,7 @@ def dispatch_reserved_recovery(
             slot = at.replace(minute=0, second=0, microsecond=0)
             notice = prompt_builder(home, day, replacement["launch"], slot)
             result = notify_original(
-                home, root, replacement, notice, before_send=before_send,
+                home, root, replacement, notice, before_send=before_send, capture_at=slot,
             )
     except HerdrNotExecuted:
         mark_recovery_tab_busy(path, state, reservation, outcome_key)
@@ -3062,7 +3105,7 @@ def dispatch_incident_recovery(
         try:
             result = notify_original(
                 home, root, replacement, notice, before_send=before_send,
-                reserve_send=reserve_incident, slot_expired=slot_expired,
+                reserve_send=reserve_incident, slot_expired=slot_expired, capture_at=slot,
             )
         except OSError:
             if claimed:
@@ -3322,7 +3365,7 @@ def scheduled(home, now):
                     home, root, launch,
                     available_evidence_prompt(
                         home, day, launch["launch"], at, probe.status,
-                    ),
+                    ), capture_at=at,
                 )
             return "visual checks paused"
 
