@@ -579,14 +579,18 @@ files as a set from one selected Agent Harness commit. Copy changed files
 verbatim and verify byte parity for all four, including any unchanged file.
 Check relative links offline. Hash the working-tree copies with
 `shasum -a 256` only during offline update maintenance before staging. Record
-the source commit and all four pins together in the same PR. Keep personal
-rules and installed skills outside this update.
+the source commit and all four pins together in the same PR. When upstream
+rules change, update the corresponding workflow sections in `AGENTS.md` and
+`docs/operations/agent-verification.md` in that PR. Keep personal rules and
+installed skills outside this update.
 
 **Rollback.** Use an isolated PR for each type of rollback.
 
-- To roll back a later update, restore the four files, source commit, and all
-  pins from the previous OpenTrader commit. Verify all four SHA256 digests from
-  the rollback candidate's Git objects and run `git diff --check`.
+- To roll back a later update, restore the four files, source commit, all pins,
+  and corresponding workflow sections in `AGENTS.md` and
+  `docs/operations/agent-verification.md` together from the previous OpenTrader
+  commit. Verify all four SHA256 digests from the rollback candidate's Git
+  objects and run `git diff --check`.
 - To roll back only the `#36` adoption, remove `requirements-acceptance.md` and
   `requirements-acceptance-cases.md` under `docs/operations/`. Restore
   `review-disposition.md`, `review-disposition-cases.md`, and both pins to the
@@ -597,8 +601,12 @@ rules and installed skills outside this update.
   from the candidate tree, and run `git diff --check`.
 - To roll back both the `#20` and `#36` adoptions, remove all four files and
   restore the pre-adoption sections of `AGENTS.md` and
-  `docs/operations/agent-verification.md`. Confirm all four paths are absent
-  from the candidate tree and run `git diff --check`.
+  `docs/operations/agent-verification.md`. Restore the affected sections in
+  direct consumers such as `services/trend_v3/AGENTS.md` to their pre-adoption
+  versions. Remove any remaining links or section references to the removed
+  documents. Confirm all four paths are absent from the candidate tree, check
+  relative links and anchors across all restored or updated files, and run
+  `git diff --check`.
 
 Record the observed Main model and reviewer model, effort or mode, applicable
 tier, read-only enforcement, session, pane, and brief ACK in task state, review
