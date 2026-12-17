@@ -688,6 +688,10 @@ def notify_original(
         return "notice was not sent"
     if reserve_send is not None and not reserve_send():
         return "notice was not sent"
+    if capture_at is not None:
+        if slot_expired is not None and slot_expired():
+            return "notice was not sent"
+        reserve_capture_wake(home, launch["day"], launch["launch"], capture_at, notice)
     try:
         current_session, confirmed = original_owner(home, root, launch)
         current = native_terminal(home, terminal)
@@ -704,10 +708,6 @@ def notify_original(
     guards = ("--if", "idle") if status == "idle" else ()
     if slot_expired is not None and slot_expired():
         return "notice was not sent"
-    if capture_at is not None:
-        reserve_capture_wake(home, launch["day"], launch["launch"], capture_at, notice)
-        if slot_expired is not None and slot_expired():
-            return "notice was not sent"
     try:
         reply = herdr(
             home / ".local/bin/hc", "scheduled notice", "send", "--json",
@@ -1499,6 +1499,9 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
         with recover_pre_send_write():
             if not reserve_delivery():
                 return intent["hourly_sent"]
+            reserve_capture_wake(home, new["day"], new["launch"], slot, notice)
+            if skip_if_expired():
+                return "skipped_expired"
             if force:
                 try:
                     confirmed = verify_force_session(home, root, new)
@@ -1515,10 +1518,6 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
                     return "skipped_expired"
         if force and not still_ready:
             return record_hourly(False)
-        with recover_pre_send_write():
-            reserve_capture_wake(home, new["day"], new["launch"], slot, notice)
-            if skip_if_expired():
-                return "skipped_expired"
         try:
             reply = herdr(
                 home / ".local/bin/hc", "replacement hourly notice", "send", "--json",

@@ -5894,6 +5894,76 @@ def test_replacement_hourly_slot_expires_while_reserving_capture(
         assert probe.read_probe_state(host.state / probe.PROBE_STATE) == incident_before
 
 
+@pytest.mark.parametrize(("route", "change"), [
+    ("scheduled", "session"), ("force", "busy"), ("incident", "turn"),
+])
+def test_capture_reservation_precedes_final_destination_check(
+    host, replacement, monkeypatch, route, change,
+):
+    from test_host_force_cutover import change_test_conversation, set_confirmed_outage
+
+    day = replacement.day
+    at = datetime.fromisoformat(f"{day}T10:00:00+08:00")
+    global_marker = host.state / "scheduled-slot.json"
+    probe = host.launcher.daily_wechat_probe
+    if route == "incident":
+        set_confirmed_outage(host, day, at, monkeypatch)
+        incident_before = probe.read_probe_state(host.state / probe.PROBE_STATE)
+    else:
+        monkeypatch.setattr(
+            host.launcher, "probe_wechat_window",
+            lambda: probe.ProbeResult("window_visible"),
+        )
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    changed_terminal = None
+
+    def change_destination_after_write(path):
+        nonlocal changed_terminal
+        if path != global_marker or not json.loads(path.read_bytes()).get("mode"):
+            return
+        owner = json.loads(replacement.launch_path.read_bytes())
+        changed_terminal = owner["terminal"]
+        if change == "session":
+            [tab] = [item for item in host.actions.tabs if item["id"] == owner["tab"]]
+            change_test_conversation(tab)
+        elif change == "busy":
+            host.actions.status = "working"
+        else:
+            host.actions.events.append((changed_terminal, "fixture new turn"))
+
+    host.actions.on_kill = kill
+    host.actions.after_write = change_destination_after_write
+    if route == "scheduled":
+        result = host.launcher.scheduled(host.home, at)
+    else:
+        result = host.launcher.replace_tab(
+            host.home, host.root, day, at, clock=lambda: at,
+            force=True, result_json=True,
+        )
+    assert changed_terminal == ("t1" if route == "scheduled" else "t2")
+    assert host.actions.send_args == []
+    if route == "scheduled":
+        assert result == "original tab activity changed"
+        assert host.launcher.scheduled(host.home, at) == "slot already handled"
+        assert host.actions.send_args == []
+        return
+
+    assert result["hourly_delivery"] == "not_sent"
+    marker = host.state / f"{day}.scheduled-slot.json"
+    intent = host.state / f"{day}.replace-intent.json"
+    disposition = json.loads(marker.read_bytes())
+    assert disposition["outcome"] == "not_sent"
+    recorded = json.loads(intent.read_bytes())
+    assert recorded["hourly_sent"] is False
+    assert disposition["correction_token"] == recorded["confirmed_not_sent"]
+    if route == "incident":
+        assert probe.read_probe_state(host.state / probe.PROBE_STATE) == incident_before
+
+
 @pytest.mark.parametrize(
     "outcome", ["rename_not_executed", "prepared", "renaming", "renamed", "creating"],
 )
