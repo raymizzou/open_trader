@@ -6805,6 +6805,11 @@ def test_local_handoff_never_rebinds_older_launch_revision_under_same_pin(
             delivery_host.host_sync_once(home, DAY, new_launch, started_at.timestamp())
     assert not boundary.wakes
     assert (authority.read_bytes() if authority.exists() else None) == old_stamp
+    sdk = BridgeOpenD()
+    with monkeypatch.context() as tab, pytest.raises(SystemExit, match="2"):
+        run_daily_plan(home, sdk, started_at, live, tab)
+    assert not (root / "reports/_evidence/.paper-entry/state.sqlite3").exists()
+    assert not sdk.writes
 
     cutoff = started_at + timedelta(minutes=1)
     versioned_edition(root, cutoff=cutoff)
@@ -6815,6 +6820,33 @@ def test_local_handoff_never_rebinds_older_launch_revision_under_same_pin(
     assert len(boundary.wakes) == 1
     stamp = json.loads(authority.read_bytes())
     assert (stamp["launch"], stamp["revision"]) == (new_launch, "v03")
+
+
+@pytest.mark.parametrize("foreign_evidence", [False, True])
+def test_unverified_first_launch_reservation_never_grants_authority(
+    tmp_path, monkeypatch, delivery_host, foreign_evidence,
+):
+    home = tmp_path.resolve()
+    root, live, now, revision, _ = cn_bridge(home)
+    boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
+    state = home / ".config/trend-animals/daily-state"
+    launch = state / f"{DAY}.launch.json"
+    owner = json.loads(launch.read_bytes())
+    assert not owner.get("prior_launches")
+    if foreign_evidence:
+        private_input(revision, "visual-session.json", {"launch": "5" * 32})
+    else:
+        live["created_ms"] = int(now.timestamp() * 1000) + 1
+        private_input(
+            state, launch.name, owner | {"created_ms": live["created_ms"]},
+        )
+    for at in (now + timedelta(seconds=1), now + timedelta(seconds=2)):
+        try:
+            delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
+        except ValueError as error:
+            assert str(error) == "report revision ownership is unverified"
+        assert not boundary.wakes
+        assert not (state / f"{DAY}.local-authority.json").exists()
 
 
 def simulate_cloud_eviction(sync, monkeypatch, target):
@@ -6880,7 +6912,7 @@ def simulate_cloud_eviction(sync, monkeypatch, target):
             return SimpleNamespace(
                 **{name: getattr(info, name) for name in dir(info)
                    if name.startswith("st_") and name != "st_flags"},
-                st_flags=info.st_flags | self.flag,
+                st_flags=getattr(info, "st_flags", 0) | self.flag,
             )
 
     fake_os = CloudOS()
@@ -6929,6 +6961,79 @@ def test_dataless_uploaded_report_preserves_receipt_without_sync_denied_or_fake_
     assert target.exists() and target.stat().st_nlink == 1
 
 
+@pytest.mark.parametrize("event", ["eviction", "after-upload", "tamper", "io-error"])
+def test_confirmed_cloud_target_changes_during_upload_verification(
+    tmp_path, monkeypatch, delivery_host, event,
+):
+    home = tmp_path.resolve()
+    versioned_setup(home, delivery_host, monkeypatch)
+    stamp = PREOPEN.timestamp()
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp)
+    state = home / ".config/trend-animals/daily-state"
+    upload = state / f"{DAY}.upload.json"
+    receipt = upload.read_bytes()
+    target = Path(first["path"])
+    sync = sys.modules["daily_sync"]
+    cloud_fs = simulate_cloud_eviction(sync, monkeypatch, target)
+    cloud_fs.evicted = False
+    metadata = delivery_host.metadata
+    retry = delivery_host.retry_sync
+
+    def query(path):
+        if path == target:
+            if event == "tamper":
+                target.write_bytes(b"tampered bytes")
+            elif event != "after-upload":
+                cloud_fs.evicted = True
+                if event == "io-error":
+                    cloud_fs.read_error = errno.EACCES
+        return metadata(path)
+
+    def final_poll(copier, **options):
+        result = retry(copier, **options)
+        if event == "after-upload":
+            cloud_fs.evicted = True
+        return result
+
+    monkeypatch.setattr(delivery_host, "metadata", query)
+    monkeypatch.setattr(delivery_host, "retry_sync", final_poll)
+    if event in {"tamper", "io-error"}:
+        with pytest.raises(sync.SyncDenied):
+            delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 1)
+        assert json.loads(upload.read_bytes())["uploaded"] is False
+        return
+    result = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp + 1)
+    assert result["uploaded"] is True and result["bytes_verified"] is False
+    assert result["cloud_state"] == "dataless" and upload.read_bytes() == receipt
+
+
+def test_sync_reader_never_resamples_after_observing_cold_target_mutation(
+    tmp_path, monkeypatch, delivery_host,
+):
+    home = tmp_path.resolve()
+    versioned_setup(home, delivery_host, monkeypatch)
+    stamp = PREOPEN.timestamp()
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, stamp)
+    target = Path(first["path"])
+    sync = sys.modules["daily_sync"]
+    simulate_cloud_eviction(sync, monkeypatch, target)
+    meta = sync.metadata
+    queries = []
+
+    def mutate_once(path):
+        if path == target:
+            if not queries:
+                target.write_bytes(b"retained mutated inode")
+            queries.append(path)
+        return meta(path)
+
+    monkeypatch.setattr(sync, "metadata", mutate_once)
+    monkeypatch.setattr(sync.time, "time", lambda: stamp + 1)
+    with pytest.raises(sync.SyncDenied, match="current delivery changed"):
+        sync.sync_report(home, DAY, "v02", None, NATIVE_LAUNCH)
+    assert queries == [target]
+
+
 @pytest.mark.parametrize("condition", [
     "ordinary-refresh", "manual-refresh", "no-dataless-flag", "different-bytes",
     "mutation-during-metadata", "different-inode", "hardlink", "symlink",
@@ -6959,6 +7064,9 @@ def test_refresh_checks_dataless_before_invalidation_and_denies_real_violations(
         assert b"0.025 BTC" in (root / "reports" / f"{DAY}.html").read_bytes()
         cloud_fs.evicted = True
         cloud_fs.readable_opens = 1
+        wakes = boundary.wakes.copy()
+        journal = state / f"{DAY}.paper-handoff-sends.json"
+        journal_before = journal.read_bytes()
         with pytest.raises(OSError) as denied:
             delivery_host.host_sync_once(
                 home, DAY, NATIVE_LAUNCH, at.timestamp(),
@@ -6968,6 +7076,7 @@ def test_refresh_checks_dataless_before_invalidation_and_denies_real_violations(
         status = json.loads((state / f"{DAY}.host-status.json").read_bytes())
         assert (status["status"], status["reason"]) == ("pending", "CloudDatalessError")
         assert upload.read_bytes() == receipt
+        assert boundary.wakes == wakes and journal.read_bytes() == journal_before
         assert target.read_bytes() == original
         assert set(boundary.cloud.iterdir()) == {target}
         return
@@ -8165,8 +8274,12 @@ def test_versioned_reports_preserve_previous_link_on_pending_upload(
     for name in ("daily_release", "daily_host", "daily_paper", "daily_sync"):
         monkeypatch.setattr(sys.modules[name], "PIN", new_release)
     wakes = list(boundary.wakes)
-    # The original tab is occupied during the first scan, independent of cloud status.
-    live["status"]["state"] = "working"
+    state = home / ".config/trend-animals/daily-state"
+    authority = state / f"{DAY}.local-authority.json"
+    previous_authority = authority.read_bytes()
+    # Only cloud failures use a busy tab to separate publication from wake timing.
+    if failure != "verification":
+        live["status"]["state"] = "working"
     boundary.uploaded = False
     if failure == "verification":
         target = root / "reports/_evidence" / DAY / "v03/report-verification.json"
@@ -8193,6 +8306,9 @@ def test_versioned_reports_preserve_previous_link_on_pending_upload(
         assert pending["uploaded"] is False
     assert original.read_bytes() == old
     assert boundary.wakes == wakes
+    if failure == "verification":
+        assert live["status"]["state"] == "done"
+        assert authority.read_bytes() == previous_authority
     pending = read_delivery(delivery_host, home, "v03", monkeypatch)
     assert pending["uploaded"] is False and pending["path"] == str(original)
     with pytest.raises(ValueError, match="upload receipt"):
@@ -8208,7 +8324,6 @@ def test_versioned_reports_preserve_previous_link_on_pending_upload(
     assert result["uploaded"] is True and result["path"] == str(second)
     assert original.read_bytes() == old and second.read_bytes() == new
     assert read_delivery(delivery_host, home, "v03", monkeypatch)["path"] == str(second)
-    state = home / ".config/trend-animals/daily-state"
     handoff = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())
     assert handoff["revision"] == "v03" and handoff["status"] == "requested"
 
@@ -8747,7 +8862,7 @@ def test_interrupted_holdings_refresh_keeps_version_and_verifies_upload(
         assert target.read_bytes() == previous_reader
         with pytest.raises(BlockingIOError):
             delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())
-        versioned_edition(root, body=new_edition)
+        versioned_edition(root, body=new_edition, cutoff=at)
 
     with monkeypatch.context() as interleaved:
         def exchange_once(*args):
@@ -13294,6 +13409,46 @@ def record_manual_delivery_round(case, at, symbol):
             "text_sha256": sha256(text.encode()).hexdigest(),
         },
     }, at)["event_id"]
+
+
+@pytest.mark.parametrize("authorized", [True, False])
+def test_cross_pin_manual_display_waits_only_for_verified_pending_cold_refresh(
+    manual_delivery_case, delivery_host, monkeypatch, authorized,
+):
+    from trend_v3.paper_report import refresh_report
+
+    case = manual_delivery_case
+    target = Path(case.first["path"])
+    original = target.read_bytes()
+    receipt = case.upload.read_bytes()
+    stamp = PREOPEN + timedelta(seconds=600)
+    sync = sys.modules["daily_sync"]
+    simulate_cloud_eviction(sync, monkeypatch, target)
+    if authorized:
+        event = record_manual_delivery_round(case, stamp, "EXPERPUSDC")
+        with pytest.raises(delivery_host.CloudDatalessError):
+            delivery_host.host_sync_once(
+                case.home, DAY, NATIVE_LAUNCH, stamp.timestamp(), manual_only=True,
+            )
+        assert b"EXPERPUSDC" in case.reader.read_bytes()
+        pending = manual_trade.read_snapshot(case.root, DAY, stamp, delivery=True)
+        assert pending["delivery"][event]["state"] == "pending"
+        assert case.upload.read_bytes() == receipt
+    else:
+        store_manual_delivery_case_holding(case, stamp, "17")
+        assert refresh_report(case.root, DAY, RELEASE, stamp) is not None
+        assert case.reader.read_bytes() != original
+    with pytest.raises(
+        delivery_host.CloudDatalessError if authorized else sync.SyncDenied,
+    ):
+        delivery_host.host_sync_once(
+            case.home, DAY, NATIVE_LAUNCH, stamp.timestamp() + 1,
+        )
+    assert target.read_bytes() == original
+    if authorized:
+        assert case.upload.read_bytes() == receipt
+    else:
+        assert json.loads(case.upload.read_bytes())["uploaded"] is False
 
 
 @pytest.mark.parametrize("foreign_receipt", [False, True])

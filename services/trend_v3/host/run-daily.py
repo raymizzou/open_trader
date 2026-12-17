@@ -235,9 +235,10 @@ def remote_recovery_instructions(at, *, refresh=False):
 
 
 def report_round(home, day, launch, at):
+    slot = at.astimezone(TAIPEI).replace(minute=0, second=0, microsecond=0)
     return (
         home / ".local/share/trend-animals/reports/_evidence" / day
-        / ".hourly-rounds" / launch / at.isoformat(timespec="minutes")
+        / ".hourly-rounds" / launch / slot.isoformat(timespec="minutes")
     )
 
 
@@ -297,7 +298,8 @@ def hourly_prompt(
         ])
         recovery += (
             "已登录且无安全提示时，若母榜、成分下钻或持仓搜索连续两次无响应，"
-            "且最小化调出一次仍无效，核实本轮目录为原路径及属主私有 0700，再只运行一次：\n"
+            "且最小化调出一次仍无效，核实本轮目录为原路径及属主私有 0700，"
+            "再只运行一次：\n"
             f"{recover}\n"
             "新旧入口共享该状态及一次额度，中断或结果未知也消耗额度。"
             "返回 recovered 后，母榜已读全即直接续搜未完成项。"

@@ -41,6 +41,9 @@ def test_hourly_and_fallback_prompts_enforce_recovery_gating_single_link_and_pre
     state = Path(command[-1])
     assert state.is_absolute() and state.name == "unresponsive-recovery.json"
     assert day in str(state) and launch in str(state)
+    delayed = launcher.hourly_prompt(host.home, day, launch, at + timedelta(minutes=8))
+    assert next(line for line in delayed.splitlines()
+                if " recover-unresponsive --state " in line) == shlex.join(command)
     assert "连续两次" in normal and "最小化调出一次" in normal
     assert "母榜已读全" in normal and "pending" in normal
     for prompt in (disabled, reverify, fallback):

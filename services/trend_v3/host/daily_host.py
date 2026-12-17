@@ -35,6 +35,7 @@ from daily_sync import (
     latest_report,
     latest_revision_name,
     metadata,
+    native_launch_id,
     previous_delivery,
     read_file,
     reserve_delivery,
@@ -272,7 +273,9 @@ def revision_belongs_to_launch(root, day, owner, verification, entry):
         return False
     if entry is not None:
         return (
-            entry["release"] == PIN and delivery_origin_launch(entry, launch) == launch
+            entry.get("origin_verified", True) is True
+            and entry["release"] == PIN
+            and delivery_origin_launch(entry, launch) == launch
         )
     cutoff = instant(verification.get("cutoff"))
     if cutoff is None or cutoff.timestamp() * 1000 < owner["created_ms"]:
@@ -292,50 +295,45 @@ def revision_belongs_to_launch(root, day, owner, verification, entry):
 
 
 def check_local_handoff(
-    home, root, state, day, launch, clock, upload, new_reservation, *, manual_only,
+    home, root, state, day, launch, clock, upload, *,
+    manual_only, live_entry, refresh_revision,
 ):
-    from trend_v3.paper_authority import (
-        handoff_identity,
-        latest_report as frozen_report,
-        read_json,
-        require_private_dir,
-        scheduled_launch,
-    )
+    from trend_v3 import paper_authority
     from trend_v3.paper_store import handoff_plan_conflict
 
-    require_private_dir(state)
-    owner = scheduled_launch(home, root, day)
+    paper_authority.require_private_dir(state)
+    owner = paper_authority.scheduled_launch(home, root, day)
     if owner["launch"] != launch or release_superseded(home):
         return
     scope = {"date": day, "owner": owner["tab"], "id": owner.get("session")}
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
     corrupt = handoff_plan_conflict(database, scope) == "corrupt_paper_plan"
-    frozen = frozen_report(root, day, PIN, source_only=corrupt)
+    frozen = paper_authority.latest_report(root, day, PIN, source_only=corrupt)
     verification = frozen[2]
     revision = verification["revision"]
     try:
-        history = read_json(state / f"{day}.deliveries.json")
+        history = paper_authority.read_json(state / f"{day}.deliveries.json")
     except FileNotFoundError:
         entry = None
     else:
         if (history["day"], history["launch"]) != (day, launch):
             return
         entry = current_delivery(history, revision)
-    prior_entry = None if revision == new_reservation else entry
-    if not revision_belongs_to_launch(root, day, owner, verification, prior_entry):
+    if not revision_belongs_to_launch(root, day, owner, verification, entry):
         return
 
     def authorize():
         return (
             not release_superseded(home)
-            and scheduled_launch(home, root, day) == owner
-            and frozen_report(root, day, PIN, source_only=corrupt)[2] == verification
+            and paper_authority.scheduled_launch(home, root, day) == owner
+            and paper_authority.latest_report(root, day, PIN, source_only=corrupt)[2]
+            == verification
         )
 
     if not authorize():
         return
     stamp = clock()
-    binding = handoff_identity(day, launch, verification)
+    binding = paper_authority.handoff_identity(day, launch, verification)
     if not corrupt:
         atomic_json(state / f"{day}.local-authority.json", binding | {
             "fees_sha256": verification["fees_sha256"], "verified_at": stamp,
@@ -346,7 +344,14 @@ def check_local_handoff(
             frozen=frozen,
         )
         if phase is not None:
-            refreshed = (entry or {}).get("holdings_refreshed") is True
+            refreshed = (
+                refresh_revision == revision
+                or (entry or {}).get("holdings_refreshed") is True
+                or (
+                    live_entry is not None and live_entry["revision"] == revision
+                    and live_entry.get("holdings_refreshed") is True
+                )
+            )
             check_handoff(
                 home, root, owner, upload, verification, authorize,
                 local_context={
@@ -381,6 +386,44 @@ def preserve_historical_upload(path, day):
     )
 
 
+def pending_manual_display(root, verification, digest, entry):
+    from hashlib import sha256
+
+    from trend_v3.manual_trade import read_snapshot
+    from trend_v3.paper_authority import read_json
+    from trend_v3.paper_evidence import instant
+    from trend_v3.paper_report import verified_display
+
+    day, revision = verification["report_date"], verification["revision"]
+    path = root / "reports/_evidence" / day / revision / "paper-display.json"
+    try:
+        manifest = read_json(path)
+        as_of = instant(manifest.get("as_of"))
+        events = manifest.get("manual_events") or []
+        if (
+            not as_of or not events
+            or manifest.get("manual_snapshot", {}).get("state") != "verified"
+        ):
+            return False
+        verified = verified_display(root, verification, manifest=manifest)
+        if sha256(verified).hexdigest() != digest:
+            return False
+        delivery = read_snapshot(root, day, as_of, delivery=True)["delivery"]
+        covered = set(entry.get("manual_events", ()))
+        delivered = (day, revision, entry["sha256"])
+        return any(
+            event not in covered and (
+                delivery[event]["state"] == "pending"
+                or tuple(delivery[event].get(key) for key in (
+                    "report_day", "revision", "digest",
+                )) != delivered
+            )
+            for event in events
+        )
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error):
+        return False
+
+
 def host_sync_once(home, day, launch, now=None, *, manual_only=False):
     from trend_v3.paper_authority import read_json
     from trend_v3.paper_store import handoff_plan_conflict
@@ -404,7 +447,8 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
         if record is not None and record.get("launch") != launch:
             raise SyncDenied("stale host launch caller")
         retain_legacy_receipt(home, day, launch)
-        folder = existing = staging = new_reservation = None
+        folder = existing = staging = entry = None
+        refresh_revision = None
         result = None
         entry_launch = launch
         upload_path = state / f"{day}.upload.json"
@@ -497,14 +541,14 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             )
             if revision != rev_name:
                 raise SyncDenied("report revision changed during verification")
+            if existing is not None and digest != existing["sha256"]:
+                refresh_revision = revision
             manifest_matches = manifest is not None and (
                 manifest.get("revision"), manifest.get("display_sha256")
             ) == (revision, digest)
             if allow_manual_refresh and not manifest_matches:
                 raise SyncDenied("manual display changed before publication")
             can_publish = is_current or allow_manual_refresh
-            if not can_publish and digest != existing["sha256"]:
-                raise SyncDenied("retained report delivery bytes changed")
 
             def authorize():
                 current = folder_identity(folder)
@@ -535,13 +579,26 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     / "report-verification.json"
                 )
             )
-            if existing is None and record and record.get("prior_launches"):
-                # A new reservation would otherwise attribute an old unrecorded
-                # revision to the replacement launch on the next poll.
+            if not can_publish and refresh_revision is not None:
+                if (
+                    not manual_only and entry_launch == launch
+                    and target_confirmed_cold(folder, existing)
+                    and pending_manual_display(root, verification, digest, existing)
+                ):
+                    raise CloudDatalessError("existing cloud report is dataless")
+                raise SyncDenied("retained report delivery bytes changed")
+            origin_verified = True
+            if existing is None and is_current and native_launch_id(launch):
                 from trend_v3.paper_authority import scheduled_launch
 
-                owner = scheduled_launch(home, root, day)
-                if not revision_belongs_to_launch(root, day, owner, verification, None):
+                try:
+                    owner = scheduled_launch(home, root, day)
+                    origin_verified = revision_belongs_to_launch(
+                        root, day, owner, verification, None,
+                    )
+                except (KeyError, OSError, TypeError, ValueError):
+                    origin_verified = False
+                if (record or {}).get("prior_launches") and not origin_verified:
                     raise SyncDenied("report revision ownership is unverified")
             binding = dict(
                 revision=revision,
@@ -555,9 +612,10 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     for key in ("projection_sha256", "selection_sha256", "fees_sha256")
                 }
             )
+            if not origin_verified:
+                # Legacy cloud delivery can proceed without minting local authority.
+                binding["origin_verified"] = False
             entry = reserve_delivery(home, folder, history, binding)
-            if existing is None:
-                new_reservation = revision
             was_recoverable_manual = (
                 not is_current
                 and entry_launch == launch
@@ -622,8 +680,13 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             )
             result = retry_sync(copier, sleep=time.sleep)
             stamp = time.time() if now is None else now
-            if copier.cloud_state == "dataless":
-                if not authorize() or not target_confirmed_cold(folder, entry):
+            if not authorize():
+                raise SyncDenied("report/share/destination changed after upload check")
+            if copier.cloud_state == "dataless" or not target_matches(folder, entry):
+                if (
+                    entry["sha256"] != digest
+                    or not target_confirmed_cold(folder, entry)
+                ):
                     raise SyncDenied(
                         "report/share/destination changed after upload check"
                     )
@@ -646,8 +709,6 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 if manual_only:
                     result["manual_delivery"] = "pending"
                 return result
-            if not authorize() or not target_matches(folder, entry):
-                raise SyncDenied("report/share/destination changed after upload check")
             if result["uploaded"]:
                 entry["status"] = "uploaded"
                 if manifest_matches:
@@ -773,8 +834,9 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             clock = time.time if now is None else (lambda: now)
             try:
                 check_local_handoff(
-                    home, root, state, day, launch, clock,
-                    result, new_reservation, manual_only=manual_only,
+                    home, root, state, day, launch, clock, result,
+                    manual_only=manual_only, live_entry=entry,
+                    refresh_revision=refresh_revision,
                 )
             except (
                 KeyError, OSError, TypeError, ValueError, sqlite3.Error,

@@ -28,8 +28,10 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from zoneinfo import ZoneInfo
 
 CONFIG_DIR = Path(".config/trend-animals")
+TAIPEI = ZoneInfo("Asia/Taipei")
 PROBE_STATE = "wechat-probe-state.json"
 UNAVAILABLE = ("wechat_not_running", "mini_program_closed")
 WECHAT_EXECUTABLE = "/Applications/WeChat.app/Contents/MacOS/WeChat"
@@ -1153,14 +1155,41 @@ def reopen_verified_window(script, *, timeout):
     return json.loads(result.stdout)
 
 
+def require_scheduled_recovery(path, home, now):
+    base = home / ".local/share/trend-animals/reports/_evidence"
+    parts = canonical_path(path).relative_to(base).parts
+    if len(parts) != 5:
+        raise ValueError("invalid scheduled recovery state path")
+    day, rounds, launch, slot_label, name = parts
+    slot = instant(slot_label)
+    if (
+        rounds != ".hourly-rounds" or name != "unresponsive-recovery.json"
+        or not re.fullmatch(r"[0-9a-f]{32}", launch) or slot is None
+    ):
+        raise ValueError("invalid scheduled recovery state path")
+    slot = slot.astimezone(TAIPEI)
+    report_day = (slot.date() + timedelta(days=int(slot.hour >= 16))).isoformat()
+    if (
+        day != report_day or slot.minute or slot.second or slot.microsecond
+        or slot.isoformat(timespec="minutes") != slot_label
+        or not slot <= now < slot + timedelta(hours=1)
+    ):
+        raise ValueError("scheduled recovery slot is inactive or unverified")
+    owner = read_object(home / CONFIG_DIR / "daily-state" / f"{day}.launch.json")
+    if (owner.get("day"), owner.get("launch")) != (day, launch):
+        raise ValueError("scheduled recovery launch changed")
+
+
 def recover_unresponsive_window(
-    path, *, probe=probe_wechat_window, main_pid_resolver=official_wechat_main,
+    path, *, home=None, probe=probe_wechat_window,
+    main_pid_resolver=official_wechat_main,
     closer=close_verified_window, reopener=reopen_verified_window, open_script=None,
     clock=lambda: datetime.now().astimezone(), total_timeout=25.0, poll_interval=0.25,
     monotonic_clock=time.monotonic, sleep=time.sleep,
 ):
     """Consume one round grant and supervise the close/reopen sequence."""
     deadline = monotonic_clock() + total_timeout
+    home = (Path.home() if home is None else home).resolve(strict=True)
 
     def remaining():
         seconds = deadline - monotonic_clock()
@@ -1174,7 +1203,7 @@ def recover_unresponsive_window(
         )
         if (
             observation.login_window_visible
-            or observation.status == "wechat_not_running"
+            or observation.status not in {"window_visible", "mini_program_closed"}
         ):
             raise ValueError("official logged-in WeChat is unverified")
         return observation
@@ -1186,7 +1215,7 @@ def recover_unresponsive_window(
                 return observation
             sleep(min(poll_interval, remaining()))
 
-    canonical_path(path)
+    require_scheduled_recovery(path, home, clock())
     if path.parent.resolve() != path.parent:
         raise ValueError("recovery round directory is not canonical")
     fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -1240,10 +1269,10 @@ def recover_unresponsive_window(
             }
             write_probe_state(path, recorded)
             require_ordinary_recovery(clock())
-            if (
-                observe(pid) != old
-                or not closer(pid, old.window_key, timeout=remaining())
-            ):
+            if observe(pid) != old:
+                raise ValueError("WeChat window changed before closing")
+            require_scheduled_recovery(path, home, clock())
+            if not closer(pid, old.window_key, timeout=remaining()):
                 raise ValueError("verified mini-program window did not close")
             wait_for(
                 pid, lambda value: value.status == "mini_program_closed",
@@ -1254,13 +1283,19 @@ def recover_unresponsive_window(
             write_probe_state(path, recorded)
             if observe(pid, absent=old.window_key).status != "mini_program_closed":
                 raise ValueError("WeChat window changed before reopening")
+            require_scheduled_recovery(path, home, clock())
             opened = reopener(script, timeout=remaining())
-            if not isinstance(opened, dict) or opened.get("status") != "opened":
+            if (
+                not isinstance(opened, dict) or opened.get("status") != "opened"
+                or type(opened.get("window_number")) is not int
+                or opened["window_number"] <= 0
+            ):
                 raise ValueError("same-release opener did not open a new window")
             new = wait_for(pid, lambda value: (
                 value.status == "window_visible"
                 and recovery_window_key(value.window_key)
                 and value.window_key != old.window_key
+                and int(value.window_key.split(":")[1]) == opened["window_number"]
             ))
             result = {
                 "status": "recovered", "old_window_key": old.window_key,

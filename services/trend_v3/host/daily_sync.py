@@ -342,6 +342,7 @@ def validate_delivery_history(history, day, launch, identity):
         if (
             not re.fullmatch(r"v[0-9]{2,}", entry.get("revision", ""))
             or entry.get("status") not in ("reserved", "pending", "uploaded")
+            or type(entry.get("origin_verified", True)) is not bool
             or type(entry.get("manual_refreshed", False)) is not bool
             or not valid_confirmation(entry.get("preserved_confirmation", 0))
             or not _valid_manual_events(entry.get("manual_events", []))
@@ -407,7 +408,7 @@ def checked_target_at(fd, name, entry):
             before = target_snapshot(st)
             current = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if before != target_snapshot(current):
-                return "mismatch", None
+                return "conflict", None
             return status, before
     except (OSError, ValueError):
         return "mismatch", None
@@ -421,32 +422,45 @@ def target_matches_at(fd, name, entry):
     return target_status_at(fd, name, entry) == "matched"
 
 
-def target_confirmed_cold(folder, entry, meta_fn=None):
-    if entry.get("status") != "uploaded":
-        return False
+def verified_cloud_target(folder, entry, meta_fn=None):
     meta_fn = metadata if meta_fn is None else meta_fn
     name = entry["basename"]
     try:
         with directory(folder) as fd:
             status, before = checked_target_at(fd, name, entry)
             if status != "dataless":
-                return False
+                return status, before
+            if entry.get("status") != "uploaded":
+                return "mismatch", None
             cloud = meta_fn(folder / name)
-            if not (
+            try:
+                with directory(folder) as after:
+                    stable = (
+                        file_identity(os.fstat(fd)) == file_identity(os.fstat(after))
+                        and before == target_snapshot(
+                            os.stat(name, dir_fd=after, follow_symlinks=False)
+                        )
+                    )
+            except OSError:
+                return "conflict", None
+            if not stable:
+                return "conflict", None
+            if (
                 cloud.get("uploaded") is True
                 and cloud.get("uploading") is False
                 and cloud.get("upload_error") is False
             ):
-                return False
-            with directory(folder) as after:
-                return (
-                    file_identity(os.fstat(fd)) == file_identity(os.fstat(after))
-                    and before == target_snapshot(
-                        os.stat(name, dir_fd=after, follow_symlinks=False)
-                    )
-                )
+                return "dataless", before
     except (OSError, ValueError):
-        return False
+        pass
+    return "mismatch", None
+
+
+def target_confirmed_cold(folder, entry, meta_fn=None):
+    return (
+        entry.get("status") == "uploaded"
+        and verified_cloud_target(folder, entry, meta_fn)[0] == "dataless"
+    )
 
 
 def target_matches(folder, entry):
@@ -477,14 +491,16 @@ def exchange_files(private, stage, shared, target):
         raise OSError(number, os.strerror(number))
 
 
-def previous_delivery(folder, history):
+def delivery_target_verified(folder, entry):
+    return verified_cloud_target(folder, entry)[0] in ("matched", "dataless")
+
+
+def previous_delivery(folder, history, *, target_verified=delivery_target_verified):
     entries = list(reversed(history["entries"]))
     confirmed = history.get("last_confirmed")
     entries.sort(key=lambda entry: entry["basename"] != confirmed)
     for entry in entries:
-        if entry["status"] == "uploaded" and (
-            target_matches(folder, entry) or target_confirmed_cold(folder, entry)
-        ):
+        if entry["status"] == "uploaded" and target_verified(folder, entry):
             return str(folder / entry["basename"])
     return None
 
@@ -582,7 +598,7 @@ def delivery_origin_launch(entry, active_launch):
 
 def delivery_release(
     folder, entry, *, active_release, active_launch=None, staging=None,
-    allow_staged_manual=False,
+    allow_staged_manual=False, target_verified=delivery_target_verified,
 ):
     if entry is None:
         return active_release
@@ -607,10 +623,7 @@ def delivery_release(
         and status in ("uploaded", "pending")
     )
     # Staging only selects the release. Recovery still verifies both files.
-    if not (
-        can_verify
-        and (target_matches(folder, entry) or target_confirmed_cold(folder, entry))
-    ) and not staged_manual:
+    if not (can_verify and target_verified(folder, entry)) and not staged_manual:
         raise SyncDenied(
             "interrupted older-release or superseded-launch delivery requires "
             "active-release revision or reconciliation"
@@ -975,22 +988,27 @@ class VersionedCopy:
 
     def upload(self, digest):
         self.cloud_state = None
-        if not target_matches(self.dest.parent, self.entry):
-            if (
-                self.entry["sha256"] != digest
-                or not target_confirmed_cold(self.dest.parent, self.entry)
-                or not self.authorize()
-            ):
-                raise SyncDenied("current host destination changed")
-            self.cloud_state = "dataless"
-            return True
-        return (
-            target_matches(self.dest.parent, self.entry)
-            and self.uploaded(self.dest)
-            and hashlib.sha256(read_file(self.dest)).hexdigest() == digest
-            and self.authorize()
-            and target_matches(self.dest.parent, self.entry)
-        )
+        if target_matches(self.dest.parent, self.entry):
+            if not self.uploaded(self.dest):
+                return False
+            try:
+                current = hashlib.sha256(read_file(self.dest)).hexdigest()
+            except OSError as error:
+                if error.errno != errno.EDEADLK:
+                    raise SyncDenied("current host destination changed") from error
+            else:
+                if current != digest:
+                    raise SyncDenied("current host destination changed")
+                if self.authorize() and target_matches(self.dest.parent, self.entry):
+                    return True
+        if (
+            self.entry["sha256"] != digest
+            or not target_confirmed_cold(self.dest.parent, self.entry)
+            or not self.authorize()
+        ):
+            raise SyncDenied("current host destination changed")
+        self.cloud_state = "dataless"
+        return True
 
 
 def receipt_destination(home, day, launch, receipt):
@@ -1082,7 +1100,18 @@ def sync_report(home, day, revision, proof, launch):
         if not os.access(folder, os.R_OK | os.W_OK | os.X_OK):
             raise SyncDenied("folder access denied")
     history = delivery_history(home, day, launch, identity)
-    previous = previous_delivery(folder, history)
+    samples = {}
+
+    def sample(folder, entry):
+        name = entry["basename"]
+        if name not in samples:
+            samples[name] = verified_cloud_target(folder, entry)
+        return samples[name]
+
+    def target_verified(folder, entry):
+        return sample(folder, entry)[0] in ("matched", "dataless")
+
+    previous = previous_delivery(folder, history, target_verified=target_verified)
     pending = dict(
         bytes_verified=False,
         uploaded=False,
@@ -1095,8 +1124,14 @@ def sync_report(home, day, revision, proof, launch):
     try:
         selected = latest_revision_name(root, day)
         entry = current_delivery(history, selected)
+    except (OSError, ValueError, KeyError, TypeError):
+        return pending
+    if entry is not None and sample(folder, entry)[0] == "conflict":
+        raise SyncDenied("current delivery changed")
+    try:
         expected_release = delivery_release(
             folder, entry, active_release=PIN, active_launch=launch,
+            target_verified=target_verified,
         )
         _, digest, latest = latest_report(root, day, release=expected_release)
     except (OSError, ValueError, KeyError, TypeError):
@@ -1150,14 +1185,25 @@ def sync_report(home, day, revision, proof, launch):
         or receipt.get("path") != str(folder / name)
     ):
         raise SyncDenied("current delivery changed")
-    cold = target_confirmed_cold(folder, entry)
+    target, snapshot = sample(folder, entry)
+    cold = target == "dataless"
     if not cold:
         if time.time() - verified_at > 300:
             return pending
-        if not target_matches(folder, entry):
+        if target != "matched":
             raise SyncDenied("current delivery changed")
     if read_json(receipt_path) != receipt:
         return pending | {"path": None, "last_confirmed_path": None}
+    try:
+        with directory(folder) as fd:
+            if (
+                file_identity(os.fstat(fd)) != [identity["device"], identity["inode"]]
+                or target_snapshot(os.stat(name, dir_fd=fd, follow_symlinks=False))
+                != snapshot
+            ):
+                raise SyncDenied("current delivery changed")
+    except OSError as error:
+        raise SyncDenied("current delivery changed") from error
     result = dict(
         bytes_verified=not cold,
         uploaded=True,

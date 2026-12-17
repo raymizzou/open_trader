@@ -5853,10 +5853,66 @@ def test_daily_visual_skills_document_safe_wechat_reopen() -> None:
     assert "unresponsive claim" in recovery
 
 
+def scheduled_recovery_state(home, *, slot="2026-12-14T11:00+08:00", launch="1" * 32):
+    day = "2026-12-14"
+    launch_path = home / f".config/trend-animals/daily-state/{day}.launch.json"
+    launch_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not launch_path.exists():
+        launch_path.write_text(json.dumps({"day": day, "launch": "1" * 32}))
+        launch_path.chmod(0o600)
+    round_dir = (
+        home / ".local/share/trend-animals/reports/_evidence"
+        / day / ".hourly-rounds" / launch / slot
+    )
+    round_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return round_dir / "unresponsive-recovery.json"
+
+
+@pytest.mark.parametrize("route", [
+    "different-filename", "different-directory", "expired", "future",
+    "foreign-launch", "minute-alias", "symlinked-launch",
+])
+def test_scheduled_recovery_rejects_other_round_state_paths(
+    tmp_path, monkeypatch, route,
+):
+    monkeypatch.syspath_prepend(str(SERVICE_ROOT / "host"))
+    import daily_wechat_probe as helper
+
+    home = tmp_path.resolve()
+    home.chmod(0o700)
+    monkeypatch.setenv("HOME", str(home))
+    state = scheduled_recovery_state(home)
+    if route == "different-filename":
+        state = state.with_name("second-recovery.json")
+    elif route == "different-directory":
+        state = home / state.name
+    elif route == "foreign-launch":
+        state = scheduled_recovery_state(home, launch="2" * 32)
+    elif route == "symlinked-launch":
+        launch = home / ".config/trend-animals/daily-state/2026-12-14.launch.json"
+        target = launch.rename(home / "launch.json")
+        launch.symlink_to(target)
+    else:
+        minute = {"expired": "10:00", "future": "12:00", "minute-alias": "11:05"}[route]
+        state = scheduled_recovery_state(home, slot=f"2026-12-14T{minute}+08:00")
+
+    def no_ui(**kwargs):
+        pytest.fail("unverified round reached the WeChat process resolver")
+
+    now = datetime.fromisoformat("2026-12-14T11:10:00+08:00")
+    with pytest.raises((OSError, ValueError)):
+        helper.recover_unresponsive_window(
+            state, open_script=SCRIPTS_DIR / "open_trend_pro.swift",
+            clock=lambda: now, main_pid_resolver=no_ui,
+        )
+    assert not state.exists()
+
+
 @pytest.mark.parametrize("condition", [
     "normal", "two-targets", "foreground-changed", "login-alongside-main",
     "close-failed", "already-open", "open-timeout", "same-window",
-    "interrupted", "pause-after-close", "legacy-first",
+    "interrupted", "pause-after-close", "legacy-first", "close-probe-unavailable",
+    "reopen-target-unverified", "different-window-number",
 ])
 def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
     tmp_path, monkeypatch, condition,
@@ -5867,7 +5923,7 @@ def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
     home = tmp_path.resolve()
     home.chmod(0o700)
     monkeypatch.setenv("HOME", str(home))
-    state = home / "unresponsive-recovery.json"
+    state = scheduled_recovery_state(home)
     now = datetime.fromisoformat("2026-12-14T11:00:00+08:00")
     target = dict(
         pid=102, window_number=42, layer=0, owner="WeChat", name="趋势动物Pro",
@@ -5876,11 +5932,15 @@ def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
     main = target | {"pid": 101, "window_number": 7, "name": "微信",
                      "width": 920, "height": 680}
     login = main | {"window_number": 8, "width": 450, "height": 480}
-    ui = SimpleNamespace(windows=[target, main], at=0.0)
+    ui = SimpleNamespace(windows=[target, main], at=0.0, next_status=None)
     actions = []
 
     def probe(*, expected_pid, timeout=3.0, absent_window_key=None):
         assert expected_pid == 101
+        if ui.next_status:
+            status = ui.next_status
+            ui.next_status = None
+            return helper.ProbeResult(status)
         processes = f"101 1 {OFFICIAL_WECHAT} official\n102 101 helper helper\n"
         return helper.probe_wechat_window(
             timeout=timeout, expected_pid=expected_pid,
@@ -5898,6 +5958,8 @@ def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
         if condition == "close-failed":
             return False
         ui.windows = [main]
+        if condition == "close-probe-unavailable":
+            ui.next_status = "probe_unavailable"
         if condition == "pause-after-close":
             evidence = home / ".local/share/trend-animals/reports/_evidence"
             visual = evidence / ".hourly-visual.json"
@@ -5914,7 +5976,12 @@ def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
             raise subprocess.TimeoutExpired("swift", timeout)
         number = 42 if condition == "same-window" else 43
         ui.windows = [target | {"window_number": number}, main]
-        return {"status": "already_open" if condition == "already-open" else "opened"}
+        if condition == "reopen-target-unverified":
+            ui.next_status = "window_target_unverified"
+        return {
+            "status": "already_open" if condition == "already-open" else "opened",
+            "window_number": 99 if condition == "different-window-number" else number,
+        }
 
     def sleep(delay):
         ui.at += delay
@@ -5960,16 +6027,24 @@ def test_recover_unresponsive_enforces_identity_limits_and_safety_gates(
         assert recover()["status"] == "stopped"
     else:
         assert recover()["status"] == "stopped"
+        assert recover()["status"] == "stopped"
     with pytest.raises(ValueError):
         helper.unresponsive_recovery(
             "claim", state, claim, probe=probe, clock=lambda: now,
         )
-    if condition in {"normal", "already-open", "open-timeout", "same-window"}:
+    if condition in {
+        "normal", "already-open", "open-timeout", "same-window",
+        "reopen-target-unverified", "different-window-number",
+    }:
         assert actions == ["close", "reopen"]
-    elif condition in {"close-failed", "interrupted", "pause-after-close"}:
+    elif condition in {
+        "close-failed", "interrupted", "pause-after-close", "close-probe-unavailable",
+    }:
         assert actions == ["close"]
     else:
         assert actions == []
+    if condition in {"close-probe-unavailable", "reopen-target-unverified"}:
+        assert ui.at == 0
 
     if condition == "normal":
         monkeypatch.setitem(sys.modules, "daily_release", None)

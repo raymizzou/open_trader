@@ -762,6 +762,44 @@ def allowed_report_days(today, command):
     return allowed
 
 
+def verify_local_revision_owner(home, root, scope, pin, info):
+    report_day, launch = scope["date"], scope["launch"]
+    owner = scheduled_launch(home, root, report_day)
+    error = "local report revision does not belong to the scheduled launch"
+    if owner["launch"] != launch:
+        raise ValueError(error)
+    state = home / ".config/trend-animals/daily-state"
+    try:
+        history = read_json(state / f"{report_day}.deliveries.json")
+    except FileNotFoundError:
+        history = {"entries": []}
+    same_launch_delivery = False
+    for entry in history["entries"]:
+        if entry["revision"] != info["revision"]:
+            continue
+        origin = entry.get("origin_launch", entry.get("launch", history.get("launch")))
+        if entry.get("release") != pin or origin != launch:
+            raise ValueError(error)
+        same_launch_delivery |= entry.get("origin_verified", True) is True
+
+    evidence = root / "reports/_evidence" / report_day / info["revision"]
+    for name in ("held-exit-window.json", "visual-session.json"):
+        try:
+            document = read_json(evidence / name)
+        except FileNotFoundError:
+            continue
+        if name == "held-exit-window.json":
+            bound_launch = document["launch"]["launch"]
+        else:
+            bound_launch = document.get("launch", launch)
+        if bound_launch != launch:
+            raise ValueError(error)
+    if owner.get("prior_launches") and not same_launch_delivery:
+        cutoff = instant(info.get("cutoff"))
+        if cutoff is None or cutoff.timestamp() * 1000 < owner["created_ms"]:
+            raise ValueError(error)
+
+
 def run_daily_once(args):
     home = Path.home().resolve(strict=True)
     root = home / ".local/share/trend-animals"
@@ -834,6 +872,8 @@ def run_daily_once(args):
 
     if args.command in {"plan", "scheduled-danger"}:
         artifacts = latest_report(root, report_day, pin)
+        if args.command == "plan" and not args.handoff:
+            verify_local_revision_owner(home, root, scope, pin, artifacts[2])
         cutoff = instant(artifacts[2].get("cutoff"))
         report_midnight = datetime.fromisoformat(report_day).replace(tzinfo=TAIPEI)
         if cutoff is not None and cutoff < report_midnight:
