@@ -16,6 +16,13 @@ PIN = "a" * 40
 SPACE = "sp00000000"
 
 
+def oversized_launcher_bytes(host):
+    launcher = (host / "run-daily.py").read_bytes()
+    if len(launcher) <= 100_000:
+        launcher += b"\n#" + b"x" * (100_000 - len(launcher)) + b"\n"
+    return launcher
+
+
 @pytest.mark.parametrize("launcher_form", ["literal", "imported"])
 def test_host_prepare_loads_the_installed_space_and_packages_handoff(
     tmp_path, monkeypatch, launcher_form,
@@ -34,12 +41,13 @@ def test_host_prepare_loads_the_installed_space_and_packages_handoff(
     shutil.copytree(host, service / "host")
     os.symlink(host.parent / "src", service / "src")
     existing = config / "run-daily.py"
-    existing.write_text(
-        f"SPACE_ID = {SPACE!r}\n" if launcher_form == "literal"
-        else "from daily_release import PIN, SERVICE_ROOT, SPACE_ID\n"
-    )
     if launcher_form == "imported":
+        existing.write_bytes(oversized_launcher_bytes(host))
+        existing.chmod(0o700)
+        assert existing.stat().st_size > 100_000
         (config / "daily_release.py").write_text(f"SPACE_ID = {SPACE!r}\n")
+    else:
+        existing.write_text(f"SPACE_ID = {SPACE!r}\n")
     initial = {p.name: p.read_bytes() for p in config.glob("*.py")}
     prior_job = home / "Library/LaunchAgents/com.ray.trend507-daily.plist"
     prior_job.parent.mkdir(parents=True)
@@ -95,6 +103,109 @@ def test_host_prepare_loads_the_installed_space_and_packages_handoff(
         cwd=install, capture_output=True, text=True, env=environment, timeout=10,
     )
     assert result.returncode == 0, result.stderr
+
+    existing.chmod(0o720)
+    writable_candidate = tmp_path / "writable-candidate"
+    with pytest.raises(ValueError, match="not owner controlled"):
+        prepare.prepare(release, writable_candidate)
+    assert not writable_candidate.exists()
+    existing.chmod(0o700)
+
+
+def test_installed_space_and_config_guards_keep_ownership_symlink_and_other_size_limits(
+    tmp_path, monkeypatch,
+):
+    host = Path(__file__).resolve().parents[1] / "host"
+    spec = importlib.util.spec_from_file_location(
+        "prepare_candidate", host / "prepare.py"
+    )
+    prepare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prepare)
+    home = tmp_path.resolve()
+    config = home / ".config/trend-animals"
+    config.mkdir(parents=True)
+    launcher = config / "run-daily.py"
+    source = oversized_launcher_bytes(host)
+    launcher.write_bytes(source)
+    launcher.chmod(0o700)
+    assert launcher.stat().st_size > 100_000
+    release = config / "daily_release.py"
+    release_source = f"SPACE_ID = {SPACE!r}\n".encode()
+    release.write_bytes(release_source)
+    owner_error = "^existing host configuration is not owner controlled$"
+
+    for mode in (0o720, 0o702):
+        launcher.chmod(mode)
+        with pytest.raises(ValueError, match=owner_error):
+            prepare.installed_space(config)
+        launcher.chmod(0o700)
+
+    launcher.write_bytes(release_source + b"#" * 100_000)
+    launcher.chmod(0o700)
+    assert launcher.stat().st_size > 100_000
+    assert prepare.installed_space(config) == SPACE
+    uid = os.geteuid()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "geteuid", lambda: uid + 1)
+        with pytest.raises(ValueError, match=owner_error):
+            prepare.installed_space(config)
+    launcher.write_bytes(source)
+
+    original = config / "original-launcher.py"
+    launcher.rename(original)
+    launcher.symlink_to(original)
+    with pytest.raises(ValueError, match="configuration path is not canonical"):
+        prepare.installed_space(config)
+    launcher.unlink()
+    original.rename(launcher)
+
+    launcher.rename(original)
+    os.mkfifo(launcher, 0o700)
+    with pytest.raises(ValueError, match=owner_error):
+        prepare.installed_space(config)
+    launcher.unlink()
+    original.rename(launcher)
+
+    launcher.write_bytes(source + b"\nSPACE_ID =\n")
+    with pytest.raises(SyntaxError):
+        prepare.installed_space(config)
+    launcher.write_bytes(source)
+
+    for invalid in (
+        b"pass\n",
+        b"SPACE_ID = 'invalid'\n",
+        release_source * 2,
+        release_source + b"from daily_release import SPACE_ID\n",
+    ):
+        launcher.write_bytes(invalid)
+        with pytest.raises(ValueError, match="space authority is unavailable"):
+            prepare.installed_space(config)
+    launcher.write_bytes(source + b'\nraise RuntimeError("must not execute")\n')
+    assert prepare.installed_space(config) == SPACE
+    launcher.write_bytes(source)
+
+    release.write_bytes(release_source + b"#" * 100_000)
+    with pytest.raises(ValueError, match=owner_error):
+        prepare.installed_space(config)
+    release.write_bytes(release_source)
+
+    lifecycle = config / "daily_lifecycle.py"
+    lifecycle.write_bytes(b"#" * 100_001)
+    with pytest.raises(ValueError, match=owner_error):
+        prepare.lifecycle_candidate(config)
+    lifecycle.unlink()
+
+    job = home / "Library/LaunchAgents/com.ray.trend507-daily.plist"
+    job.parent.mkdir(parents=True)
+    prior = plistlib.dumps({
+        "Label": "com.ray.trend507-daily",
+        "ProgramArguments": [str(launcher)],
+        "StartCalendarInterval": {"Minute": 0},
+    })
+    job.write_bytes(prior + b" " * 100_000)
+    with pytest.raises(ValueError, match=owner_error):
+        prepare.schedule_candidate(home)
+    job.write_bytes(prior)
 
 
 @pytest.mark.parametrize(("calendar", "extra", "valid"), [
