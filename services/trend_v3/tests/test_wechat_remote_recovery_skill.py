@@ -11,7 +11,7 @@ import subprocess
 import sys
 import zlib
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -5831,6 +5831,27 @@ def test_open_trend_pro_swift_self_test_and_static_audit() -> None:
         )
 
 
+def test_running_only_opener_refuses_new_wechat_process() -> None:
+    if sys.platform != "darwin" or shutil.which("swift") is None:
+        pytest.skip("Swift AppKit self-test requires macOS")
+    script = SCRIPTS_DIR / "open_trend_pro.swift"
+    result = subprocess.run(
+        ["swift", str(script), "--self-test-running-only"],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert json.loads(result.stdout) == {
+        "status": "PASS",
+        "ui_events": 0,
+        "presses": {
+            "normal": 3, "process_replaced": 1, "main_gone": 1,
+            "duplicate": 2, "challenge": 1, "control_gone": 1,
+            "window_changed": 1, "unknown_press": 3, "unknown_open": 3,
+            "no_process": 0,
+        },
+    }
+
+
 def test_daily_visual_skills_document_safe_wechat_reopen() -> None:
     skills = SKILL_DIR.parent
     recovery = SKILL_MD.read_text(encoding="utf-8")
@@ -5860,12 +5881,139 @@ def scheduled_recovery_state(home, *, slot="2026-12-14T11:00+08:00", launch="1" 
     if not launch_path.exists():
         launch_path.write_text(json.dumps({"day": day, "launch": "1" * 32}))
         launch_path.chmod(0o600)
+        wake = {"day": day, "slot": slot, "launch": "1" * 32, "mode": "normal"}
+        for name, value in {
+            "scheduled-slot.json": wake,
+            f"{day}.collection-{datetime.fromisoformat(slot):%H}.json": {
+                "slot": slot, "launch": "1" * 32, "used": False,
+            },
+        }.items():
+            private = launch_path.with_name(name)
+            private.write_text(json.dumps(value))
+            private.chmod(0o600)
     round_dir = (
         home / ".local/share/trend-animals/reports/_evidence"
         / day / ".hourly-rounds" / launch / slot
     )
     round_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     return round_dir / "unresponsive-recovery.json"
+
+
+@pytest.mark.parametrize(("route", "expected"), [
+    ("visible", ["raise"]),
+    ("closed", ["open"]),
+    ("unresponsive", ["adjust", "close", "open"]),
+    ("simulated_tool_missing", []),
+    ("target_unverified", []),
+    ("timeout", ["open"]),
+    ("foreign-launch", []),
+    ("used", []),
+    ("reverify", []),
+    ("frozen", []),
+    ("security", []),
+    ("incomplete_unresponsive_proof", []),
+    ("step_timeout", []),
+])
+def test_replacement_restores_logged_in_window_once(
+    tmp_path, monkeypatch, capsys, route, expected,
+):
+    monkeypatch.syspath_prepend(str(SERVICE_ROOT / "host"))
+    import daily_wechat_probe as helper
+
+    home = tmp_path.resolve()
+    home.chmod(0o700)
+    monkeypatch.setenv("HOME", str(home))
+    state = scheduled_recovery_state(home)
+    host_dir = home / helper.CONFIG_DIR / "daily-state"
+    now = datetime.fromisoformat("2026-12-14T11:10:00+08:00")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(helper, "datetime", Clock)
+    if route == "foreign-launch":
+        state = scheduled_recovery_state(home, launch="2" * 32)
+    if route == "frozen":
+        path = host_dir / "scheduled-slot.json"
+        wake = json.loads(path.read_bytes()) | {"mode": "frozen_only"}
+        path.write_text(json.dumps(wake))
+    if route == "used":
+        path = host_dir / "2026-12-14.collection-11.json"
+        path.write_text(json.dumps(json.loads(path.read_bytes()) | {"used": True}))
+    if route == "reverify":
+        helper.write_probe_state(host_dir / helper.PROBE_STATE, {
+            "schema": 1, "reverify": {"token": "x", "expires_at": now.isoformat()},
+        })
+    proof = state.with_name("collection-failure.json")
+    failure = {
+        "step": "board", "outcome": "stalled", "observed_at": now.isoformat(),
+        "tool_available": route != "simulated_tool_missing",
+        "screen_verified": True,
+        "user_active": False, "security_prompt": route == "security",
+        "duration_seconds": 12 if route == "step_timeout" else 4,
+        "unresponsive_checks": 2 if route == "unresponsive" else (
+            1 if route == "incomplete_unresponsive_proof" else 0
+        ),
+    }
+    proof.write_text(json.dumps(failure))
+    proof.chmod(0o600)
+    current = (
+        helper.ProbeResult("window_target_unverified") if route == "target_unverified"
+        else helper.ProbeResult("mini_program_closed") if route in {"closed", "timeout"}
+        else helper.ProbeResult("window_visible", "101:42")
+    )
+    actions = []
+
+    def window(action, pid, key, *, timeout):
+        nonlocal current
+        assert timeout > 0
+        assert pid == 101
+        actions.append(action)
+        if route == "timeout":
+            raise subprocess.TimeoutExpired("swift", timeout)
+        if action in {"raise", "adjust"}:
+            assert key == "101:42"
+            status = "raised" if action == "raise" else "adjusted"
+            return {"status": status, "window_number": 42}
+        current = helper.ProbeResult("window_visible", "101:43")
+        return {"status": "opened", "window_number": 43}
+
+    def close(pid, key, *, timeout):
+        nonlocal current
+        assert (pid, key) == (101, "101:42")
+        assert timeout > 0
+        actions.append("close")
+        current = helper.ProbeResult("mini_program_closed")
+        return True
+
+    monkeypatch.setattr(helper, "official_wechat_main", lambda **_: 101)
+    monkeypatch.setattr(helper, "probe_wechat_window", lambda **_: current)
+    monkeypatch.setattr(helper, "running_window_action", window)
+    monkeypatch.setattr(helper, "close_verified_window", close)
+    monkeypatch.setattr(sys, "argv", [
+        "daily_wechat_probe.py", "recover-collection", "--state", str(state),
+        "--proof", str(proof),
+    ])
+    if route == "unresponsive":
+        assert helper.main() == 0
+        assert json.loads(capsys.readouterr().out) == {"status": "window_adjusted"}
+        assert actions == ["adjust"]
+        assert helper.main() == 2
+        assert json.loads(capsys.readouterr().out)["status"] == "pending"
+        now += timedelta(seconds=1)
+        proof.write_text(json.dumps(failure | {
+            "minimize_restore_failed": True, "observed_at": now.isoformat(),
+        }))
+    ready = route in {"visible", "closed", "unresponsive"}
+    assert helper.main() == (0 if ready else 2)
+    assert json.loads(capsys.readouterr().out)["status"] == (
+        "window_ready" if ready else "pending"
+    )
+    assert helper.main() == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "pending"
+    assert actions == expected
 
 
 @pytest.mark.parametrize("route", [

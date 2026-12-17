@@ -21,6 +21,30 @@ POOL_KINDS = (
     "subpool_observations",
 )
 IDENTITY = ("market", "instrument_type", "instrument_id")
+COLLECTION_STEPS = ("open", "refresh", "board", "page", "members", "holdings")
+COLLECTION_FAILURES = ("failed", "unavailable", "stalled")
+
+
+def collection_progress(step, *, active, complete=False, exhausted=False):
+    """A missing observation can justify diagnosis, never a window action."""
+    if not active:
+        decision = "stop"
+    elif exhausted:
+        decision = "pending"
+    elif complete:
+        decision = "continue"
+    else:
+        decision = "diagnose"
+    return {"step": step, "decision": decision}
+
+
+def checkpoint_progress(checkpoint):
+    retries = checkpoint["retries"]
+    recorded = retries and retries[-1]["page_index"] == len(checkpoint["pages"])
+    return {
+        "complete": checkpoint["complete"],
+        "exhausted": checkpoint["skipped"] or not (recorded or checkpoint["complete"]),
+    }
 
 
 def daily_pool_dir(evidence_root, day):

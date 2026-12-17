@@ -261,6 +261,97 @@ def hourly_cli(tmp_path, *, slot=SLOT):
     return evidence, state, run
 
 
+@pytest.fixture
+def progress_cli(visual, tmp_path, monkeypatch, capsys):  # noqa: F811
+    evidence, state, _ = hourly_cli(tmp_path)
+    home = tmp_path.resolve()
+    private(home / ".config/trend-animals/daily-state/scheduled-slot.json", {
+        "day": DAY, "slot": SLOT, "launch": NEW, "mode": "normal",
+    })
+    monkeypatch.setenv("HOME", str(home))
+    observed = datetime.fromisoformat(mark("17:45"))
+    monkeypatch.setattr(visual, "current_time", lambda: observed)
+    command = [
+        "hourly_visual.py", "--state", str(state), "--slot", SLOT,
+        "--day", DAY, "--launch", NEW,
+    ]
+
+    def run(action, *options, payload=None):
+        args = [*command, action, *options]
+        if payload is not None:
+            args.append(private(tmp_path / "submission.json", payload))
+        monkeypatch.setattr(sys, "argv", args)
+        result = visual.main()
+        reply = capsys.readouterr()
+        assert result == 0, reply.err
+        return json.loads(reply.out)
+
+    return evidence, state, run
+
+
+def test_progress_failure_independent_of_symptom(progress_cli):
+    _, state, run = progress_cli
+    for step in ("open", "refresh", "board", "members", "holdings"):
+        for outcome, reason in (
+            ("failed", "unfamiliar adapter response"),
+            ("unavailable", "reader lost its connection"),
+            ("stalled", "nothing new arrived"),
+        ):
+            result = run(
+                "collection-check", "--op", step, "--outcome", outcome,
+                "--diagnostic", reason,
+            )
+            assert result == {"step": step, "decision": "diagnose"}
+    assert not state.exists()
+
+    # Only the existing validator can establish a business conclusion.
+    verified = run("board", payload=board(f"{TRADE}T17:42", STAMP, [
+        group(NAME, market="HK", strength=50, temperature="凉", data_date=TRADE),
+    ]) | {"applicability": {"builtin": True}})
+    assert verified["candidates"] == []
+
+
+def test_progress_recovery_before_skip_preserves_limits(progress_cli):
+    _, state, run = progress_cli
+
+    def checkpoint(scope, **payload):
+        return run(
+            "checkpoint", "--op", "record", "--scope-key", scope,
+            payload={"observed_at": mark("17:42"), **payload},
+        )
+
+    def decide(scope):
+        return run(
+            "collection-check", "--op", "page", "--scope-key", scope,
+            "--outcome", "stalled",
+        )["decision"]
+
+    a, b, c = map(item, "ABC")
+    checkpoint("A", page_index=0, rows=[a, b], expected_total=3)
+    first = checkpoint("A", step_key="scroll", reason="no new row", duration_seconds=3)
+    assert not first["skipped"]
+    assert decide("A") == "diagnose"
+    done = checkpoint("A", page_index=1, rows=[b, c], overlap_rows=[b], finalize=True)
+    assert done["complete"] and done["rows"] == [a, b, c]
+    assert len(done["retries"]) == 1
+
+    for duration, attempts, scope in ((12, 1, "B"), (3, 2, "C")):
+        for _ in range(attempts):
+            capped = checkpoint(scope, step_key="scroll", reason="stalled",
+                                duration_seconds=duration)
+        assert capped["skipped"] and len(capped["retries"]) == attempts
+        assert decide(scope) == "pending"
+        assert run("checkpoint", "--op", "status", "--scope-key", scope) == {
+            key: value for key, value in capped.items() if key != "retry_cap_reached"
+        }
+
+    assert checkpoint("D", page_index=0, rows=[c], finalize=True)["complete"]
+    paused = json.loads(state.read_bytes()) | {"login_blocked": True}
+    private(state, paused)
+    assert decide("A") == "stop"
+    assert json.loads(state.read_bytes()) == paused
+
+
 @pytest.mark.parametrize("direction_changed", [False, True])
 def test_replacement_board_reuses_completed_hk_subpools(
     visual, tmp_path, direction_changed,  # noqa: F811

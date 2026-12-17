@@ -1046,6 +1046,286 @@ func emitJSON(_ dict: [String: Any]) {
     }
 }
 
+struct RunningWindow {
+    let pid: Int32
+    let number: Int
+    let blocked: Bool
+}
+
+func openRunningOnly(
+    pid: Int32,
+    read: () throws -> RunningWindow,
+    controls: (Set<String>) throws -> [() -> Bool],
+    settle: (TimeInterval) -> Void,
+    opened: () -> WindowCandidate?
+) throws -> WindowCandidate {
+    let original = try read()
+    let steps: [(Set<String>, TimeInterval)] = [
+        (["发现", "Discover"], 1),
+        (["小程序", "Mini Programs"], 1.5),
+        ([trendProTitle], 0),
+    ]
+    for (labels, delay) in steps {
+        let current = try read()
+        guard current.pid == pid, current.number == original.number,
+              original.pid == pid, !original.blocked, !current.blocked else {
+            throw OpenerError.invalidWindow("bound WeChat window changed or is blocked")
+        }
+        let matches = try controls(labels)
+        guard matches.count == 1, matches[0]() else {
+            throw OpenerError.invalidWindow("current control or its action is unverified")
+        }
+        settle(delay)
+    }
+    guard let target = opened() else {
+        throw OpenerError.invalidWindow("mini-program open result is unknown")
+    }
+    return target
+}
+
+func axAttribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else {
+        return nil
+    }
+    return value
+}
+
+func axBounds(_ element: AXUIElement) -> CGRect? {
+    guard let position = axAttribute(element, kAXPositionAttribute),
+          let size = axAttribute(element, kAXSizeAttribute),
+          CFGetTypeID(position) == AXValueGetTypeID(),
+          CFGetTypeID(size) == AXValueGetTypeID() else {
+        return nil
+    }
+    var point = CGPoint.zero
+    var extent = CGSize.zero
+    guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
+          AXValueGetValue(size as! AXValue, .cgSize, &extent) else {
+        return nil
+    }
+    return CGRect(origin: point, size: extent)
+}
+
+func runningOnlyMain(pid: Int32) throws -> WindowCandidate {
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: officialBundleID)
+        .filter { $0.executableURL?.path == officialExecutable }
+    let windows = liveWeChatWindows()
+    let mains = windows.filter(isMainWeChatWindow)
+    guard apps.count == 1, apps[0].processIdentifier == pid,
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+          !windows.contains(where: isLoginWeChatWindow),
+          mains.count == 1, let main = mains.first, main.pid == pid,
+          !windows.contains(where: { $0.layer == 0 && $0.name == trendProTitle }) else {
+        throw OpenerError.invalidWindow("unique running official WeChat main window is unverified")
+    }
+    return main
+}
+
+func runningOnlyControls(pid: Int32, main: WindowCandidate, labels: Set<String>) throws -> [AXUIElement] {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.25)
+    guard let windows = axAttribute(app, kAXWindowsAttribute) as? [AXUIElement],
+          windows.count == 1, let window = windows.first, axBounds(window) == main.bounds else {
+        throw OpenerError.invalidWindow("unique current main-window controls are unreadable")
+    }
+    return try safeWindowControls(window, labels: labels)
+}
+
+func safeWindowControls(_ window: AXUIElement, labels: Set<String>) throws -> [AXUIElement] {
+    guard axAttribute(window, kAXModalAttribute) as? Bool != true,
+          let children = axAttribute(window, kAXChildrenAttribute) as? [AXUIElement],
+          !children.isEmpty else {
+        throw OpenerError.invalidWindow("logged-in main window controls are unreadable")
+    }
+    let blockedLabels = [
+        "重新登录", "扫码登录", "安全验证", "账号异常", "账号冻结", "滑块验证", "好友验证",
+        "security verification", "account warning", "account suspended", "captcha",
+    ]
+    let controlRoles: Set<String> = [kAXButtonRole, "AXLink", kAXRadioButtonRole, kAXMenuItemRole]
+    var pending = children
+    var matches: [AXUIElement] = []
+    var visited = 0
+    while let element = pending.popLast() {
+        visited += 1
+        guard visited <= 256,
+              let role = axAttribute(element, kAXRoleAttribute) as? String,
+              role != kAXSheetRole, role != "AXDialog" else {
+            throw OpenerError.invalidWindow("current controls are blocked or unverified")
+        }
+        let names = Set([
+            axAttribute(element, kAXTitleAttribute) as? String,
+            axAttribute(element, kAXDescriptionAttribute) as? String,
+        ].compactMap { $0 })
+        guard !names.contains(where: { name in
+            name == "登录" || name == "警告" || name == "Log In" || name == "Sign In"
+                || blockedLabels.contains(where: name.lowercased().contains)
+        }) else {
+            throw OpenerError.invalidWindow("WeChat shows a login or safety prompt")
+        }
+        if controlRoles.contains(role) && !names.isDisjoint(with: labels) {
+            matches.append(element)
+        }
+        if let descendants = axAttribute(element, kAXChildrenAttribute) as? [AXUIElement] {
+            pending.append(contentsOf: descendants)
+        }
+    }
+    return matches
+}
+
+func restoreRunningWindow(pid: Int32, targetPID: Int32, targetNumber: Int, adjust: Bool) throws {
+    guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
+        throw OpenerError.permissionDenied("readable official WeChat controls are required")
+    }
+    func currentTarget() throws -> WindowCandidate {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: officialBundleID)
+            .filter { $0.executableURL?.path == officialExecutable }
+        let windows = liveWeChatWindows()
+        let targets = windows.filter { $0.layer == 0 && $0.name == trendProTitle }
+        guard apps.count == 1, apps[0].processIdentifier == pid,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              !windows.contains(where: isLoginWeChatWindow),
+              targets.count == 1, let target = targets.first,
+              target.pid == targetPID, target.windowNumber == targetNumber else {
+            throw OpenerError.invalidWindow("bound official mini-program window is unverified")
+        }
+        return target
+    }
+    let target = try currentTarget()
+    let app = AXUIElementCreateApplication(targetPID)
+    AXUIElementSetMessagingTimeout(app, 0.25)
+    let windows = axAttribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    let matches = windows.filter {
+        axAttribute($0, kAXTitleAttribute) as? String == trendProTitle && axBounds($0) == target.bounds
+    }
+    guard matches.count == 1, let window = matches.first else {
+        throw OpenerError.invalidWindow("unique mini-program controls are unreadable")
+    }
+    guard axAttribute(window, kAXModalAttribute) as? Bool != true,
+          try currentTarget().bounds == target.bounds else {
+        throw OpenerError.invalidWindow("mini-program window changed")
+    }
+    if adjust {
+        guard isTrendProWindow(target), axAttribute(window, kAXMinimizedAttribute) as? Bool == false,
+              AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString,
+                                           kCFBooleanTrue) == .success else {
+            throw OpenerError.invalidWindow("mini-program minimize outcome is unknown")
+        }
+        pumpRunLoop(for: 0.15)
+        _ = try currentTarget()
+        guard axAttribute(window, kAXMinimizedAttribute) as? Bool == true else {
+            throw OpenerError.invalidWindow("minimized window is unverified")
+        }
+    }
+    if axAttribute(window, kAXMinimizedAttribute) as? Bool == true {
+        guard AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString,
+                                           kCFBooleanFalse) == .success else {
+            throw OpenerError.invalidWindow("mini-program restore outcome is unknown")
+        }
+    } else {
+        guard AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success else {
+            throw OpenerError.invalidWindow("mini-program raise outcome is unknown")
+        }
+    }
+    pumpRunLoop(for: 0.15)
+    guard try isTrendProWindow(currentTarget()) else {
+        throw OpenerError.invalidWindow("mini-program restore is unverified")
+    }
+    emitJSON(["status": adjust ? "adjusted" : "raised", "window_number": targetNumber])
+}
+
+func runRunningOnly(pid: Int32) throws {
+    guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
+        throw OpenerError.permissionDenied("readable official WeChat controls are required")
+    }
+    let main = try runningOnlyMain(pid: pid)
+    let target = try openRunningOnly(
+        pid: pid,
+        read: {
+            let current = try runningOnlyMain(pid: pid)
+            return RunningWindow(pid: current.pid, number: current.windowNumber, blocked: false)
+        },
+        controls: { labels in
+            let controls = try runningOnlyControls(pid: pid, main: main, labels: labels)
+            return controls.map { control in
+                return {
+                    guard let fresh = try? runningOnlyMain(pid: pid),
+                          fresh.windowNumber == main.windowNumber, fresh.bounds == main.bounds,
+                          let current = try? runningOnlyControls(pid: pid, main: fresh, labels: labels),
+                          current.count == 1, CFEqual(control, current[0]),
+                          axAttribute(control, kAXEnabledAttribute) as? Bool == true,
+                          let bounds = axBounds(control), !bounds.isEmpty,
+                          fresh.bounds.contains(bounds),
+                          topmostWindowAt(
+                              point: CGPoint(x: bounds.midX, y: bounds.midY),
+                              orderedWindows: allOnscreenWindows()
+                          )?.windowNumber == fresh.windowNumber else {
+                        return false
+                    }
+                    return AXUIElementPerformAction(control, kAXPressAction as CFString) == .success
+                }
+            }
+        },
+        settle: pumpRunLoop,
+        opened: {
+            let deadline = ProcessInfo.processInfo.systemUptime + 3
+            while ProcessInfo.processInfo.systemUptime < deadline {
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                      executablePathForPID(pid) == officialExecutable else { return nil }
+                let windows = liveWeChatWindows()
+                if windows.contains(where: isLoginWeChatWindow) { return nil }
+                let targets = windows.filter { $0.layer == 0 && $0.name == trendProTitle }
+                if targets.count > 1 { return nil }
+                if let target = targets.first, isTrendProWindow(target) { return target }
+                pumpRunLoop(for: 0.1)
+            }
+            return nil
+        }
+    )
+    emitJSON(["status": "opened", "window_number": target.windowNumber])
+}
+
+func runningOnlySelfTest() throws {
+    var counts: [String: Int] = [:]
+    let tests = [
+        "normal", "process_replaced", "main_gone", "duplicate", "challenge",
+        "control_gone", "window_changed", "unknown_press", "unknown_open", "no_process",
+    ]
+    let target = WindowCandidate(
+        layer: 0, owner: "WeChat", name: trendProTitle, pid: 44,
+        windowNumber: 8, isOnscreen: true, bounds: .zero
+    )
+    for scenario in tests {
+        var presses = 0
+        let opened = try? openRunningOnly(
+            pid: 44,
+            read: {
+                if scenario == "no_process" || (scenario == "main_gone" && presses == 1) {
+                    throw OpenerError.invalidWindow("simulated main window missing")
+                }
+                return RunningWindow(
+                    pid: scenario == "process_replaced" && presses == 1 ? 45 : 44,
+                    number: scenario == "window_changed" && presses == 1 ? 9 : 7,
+                    blocked: scenario == "challenge" && presses == 1
+                )
+            },
+            controls: { _ in
+                if scenario == "control_gone" && presses == 1 { return [] }
+                let press = {
+                    presses += 1
+                    return !(scenario == "unknown_press" && presses == 3)
+                }
+                return scenario == "duplicate" && presses == 2 ? [press, press] : [press]
+            },
+            settle: { _ in },
+            opened: { scenario == "unknown_open" ? nil : target }
+        )
+        try expect((opened != nil) == (scenario == "normal"), "restricted outcome: \(scenario)")
+        counts[scenario] = presses
+    }
+    emitJSON(["status": "PASS", "ui_events": 0, "presses": counts])
+}
+
 func main() -> Int32 {
     var selfTest = false
     var dryRun = false
@@ -1058,6 +1338,27 @@ func main() -> Int32 {
     let args = Array(CommandLine.arguments.dropFirst())
     var idx = 0
     do {
+        if args == ["--self-test-running-only"] {
+            try runningOnlySelfTest()
+            return 0
+        }
+        if args.count == 2, args[0] == "--running-pid", let pid = Int32(args[1]), pid > 0 {
+            try runRunningOnly(pid: pid)
+            return 0
+        }
+        if args.count == 3, ["--restore-running-window", "--adjust-running-window"].contains(args[0]),
+           let pid = Int32(args[1]), pid > 0 {
+            let key = args[2].split(separator: ":")
+            guard key.count == 2, let targetPID = Int32(key[0]), let number = Int(key[1]),
+                  targetPID > 0, number > 0 else {
+                throw OpenerError.invalidArguments("invalid mini-program window key")
+            }
+            try restoreRunningWindow(
+                pid: pid, targetPID: targetPID, targetNumber: number,
+                adjust: args[0] == "--adjust-running-window"
+            )
+            return 0
+        }
         while idx < args.count {
             let arg = args[idx]
             switch arg {

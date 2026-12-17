@@ -277,6 +277,20 @@ An inconclusive probe allows observation of an already visible window only.
 At 08:00, when login recovery cannot proceed, available frozen evidence still
 supports publication and `held-exit-targets`.
 
+The hourly `collection-check` action decides whether to continue, diagnose,
+leave a gap pending, or stop. It accepts a failed step even when the reader
+produces no input file. The normal evidence validators still check a supplied
+observation. No error-message list decides whether to recover.
+
+The private `daily-state` directory holds one collection-window record for
+each report date and original hour. The host spends the same opportunity as
+the active report tab. A verified first dispatch or successful hourly send
+records the launch that can request an action. A reservation, unknown send
+or failed grant does not authorize a tab action. Replacing a tab preserves
+a spent opportunity. In a recovery-disabled or frozen-only wake, use only the
+allowed evidence path. A visible or restored window still requires actual
+progress before the tab resumes collection. See the same-release recovery skill.
+
 When the visual state records a login blocker, the visible-window reverify
 path takes priority. It requires at least 30 elapsed minutes and a later
 whole-hour slot. Only the verified original receives a single-use grant

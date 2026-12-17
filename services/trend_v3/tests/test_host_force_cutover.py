@@ -2377,6 +2377,60 @@ def test_unknown_force_send_reserves_its_slot_and_requires_its_committed_history
     assert marker.read_bytes() == saved_marker
 
 
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("outcome", ["sent", "not_sent", "unknown", "grant_failed"])
+def test_replacement_lost_window_has_no_login_authority(
+    host, replacement, monkeypatch, force, outcome,
+):
+    at = replacement.at.replace(hour=17, minute=0)
+    day = replacement.day
+    grant = host.state / f"{day}.collection-17.json"
+    probe_module = host.launcher.daily_wechat_probe
+    closed = probe_module.ProbeResult("mini_program_closed")
+    visible = probe_module.ProbeResult("window_visible", "10:20")
+    monkeypatch.setattr(
+        host.launcher, "probe_wechat_window", lambda: closed if force else visible,
+    )
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    def sending():
+        if grant.exists():
+            assert json.loads(grant.read_bytes())["launch"] is None
+        if outcome == "not_sent":
+            raise host.launcher.HerdrNotExecuted("notice was not sent")
+
+    def write(path, value):
+        if path == grant and value["launch"] is not None and outcome == "grant_failed":
+            raise PermissionError("grant unavailable")
+        real_write(path, value)
+
+    real_write = probe_module.write_probe_state
+    monkeypatch.setattr(probe_module, "write_probe_state", write)
+    host.actions.on_kill = kill
+    host.actions.on_send = sending
+    host.actions.send_timeout = outcome == "unknown"
+    result = host.launcher.replace_tab(
+        host.home, host.root, day, at, force=force, result_json=True, clock=lambda: at,
+    )
+    expected = "sent" if outcome == "grant_failed" else outcome
+    assert result["hourly_delivery"] == expected
+    [notice] = host.actions.send_args
+    assert "仅恢复已登录窗口" in notice[-1]
+    assert all(forbidden not in notice[-1] for forbidden in (
+        "capture_wechat_qr.py", "deliver_qr.py", "open_trend_pro.swift",
+    ))
+    current = json.loads(replacement.launch_path.read_bytes())
+    assert notice[-2] == current["terminal"]
+    assert json.loads(grant.read_bytes())["launch"] == (
+        current["launch"] if outcome == "sent" else None
+    )
+    if expected == "sent":
+        assert not (host.state / f"{day}.replace-intent.json").exists()
+
+
 def test_unknown_ordinary_send_reserves_its_slot_and_allows_the_next_hour(
     host, replacement,
 ):

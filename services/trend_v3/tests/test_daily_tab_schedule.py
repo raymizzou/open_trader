@@ -1996,6 +1996,43 @@ def test_hourly_visual_probe_skips_full_scan_only_when_settled_baseline_matches(
     ))["complete"] is True
 
 
+def test_progress_distinguishes_unchanged_from_incomplete_scan(host):
+    evening_visual_scans(host)
+    host.tick("2026-12-01T23:00:00")
+    entry = re.search(r"^小时命令: (.+)$", host.actions.events[-1][1], re.M)
+    command = shlex.split(entry[1])
+    source = host.root / "collection-check-input.json"
+
+    def check(step, payload=None, *opts):
+        args = [*command, "collection-check", "--op", step, *opts]
+        if payload is not None:
+            host.write_private(source, payload)
+            args.append(str(source))
+        return run_capture_command(host, args, "2026-12-01T23:15+08:00")
+
+    rows = [group("A", version="a1"), group("B", version="b1")]
+    head = board(
+        "2026-12-01T23:01:00", "2026-12-01T20:30+08:00", rows[:1], complete=False,
+    )
+    unchanged = check("probe", head)
+    assert unchanged["observation"]["status"] == "unchanged"
+    assert unchanged["decision"] == "continue"
+    page = "2026-12-01T22:30+08:00"
+    fresh = board(
+        "2026-12-01T23:02:00", page, [rows[0] | {"temperature": "温"}], complete=False,
+    )
+    assert check("probe", fresh)["observation"]["scan_required"]
+    assert check("board", fresh)["decision"] == "continue"
+    no_new_rows = fresh | {"observed_at": "2026-12-01T23:03+08:00"}
+    assert check("board", no_new_rows)["decision"] == "diagnose"
+    assert check("board", None, "--outcome", "stalled")["decision"] == "diagnose"
+    assert check("board", no_new_rows | {"group": "未核实"})["decision"] == "diagnose"
+    low = [group("A", strength=40), group("B", strength=45)]
+    complete = check("board", board("2026-12-01T23:06:00", page, low))
+    assert complete["observation"]["candidates"] == []
+    assert complete["decision"] == "continue"
+
+
 def test_hourly_visual_probe_requires_full_scan_on_new_publishable_calendar(host):
     page = "2026-12-01T19:30+08:00"
     rows = [group("A", strength=55)]
@@ -3280,6 +3317,47 @@ def test_visual_partial_acquisition_retains_board_overlay_for_closeout(host):
     saved = json.loads(receipt.read_bytes())
     assert saved["collection"] == "partial"
     assert saved["acquisition"]["rows"] == expected_rows
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_replacement_window_failure_keeps_verified_capture(host, replacement, retained):
+    day = replacement.day
+    if retained:
+        observation = board(
+            "2026-12-01T16:05:00", "2026-12-01T16:01+08:00",
+            [group("A", strength=54, temperature="平")],
+        )
+        assert host.skill("board", observation)["publishable_classes"] == ["A"]
+    pool = visual_pool(host, visual_launch(host))
+    original = snapshot_pool(pool)
+    at = replacement.at.replace(hour=17)
+    result = host.launcher.replace_tab(
+        host.home, host.root, day, at, result_json=True, clock=lambda: at,
+    )
+    assert result["hourly_delivery"] == "sent"
+    notice = host.actions.events[-1][1]
+    command = shlex.split(re.search(r"^小时命令: (.+)$", notice, re.M)[1])
+    failure = ["collection-check", "--op", "open", "--outcome", "unavailable"]
+    failed = run_capture_command(host, [*command, *failure], at.isoformat())
+    assert failed == {"step": "open", "decision": "diagnose"}
+
+    # The normal projection uses the original records and their actual observation time.
+    projected = host.run_offline(
+        visual_export_command(host, at.isoformat()),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert snapshot_pool(pool) == original
+    if retained:
+        assert projected.returncode == 0, projected.stderr
+        acquisition = json.loads(projected.stdout)["board_acquisition"]
+        assert acquisition["observed_at"] == "2026-12-01T16:05:00+08:00"
+        assert acquisition["page_timestamp"] == "2026-12-01T16:01:00+08:00"
+        assert acquisition["rows"][0]["name"] == "A"
+        assert acquisition["rows"][0]["strength"] == 54
+    else:
+        assert projected.returncode != 0
+        assert projected.stdout == ""
+    assert list(host.root.glob("reports/*.html")) == []
 
 
 @pytest.mark.parametrize("surface", ["archive", "export"])
