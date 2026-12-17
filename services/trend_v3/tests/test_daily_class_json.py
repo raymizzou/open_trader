@@ -479,11 +479,13 @@ def test_all_four_statuses_invalidation_multi_path_and_unbound_checkpoint(
         ("90007852", [option, series]),
     ]
 
+    pair = "CC.BTC/USDT" if full_reversal else "CRYPTO.BTC/USDT"
     direct = member(
-        "BTC/USDT", market="加密币", instrument_type="crypto spot", data_date=TRADE,
+        pair, name="Fan Token", market="加密币", instrument_type="crypto spot",
+        data_date=TRADE,
         temperature="寒", strength=15, signals=["凉转寒"],
         detail_source="frames/BTC-detail.png",
-    ) | {"code": "BTC/USDT", "currency": "USDT"}
+    ) | {"code": pair, "currency": "USDT"}
     assert run("members", membership(
         "BTC", f"{TRADE}T17:36", [direct], page_timestamp=STAMP, class_version="v2",
         subpool_directory=False, directory_group="加密币",
@@ -492,7 +494,8 @@ def test_all_four_statuses_invalidation_multi_path_and_unbound_checkpoint(
     assets = read_daily_json(reports, evidence, DAY)["classes"]["BTC"]["assets"]
     [crypto] = assets
     assert crypto["path"] == ["金融资产", "加密币", "BTC"]
-    assert crypto["code"] == crypto["instrument_id"] == "BTC/USDT"
+    assert crypto["code"] == crypto["instrument_id"] == pair
+    assert crypto["name"] == "Fan Token"
     withdrawal = board(f"{TRADE}T18:01", mark("17:59"), [hk, equity_options, btc])
     withdrawal["applicability"]["targets"]["HK"] = None
     withdrawal["applicability"]["target_evidence"]["HK"] = {"state": "unknown"}
@@ -687,9 +690,11 @@ def test_redaction_separates_raw_evidence_and_preserves_single_commit_binding_ch
     candidate = old["observations"][0]
     forbidden = [
         candidate | {"name": "/Users/example/credentials.json"},
-        candidate | {"name": "token=demo12345"},
-        candidate | {"instrument_id": ".ssh/id_rsa", "market": "CRYPTO",
-                     "code": "BTC/USDT"},
+        *(candidate | {"name": f"{key}=demo12345"}
+          for key in ("token", "api_token", "my_secret", "auth_token")),
+        *(candidate | {"instrument_id": identity, "market": "CRYPTO",
+                       "code": "BTC/USDT"}
+          for identity in (".ssh/id_rsa", "../BTC/USDT", "foo.bar/baz")),
         candidate | {"signals": ["session_token=demo12345"]},
         candidate | {"code": "Bearer fixture-sensitive-token"},
         candidate | {"path": ["商品期货", "frames/7500-detail.png"]},
@@ -1191,3 +1196,89 @@ def test_rebuild_projects_while_holding_day_lock(tmp_path, visual):  # noqa: F81
         reports, evidence, DAY, project,
     )
     assert rebuilt["classes"][COMMODITIES]["status"] == "complete"
+
+
+
+@pytest.mark.parametrize("identity", [".ssh/id_rsa", "etc/passwd"])
+def test_member_gap_rejects_path_before_writing_daily_report(tmp_path, identity):
+    reports, run = hourly_command(tmp_path)
+    evidence = reports / "_evidence"
+    flat = group("平类", data_date=TRADE, strength=50, temperature="平", version="v2")
+    submit_boards(run, commodity_parent(), flat)
+    target = reports / DAY / f"{DAY}.json"
+    bindings = evidence / ".daily-json/bindings" / DAY
+    before = target.read_bytes(), set(bindings.iterdir())
+    row = future(identity, "DCE", 12)
+    del row["detail_source"]
+    with pytest.raises(AssertionError, match="invalid or sensitive daily class gap"):
+        submit_commodities(run, [row])
+    assert (target.read_bytes(), set(bindings.iterdir())) == before
+    if identity.startswith("."):
+        snapshot = class_snapshot(COMMODITIES) | {
+            "status": "interrupted", "completed_at": None, "gaps": [{
+                "scope": f"{COMMODITIES}/{identity}",
+                "reason": "missing_date_proof_on_signal", "detected_at": mark("17:32"),
+            }],
+        }
+        with pytest.raises(ValueError, match="invalid or sensitive daily class gap"):
+            upsert_class(reports, evidence, DAY, snapshot, pool_files=[])
+        assert (target.read_bytes(), set(bindings.iterdir())) == before
+
+
+def test_partial_board_revokes_only_verified_disqualification(tmp_path):
+    reports, run = hourly_command(tmp_path)
+    parent = commodity_parent()
+    submit_boards(run, parent)
+    assert submit_commodities(run, [future("ZN", "SHFE", 6)])["complete"]
+    target = reports / DAY / f"{DAY}.json"
+    before = target.read_bytes()
+    for hour, change in enumerate((
+        {"row_date": None}, {"source": None}, {"strength": None},
+        {"temperature": None}, {}, {"strength": 50, "temperature": "平"},
+    ), start=18):
+        result = run("board", board(
+            f"{TRADE}T{hour}:01", STAMP, [parent | change], complete=False,
+        ), hour=str(hour), options=("--builtin-calendars",))
+        assert result["status"] == "partial"
+        if hour < 23:
+            assert target.read_bytes() == before
+    saved = read_in_new_process(target)["classes"][COMMODITIES]
+    assert saved["status"] == "interrupted"
+    assert saved["assets"] == saved["observations"] == []
+    assert saved["completed_at"] is None
+    assert saved["gaps"][0]["reason"] == "pending_rescan"
+
+
+def test_late_unbound_retry_leaves_active_checkpoint_unchanged(tmp_path):
+    reports, run = hourly_command(tmp_path)
+    submit_boards(run, commodity_parent())
+    opts = ("--scope-key", COMMODITIES, "--op", "record")
+    retry = {"step_key": "open", "reason": "timeout", "observed_at": mark("17:32")}
+    assert not run("checkpoint", retry, options=opts)["retry_cap_reached"]
+    checkpoint, = (reports / "_evidence" / DAY / "checkpoints").glob("*.json")
+    before = checkpoint.read_bytes()
+    retry["step_key"] = "scroll"
+    late = run("checkpoint", retry | {"observed_at": mark("17:30")}, options=opts)
+    assert len(late["retries"]) == 1 and checkpoint.read_bytes() == before
+    active = run("checkpoint", retry | {"observed_at": mark("17:33")}, options=opts)
+    assert len(active["retries"]) == 2 and not active["retry_cap_reached"]
+    assert not (reports / DAY / f"{DAY}.json").exists()
+
+
+@pytest.mark.parametrize("pair", ["BTC/USDT", "CC.BTC/USDT", "CRYPTO.BTC/USDT"])
+def test_crypto_pair_survives_missing_code_gap(tmp_path, pair):
+    reports, run = hourly_command(tmp_path)
+    parent = group("BTC", market="加密币", data_date=TRADE, strength=13,
+                   temperature="寒", version="v2")
+    submit_boards(run, parent)
+    row = member(pair, market="加密币", instrument_type="crypto spot", data_date=TRADE,
+                 strength=15, signals=["凉转寒"], detail_source="frames/BTC-detail.png")
+    assert run("members", membership(
+        "BTC", f"{TRADE}T17:32", [row], page_timestamp=STAMP, class_version="v2",
+        subpool_directory=False,
+    ))["complete"]
+    saved = read_in_new_process(reports / DAY / f"{DAY}.json")["classes"]["BTC"]
+    assert saved["status"] == "interrupted"
+    assert [(g["scope"], g["reason"]) for g in saved["gaps"]] == [
+        (f"BTC/{pair}", "missing_candidate_code"),
+    ]

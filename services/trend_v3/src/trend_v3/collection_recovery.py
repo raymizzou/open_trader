@@ -205,6 +205,11 @@ class PageCheckpointStore:
         _safe_path(path)
         return path
 
+    def has_binding(self, scope):
+        path = self._path(scope)
+        value = strict_json(private_bytes(path.absolute())) if path.exists() else {}
+        return isinstance(value, dict) and bool(value.get("binding"))
+
     def load(self, scope):
         path = self._path(scope)
         empty = dict(scope=scope, pages=[], rows=[], retries=[], gaps=[],

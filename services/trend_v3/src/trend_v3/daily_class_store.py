@@ -47,7 +47,7 @@ SENSITIVE = re.compile(
     r"[/\\]|://|\b(?:bearer|authorization|credential|password|passwd|api[-_ ]?key|"
     r"secret|access[-_ ]?token|refresh[-_ ]?token|broker[-_ ]?order|"
     r"order[-_ ]?(?:id|number))\b|\.(?:png|jpe?g|webp|gif|pem|json|sqlite3?)$"
-    r"|\b(?:(?:session|auth)[-_ ]?)?token\s*[:=]"
+    r"|[a-z0-9_-]*(?:token|secret|password|passwd|credential|api[-_ ]?key)\s*[:=]"
     r"|^(?:gh[pousr]_|sk[-_]|eyJ[A-Za-z0-9_-]+\.)",
     re.IGNORECASE,
 )
@@ -60,10 +60,10 @@ def _safe_text(value):
     )
 
 
-def _safe_identity(value, market):
+def safe_identity(value, market):
     return _safe_text(value) or (
         market == "CRYPTO" and isinstance(value, str)
-        and re.fullmatch(r"[A-Z0-9]+/[A-Z0-9]+", value)
+        and re.fullmatch(r"(?:(?:CC|CRYPTO)\.)?[A-Z0-9]+/[A-Z0-9]+", value)
         and all(map(_safe_text, value.split("/")))
     )
 
@@ -80,8 +80,8 @@ def _validate_item(item, allowed_channels, action):
     if not (
         isinstance(item, dict) and ITEM_FIELDS <= item.keys() <= ITEM_FIELDS | {"paths"}
         and _safe_text(item["market"]) and _safe_text(item["instrument_type"])
-        and _safe_identity(item["instrument_id"], item["market"])
-        and (item["code"] is None or _safe_identity(item["code"], item["market"]))
+        and safe_identity(item["instrument_id"], item["market"])
+        and (item["code"] is None or safe_identity(item["code"], item["market"]))
         and (item["name"] is None or _safe_text(item["name"]))
         and _safe_path_list(item["path"])
         and isinstance(item["signals"], list)
@@ -139,7 +139,8 @@ def _validate_snapshot(snapshot):
         if not (
             isinstance(gap, dict) and gap.keys() == {"scope", "reason", "detected_at"}
             and isinstance(gap["scope"], str)
-            and all(map(_safe_text, gap["scope"].split("/")))
+            and all(_safe_text(part) and not part.startswith(".")
+                    for part in gap["scope"].split("/"))
             and gap["reason"] in GAP_REASONS and instant(gap["detected_at"])
         ):
             raise ValueError("invalid or sensitive daily class gap")

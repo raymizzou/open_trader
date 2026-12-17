@@ -37,7 +37,7 @@ from trend_v3.collection_recovery import (  # noqa: E402
     load_daily_pool_with_files,
     write_pool_record,
 )
-from trend_v3.daily_class_store import sync_classes  # noqa: E402
+from trend_v3.daily_class_store import safe_identity, sync_classes  # noqa: E402
 from trend_v3.market_calendars import (  # noqa: E402
     builtin_applicability,
     cash_calendar_market,
@@ -3731,6 +3731,14 @@ def same_page_board_subset(record, baseline):
     return True
 
 
+def daily_partial_row_verified(row):
+    return (
+        board_text(row.get("source")) and valid_date(row.get("row_date"))
+        and strength_score(row.get("strength")) is not None
+        and board_temperature(row.get("temperature")) is not None
+    )
+
+
 def project_visual_board(boards, report_day, *, daily_delivery=False):
     if not boards:
         return None, None
@@ -3755,6 +3763,8 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
                 board_text(row.get("source"))
                 and row.get("indicator") != "flashing_yellow"
                 and row_date is not None
+                and (not daily_delivery or record["complete"]
+                     or daily_partial_row_verified(row))
                 and (
                     strength_value(row.get("strength")) is not None
                     or row_disqualified_without_strength(row)
@@ -3784,9 +3794,8 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
             page, at = record["page_timestamp"], record["observed_at"]
             for row in record["rows"]:
                 name, row_date = row["name"], row.get("row_date")
-                if daily_delivery and not record["complete"] and (
-                    row_date is None or not board_text(row.get("source"))
-                ):
+                if (daily_delivery and not record["complete"]
+                        and not daily_partial_row_verified(row)):
                     continue
                 version = class_version_key(row, page)
                 existing = rows.get(name)
@@ -4090,6 +4099,13 @@ def subpool_strength_reading_pending(leaf, readings, spec):
     return False
 
 
+def daily_gap_scope(path, member):
+    market, identity = member["market"], member["instrument_id"]
+    if not safe_identity(identity, BRIDGE_MARKETS.get(market, market)):
+        raise ValueError("invalid or sensitive daily class gap")
+    return "/".join([*path, identity])
+
+
 def daily_member_gaps(readings, direction, path, selected=()):
     complete = max((i for i, reading in enumerate(readings) if reading["complete"]),
                    default=0)
@@ -4131,7 +4147,7 @@ def daily_member_gaps(readings, direction, path, selected=()):
             reason = "missing_date_proof_on_signal"
         if reason:
             gaps.append({
-                "scope": "/".join([*path, member["instrument_id"]]),
+                "scope": daily_gap_scope(path, member),
                 "reason": reason, "detected_at": member["observed_at"],
             })
     return gaps
@@ -5036,7 +5052,7 @@ def daily_candidate_items(projected):
             item["code"] = item["instrument_id"]
         if not item["code"] and row["execution_mode"] == "connected_paper":
             gaps.append({
-                "scope": "/".join([*row["path"], row["instrument_id"]]),
+                "scope": daily_gap_scope(row["path"], row),
                 "reason": "missing_candidate_code",
                 "detected_at": projected["observed_at"],
             })
@@ -5147,7 +5163,7 @@ def project_daily_class_snapshots(evidence, day):
             and instant(entry["observed_at"]) >= instant(at)
             and name in entry.get("daily_class_decisions", {})
             and (entry["complete"] or any(
-                row["name"] == name and row.get("row_date") and row.get("source")
+                row["name"] == name and daily_partial_row_verified(row)
                 for row in entry["rows"]
             ))
         ), None)
@@ -5269,10 +5285,10 @@ def sync_daily_json_from_hourly(args, payload, result, state):
                 if partial_board and prior.get("status") == "complete":
                     row = visible.get(name, {})
                     if not (
-                        board_text(row.get("source"))
-                        and valid_date(row.get("row_date"))
+                        daily_partial_row_verified(row)
                         and (
                             name in reopened or reason in DAILY_PENDING_REASONS
+                            or (prior["direction"] and decision["direction"] is None)
                             or any(
                                 decision[key] not in (None, prior[field])
                                 for key, field in (
@@ -5329,6 +5345,13 @@ def checkpoint_command(args, payload, state=None):
     scope = args.scope_key
     if args.op == "status":
         return store.load(scope) if scope else {"scopes": store.list_scopes()}
+    if target is None and args.op in {"record", "skip"} and store.has_binding(scope):
+        existing = store.load(scope)
+        if args.op == "record" and "step_key" in payload:
+            return existing | {
+                "retry_cap_reached": existing["skipped"] or existing["hard_stop"],
+            }
+        return existing
     observed = payload["observed_at"]
     if args.op == "skip" or (args.op == "record" and "step_key" in payload):
         before = store.load(scope) if target else {}
