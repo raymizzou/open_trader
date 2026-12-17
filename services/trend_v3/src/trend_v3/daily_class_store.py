@@ -47,6 +47,7 @@ SENSITIVE = re.compile(
     r"[/\\]|://|\b(?:bearer|authorization|credential|password|passwd|api[-_ ]?key|"
     r"secret|access[-_ ]?token|refresh[-_ ]?token|broker[-_ ]?order|"
     r"order[-_ ]?(?:id|number))\b|\.(?:png|jpe?g|webp|gif|pem|json|sqlite3?)$"
+    r"|\b(?:(?:session|auth)[-_ ]?)?token\s*[:=]"
     r"|^(?:gh[pousr]_|sk[-_]|eyJ[A-Za-z0-9_-]+\.)",
     re.IGNORECASE,
 )
@@ -56,6 +57,14 @@ def _safe_text(value):
     return bool(
         isinstance(value, str) and value.strip() and value not in {".", ".."}
         and all(char.isprintable() for char in value) and not SENSITIVE.search(value)
+    )
+
+
+def _safe_identity(value, market):
+    return _safe_text(value) or (
+        market == "CRYPTO" and isinstance(value, str) and ".." not in value
+        and re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", value)
+        and all(map(_safe_text, value.split("/")))
     )
 
 
@@ -70,10 +79,10 @@ def _finite_score(value):
 def _validate_item(item, allowed_channels, action):
     if not (
         isinstance(item, dict) and ITEM_FIELDS <= item.keys() <= ITEM_FIELDS | {"paths"}
-        and all(_safe_text(item[key]) for key in (
-            "market", "instrument_type", "instrument_id",
-        ))
-        and all(item[key] is None or _safe_text(item[key]) for key in ("code", "name"))
+        and _safe_text(item["market"]) and _safe_text(item["instrument_type"])
+        and _safe_identity(item["instrument_id"], item["market"])
+        and (item["code"] is None or _safe_identity(item["code"], item["market"]))
+        and (item["name"] is None or _safe_text(item["name"]))
         and _safe_path_list(item["path"])
         and isinstance(item["signals"], list)
         and all(map(_safe_text, item["signals"]))
@@ -377,8 +386,15 @@ def upsert_class(
     reports_root, evidence_root, day, snapshot, *, pool_files, from_projection=False,
 ):
     """Commit one class and preserve other classes in the report."""
-    _validate_snapshot(snapshot)
-    _validate_pool_files(pool_files)
+    outcomes = sync_classes(
+        reports_root, evidence_root, day, lambda _: [(snapshot, pool_files)],
+        from_projection=from_projection,
+    )
+    return outcomes[snapshot["class_id"]]
+
+
+def sync_classes(reports_root, evidence_root, day, build_updates, *, from_projection):
+    """Project and commit a command's classes under one report-day lock."""
     target, metadata = _paths(reports_root, evidence_root, day)
     with _daily_lock(metadata, day):
         try:
@@ -391,42 +407,42 @@ def upsert_class(
             raise DailyJsonCorruptError(
                 "daily class JSON is older than its commit record",
             )
-        return _upsert(
-            reports_root, evidence_root, day, snapshot, pool_files, target, metadata,
-            document, from_projection,
-        )
-
-
-def _upsert(
-    reports_root, evidence_root, day, snapshot, pool_files, target, metadata,
-    document, from_projection,
-):
-    class_id = snapshot["class_id"]
-    prior = document["classes"].get(class_id)
-    if prior:
-        outcome = _update_outcome(prior, snapshot, from_projection)
-        if outcome != "updated":
+        classes = document["classes"]
+        updates = list(build_updates(classes))
+        for snapshot, refs in updates:
+            _validate_snapshot(snapshot)
+            _validate_pool_files(refs)
+        outcomes = {}
+        changed = False
+        for snapshot, refs in updates:
+            name = snapshot["class_id"]
+            prior = classes.get(name)
+            outcome = (
+                _update_outcome(prior, snapshot, from_projection)
+                if prior else "updated"
+            )
+            outcomes[name] = {"changed": outcome == "updated", "outcome": outcome}
+            if outcome != "updated":
+                continue
+            if prior:
+                times = {_gap_key(gap): gap["detected_at"] for gap in prior["gaps"]}
+                snapshot = snapshot | {"gaps": [
+                    gap | {"detected_at": times.get(_gap_key(gap), gap["detected_at"])}
+                    for gap in snapshot["gaps"]
+                ]}
+            classes[name] = _stage_class(metadata, day, snapshot, refs, prior)
+            at = snapshot["observed_at"]
+            document["updated_at"] = max(
+                at, document.get("updated_at", at), key=instant,
+            )
+            changed = True
+        if changed:
+            document["revision"] += 1
+            _commit(target, metadata, day, document)
+            read_daily_json(reports_root, evidence_root, day)
+        elif updates:
             _write_watermark(metadata, day, document)
-            return {"changed": False, "outcome": outcome}
-        gap_times = {_gap_key(gap): gap["detected_at"] for gap in prior["gaps"]}
-        snapshot = snapshot | {"gaps": [
-            gap | {"detected_at": gap_times.get(_gap_key(gap), gap["detected_at"])}
-            for gap in snapshot["gaps"]
-        ]}
-    document["classes"][class_id] = _stage_class(
-        metadata, day, snapshot, pool_files, prior,
-    )
-    document.update(
-        revision=document["revision"] + 1,
-        updated_at=max(
-            snapshot["observed_at"],
-            document.get("updated_at", snapshot["observed_at"]),
-            key=instant,
-        ),
-    )
-    _commit(target, metadata, day, document)
-    read_daily_json(reports_root, evidence_root, day)
-    return {"changed": True, "outcome": "updated"}
+        return outcomes
 
 
 def _stage_class(metadata, day, snapshot, pool_files, prior):
@@ -462,26 +478,32 @@ def _commit(target, metadata, day, document):
     _write_watermark(metadata, day, document)
 
 
-def _prior_binding(metadata, evidence_root, day, binding_id):
-    if binding_id is None:
-        return None
-    path = metadata / "bindings" / day / f"{binding_id}.json"
-    raw = private_bytes(path.absolute())
-    if sha256(raw).hexdigest() != binding_id:
-        raise DailyJsonCorruptError("daily class binding needs verification")
-    value = strict_json(raw)
-    _validate_pool_files(value["pool_files"])
+def _prior_binding(metadata, evidence_root, day, name, binding_id):
+    head, visited = None, set()
     pool = evidence_root / day / "pool"
-    for ref in value["pool_files"]:
-        original = private_bytes((pool / ref["file"]).absolute())
-        if sha256(original).hexdigest() != ref["sha256"]:
-            raise DailyJsonCorruptError(
-                "committed daily class source needs verification",
-            )
-    return {
-        "class_revision": value["class_revision"],
-        "evidence_binding": {"binding_id": binding_id},
-    }
+    while binding_id is not None:
+        if not _digest(binding_id) or binding_id in visited:
+            raise DailyJsonCorruptError("invalid daily class binding chain")
+        visited.add(binding_id)
+        path = metadata / "bindings" / day / f"{binding_id}.json"
+        raw = private_bytes(path.absolute())
+        if sha256(raw).hexdigest() != binding_id:
+            raise DailyJsonCorruptError("daily class binding needs verification")
+        value = strict_json(raw)
+        if value["report_date"] != day or value["class_id"] != name:
+            raise DailyJsonCorruptError("daily class binding scope differs")
+        _validate_pool_files(value["pool_files"])
+        for ref in value["pool_files"]:
+            original = private_bytes((pool / ref["file"]).absolute())
+            if sha256(original).hexdigest() != ref["sha256"]:
+                raise DailyJsonCorruptError("committed source needs verification")
+        if head is None:
+            head = {
+                "class_revision": value["class_revision"],
+                "evidence_binding": {"binding_id": binding_id},
+            }
+        binding_id = value["previous_binding_id"]
+    return head
 
 
 def commit_rebuilt_daily_json(reports_root, evidence_root, day, snapshots):
@@ -503,11 +525,19 @@ def commit_rebuilt_daily_json(reports_root, evidence_root, day, snapshots):
         watermark = _read_watermark(metadata, day)
         revision = watermark["revision"] if watermark else 0
         previous = watermark["binding_ids"] if watermark else {}
+        if previous.keys() - snapshots.keys():
+            raise DailyJsonCorruptError("committed class absent from evidence pool")
+        try:
+            prior = {
+                name: _prior_binding(metadata, evidence_root, day, name, binding_id)
+                for name, binding_id in previous.items()
+            }
+        except FileNotFoundError as exc:
+            raise DailyJsonCorruptError(
+                "committed binding or source is missing",
+            ) from exc
         classes = {
-            name: _stage_class(
-                metadata, day, snapshot, refs,
-                _prior_binding(metadata, evidence_root, day, previous.get(name)),
-            )
+            name: _stage_class(metadata, day, snapshot, refs, prior.get(name))
             for name, (snapshot, refs) in snapshots.items()
         }
         updated_at = max((row["observed_at"] for row in classes.values()), key=instant)

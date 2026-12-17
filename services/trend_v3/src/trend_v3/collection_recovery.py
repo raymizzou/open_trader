@@ -190,24 +190,28 @@ def _duration(value):
 
 
 class PageCheckpointStore:
-    def __init__(self, evidence_root, day, *, policy=RecoveryPolicy()):
+    def __init__(self, evidence_root, day, *, policy=RecoveryPolicy(), binding=None):
         self.directory = daily_pool_dir(evidence_root, day).with_name("checkpoints")
         self.policy = policy
+        self.binding = binding
 
     def _path(self, scope):
-        if (not isinstance(scope, str)
-                or not re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", scope)):
+        segments = scope.split("/") if isinstance(scope, str) else []
+        if not 1 <= len(segments) <= 2 or not all(
+            re.fullmatch(r"[\w-]+(?:\.[\w-]+)*", part) for part in segments
+        ):
             raise ValueError("invalid checkpoint scope")
-        path = self.directory / f"{scope}.json"
+        path = self.directory / ("%".join(segments) + ".json")
         _safe_path(path)
         return path
 
     def load(self, scope):
         path = self._path(scope)
+        empty = dict(scope=scope, pages=[], rows=[], retries=[], gaps=[],
+                     complete=False, skipped=False, hard_stop=False,
+                     expected_total=None)
         if not path.exists():
-            return dict(scope=scope, pages=[], rows=[], retries=[], gaps=[],
-                        complete=False, skipped=False, hard_stop=False,
-                        expected_total=None)
+            return empty
         require_private_dir(self.directory)
         value = strict_json(private_bytes(path.absolute()))
         if (not isinstance(value, dict) or value.get("scope") != scope
@@ -216,6 +220,9 @@ class PageCheckpointStore:
                 or not all(type(value.get(key)) is bool
                            for key in ("complete", "skipped", "hard_stop"))):
             raise ValueError("invalid checkpoint schema")
+        saved_binding = value.pop("binding", [])
+        if self.binding is not None and saved_binding != self.binding:
+            return empty
         return value
 
     def list_scopes(self):
@@ -223,12 +230,13 @@ class PageCheckpointStore:
         if not self.directory.exists():
             return []
         require_private_dir(self.directory)
-        return sorted(self.load(path.stem)["scope"]
+        return sorted(self.load(path.stem.replace("%", "/"))["scope"]
                       for path in self.directory.glob("*.json"))
 
     def _save(self, state):
         _directory(self.directory)
-        _atomic_json(self._path(state["scope"]), state)
+        value = state | {"binding": self.binding} if self.binding is not None else state
+        _atomic_json(self._path(state["scope"]), value)
         return state
 
     def record_page(self, scope, page_index, rows, *, overlap_rows=None,

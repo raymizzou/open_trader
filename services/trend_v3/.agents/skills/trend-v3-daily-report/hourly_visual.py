@@ -37,7 +37,7 @@ from trend_v3.collection_recovery import (  # noqa: E402
     load_daily_pool_with_files,
     write_pool_record,
 )
-from trend_v3.daily_class_store import read_daily_json, upsert_class  # noqa: E402
+from trend_v3.daily_class_store import sync_classes  # noqa: E402
 from trend_v3.market_calendars import (  # noqa: E402
     builtin_applicability,
     cash_calendar_market,
@@ -2740,6 +2740,8 @@ def members_observation(state, args, payload, observed):
     ):
         return {"status": "unverified", "complete": False}
     candidate = active["candidates"][name]
+    if (gap_at := instant(candidate.get("delivery_gap_at"))) and observed <= gap_at:
+        return {"status": "unverified", "complete": False}
     proof_version = payload.get("class_version")
     page_stamp = page_time(payload)
     scope = read_probe_scope(state, args)
@@ -3723,7 +3725,7 @@ def same_page_board_subset(record, baseline):
     return True
 
 
-def project_visual_board(boards, report_day):
+def project_visual_board(boards, report_day, *, daily_delivery=False):
     if not boards:
         return None, None
 
@@ -3798,10 +3800,15 @@ def project_visual_board(boards, report_day):
                     and board_text(row.get("source"))
                 )
                 if record is baseline or usable or changed or returned:
+                    first = first_rows[name, *version, row_date]
+                    if (
+                        daily_delivery and existing and not record["complete"]
+                        and version[0] == "page"
+                    ):
+                        version = existing["version_key"]
                     rows[name] = row | {
                         "version_key": version, "page_timestamp": page,
-                        "observed_at": at,
-                        "first_observed_at": first_rows[name, *version, row_date],
+                        "observed_at": at, "first_observed_at": first,
                     }
     for name, row in rows.items():
         _, (direction, version, row_date), since = direction_epoch_state(
@@ -4073,17 +4080,33 @@ def subpool_strength_reading_pending(leaf, readings, spec):
     return False
 
 
-def daily_member_gaps(readings, direction, path):
+def daily_member_gaps(readings, direction, path, selected=()):
+    complete = max((i for i, reading in enumerate(readings) if reading["complete"]),
+                   default=0)
+    readings = readings[complete:]
+    opening = TARGET_SIGNAL.get(direction)
+    hits = set(selected)
+    if readings and readings[0]["complete"]:
+        hits.update(
+            candidate_member_identity(row) for row in readings[0]["members"]
+            if row.get("removed") is False and row.get("withdrawn") is not True
+            and (row.get("hit") is True or (
+                opening in row.get("signals", ())
+                and strength_meets_direction(row.get("strength"), direction)
+            ))
+        )
     latest = {}
     for reading in readings:
         for bucket in MEMBER_BUCKETS:
             for member in reading.get(bucket, ()):
                 latest[candidate_member_identity(member)] = bucket, member
     gaps = []
-    for bucket, member in latest.values():
+    for key, (bucket, member) in latest.items():
         reason = None
         if member.get("status") == CONFLICTING_IDENTITY:
             reason = "conflicting_identity"
+        elif member.get("withdrawn") is True and key in hits:
+            reason = "member_withdrawn"
         elif (
             bucket in {"stale_members", "missing_date_proof_members"}
             and direction in TARGET_SIGNAL
@@ -4167,7 +4190,14 @@ def project_subpool_coverage(
     completed = []
     direct_hits, inverse_hits, classified = [], [], []
     completion_times = [scan["observed_at"]]
-    daily_gaps, daily_readings = [], []
+    daily_readings = []
+    daily_gaps = daily_member_gaps(
+        active_readings, scan_direction, daily_class_path(scan["group"], scan),
+        selected=[
+            candidate_member_identity(directory_members[tuple(spec["identity"])])
+            for spec in specs.values()
+        ],
+    ) if daily_delivery else []
     for name, spec in active_specs.items():
         mode = spec["proxy_mode"]
         direction = (
@@ -4304,7 +4334,7 @@ def project_visual_classes(
         matching = [
             scan for scan in active_readings
             if (
-                not scan.get("subpool_directory")
+                not daily_delivery and not scan.get("subpool_directory")
                 and not direct_class_needs_direction(scan)
                 or (
                     parent_direction is not None
@@ -5028,7 +5058,7 @@ def project_daily_class_snapshots(evidence, day):
             for entry, ref in zip(pool[kind], refs, strict=True)
         ]
     boards = eligible_observations(pool["board_observations"], start, end, end)
-    board, _ = project_visual_board(boards, day)
+    board, _ = project_visual_board(boards, day, daily_delivery=True)
     if board is None:
         return {}
     stale = pool_stale_class_watermarks(boards, day)
@@ -5138,7 +5168,31 @@ DAILY_PENDING_REASONS = {
 }
 
 
-def daily_checkpoint_target(args, payload, result, state):
+def reopen_delivery_gaps(args, state, candidate, name):
+    snapshots = project_daily_class_snapshots(args.state.parent, args.day)
+    snapshot = snapshots.get(name, ({}, ()))[0]
+    scopes = [
+        gap["scope"] for gap in snapshot.get("gaps", ())
+        if gap["reason"] in {"missing_date_proof_on_signal", "missing_candidate_code"}
+    ]
+    if not scopes:
+        return
+    scope = read_probe_scope(state, args)
+    clear_completion(state, scope, name)
+    for key in ("subpools", "series"):
+        if progress := candidate.get(key):
+            progress["completed"] = [
+                child for child in progress["completed"]
+                if not any(gap.startswith("/".join([*snapshot["path"], child, ""]))
+                           for gap in scopes)
+            ]
+            scope[f"pending_{key}"][name] = progress
+    candidate["delivery_gap_at"] = snapshot["observed_at"]
+    state["active"]["candidates"][name] = candidate
+    scope["pending_candidates"][name] = candidate
+
+
+def daily_checkpoint_target(args, payload, state):
     active = state.get("active", {})
     if (active.get("day"), active.get("launch"), active.get("slot")) != (
         args.day, args.launch, args.slot,
@@ -5157,15 +5211,9 @@ def daily_checkpoint_target(args, payload, result, state):
             or child in pending.get("completed", ())
         ):
             return None
-    if result.get("hard_stop"):
-        reason = "checkpoint_hard_stop"
-    elif result.get("retry_cap_reached"):
-        reason = "retry_cap"
-    elif result.get("skipped") and args.op == "skip":
-        reason = "checkpoint_skipped"
-    else:
-        return None
-    return name, candidates[name]["version"], candidates[name]["row_date"], reason
+    candidate = candidates[name]
+    return name, [candidate["version"], candidate["row_date"],
+                  candidate.get("direction_since"), candidate["direction"]]
 
 
 def sync_daily_json_from_hourly(args, payload, result, state):
@@ -5188,7 +5236,7 @@ def sync_daily_json_from_hourly(args, payload, result, state):
             if info["action"] == "reuse" and name in state.get("completed", {})
         }
     elif action == "checkpoint" and status != "login_security":
-        checkpoint = daily_checkpoint_target(args, payload, result, state)
+        checkpoint = getattr(args, "checkpoint_failure", None)
         if checkpoint is None:
             return
         names = [checkpoint[0]]
@@ -5198,6 +5246,7 @@ def sync_daily_json_from_hourly(args, payload, result, state):
             name for name, row in decisions.items()
             if row["drilldown"] or row["reason"] in DAILY_PENDING_REASONS
             or row["reason"] == "ineligible_strength_or_temperature"
+            or (status == "partial" and row["reason"] == "partial_board_pending")
             or (status == "current" and row["reason"] in {
                 "baseline_recorded", "unchanged_class_version",
             })
@@ -5207,69 +5256,86 @@ def sync_daily_json_from_hourly(args, payload, result, state):
     if not names:
         return
     evidence = args.state.parent
-    projected = project_daily_class_snapshots(evidence, args.day)
-    if action == "board":
-        try:
-            previous = read_daily_json(evidence.parent, evidence, args.day)["classes"]
-        except FileNotFoundError:
-            previous = {}
-    for name in sorted(names):
-        if name not in projected:
-            continue
-        snapshot, refs = projected[name]
-        if action == "board":
-            observed = instant(payload["observed_at"])
-            if observed < instant(snapshot["observed_at"]):
+
+    def build_updates(previous):
+        projected = project_daily_class_snapshots(evidence, args.day)
+        for name in sorted(names):
+            if name not in projected:
                 continue
-            at = observed.isoformat()
-            decision = decisions[name]
-            reason = decision["reason"]
-            if reason in DAILY_PENDING_REASONS:
+            snapshot, refs = projected[name]
+            if action == "board":
+                observed = instant(payload["observed_at"])
+                if observed < instant(snapshot["observed_at"]):
+                    continue
+                at = observed.isoformat()
+                reason = decisions[name]["reason"]
+                if reason not in DAILY_PENDING_REASONS and (
+                    reason != "ineligible_strength_or_temperature"
+                ):
+                    if (
+                        previous.get(name, {}).get("status") != "complete"
+                        or not any(
+                            gap["reason"] == "pending_rescan"
+                            for gap in snapshot["gaps"]
+                        )
+                    ):
+                        continue
+                    snapshot = incomplete_daily_snapshot(
+                        snapshot, "interrupted", "pending_rescan", at,
+                    )
+            elif action == "checkpoint":
+                _, (version, row_date, _, direction), reason = checkpoint
+                at = instant(payload["observed_at"])
+                if (
+                    snapshot["version_key"] != version
+                    or snapshot["data_date"] != row_date
+                    or (snapshot["direction"] is not None
+                        and snapshot["direction"] != direction)
+                    or at < instant(snapshot["observed_at"])
+                ):
+                    continue
                 snapshot = incomplete_daily_snapshot(
-                    snapshot, "pending_update", reason, at,
+                    snapshot, "interrupted", reason, at.isoformat(),
                 )
-            elif reason == "ineligible_strength_or_temperature":
-                snapshot = incomplete_daily_snapshot(snapshot, "not_selected", None, at)
-            elif (name not in previous or snapshot["status"] == "complete"
-                  or previous[name]["status"] != "complete"):
-                continue
-            else:
-                snapshot = incomplete_daily_snapshot(snapshot, "interrupted",
-                                                     "pending_rescan", at)
-        elif action == "checkpoint":
-            _, version, row_date, reason = checkpoint
-            at = instant(payload["observed_at"])
-            if (
-                snapshot["version_key"] != version or snapshot["data_date"] != row_date
-                or at < instant(snapshot["observed_at"])
-            ):
-                continue
-            snapshot = incomplete_daily_snapshot(
-                snapshot, "interrupted", reason, at.isoformat(),
-            )
-            snapshot["gaps"][0]["scope"] = args.scope_key
-        upsert_class(
-            evidence.parent, evidence, args.day, snapshot, pool_files=refs,
-            from_projection=True,
-        )
+                snapshot["gaps"][0]["scope"] = args.scope_key
+            yield snapshot, refs
+
+    sync_classes(
+        evidence.parent, evidence, args.day, build_updates, from_projection=True,
+    )
 
 
-def checkpoint_command(args, payload):
-    store = PageCheckpointStore(args.state.parent, args.day)
+def checkpoint_command(args, payload, state=None):
+    target = daily_checkpoint_target(args, payload, state) if state else None
+    binding = target[1] if target else [] if args.op != "status" else None
+    store = PageCheckpointStore(args.state.parent, args.day, binding=binding)
     scope = args.scope_key
     if args.op == "status":
         return store.load(scope) if scope else {"scopes": store.list_scopes()}
     observed = payload["observed_at"]
-    if args.op == "skip":
-        return store.skip_scope(scope, payload["reason"], observed_at=observed,
-                                hard_stop=payload.get("hard_stop") is True)
+    if args.op == "skip" or (args.op == "record" and "step_key" in payload):
+        before = store.load(scope) if target else {}
+        if args.op == "skip":
+            result = store.skip_scope(scope, payload["reason"], observed_at=observed,
+                                      hard_stop=payload.get("hard_stop") is True)
+            reason = (
+                "checkpoint_hard_stop" if result["hard_stop"] else "checkpoint_skipped"
+            )
+        else:
+            result = store.record_retry(
+                scope, payload["step_key"], payload["reason"],
+                duration_seconds=payload.get("duration_seconds", 0),
+                observed_at=observed,
+            )
+            reason = "retry_cap"
+        if target and (
+            (result["skipped"] and not before["skipped"])
+            or (result["hard_stop"] and not before["hard_stop"])
+        ):
+            args.checkpoint_failure = (*target, reason)
+        return result
     if args.op != "record":
         raise ValueError("checkpoint requires record, skip or status")
-    if "step_key" in payload:
-        return store.record_retry(
-            scope, payload["step_key"], payload["reason"],
-            duration_seconds=payload.get("duration_seconds", 0), observed_at=observed,
-        )
     if "page_index" in payload:
         state = store.record_page(scope, payload["page_index"], payload["rows"],
                                   **select_fields(payload, (
@@ -5520,7 +5586,8 @@ def main():
                 )
             elif args.action in ("checkpoint", "reuse") and not paused:
                 result = (
-                    checkpoint_command(args, payload) if args.action == "checkpoint"
+                    checkpoint_command(args, payload, state)
+                    if args.action == "checkpoint"
                     else reuse_command(state, args, payload, observed, launched_at)
                 )
             else:
@@ -5538,6 +5605,8 @@ def main():
                 archive_visual(
                     args, payload, result, observed, candidate, launched_at, state,
                 )
+                if args.action == "members" and candidate and result.get("complete"):
+                    reopen_delivery_gaps(args, state, candidate, payload["group"])
             save(args.state, state)
             status = result.get("status")
             if args.action == "reuse" and status == "login_security":

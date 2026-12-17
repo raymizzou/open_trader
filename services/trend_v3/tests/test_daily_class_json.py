@@ -1,5 +1,6 @@
 """Exercise the offline daily class JSON through its public entry points."""
 
+import fcntl
 import json
 import os
 import select
@@ -350,7 +351,10 @@ def test_idempotency_same_edition_completion_out_of_order_bounce_and_same_timest
     assert read_daily_json(reports, evidence, DAY) == retained
 
 
-def test_all_four_statuses_invalidation_multi_path_and_unbound_checkpoint(tmp_path):
+@pytest.mark.parametrize("full_reversal", [False, True])
+def test_all_four_statuses_invalidation_multi_path_and_unbound_checkpoint(
+    tmp_path, full_reversal,
+):
     reports, run = hourly_command(tmp_path / "states")
     evidence = reports / "_evidence"
     target = reports / DAY / f"{DAY}.json"
@@ -368,15 +372,17 @@ def test_all_four_statuses_invalidation_multi_path_and_unbound_checkpoint(tmp_pa
     assert classes["待更新"]["strength"] is None
     assert classes["待更新"]["temperature"] is None
     assert classes["待更新"]["direction"] is None
+    unproven = future("I", "DCE", 12)
+    del unproven["detail_source"]
     partial = run("members", membership(
-        COMMODITIES, f"{TRADE}T17:32", [future("ZN", "SHFE", 6)],
+        COMMODITIES, f"{TRADE}T17:32", [unproven],
         page_timestamp=STAMP, class_version="v2", subpool_directory=False,
         complete=False,
     ))
     assert partial["status"] == "partial"
     interrupted = read_daily_json(reports, evidence, DAY)["classes"][COMMODITIES]
     assert interrupted["status"] == "interrupted"
-    assert interrupted["gaps"][0]["reason"] == "partial_scan"
+    assert interrupted["gaps"][0]["reason"] == "missing_date_proof_on_signal"
     assert interrupted["assets"] == interrupted["observations"] == []
     assert interrupted["completed_at"] is None
 
@@ -395,19 +401,24 @@ def test_all_four_statuses_invalidation_multi_path_and_unbound_checkpoint(tmp_pa
         "未绑定", f"{TRADE}T17:39", [],
     ))["status"] in {"unverified", "version_unverified"}
     incomplete_board = run("board", board(
-        f"{TRADE}T18:01", mark("17:59"), [commodity], complete=False,
+        f"{TRADE}T18:01", mark("17:59"), [commodity | {"version": None}],
+        complete=False,
     ), hour="18", options=("--builtin-calendars",))
     assert incomplete_board["status"] == "partial"
     assert target.read_bytes() == before
 
-    reversed_parent = commodity | {"strength": 85, "temperature": "热", "version": "v3"}
-    run("board", board(f"{TRADE}T19:01", mark("18:59"),
-                      [reversed_parent, flat, updating]), hour="19",
+    reversed_parent = commodity | {"strength": 85, "temperature": "热"}
+    changed_rows = (
+        [reversed_parent, flat, updating] if full_reversal else [reversed_parent]
+    )
+    run("board", board(f"{TRADE}T19:01", mark("18:59"), changed_rows,
+                      complete=full_reversal), hour="19",
         options=("--builtin-calendars",))
     changed = read_daily_json(reports, evidence, DAY)["classes"][COMMODITIES]
     assert changed["status"] in {"pending_update", "interrupted"}
     assert changed["assets"] == changed["observations"] == []
     assert changed["completed_at"] is None
+    assert changed["version_key"] == ["class", "v2"]
 
     reports, run = hourly_command(tmp_path / "paths")
     evidence = reports / "_evidence"
@@ -465,16 +476,19 @@ def test_all_four_statuses_invalidation_multi_path_and_unbound_checkpoint(tmp_pa
     ]
 
     direct = member(
-        "BTC-USD", market="加密币", instrument_type="crypto spot", data_date=TRADE,
+        "BTC/USDT", market="加密币", instrument_type="crypto spot", data_date=TRADE,
         temperature="寒", strength=15, signals=["凉转寒"],
         detail_source="frames/BTC-detail.png",
-    ) | {"code": "BTC-USD", "currency": "USD"}
+    ) | {"code": "BTC/USDT", "currency": "USDT"}
     assert run("members", membership(
         "BTC", f"{TRADE}T17:36", [direct], page_timestamp=STAMP, class_version="v2",
-        subpool_directory=False, directory_group="加密币", breadcrumb="金融资产 > 加密币",
+        subpool_directory=False, directory_group="加密币",
+        breadcrumb="金融资产 > 加密币",
     ))["complete"]
     assets = read_daily_json(reports, evidence, DAY)["classes"]["BTC"]["assets"]
-    assert [row["path"] for row in assets] == [["金融资产", "加密币", "BTC"]]
+    [crypto] = assets
+    assert crypto["path"] == ["金融资产", "加密币", "BTC"]
+    assert crypto["code"] == crypto["instrument_id"] == "BTC/USDT"
     withdrawal = board(f"{TRADE}T18:01", mark("17:59"), [hk, equity_options, btc])
     withdrawal["applicability"]["targets"]["HK"] = None
     withdrawal["applicability"]["target_evidence"]["HK"] = {"state": "unknown"}
@@ -556,7 +570,13 @@ def test_commodity_futures_1214_raw_codes_exclude_oi_and_signal_missing_detail_b
             assert [(gap["scope"], gap["reason"]) for gap in item["gaps"]] == [
                 (f"{COMMODITIES}/I", "missing_date_proof_on_signal"),
             ]
-            continue
+            correction = membership(
+                COMMODITIES, f"{TRADE}T17:42", hits + quiet, page_timestamp=STAMP,
+                class_version=mark("17:40"), subpool_directory=False,
+            )
+            assert run("members", correction)["complete"]
+            item = read_daily_json(reports, evidence, DAY)["classes"][COMMODITIES]
+            assert run("members", correction)["status"] == "unverified"
         assert item["status"] == "complete" and item["gaps"] == []
         assert [
             (row["code"], row["instrument_id"], row["market"], row["strength"])
@@ -596,7 +616,8 @@ def test_hk_etf_stuck_and_external_render_icloud_broker_failures_do_not_block_co
         "sys.addaudithook(guard)\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("PYTHONPATH", f"{guard}{os.pathsep}{os.environ['PYTHONPATH']}")
+    paths = [str(guard), str(SERVICE / "src"), os.environ.get("PYTHONPATH")]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, paths)))
     reports, run = hourly_command(tmp_path / "home")
     hk = group(NAME, market="HK", data_date=TRADE, strength=13,
                temperature="凉", version="v2")
@@ -661,6 +682,8 @@ def test_redaction_separates_raw_evidence_and_preserves_single_commit_binding_ch
     candidate = old["observations"][0]
     forbidden = [
         candidate | {"name": "/Users/example/credentials.json"},
+        candidate | {"name": "token=demo12345"},
+        candidate | {"signals": ["session_token=demo12345"]},
         candidate | {"code": "Bearer fixture-sensitive-token"},
         candidate | {"path": ["商品期货", "frames/7500-detail.png"]},
         candidate | {"signals": ["api_key=fixture-sensitive-token"]},
@@ -715,6 +738,13 @@ def test_redaction_separates_raw_evidence_and_preserves_single_commit_binding_ch
     assert "RB" == json.loads((pool / latest_members[0]).read_bytes())[
         "record"
     ]["members"][0]["instrument_id"]
+    held = first_record.with_name(".tmp-held-historical")
+    first_record.rename(held)
+    path.write_bytes(b"{")
+    assert collection_cli(tmp_path, "rebuild-daily-json").returncode != 0
+    assert path.read_bytes() == b"{"
+    held.rename(first_record)
+    assert collection_cli(tmp_path, "rebuild-daily-json").returncode == 0
 
 
 def test_interrupted_first_and_update_writes_post_replace_crash_and_retry(
@@ -942,11 +972,165 @@ def test_multi_path_same_instrument_and_missing_asset_code_rules(tmp_path):
             assert {gap["reason"] for gap in saved["gaps"]} == {
                 "missing_candidate_code",
             }
-        else:
-            assert saved["status"] == "complete"
-            [asset] = saved["assets"]
-            assert asset["name"] is None
-            assert asset["code"] == "3032.HK"
-            assert asset["path"] == expected_paths[0]
-            assert asset["paths"] == expected_paths
-            assert saved["observations"] == [] and saved["gaps"] == []
+            hit["code"] = "3032.HK"
+            for minute, child in enumerate(subpools, start=35):
+                result = run("members", membership(
+                    NAME, f"{TRADE}T17:{minute}", [hit], class_version="v2",
+                    page_timestamp=STAMP, page="subpool_components", subpool=child,
+                    subpool_identity=["HK", "etf_group", child],
+                ))
+            assert result["complete"]
+            document = read_daily_json(reports, reports / "_evidence", DAY)
+            saved = document["classes"][NAME]
+        assert saved["status"] == "complete"
+        [asset] = saved["assets"]
+        assert asset["name"] is None
+        assert asset["code"] == "3032.HK"
+        assert asset["path"] == expected_paths[0]
+        assert asset["paths"] == expected_paths
+        assert saved["observations"] == [] and saved["gaps"] == []
+
+
+def test_rejects_whole_board_before_writing_a_binding(tmp_path):
+    reports, run = hourly_command(tmp_path)
+    parent = commodity_parent()
+    submit_boards(run, parent)
+    assert submit_commodities(run, [future("ZN", "SHFE", 6)])["complete"]
+    target = reports / DAY / f"{DAY}.json"
+    bindings = reports / "_evidence/.daily-json/bindings" / DAY
+    before = target.read_bytes(), set(bindings.iterdir())
+    rows = [
+        group(name, strength=50, data_date=TRADE, version=version)
+        for name, version in (("A", "v3"), ("Z", "/Users/example/secret"))
+    ]
+    with pytest.raises(AssertionError, match="sensitive"):
+        run("board", board(f"{TRADE}T18:01", mark("17:59"), rows), hour="18")
+    assert (target.read_bytes(), set(bindings.iterdir())) == before
+
+
+def test_same_class_withdrawal_observes_concurrent_completion(tmp_path):
+    reports = tmp_path.resolve()
+    evidence = reports / "_evidence"
+    projected, entered = Event(), Event()
+    snapshot = class_snapshot(COMMODITIES)
+
+    def complete(previous):
+        assert previous == {}
+        with (evidence / ".daily-json" / f"{DAY}.lock").open() as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        projected.set()
+        assert entered.wait(timeout=5)
+        yield snapshot, []
+
+    def withdraw(previous):
+        assert previous[COMMODITIES]["status"] == "complete"
+        yield snapshot | {"status": "interrupted", "completed_at": None}, []
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(daily_class_store.sync_classes, reports, evidence, DAY,
+                            complete, from_projection=True)
+        assert projected.wait(timeout=5)
+        second = pool.submit(daily_class_store.sync_classes, reports, evidence, DAY,
+                             withdraw, from_projection=True)
+        entered.set()
+        assert first.result(timeout=10)[COMMODITIES]["changed"]
+        assert second.result(timeout=10)[COMMODITIES]["changed"]
+    saved = read_daily_json(reports, evidence, DAY)
+    assert saved["classes"][COMMODITIES]["status"] == "interrupted"
+
+
+def test_checkpoint_scope_and_old_retry_cap(tmp_path):
+    reports, run = hourly_command(tmp_path)
+    evidence = reports / "_evidence"
+    parent = group(NAME, market="HK", data_date=TRADE, strength=86,
+                   temperature="温", version="v2")
+    submit_boards(run, parent)
+    rows = [subpool_row(child, 85, "温", kind="etf_group") for child in ("A", "B")]
+
+    def scan(clock, members, **extra):
+        return run("members", membership(
+            NAME, f"{TRADE}T{clock}", members, **extra,
+        ), hour=clock[:2])
+
+    scan("17:32", rows, page_timestamp=STAMP, class_version="v2")
+    scan("17:33", [member("3032.HK", market="HK", data_date=None, strength=50)],
+         page_timestamp=STAMP, class_version="v2", page="subpool_components",
+         subpool="A", subpool_identity=["HK", "etf_group", "A"])
+
+    def retry(scope, clock):
+        return run("checkpoint", {
+            "step_key": "scroll", "reason": "fixture timeout",
+            "observed_at": mark(clock),
+        }, hour=clock[:2], options=("--op", "record", "--scope-key", scope))
+
+    def saved():
+        return read_daily_json(reports, evidence, DAY)["classes"][NAME]
+
+    before = saved()
+    assert not retry(f"{NAME}/A", "17:34")["retry_cap_reached"]
+    assert retry(f"{NAME}/A", "17:35")["retry_cap_reached"]
+    assert saved() == before
+    for scope in (f"/{NAME}", f"{NAME}/", f"{NAME}/../B", f"{NAME}//B"):
+        with pytest.raises(AssertionError, match="invalid checkpoint scope"):
+            retry(scope, "17:36")
+    assert not retry(f"{NAME}/B", "17:37")["retry_cap_reached"]
+    assert retry(f"{NAME}/B", "17:38")["retry_cap_reached"]
+    assert saved()["gaps"][0]["scope"] == f"{NAME}/B"
+    assert saved()["gaps"][0]["reason"] == "retry_cap"
+    listed = run("checkpoint", None, options=("--op", "status"))
+    assert listed["scopes"] == [f"{NAME}/A", f"{NAME}/B"]
+    checkpoint_dir = evidence / DAY / "checkpoints"
+    assert len(list(checkpoint_dir.glob("*.json"))) == 2
+
+    page = mark("17:59")
+    run("board", board(f"{TRADE}T18:01", page, [parent | {"version": "v3"}]),
+        hour="18", options=("--builtin-calendars",))
+    scan("18:02", rows, page_timestamp=page, class_version="v3")
+    before = saved()
+    fresh = retry(f"{NAME}/B", "18:03")
+    assert not fresh["retry_cap_reached"] and len(fresh["retries"]) == 1
+    assert saved() == before and saved()["source_version"] == "v3"
+
+
+def test_withdrawn_child_interrupts_completed_projection(tmp_path):
+    reports, run = hourly_command(tmp_path)
+    parent = group(NAME, market="HK", data_date=TRADE, strength=86,
+                   temperature="温", version="v2")
+    submit_boards(run, parent)
+    first, second = [
+        subpool_row(child, 85, "温", kind="etf_group") for child in ("A", "B")
+    ]
+
+    def scan(clock, rows, **extra):
+        return run("members", membership(
+            NAME, f"{TRADE}T{clock}", rows, page_timestamp=STAMP,
+            class_version="v2", **extra,
+        ))
+
+    scan("17:32", [first, second])
+    scan("17:33", [member("3032.HK", market="HK", data_date=None, strength=50)],
+         page="subpool_components", subpool="A",
+         subpool_identity=["HK", "etf_group", "A"])
+    scan("17:34", [first | {"withdrawn": True}], complete=False)
+    leaf = member("3033.HK", market="HK", data_date=None, strength=50)
+    result = scan("17:35", [leaf], page="subpool_components", subpool="B",
+                  subpool_identity=["HK", "etf_group", "B"])
+    assert result["complete"]
+    saved = read_daily_json(reports, reports / "_evidence", DAY)["classes"][NAME]
+    assert saved["status"] == "interrupted"
+    assert [gap["reason"] for gap in saved["gaps"]] == ["member_withdrawn"]
+
+
+def test_rebuild_rejects_omitting_an_entire_committed_class(tmp_path):
+    reports, run = hourly_command(tmp_path)
+    submit_boards(run, commodity_parent())
+    assert submit_commodities(run, [future("ZN", "SHFE", 6)])["complete"]
+    run("board", board(f"{TRADE}T18:01", mark("17:59"), [
+        group("B", strength=50, data_date=TRADE, version="v3"),
+    ]), hour="18")
+    target = reports / DAY / f"{DAY}.json"
+    assert set(read_in_new_process(target)["classes"]) == {COMMODITIES, "B"}
+    target.write_bytes(b"{")
+    assert collection_cli(tmp_path, "rebuild-daily-json").returncode != 0
+    assert target.read_bytes() == b"{"
