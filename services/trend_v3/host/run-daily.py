@@ -336,11 +336,16 @@ def hourly_prompt(
     recovery = ""
     if window_recovery:
         recover = window_recovery_command(round_dir, "recover-collection")
+        claim_refresh = window_recovery_command(round_dir, "claim-refresh")
         recovery = (
             "先核对每一步应取得的现场证据。打开、刷新、母榜、分页、成分和持仓搜索"
             "明确失败或等待到期时立即提交。无 JSON 也要用小时命令判断。\n"
             f"{command} collection-check --op <步骤> --outcome <结果>\n"
-            "步骤及结果取值见同版 Skill。已有画面用 collection-check 提交。"
+            "母榜刷新前只用本轮命令领取一次点击权。\n"
+            f"{claim_refresh}\n"
+            "仅 refresh_once 且未过 slot_end 才点一次底栏「刷新」。"
+            "仅确认未送达时带返回的 token 执行 --not-sent；其余只读。"
+            "步骤及结果取值见同版 Skill。已有画面用原取证命令提交一次。"
             "返回 diagnose 时先只读核实阻断。两次无响应的只读复核后，"
             "由助手登记额度并最小化调出一次。仍无进展且原步未触顶时续同一次恢复。\n"
             f"{recover} --proof <本轮私有证明>\n"
@@ -360,8 +365,8 @@ def hourly_prompt(
         f"Read {home / '.config/trend-animals/daily-report-sop.md'} and {skill}. "
         f"小时视觉观察 {at.isoformat(timespec='minutes')}。"
         "先读小时暂停状态。仅在允许时按同版日报技能的「小时视觉观察」，"
-        "读官方微信趋势动物Pro 的金融资产母榜前，先点一次底栏「刷新」，"
-        "等页头与可见行稳定。结果未知或已送达的刷新禁止重发。"
+        "核对官方微信趋势动物Pro 的金融资产母榜页头与可见行，读到稳定后再取证。"
+        "结果未知或已送达的刷新禁止重发。"
         "核对版次基准并核对本轮可刊用事实。"
         "按同版 Skill 在 board 前接入已核实的市场归属与报告日 "
         "applicability targets/target_evidence，"
@@ -373,11 +378,13 @@ def hourly_prompt(
         f"小时命令: {command}\n"
         f"{gate}{recovery}\n"
         f"{hourly_capture_prompt(command)}"
+        "probe、board、members 和 checkpoint 各提交一次。每次先读 stderr 的"
+        " collection-progress 决定，再续采、待核或停止。"
         "已有同启动完整母榜基线时可先交首屏给 probe，"
-        "返回 unchanged 跳过其余母榜翻页；仅无基线或返回 scan_required: true 时"
-        "滚完整榜交 board 和本轮画面 JSON，遇暂停或无效状态立即停手。"
-        "只下钻返回的类，"
-        "逐一提交 members 和同轮现场 JSON。\n"
+        "仅 continue 且返回 unchanged 跳过其余母榜翻页；"
+        "仅无基线或返回 scan_required: true 时滚完整榜交 board 和本轮画面 JSON。"
+        "遇暂停或无效状态立即停手，按同一决定停止或诊断并恢复，再决定是否留缺。"
+        "无可用画面时用 collection-check，不重交同一份证据。\n"
         "另按同版 Skill「原 tab 逐只等待持仓指标更新」运行 SOP 的 "
         "generate.py held-exit-targets；独立于母榜阈值、类更新与 08:00；"
         "无持仓跳过，只补未解决标的，"
@@ -409,7 +416,7 @@ def hourly_prompt(
 def prepare_collection_slot(home, day, at):
     try:
         daily_wechat_probe.prepare_collection_slot(home, day, at)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         # A visual notice can still collect or publish without a recovery grant.
         pass
 
@@ -426,7 +433,7 @@ def authorize_collection_notice(home, day, launch, at, notice, now):
         daily_wechat_probe.authorize_collection_window(
             home, day, launch, at, now, ordinary=ordinary, login=login,
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         # The notice was already delivered. A failed grant cannot replay it.
         pass
 
@@ -2878,15 +2885,22 @@ def replace_tab(home, root, day, now, *, clock=None, force=False, result_json=Fa
         ) from None
 
 
-def reopen_wechat_window(timeout=OPEN_TREND_PRO_TIMEOUT, *, running_only=False):
+def reopen_wechat_window(
+    timeout=OPEN_TREND_PRO_TIMEOUT, *, running_only=False, slot_end=None,
+):
     if running_only:
+        if slot_end is None:
+            return False
         deadline = time.monotonic() + timeout
         pid = daily_wechat_probe.official_wechat_main(timeout=timeout)
+        current = daily_wechat_probe.probe_wechat_window(
+            expected_pid=pid, timeout=max(0, deadline - time.monotonic()),
+        )
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if remaining <= 0 or current.status != "mini_program_closed":
             return False
         opened = daily_wechat_probe.running_window_action(
-            "open", pid, None, timeout=remaining,
+            "open", pid, current.main_window_key, timeout=remaining, slot_end=slot_end,
         )
         return isinstance(opened, dict) and opened.get("status") == "opened"
     script = (
@@ -2970,6 +2984,9 @@ def replacement_window_allowed(probe, state, at):
 
 
 def ordinary_replacement_prompt(home, at):
+    root = home / ".local/share/trend-animals"
+    if at.hour == 16 and not recovery_tab_available(home, root, at.date().isoformat()):
+        return partial(hourly_prompt, recovery_allowed=False)
     directory = home / ".config/trend-animals/daily-state"
     probe_path = directory / daily_wechat_probe.PROBE_STATE
     probe = safe_wechat_probe()
@@ -3082,12 +3099,14 @@ def observe_wechat(home, root, probe_path, visual, day, at):
     if attempt_reopen:
         try:
             daily_wechat_probe.claim_collection_window(home, day, at, now=at)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             attempt_reopen = False
     if attempt_reopen:
         try:
+            slot = at.replace(minute=0, second=0, microsecond=0)
             reopen_wechat_window(
                 running_only=initial_probe.status == "mini_program_closed",
+                slot_end=slot + timedelta(hours=1),
             )
         except Exception:
             pass

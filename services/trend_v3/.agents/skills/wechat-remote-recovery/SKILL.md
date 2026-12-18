@@ -141,7 +141,7 @@ directory with the observed `step`, `outcome`, zoned `observed_at` and measured
 `duration_seconds`. Include the original `scope_key` for a checkpoint. Confirm
 `tool_available` and `screen_verified`, and record `security_prompt` and
 `user_active` from fresh observations. These fields describe the screen.
-The host independently checks authorization, window identity and the budget.
+Include the official `wechat_pid` and `approved_window_key` (PID:number) from the same observation. For a closed mini-program, bind the main window instead. The read-only probe with the verified `expected_pid` returns the target `window_key` or `main_window_key` for this check. The host validates the observation against the active launch and original hour.
 
 The helper raises a unique existing target or opens a confirmed closed target.
 Opening binds the official running PID and main window and rechecks each
@@ -173,10 +173,10 @@ the same round state and quota. Keep the exact owner-only round directory.
 
 ```sh
 "$pinned_python" "$service_root/host/daily_wechat_probe.py" recover-unresponsive \
-  --state "$round_evidence/unresponsive-recovery.json"
+  --state "$round_evidence/unresponsive-recovery.json" --proof "$claim_proof"
 ```
 
-The command rechecks the official main PID and unique foreground mini-program,
+Supply the same fresh failure proof after `window_adjusted`, with two read-only checks, an ineffective adjustment, and time and attempts remaining. The command rechecks the official PID and unique foreground target,
 closes only that window and calls the restricted same-release opener once. It
 checks that the main window survives and a different mini-program window is
 visible without a login prompt. On `recovered`, verify actual progress before
@@ -190,7 +190,7 @@ same one-attempt limit for an already-authorized round.
 
 1. Use the compatibility phases only with the current authorization and
    existing proof that a permitted minimize/restore was ineffective. Verify
-   the single approved foreground target and its File menu Close Window action.
+   the single approved foreground target and its File menu Close Window action. Use the same fresh failure and budget proof as the scheduled close flow.
 2. Use the same release's `host/daily_wechat_probe.py` with the pinned Python.
    Use one fixed `unresponsive-recovery.json` path in this round's private
    evidence directory through any tab move. Keep the directory owner-only and
@@ -219,13 +219,13 @@ same one-attempt limit for an already-authorized round.
    `closed` and `verify`. The probe must still see the original official
    main window after close. After `reopen_once` run the same-release
    [open_trend_pro.swift](./scripts/open_trend_pro.swift) once with
-   `--running-pid` and the verified official main PID. Any other
+   `--running-pid <PID> <main-window-key> <original-slot-end-unix-seconds>`. The helper checks that deadline before each press. Any other
    assistant or probe result, including `already_open` at this stage, stops recovery.
-4. After the helper returns `opened`, use the read-only probe and actually
-   refresh the Financial Assets board. Scroll and verify an overlapping row
+4. After the helper returns `opened`, use the read-only probe and check
+   the Financial Assets board. Before any new refresh, obtain `refresh_once` from the notice’s shared `claim-refresh` command. Scroll and verify an overlapping row
    between adjacent views. Submit `verify` with the fresh common proof including
    the new `foreground_window_key`, and record `reopen_status: "opened"`,
-   `board_group: "金融资产"`, `board_refreshed: true`, the actual zoned
+   `board_group: "金融资产"`, previously confirmed or newly authorized `board_refreshed: true`, the actual zoned
    `board_observed_at`, and the positive count of `overlapping_rows`.
    Resume the current checkpoint only on `recovered`. Full board coverage
    still requires the normal head-to-tail verification.

@@ -281,6 +281,10 @@ The hourly `collection-check` action decides whether to continue, diagnose,
 leave a gap pending, or stop. It accepts a failed step even when the reader
 produces no input file. The normal evidence validators still check a supplied
 observation. No error-message list decides whether to recover.
+Normal observation commands emit a `collection-progress` decision on stderr
+and keep their original JSON on stdout. The notice requires reading the decision
+before continuing. `claim-refresh` records the refresh attempt in the same
+hourly state. A replacement tab cannot replay an issued or unknown refresh.
 
 The private `daily-state` directory holds one collection-window record for
 each report date and original hour. The host spends the same opportunity as

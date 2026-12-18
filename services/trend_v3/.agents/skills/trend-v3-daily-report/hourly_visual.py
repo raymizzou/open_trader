@@ -5397,11 +5397,13 @@ def checkpoint_command(args, payload, state=None):
     if args.op != "record":
         raise ValueError("checkpoint requires record, skip or status")
     if "page_index" in payload:
+        pages = len(store.load(scope)["pages"])
         state = store.record_page(scope, payload["page_index"], payload["rows"],
                                   **select_fields(payload, (
                                       "overlap_rows", "expected_total", "observed_at",
                                       "duration_seconds", "finalize",
                                   )))
+        args.page_progress = len(state["pages"]) > pages
         if not payload.get("finalize") or state["gaps"]:
             return state
     elif payload.get("finalize") is not True:
@@ -5644,8 +5646,14 @@ def collection_row_keys(record):
     }
 
 
-def collection_observation(args, payload, result, slot, observed, archived):
-    status = result["status"]
+def collection_observation(args, payload, result, slot, observed, archived, active):
+    status = result.get("status")
+    if args.action == "checkpoint" and status != "login_security":
+        return collection_progress(
+            "page", active=active and not result["hard_stop"],
+            complete=result["complete"] or getattr(args, "page_progress", False),
+            exhausted=result["skipped"],
+        )
     complete = status in {
         "unchanged", "board_already_observed", "older_version",
         "baseline", "current", "complete", "series_pending", "subpools_pending",
@@ -5664,9 +5672,13 @@ def collection_observation(args, payload, result, slot, observed, archived):
         }
         complete = bool(collection_row_keys(current) - seen)
     return collection_progress(
-        args.action, active=status not in {"login_security", "stale_slot"},
+        args.action, active=active and status not in {"login_security", "stale_slot"},
         complete=complete,
-    ) | {"observation": result}
+    )
+
+
+def print_collection_progress(progress):
+    print("collection-progress " + json.dumps(progress), file=sys.stderr)
 
 
 def prepare_capture(home, root, args, slot):
@@ -5918,6 +5930,9 @@ def main():
         parser.error("--builtin-calendars is only valid for board or probe")
     slot = instant(args.slot)
     checking = args.action == "collection-check"
+    step = args.action if args.action in ("board", "probe", "members") else None
+    if args.action == "checkpoint" and args.op in ("record", "skip"):
+        step = "page"
     try:
         if not checking and (args.outcome is not None or args.diagnostic is not None):
             raise ValueError("failure details are only for collection-check")
@@ -5965,6 +5980,7 @@ def main():
                 print(json.dumps(collection_progress(args.op, active=False)))
                 return 0
             args.action = args.op
+            step = args.op
         if args.action in ("prepare-capture", "stage-frames"):
             try:
                 if args.action == "prepare-capture":
@@ -5999,7 +6015,8 @@ def main():
                 )
         elif not (observed and slot <= observed < slot + timedelta(hours=1)):
             raise ValueError("visual evidence is outside its slot")
-        if checking and not launched_at <= observed <= current_time():
+        active = step is not None and active_collection_wake(home, args, slot, receipt)
+        if (checking or active) and not launched_at <= observed <= current_time():
             raise ValueError("collection observation is outside its active launch")
         if args.state.resolve() == args.input.resolve():
             raise ValueError("visual input and state paths must differ")
@@ -6043,9 +6060,9 @@ def main():
                 archived = archive_visual(
                     args, payload, result, observed, candidate, launched_at, state,
                 )
-            if checking:
+            if step:
                 progress = collection_observation(
-                    args, payload, result, slot, observed, archived,
+                    args, payload, result, slot, observed, archived, active,
                 )
             save(args.state, state)
             status = result.get("status")
@@ -6060,8 +6077,12 @@ def main():
         if args.state.parent.name == "_evidence":
             sync_daily_json_from_hourly(args, payload, result, state)
         if checking:
-            result = progress
+            result = progress | {"observation": result}
+        elif step:
+            print_collection_progress(progress)
     except (OSError, ValueError, TypeError, AttributeError) as error:
+        if step:
+            print_collection_progress(collection_progress(step, active=False))
         print(f"Hourly visual evidence rejected: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False))

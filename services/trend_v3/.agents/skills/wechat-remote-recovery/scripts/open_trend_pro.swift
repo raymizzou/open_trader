@@ -1052,10 +1052,18 @@ struct RunningWindow {
     let blocked: Bool
 }
 
+func inSlot<T>(_ end: Double, now: () -> Double = { Date().timeIntervalSince1970 },
+               _ action: () -> T) throws -> T {
+    guard end.isFinite, now() < end else {
+        throw OpenerError.invalidWindow("window recovery slot expired")
+    }
+    return action()
+}
+
 func openRunningOnly(
     pid: Int32,
     read: () throws -> RunningWindow,
-    controls: (Set<String>) throws -> [() -> Bool],
+    controls: (Set<String>) throws -> [() throws -> Bool],
     settle: (TimeInterval) -> Void,
     opened: () -> WindowCandidate?
 ) throws -> WindowCandidate {
@@ -1072,7 +1080,7 @@ func openRunningOnly(
             throw OpenerError.invalidWindow("bound WeChat window changed or is blocked")
         }
         let matches = try controls(labels)
-        guard matches.count == 1, matches[0]() else {
+        guard matches.count == 1, try matches[0]() else {
             throw OpenerError.invalidWindow("current control or its action is unverified")
         }
         settle(delay)
@@ -1173,7 +1181,8 @@ func safeWindowControls(_ window: AXUIElement, labels: Set<String>) throws -> [A
     return matches
 }
 
-func restoreRunningWindow(pid: Int32, targetPID: Int32, targetNumber: Int, adjust: Bool) throws {
+func restoreRunningWindow(pid: Int32, targetPID: Int32, targetNumber: Int,
+                          adjust: Bool, slotEnd: Double) throws {
     guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
         throw OpenerError.permissionDenied("readable official WeChat controls are required")
     }
@@ -1207,8 +1216,10 @@ func restoreRunningWindow(pid: Int32, targetPID: Int32, targetNumber: Int, adjus
     }
     if adjust {
         guard isTrendProWindow(target), axAttribute(window, kAXMinimizedAttribute) as? Bool == false,
-              AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString,
-                                           kCFBooleanTrue) == .success else {
+              try inSlot(slotEnd, {
+                  AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString,
+                                               kCFBooleanTrue)
+              }) == .success else {
             throw OpenerError.invalidWindow("mini-program minimize outcome is unknown")
         }
         pumpRunLoop(for: 0.15)
@@ -1218,12 +1229,16 @@ func restoreRunningWindow(pid: Int32, targetPID: Int32, targetNumber: Int, adjus
         }
     }
     if axAttribute(window, kAXMinimizedAttribute) as? Bool == true {
-        guard AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString,
-                                           kCFBooleanFalse) == .success else {
+        guard try inSlot(slotEnd, {
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString,
+                                         kCFBooleanFalse)
+        }) == .success else {
             throw OpenerError.invalidWindow("mini-program restore outcome is unknown")
         }
     } else {
-        guard AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success else {
+        guard try inSlot(slotEnd, {
+            AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        }) == .success else {
             throw OpenerError.invalidWindow("mini-program raise outcome is unknown")
         }
     }
@@ -1234,11 +1249,14 @@ func restoreRunningWindow(pid: Int32, targetPID: Int32, targetNumber: Int, adjus
     emitJSON(["status": adjust ? "adjusted" : "raised", "window_number": targetNumber])
 }
 
-func runRunningOnly(pid: Int32) throws {
+func runRunningOnly(pid: Int32, mainKey: String, slotEnd: Double) throws {
     guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
         throw OpenerError.permissionDenied("readable official WeChat controls are required")
     }
     let main = try runningOnlyMain(pid: pid)
+    guard mainKey == "\(pid):\(main.windowNumber)" else {
+        throw OpenerError.invalidWindow("main window changed since the observation")
+    }
     let target = try openRunningOnly(
         pid: pid,
         read: {
@@ -1262,7 +1280,9 @@ func runRunningOnly(pid: Int32) throws {
                           )?.windowNumber == fresh.windowNumber else {
                         return false
                     }
-                    return AXUIElementPerformAction(control, kAXPressAction as CFString) == .success
+                    return try inSlot(slotEnd) {
+                        AXUIElementPerformAction(control, kAXPressAction as CFString) == .success
+                    }
                 }
             }
         },
@@ -1326,6 +1346,25 @@ func runningOnlySelfTest() throws {
     emitJSON(["status": "PASS", "ui_events": 0, "presses": counts])
 }
 
+func slotBoundarySelfTest() throws {
+    var now = 9.0
+    var pressed = 0
+    let result = try? openRunningOnly(
+        pid: 42, read: { RunningWindow(pid: 42, number: 8, blocked: false) },
+        controls: { _ in [{ try inSlot(10, now: { now }) { pressed += 1; return true } }] },
+        settle: { now += $0 }, opened: { nil }
+    )
+    var adjusted = 0
+    var raised = 0
+    now = 9
+    try inSlot(10, now: { now }) { adjusted += 1 }
+    now = 10
+    _ = try? inSlot(10, now: { now }) { adjusted += 1 }
+    _ = try? inSlot(10, now: { now }) { raised += 1 }
+    try expect(result == nil, "expired open succeeded")
+    emitJSON(["status": "PASS", "ui_events": 0, "open": pressed, "adjust": adjusted, "raise": raised])
+}
+
 func main() -> Int32 {
     var selfTest = false
     var dryRun = false
@@ -1342,12 +1381,17 @@ func main() -> Int32 {
             try runningOnlySelfTest()
             return 0
         }
-        if args.count == 2, args[0] == "--running-pid", let pid = Int32(args[1]), pid > 0 {
-            try runRunningOnly(pid: pid)
+        if args == ["--self-test-slot-boundary"] {
+            try slotBoundarySelfTest()
             return 0
         }
-        if args.count == 3, ["--restore-running-window", "--adjust-running-window"].contains(args[0]),
-           let pid = Int32(args[1]), pid > 0 {
+        if args.count == 4, args[0] == "--running-pid", let pid = Int32(args[1]), pid > 0,
+           let slotEnd = Double(args[3]) {
+            try runRunningOnly(pid: pid, mainKey: args[2], slotEnd: slotEnd)
+            return 0
+        }
+        if args.count == 4, ["--restore-running-window", "--adjust-running-window"].contains(args[0]),
+           let pid = Int32(args[1]), pid > 0, let slotEnd = Double(args[3]) {
             let key = args[2].split(separator: ":")
             guard key.count == 2, let targetPID = Int32(key[0]), let number = Int(key[1]),
                   targetPID > 0, number > 0 else {
@@ -1355,7 +1399,7 @@ func main() -> Int32 {
             }
             try restoreRunningWindow(
                 pid: pid, targetPID: targetPID, targetNumber: number,
-                adjust: args[0] == "--adjust-running-window"
+                adjust: args[0] == "--adjust-running-window", slotEnd: slotEnd
             )
             return 0
         }

@@ -416,7 +416,7 @@ def capture_command(prompt):
     return shlex.split(entry[1])
 
 
-def run_capture_command(host, command, now, *, error=None):
+def run_capture_command(host, command, now, *, error=None, progress=False):
     clock = """
 import datetime
 import pathlib
@@ -445,6 +445,10 @@ raise SystemExit(main())
         assert result.returncode == 1 and error in result.stderr, result.stderr
         return
     assert result.returncode == 0, result.stderr
+    if progress:
+        record = next(line for line in result.stderr.splitlines()
+                      if line.startswith("collection-progress "))
+        return json.loads(result.stdout), json.loads(record.split(" ", 1)[1])
     return json.loads(result.stdout)
 
 
@@ -500,6 +504,10 @@ def test_capture_preserves_unique_slot_and_launch(host, replacement):
     )
     no_wake = third.copy()
     no_wake[no_wake.index("--slot") + 1] = "2026-12-02T09:00+08:00"
+    run_capture_command(
+        host, no_wake, "2026-12-02T09:10+08:00", error="frozen-only preparation",
+    )
+    no_wake.remove("--frozen-only")
     run_capture_command(
         host, no_wake, "2026-12-02T09:10+08:00", error="reserved hourly wake",
     )
@@ -2031,6 +2039,47 @@ def test_progress_distinguishes_unchanged_from_incomplete_scan(host):
     complete = check("board", board("2026-12-01T23:06:00", page, low))
     assert complete["observation"]["candidates"] == []
     assert complete["decision"] == "continue"
+
+
+def test_every_scheduled_observation_decides_before_skip(host):
+    evening_visual_scans(host)
+    host.tick("2026-12-01T23:00:00")
+    notice = host.actions.events[-1][1]
+    command = shlex.split(re.search(r"^小时命令: (.+)$", notice, re.M)[1])
+    path = host.root / "original-entry.json"
+    now = "2026-12-01T23:15+08:00"
+
+    def submit(action, payload, decision):
+        host.write_private(path, payload)
+        output, progress = run_capture_command(
+            host, [*command, action, str(path)], now, progress=True,
+        )
+        assert progress == {"step": action, "decision": decision}
+        assert "decision" not in output
+        return output
+
+    page = "2026-12-01T22:30+08:00"
+    row = group("A", version="a2", temperature="温")
+    head = board("2026-12-01T23:02:00", page, [row], complete=False)
+    wrong_group = submit("board", head | {"group": "未核实"}, "diagnose")
+    assert wrong_group["status"] == "unverified"
+    assert submit("probe", head, "continue")["scan_required"]
+    assert submit("board", head, "continue")["status"] == "partial"
+    pool = visual_pool(host, visual_launch(host))
+    before = snapshot_pool(pool)
+    replay = head | {"observed_at": "2026-12-01T23:03+08:00"}
+    assert submit("board", replay, "diagnose")["status"] == "partial"
+    assert len(snapshot_pool(pool)) == len(before) + 1
+    complete = board("2026-12-01T23:04:00", page, [row])
+    assert submit("board", complete, "continue")["candidates"] == ["A"]
+    members = membership(
+        "A", "2026-12-01T23:05:00", [], page_timestamp=page, class_version="a2",
+    )
+    submit("members", members | {"group": "未核实"}, "diagnose")
+    assert submit("members", members, "continue")["complete"]
+    failure = ["collection-check", "--op", "board", "--outcome", "stalled"]
+    decision = run_capture_command(host, [*command, *failure], now)
+    assert decision["decision"] == "diagnose"
 
 
 def test_hourly_visual_probe_requires_full_scan_on_new_publishable_calendar(host):

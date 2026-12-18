@@ -1270,13 +1270,9 @@ def launcher_cli(host, monkeypatch, capsys, at, *argv, expected_code=0):
     return output.out
 
 
-@pytest.mark.parametrize("outgoing_status", ["busy", "unverifiable"])
-def test_opening_force_pauses_recovery_if_outgoing_original_is_unavailable(
-    host, replacement, monkeypatch, capsys, outgoing_status,
-):
+def make_previous_report_unavailable(host, at, monkeypatch, outgoing_status):
     from daily_handoff import original_owner
 
-    at = replacement.at.replace(minute=0)
     outgoing = at.date().isoformat()
     assert host.launcher.run(
         host.home, outgoing, f"trend507-{outgoing}", False,
@@ -1298,11 +1294,20 @@ def test_opening_force_pauses_recovery_if_outgoing_original_is_unavailable(
             result.stdout = json.dumps(live).encode()
         return result
 
+    monkeypatch.setattr(subprocess, "run", terminal_state)
+
+
+@pytest.mark.parametrize("outgoing_status", ["busy", "unverifiable"])
+def test_opening_force_pauses_recovery_if_outgoing_original_is_unavailable(
+    host, replacement, monkeypatch, capsys, outgoing_status,
+):
+    at = replacement.at.replace(minute=0)
+    make_previous_report_unavailable(host, at, monkeypatch, outgoing_status)
+
     def kill(target):
         host.actions.terminal_states[target] = "finished"
         host.actions.process_rows.clear()
 
-    monkeypatch.setattr(subprocess, "run", terminal_state)
     host.actions.on_kill = kill
     day = replacement.day
     set_confirmed_outage(host, day, at, monkeypatch)
@@ -1321,6 +1326,30 @@ def test_opening_force_pauses_recovery_if_outgoing_original_is_unavailable(
     assert host.launcher.scheduled(host.home, at) == "visual checks paused"
     assert json.loads(marker.read_bytes())["outcome"] == "skipped_paused"
     assert not host.actions.send_args
+
+
+@pytest.mark.parametrize("previous", ["busy", "unverifiable"])
+def test_ordinary_opening_replacement_respects_busy_previous_day(
+    host, replacement, monkeypatch, previous,
+):
+    launcher = host.launcher
+    at = replacement.at
+    make_previous_report_unavailable(host, at, monkeypatch, previous)
+    probe = launcher.daily_wechat_probe
+    monkeypatch.setattr(launcher, "probe_wechat_window",
+                        lambda: probe.ProbeResult("window_visible", "11:42"))
+    result = launcher.replace_tab(
+        host.home, host.root, replacement.day, at, clock=lambda: at, result_json=True,
+    )
+    assert result["hourly_delivery"] == "sent"
+    _, notice = host.actions.events[-1]
+    assert "只核实当前可见的小程序" in notice
+    assert "recover-collection --state" not in notice
+    owner = json.loads(replacement.launch_path.read_bytes())
+    with pytest.raises(ValueError, match="delivery is unverified"):
+        probe.claim_collection_window(
+            host.home, replacement.day, at, launch=owner["launch"], now=at,
+        )
 
 
 @pytest.mark.parametrize(("hour", "interrupted"), [
@@ -1504,6 +1533,8 @@ def test_direct_recovery_rechecks_destination_after_reserving_submission(
     def switch_during_reservation(path, state):
         nonlocal changed
         persist(path, state)
+        if path.name != probe.PROBE_STATE:
+            return
         incident = state["active_incident"]
         if not changed and incident.get("recovery_outcome") == "dispatched":
             owner = json.loads(replacement.launch_path.read_bytes())
@@ -1797,6 +1828,8 @@ def test_direct_recovery_retries_a_proven_pre_send_focus_failure(
 
     def observe_reservations(path, state):
         persist_probe(path, state)
+        if path != probe_path:
+            return
         incident = state["active_incident"]
         if incident.get("recovery_outcome") == "dispatched":
             reserve_attempts.append(incident["recovery_dispatched_at"])

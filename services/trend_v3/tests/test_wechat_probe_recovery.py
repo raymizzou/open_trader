@@ -1886,6 +1886,59 @@ def test_one_slot_recovery_across_host_and_replacement(host, replacement, monkey
     assert actions == ["open", "close"]
 
 
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("outcome", ["sent", "unknown", "not_sent"])
+def test_hourly_refresh_is_not_replayed_across_launches(
+    host, replacement, monkeypatch, force, outcome,
+):
+    launcher = host.launcher
+    probe = launcher.daily_wechat_probe.ProbeResult("window_visible", "11:42")
+    monkeypatch.setattr(launcher, "probe_wechat_window", lambda: probe)
+    at = replacement.at.replace(hour=17, minute=0)
+    assert launcher.scheduled(host.home, at) == "scheduled notice submitted"
+    actions = []
+
+    def command():
+        notice = host.actions.events[-1][1]
+        match = re.search(r"^(.+ claim-refresh --state .+)$", notice, re.M)
+        assert match
+        return shlex.split(match[1])
+
+    def refresh(cmd, delivered):
+        result = run_capture_command(host, cmd, at.isoformat())
+        if result["status"] == "refresh_once" and delivered:
+            actions.append("click")
+        return result
+
+    original = command()
+    initial = refresh(original, outcome != "not_sent")
+    assert initial["status"] == "refresh_once"
+    if outcome == "not_sent":
+        release = ["--not-sent", initial["token"]]
+        assert run_capture_command(host, [*original, *release], at.isoformat()) == {
+            "status": "refresh_available",
+        }
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    host.actions.on_kill = kill
+    at += timedelta(minutes=5)
+    result = launcher.replace_tab(
+        host.home, host.root, replacement.day, at,
+        force=force, clock=lambda: at, result_json=True,
+    )
+    assert result["hourly_delivery"] == "sent"
+    current = command()
+    assert refresh(original, True)["status"] == "observe_only"
+    assert refresh(current, True)["status"] == (
+        "refresh_once" if outcome == "not_sent" else "observe_only"
+    )
+    assert refresh(current, True)["status"] == "observe_only"
+    assert actions == ["click"]
+
+
 @pytest.mark.parametrize(
     "route", ["opening", "scheduled", "ordinary", "force", "read_only"],
 )
