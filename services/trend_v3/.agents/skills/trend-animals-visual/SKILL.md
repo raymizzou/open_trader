@@ -12,7 +12,9 @@ description: 用 Computer Use 在微信「趋势动物 Pro」中先读金融资�
 1. 需要新增日报母榜数据时，先读本机 `~/.codex/sops/open-trader-trend-collection/SOP.md`，核对本次授权和适用限制。E17 的九月批量历史采集停手规则继续约束历史批次；已授权的单次日报可核验应用访问并读取一个可见金融资产组。仍须遵守实际适用的服务方限制。若有明确限制适用于本次定时读屏，记录限制及来源，停止受限操作。
 2. 持主机复验令牌时，按同版[日报技能复验规则](../trend-v3-daily-report/SKILL.md#小时视觉观察)先只读检查「趋势动物Pro」。禁止操作微信主窗口或运行重开助手。小程序窗口缺失时停止并等待下一次主机检查。确认小程序已登录且未显示安全验证后，才可在小程序内导航。
 
-   普通或手工入口在 Mac 用 Computer Use 选官方 `/Applications/WeChat.app`（同名应用有多个时使用该路径）。从微信主窗口切换时，在「窗口 / Window」菜单选择标题准确为「趋势动物Pro」的窗口。官方微信已运行且已登录（包括 Ray 确认恢复后，且没有账号警告或登录／安全验证提示），若菜单没有该独立窗口、微信主窗口截图为空白或白屏（`NSWindow.sharingType = .none`），或 AX 返回 `AXError.notImplemented`，禁止用 Computer Use 点击主窗口；按同版 [wechat-remote-recovery](../wechat-remote-recovery/SKILL.md) 的重开步骤运行同版[重开助手](../wechat-remote-recovery/scripts/open_trend_pro.swift)（从本技能目录运行 `swift ../wechat-remote-recovery/scripts/open_trend_pro.swift`），做有界 `CGEvent` 点击后再用只读 `daily_wechat_probe.probe_wechat_window()` 核对窗口。助手返回 `login_required` 或现场出现登录／安全验证提示时立即停手。实际读回一个可见小程序页面，确认应用访问后再导航。启动参数、工具连接、窗口存在和旧日志均不能代替页面读回。
+   定时入口按[日报采集进展](../trend-v3-daily-report/SKILL.md#采集进展与限权恢复)处理窗口与读屏结果。工具不能读回时先登记失败。已经登录且画面、控件及目标均可核实时，只用主机通知给出的限权助手。白屏并无可验证控件时停手。窗口标题和旧截图均不能代替实际可读页面。
+
+   普通或手工入口中的独立交互任务，在现有授权内用 Computer Use 选择官方 `/Applications/WeChat.app`。微信已登录且已核实目标与控件时，可从「窗口 / Window」菜单选择准确的「趋势动物Pro」。独立手工重开按[同版恢复技能](../wechat-remote-recovery/SKILL.md)使用[原重开助手](../wechat-remote-recovery/scripts/open_trend_pro.swift)。返回 `login_required`、安全提示或窗口身份不明时立即停手。
 
    遇到 CAPTCHA、滑块、短信、好友验证、账号冻结或封禁、未获授权的登录，立即停手并保留断点，由 Ray 通过官方流程处理；不自动登录。微信 4.x 常规提示「为了你的账号安全，请重新登录。」只按同版恢复技能明确的 L2 规则处理，交回前必须核实二维码已清理。其余账号警告或登录／安全验证提示同样立即停手。仅使用官方客户端可见页面，禁止批量历史采集、检查微信私有容器或缓存、读取网络通信或规避限制。
 3. 进入「大类资产 → 金融资产」，核对标题、组名和强度列。相邻两屏保留至少一行重叠，从组首读到组尾；逐行记录全部可见大类名称、强度原文及该行自己的温度 `temperature`（冻、寒、凉、平、温、热、沸），看不清的温度填 `null`，去除重叠行，保留原顺序、显示精度和零值。区分其他分组。页面所示更新时间、实际观察时刻和行的适用数据日分别记录；缺失的日期或分数标待核。
@@ -21,20 +23,14 @@ description: 用 Computer Use 在微信「趋势动物 Pro」中先读金融资�
 - 首次从微信「窗口 / Window」菜单定位「趋势动物Pro」时，用 `app.getAXState({disableDiffing: true, emit: false})` 在工具内查找菜单项，避免把约 64 KB 的微信主窗口 AX 树写进会话。
 - 进入小程序后用 `getScreenshot()` 查看页面。macOS 的 AX 树读不到小程序内容。截图范围只选「趋势动物Pro」窗口。复用本轮的 `cua.getApp` 句柄，把路径已核实的连续 `click`、`scroll`、`pressKey` 合在一次 `js` 调用。按稳定步长滚动，使相邻画面至少重叠一行。需要看图核对时才输出截图，只需私有归档的原画面用 `getScreenshot({emit: false})`。
 
-在本次已授权的读屏时段内，若官方微信「趋势动物Pro」页面可读，但正常点击和滚动均无响应，可将当前「趋势动物Pro」窗口最小化一次，再从官方微信「窗口 / Window」菜单选择同名窗口调出。此步骤曾在一次交互实测中恢复翻页，根因仍未知。账号警告、登录或安全验证提示仍按第 2 条立即停手。
-
-调出后重新核对窗口标题、金融资产组和页面版次，再实际滚动并核对相邻画面的重叠行。母榜、成分下钻或持仓搜索连续两次无响应且最小化调出一次无效时，普通授权整点按[同版窗口恢复](../wechat-remote-recovery/SKILL.md#unresponsive-mini-program-in-an-authorized-report-round)运行当轮指令中的 `recover-unresponsive`。助手记录 `close_once`、`reopen_once` 和 `recovered`，与旧 `performClose:` 入口共享本轮同一状态文件及一次额度。读回 `recovered` 后，母榜已读全则直接续搜未完成项；未读全则继续核实覆盖。新窗口首次操作仍无响应则立即停手并保留待核。持主机复验令牌、身份不明、窗口切换、登录或安全提示、关闭失败或额度耗尽时停止，保留已读部分并登记缺项。只有确认组首、读到组尾并核对去重后的行数及逐行名称和强度，才记为完整。
+定时读屏每一步先核对预期证据。按[日报采集进展](../trend-v3-daily-report/SKILL.md#采集进展与限权恢复)处理每次原取证命令的 `collection-progress`。未取得 JSON 时立即提交 `collection-check`。命中明确组尾和合法业务空结果时正常结束。无响应的最小化调出、`close_once` 和 `reopen_once` 均走[同版限权助手](../wechat-remote-recovery/SKILL.md#collection-window-recovery)，与旧 `performClose:` 共用一次机会。此前手工入口的 `recovered` 仍需已核实进展。窗口调回后读回金融资产组、页面版次或原缺项。恢复失败保留已读部分。只有确认组首、组尾及去重后的逐行证据才记完整。
 
 ## 日报小时观察
 
-非复验令牌时段，整点 `status` 为 `ready` 时，微信退出、小程序关闭或出现
-常规登录提示，按同版 [wechat-remote-recovery](../wechat-remote-recovery/SKILL.md)
-先恢复，再从可见金融资产母榜进入观察。随后收到可信主机的恢复指令时，
-可对不带 `hard_stop: true` 的 `login_security` 每个合资格整点尝试一次，
-跨夜或 16:00 交接继续。画面不明时保持零登录操作。
+整点按[日报采集进展](../trend-v3-daily-report/SKILL.md#采集进展与限权恢复)核实状态和步骤。登录及二维码流程按[同版恢复技能](../wechat-remote-recovery/SKILL.md)处理，仅在主机明确授予原登录恢复权限后执行。画面不明时保持零登录操作。
 
-- 微信已登录或晚到扫码时先运行同版 `open_trend_pro.swift`，用只读
-  `daily_wechat_probe.probe_wechat_window()` 核实 `window_visible`。
+- 微信已登录或晚到扫码时用该通知的 `reopen-after-login`。助手通过
+  同版限权 `open_trend_pro.swift` 核实窗口，再实际读回母榜。
 - 常规登录提示使用 `capture_wechat_qr.py capture --max-restarts 2`，
   每次捕获最多尝试一次「进入微信」，每个已核实的常规登录轮次最多尝试一次
   「切换账号」。受控重启后若回到该界面，核实后直接尝试「切换账号」。按日报刷新指令带
@@ -54,7 +50,7 @@ description: 用 Computer Use 在微信「趋势动物 Pro」中先读金融资�
   使用已冻结证据和 `held-exit-targets`，有可刊事实才走 `publish-report`，零 API。
 - 持主机复验令牌时只走上节的复验入口，禁止点击登录窗口或运行恢复助手。
 
-在原日报 tab 收到整点指令并核实暂停状态后，按上面的官方微信母榜入口操作。每轮截取供 `probe` 或 `board` 使用的画面前，先点一次趋势动物Pro 底栏中央「刷新」，等页头「更新日期」和可见行完成加载后再截取。页头或行仍闪黄时按下述规则等待并记录，不沿用未刷新的早间缓存。页头状态、显示更新日期和每行的状态、数据日分别读。保留「更新日期」和可见行状态。绿点只表示刚更新，无点的已安定行照常核实。只有行闪黄时等待该行更新完成；闪黄必须当轮实际看清变化。页头闪黄期间仍可核实完整同页母榜中新加入的已安定行。跨午夜的旧页不视为本日更新。整榜需首尾和重叠滚动证据，页头绿不能代替每行证据。
+在原日报 tab 收到整点指令并核实暂停状态后，按上面的官方微信母榜入口操作。从主机的 `claim-refresh` 得到 `refresh_once` 后才点一次趋势动物Pro 底栏中央「刷新」。同一整点调回或换 tab 沿用原刷新结果。工具明确未送达方可用尝试令牌退回额度。等页头「更新日期」和可见行稳定后截取。页头或行仍闪黄时按下述规则等待并记录，不沿用未刷新的早间缓存。页头状态、显示更新日期和每行的状态、数据日分别读。保留「更新日期」和可见行状态。绿点只表示刚更新，无点的已安定行照常核实。只有行闪黄时等待该行更新完成；闪黄必须当轮实际看清变化。页头闪黄期间仍可核实完整同页母榜中新加入的已安定行。跨午夜的旧页不视为本日更新。整榜需首尾和重叠滚动证据，页头绿不能代替每行证据。
 
 已有同报告日的完整母榜基线时，本轮可截取一次母榜首屏，逐行记录温度、强度和完整可见标签 `signals`，包括「龙头已死」。只有核实无标签才写 `[]`。把页头、可见行及已有适用性证据交给 `hourly_visual.py` 的 `probe <首屏 JSON>`。只有返回 `status: "unchanged"` 且 `scan_required: false` 才跳过其余母榜翻页。需要扫榜时保留首屏，滚到组尾后同一时段提交 `board <整榜 JSON>`。登录暂停仍立即停手。每个时段的 `held-exit-targets` 独立执行，沿用持仓与登录守则。
 

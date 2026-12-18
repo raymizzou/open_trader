@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -58,6 +59,7 @@ class ProbeResult:
     window_key: str | None = None
     reason: str | None = None
     login_window_visible: bool = False
+    main_window_key: str | None = None
 
 
 class _CGRect(ctypes.Structure):
@@ -362,6 +364,7 @@ def visible_login_window(windows, pids, *, strict=False):
 def probe_wechat_window(
     *, timeout: float = 3.0, ps_runner=None, screen_capture_preflight=None,
     window_list_provider=None, expected_pid=None, absent_window_key=None,
+    allow_unfocused=False,
 ) -> ProbeResult:
     deadline = time.monotonic() + timeout
     try:
@@ -389,6 +392,7 @@ def probe_wechat_window(
         def inspect_windows():
             windows = list(get_windows())
             login = visible_login_window(windows, pids, strict=expected_pid is not None)
+            main_key = None
             if expected_pid is not None:
                 targets = mini_program_windows(windows, pids)
                 if login:
@@ -402,7 +406,8 @@ def probe_wechat_window(
                 ):
                     return ProbeResult("window_target_unverified")
                 if targets and not (
-                    len(targets) == 1 and targets[0].get("is_onscreen") is True
+                    len(targets) == 1
+                    and (allow_unfocused or targets[0].get("is_onscreen") is True)
                     and type(targets[0].get("window_number")) is int
                     and targets[0]["window_number"] > 0
                 ):
@@ -414,23 +419,32 @@ def probe_wechat_window(
                     and window.get("is_onscreen") is True
                 ]
                 if targets and (not onscreen or onscreen[0] is not targets[0]):
+                    if allow_unfocused:
+                        target = targets[0]
+                        key = f"{target['pid']}:{target['window_number']}"
+                        return ProbeResult("window_present", key)
                     return ProbeResult("window_target_unverified")
-                if absent_window_key and not any(
-                    window.get("pid") == expected_pid
+                mains = [
+                    window for window in onscreen if window.get("pid") == expected_pid
                     and window.get("name") in WECHAT_NAMES
                     and type(window.get("width")) in (int, float)
                     and type(window.get("height")) in (int, float)
                     and 700 <= window["width"] < math.inf
                     and 500 <= window["height"] < math.inf
-                    for window in onscreen
-                ):
+                    and type(window.get("window_number")) is int
+                    and window["window_number"] > 0
+                ]
+                if absent_window_key and len(mains) != 1:
                     return ProbeResult("window_target_unverified")
+                if len(mains) == 1:
+                    main_key = f"{expected_pid}:{mains[0]['window_number']}"
             key = window_key(windows, pids)
             if key is not None:
                 return ProbeResult("window_visible", window_key=key)
             return ProbeResult(
                 "mini_program_closed",
                 login_window_visible=login,
+                main_window_key=main_key,
             )
 
         return call_before(deadline, inspect_windows)
@@ -731,6 +745,126 @@ def read_probe_state(path):
     return value
 
 
+@contextmanager
+def collection_slot_record(home, day, at):
+    slot = at.astimezone(TAIPEI).replace(minute=0, second=0, microsecond=0)
+    if day != (slot.date() + timedelta(days=int(slot.hour >= 16))).isoformat():
+        raise ValueError("collection slot does not match its report day")
+    directory = home / CONFIG_DIR / "daily-state"
+    if canonical_path(directory).resolve(strict=True) != directory:
+        raise ValueError("collection state directory is not canonical")
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("collection state directory must be private")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path = directory / f"{day}.collection-{slot:%H}.json"
+        try:
+            record = read_object(path)
+        except FileNotFoundError:
+            record = None
+        if record is not None and (
+            record.get("slot") != slot.isoformat(timespec="minutes")
+            or type(record.get("used")) is not bool
+        ):
+            raise ValueError("collection state does not match its original slot")
+        yield path, slot, record
+    finally:
+        os.close(fd)
+
+
+def prepare_collection_slot(home, day, at):
+    with collection_slot_record(home, day, at) as (path, slot, record):
+        if record is not None:
+            return
+        try:
+            wake = read_object(path.with_name("scheduled-slot.json"))
+        except FileNotFoundError:
+            pass
+        else:
+            previous = instant(wake.get("slot"))
+            if previous is None or previous >= slot:
+                return
+        write_probe_state(path, {
+            "slot": slot.isoformat(timespec="minutes"), "launch": None, "used": False,
+            "refresh": None,
+        })
+
+
+def collection_wake_matches(path, day, launch, slot):
+    wake = read_object(path.with_name("scheduled-slot.json"))
+    owner = read_object(path.with_name(f"{day}.launch.json"))
+    return (
+        owner.get("launch") == launch
+        and (wake.get("day"), wake.get("launch"), wake.get("mode"),
+             instant(wake.get("slot"))) == (day, launch, "normal", slot)
+    )
+
+
+def authorize_collection_window(
+    home, day, launch, at, now, *, ordinary=True, login=False,
+):
+    with collection_slot_record(home, day, at) as (path, slot, record):
+        if record is None or not slot <= now < slot + timedelta(hours=1):
+            return
+        if not collection_wake_matches(path, day, launch, slot):
+            return
+        if login:
+            require_ordinary_recovery(now, home=home, login_authorized=True)
+            record["login_launch"] = launch
+        if ordinary:
+            try:
+                require_ordinary_recovery(now, home=home)
+            except ValueError:
+                if not login:
+                    raise
+            else:
+                record["launch"] = launch
+        write_probe_state(path, record)
+
+
+def claim_collection_window(home, day, at, *, now, launch=None, login=False):
+    """Spend the shared opportunity before leaving the lock to touch a window."""
+    with collection_slot_record(home, day, at) as (path, slot, record):
+        if (
+            record is None or record["used"]
+            or not slot <= now.astimezone(TAIPEI) < slot + timedelta(hours=1)
+        ):
+            raise ValueError("collection slot has no remaining window recovery")
+        if launch is not None:
+            require_collection_delivery(path, record, day, launch, slot, login=login)
+            require_ordinary_recovery(now, home=home, login_authorized=login)
+        write_probe_state(path, record | {"used": True})
+
+
+def require_collection_delivery(path, record, day, launch, slot, *, login=False):
+    field = "login_launch" if login else "launch"
+    if (
+        record is None or record.get(field) != launch
+        or not collection_wake_matches(path, day, launch, slot)
+    ):
+        raise ValueError("collection window delivery is unverified")
+
+
+def claim_board_refresh(state, not_sent, home, now):
+    day, launch, slot = require_scheduled_recovery(state, home, now)
+    with collection_slot_record(home, day, slot) as (path, _, record):
+        require_collection_delivery(path, record, day, launch, slot)
+        require_ordinary_recovery(now, home=home)
+        if "refresh" not in record:
+            raise ValueError("previous refresh outcome is unverified")
+        if not_sent is not None and record["refresh"] == [launch, not_sent]:
+            write_probe_state(path, record | {"refresh": None})
+            return {"status": "refresh_available"}
+        if not_sent is not None or record["refresh"] is not None:
+            return {"status": "observe_only"}
+        token = uuid.uuid4().hex
+        write_probe_state(path, record | {"refresh": [launch, token]})
+        return {"status": "refresh_once", "token": token,
+                "slot_end": (slot + timedelta(hours=1)).isoformat()}
+
+
 def instant(value):
     try:
         result = datetime.fromisoformat(value)
@@ -893,9 +1027,9 @@ def recovery_window_key(value):
     return isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", value)
 
 
-def require_ordinary_recovery(now):
+def require_ordinary_recovery(now, *, home=None, login_authorized=False):
     """Use the scheduler's own read-only pause and token state."""
-    home = Path.home()
+    home = Path.home() if home is None else home
     try:
         probe = read_probe_state(home / CONFIG_DIR / "daily-state" / PROBE_STATE)
     except FileNotFoundError:
@@ -906,7 +1040,7 @@ def require_ordinary_recovery(now):
         if expires is None or now <= expires:
             raise ValueError("host reverify authority is active or unverified")
     incident = probe.get("active_incident") or {}
-    if incident.get("latest_kind") == "login_blocked":
+    if incident.get("latest_kind") == "login_blocked" and not login_authorized:
         raise ValueError("host visual observation is paused")
 
     visual_path = (
@@ -916,9 +1050,11 @@ def require_ordinary_recovery(now):
         visual = read_object(visual_path, limit=16_000_000)
     except FileNotFoundError:
         return
-    if any(
-        visual.get(key, False) is not False
-        for key in ("login_blocked", "login_hard_stop", "qr_cleanup_pending")
+    if visual.get("login_hard_stop", False) is not False or (
+        not login_authorized and any(
+            visual.get(key, False) is not False
+            for key in ("login_blocked", "qr_cleanup_pending")
+        )
     ):
         raise ValueError("host visual observation is paused")
 
@@ -932,7 +1068,13 @@ def unresponsive_recovery(
     clock=lambda: datetime.now().astimezone(),
 ):
     """Authorize one action per phase for the already approved visual round."""
-    required_phase = {"claim": None, "closed": "close_once", "verify": "reopen_once"}
+    home = Path.home().resolve()
+    evidence = home / ".local/share/trend-animals/reports/_evidence"
+    scheduled = path.is_relative_to(evidence)
+    required_phase = {
+        "claim": "adjusted" if scheduled else None,
+        "closed": "close_once", "verify": "reopen_once",
+    }
     canonical_path(path)
     parent = path.parent
     if parent.resolve() != parent:
@@ -949,8 +1091,9 @@ def unresponsive_recovery(
             state = None
         if (
             action not in required_phase
-            or (state is None) != (action == "claim")
-            or (state is not None and state.get("status") != required_phase[action])
+            or (state or {}).get("status") != required_phase[action]
+            or (not scheduled and action == "claim" and state is not None)
+            or (state is not None and state.get("actor") == "supervised")
         ):
             raise ValueError("window recovery has no remaining action for this phase")
         try:
@@ -967,7 +1110,9 @@ def unresponsive_recovery(
                 and proof.get("security_prompt") is False
                 and proof.get("host_reverify") is False
                 and proof.get("target") == "趋势动物Pro"
-                and (state is None or (pid, key) == (state["pid"], state["window_key"]))
+                and (action == "claim" or (pid, key) == (
+                    state["pid"], state["window_key"],
+                ))
             ):
                 raise ValueError(
                     "official logged-in target or round authorization unverified"
@@ -978,6 +1123,8 @@ def unresponsive_recovery(
                 observed = probe(expected_pid=pid)
             now = clock()
             require_ordinary_recovery(now)
+            if scheduled:
+                day, launch, slot = require_scheduled_recovery(path, home, now)
             if observed.login_window_visible:
                 raise ValueError("WeChat shows a login window")
             if action == "claim":
@@ -994,6 +1141,17 @@ def unresponsive_recovery(
                     raise ValueError(
                         "unresponsive foreground window or File menu unverified"
                     )
+                if scheduled:
+                    _, _, _, _, adjusted = verify_collection_failure(
+                        path, proof, home, day, slot, now,
+                    )
+                    bound = state["main_pid"], state["window_key"]
+                    if not adjusted or bound != (pid, key):
+                        raise ValueError("manual target differs from adjusted window")
+                    with collection_slot_record(home, day, slot) as (location, _, row):
+                        require_collection_delivery(location, row, day, launch, slot)
+                        if not row["used"]:
+                            raise ValueError("window adjustment was not reserved")
                 status = "close_once"
             elif action == "closed":
                 if not (
@@ -1053,6 +1211,17 @@ def recovery_opener():
         service_root / ".agents/skills/wechat-remote-recovery/scripts"
         / "open_trend_pro.swift"
     )
+
+
+def verified_recovery_opener(path):
+    script = canonical_path(path)
+    info = script.lstat()
+    if (
+        script.resolve(strict=True) != script or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid() or info.st_mode & 0o022 or info.st_nlink != 1
+    ):
+        raise ValueError("same-release opener is unverified")
+    return script
 
 
 def official_wechat_main(*, timeout):
@@ -1145,13 +1314,22 @@ def close_verified_window(main_pid, key, *, timeout):
     return result.returncode == 0
 
 
-def reopen_verified_window(script, *, timeout):
+def running_window_action(action, pid, key, *, timeout, slot_end):
+    script = verified_recovery_opener(recovery_opener())
+    if not recovery_window_key(key):
+        raise ValueError("official recovery window key is unverified")
+    args = {
+        "open": ["--running-pid", str(pid), key],
+        "raise": ["--restore-running-window", str(pid), key],
+        "adjust": ["--adjust-running-window", str(pid), key],
+    }[action]
     result = subprocess.run(
-        ["/usr/bin/swift", str(script)], stdin=subprocess.DEVNULL,
+        ["/usr/bin/swift", str(script), *args, str(slot_end.timestamp())],
+        stdin=subprocess.DEVNULL,
         capture_output=True, timeout=timeout,
     )
     if result.returncode:
-        raise ValueError("same-release mini-program opener failed")
+        raise ValueError("restricted WeChat window action was unverified")
     return json.loads(result.stdout)
 
 
@@ -1178,12 +1356,14 @@ def require_scheduled_recovery(path, home, now):
     owner = read_object(home / CONFIG_DIR / "daily-state" / f"{day}.launch.json")
     if (owner.get("day"), owner.get("launch")) != (day, launch):
         raise ValueError("scheduled recovery launch changed")
+    return day, launch, slot
 
 
 def recover_unresponsive_window(
     path, *, home=None, probe=probe_wechat_window,
     main_pid_resolver=official_wechat_main,
-    closer=close_verified_window, reopener=reopen_verified_window, open_script=None,
+    closer=close_verified_window, reopener=None, open_script=None,
+    after_adjustment=False,
     clock=lambda: datetime.now().astimezone(), total_timeout=25.0, poll_interval=0.25,
     monotonic_clock=time.monotonic, sleep=time.sleep,
 ):
@@ -1192,7 +1372,8 @@ def recover_unresponsive_window(
     home = (Path.home() if home is None else home).resolve(strict=True)
 
     def remaining():
-        seconds = deadline - monotonic_clock()
+        slot_remaining = (slot_end - clock()).total_seconds()
+        seconds = min(deadline - monotonic_clock(), slot_remaining)
         if seconds <= 0:
             raise TimeoutError("window recovery deadline expired")
         return seconds
@@ -1215,7 +1396,8 @@ def recover_unresponsive_window(
                 return observation
             sleep(min(poll_interval, remaining()))
 
-    require_scheduled_recovery(path, home, clock())
+    day, launch, slot = require_scheduled_recovery(path, home, clock())
+    slot_end = slot + timedelta(hours=1)
     if path.parent.resolve() != path.parent:
         raise ValueError("recovery round directory is not canonical")
     fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -1230,12 +1412,10 @@ def recover_unresponsive_window(
                 break
             except BlockingIOError:
                 sleep(min(poll_interval, remaining()))
-        if os.path.lexists(path):
-            existing = read_object(path)
-            if existing.get("status") in {"close_once", "reopen_once"}:
-                write_probe_state(path, existing | {
-                    "status": "stopped", "reason": "previous recovery already claimed",
-                })
+        previous = read_object(path) if os.path.lexists(path) else {}
+        if (previous and not after_adjustment) or (
+            after_adjustment and previous.get("status") != "adjusted"
+        ):
             return {
                 "status": "stopped",
                 "reason": "window recovery has no remaining action",
@@ -1243,17 +1423,10 @@ def recover_unresponsive_window(
 
         try:
             remaining()
-            script = canonical_path(
+            script = verified_recovery_opener(
                 open_script if open_script is not None else recovery_opener()
             )
-            info = script.lstat()
-            if (
-                script.resolve(strict=True) != script or not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or info.st_mode & 0o022 or info.st_nlink != 1
-            ):
-                raise ValueError("same-release opener is unverified")
-            require_ordinary_recovery(clock())
+            require_ordinary_recovery(clock(), home=home)
             pid = main_pid_resolver(timeout=remaining())
             if type(pid) is not int or pid <= 0:
                 raise ValueError("official WeChat main process is unverified")
@@ -1263,12 +1436,20 @@ def recover_unresponsive_window(
                 or not recovery_window_key(old.window_key)
             ):
                 raise ValueError("unresponsive foreground window is unverified")
+            if after_adjustment:
+                planned = previous.get("main_pid"), previous.get("window_key")
+                if planned != (pid, old.window_key):
+                    raise ValueError("adjusted window changed before closing")
+            else:
+                claim_collection_window(home, day, slot, now=clock(), launch=launch)
             recorded = {
                 "main_pid": pid, "window_key": old.window_key,
                 "granted_at": clock().isoformat(), "status": "close_once",
+                "actor": "supervised",
             }
             write_probe_state(path, recorded)
-            require_ordinary_recovery(clock())
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            require_ordinary_recovery(clock(), home=home)
             if observe(pid) != old:
                 raise ValueError("WeChat window changed before closing")
             require_scheduled_recovery(path, home, clock())
@@ -1278,13 +1459,20 @@ def recover_unresponsive_window(
                 sleep(min(poll_interval, remaining()))
             if observation.status != "mini_program_closed":
                 raise ValueError("WeChat window changed while closing")
-            require_ordinary_recovery(clock())
+            require_ordinary_recovery(clock(), home=home)
             recorded["status"] = "reopen_once"
             write_probe_state(path, recorded)
-            if observe(pid, absent=old.window_key).status != "mini_program_closed":
+            main = observe(pid, absent=old.window_key)
+            if main.status != "mini_program_closed":
                 raise ValueError("WeChat window changed before reopening")
             require_scheduled_recovery(path, home, clock())
-            opened = reopener(script, timeout=remaining())
+            opened = (
+                reopener(script, timeout=remaining()) if reopener is not None
+                else running_window_action(
+                    "open", pid, main.main_window_key,
+                    timeout=remaining(), slot_end=slot_end,
+                )
+            )
             if (
                 not isinstance(opened, dict) or opened.get("status") != "opened"
                 or type(opened.get("window_number")) is not int
@@ -1309,12 +1497,215 @@ def recover_unresponsive_window(
             interrupted = isinstance(error, KeyboardInterrupt)
             reason = "interrupted" if interrupted else str(error)
             result = {"status": "stopped", "reason": reason}
-            write_probe_state(path, recorded | result)
+            if recorded or not after_adjustment:
+                write_probe_state(path, recorded | result)
             if interrupted:
                 raise
             return result
     finally:
         os.close(fd)
+
+
+def verify_collection_failure(path, proof, home, day, slot, now):
+    script = verified_recovery_opener(recovery_opener())
+    sys.path.insert(0, str(script.parents[4] / "src"))
+    from trend_v3.collection_recovery import (
+        COLLECTION_FAILURES,
+        COLLECTION_STEPS,
+        PageCheckpointStore,
+        RecoveryPolicy,
+        checkpoint_progress,
+        collection_progress,
+    )
+
+    step, observed = proof.get("step"), instant(proof.get("observed_at"))
+    owner = read_object(home / CONFIG_DIR / "daily-state" / f"{day}.launch.json")
+    created = owner.get("created_ms")
+    duration, scope = proof.get("duration_seconds"), proof.get("scope_key")
+    policy = RecoveryPolicy()
+    if (
+        step not in COLLECTION_STEPS or proof.get("outcome") not in COLLECTION_FAILURES
+        or not (observed is not None and slot <= observed <= now)
+        or type(created) is not int or observed.timestamp() * 1000 < created
+        or proof.get("tool_available") is not True
+        or proof.get("screen_verified") is not True
+        or proof.get("user_active") is not False
+        or proof.get("security_prompt") is not False
+        or type(duration) not in (int, float)
+        or not 0 <= duration < policy.step_timeout_seconds
+        or (step == "page" and not scope)
+    ):
+        raise ValueError("collection failure or its remaining budget is unverified")
+    budget = {}
+    if scope is not None:
+        evidence = home / ".local/share/trend-animals/reports/_evidence"
+        checkpoint = PageCheckpointStore(evidence, day).load(scope)
+        if checkpoint["hard_stop"]:
+            raise ValueError("collection scope has a hard stop")
+        budget = checkpoint_progress(checkpoint)
+    if collection_progress(step, active=True, **budget)["decision"] != "diagnose":
+        raise ValueError("collection step has no remaining recovery")
+    checks = proof.get("unresponsive_checks", 0)
+    after_adjustment = proof.get("minimize_restore_failed") is True
+    if (
+        type(checks) is not int or checks not in (0, 2)
+        or (after_adjustment and checks != 2)
+    ):
+        raise ValueError("unresponsive window has not been verified twice")
+    if after_adjustment:
+        previous = read_object(path, limit=FILE_LIMIT)
+        adjusted_at = instant(previous.get("adjusted_at"))
+        if (
+            previous.get("status") != "adjusted" or adjusted_at is None
+            or not adjusted_at < observed
+            or previous.get("step") != step or previous.get("scope_key") != scope
+        ):
+            raise ValueError("fresh check of the adjusted window is unverified")
+    return script, step, scope, checks, after_adjustment
+
+
+def recover_collection_window(
+    path, proof, *, home, clock, timeout=25.0, close_only=False,
+):
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        seconds = min(deadline - time.monotonic(), (slot_end - clock()).total_seconds())
+        if seconds <= 0:
+            raise TimeoutError("collection window recovery timed out")
+        return seconds
+
+    now = clock()
+    day, launch, slot = require_scheduled_recovery(path, home, now)
+    slot_end = slot + timedelta(hours=1)
+    script, step, scope, checks, after_adjustment = verify_collection_failure(
+        path, proof, home, day, slot, now,
+    )
+    if close_only and not after_adjustment:
+        raise ValueError("closing requires a verified ineffective window adjustment")
+    with collection_slot_record(home, day, slot) as (record_path, _, record):
+        require_collection_delivery(record_path, record, day, launch, slot)
+        if record["used"] != after_adjustment:
+            raise ValueError("collection slot has no remaining window recovery")
+    require_ordinary_recovery(now, home=home)
+    pid = official_wechat_main(timeout=remaining())
+    if type(pid) is not int or pid <= 0:
+        raise ValueError("official WeChat main process is unverified")
+    def observe(*, allow_unfocused=False):
+        return probe_wechat_window(
+            expected_pid=pid, timeout=remaining(), allow_unfocused=allow_unfocused,
+        )
+
+    current = observe(allow_unfocused=True)
+    if current.login_window_visible:
+        raise ValueError("WeChat shows a login window")
+    key = current.window_key or current.main_window_key
+    if (
+        not recovery_window_key(key) or proof.get("approved_window_key") != key
+        or type(proof.get("wechat_pid")) is not int or proof["wechat_pid"] != pid
+    ):
+        raise ValueError("WeChat identity changed since the collection observation")
+    if after_adjustment:
+        if current.status != "window_visible":
+            raise ValueError("unresponsive foreground window is unverified")
+        result = recover_unresponsive_window(
+            path, home=home, clock=clock, probe=probe_wechat_window,
+            main_pid_resolver=official_wechat_main, closer=close_verified_window,
+            total_timeout=remaining(), after_adjustment=True, open_script=script,
+        )
+        if close_only:
+            return result
+        if result["status"] != "recovered":
+            raise ValueError(result["reason"])
+        return {"status": "window_ready"}
+    if current.status in {"window_visible", "window_present"} and recovery_window_key(
+        current.window_key,
+    ):
+        if checks == 2:
+            if current.status != "window_visible" or os.path.lexists(path):
+                raise ValueError("foreground window adjustment is unverified")
+            action, expected = "adjust", "adjusted"
+        else:
+            action, expected = "raise", "raised"
+    elif current.status == "mini_program_closed" and not checks:
+        action, expected = "open", "opened"
+    else:
+        raise ValueError("current official WeChat window is unverified")
+    claim_collection_window(home, day, slot, now=clock(), launch=launch)
+    confirmed = observe(allow_unfocused=True)
+    if confirmed != current:
+        raise ValueError("WeChat window changed before recovery")
+    require_scheduled_recovery(path, home, clock())
+    require_ordinary_recovery(clock(), home=home)
+    if action == "adjust":
+        adjusted = {
+            "status": "adjusting", "main_pid": pid, "window_key": current.window_key,
+            "step": step, "scope_key": scope,
+        }
+        write_probe_state(path, adjusted)
+    result = running_window_action(
+        action, pid, key, timeout=remaining(), slot_end=slot_end,
+    )
+    observed_window = observe()
+    if not (
+        isinstance(result, dict) and result.get("status") == expected
+        and observed_window.status == "window_visible"
+        and not observed_window.login_window_visible
+        and recovery_window_key(observed_window.window_key)
+        and type(result.get("window_number")) is int
+        and int(observed_window.window_key.split(":")[1]) == result["window_number"]
+        and (action == "open" or observed_window.window_key == current.window_key)
+    ):
+        raise ValueError("recovered window is unverified")
+    if action == "adjust":
+        write_probe_state(path, adjusted | {
+            "status": "adjusted", "adjusted_at": clock().isoformat(),
+        })
+        return {"status": "window_adjusted"}
+    return {"status": "window_ready"}
+
+
+def reopen_after_login(path, home, clock, timeout=20):
+    now = clock()
+    day, launch, slot = require_scheduled_recovery(path, home, now)
+    slot_end = slot + timedelta(hours=1)
+    with collection_slot_record(home, day, slot) as (record_path, _, record):
+        require_collection_delivery(record_path, record, day, launch, slot, login=True)
+    require_ordinary_recovery(now, home=home, login_authorized=True)
+    deadline = time.monotonic() + timeout
+    pid = official_wechat_main(timeout=timeout)
+
+    def observe():
+        return probe_wechat_window(
+            expected_pid=pid, timeout=max(0, deadline - time.monotonic()),
+        )
+
+    current = observe()
+    if current.status == "window_visible" and not current.login_window_visible:
+        return {"status": "window_ready"}
+    if current.status != "mini_program_closed" or current.login_window_visible:
+        raise ValueError("already logged-in official WeChat is unverified")
+    claim_collection_window(home, day, slot, now=clock(), launch=launch, login=True)
+    require_scheduled_recovery(path, home, clock())
+    require_ordinary_recovery(clock(), home=home, login_authorized=True)
+    if observe() != current:
+        raise ValueError("WeChat window changed before reopening")
+    remaining = min(deadline - time.monotonic(), (slot_end - clock()).total_seconds())
+    if remaining <= 0:
+        raise TimeoutError("post-login window recovery timed out")
+    result = running_window_action(
+        "open", pid, current.main_window_key, timeout=remaining, slot_end=slot_end,
+    )
+    observed = observe()
+    if not (
+        isinstance(result, dict) and result.get("status") == "opened"
+        and observed.status == "window_visible" and not observed.login_window_visible
+        and recovery_window_key(observed.window_key)
+        and type(result.get("window_number")) is int
+        and int(observed.window_key.split(":")[1]) == result["window_number"]
+    ):
+        raise ValueError("post-login window is unverified")
+    return {"status": "window_ready"}
 
 
 def main():
@@ -1326,19 +1717,60 @@ def main():
     legacy.add_argument("--proof", required=True, type=Path)
     single = operations.add_parser("recover-unresponsive")
     single.add_argument("--state", required=True, type=Path)
+    single.add_argument("--proof", type=Path)
+    collection = operations.add_parser("recover-collection")
+    collection.add_argument("--state", required=True, type=Path)
+    collection.add_argument("--proof", required=True, type=Path)
+    post_login = operations.add_parser("reopen-after-login")
+    post_login.add_argument("--state", required=True, type=Path)
+    refresh = operations.add_parser("claim-refresh")
+    refresh.add_argument("--state", required=True, type=Path)
+    refresh.add_argument("--not-sent")
     args = parser.parse_args()
-    if args.operation == "recover-unresponsive":
+    if args.operation == "claim-refresh":
         try:
-            result = recover_unresponsive_window(
-                args.state, open_script=recovery_opener(),
+            result = claim_board_refresh(
+                args.state, args.not_sent, Path.home().resolve(), datetime.now(TAIPEI),
             )
-        except (OSError, ValueError, KeyboardInterrupt) as error:
-            result = {"status": "stopped", "reason": str(error) or "interrupted"}
+        except (OSError, ValueError, RecursionError):
+            result = {"status": "observe_only"}
         print(json.dumps(result))
-        return 0 if result["status"] == "recovered" else 2
+        return 0
+    supervised = ("reopen-after-login", "recover-collection", "recover-unresponsive")
+    if args.operation in supervised:
+        home = Path.home().resolve()
+        legacy_close = args.operation == "recover-unresponsive"
+
+        def clock():
+            return datetime.now(TAIPEI)
+
+        try:
+            if args.operation == "reopen-after-login":
+                result = reopen_after_login(args.state, home, clock)
+            else:
+                if (
+                    args.proof is None or args.proof.parent != args.state.parent
+                    or args.proof == args.state
+                ):
+                    raise ValueError("proof must belong to the current round")
+                result = recover_collection_window(
+                    args.state, read_object(args.proof), home=home, clock=clock,
+                    close_only=legacy_close,
+                )
+        except (
+            OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt,
+        ) as error:
+            status = "stopped" if legacy_close else "pending"
+            result = {"status": status, "reason": str(error) or "interrupted"}
+        print(json.dumps(result))
+        ready = result["status"] in ("window_ready", "window_adjusted", "recovered")
+        return 0 if ready else 2
     if args.state == args.proof:
         parser.error("recovery proof and state must be different files")
     try:
+        require_scheduled_recovery(
+            args.state, Path.home().resolve(), datetime.now(TAIPEI),
+        )
         status = unresponsive_recovery(args.phase, args.state, read_object(args.proof))
     except (OSError, ValueError) as error:
         print(f"Window recovery stopped: {error}", file=sys.stderr)

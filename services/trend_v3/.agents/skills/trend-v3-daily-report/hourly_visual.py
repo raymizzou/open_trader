@@ -33,8 +33,12 @@ from collection import (
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 from trend_v3.candidate_channel import classify_candidate_channel  # noqa: E402
 from trend_v3.collection_recovery import (  # noqa: E402
+    COLLECTION_FAILURES,
+    COLLECTION_STEPS,
     PageCheckpointStore,
     build_same_edition_reuse_plan,
+    checkpoint_progress,
+    collection_progress,
     daily_pool_dir,
     daily_pool_has_records,
     load_daily_pool,
@@ -3364,7 +3368,8 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         raise ValueError("invalid visual evidence timestamp")
     path = daily_pool_dir(args.state.parent, args.day)
     pool = read_visual_pool(path, args.day, args.launch)
-    pool[kind] = [*pool.get(kind, ()), record]
+    prior = pool.get(kind, ())
+    pool[kind] = [*prior, record]
     end = report_window_end(args.day)
     start = end - timedelta(days=1)
     boards = eligible_observations(pool["board_observations"], start, end, end)
@@ -3386,6 +3391,7 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         board_markets=board_markets,
     )
     write_pool_record(path, args.day, kind, record)
+    return record, prior
 
 
 def valid_member_targets(targets, at):
@@ -5391,11 +5397,13 @@ def checkpoint_command(args, payload, state=None):
     if args.op != "record":
         raise ValueError("checkpoint requires record, skip or status")
     if "page_index" in payload:
+        pages = len(store.load(scope)["pages"])
         state = store.record_page(scope, payload["page_index"], payload["rows"],
                                   **select_fields(payload, (
                                       "overlap_rows", "expected_total", "observed_at",
                                       "duration_seconds", "finalize",
                                   )))
+        args.page_progress = len(state["pages"]) > pages
         if not payload.get("finalize") or state["gaps"]:
             return state
     elif payload.get("finalize") is not True:
@@ -5598,6 +5606,79 @@ def capture_time(args, slot, mode):
     if mode == "frozen_only" and slot.hour != 8:
         raise ValueError("frozen-only preparation requires the 08:00 wake")
     return now
+
+
+def active_collection_wake(home, args, slot, receipt):
+    marker = home / ".config/trend-animals/daily-state/scheduled-slot.json"
+    try:
+        now = capture_time(args, slot, "normal")
+        wake = read_json(marker)
+    except (OSError, ValueError):
+        return False
+    return (
+        (wake.get("day"), wake.get("launch"), instant(wake.get("slot")),
+         wake.get("mode")) == (args.day, args.launch, slot, "normal")
+        and receipt["created_ms"] <= now.timestamp() * 1000
+    )
+
+
+def collection_check(args, active):
+    if args.op not in COLLECTION_STEPS or args.outcome is None:
+        raise ValueError("collection-check needs a step and failure outcome")
+    if not active or not args.scope_key:
+        return collection_progress(args.op, active=active)
+    checkpoint = PageCheckpointStore(args.state.parent, args.day).load(args.scope_key)
+    return collection_progress(
+        args.op, active=active and not checkpoint["hard_stop"],
+        **checkpoint_progress(checkpoint),
+    )
+
+
+def collection_row_keys(record):
+    if "rows" in record:
+        return {
+            row["name"] for row in record["rows"] if daily_partial_row_verified(row)
+        }
+    return {
+        tuple(row[key] for key in IDENTITY) for row in record["members"]
+        if board_text(row.get("source")) and not row.get("removed")
+        and row.get("status") != CONFLICTING_IDENTITY
+    }
+
+
+def collection_observation(args, payload, result, slot, observed, archived, active):
+    status = result.get("status")
+    if args.action == "checkpoint" and status != "login_security":
+        return collection_progress(
+            "page", active=active and not result["hard_stop"],
+            complete=result["complete"] or getattr(args, "page_progress", False),
+            exhausted=result["skipped"],
+        )
+    complete = status in {
+        "unchanged", "board_already_observed", "older_version",
+        "baseline", "current", "complete", "series_pending", "subpools_pending",
+    }
+    if args.action == "probe" and result.get("scan_required"):
+        updated = page_time(payload)
+        complete = visual_scope(payload) and updated is not None and updated <= observed
+    if status == "partial" and archived is not None:
+        current, prior = archived
+        scope = ("page_timestamp", "group", "page", "series", "subpool", "version")
+        seen = {
+            key for record in prior
+            if slot <= instant(record["observed_at"]) <= observed
+            and all(record.get(field) == current.get(field) for field in scope)
+            for key in collection_row_keys(record)
+        }
+        complete = bool(collection_row_keys(current) - seen)
+    return collection_progress(
+        args.action, active=active and status not in {"login_security", "stale_slot"},
+        complete=complete,
+    )
+
+
+def print_collection_progress(progress):
+    print("collection-progress " + json.dumps(progress), file=sys.stderr)
 
 
 def prepare_capture(home, root, args, slot):
@@ -5832,17 +5913,29 @@ def main():
     parser.add_argument("--builtin-calendars", action="store_true")
     parser.add_argument("--op")
     parser.add_argument("--scope-key")
+    parser.add_argument("--outcome", choices=COLLECTION_FAILURES)
+    parser.add_argument("--diagnostic", help="optional context for a reported failure")
     parser.add_argument("--frozen-only", action="store_true")
     parser.add_argument(
         "action", choices=("status", "probe", "board", "members", "recover",
-                           "checkpoint", "reuse", "prepare-capture", "stage-frames"),
+                           "checkpoint", "reuse", "prepare-capture", "stage-frames",
+                           "collection-check"),
     )
     parser.add_argument("input", type=Path, nargs="?")
     args = parser.parse_intermixed_args()
-    if args.builtin_calendars and args.action not in ("board", "probe"):
+    if args.builtin_calendars and not (
+        args.action in ("board", "probe") or args.action == "collection-check"
+        and args.op in ("board", "probe") and args.input is not None
+    ):
         parser.error("--builtin-calendars is only valid for board or probe")
     slot = instant(args.slot)
+    checking = args.action == "collection-check"
+    step = args.action if args.action in ("board", "probe", "members") else None
+    if args.action == "checkpoint" and args.op in ("record", "skip"):
+        step = "page"
     try:
+        if not checking and (args.outcome is not None or args.diagnostic is not None):
+            raise ValueError("failure details are only for collection-check")
         if args.reverify_token is not None and args.action != "recover":
             raise ValueError("reverify token is only valid for recovery")
         if args.frozen_only and args.action != "prepare-capture":
@@ -5876,6 +5969,18 @@ def main():
                 status["qr_cleanup_pending"] = True
             print(json.dumps(status))
             return 0
+        if checking:
+            active = active_collection_wake(home, args, slot, receipt)
+            if args.input is None:
+                print(json.dumps(collection_check(args, active)))
+                return 0
+            if args.op not in ("board", "probe", "members") or args.outcome is not None:
+                raise ValueError("collection-check input needs an observation step")
+            if not active:
+                print(json.dumps(collection_progress(args.op, active=False)))
+                return 0
+            args.action = args.op
+            step = args.op
         if args.action in ("prepare-capture", "stage-frames"):
             try:
                 if args.action == "prepare-capture":
@@ -5910,6 +6015,9 @@ def main():
                 )
         elif not (observed and slot <= observed < slot + timedelta(hours=1)):
             raise ValueError("visual evidence is outside its slot")
+        active = step is not None and active_collection_wake(home, args, slot, receipt)
+        if (checking or active) and not launched_at <= observed <= current_time():
+            raise ValueError("collection observation is outside its active launch")
         if args.state.resolve() == args.input.resolve():
             raise ValueError("visual input and state paths must differ")
         if args.action == "reuse" and args.op == "plan" and not login_blocker(payload):
@@ -5924,6 +6032,7 @@ def main():
                 probe_path, probe_state = read_locked_probe_state(home, locks)
             locks.enter_context(state_lock(args.state))
             state = read_json(args.state) if args.state.exists() else {}
+            archived = None
             paused = state.get("login_blocked") or login_blocker(payload)
             verified = False
             if args.action == "probe":
@@ -5948,8 +6057,12 @@ def main():
                     state, args, payload, slot, observed,
                     host_reverify_verified=verified,
                 )
-                archive_visual(
+                archived = archive_visual(
                     args, payload, result, observed, candidate, launched_at, state,
+                )
+            if step:
+                progress = collection_observation(
+                    args, payload, result, slot, observed, archived, active,
                 )
             save(args.state, state)
             status = result.get("status")
@@ -5963,7 +6076,13 @@ def main():
                 )
         if args.state.parent.name == "_evidence":
             sync_daily_json_from_hourly(args, payload, result, state)
+        if checking:
+            result = progress | {"observation": result}
+        elif step:
+            print_collection_progress(progress)
     except (OSError, ValueError, TypeError, AttributeError) as error:
+        if step:
+            print_collection_progress(collection_progress(step, active=False))
         print(f"Hourly visual evidence rejected: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False))

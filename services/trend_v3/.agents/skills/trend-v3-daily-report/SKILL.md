@@ -85,7 +85,7 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
 收到 08:00 的冻结证据指令时，先读暂停状态。若无 `hard_stop`，运行主机给出的 `prepare-capture --frozen-only`，按下文暂存已核实的同日报告原件。持仓只核对本地已有原件及适用日历。缺项保留待核。已有核实且适用于 T 的事实时，按本节的归档与补跑规则走正常 `publish-report` 入口。本轮不打开微信、不操作登录、零 API 且不新增观察。
 
-1. 用启动消息中固定 Python、同版 `hourly_visual.py` 及其 `--state`、`--day`、`--launch`、`--slot` 参数，先执行 `status`。无法读回就结束。暂停时仅执行第 6 步允许的复验或恢复。窗口缺失或出现常规登录提示时，先执行第 6 步。确认本次适用权限后，按[同版视觉技能的小时入口](../trend-animals-visual/SKILL.md#日报小时观察)实际核对母榜。每轮在 `probe` 或 `board` 取证前先点一次底栏中央「刷新」，等「更新日期」与可见行稳定。闪黄按视觉技能的等待和记录规则处理。小时观察只读官方可见 UI，零 API、零核价、零收藏修改、零交易；已核实事实经下述正常发布入口交付。
+1. 用启动消息中固定 Python、同版 `hourly_visual.py` 及其 `--state`、`--day`、`--launch`、`--slot` 参数，先执行 `status`。无法读回则停止窗口操作。暂停时仅执行第 6 步允许的复验或登录恢复。确认本次适用权限后，按[同版视觉技能的小时入口](../trend-animals-visual/SKILL.md#日报小时观察)核对实际画面。首次取证前核对母榜及页头。只有主机通知的 `claim-refresh` 返回 `refresh_once`，且实际点击时仍未过 `slot_end`，才可点一次底栏刷新。等「更新日期」和可见行稳定。仅工具明确证明未送达时，持当前尝试令牌以 `--not-sent <token>` 退回额度。已发和未知均保持额度已用。闪黄按原等待与记录规则处理。打开、刷新、读母榜或后续采集未取得必要证据时，立即走[采集进展与限权恢复](#采集进展与限权恢复)。小时观察只读官方可见 UI，零 API、零核价、零收藏修改、零交易。已核实事实经下述正常发布入口交付。
 
    已有同启动完整母榜基线时，可先提交 `probe <首屏 JSON>`。首屏需记录步骤 2 的页面身份、页头时刻、灯色、行数、可见行及已有适用性证据。只有返回 `status: "unchanged"` 且 `scan_required: false` 才跳过其余母榜翻页。需要扫榜时在同一时段滚到组尾，并按步骤 2 提交 `board`。登录暂停、过时轮次和页面时刻倒退沿用既有停手规则。`held-exit-targets` 每轮仍独立按原流程核对。
 
@@ -125,31 +125,28 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
    小时控制状态原子覆盖，记录最新可比页面时刻、类版次和完成状态。各 tab 共用报告日私有 `pool/`，每条观察原子写入独立 JSON。旧 `visual-evidence-pool-<launch>.json` 仅供原启动只读回放。错日、损坏记录或符号链接会拒绝读写。正式版仍按原流程绑定母榜及成员原件。当前或前一报告日可用的成员比较资料仍取自同范围母榜、收尾回执及其匹配摘要；正式取证可于 `closeout` 前将有独立来源和时刻的可比成员加入 `board-acquisition.json` 的 `hourly_comparison_members`。
 
-   分页用小时命令的 `checkpoint --op record --scope-key <范围>` 提交实际 `observed_at`、`page_index`（从零起）、`rows`、可见重叠行 `overlap_rows` 及已核实总数 `expected_total`。确认尾屏后提交 `finalize: true`。用 `checkpoint --op status --scope-key <范围>` 接续。失败以 `record` 提交 `step_key`、`reason` 及 `duration_seconds`；达到重试上限或需要跳过时保留缺项，只继续其他类。安全阻断按原登录流程立即处理。
+   分页用小时命令的 `checkpoint --op record --scope-key <范围>` 提交实际 `observed_at`、`page_index`（从零起）、`rows`、可见重叠行 `overlap_rows` 及已核实总数 `expected_total`。确认尾屏后提交 `finalize: true`。用 `checkpoint --op status --scope-key <范围>` 接续。首次失败即用 `record` 提交原 `step_key`、`reason` 和实耗 `duration_seconds`，按该次命令返回的 `collection-progress` 处理。未触顶时先判断能否恢复，再决定是否跳过。达到原限额即保留缺项，只继续其他类。安全阻断按原登录流程立即处理。
 
    用 `reuse --op plan` 提交本轮实际 `observed_at` 和已核实母榜的 `page_timestamp`，读取各类和子池的 `reuse` 或 `collect` 决策。确认当前母榜后，`reuse --op apply` 可将已完成的同版范围并入当前状态。缺漏、换版或撤回应重新读对应范围。复用只判断 JSON 记录，正式日报继续独立核对原件。
 6. 定时恢复使用同版 [wechat-remote-recovery](../wechat-remote-recovery/SKILL.md)。
-   获准恢复的观察中首次遇微信退出、小程序关闭或常规登录提示时，当轮
-   尝试一次。此后在原 tab 收到可信主机的恢复指令，且没有
-   `hard_stop: true` 时，每个合资格整点最多再尝试一次。若窗口状态不明，
-   仅核实当前可见的小程序，保持零登录操作。已有 `hard_stop: true` 时
-   保持微信不动。其他权限、费率或读取缺口按实际停止相应操作并保留待核。
+   常规登录与取码仅按主机通知中已经明确授予的权限处理，每个合资格整点沿用原冷却和限制。窗口状态不明时只读核实，保持零登录操作。仅限已登录窗口的通知及只读、冻结、复验轮次均无登录权限。已有 `hard_stop: true` 时保持微信不动。
 
-   - 优先核实是否已登录，包括晚到扫码。已登录时用同版 `open_trend_pro.swift` 重开，并用
-     `daily_wechat_probe.probe_wechat_window()` 确认 `window_visible`。
+   - 优先核实是否已登录，包括晚到扫码。已登录时用本次主机通知给出的
+     `reopen-after-login`，由助手登记共用额度并运行同版限权
+     `open_trend_pro.swift`。助手用只读 `probe_wechat_window()` 核实窗口，随后实际读回金融资产页。
      遇常规登录提示时运行 `capture_wechat_qr.py capture --max-restarts 2`。
      每次调用最多尝试一次「进入微信」，每个已核实的常规登录轮次最多尝试一次
      「切换账号」。受控重启后若回到该界面，核实后直接尝试「切换账号」。
      刷新指令先带 `--refresh`，仅在 `refresh_baseline_qr_not_found`
      时改用常规命令。
-   - 返回 `already_logged_in` 后重开小程序。本轮返回 `qr_ready` 且
+   - 返回 `already_logged_in` 后用上述已获准的主机助手。本轮返回 `qr_ready` 且
      `qr_verified: true` 时，在投递前用实际 `observed_at`、脱敏 `source`、
      `blocker: "login_security"`、`qr_cleanup_pending: true` 登记。
      首次用 `probe`，已暂停时用 `recover` 并附 `refresh_blocker: true`。
      确认 `status` 读回待核后，以本次 `output_path` 为 `qr_path` 运行
      `deliver_qr.py feishu --qr "$qr_path" --config ~/.config/trend-animals/wechat-alert.json`
      确认 `sent` 后运行 `capture_wechat_qr.py wait-login --timeout 120`。
-     若投递 `unknown`，只读回登录结果，不重发。登录后重开并核实小程序。
+     若投递 `unknown`，只读回登录结果，不重发。登录后用上述助手并核实小程序。
      捕获过二维码时，无论结果如何，核对清理回执，并用
      `[ -n "$qr_path" ] && test ! -e "$qr_path"` 核实原文件已清除。
      清理失败或未确认时保留待核。共享暂停只记录布尔标志，二维码、路径和凭据
@@ -183,7 +180,13 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
    若收到主机发给原 tab 的复验指令，先只读检查「趋势动物Pro」当前画面。复验期间禁止操作微信主窗口、登录及安全验证。如有登录或安全验证提示，保持零点击，记录实际 `observed_at`、`blocker: "login_security"` 和私有 `source`，明确安全挑战另记 `hard_stop: true`。用主机给出的 `recover --reverify-token <令牌> <输入文件>` 提交后立即停止。确认画面为已登录的小程序且无验证提示后，若停在首页或其他小程序页面，可在「趋势动物Pro」内导航至「大类资产 → 金融资产」，核对母榜和页面更新时间，再通过同一复验命令提交现场证明。读回 `recovered` 后继续当轮有效整点观察和持仓核验。令牌仅供这一轮私有命令使用，已使用或过期需等可信主机的新指令。
 7. 每个小时先完成本轮返回的 `candidates` 下钻及 `held-exit-targets` 核查，有新增可刊事实时走同版 `publish-report`，补跑仅按本节的提交前失败规则。无可刊事实或事实无变化时静默沿用前版；新正式版完成主机可信同步后交付其实际路径。原 tab 首次回复按「原 tab 与报告交付」标注报告日。本轮不问新费用、不扩采集范围。报告出版与模拟盘分别验证。T−1 16:00 至午夜，原 tab、本地启动与冻结日报归属、市场日历、父类与标的适用日及同版原件齐备时，主机可发 `planning-only` 通知，只生成和展示 T 日待确认计划。前晚通知与回复不授权 `scheduled-danger`、批准或执行。从 T 日 00:00 起，主机按实际冻结截至和现有权限门槛发送独立执行交接。有效晚版可以沿用，已展示的晚间计划仍需这次执行交接。夜间同版重扫和重启不重复通知，已知交接未完成沿既有同步节流恢复，未知发送不盲重发。开仓、平仓和止盈均须 T 日在原 tab、私网互动日报或飞书卡片得到用户明确批准，并通过有效市场窗口核验。本地归属不明时保留待核。已入账的历史文件仍可按其原报告身份读取。
 
-普通授权整点中，已登录小程序的母榜、成分下钻或持仓搜索连续两次无响应，且最小化调出一次无效时，运行当轮指令中的 `recover-unresponsive`。助手记录 `close_once`、`reopen_once` 并核验新窗口。读回 `recovered` 后，母榜已读全则直接续搜未完成项；未读全仍按正常覆盖规则。新窗口首次操作仍无响应则立即停手并保留待核。与[同版窗口恢复](../wechat-remote-recovery/SKILL.md#unresponsive-mini-program-in-an-authorized-report-round)的手工 `performClose:` 入口共享同一路径与一次额度，结果未知同样耗尽额度。只读、禁恢复及持复验令牌时禁止运行。
+### 采集进展与限权恢复
+
+1. 先定义下一项应得证据，例如当前正确页面、相邻画面的新行、或缺项的可读结果。已经取得 JSON 时先走下述原取证命令。明确失败或按原等待上限未见进展且无 JSON 时，在跳过前立即用本轮小时命令的 `collection-check --op <步骤> --outcome <结果>`。步骤取 `open`、`refresh`、`board`、`page`、`members` 或 `holdings`。结果取 `failed`、`unavailable` 或 `stalled`。没有 JSON 也提交。分页带原 `--scope-key`。诊断文字保留在本轮私有记录。
+2. 有画面时只提交一次原 `probe`、`board`、`members` 或 `checkpoint`。读取 stderr 中 `collection-progress ` 后的 JSON 决定，再使用 stdout 中原有观察字段。未读回决定时待核，避免重复提交。需要全扫时继续查找可核对的新行和组尾。已核实无变化且无需全扫、零候选、页尾或可核实的行情业务空结果按原流程处理。需全扫却停在同一首屏时提交失败判断。无效输入不能当作业务空结果。
+3. `continue` 时续采缺项。返回 `diagnose` 时仅核实阻断位置和实际权限。读屏工具本身不可用时，仅在同一会话用现有工具重连或重选一次并读回。仍不可用就保留待核。界面有可核实的当前画面后，只有主机本轮发来 `recover-collection` 且核实未暂停，才按[同版限权恢复命令](../wechat-remote-recovery/SKILL.md#collection-window-recovery)提交本轮私有证明。该命令自行核对送达与整点共用额度。工具失败、结果未知、用户正在操作、身份变化、登录、安全提示、过期或额度不足时保留待核。
+4. `window_adjusted` 时先只读核实是否恢复。仍确实无响应且尚有时段与步骤预算时，用新鲜证明继续同一恢复。助手沿用 `close_once`、`reopen_once` 保护，与兼容的 `performClose:` 入口共用一次额度。`window_ready` 仅说明窗口可读回。只有当前有效页面或被阻断步骤取得真实进展才继续。需要刷新时继续使用同一 `claim-refresh` 门槛。
+5. `pending`、`stop` 或辅助命令未确认时，保留原件、实际观察时刻、版次和已完成断点，只将受影响项留待核。全局暂停继续优先。在当前授权允许时，将仍适用的事实交原 `publish-report`；无可刊用事实时不出新版本。此流程不授权登录、取码、额外 API 或行情查询，持复验令牌及仅冻结轮次不能操作窗口。
 
 ## 定时会话
 

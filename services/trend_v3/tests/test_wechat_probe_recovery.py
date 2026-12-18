@@ -9,16 +9,20 @@ import runpy
 import shlex
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
-from test_daily_tab_schedule import board, group
+from test_daily_tab_schedule import board, group, run_capture_command
 from test_daily_tab_schedule import host as schedule_host
+from test_daily_tab_schedule import replacement as schedule_replacement
 
 host = schedule_host
+replacement = schedule_replacement
 
 
 def test_hourly_and_fallback_prompts_enforce_recovery_gating_single_link_and_precommit_retry(  # noqa: E501
@@ -34,20 +38,23 @@ def test_hourly_and_fallback_prompts_enforce_recovery_gating_single_link_and_pre
     fallback = launcher.available_evidence_prompt(*args, "mini_program_closed")
     commands = [
         shlex.split(line) for line in normal.splitlines()
-        if " recover-unresponsive --state " in line
+        if " recover-collection --state " in line
     ]
     [command] = commands
     assert Path(command[1]).name == "daily_wechat_probe.py"
-    state = Path(command[-1])
+    assert command[-2:] == ["--proof", "<本轮私有证明>"]
+    state = Path(command[-3])
     assert state.is_absolute() and state.name == "unresponsive-recovery.json"
     assert day in str(state) and launch in str(state)
     delayed = launcher.hourly_prompt(host.home, day, launch, at + timedelta(minutes=8))
-    assert next(line for line in delayed.splitlines()
-                if " recover-unresponsive --state " in line) == shlex.join(command)
-    assert "连续两次" in normal and "最小化调出一次" in normal
+    assert shlex.split(next(line for line in delayed.splitlines()
+                            if " recover-collection --state " in line)) == command
+    assert "两次无响应" in normal and "最小化调出一次" in normal
     assert "母榜已读全" in normal and "pending" in normal
     for prompt in (disabled, reverify, fallback):
         assert "recover-unresponsive" not in prompt
+        assert "recover-collection" not in prompt
+        assert "reopen-after-login" not in prompt
     for prompt in (normal, fallback):
         assert "独立的 0600 单链接" in prompt and "禁止硬链接" in prompt
         assert "历史同名硬链接" in prompt and "保留历史文件" in prompt
@@ -119,7 +126,7 @@ def test_hourly_recovery_handoff(host, monkeypatch):
 
     probe = ProbeResult("mini_program_closed")
 
-    def reopen_after_scan():
+    def reopen_after_scan(**_):
         nonlocal probe
         probe = ProbeResult("window_visible", "11:42")
         return True
@@ -430,7 +437,7 @@ def test_outage_dispatches_tab_recovery_once_per_incident_and_retries_busy_tab(
         assert host.tick("2026-12-01T16:00:00").startswith("tab created")
     reopened = []
     monkeypatch.setattr(
-        host.launcher, "reopen_wechat_window", lambda: reopened.append(True),
+        host.launcher, "reopen_wechat_window", lambda **_: reopened.append(True),
     )
     monkeypatch.setattr(
         host.launcher, "probe_wechat_window",
@@ -623,7 +630,7 @@ def test_morning_0800_dispatches_single_qr_refresh_unless_hard_stopped(
         ),
     )
     if hard_stop:
-        def unexpected_reopen():
+        def unexpected_reopen(**_):
             pytest.fail("must not reopen WeChat after a hard stop")
 
         monkeypatch.setattr(host.launcher, "reopen_wechat_window", unexpected_reopen)
@@ -1807,6 +1814,194 @@ def test_probe_reports_only_onscreen_trend_and_official_login(
     assert result.window_key == ("11:42" if status == "window_visible" else None)
 
 
+def test_one_slot_recovery_across_host_and_replacement(host, replacement, monkeypatch):
+    launcher = host.launcher
+    helper = launcher.daily_wechat_probe
+    at = replacement.at.replace(hour=17, minute=0)
+    day = replacement.day
+    probe = helper.ProbeResult("mini_program_closed")
+    monkeypatch.setattr(launcher, "probe_wechat_window", lambda: probe)
+    actions = []
+
+    def reopen(**_):
+        actions.append("open")
+        raise subprocess.TimeoutExpired("opener", 2)
+
+    monkeypatch.setattr(launcher, "reopen_wechat_window", reopen)
+    assert launcher.scheduled(host.home, at) == "scheduled notice submitted"
+    assert actions == ["open"]
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    host.actions.on_kill = kill
+    at += timedelta(minutes=5)
+    replaced = launcher.replace_tab(
+        host.home, host.root, day, at, force=True, clock=lambda: at, result_json=True,
+    )
+    assert replaced["hourly_delivery"] == "sent"
+    owner = json.loads(replacement.launch_path.read_bytes())
+    state = (
+        host.root / "reports/_evidence" / day / ".hourly-rounds"
+        / owner["launch"] / at.replace(minute=0).isoformat(timespec="minutes")
+        / "unresponsive-recovery.json"
+    )
+    state.parent.mkdir(mode=0o700, parents=True)
+
+    def close(*_, **__):
+        actions.append("close")
+        return False
+
+    for _ in range(2):
+        result = helper.recover_unresponsive_window(
+            state, home=host.home, clock=lambda: at, closer=close,
+            probe=lambda **_: helper.ProbeResult("window_visible", "123:45"),
+            main_pid_resolver=lambda **_: 123,
+        )
+        assert result["status"] == "stopped"
+    assert actions == ["open"]
+    launcher.scheduled(host.home, at.replace(minute=0))
+    assert len(host.actions.send_args) == 2
+    assert actions == ["open"]
+
+    probe = helper.ProbeResult("window_visible", "123:45")
+    at = at.replace(hour=18, minute=0)
+    assert launcher.scheduled(host.home, at) == "scheduled notice submitted"
+    state = state.parent.parent / at.isoformat(timespec="minutes") / state.name
+    state.parent.mkdir(mode=0o700)
+    launched = Barrier(2, timeout=2)
+
+    def recover():
+        launched.wait()
+        return helper.recover_unresponsive_window(
+            state, home=host.home, clock=lambda: at, closer=close,
+            probe=lambda **_: probe, main_pid_resolver=lambda **_: 123,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(recover), pool.submit(recover)]
+        statuses = [attempt.result(timeout=5)["status"] for attempt in attempts]
+        assert statuses == ["stopped", "stopped"]
+    assert actions == ["open", "close"]
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("outcome", ["sent", "unknown", "not_sent"])
+def test_hourly_refresh_is_not_replayed_across_launches(
+    host, replacement, monkeypatch, force, outcome,
+):
+    launcher = host.launcher
+    probe = launcher.daily_wechat_probe.ProbeResult("window_visible", "11:42")
+    monkeypatch.setattr(launcher, "probe_wechat_window", lambda: probe)
+    at = replacement.at.replace(hour=17, minute=0)
+    assert launcher.scheduled(host.home, at) == "scheduled notice submitted"
+    actions = []
+
+    def command():
+        notice = host.actions.events[-1][1]
+        match = re.search(r"^(.+ claim-refresh --state .+)$", notice, re.M)
+        assert match
+        return shlex.split(match[1])
+
+    def refresh(cmd, delivered):
+        result = run_capture_command(host, cmd, at.isoformat())
+        if result["status"] == "refresh_once" and delivered:
+            actions.append("click")
+        return result
+
+    original = command()
+    initial = refresh(original, outcome != "not_sent")
+    assert initial["status"] == "refresh_once"
+    if outcome == "not_sent":
+        release = ["--not-sent", initial["token"]]
+        assert run_capture_command(host, [*original, *release], at.isoformat()) == {
+            "status": "refresh_available",
+        }
+
+    def kill(terminal):
+        host.actions.terminal_states[terminal] = "finished"
+        host.actions.process_rows.clear()
+
+    host.actions.on_kill = kill
+    at += timedelta(minutes=5)
+    result = launcher.replace_tab(
+        host.home, host.root, replacement.day, at,
+        force=force, clock=lambda: at, result_json=True,
+    )
+    assert result["hourly_delivery"] == "sent"
+    current = command()
+    assert refresh(original, True)["status"] == "observe_only"
+    assert refresh(current, True)["status"] == (
+        "refresh_once" if outcome == "not_sent" else "observe_only"
+    )
+    assert refresh(current, True)["status"] == "observe_only"
+    assert actions == ["click"]
+
+
+@pytest.mark.parametrize(
+    "route", ["opening", "scheduled", "ordinary", "force", "read_only"],
+)
+def test_collection_stall_uses_same_recovery_in_all_notices(
+    host, monkeypatch, request, route,
+):
+    launcher = host.launcher
+    helper = launcher.daily_wechat_probe
+    monkeypatch.setattr(
+        launcher, "probe_wechat_window",
+        lambda: helper.ProbeResult(
+            "probe_unavailable" if route == "read_only" else "window_visible", "11:42",
+        ),
+    )
+    if route in {"ordinary", "force"}:
+        replaced = request.getfixturevalue("replacement")
+        at = replaced.at.replace(hour=17, minute=0)
+
+        def kill(terminal):
+            host.actions.terminal_states[terminal] = "finished"
+            host.actions.process_rows.clear()
+
+        host.actions.on_kill = kill
+        result = launcher.replace_tab(
+            host.home, host.root, replaced.day, at,
+            force=route == "force", clock=lambda: at, result_json=True,
+        )
+        assert result["hourly_delivery"] == "sent"
+    else:
+        host.tick("2026-12-01T16:00:00")
+        hour = 16 if route == "opening" else 17
+        at = datetime.fromisoformat(f"2026-12-01T{hour}:00+08:00")
+        if hour == 17:
+            assert launcher.scheduled(host.home, at) == "scheduled notice submitted"
+    notice = host.actions.events[-1][1]
+    assert "结果未知或已送达的刷新禁止重发" in notice
+    if route == "read_only":
+        assert "recover-collection --state" not in notice
+        assert "capture_wechat_qr.py" not in notice
+        return
+    template = r"^(.+ collection-check) --op <步骤> --outcome <结果>$"
+    use = re.search(template, notice, re.M)
+    assert use
+    assert "recover-collection --state" in notice
+    slot = host.state / f"{launcher.active_report_day(at)}.collection-{at:%H}.json"
+    receipt = json.loads(slot.read_bytes())
+    assert receipt["launch"]
+    if route in {"ordinary", "force"}:
+        assert "reopen-after-login --state" not in notice
+        assert "capture_wechat_qr.py" not in notice
+        assert "login_launch" not in receipt
+    else:
+        assert receipt["login_launch"] == receipt["launch"]
+    sent_to = tuple(host.actions.send_args)
+    result = run_capture_command(
+        host, [*shlex.split(use[1]), "--op", "refresh", "--outcome", "failed",
+               "--diagnostic", "adapter returned a new failure"],
+        (at + timedelta(minutes=5)).isoformat(),
+    )
+    assert result == {"step": "refresh", "decision": "diagnose"}
+    assert tuple(host.actions.send_args) == sent_to
+
+
 @pytest.mark.parametrize("outcome", ["opened", "failed", "error", "visible_login"])
 def test_scheduled_reopens_missing_mini_program_or_keeps_fallback(
     host, monkeypatch, outcome,
@@ -1825,7 +2020,7 @@ def test_scheduled_reopens_missing_mini_program_or_keeps_fallback(
     )
     reopened = []
 
-    def reopen():
+    def reopen(**_):
         nonlocal probe
         reopened.append(True)
         if outcome == "error":
@@ -1856,7 +2051,7 @@ def test_scheduled_reopens_after_login_cooldown_and_dispatches_reverify(
     set_probe("mini_program_closed")
     attempted = []
 
-    def reopen():
+    def reopen(**_):
         attempted.append(True)
         set_probe("window_visible", "11:42")
         return True
@@ -1876,7 +2071,7 @@ def test_scheduled_reopens_exited_wechat_only_once_per_blocker(
     host, set_probe, _ = paused_host
     set_probe("wechat_not_running")
     attempted = []
-    def reopen():
+    def reopen(**_):
         attempted.append(grant_state(host).get("last_reopen_blocked_at"))
         if opened:
             set_probe("window_visible", "11:42")
@@ -1986,7 +2181,7 @@ def test_inconclusive_reprobe_preserves_morning_outage(host, monkeypatch, outage
 
     monkeypatch.setattr(host.launcher, "probe_wechat_window", probe)
     monkeypatch.setattr(
-        host.launcher, "reopen_wechat_window", lambda: attempts.append(True),
+        host.launcher, "reopen_wechat_window", lambda **_: attempts.append(True),
     )
     monkeypatch.setattr(host.launcher, "notify_wechat_alert", notify)
 
@@ -2017,7 +2212,7 @@ def test_pending_qr_cleanup_preserves_morning_frozen_evidence(paused_host, monke
         lambda: ProbeResult("mini_program_closed", login_window_visible=True),
     )
 
-    def unexpected_reopen():
+    def unexpected_reopen(**_):
         pytest.fail("visible login must not trigger the reopen helper")
 
     monkeypatch.setattr(host.launcher, "reopen_wechat_window", unexpected_reopen)
@@ -2062,7 +2257,7 @@ def test_pending_cleanup_frozen_evidence_after_failed_reopen(
         boundary_events.append("probe")
         return ProbeResult(outage, login_window_visible=False)
 
-    def reopen():
+    def reopen(**_):
         boundary_events.append("reopen")
         return False
 
@@ -2096,7 +2291,7 @@ def test_paused_morning_reprobe_preserves_frozen_evidence(paused_host, monkeypat
     set_probe("wechat_not_running")
     reopened = []
 
-    def reopen():
+    def reopen(**_):
         reopened.append(True)
         set_probe("probe_unavailable")
         return False
@@ -2147,7 +2342,7 @@ def test_blocked_wechat_reopen_requires_trusted_durable_state(
 
     attempts = []
     monkeypatch.setattr(
-        host.launcher, "reopen_wechat_window", lambda: attempts.append(True),
+        host.launcher, "reopen_wechat_window", lambda **_: attempts.append(True),
     )
     assert host.tick("2026-12-01T17:00:00") == "visual checks paused"
     assert attempts == []
@@ -2180,7 +2375,7 @@ def test_confirmed_recovery_clears_exited_wechat_reservation(
     set_probe("wechat_not_running")
     attempts = []
     monkeypatch.setattr(
-        host.launcher, "reopen_wechat_window", lambda: attempts.append(True),
+        host.launcher, "reopen_wechat_window", lambda **_: attempts.append(True),
     )
     assert host.tick("2026-12-01T17:00:00") == "scheduled notice submitted"
     assert attempts == [True]
@@ -2225,7 +2420,7 @@ def test_reopened_same_window_can_replace_expired_reverify_grant(
     assert first["expires_at"] == "2026-12-01T17:55:00+08:00"
     set_probe("mini_program_closed")
 
-    def reopen():
+    def reopen(**_):
         set_probe("window_visible", "11:42")
         return True
 

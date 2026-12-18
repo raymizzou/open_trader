@@ -122,40 +122,75 @@ If a QR scan is required and the operator only has a single phone with no second
 2. Do not fabricate or retry automated login loops.
 3. Fall back to existing daily-report cached evidence or authorized API gap-fill rules.
 
+## Collection window recovery
+
+Use the current scheduled notice and the [hourly collection check](../trend-v3-daily-report/SKILL.md#采集进展与限权恢复).
+The host must confirm delivery to the active launch. Reservations, unknown sends,
+expired notices, read-only wakes, host reverify and frozen-only capture cannot
+authorize a window action. The host and tab share one opportunity for the report
+date and original hour. A replacement tab does not replenish it.
+
+When `collection-check` returns `diagnose`, inspect the current screen and
+expected controls. If the reader is unavailable, reconnect or reselect the app
+once in the same session using the existing tool. If the tool still cannot read
+the screen, record pending and stop. Do the same when the user is active, the
+window identity is unclear, a login or warning is visible, or the required
+controls cannot be verified. Use the exact `recover-collection` command from the
+notice and its owner-only round directory. Supply an owner-only proof JSON in that
+directory with the observed `step`, `outcome`, zoned `observed_at` and measured
+`duration_seconds`. Include the original `scope_key` for a checkpoint. Confirm
+`tool_available` and `screen_verified`, and record `security_prompt` and
+`user_active` from fresh observations. These fields describe the screen.
+Include the official `wechat_pid` and `approved_window_key` (PID:number) from the same observation. For a closed mini-program, bind the main window instead. The read-only probe with the verified `expected_pid` returns the target `window_key` or `main_window_key` for this check. The host validates the observation against the active launch and original hour.
+
+The helper raises a unique existing target or opens a confirmed closed target.
+Opening binds the official running PID and main window and rechecks each
+unique readable control before pressing it. A changed, hidden or ambiguous
+control stops the sequence. An unknown final press cannot trigger the recent
+item. This path never starts WeChat.
+
+For a foreground window that fails two read-only response checks, submit
+`unresponsive_checks: 2` while the original step remains within its limits.
+The helper spends the slot before minimizing and restoring once. After
+`window_adjusted`, verify actual progress. If the window still does not respond,
+update the proof with a later observation and `minimize_restore_failed: true`.
+The helper can then use the same attempt for one verified close and reopen.
+Do not repeat a click or scroll with an unknown result to collect this proof.
+`window_ready` means the window was read back. Confirm the Financial Assets
+page or progress in the interrupted step before resuming missing work.
+If verification fails, preserve prior evidence and use the normal publication
+path only when there are eligible facts.
+
 ## Unresponsive mini-program in an authorized report round
 
 Use this flow for a logged-in official WeChat session during the current authorized
 report round. A host reverify token, unknown window identity, a changed foreground
 window, or any login or security prompt stops this flow.
 
-For scheduled observations, use the command issued in the hourly prompt after two
-unresponsive board, member, or holdings navigation actions and one unsuccessful
-minimize/restore. Confirm the official WeChat session is logged in and shows no
-login or security prompt. Create the exact owner-only round directory from the
-prompt if it is absent. Keep the same path across interruptions and tab moves.
+Scheduled notices now use the collection window recovery flow above. The
+compatibility entry point below still requires a verified dispatch and shares
+the same round state and quota. Keep the exact owner-only round directory.
 
 ```sh
 "$pinned_python" "$service_root/host/daily_wechat_probe.py" recover-unresponsive \
-  --state "$round_evidence/unresponsive-recovery.json"
+  --state "$round_evidence/unresponsive-recovery.json" --proof "$claim_proof"
 ```
 
-The command rechecks the official main PID and unique foreground mini-program,
-closes only that window and calls the fixed same-release opener once. It checks
-that the main window survives and a different mini-program window is visible
-without a login prompt. On `recovered`, continue unfinished searches. Reuse the
-current round's complete Financial Assets reading if it is already complete.
+Supply the same fresh failure proof after `window_adjusted`, with two read-only checks, an ineffective adjustment, and time and attempts remaining. The command rechecks the official PID and unique foreground target,
+closes only that window and calls the restricted same-release opener once. It
+checks that the main window survives and a different mini-program window is
+visible without a login prompt. On `recovered`, verify actual progress before
+continuing unfinished searches. Reuse a complete current Financial Assets reading.
 If the first action in the new window remains unresponsive, stop and record it
 as pending. A stop, interruption or unknown action outcome consumes the round's
 one recovery. Read-only or recovery-disabled rounds must not run this command.
 
-The manual phases below share that exact round state and the same one-attempt
-limit. They remain available to an authorized manual round.
+The manual compatibility phases below share that exact round state and the
+same one-attempt limit for an already-authorized round.
 
-1. Minimize the approved foreground 「趋势动物Pro」 window once and restore it from
-   the official WeChat Window menu. If normal scrolling works, continue using
-   the current window. If the app is still unresponsive or loading, verify the
-   current window is the single approved foreground target and the File menu's
-   Close Window action targets that window.
+1. Use the compatibility phases only with the current authorization and
+   existing proof that a permitted minimize/restore was ineffective. Verify
+   the single approved foreground target and its File menu Close Window action. Use the same fresh failure and budget proof as the scheduled close flow.
 2. Use the same release's `host/daily_wechat_probe.py` with the pinned Python.
    Use one fixed `unresponsive-recovery.json` path in this round's private
    evidence directory through any tab move. Keep the directory owner-only and
@@ -183,13 +218,14 @@ limit. They remain available to an authorized manual round.
    plus `close_performed: true`. Keep the same `approved_window_key` for
    `closed` and `verify`. The probe must still see the original official
    main window after close. After `reopen_once` run the same-release
-   [open_trend_pro.swift](./scripts/open_trend_pro.swift) once. Any other
+   [open_trend_pro.swift](./scripts/open_trend_pro.swift) once with
+   `--running-pid <PID> <main-window-key> <original-slot-end-unix-seconds>`. The helper checks that deadline before each press. Any other
    assistant or probe result, including `already_open` at this stage, stops recovery.
-4. After the helper returns `opened`, use the read-only probe and actually
-   refresh the Financial Assets board. Scroll and verify an overlapping row
+4. After the helper returns `opened`, use the read-only probe and check
+   the Financial Assets board. Before any new refresh, obtain `refresh_once` from the notice’s shared `claim-refresh` command. Scroll and verify an overlapping row
    between adjacent views. Submit `verify` with the fresh common proof including
    the new `foreground_window_key`, and record `reopen_status: "opened"`,
-   `board_group: "金融资产"`, `board_refreshed: true`, the actual zoned
+   `board_group: "金融资产"`, previously confirmed or newly authorized `board_refreshed: true`, the actual zoned
    `board_observed_at`, and the positive count of `overlapping_rows`.
    Resume the current checkpoint only on `recovered`. Full board coverage
    still requires the normal head-to-tail verification.
@@ -200,6 +236,12 @@ No force quit, closing other windows, global shortcuts, unverified clicks, or
 additional permissions are used in this flow.
 
 ## Post-Login Reopening and Handoff
+
+In a scheduled notice that grants the existing login flow, use the supplied
+`reopen-after-login` command after confirming login. It checks the same window
+opportunity, uses the restricted opener and leaves the existing login and QR
+cleanup checks in effect. The standalone commands below apply to separately
+authorized manual work.
 
 1. Run [open_trend_pro.swift](./scripts/open_trend_pro.swift) to reopen 「趋势动物Pro」:
 
