@@ -587,7 +587,9 @@ class FeishuCardActionHandler:
             raise _CallbackError(str(error), refresh=refresh) from None
         except ValueError as error:
             raise _CallbackError(str(error)) from None
-        if not self._confirmed_action(value, message_id):
+        if value["action"] == "approve" and not self._confirmed_action(
+            value, message_id,
+        ):
             raise _CallbackError(
                 "当前卡片送达状态未确认，无法保障撤回与回执同步，请待状态核实"
             )
@@ -661,7 +663,9 @@ class FeishuCardActionHandler:
 
     def _decide(self, value, message_id, received_at):
         date = value["report_date"]
-        if not self._confirmed_action(value, message_id):
+        if value["action"] == "approve" and not self._confirmed_action(
+            value, message_id,
+        ):
             return
         rejected = None
         try:

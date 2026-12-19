@@ -1439,9 +1439,7 @@ class ApprovalService:
                 )
                 with self._decision_queue_lock:
                     deferred = self._deferred_late.get((report_date, item_id))
-                if previous == action == "approve" and (
-                    deferred is not None and deferred.plan_id == plan_id
-                ):
+                if deferred is not None and deferred.plan_id == plan_id:
                     result["deferred_late"] = True
                 return result
             if (
@@ -1654,8 +1652,17 @@ class ApprovalService:
                 ) as entry:
                     if not entry.adopt_late_authorization(pending.authorization):
                         continue
+                    call_now = max(now, clock())
+                    if call_now >= pending.deadline:
+                        if self.check_plan(current_plan, report_date):
+                            outcome = self._expire_deferred_late(
+                                report_date, current_plan, pending,
+                            )
+                            if outcome is not None:
+                                outcomes.append(outcome)
+                        continue
                     submitted = entry.submit(
-                        pending.plan_id, now=max(now, clock()), item=pending.item_id,
+                        pending.plan_id, now=call_now, item=pending.item_id,
                         late_reply=pending.reply, deadline_cap=pending.deadline,
                     )
                     outcomes.extend(submitted)

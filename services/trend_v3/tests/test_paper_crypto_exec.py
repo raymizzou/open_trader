@@ -63,7 +63,8 @@ from trend_v3.paper_store import transaction
 
 
 @pytest.mark.parametrize(
-    "finish", ["withdraw", "opening", "expire", "revision", "restart"],
+    "finish",
+    ["withdraw", "opening", "expire", "expire-during-setup", "revision", "restart"],
 )
 def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_one_time_late_auth(  # noqa: E501
     tmp_path, monkeypatch, finish,
@@ -147,6 +148,7 @@ def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_on
         assert handler.wait_idle()
         _, current = http.patches[-1]
         crypto = action(current, "CC.BTCUSDT", "approve")
+        deny_crypto = action(current, "CC.BTCUSDT", "deny")
         withdraw = action(current, "US.ABC", "withdraw")
         clock.now = opens - timedelta(seconds=20)
         http.hold = True
@@ -162,11 +164,18 @@ def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_on
                 clock.now = opens - timedelta(seconds=10)
                 handler.handle(action_frame(crypto), responses.append)
                 assert ack_toast(responses[-1])["type"] == "info"
+                handler.handle(action_frame(deny_crypto), responses.append)
+                assert ack_toast(responses[-1])["type"] == "info"
                 handler.handle(action_frame(withdraw), responses.append)
                 assert ack_toast(responses[-1])["type"] == "info"
                 assert withdrawn.wait(5)
-                assert crypto_results[-1]["idempotent"] is True
-                assert crypto_results[-1]["deferred_late"] is True
+                duplicate, denied = crypto_results[-2:]
+                assert duplicate["status"] == "ok"
+                assert denied["status"] == "already_decided"
+                assert all(
+                    result["idempotent"] and result["deferred_late"]
+                    for result in (duplicate, denied)
+                )
                 assert sdk.writes == [] and binance_writes(broker) == []
         finally:
             release_patch.set()
@@ -203,6 +212,16 @@ def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_on
             future.result(timeout=5)
     elif finish == "expire":
         clock.now += timedelta(seconds=120)
+    elif finish == "expire-during-setup":
+        clock.now = pending.deadline - timedelta(microseconds=1)
+        connect = service.broker_factory
+
+        def slow_connect():
+            assert clock.now < pending.deadline
+            clock.now = pending.deadline
+            return connect()
+
+        monkeypatch.setattr(service, "broker_factory", slow_connect)
     elif finish == "revision":
         clock.now += timedelta(seconds=1)
         publish_fixture(tmp_path, prepare_exits(
@@ -226,17 +245,24 @@ def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_on
         assert order["code"] == "US.ABC"
     else:
         assert sdk.writes == []
-    if finish in {"expire", "revision", "restart"}:
-        assert adopted == [] and binance_writes(broker) == []
+    if finish in {"expire", "expire-during-setup", "revision", "restart"}:
+        assert binance_writes(broker) == []
+        if finish == "expire-during-setup":
+            assert clock.now == pending.deadline
+            [(entry, token)] = adopted
+            assert not adoption(entry, token)
+        else:
+            assert adopted == []
         if finish == "revision":
             assert pending.authorization.consumed is True
             with readonly_store(service.database) as db:
                 assert db.execute(
                     "SELECT 1 FROM decisions WHERE item=?", (pending.item_id,),
                 ).fetchall() == []
-        if finish == "expire":
+        if finish in {"expire", "expire-during-setup"}:
             assert pending.authorization.consumed is True
-            assert guard_wake == opens + timedelta(seconds=30)
+            if finish == "expire":
+                assert guard_wake == opens + timedelta(seconds=30)
             with readonly_store(service.database) as db:
                 assert db.execute(
                     "SELECT state, reason FROM decisions WHERE plan=? AND item=?",
