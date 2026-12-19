@@ -1,4 +1,4 @@
-"""Private Trend V3 report and simulated order approval HTTP service."""
+"""Private read-only report server and background Trend V3 supervision."""
 
 import argparse
 import ipaddress
@@ -9,15 +9,11 @@ import signal
 import socket
 import sqlite3
 import sys
-from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
-from html import escape
-from html.parser import HTMLParser
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from secrets import token_urlsafe
 from threading import Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
@@ -25,42 +21,32 @@ from .feishu_ws import FeishuWSWorker, bootstrap_endpoint
 from .interactive_notify import (
     FeishuReportNotifier,
     NotificationError,
-    decision_timing,
     report_url,
 )
 from .paper_approval import (
-    DECISION_FIELDS,
     DEFAULT_SETTINGS,
     ActionSigner,
-    ApprovalAuthError,
     ApprovalConfig,
     ApprovalService,
-    ApprovalStaleError,
-    ApprovalWindowError,
     dispatch_mutated,
     is_allowed_client_ip,
     load_or_create_hmac_secret,
     read_release_pin,
     validate_bind_host,
 )
-from .paper_authority import private_bytes, strict_json
+from .paper_authority import private_bytes
 from .paper_entry import encode
 from .paper_evidence import TAIPEI, day, instant
 from .paper_futu import BrokerUnavailable
 
 REPORT = re.compile(r"/reports/(\d{4}-\d{2}-\d{2})")
-STATE = re.compile(r"/api/reports/(\d{4}-\d{2}-\d{2})/state")
-DECIDE = "/api/approvals/decide"
 COOKIE = "trend_v3_grant"
-MAX_BODY = 16 * 1024
 
 
-def interactive_policy(nonce):
-    return (
-        "default-src 'none'; style-src 'unsafe-inline'; "
-        f"script-src 'nonce-{nonce}'; connect-src 'self'; img-src 'self' data:; "
-        "form-action 'self'; base-uri 'none'"
-    )
+READONLY_POLICY = (
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; "
+    "form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+)
 
 
 def report_days(service, now):
@@ -170,13 +156,12 @@ class ApprovalHandler(BaseHTTPRequestHandler):
             return
         target = urlsplit(self.path)
         now = self.service.clock()
-        state = STATE.fullmatch(target.path)
         report = REPORT.fullmatch(target.path)
-        if not (state or report or target.path == "/"):
+        if not (report or target.path == "/"):
             self._error(404, "日报页面不存在")
             return
-        if match := state or report:
-            date = match[1]
+        if report:
+            date = report[1]
             if day(date) is None:
                 self._error(404, "日报日期无效")
                 return
@@ -192,18 +177,9 @@ class ApprovalHandler(BaseHTTPRequestHandler):
             self._error(404, "尚无可核实的日报")
             return
         if token is not None:
-            self._exchange(
-                target.path if state else f"/reports/{date}", token, grant, now
-            )
-        elif state:
-            try:
-                inspection = self.service.inspect_report(date, now=now)
-            except (OSError, ValueError, sqlite3.Error):
-                self._error(404, "日报证据暂不可用")
-                return
-            self._json(200, inspection)
+            self._exchange(f"/reports/{date}", token, grant, now)
         elif report:
-            self._get_report(date, now)
+            self._get_report(date)
         else:
             self._response(303, Location=f"/reports/{date}")
 
@@ -229,125 +205,24 @@ class ApprovalHandler(BaseHTTPRequestHandler):
             return date
         return None
 
-    def _get_report(self, date, now):
+    def _get_report(self, date):
         try:
             source = private_bytes(
                 self.service.config.data_root / "reports" / f"{date}.html"
             )
-            inspection = self.service.inspect_report(
-                date, now=now, expected_reader=source
-            )
-            nonce = token_urlsafe(18)
-            document = augment_report_html(source, inspection, nonce=nonce)
+            self.service.verify_readonly_report(date, expected_reader=source)
         except (OSError, ValueError, sqlite3.Error):
             self._error(404, "日报证据暂不可用")
             return
-        policy = interactive_policy(nonce) + "; frame-ancestors 'none'"
         self._response(
             200,
-            document,
+            source,
             "text/html; charset=utf-8",
-            Content_Security_Policy=policy,
+            Content_Security_Policy=READONLY_POLICY,
         )
 
-    def _origin_allowed(self):
-        sites = self.headers.get_all("Sec-Fetch-Site", [])
-        if len(sites) > 1 or sites and sites[0] not in {"none", "same-origin"}:
-            return False
-        origins = self.headers.get_all("Origin", [])
-        if len(origins) > 1:
-            return False
-        if not origins:
-            return True
-        config = self.service.config
-        host, port = self.server.server_address[:2]
-        if ":" in host:
-            host = f"[{host}]"
-        expected = config.external_base_url or f"http://{host}:{port}"
-        return origins[0] == expected
-
     def do_POST(self):
-        if not self._peer_allowed():
-            return
-        if self.path != DECIDE:
-            self._error(404, "审批页面不存在")
-            return
-        if not self._origin_allowed():
-            self._error(403, "跨站审批请求已拒绝")
-            return
-        types = self.headers.get_all("Content-Type", [])
-        if len(types) != 1 or self.headers.get_content_type() != "application/json":
-            self._error(415, "请提交 JSON 审批")
-            return
-        lengths = self.headers.get_all("Content-Length", [])
-        if (
-            len(lengths) != 1
-            or self.headers.get("Transfer-Encoding") is not None
-            or not re.fullmatch(r"[0-9]{1,12}", lengths[0])
-        ):
-            self._error(400, "审批请求长度无效")
-            return
-        length = int(lengths[0])
-        if length > MAX_BODY:
-            self._error(413, "审批请求过长")
-            return
-        try:
-            raw = self.rfile.read(length)
-            if len(raw) != length:
-                raise ValueError("incomplete body")
-            payload = strict_json(raw)
-        except (ValueError, OSError, RecursionError):
-            self._error(400, "审批请求格式无效")
-            return
-        now = self.service.clock()
-        date = payload.get("report_date") if isinstance(payload, dict) else None
-        if not self._auth(date, now):
-            self._error(403, "没有访问权限")
-            return
-        self._post_decide(payload, now)
-
-    def _post_decide(self, payload, now):
-        if (
-            not isinstance(payload, dict)
-            or payload.keys() != DECISION_FIELDS
-            or not all(isinstance(value, str) for value in payload.values())
-        ):
-            self._error(400, "审批请求格式无效")
-            return
-        try:
-            result = self.service.decide(**payload, now=now)
-        except ApprovalAuthError as error:
-            self._error(403, str(error))
-        except (ApprovalWindowError, ApprovalStaleError) as error:
-            self._error(409, str(error))
-        except (BrokerUnavailable, OSError, ValueError, sqlite3.Error):
-            self._error(503, "模拟盘状态暂不可用，请重新核对项目")
-        else:
-            self._sync_card(payload["report_date"], now)
-            self._json(
-                200,
-                result
-                | {"box_html": render_order_box(result["item"], result["report"])},
-            )
-
-    def _sync_card(self, date, now):
-        if self.server.notifier is None:
-            return
-        try:
-            inspection = self.service.inspect_report(date, now=now)
-            self.server.notifier.sync_latest_card(inspection, now=now)
-        except (
-            BrokerUnavailable,
-            NotificationError,
-            OSError,
-            ValueError,
-            sqlite3.Error,
-        ):
-            if not self.server.card_sync_failed.is_set():
-                self.server.card_sync_failed.set()
-                LOGGER.warning("飞书审批回执更新暂不可用 (%s)", date)
-        else:
-            self.server.card_sync_failed.clear()
+        self._response(405, Allow="GET")
 
 
 class ApprovalHTTPServer(ThreadingHTTPServer):
@@ -362,340 +237,15 @@ class IPv6ApprovalHTTPServer(ApprovalHTTPServer):
         super().server_bind()
 
 
-def build_server(service, *, port=None, notifier=None):
+def build_server(service, *, port=None):
     host = validate_bind_host(service.config.bind_host)
     server_type = IPv6ApprovalHTTPServer if ":" in host else ApprovalHTTPServer
     server = server_type(
         (host, service.config.bind_port if port is None else port), ApprovalHandler
     )
     server.approval_service = service
-    server.notifier = notifier
-    server.card_sync_failed = Event()
     server.draining = Event()
     return server
-
-
-PAGE_STYLE = """<style>
-.interactive-order-box{margin:.65rem 0;padding:.75rem;
-  border:1px solid var(--rule,#b9c8bf);
-  border-radius:.5rem;background:var(--wash,#f3f8f5);font-size:.9rem;overflow-wrap:anywhere}
-.interactive-order-box p{margin:.3rem 0}
-.interactive-order-box button{min-height:44px;padding:.45rem .8rem;
-  margin:.4rem .4rem 0 0;border:1px solid #285e4e;border-radius:.35rem;
-  background:#fff;color:#183e31;font:inherit}
-.interactive-order-box button[data-action=approve]{background:#285e4e;color:#fff}
-.interactive-order-box button:disabled{opacity:.65}
-</style>"""
-
-
-PAGE_SCRIPT = """
-document.addEventListener('click', async (event) => {
-  const button = event.target.closest('.interactive-order-box button[data-action]');
-  if (!button || button.disabled) return;
-  const box = button.closest('.interactive-order-box');
-  const buttons = [...box.querySelectorAll('button')];
-  const status = box.querySelector('[role=status]');
-  const payload = JSON.parse(box.dataset.decision);
-  buttons.forEach((control) => {control.disabled = true;});
-  status.textContent = '正在确认…';
-  try {
-    const response = await fetch('/api/approvals/decide', {
-      method: 'POST', credentials: 'same-origin',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        ...payload, action: button.dataset.action, signature: button.dataset.signature
-      })
-    });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || '审批暂不可用');
-    const copies = document.querySelectorAll('.interactive-order-box[data-item-id]');
-    copies.forEach((copy) => {
-      if (copy.dataset.itemId === box.dataset.itemId) copy.outerHTML = result.box_html;
-    });
-  } catch (error) {
-    status.textContent = error.message;
-    buttons.forEach((control) => {control.disabled = false;});
-  }
-});
-"""
-
-
-def render_order_box(item, inspection):
-    def value(key):
-        raw = item.get(key)
-        return escape(str(raw), quote=True) if raw is not None else ""
-
-    item_id = value("item_id")
-    lines = [f"<p><strong>{value('state_text')}</strong></p>"]
-    if item.get("route_label"):
-        lines.append(
-            f"<p>{value('code')} · {value('direction_label')} "
-            f"· {value('route_label')}</p>",
-        )
-    elif item.get("is_exit"):
-        lines.append(f"<p>{value('code')}</p>")
-    if item.get("is_exit"):
-        if item.get("group_name"):
-            lines.append(f"<p>{value('group_name')}</p>")
-        if item.get("exit_trigger"):
-            lines.append(f"<p>触发：{value('exit_trigger')}</p>")
-    if item.get("quantity") is not None:
-        position = (
-            f" · 在仓 {value('position_quantity')}"
-            if item.get("position_quantity") is not None
-            else ""
-        )
-        lines.append(f"<p>数量 {value('quantity')} {value('unit')}{position}</p>")
-    if item.get("reference_price") is not None:
-        lines.append(
-            f"<p>参考价 {value('reference_price')} "
-            f"· 名义额 {value('notional')} {value('currency')}</p>",
-        )
-    if item.get("opens_at") and item.get("closes_at"):
-        lines.append(
-            f"<p>{value('opens_at')} 至 {value('closes_at')} {value('timezone')}</p>"
-        )
-    if item.get("order_id") is not None:
-        lines.append(f"<p>订单 {value('order_id')}</p>")
-    if item.get("filled") is not None:
-        average = (
-            f" · 成交均价 {value('avg_fill_price')}"
-            if item.get("avg_fill_price")
-            else ""
-        )
-        lines.append(f"<p>已成交 {value('filled')}{average}</p>")
-    if item.get("reason_text"):
-        lines.append(f"<p>{value('reason_text')}</p>")
-    attrs = f' data-item-id="{item_id}"' if item_id else ""
-    if item["state"] == "actionable":
-        lines.append(f'<p class="interactive-timing-note">{decision_timing(item)}</p>')
-        payload = {
-            "report_date": inspection["report_date"],
-            "revision": inspection["revision"],
-            **{
-                key: item[key]
-                for key in ("plan_id", "item_id", "issued_at", "expires_at")
-            },
-        }
-        attrs += f' data-decision="{escape(encode(payload), quote=True)}"'
-        for action, label in (("approve", "同意"), ("deny", "拒绝")):
-            lines.append(
-                f'<button type="button" data-action="{action}" '
-                f'data-signature="{value(action + "_token")}">【{label}】</button>',
-            )
-        lines.append('<p role="status" aria-live="polite"></p>')
-    return f'<div class="interactive-order-box"{attrs}>{"".join(lines)}</div>'
-
-
-@dataclass
-class Element:
-    tag: str
-    attrs: dict
-    parent: "Element | None"
-    open_end: int
-    classes: frozenset
-    close: int | None = None
-    text: list = field(default_factory=list)
-
-    def ancestors(self):
-        node = self.parent
-        while node is not None:
-            yield node
-            node = node.parent
-
-
-class ReportElements(HTMLParser):
-    VOID = set(
-        "area base br col embed hr img input link meta param source track wbr".split()
-    )
-    TEXT = {"reader-name", "class-name", "reader-marker", "reader-classification"}
-
-    def __init__(self, source):
-        super().__init__()
-        self.stack = []
-        self.nodes = []
-        self.csp_spans = []
-        self.lines = [0, *(match.end() for match in re.finditer("\n", source))]
-        self.feed(source)
-        self.close()
-
-    def _offset(self):
-        line, column = self.getpos()
-        return self.lines[line - 1] + column
-
-    def handle_starttag(self, tag, attrs):
-        if tag in self.VOID:
-            self._record_csp(tag, attrs)
-            return
-        values = dict(attrs)
-        element = Element(
-            tag,
-            values,
-            self.stack[-1] if self.stack else None,
-            self._offset() + len(self.get_starttag_text()) - 1,
-            frozenset((values.get("class") or "").split()),
-        )
-        self.nodes.append(element)
-        self.stack.append(element)
-
-    def handle_startendtag(self, tag, attrs):
-        self._record_csp(tag, attrs)
-
-    def _record_csp(self, tag, attrs):
-        if (
-            tag == "meta"
-            and (dict(attrs).get("http-equiv") or "").casefold()
-            == "content-security-policy"
-            and not any(element.tag == "template" for element in self.stack)
-        ):
-            start = self._offset()
-            self.csp_spans.append((start, start + len(self.get_starttag_text())))
-
-    def handle_endtag(self, tag):
-        for index in range(len(self.stack) - 1, -1, -1):
-            element = self.stack[index]
-            if element.tag == tag:
-                element.close = self._offset()
-                del self.stack[index:]
-                break
-
-    def handle_data(self, data):
-        for element in reversed(self.stack):
-            if element.classes & self.TEXT:
-                if (
-                    element.classes & {"class-name"}
-                    and "ticker" in self.stack[-1].classes
-                ):
-                    continue
-                element.text.append(data)
-
-
-def _card_item(card, meta, group, ancestors, inspection):
-    direction = next(
-        (
-            node.attrs["id"]
-            for node in ancestors
-            if node.attrs.get("id") in {"short", "long"}
-        ),
-        None,
-    )
-    group_name = meta.get(id(group), {}).get("class-name")
-    values = meta.get(id(card), {})
-    title = (
-        card.attrs.get("data-code")
-        or values.get("reader-name", "").split("·", 1)[0].strip()
-    )
-    matches = [
-        item
-        for item in inspection["items"]
-        if not item.get("is_exit")
-        and (direction is None or item["direction"] == direction)
-        and (group_name is None or item["group_name"] == group_name)
-        and title.casefold()
-        in {item["code"].casefold(), item.get("report_code", "").casefold()}
-    ]
-    if matches:
-        first = matches[0]
-        identity = (first.get("plan_id"), first.get("item_id"), first["state"])
-        if first.get("item_id") is not None:
-            if all(
-                (item.get("plan_id"), item.get("item_id"), item["state"]) == identity
-                for item in matches
-            ):
-                return first
-        elif all(
-            item.get("item_id") is None
-            and (item["state"], item.get("reason_text"))
-            == (first["state"], first.get("reason_text"))
-            for item in matches
-        ):
-            return first
-    return {
-        "state": "blocked",
-        "state_text": "暂不可下单",
-        "reason_text": inspection.get("unavailable_reason", "开仓证据待核"),
-    }
-
-
-def augment_report_html(source, inspection, *, nonce):
-    """Insert interactive card controls without rewriting the verified reader."""
-    document = source.decode("utf-8")
-    parsed = ReportElements(document)
-    nodes = [
-        node
-        for node in parsed.nodes
-        if node.close is not None
-        and not any(parent.tag == "template" for parent in node.ancestors())
-    ]
-    metadata = {}
-    surfaces = {}
-    for node in nodes:
-        if node.tag == "article" and "reader-surface" in node.classes:
-            card = next(
-                (
-                    parent
-                    for parent in node.ancestors()
-                    if "reader-card" in parent.classes
-                ),
-                None,
-            )
-            if card is not None:
-                surfaces.setdefault(id(card), node)
-        for name in node.classes & ReportElements.TEXT:
-            container = "class-row" if name == "class-name" else "reader-card"
-            parent = next(
-                (parent for parent in node.ancestors() if container in parent.classes),
-                None,
-            )
-            if parent is not None:
-                meta = metadata.setdefault(id(parent), {})
-                value = "".join(node.text).strip()
-                if name == "reader-marker":
-                    meta.setdefault(name, set()).add(value)
-                else:
-                    meta[name] = value
-    inserts = {}
-    for node in nodes:
-        if node.tag == "li" and "reader-card" in node.classes:
-            ancestors = tuple(node.ancestors())
-            if any("entry-watch" in parent.classes for parent in ancestors):
-                continue
-            meta = metadata.get(id(node), {})
-            candidate = (
-                "应建观察仓" in meta.get("reader-marker", ())
-                or meta.get("reader-classification") == "可开仓"
-                or any("entry-positive" in parent.classes for parent in ancestors)
-            )
-            if not candidate:
-                continue
-            group = next(
-                (parent for parent in ancestors if "class-row" in parent.classes), None
-            )
-            item = _card_item(node, metadata, group, ancestors, inspection)
-            surface = surfaces.get(id(node), node)
-            inserts[surface.close] = render_order_box(item, inspection)
-            if group is not None and "open" not in group.attrs:
-                inserts[group.open_end] = " open"
-        elif node.tag == "section" and node.attrs.get("id") == "simulation":
-            inserts[node.close] = "".join(
-                render_order_box(item, inspection)
-                for item in inspection["items"]
-                if item.get("is_exit")
-            )
-    head = next((node.close for node in nodes if node.tag == "head"), 0)
-    body = next((node.close for node in nodes if node.tag == "body"), len(document))
-    inserts[head] = inserts.get(head, "") + PAGE_STYLE
-    inserts[body] = (
-        inserts.get(body, "")
-        + f'<script nonce="{escape(nonce)}">{PAGE_SCRIPT}</script>'
-    )
-    policy = escape(interactive_policy(nonce), quote=True)
-    meta = f'<meta http-equiv="Content-Security-Policy" content="{policy}">'
-    edits = [(start, end, meta) for start, end in parsed.csp_spans]
-    edits.extend((offset, offset, markup) for offset, markup in inserts.items())
-    for start, end, markup in sorted(edits, reverse=True):
-        document = document[:start] + markup + document[end:]
-    return document.encode()
 
 
 LOGGER = logging.getLogger(__name__)
@@ -708,7 +258,7 @@ class Supervisor:
         self.notifier = notifier
         self.ws_worker = ws_worker
         self.stopping = Event()
-        self.maintenance_wake = Event()
+        self.maintenance_wake = service.maintenance_wake
         self.report_updates = SimpleQueue()
         self.pending_refreshes = set()
         self.maintenance_errors = set()
@@ -749,9 +299,12 @@ class Supervisor:
 
     def _dispatch(self, now):
         wake = None
-        for date in report_days(self.service, now):
+        dates = set(report_days(self.service, now)) | self.service.deferred_late_days()
+        for date in sorted(dates):
             try:
-                due = self.service.next_opening_wake(date, now=self.service.clock())
+                due = self.service.next_opening_wake(
+                        date, now=self.service.clock(),
+                    )
                 if due is not None and due <= self.service.clock():
                     outcomes = self.service.dispatch_due_openings(
                         date, now=self.service.clock(), refresh=False,
@@ -760,6 +313,17 @@ class Supervisor:
                         self.report_updates.put(date)
                         self.maintenance_wake.set()
                     due = self.service.next_opening_wake(date, now=self.service.clock())
+                deferred = self.service.dispatch_deferred_late(
+                    date, now=self.service.clock(),
+                )
+                if dispatch_mutated(deferred):
+                    self.report_updates.put(date)
+                    self.maintenance_wake.set()
+                deferred_wake = self.service.next_deferred_late_wake(
+                    date, now=self.service.clock(),
+                )
+                due = min((at for at in (due, deferred_wake) if at is not None),
+                          default=None)
             except (
                 BrokerUnavailable,
                 OSError,
@@ -781,12 +345,17 @@ class Supervisor:
             LOGGER.warning("%s暂不可用 (%s)", operation, date)
             self.maintenance_errors.add(key)
 
-    def _sync_card(self, date, now):
+    def _sync_card(self, date, now, *, message_id=None):
         if self.notifier is None:
             return
         try:
             inspection = self.service.inspect_report(date, now=now)
-            self.notifier.sync_latest_card(inspection, now=now)
+            if message_id is None:
+                self.notifier.sync_latest_card(inspection, now=now)
+            else:
+                self.notifier.sync_latest_card(
+                    inspection, message_id=message_id, now=now,
+                )
         except (
             BrokerUnavailable,
             NotificationError,
@@ -801,58 +370,88 @@ class Supervisor:
     def _maintain(self):
         while not self.stopping.is_set():
             self.maintenance_wake.clear()
-            self._flush_dispatch_updates()
-            changed_days = set()
             now = self.service.clock()
-            active_days = report_days(self.service, now)
+            active_days = set(report_days(self.service, now))
             today = now.astimezone(TAIPEI).date()
             previous = (today - timedelta(days=1)).isoformat()
-            for date in [*active_days, previous]:
+
+            self._flush_dispatch_updates()
+            try:
+                receipt_days = self.service.pending_receipt_days()
+            except Exception:
+                self._log_once("未结订单日期读取", today.isoformat())
+                receipt_days = set()
+            else:
+                self.maintenance_errors.discard(("未结订单日期读取", today.isoformat()))
+            for date in sorted(active_days | {previous} | receipt_days):
                 if self.stopping.is_set():
                     return
                 try:
                     changed = self.service.reconcile_active_orders(date, now=now)
-                except (
-                    BrokerUnavailable,
-                    OSError,
-                    ValueError,
-                    KeyError,
-                    TypeError,
-                    sqlite3.Error,
-                ):
+                    if changed:
+                        self._sync_card(date, self.service.clock())
+                except Exception:
                     self._log_once("订单对账", date)
                 else:
                     self.maintenance_errors.discard(("订单对账", date))
-                    if changed:
-                        changed_days.add(date)
-            for date in sorted(changed_days):
-                if self.stopping.is_set():
-                    return
-                self._sync_card(date, self.service.clock())
+
             if self.notifier is not None:
-                for date in dict.fromkeys([*active_days, previous]):
-                    if self.stopping.is_set():
-                        return
+                for date in sorted(active_days):
                     try:
-                        if (
-                            date == previous
-                            and not self.notifier.store.sent_parts(date)
-                        ):
-                            continue
-                        now = self.service.clock()
-                        inspection = self.service.inspect_report(date, now=now)
-                        self.notifier.notify_if_needed(inspection, now=now)
-                    except (
-                        NotificationError,
-                        OSError,
-                        ValueError,
-                        KeyError,
-                        TypeError,
-                        sqlite3.Error,
-                    ):
+                        summary = self.service.verified_report_summary(date)
+                        self.notifier.notify_daily_report_if_needed(summary, now=now)
+                    except Exception:
                         self._log_once("飞书日报提醒", date)
                     else:
                         self.maintenance_errors.discard(("飞书日报提醒", date))
+
+            previous_sent = False
+            if self.notifier is not None:
+                try:
+                    previous_sent = bool(self.notifier.store.sent_parts(previous))
+                except Exception:
+                    self._log_once("昨日审批卡查询", previous)
+                else:
+                    self.maintenance_errors.discard(("昨日审批卡查询", previous))
+                dates = active_days | ({previous} if previous_sent else set())
+                for date in sorted(dates):
+                    try:
+                        summary = self.service.verified_report_summary(date)
+                        self.notifier.retire_superseded_cards(
+                            date, summary["revision"], now=now,
+                        )
+                    except Exception:
+                        self._log_once("飞书旧审批卡退役", date)
+                    else:
+                        self.maintenance_errors.discard(("飞书旧审批卡退役", date))
+
+            inspections = {}
+            for date in sorted(active_days):
+                try:
+                    inspections[date] = self.service.inspect_report(date, now=now)
+                except Exception:
+                    self._log_once("模拟盘计划检查", date)
+                else:
+                    self.maintenance_errors.discard(("模拟盘计划检查", date))
+
+            if self.notifier is not None:
+                for date, inspection in inspections.items():
+                    try:
+                        self.notifier.notify_if_needed(inspection, now=now)
+                    except Exception:
+                        self._log_once("飞书审批卡维护", date)
+                    else:
+                        self.maintenance_errors.discard(("飞书审批卡维护", date))
+                if previous_sent and previous not in active_days:
+                    try:
+                        prev_inspection = self.service.inspect_report(previous, now=now)
+                        self.notifier.notify_if_needed(prev_inspection, now=now)
+                    except Exception:
+                        self._log_once("飞书昨日审批卡维护", previous)
+                    else:
+                        self.maintenance_errors.discard(
+                            ("飞书昨日审批卡维护", previous),
+                        )
             at = self.service.clock().astimezone(TAIPEI)
             boundary = datetime.combine(at.date(), time(16), TAIPEI)
             if at >= boundary:
@@ -867,16 +466,17 @@ class Supervisor:
                 self.pending_refreshes.add(self.report_updates.get_nowait())
             except Empty:
                 break
-        for date in sorted(self.pending_refreshes):
+        dates = self.pending_refreshes | self.service.pending_display_refreshes
+        for date in sorted(dates):
             now = self.service.clock()
-            try:
-                self.service.refresh_report(date, now=now)
-            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
-                self._log_once("报单后日报更新", date)
-            else:
+            if self.service._try_refresh_report(date, now):
                 self.pending_refreshes.discard(date)
                 self.maintenance_errors.discard(("报单后日报更新", date))
+            else:
+                self._log_once("报单后日报更新", date)
             self._sync_card(date, now)
+        for date, message_id in sorted(self.service.take_card_syncs()):
+            self._sync_card(date, self.service.clock(), message_id=message_id)
 
 
 def serve(service, *, startup_pin):
@@ -891,7 +491,7 @@ def serve(service, *, startup_pin):
         else None
     )
     ws_worker = FeishuWSWorker(service, notifier) if notifier is not None else None
-    with build_server(service, notifier=notifier) as server:
+    with build_server(service) as server:
         supervisor = Supervisor(
             service, startup_pin=startup_pin, notifier=notifier, ws_worker=ws_worker
         )

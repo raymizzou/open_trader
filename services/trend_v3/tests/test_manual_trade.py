@@ -594,6 +594,54 @@ def test_outcome_and_return_sample_sets(tmp_path):
     assert all(row.get("net_pnl") is None for row in status(home)["rounds"])
 
 
+def test_manual_delivery_confirms_after_cloud_verification_without_daily_handoff(
+    tmp_path, monkeypatch, capsys,
+):
+    from test_paper_entry import synthetic_delivery_host
+
+    home = tmp_path / "home"
+    read_at = datetime.fromisoformat(D + "T09:30:00+08:00")
+    event = record(home, trade(), now=D + "T08:40:00+08:00")
+    cloud = home / "Library/Mobile Documents/com~apple~CloudDocs/trend_v3"
+    cloud.mkdir(parents=True)
+    edition(home, D)
+    config = home / ".config/trend-animals"
+    state = config / "daily-state"
+    state.mkdir(mode=0o700, parents=True)
+    private_json(state / f"{D}.launch.json", {"launch": "2" * 32})
+    with synthetic_delivery_host(monkeypatch) as host:
+        sync = sys.modules["daily_sync"]
+        for module in (host, sync, sys.modules["daily_paper"]):
+            monkeypatch.setattr(module, "PIN", RELEASE)
+        monkeypatch.setattr(host, "__file__", str(config / "daily_host.py"))
+        class Clock(datetime):
+            @classmethod
+            def now(cls, _):
+                return read_at
+
+        monkeypatch.setattr(host, "datetime", Clock)
+        monkeypatch.setattr(Path, "home", classmethod(lambda _: home))
+        monkeypatch.setattr(sys, "argv", ["daily_host.py", "--manual-delivery"])
+        uploaded = False
+
+        def metadata(_):
+            return dict(safe=True, icloud=True, shared=True, owner="fixture",
+                        role="participant", permission="read-write",
+                        uploaded=uploaded, uploading=False, upload_error=False)
+
+        monkeypatch.setattr(host, "metadata", metadata)
+        monkeypatch.setattr(sync, "metadata", metadata)
+        assert host.main() == 2
+        assert status(home)["delivery"][event["event_id"]]["state"] == "pending"
+        uploaded = True
+        assert host.main() == 0
+        capsys.readouterr()
+        assert "EX2703" in (cloud / f"{D}.html").read_text()
+        assert status(home)["delivery"][event["event_id"]]["state"] == "verified"
+        assert not list(state.glob(f"{D}.local-authority.json"))
+        assert not list(state.glob(f"{D}.paper-handoff*.json"))
+
+
 def test_receipt_retry_before_and_after_first_publication(tmp_path, monkeypatch):
     from test_paper_entry import synthetic_delivery_host
 
@@ -633,10 +681,6 @@ def test_receipt_retry_before_and_after_first_publication(tmp_path, monkeypatch)
         monkeypatch.setattr(host, "metadata", metadata)
         monkeypatch.setattr(sync, "metadata", metadata)
 
-        def wake(*args, **kwargs):
-            raise AssertionError("manual delivery must not wake a planning tab")
-
-        monkeypatch.setattr(host, "check_handoff", wake)
         assert (
             host.sync_manual_delivery(home, read_at)["status"]
             == "awaiting first report"

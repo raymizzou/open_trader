@@ -4773,7 +4773,7 @@ def test_kelly_trade_detail_identifies_return_sample_and_gross_loss(
         monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
 
         def call(*command):
-            return paper_cli.main([
+            return test_paper_entry.exercise_paper_fixture([
                 "--session", session, "--report-date", today, *command,
             ])
 
@@ -4796,7 +4796,9 @@ def test_kelly_trade_detail_identifies_return_sample_and_gross_loss(
     )
     assert call("plan", "--handoff", token) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert call("scheduled-danger", "--handoff", token) == 0
+    service = stock.held_approval_service(tmp_path, root, clock)
+    [sale] = stock.approve_current_held_exits(service, DAY)
+    assert sale["code"] == "SH.699998"
     capsys.readouterr()
     clock.at += timedelta(seconds=1)
     sdk.history.append(sdk.writes[-1] | {

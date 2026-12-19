@@ -3,10 +3,12 @@
 import hashlib
 import json
 from contextlib import nullcontext
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from sqlite3 import Row
+from threading import Lock
 from zoneinfo import ZoneInfo
 
 from .paper_broker import (
@@ -112,6 +114,18 @@ def _planning_edition(report, facts):
     return facts.get("report_revision"), (
         facts.get("daily_evidence_hash") or fingerprint([report, facts])
     )
+
+
+@dataclass
+class LateAuthorization:
+    plan_id: str
+    item_id: str
+    event_id: str
+    consumed: bool = False
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("late authorization is process-local")
 
 
 def canonical_reply(reply):
@@ -354,7 +368,8 @@ class PaperEntry:
         target_edition = edition
 
         def matching_saved_plan(store):
-            saved, inherited = self._planning_base(store)
+            target = target_edition[0] if target_edition is not None else None
+            saved, inherited = self._planning_base(store, target_revision=target)
             if saved is not None and not inherited and (
                 saved["revision"], saved["report_hash"]
             ) == target_edition:
@@ -371,7 +386,10 @@ class PaperEntry:
             for _ in range(2):
                 (version,) = observed.execute("PRAGMA data_version").fetchone()
                 now = max(now, self.clock()) if self.clock else now
-                previous, inherited = self._planning_base(observed)
+                target = target_edition[0] if target_edition is not None else None
+                previous, inherited = self._planning_base(
+                    observed, target_revision=target,
+                )
                 if (
                     expand_wave and not inherited and previous is not None
                     and edition is not None
@@ -408,7 +426,9 @@ class PaperEntry:
                     if not valid or not verified:
                         return matching_saved_plan(observed)
                     with transaction(self.database) as store:
-                        current, inherited = self._planning_base(store)
+                        current, inherited = self._planning_base(
+                            store, target_revision=plan["revision"],
+                        )
                         if self.clock:
                             commit_now = max(commit_now, self.clock())
                         expanding = (
@@ -449,7 +469,21 @@ class PaperEntry:
                 and self._wave_commitments(store, current, now) is None
             )
 
-    def _planning_base(self, store):
+    def _planning_base(self, store, *, target_revision=None):
+        if self.session.get("service_identity_cutover") and target_revision is not None:
+            report_day = self.session["date"]
+            row = store.execute(
+                "SELECT plans.id, plans.body FROM current_plan "
+                "JOIN plans ON current_plan.id = plans.id "
+                "WHERE current_plan.report_day = ?",
+                (report_day,),
+            ).fetchone()
+            if row is not None:
+                plan = json.loads(row["body"])
+                if not plan_identity_matches(plan, row["id"], report_day):
+                    raise ValueError("current paper plan identity is unverified")
+                if plan["revision"] is not None and target_revision > plan["revision"]:
+                    return plan, True
         inherited = self.supersedable_prior_plan(store)
         return (inherited[0], True) if inherited else (self.latest_plan(store), False)
 
@@ -475,8 +509,8 @@ class PaperEntry:
                 eligible.append(row)
             else:
                 skipped.append(candidate_gap(row, "missed_open"))
-        previous, inherited = self._planning_base(store)
         revision, report_hash = _planning_edition(report, facts)
+        previous, inherited = self._planning_base(store, target_revision=revision)
         expanding = (
             expand_wave and previous is not None and not inherited
             and previous["revision"] == revision
@@ -1097,6 +1131,23 @@ class PaperEntry:
             )
         return result
 
+    def take_late_authorization(self, plan_id, item_id, event_id):
+        try:
+            self.late_authorizations.remove((plan_id, item_id, event_id))
+        except KeyError:
+            return None
+        return LateAuthorization(plan_id, item_id, event_id)
+
+    def adopt_late_authorization(self, token):
+        if not isinstance(token, LateAuthorization):
+            return False
+        with token._lock:
+            if token.consumed:
+                return False
+            self.late_authorizations.add((token.plan_id, token.item_id, token.event_id))
+            token.consumed = True
+            return True
+
     def _record_reply(self, plan_id, reply, now):
         if (
             not isinstance(reply, dict)
@@ -1143,6 +1194,13 @@ class PaperEntry:
             if len(set(selected)) != len(selected):
                 return None
             at = instant(reply["at"])
+            if decision == "withdraw":
+                if len(selected) != 1:
+                    return None
+                line = items[selected[0]]
+                if not self._withdraw_preopen(store, plan_id, line, reply, now):
+                    return None
+                return result
             opened = [
                 item for item in selected if at >= instant(items[item]["opens_at"])
             ]
@@ -1242,6 +1300,36 @@ class PaperEntry:
             return result
 
     @staticmethod
+    def preopen_withdrawable(approved, opens, now, attempt, decision):
+        return (
+            approved is not None and quantity_decimal(approved["quantity"]) > 0
+            and instant(approved["at"]) < opens and now < opens
+            and attempt is None and decision is None
+        )
+
+    def _withdraw_preopen(self, store, plan_id, line, reply, now):
+        item = line["item"]
+        approved = self.approvals(store, plan_id).get(item)
+        now = max(now, self.clock()) if self.clock is not None else now
+        if not self.preopen_withdrawable(
+            approved, instant(line["opens_at"]), now, self.attempt(store, line),
+            self.decision(store, plan_id, line),
+        ) or instant(reply["at"]) < instant(approved["at"]):
+            return False
+        inserted = store.execute(
+            "INSERT OR IGNORE INTO replies VALUES (?, ?, ?)",
+            (reply["event_id"], plan_id, encode(canonical_reply(reply))),
+        )
+        if not inserted.rowcount:
+            return False
+        store.execute(
+            "UPDATE approvals SET quantity='0', at=? WHERE plan=? AND item=?",
+            (instant(reply["at"]).astimezone(UTC).isoformat(), plan_id, item),
+        )
+        self.finalize(store, plan_id, line, "ray_withdrawn", state="withdrawn")
+        return True
+
+    @staticmethod
     def approvals(store, plan_id):
         return {
             row["item"]: row
@@ -1263,7 +1351,7 @@ class PaperEntry:
             and self.session.get("kind") == "scheduled"
             and reply.get("owner") == plan["owner"]
             and reply.get("session") == plan["session"]
-            and reply.get("decision") in {"approve", "deny", "retry"}
+            and reply.get("decision") in {"approve", "deny", "retry", "withdraw"}
             and reply.get("plan") == plan["id"]
             and reply.get("report_version") == plan["report_version"]
             and at is not None
@@ -1330,7 +1418,7 @@ class PaperEntry:
 
     def submit(
         self, plan_id, *, now, retry=False, item=None, opening=None, late_reply=None,
-        deadline_cap=None,
+        deadline_cap=None, wake_now=None,
     ):
         with transaction(self.database) as store:
             plan, _ = self.stored_plan(store, plan_id)
@@ -1373,14 +1461,14 @@ class PaperEntry:
         return [
             self.submit_line(
                 plan_id, line, now, retry, current_portfolio, late_reply,
-                deadline_cap=deadline_cap,
+                deadline_cap=deadline_cap, wake_now=wake_now,
             )
             for line in lines
         ]
 
     def submit_line(
         self, plan_id, line, now, retry, current_portfolio, late_reply, *,
-        deadline_cap=None,
+        deadline_cap=None, wake_now=None,
     ):
         with transaction(self.database) as store:
             plan, created = self.current(store, plan_id)
@@ -1466,13 +1554,18 @@ class PaperEntry:
                     decision = self.decision(store, plan_id, line)
                     if decision:
                         return decision
-                    if now > opens + OPEN_WAKE_SLACK:
+                    wake = now if wake_now is None else wake_now
+                    if wake > opens + OPEN_WAKE_SLACK:
                         return self.finalize(store, plan_id, line, "missed_open")
                     if approved and instant(approved["at"]) >= opens:
                         return self.outcome(line, "pending", reason="waiting_for_ray")
                     deadline = min(
                         opens + OPEN_DISPATCH_SLACK, instant(line["closes_at"])
                     )
+                    if now >= deadline:
+                        return self.finalize(
+                            store, plan_id, line, "open_dispatch_deadline",
+                        )
                 if approved is None:
                     return self.finalize(store, plan_id, line, "not_approved")
                 quantity = quantity_decimal(approved["quantity"])
@@ -2058,7 +2151,8 @@ class PaperEntry:
         return results
 
     def reconcile(
-        self, plan_id, *, now, pending_only=False, items=None, _strict_scope=False,
+        self, plan_id, *, now, pending_only=False, include_post_close=False,
+        items=None, _strict_scope=False,
     ):
         # Receipt I/O must never hold the SQLite placement lock. Keep a snapshot
         # and discard a late response if another observer/retry changed it.
@@ -2083,7 +2177,9 @@ class PaperEntry:
                 )
                 if attempt["state"] == "skipped" or (
                     pending_only
-                    and (not follow or now >= instant(line["closes_at"]))
+                    and (not follow or (
+                        not include_post_close and now >= instant(line["closes_at"])
+                    ))
                 ):
                     continue
                 pending.append((line, dict(attempt)))
@@ -2114,7 +2210,10 @@ class PaperEntry:
             if not restored[route]:
                 continue
             observed = self.clock() if self.clock else now
-            if pending_only and observed >= instant(line["closes_at"]):
+            if (
+                pending_only and not include_post_close
+                and observed >= instant(line["closes_at"])
+            ):
                 continue
             try:
                 response = self.broker.find_order(
@@ -2435,7 +2534,9 @@ class PaperEntry:
                 )
             elif result is None or (
                 late_trade_date(line, now)
-                and result.get("reason") != TRIM_BELOW_MINIMUM
+                and result.get("reason") not in {
+                    TRIM_BELOW_MINIMUM, "ray_withdrawn", "late_dispatch_deadline",
+                }
             ):
                 result = self.unsubmitted_status(store, plan["id"], line, now)
             approval = store.execute(
@@ -2477,6 +2578,7 @@ class PaperEntry:
                 "SELECT 1 FROM danger_authorizations WHERE token=?", (attempt["token"],)
             ).fetchone()
             result["approved"] = None if policy else result["quantity"]
+            result["reconciled"] = attempt["reconciled"] is not None
             results.append(
                 self.public_outcome(result)
                 | {
@@ -2939,6 +3041,9 @@ class PaperEntry:
         ).fetchone()
         amount = quantity_decimal(approved["quantity"]) if approved else None
         if amount == 0:
+            decision = self.decision(store, plan_id, line)
+            if decision is not None and decision["reason"] == "ray_withdrawn":
+                return self.outcome(line, "withdrawn", reason="ray_withdrawn")
             return self.outcome(line, "denied", reason="ray_denied")
         if now < instant(line["opens_at"]):
             reason = "waiting_for_open" if approved else "waiting_for_ray"
@@ -2955,4 +3060,4 @@ class PaperEntry:
             field: result[field]
             for field in ("direction", "action", "quantity", "approved")
             if field in result
-        }
+        } | {"reconciled": result.get("reconciled")}

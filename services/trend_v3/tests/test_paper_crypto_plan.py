@@ -23,8 +23,6 @@ from test_paper_entry import (
     run_daily_plan,
     save_bridge_fixture,
     session,
-    show_plan,
-    tab_record,
     update_selection,
 )
 
@@ -1092,54 +1090,42 @@ def test_crypto_execution_requires_approval_across_submit_and_cycle(
         assert stock_outcome["state"] == "active"
         assert [row["code"] for row in sdk.writes] == ["US.ABC"]
     else:
-        directory = tmp_path / ".config/trend-v3/paper-entry"
-        config = paper_settings() | {"binance": demo_settings(tmp_path)}
-        private_input(directory, "settings.json", config)
-        offline_demo_transport(monkeypatch, http)
-        assert run_daily_plan(tmp_path, sdk, now, live, monkeypatch) == 0
-        plan = json.loads(capsys.readouterr().out)
-        assert {line["code"] for line in plan["lines"]} == {"CC.BTCUSDT", "US.ABC"}
-        number, crypto = next(
-            (number, line)
-            for number, line in enumerate(plan["lines"], 1)
-            if line["code"] == "CC.BTCUSDT"
+        from test_paper_approval import request_for
+        from test_paper_entry import RELEASE
+
+        from trend_v3.paper_approval import (
+            ActionSigner,
+            ApprovalConfig,
+            ApprovalService,
         )
-        show_plan(tmp_path, plan, now + timedelta(seconds=1))
-        clock = SimpleNamespace(at=now + timedelta(seconds=2))
-        stock = next(line for line in plan["lines"] if line["code"] == "US.ABC")
-        monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
-        assert paper_cli.main(["--session", NATIVE_SESSION, "cycle", plan["id"]]) == 2
-        assert json.loads(capsys.readouterr().out)["recorded"] is False
-        tab_record(tmp_path, "user", f"模拟撤回 {plan['id']} {stock['item']}", clock.at)
-        assert paper_cli.main(["--session", NATIVE_SESSION, "approve", plan["id"]]) == 0
-        assert json.loads(capsys.readouterr().out)["decision"] == "deny"
-        assert sdk.writes == []
-        assert all(method == "GET" for method, *_ in http.calls)
+
+        clock = SimpleNamespace(at=now)
+        service = ApprovalService(
+            ApprovalConfig(home=tmp_path, data_root=root, release_pin=RELEASE),
+            ActionSigner(b"fixture" * 5),
+            broker_factory=lambda: composite(sdk, http, clock=lambda: clock.at),
+            clock=lambda: clock.at,
+        )
+        inspection = service.inspect_report(DAY)
+        items = {line["code"]: line for line in inspection["items"]}
+        crypto, stock = items["CC.BTCUSDT"], items["US.ABC"]
+        armed = request_for(crypto, inspection)
+        with pytest.raises(SystemExit, match="2"):
+            paper_cli.main(
+                ["--session", NATIVE_SESSION, command, inspection["plan_id"]],
+            )
+        assert service.dispatch_due_openings(DAY) == []
+        assert not sdk.writes and all(method == "GET" for method, *_ in http.calls)
         clock.at += timedelta(seconds=1)
-        tab_record(tmp_path, "user", f"只确认第{number}项", clock.at)
-        monkeypatch.setattr(
-            paper_cli,
-            "sleep_open",
-            lambda _: setattr(
-                clock,
-                "at",
-                datetime.fromisoformat(stock["opens_at"]),
-            ),
-        )
-        assert paper_cli.main(["--session", NATIVE_SESSION, command, plan["id"]]) == 0
-        outputs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-        outcomes = [
-            row
-            for output in outputs
-            for row in output.get("results", ())
-            if row["code"] == "CC.BTCUSDT"
-        ]
-        assert outcomes
-        assert {(row["state"], row["filled"]) for row in outcomes} == {
-            ("filled", "0.0022")
-        }
+        denied = service.decide(**request_for(stock, inspection, "deny"))
+        assert denied["item"]["state"] == "denied"
+        outcome = service.decide(**armed)["item"]
+        assert (outcome["state"], outcome.get("filled")) == (
+            "filled", "0.0022",
+        ), outcome.get("reason")
         assert sdk.writes == []
-        database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+        database = service.database
+        crypto = crypto | {"item": crypto["item_id"]}
     with transaction(database) as store:
         [attempt] = store.execute(
             "SELECT number, state, quantity, filled FROM attempts WHERE item = ?",

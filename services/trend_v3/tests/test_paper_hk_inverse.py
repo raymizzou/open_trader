@@ -10,10 +10,10 @@ from test_paper_entry import PlanningOpenD, private_input, session
 
 from trend_v3.paper_approval import (
     ActionSigner,
+    ApprovalAuthError,
     ApprovalConfig,
     ApprovalService,
     ApprovalStaleError,
-    ApprovalWindowError,
 )
 from trend_v3.paper_entry import PaperEntry
 from trend_v3.paper_evidence import BRIDGE_SCHEMA, BRIDGE_SCOPE
@@ -852,6 +852,32 @@ def test_ready_hk_card_while_other_classes_pending(tmp_path):
     assert "<td>07376</td><td>100 股</td><td>HK$8.25</td>" in reader.read_text()
 
 
+def test_hk_inverse_card_discloses_execution_cutoff_and_market_close(tmp_path):
+    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
+
+    report_day = "2026-12-15"
+    fixture = archive(
+        tmp_path, report_day=report_day, data_day=REPORT_DAY, clock="09:20",
+    )
+    _, info = freeze(tmp_path, fixture)
+    verify_reader(tmp_path, fixture, info)
+    now = at("09:59", report_day)
+    service = approval_service(tmp_path, HKOpenD(now), lambda: now)
+    inspection = service.inspect_report(report_day, now=now)
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(inspection, now=now) == "om_1"
+    [message] = http.messages
+    card = json.loads(message["content"])
+    assert decision_buttons(card)
+    content = "\n".join(
+        element["content"] for element in card["elements"]
+        if element["tag"] == "markdown"
+    )
+    assert f"报单窗口截止 {at('10:00', report_day).isoformat()}" in content
+    assert f"收市 {at('16:00', report_day).isoformat()}" in content
+
+
 def test_existing_hk_holding_never_reopens(tmp_path):
     mixed_hk_archive(tmp_path)
     now = at("11:01")
@@ -1063,14 +1089,17 @@ def test_hk_proxy_session_limits(tmp_path, report_day, clock, day_type, allowed)
     else:
         now = at(clock, report_day)
     sdk.snapshot_time = now.isoformat()
-    if allowed:
+    with pytest.raises(ApprovalAuthError):
         service.decide(**request, now=now)
+    assert sdk.writes == []
+    current = service.inspect_report(report_day, now=now)
+    if allowed:
+        fresh = next(item for item in current["items"] if item["code"] == "HK.07376")
+        assert not fresh["is_preopen"]
+        service.decide(**request_for(fresh, current), now=now)
         assert [order["code"] for order in sdk.writes] == ["HK.07376"]
     else:
-        current = service.inspect_report(report_day, now=now)
         assert not any("approve_token" in item for item in current["items"])
-        with pytest.raises(ApprovalWindowError):
-            service.decide(**request, now=now)
         assert sdk.writes == []
 
 

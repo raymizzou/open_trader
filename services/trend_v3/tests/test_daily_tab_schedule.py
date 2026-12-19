@@ -73,7 +73,7 @@ def make_scheduled_host(home, monkeypatch):
         write_private(state / f"{day}.launch.json", receipt)
 
     monkeypatch.syspath_prepend(str(SERVICE / "host"))
-    for name in ("daily_handoff", "daily_paper", "daily_sync"):
+    for name in ("daily_owner", "daily_paper", "daily_sync"):
         monkeypatch.delitem(sys.modules, name, raising=False)
     for name, module in {
         "daily_release": SimpleNamespace(PIN=PIN, SERVICE_ROOT=SERVICE, SPACE_ID=SPACE),
@@ -324,37 +324,19 @@ def make_scheduled_host(home, monkeypatch):
         ], capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stderr
 
-    def diagnostics(day, *, uploaded, from_revision=False):
-        import daily_handoff
+    def diagnostics(day, *, uploaded):
+        from daily_owner import original_owner
 
         from trend_v3.paper_authority import scheduled_launch
 
         launch = scheduled_launch(home, root, day)
-        session, _ = daily_handoff.original_owner(home, root, launch)
-        verification = {
-            "revision": "v01", "source": {"commit": PIN},
-            "cutoff": f"{day}T09:12+08:00",
-            "report_sha256": "a" * 64, "projection_sha256": "b" * 64,
-            "selection_sha256": "c" * 64,
-        }
-        upload = dict(
-            day=day, launch=launch["launch"], uploaded=uploaded, revision="v01",
-            basename=f"{day}.html", path=f"/virtual/cloud/{day}.html",
-            source_sha256=verification["report_sha256"],
-            timestamp=datetime.fromisoformat(f"{day}T09:15+08:00").timestamp(),
-        )
-        if from_revision:
-            write_private(
-                root / "reports/_evidence" / day / "v01/report-verification.json",
-                verification,
-            )
-        result = daily_handoff.delivery_diagnostics(
-            root, launch, session, upload, None if from_revision else verification,
-        )
-        daily_handoff.check_handoff(
-            home, root, launch, upload, verification, lambda: True,
-        )
-        return result
+        session, _ = original_owner(home, root, launch)
+        state_file = root / "reports/_evidence" / day / "daily-completion.json"
+        upload = state / f"{day}.upload.json"
+        write_private(upload, {"day": day, "launch": launch["launch"],
+                               "uploaded": uploaded})
+        return (session, json.loads(state_file.read_bytes()),
+                json.loads(upload.read_bytes()))
 
     return SimpleNamespace(
         tick=tick, native_tick=native_tick, root=root, config=config, actions=actions,
@@ -4040,70 +4022,34 @@ def test_late_board_and_sync_status_are_reported_separately(host):
             "blocking_kind": "login_security",
         },
     )
-    blocked = host.diagnostics("2026-12-02", uploaded=False)
-    assert "登录或安全验证" in blocked["board"]
-    assert "本轮未完整读到" in blocked["board"] and "手动" in blocked["board"]
-    assert "上传待确认" in blocked["sync"]
-    assert "上传" not in blocked["board"] and "母榜" not in blocked["sync"]
+    date = "2026-12-02"
+    session, blocked, upload = host.diagnostics(date, uploaded=False)
+    assert session == blocked["session"]
+    assert blocked["collection"] == "unavailable"
+    assert upload["uploaded"] is False and "blocking_kind" not in upload
+
+    host.closeout(date, board(
+        f"{date}T09:11:00", f"{date}T08:55+08:00", [group("美元")],
+        complete=False,
+    ) | {"page_evidence": "fixture/screen"})
+    _, partial, pending = host.diagnostics(date, uploaded=False)
+    assert partial != blocked and "login_security" not in json.dumps(partial)
+    assert pending == upload
+
+    host.closeout(date, board(
+        f"{date}T09:11:00", f"{date}T08:55+08:00", [group("美元")],
+    ) | {"page_evidence": "fixture/screen"})
+    _, complete, pending = host.diagnostics(date, uploaded=False)
+    assert complete != partial and pending == upload
+
+    host.closeout(date, board(
+        f"{date}T09:13:00", f"{date}T08:55+08:00", [group("美元")],
+    ) | {"page_evidence": "fixture/screen"})
+    _, late, uploaded = host.diagnostics(date, uploaded=True)
+    assert f"{date}T09:13" in json.dumps(late)
+    assert uploaded["uploaded"] is True
     assert len(host.actions.events) == 2
-
-    host.closeout(
-        "2026-12-02",
-        board(
-            "2026-12-02T09:11:00",
-            "2026-12-02T08:55+08:00",
-            [group("美元")],
-            complete=False,
-        )
-        | {"page_evidence": "fixture/screen"},
-    )
-    partial = host.diagnostics("2026-12-02", uploaded=False)
-    assert partial["board"].startswith("本轮未核实完整")
-    assert "登录" not in partial["board"]
-    assert partial["sync"] == blocked["sync"]
-    assert len(host.actions.events) == 2
-
-    host.closeout(
-        "2026-12-02",
-        board("2026-12-02T09:11:00", "2026-12-02T08:55+08:00", [group("美元")])
-        | {"page_evidence": "fixture/screen"},
-    )
-    assert host.diagnostics("2026-12-02", uploaded=False) == {"sync": blocked["sync"]}
-
-    host.closeout(
-        "2026-12-02",
-        board(
-            "2026-12-02T09:13:00",
-            "2026-12-02T08:55+08:00",
-            [group("美元")],
-        )
-        | {"page_evidence": "fixture/screen"},
-    )
-    late = host.diagnostics("2026-12-02", uploaded=True)
-    assert late["board"] == (
-        "金融资产母榜于 09:13 读全，晚于本版截至时间（09:12）。"
-        "请按原报告日核对适用数据，符合条件后再作正式修订。"
-    )
-    assert host.diagnostics("2026-12-02", uploaded=False, from_revision=True) == {
-        "board": late["board"], "sync": blocked["sync"],
-    }
-    assert "登录" not in late["board"] and "sync" not in late
-    terminal, notice = host.actions.events[-1]
-    assert terminal == "t1"
-    instruction, placement, detail = notice.splitlines()
-    assert detail == late["board"]
-    assert "在卡片前紧邻的一条普通中文消息单独说明" in placement
-    assert "独立最终回复逐字显示正式计划卡" in placement
-    receipt = host.config / "daily-state/2026-12-02.paper-handoff.json"
-    token = json.loads(receipt.read_bytes())["token"]
-    assert f"paper_cli --report-date 2026-12-02 plan --handoff {token}" in instruction
-    assert "paper_cli scheduled-danger --handoff" not in instruction
-    assert (
-        "show the exact plan display by itself in a final reply" in instruction.lower()
-    )
-    assert (
-        "All opening, closing, and take-profit items require an explicit" in instruction
-    )
+    assert not list((host.config / "daily-state").glob(f"{date}.paper-handoff*.json"))
 
 
 def test_unreadable_pause_state_blocks_recovery(host):

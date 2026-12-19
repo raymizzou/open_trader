@@ -15,7 +15,7 @@ SOURCES = (
     "daily_host.py",
     "run-daily.py",
     "daily_paper.py",
-    "daily_handoff.py",
+    "daily_owner.py",
     "daily_wechat_probe.py",
 )
 DAILY_JOB = "com.ray.trend507-daily"

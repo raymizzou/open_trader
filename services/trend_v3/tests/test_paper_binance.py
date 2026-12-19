@@ -1203,6 +1203,8 @@ def test_contradictory_zero_fill_quote_blocks_retry(tmp_path):
 
     from test_paper_entry import OPEN, PREOPEN, approval, retry_reply
 
+    from trend_v3 import paper_cli
+
     http = account_http()
     broker = demo_broker(http)
     placement = ("POST", "/fapi/v1/order")
@@ -1241,6 +1243,9 @@ def test_contradictory_zero_fill_quote_blocks_retry(tmp_path):
     assert unknown["state"] == "unknown"
     assert unknown["reason"] == "broker_receipt_conflict"
     assert not unknown["reconciled"]
+    [visible] = paper_cli.public_results(plan["id"], [unknown])["results"]
+    assert not visible["reconciled"] and "retry_reply" not in visible
+    assert visible["remaining"] == unknown["remaining"]
     when = OPEN + timedelta(seconds=2)
     assert not service.approve(
         plan["id"],

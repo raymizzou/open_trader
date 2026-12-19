@@ -446,9 +446,8 @@ def test_hk_inverse_proxy_requires_member_strength_ge_80(tmp_path, score):
         ("native", "outside"), ("native", "missing"), ("native", "conflict"),
     ],
 )
-def test_paper_bridge_and_handoff_enforce_member_strength_across_all_classes(
-    tmp_path, delivery_host,  # noqa: F811
-    group, kind, market, code, direction, source_kind, case,
+def test_paper_bridge_and_wave_enforce_member_strength_across_all_classes(
+    tmp_path, group, kind, market, code, direction, source_kind, case,
 ):
     from datetime import datetime, timedelta
     from hashlib import sha256
@@ -573,11 +572,6 @@ def test_paper_bridge_and_handoff_enforce_member_strength_across_all_classes(
 
     ready = permitted and kind != "option"
     assert _has_ready_wave_candidate(bundle, root, {group}) is ready
-    if market != "CRYPTO":
-        owner = {"day": DEC8, "created_ms": int(cutoff.timestamp() * 1000)}
-        assert delivery_host.handoff_phase(
-            tmp_path, tmp_path, owner, info, now, frozen=bundle,
-        ) == ("planning" if ready else None)
 
 
 @pytest.mark.parametrize(
@@ -867,7 +861,7 @@ def test_execution_rechecks_opening_strength_after_component_proof_changes(
         assert sdk.writes == []
 
 
-def test_later_member_strength_leaves_sibling_and_scheduled_danger_available(
+def test_later_member_strength_leaves_sibling_and_explicit_exit_available(
     tmp_path, monkeypatch, capsys, delivery_host,  # noqa: F811
 ):
     import sqlite3
@@ -876,6 +870,7 @@ def test_later_member_strength_leaves_sibling_and_scheduled_danger_available(
     from hashlib import sha256
 
     from test_held_exit import open_stock, publish_exit_edition, use_calendar_response
+    from test_paper_approval import request_for
     from test_paper_entry import (
         DATA_DAY,
         DAY,
@@ -887,6 +882,7 @@ def test_later_member_strength_leaves_sibling_and_scheduled_danger_available(
         update_selection,
     )
 
+    from trend_v3 import paper_cli
     from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
 
     _, _, _, captured, _ = frozen_bridge(tmp_path / "openings", [
@@ -936,15 +932,18 @@ def test_later_member_strength_leaves_sibling_and_scheduled_danger_available(
     )["uploaded"] is True
     state = tmp_path / ".config/trend-animals/daily-state"
     notice = state / f"{DAY}.paper-handoff.json"
-    token = json.loads(notice.read_bytes())["token"]
-    assert call("plan", "--handoff", token) == 0
+    assert not notice.exists()
+    assert call("plan") == 0
     published = json.loads(capsys.readouterr().out)
     assert {line["code"]: line.get("action") for line in published["lines"]} == {
         "SH.697776": None, "SH.699998": "exit-long",
     }
     service = ApprovalService(
         ApprovalConfig(home=tmp_path, data_root=root, release_pin=RELEASE),
-        ActionSigner(b"test-key" * 4),
+        ActionSigner(b"test-key" * 4), clock=lambda: clock.at,
+        broker_factory=lambda: paper_cli.build_broker(
+            tmp_path, paper_cli.settings(tmp_path), clock=lambda: clock.at,
+        ),
     )
     db = root / "reports/_evidence/.paper-entry/state.sqlite3"
     with closing(sqlite3.connect(db)) as store:
@@ -952,7 +951,10 @@ def test_later_member_strength_leaves_sibling_and_scheduled_danger_available(
             "SELECT body FROM plans WHERE id = ?", (published["id"],),
         ).fetchone()[0])
     assert service.check_plan(plan, DAY)
-    assert call("scheduled-danger", "--handoff", token) == 0
+    clock.at += timedelta(seconds=1)
+    inspection = service.inspect_report(DAY)
+    [held] = [item for item in inspection["items"] if item["code"] == "SH.699998"]
+    assert service.decide(**request_for(held, inspection))["status"] == "ok"
     assert [(row["code"], row["trd_side"]) for row in sdk.writes] == [
         ("SH.699998", "BUY"), ("SH.699998", "SELL"),
     ]
@@ -1637,6 +1639,7 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
     from hashlib import sha256
 
     from test_held_exit import open_stock, publish_exit_edition, use_calendar_response
+    from test_paper_approval import request_for
     from test_paper_entry import (
         DAY,
         NATIVE_LAUNCH,
@@ -1707,8 +1710,8 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
         tmp_path, DAY, NATIVE_LAUNCH, clock.at.timestamp(),
     )["uploaded"] is True
     state = tmp_path / ".config/trend-animals/daily-state"
-    token = json.loads((state / f"{DAY}.paper-handoff.json").read_bytes())["token"]
-    assert call("plan", "--handoff", token) == 0
+    assert not (state / f"{DAY}.paper-handoff.json").exists()
+    assert call("plan") == 0
     published = json.loads(capsys.readouterr().out)
     service = ApprovalService(
         ApprovalConfig(home=tmp_path, data_root=root, release_pin=RELEASE),
@@ -1736,7 +1739,8 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
             late_timing_disclosed=True, delivered_at=clock.at.isoformat(),
             owner=plan["owner"], session=plan["session"],
         )
-        with service._live(service._scope(DAY, plan), DAY, reply=reply) as entry:
+        scope = service._plan_scope(DAY, plan, target_revision=plan["report_version"])
+        with service._live(scope, DAY, reply=reply) as entry:
             assert entry.record_reply(plan["id"], reply, now=clock.at)["recorded"]
             if surface == "dispatch-race":
                 quote = sdk.get_market_snapshot
@@ -1780,7 +1784,9 @@ def test_stale_opening_is_independent_in_an_existing_mixed_plan(
         assert approved["status"] == "ok"
     else:
         supersede()
-        assert call("scheduled-danger", "--handoff", token) == 0
+        inspection = service.inspect_report(DAY)
+        [held] = [item for item in inspection["items"] if item["code"] == "SH.699998"]
+        assert service.decide(**request_for(held, inspection))["status"] == "ok"
         assert [(row["code"], row["trd_side"]) for row in sdk.writes] == [
             ("SH.699998", "BUY"), ("SH.699998", "SELL"),
         ]

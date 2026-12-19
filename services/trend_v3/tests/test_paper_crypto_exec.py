@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from multiprocessing import get_context
+from pathlib import Path
 from threading import Event, get_ident
 from types import SimpleNamespace
 
@@ -33,6 +34,7 @@ from test_paper_entry import (
     RELEASE,
     PlanningOpenD,
     approval,
+    exercise_paper_fixture,
     offline_reply,
     paper_settings,
     private_input,
@@ -58,6 +60,237 @@ from trend_v3.paper_report import (
     verified_display,
 )
 from trend_v3.paper_store import transaction
+
+
+@pytest.mark.parametrize(
+    "finish",
+    ["withdraw", "opening", "expire", "expire-during-setup", "revision", "restart"],
+)
+def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_one_time_late_auth(  # noqa: E501
+    tmp_path, monkeypatch, finish,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+
+    from test_feishu_ws import ack_toast, action_frame
+    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
+    from test_paper_approval import approval_case
+    from test_paper_crypto_exit import prepare_exits, publish_fixture
+
+    from trend_v3 import paper_cli
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+    from trend_v3.interactive_web import Supervisor
+    from trend_v3.paper_approval import ApprovalService
+    from trend_v3.paper_store import readonly_store
+
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    clock = SimpleNamespace(now=opens - timedelta(seconds=30))
+    sdk = FilledOpenD()
+    service, _, broker = approval_case(tmp_path, stock=True, sdk=sdk, cutoff=clock.now,
+                                       clock=lambda: clock.now)
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    fill_orders(broker, {"BTCUSDT": (62101, "0.0022", "198")})
+    patch_started, release_patch, withdrawn = Event(), Event(), Event()
+
+    class SlowPatch(CardHTTP):
+        hold = False
+
+        def request(self, url, body, headers, timeout, *, method="POST"):
+            if method == "PATCH" and self.hold:
+                patch_started.set()
+                assert release_patch.wait(15), "blocked PATCH watchdog"
+            return super().request(url, body, headers, timeout, method=method)
+
+    http = SlowPatch()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    supervisor = Supervisor(service, startup_pin="test", notifier=notifier)
+    supervisor.maintenance_wake.wait = lambda _: supervisor.stop()
+    adoption = PaperEntry.adopt_late_authorization
+    adopted = []
+
+    def adopt(entry, token):
+        adopted.append((entry, token))
+        return adoption(entry, token)
+
+    monkeypatch.setattr(PaperEntry, "adopt_late_authorization", adopt)
+    decide = service.decide
+    crypto_results = []
+
+    def observe(**request):
+        result = decide(**request)
+        if request["action"] == "withdraw":
+            assert result["item"]["state"] == "withdrawn"
+            withdrawn.set()
+        elif result["item"]["code"] == "CC.BTCUSDT":
+            crypto_results.append(result)
+        return result
+
+    monkeypatch.setattr(service, "decide", observe)
+    inspection = service.inspect_report(DAY)
+    assert notifier.notify_if_needed(inspection, now=clock.now) == "om_1"
+
+    def action(card, code, verb):
+        item = next(item for item in service.inspect_report(DAY)["items"]
+                    if item["code"] == code)
+        [button] = [button for button in decision_buttons(card)
+                    if (button["value"]["item_id"], button["value"]["action"])
+                    == (item["item_id"], verb)]
+        return button["value"]
+
+    responses = []
+    with (
+        FeishuCardActionHandler(service, notifier) as handler,
+        ThreadPoolExecutor() as pool,
+    ):
+        initial = json.loads(http.messages[0]["content"])
+        stock = action(initial, "US.ABC", "approve")
+        handler.handle(action_frame(stock), responses.append)
+        assert handler.wait_idle()
+        _, current = http.patches[-1]
+        crypto = action(current, "CC.BTCUSDT", "approve")
+        deny_crypto = action(current, "CC.BTCUSDT", "deny")
+        withdraw = action(current, "US.ABC", "withdraw")
+        clock.now = opens - timedelta(seconds=20)
+        http.hold = True
+        try:
+            handler.handle(action_frame(crypto), responses.append)
+            assert ack_toast(responses[-1])["type"] == "info"
+            assert handler.wait_idle(timeout=1)
+            assert crypto_results[-1]["deferred_late"] is True
+            assert binance_writes(broker) == []
+            if finish == "withdraw":
+                maintenance = pool.submit(supervisor._maintain)
+                assert patch_started.wait(5)
+                clock.now = opens - timedelta(seconds=10)
+                handler.handle(action_frame(crypto), responses.append)
+                assert ack_toast(responses[-1])["type"] == "info"
+                handler.handle(action_frame(deny_crypto), responses.append)
+                assert ack_toast(responses[-1])["type"] == "info"
+                handler.handle(action_frame(withdraw), responses.append)
+                assert ack_toast(responses[-1])["type"] == "info"
+                assert withdrawn.wait(5)
+                duplicate, denied = crypto_results[-2:]
+                assert duplicate["status"] == "ok"
+                assert denied["status"] == "already_decided"
+                assert all(
+                    result["idempotent"] and result["deferred_late"]
+                    for result in (duplicate, denied)
+                )
+                assert sdk.writes == [] and binance_writes(broker) == []
+        finally:
+            release_patch.set()
+        if finish == "withdraw":
+            maintenance.result(timeout=5)
+        assert handler.wait_idle()
+
+    [pending] = service._late_for_day(DAY)
+    if finish == "opening":
+        assert supervisor._dispatch(clock.now) == opens
+        assert binance_writes(broker) == []
+        reserved, release_opening = Event(), Event()
+        send = PaperEntry.send
+
+        def await_receipt(entry, plan_id, line, *args, **kwargs):
+            if line["code"] == "US.ABC":
+                reserved.set()
+                assert release_opening.wait(10), "opening receipt watchdog"
+            return send(entry, plan_id, line, *args, **kwargs)
+
+        monkeypatch.setattr(PaperEntry, "send", await_receipt)
+        clock.now = opens
+        with ThreadPoolExecutor(max_workers=1) as dispatch:
+            future = dispatch.submit(supervisor._dispatch, clock.now)
+            try:
+                assert reserved.wait(5)
+                clock.now = opens + timedelta(seconds=3)
+                assert service.next_deferred_late_wake(DAY, now=clock.now) == (
+                    opens + timedelta(seconds=30)
+                )
+                assert binance_writes(broker) == [] and sdk.writes == []
+            finally:
+                release_opening.set()
+            future.result(timeout=5)
+    elif finish == "expire":
+        clock.now += timedelta(seconds=120)
+    elif finish == "expire-during-setup":
+        clock.now = pending.deadline - timedelta(microseconds=1)
+        connect = service.broker_factory
+
+        def slow_connect():
+            assert clock.now < pending.deadline
+            clock.now = pending.deadline
+            return connect()
+
+        monkeypatch.setattr(service, "broker_factory", slow_connect)
+    elif finish == "revision":
+        clock.now += timedelta(seconds=1)
+        publish_fixture(tmp_path, prepare_exits(
+            service.config.data_root, clock.now, "v03", [],
+        ))
+    elif finish == "restart":
+        restarted = ApprovalService(service.config, service.signer,
+                                    broker_factory=service.broker_factory,
+                                    clock=service.clock)
+        supervisor = Supervisor(restarted, startup_pin="test", notifier=notifier)
+
+    if finish == "expire":
+        guard_wake = service._late_wake(
+            pending, opens, opens + timedelta(seconds=3),
+        )
+    service.take_card_syncs()
+    supervisor._dispatch(clock.now)
+    supervisor._dispatch(clock.now)
+    if finish == "opening":
+        [order] = sdk.writes
+        assert order["code"] == "US.ABC"
+    else:
+        assert sdk.writes == []
+    if finish in {"expire", "expire-during-setup", "revision", "restart"}:
+        assert binance_writes(broker) == []
+        if finish == "expire-during-setup":
+            assert clock.now == pending.deadline
+            [(entry, token)] = adopted
+            assert not adoption(entry, token)
+        else:
+            assert adopted == []
+        if finish == "revision":
+            assert pending.authorization.consumed is True
+            with readonly_store(service.database) as db:
+                assert db.execute(
+                    "SELECT 1 FROM decisions WHERE item=?", (pending.item_id,),
+                ).fetchall() == []
+        if finish in {"expire", "expire-during-setup"}:
+            assert pending.authorization.consumed is True
+            if finish == "expire":
+                assert guard_wake == opens + timedelta(seconds=30)
+            with readonly_store(service.database) as db:
+                assert db.execute(
+                    "SELECT state, reason FROM decisions WHERE plan=? AND item=?",
+                    (pending.plan_id, pending.item_id),
+                ).fetchall() == [("skipped", "late_dispatch_deadline")]
+            monkeypatch.setattr(Path, "home", classmethod(lambda _: tmp_path))
+            monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.now)
+            receipt = next(item for item in paper_cli.read_cli_status(DAY)["results"]
+                           if item["code"] == "CC.BTCUSDT")
+            assert (receipt["state"], receipt["reason"]) == (
+                "skipped", "late_dispatch_deadline",
+            )
+            inspection = service.inspect_report(DAY)
+            [crypto] = [item for item in inspection["items"]
+                        if item["item_id"] == pending.item_id]
+            assert crypto["reason"] == "late_dispatch_deadline"
+            supervisor._flush_dispatch_updates()
+            assert http.patches[-1][0] == "om_1"
+            assert crypto["reason_text"] in json.dumps(
+                http.patches[-1][1], ensure_ascii=False,
+            )
+        return
+    assert [path for path, _ in binance_writes(broker)] == [
+        "/fapi/v1/leverage", "/fapi/v1/order",
+    ]
+    [(entry, token)] = adopted
+    assert not adoption(entry, token)
+    assert not entry.late_authorizations
 
 
 def binance_writes(http):
@@ -107,7 +340,7 @@ def configure_tab(home, fixture, http, monkeypatch, capsys, *, sdk=None, now=NOW
 
 
 def tab_command(command, plan_id, *options):
-    return paper_cli.main(
+    return exercise_paper_fixture(
         ["--session", NATIVE_SESSION, "--report-date", DAY, command, plan_id, *options]
     )
 
@@ -748,7 +981,8 @@ def test_partial_fill_retry_preflights_remaining_quantity_and_separates_prefligh
     [reconciled] = tab_results(capsys)
     [original_token] = known
     retry_message = f"模拟重试 {plan['id']} {line['item']} {remainder} {original_token}"
-    assert reconciled["retry_reply"] == retry_message
+    assert reconciled["reconciled"] and "retry_reply" not in reconciled
+    assert Decimal(reconciled["remaining"]) == Decimal(remainder)
     clock.at += timedelta(seconds=1)
     tab_record(tmp_path, "user", retry_message, clock.at)
     if case == "budget-drop":
@@ -1550,7 +1784,9 @@ def test_standalone_approve_reports_expiry_with_sqlite_writer_lock(
     def connect_without_busy_wait(*args, **kwargs):
         return connect(*args, **(kwargs | {"timeout": 0}))
 
-    monkeypatch.setattr(paper_cli, "PaperEntry", TrackingEntry)
+    from trend_v3 import paper_approval
+
+    monkeypatch.setattr(paper_approval, "PaperEntry", TrackingEntry)
     monkeypatch.setattr(sqlite3, "connect", connect_without_busy_wait)
 
     with closing(connect(tab.database, timeout=0)) as writer:

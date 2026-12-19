@@ -539,8 +539,9 @@ def test_decimal_approval_validation_and_plan_idempotency(tmp_path):
             cancelled | {"remaining": "0.0025"},
         ],
     )["results"]
-    assert "retry_reply" not in results[0]
-    assert f" {line['item']} 0.0025 TV3" in results[1]["retry_reply"]
+    assert all(row["reconciled"] for row in results)
+    assert [row["remaining"] for row in results] == ["0", "0.0025"]
+    assert all("retry_reply" not in row for row in results)
 
 
 def test_decimal_reply_quantities_round_trip_as_authorization(tmp_path):

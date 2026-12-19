@@ -36,6 +36,7 @@ def approval_case(
     if root is None:
         root, *_ = crypto_bridge(home, eth=eth, stock=stock, cutoff=cutoff)
     (home / ".config/trend-animals/daily-state" / f"{DAY}.upload.json").unlink()
+    test_paper_entry.install_paper_cli_release_pin(home)
     http = demo_execution_http(eth=eth)
     if prepare is not None:
         prepare(http)
@@ -122,6 +123,174 @@ def request_for(item, inspection, action="approve"):
         "issued_at": item["issued_at"],
         "expires_at": item["expires_at"],
     }
+
+
+def seed_legacy_v01(home, service, reader, now):
+    import json
+
+    from test_paper_crypto_exit import publish_fixture
+    from test_paper_entry import NATIVE_SESSION, save_bridge_fixture
+
+    from trend_v3.paper_authority import read_json
+
+    frozen = reader.parent / "_evidence" / DAY
+    new_directory = frozen / "v02"
+    report, selection, info = service.latest_report(DAY)
+    old_directory = frozen / "v01"
+    new_directory.rename(old_directory)
+    old_selection = json.loads(json.dumps(selection).replace("v02", "v01"))
+    publish_fixture(home, (report, old_selection, info | {"revision": "v01"},
+                               old_directory))
+    save_bridge_fixture(old_directory, report, old_selection)
+    state = home / ".config/trend-animals/daily-state"
+    launch = read_json(state / f"{DAY}.launch.json")
+    assert launch["session"] is None
+    scope = {"owner": launch["tab"], "id": NATIVE_SESSION, "date": DAY,
+             "kind": "scheduled", "author": "Ray", "launch": launch["launch"]}
+    artifacts = service.latest_report(DAY, source_only=True)
+    readiness = service.evaluate_wave_readiness(DAY, artifacts, None, now)
+    service.database.parent.mkdir(mode=0o700, exist_ok=True)
+    with service._live(scope, DAY) as entry:
+        old_plan = entry.plan(
+            *service._planning_inputs(entry, artifacts, now, readiness),
+            now=now,
+        )
+
+    return old_plan, old_directory, (report, selection, info), launch
+
+
+def test_independent_service_identity_cutover_v01_to_v02_with_display_failure_and_unknown_reconcile(  # noqa: E501
+    tmp_path, monkeypatch,
+):
+    import json
+    from datetime import datetime, timedelta
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from test_paper_crypto_exec import FilledOpenD, binance_writes, fill_orders
+    from test_paper_crypto_exit import publish_fixture
+    from test_paper_entry import NATIVE_SESSION
+
+    from trend_v3 import paper_approval, paper_cli
+    from trend_v3.paper_approval import (
+        ApprovalService,
+        ApprovalStaleError,
+    )
+    from trend_v3.paper_store import readonly_store
+
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    clock = SimpleNamespace(now=opens - timedelta(minutes=2))
+    sdk = FilledOpenD()
+    service, reader, http = approval_case(
+        tmp_path, stock=True, sdk=sdk, cutoff=clock.now, clock=lambda: clock.now,
+    )
+    old_plan, old_directory, original, launch = seed_legacy_v01(
+        tmp_path, service, reader, clock.now,
+    )
+    report, selection, info = original
+    new_directory = old_directory.with_name("v02")
+
+    def fails(*_args, **_kwargs):
+        raise OSError("display write interrupted")
+
+    monkeypatch.setattr(service, "refresh_report", fails)
+    reader.write_bytes(b"unverified interrupted display")
+    inspection = service.inspect_report(DAY)
+    assert inspection["plan_id"] == old_plan["id"]
+    stock = next(item for item in inspection["items"] if item["code"] == "US.ABC")
+    btc = next(item for item in inspection["items"] if item["code"] == "CC.BTCUSDT")
+    approved = service.decide(**request_for(stock, inspection))
+    assert (approved["status"], approved["item"]["state"]) == ("ok", "queued_preopen")
+    assert sdk.writes == []
+
+    fill_orders(http, {"BTCUSDT": (62101, "0.0022", "198")})
+    submit_key = ("POST", "/fapi/v1/order")
+    find_key = ("GET", "/fapi/v1/order")
+    submit, find = http.responses[submit_key], http.responses[find_key]
+
+    def submitted_without_receipt(params):
+        submit(params)
+        raise TimeoutError("lost original response")
+
+    http.responses[submit_key] = submitted_without_receipt
+    http.responses[find_key] = TimeoutError()
+    response = service.decide(**request_for(btc, inspection))
+    assert response["item"]["state"] == "unknown"
+    with readonly_store(service.database) as db:
+        old_body = db.execute(
+            "SELECT body FROM plans WHERE id = ?", (old_plan["id"],),
+        ).fetchone()[0]
+
+    clock.now += timedelta(seconds=5)
+    new_directory.mkdir(mode=0o700)
+    for name in ("bridge-fixture-native.json", "reader-projection.json",
+                 "selection-evidence.json"):
+        path = old_directory / name
+        target = new_directory / name
+        target.write_bytes(path.read_bytes() if name != "selection-evidence.json"
+                           else json.dumps(selection).encode())
+        target.chmod(0o600)
+    publish_fixture(tmp_path, (report, selection, info, new_directory))
+    monkeypatch.setattr(Path, "home", classmethod(lambda _: tmp_path))
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.now)
+    with monkeypatch.context() as wave:
+        wave.setattr(paper_approval, "wave_readiness", lambda *_: {
+            "wave_ready": False,
+            "openings_ready": False,
+            "ready_classes": [],
+            "waiting_classes": ["Verified board group"],
+            "pending_drill_classes": [],
+        })
+        waiting = service.inspect_report(DAY)
+    assert waiting["revision"] == "v02" and waiting["wave_ready"] is False
+    assert service._current(DAY)[0]["id"] == old_plan["id"]
+    database_before = service.database.read_bytes()
+    status = paper_cli.read_cli_status(DAY)
+    assert status["report_version"] == "v01"
+    rows = {row["code"]: row for row in status["results"]}
+    assert (rows["US.ABC"]["state"], rows["US.ABC"]["reason"]) == (
+        "skipped", "report_revised_or_unverified",
+    )
+    assert rows["CC.BTCUSDT"]["state"] == "unknown"
+    assert rows["CC.BTCUSDT"]["report_version"] == "v01"
+    assert service.database.read_bytes() == database_before
+    service = ApprovalService(service.config, service.signer,
+                              broker_factory=service.broker_factory,
+                              clock=service.clock)
+    monkeypatch.setattr(service, "refresh_report", fails)
+    reader.write_bytes(b"unverified interrupted display on v02")
+    updated = service.inspect_report(DAY)
+    assert updated["revision"] == "v02"
+    assert updated["plan_id"] != old_plan["id"]
+    [fresh_stock] = [item for item in updated["items"] if item["code"] == "US.ABC"]
+    assert fresh_stock["state"] == "actionable"
+    with readonly_store(service.database) as db:
+        old, new = (
+            db.execute("SELECT body FROM plans WHERE id = ?", (key,)).fetchone()[0]
+            for key in (old_plan["id"], updated["plan_id"])
+        )
+        assert old == old_body
+        assert (json.loads(old)["owner"], json.loads(old)["session"]) == (
+            launch["tab"], NATIVE_SESSION,
+        )
+        assert (json.loads(new)["owner"], json.loads(new)["session"]) == (
+            f"interactive-{DAY}", f"interactive-session-{DAY}",
+        )
+        assert not db.execute("SELECT 1 FROM approvals WHERE plan = ?",
+                              (updated["plan_id"],)).fetchone()
+    with pytest.raises(ApprovalStaleError):
+        service.decide(**request_for(stock, inspection))
+    denied = service.decide(**request_for(fresh_stock, updated, "deny"))
+    assert (denied["status"], denied["item"]["state"]) == ("ok", "denied")
+    http.responses[find_key] = find
+    assert service.reconcile_active_orders(DAY) is True
+    assert [path for path, _ in binance_writes(http)].count("/fapi/v1/order") == 1
+    assert not sdk.writes
+    assert DAY in service.pending_display_refreshes
+    with readonly_store(service.database) as db:
+        assert db.execute("SELECT state, order_id, plan FROM attempts").fetchall() == [
+            ("filled", "62101", old_plan["id"]),
+        ]
 
 
 def test_inspect_report_marks_t_minus_1_evening_as_night_planning_only_and_rejects_early_decide(  # noqa: E501
@@ -525,7 +694,6 @@ def test_interactive_first_plan_resolves_scheduled_launch_before_persisting(tmp_
     from test_paper_entry import NATIVE_SESSION, private_input, scheduled_rollout
 
     from trend_v3.paper_authority import read_json
-    from trend_v3.paper_store import handoff_plan, handoff_plan_conflict
 
     for mode in ("scan", "completion", "unverified", "ambiguous"):
         home = tmp_path / mode
@@ -555,30 +723,14 @@ def test_interactive_first_plan_resolves_scheduled_launch_before_persisting(tmp_
                 )
 
         inspection = service.inspect_report(DAY, now=NOW)
-        scope = {
-            "date": DAY,
-            "owner": launch["tab"],
-            "id": NATIVE_SESSION,
-            "prior_owners": (),
-        }
-        assert handoff_plan_conflict(service.database, scope) is None
-        if mode in {"unverified", "ambiguous"}:
-            assert not service.database.exists()
-            assert inspection["plan_id"] is None
-            [preview] = inspection["items"]
-            assert preview["state"] == "blocked"
-            assert preview["reason_text"] == "原日报会话归属待核"
-            assert "approve_token" not in preview and "deny_token" not in preview
-        else:
-            _, _, verification = service.latest_report(DAY)
-            plan, _ = handoff_plan(service.database, scope, verification)
-            assert plan["id"] == inspection["plan_id"]
-            assert inspection["items"][0]["state"] == "actionable"
-        if mode == "ambiguous":
-            other.unlink()
-            recovered = service.inspect_report(DAY, now=NOW)
-            assert recovered["items"][0]["state"] == "actionable"
-            assert handoff_plan_conflict(service.database, scope) is None
+        plan, _ = service._current(DAY)
+        assert plan["id"] == inspection["plan_id"]
+        assert (plan["owner"], plan["session"]) == (
+            f"interactive-{DAY}", f"interactive-session-{DAY}",
+        )
+        assert inspection["items"][0]["state"] == "actionable"
+        transcript.unlink(missing_ok=True)
+        assert service.inspect_report(DAY, now=NOW)["plan_id"] == plan["id"]
         assert all(method == "GET" for method, *_ in http.calls)
 
 
@@ -774,7 +926,6 @@ def test_first_overnight_inspection_can_plan_exit_only_us_report(
     from test_held_exit import open_stock, publish_exit_edition
     from test_paper_entry import OPEN
 
-    from trend_v3.interactive_web import augment_report_html
     from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
     from trend_v3.paper_futu import FutuPaperBroker
 
@@ -806,13 +957,7 @@ def test_first_overnight_inspection_can_plan_exit_only_us_report(
     [exit_item] = inspection["items"]
     assert exit_item["is_exit"] and exit_item["code"] == "US.ABC"
     assert exit_item["state"] == "actionable"
-    html = augment_report_html(
-        (root / "reports" / f"{DAY}.html").read_bytes(),
-        inspection,
-        nonce="test-nonce",
-    ).decode()
-    simulation = html.split('<section id="simulation"', 1)[1].split("</section>", 1)[0]
-    assert "【同意】" in simulation and "【拒绝】" in simulation
+    assert exit_item["approve_token"] and exit_item["deny_token"]
 
     clock.at = datetime.fromisoformat(exit_item["closes_at"])
     [closed] = service.inspect_report(DAY)["items"]
@@ -821,7 +966,7 @@ def test_first_overnight_inspection_can_plan_exit_only_us_report(
     assert len(sdk.writes) == 1  # Only the synthetic opening was submitted.
 
 
-def test_verified_launch_scans_once_then_dispatches_without_rescanning_archive(
+def test_service_never_scans_transcript_archive_even_after_restart(
     tmp_path,
     monkeypatch,
 ):
@@ -831,7 +976,7 @@ def test_verified_launch_scans_once_then_dispatches_without_rescanning_archive(
     from uuid import UUID
 
     from test_paper_crypto_exec import FilledOpenD
-    from test_paper_entry import NATIVE_SESSION, private_input
+    from test_paper_entry import private_input
 
     from trend_v3.paper_approval import ApprovalService
     from trend_v3.paper_authority import read_json
@@ -887,8 +1032,7 @@ def test_verified_launch_scans_once_then_dispatches_without_rescanning_archive(
     inspection = service.inspect_report(DAY)
     stock = next(item for item in inspection["items"] if item["code"] == "US.ABC")
     assert stock["state"] == "actionable"
-    assert len(scans) == 1 and scans[0] == "**/*.jsonl", len(scans)
-    scans.clear()
+    assert scans == []
 
     assert (
         service.decide(**request_for(stock, inspection))["item"]["state"]
@@ -904,15 +1048,11 @@ def test_verified_launch_scans_once_then_dispatches_without_rescanning_archive(
         clock=lambda: clock.now,
     )
     assert restarted.next_opening_wake(DAY) == opens
-    assert scans == [f"**/*{NATIVE_SESSION}.jsonl"]
-    scans.clear()
+    assert scans == []
 
     private_input(launch_path.parent, launch_path.name, launch | {"launch": "e" * 32})
-    assert service.next_opening_wake(DAY) is None
-    assert "**/*.jsonl" in scans
-    assert sdk.writes == []
-    private_input(launch_path.parent, launch_path.name, launch)
-    scans.clear()
+    assert service.next_opening_wake(DAY) == opens
+    assert scans == [] and sdk.writes == []
 
     clock.now = opens
     [outcome] = service.dispatch_due_openings(DAY)
@@ -1408,18 +1548,11 @@ def _wave_pool(service, **observations):
     )
 
 
-def test_neutral_class_cannot_trigger_empty_pending_handoff(tmp_path, delivery_host):
-    from trend_v3.paper_authority import scheduled_launch
-
+def test_neutral_class_cannot_create_empty_waiting_wave_plan(tmp_path):
     service, _, _ = _wave_report(tmp_path, unfinished=True, partial_note=False)
-    root = service.config.data_root
-    artifacts = service.latest_report(DAY)
-    projection, _, info = artifacts
+    projection, _, info = service.latest_report(DAY)
     [candidate] = projection["long"]
     parent = projection["collection"]["parent_board"]["groups"][0]
-    owner = scheduled_launch(tmp_path, root, DAY)
-    assert delivery_host.report_day_edition(info, DAY)
-
     scan = {
         "group": candidate["name"],
         "row_date": parent["row_date"],
@@ -1431,19 +1564,12 @@ def test_neutral_class_cannot_trigger_empty_pending_handoff(tmp_path, delivery_h
     assert waiting["pending_drill_classes"] == [candidate["name"]]
     assert waiting["plan_id"] is None and waiting["items"] == []
     assert not service.database.exists()
-    assert (
-        delivery_host.handoff_phase(tmp_path, root, owner, info, NOW, frozen=artifacts)
-        is None
-    )
 
     _wave_pool(service, member_observations=[scan | {"complete": True}])
     ready = service.inspect_report(DAY, now=NOW)
     assert ready["plan_id"] and ready["openings_ready"]
     assert any(item.get("approve_token") for item in ready["items"])
-    assert (
-        delivery_host.handoff_phase(tmp_path, root, owner, info, NOW, frozen=artifacts)
-        == "execution"
-    )
+    assert not list(tmp_path.rglob("*.paper-handoff.json"))
 
 
 def test_waiting_wave_hides_old_approval_and_refuses_old_signed_click(tmp_path):
@@ -1526,21 +1652,10 @@ def test_verified_due_exit_does_not_unlock_opening_on_flashing_board(
     assert not binance_writes(broker)
 
 
-def test_daily_host_withholds_execution_handoff_on_waiting_wave(
-    tmp_path, delivery_host
-):
-    from trend_v3.paper_authority import scheduled_launch
-
+def test_service_withholds_execution_on_waiting_wave(tmp_path):
     service, _, _ = _wave_report(tmp_path)
-    root = service.config.data_root
-    artifacts = service.latest_report(DAY)
-    owner = scheduled_launch(tmp_path, root, DAY)
-    assert (
-        delivery_host.handoff_phase(
-            tmp_path, root, owner, artifacts[2], NOW, frozen=artifacts
-        )
-        == "execution"
-    )
+    initial = service.inspect_report(DAY, now=NOW)
+    assert initial["wave_ready"] and initial["plan_id"]
     _wave_pool(
         service,
         board_observations=[
@@ -1550,12 +1665,10 @@ def test_daily_host_withholds_execution_handoff_on_waiting_wave(
             }
         ],
     )
-    assert (
-        delivery_host.handoff_phase(
-            tmp_path, root, owner, artifacts[2], NOW, frozen=artifacts
-        )
-        is None
-    )
+    waiting = service.inspect_report(DAY, now=NOW)
+    assert not waiting["wave_ready"]
+    assert not any(item.get("approve_token") for item in waiting["items"])
+    assert service.dispatch_due_openings(DAY, now=NOW) == []
 
 
 @pytest.mark.parametrize("new_version", [False, True])
@@ -1707,9 +1820,15 @@ def test_malformed_plan_exit_row_does_not_crash_wave_inspection(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("display_error", ["disk", "sqlite"])
 def test_scheduled_inspection_retries_failed_display_for_same_plan(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, display_error,
 ):
+    import json
+    import sqlite3
+
+    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
+
     service, reader, _ = _wave_report(tmp_path)
     _wave_pool(service)
     original = reader.read_bytes()
@@ -1719,12 +1838,30 @@ def test_scheduled_inspection_retries_failed_display_for_same_plan(
     def interrupted_once(report_date, *, now):
         attempts.append(report_date)
         if len(attempts) == 1:
+            if display_error == "sqlite":
+                raise sqlite3.OperationalError("fixture display projection unavailable")
             raise OSError("fixture display disk write failed")
         return refresh(report_date, now=now)
 
     monkeypatch.setattr(service, "refresh_report", interrupted_once)
     failed = service.inspect_report(DAY)
     assert failed["display_synced"] is False and reader.read_bytes() == original
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(failed, now=NOW) == "om_1"
+    assert decision_buttons(json.loads(http.messages[0]["content"]))
+    item_id = next(
+        item["item_id"] for item in failed["items"] if item.get("approve_token")
+    )
+    assert notifier.store.confirms_action(
+        DAY, failed["revision"], failed["plan_id"], "om_1", item_id,
+    )
+    assert notifier.sync_latest_card(
+        failed, message_id="om_1", now=NOW, feedback={item_id: "fixture receipt"},
+    )
+    [(message_id, patch)] = http.patches
+    assert message_id == "om_1" and "fixture receipt" in json.dumps(patch)
+    assert attempts == [DAY] and reader.read_bytes() == original
     recovered = service.inspect_report(DAY)
     assert (
         recovered["display_synced"] is True
@@ -1763,7 +1900,7 @@ def test_inspection_recovers_interrupted_display_pair(tmp_path, monkeypatch):
     assert reader.read_bytes() == previous_reader
     assert manifest.read_bytes() != previous_manifest
     with pytest.raises(ValueError):
-        service.inspect_report(DAY, now=later, expected_reader=previous_reader)
+        service.latest_report(DAY)
     assert reader.read_bytes() == previous_reader
 
     original = manifest.with_name("reader-original.html")
@@ -1973,20 +2110,13 @@ def test_same_revision_wave_expands_without_losing_exit_state(
     opened.clock.at = cutoff + timedelta(minutes=45)
     _wave_pool(service, member_observations=[hk_scan | {"complete": True}])
     if original_tab:
-        def verify_handoff(home, scope, info, token, *, fresh, execution):
-            assert home == tmp_path and info["revision"] == "v03"
-            assert token == "fixture-handoff" and fresh and not execution
-
-        monkeypatch.setattr(paper_cli, "verify_host_handoff", verify_handoff)
-        assert paper_cli.main([
-            "--session", NATIVE_SESSION, "--report-date", DAY,
-            "plan", "--handoff", "fixture-handoff",
-        ]) == 0
-        import json
-
-        shown = json.loads(capsys.readouterr().out)
-        assert shown["id"] != initial["plan_id"]
-        assert {line["code"] for line in shown["lines"]} == {"HK.00005", "CC.BTCUSDT"}
+        with pytest.raises(SystemExit) as stopped:
+            paper_cli.main([
+                "--session", NATIVE_SESSION, "--report-date", DAY,
+                "plan", "--handoff", "fixture-handoff",
+            ])
+        assert stopped.value.code == 2
+        assert service._current(DAY)[0]["id"] == initial["plan_id"]
     expanded = service.inspect_report(DAY)
     assert expanded["openings_ready"] and expanded["revision"] == initial["revision"]
     assert expanded["plan_id"] != initial["plan_id"]
@@ -2077,7 +2207,8 @@ def test_wave_expansion_preserves_pending_intraday_dispatch(
         plan, now, owner=plan["owner"], session=plan["session"],
         delivered_at=NOW.isoformat(), late_timing_disclosed=True,
     )
-    with service._live(service._scope(DAY, plan), DAY, reply=reply) as entry:
+    scope = service._plan_scope(DAY, plan, target_revision=plan["report_version"])
+    with service._live(scope, DAY, reply=reply) as entry:
         decision = entry.record_reply(plan["id"], reply, now=now)
         assert decision["late_items"] == [line["item"]]
         ready.append("Short crypto")
@@ -2117,14 +2248,14 @@ def test_wave_expansion_preserves_pending_intraday_dispatch(
     )
 
 
-def cli_wave_case(home, monkeypatch, capsys, *, at=None, make_plan=True):
+def service_wave_case(home, monkeypatch, capsys, *, at=None, make_plan=True):
     import json
     from datetime import timedelta
     from types import SimpleNamespace
 
     from test_paper_crypto_exec import FilledOpenD
 
-    from trend_v3 import paper_approval, paper_cli
+    from trend_v3 import paper_approval
 
     clock = SimpleNamespace(now=at or test_paper_entry.OPEN - timedelta(seconds=20))
     root, live, *_ = crypto_bridge(home, eth=True, stock=True, cutoff=clock.now)
@@ -2135,20 +2266,6 @@ def cli_wave_case(home, monkeypatch, capsys, *, at=None, make_plan=True):
         home, eth=True, stock=True, root=root, sdk=sdk, clock=lambda: clock.now,
     )
     test_paper_entry.private_input(upload.parent, upload.name, receipt)
-    assert test_paper_entry.run_daily_plan(
-        home, sdk, clock.now, live, monkeypatch,
-        command=("--report-date", DAY, "status"),
-    ) == 0
-    capsys.readouterr()
-    monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.now)
-    monkeypatch.setattr(
-        paper_cli, "sleep_open",
-        lambda seconds: setattr(clock, "now", clock.now + timedelta(seconds=seconds)),
-    )
-    monkeypatch.setattr(
-        paper_cli, "build_broker", lambda *a, **k: service.broker_factory(),
-    )
-    monkeypatch.setattr(paper_cli, "verify_host_handoff", lambda *a, **k: None)
     _wave_pool(service)
     wave = SimpleNamespace(ready=True, classes=["Verified board group"])
 
@@ -2169,13 +2286,13 @@ def cli_wave_case(home, monkeypatch, capsys, *, at=None, make_plan=True):
         assert initial["plan_id"] == plan["id"]
         assert {line["code"] for line in plan["lines"]} == {"US.ABC", "CC.BTCUSDT"}
 
-    def cli(*args):
-        return paper_cli.main(
-            ["--session", test_paper_entry.NATIVE_SESSION, "--report-date", DAY, *args]
-        )
+    def decision(code, action="approve"):
+        inspection = service.inspect_report(DAY)
+        item = next(row for row in inspection["items"] if row["code"] == code)
+        return request_for(item, inspection, action)
 
     return SimpleNamespace(
-        service=service, clock=clock, wave=wave, plan=plan, cli=cli, sdk=sdk,
+        service=service, clock=clock, wave=wave, plan=plan, decision=decision, sdk=sdk,
     )
 
 
@@ -2184,7 +2301,7 @@ def test_daemon_rechecks_wave_before_dispatching_approved_opening(
 ):
     from trend_v3.paper_store import readonly_store
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case = service_wave_case(tmp_path, monkeypatch, capsys)
     initial = case.service.inspect_report(DAY)
     [stock] = [item for item in initial["items"] if item["code"] == "US.ABC"]
     approved = case.service.decide(**request_for(stock, initial))
@@ -2203,83 +2320,59 @@ def test_daemon_rechecks_wave_before_dispatching_approved_opening(
     assert [order["code"] for order in case.sdk.writes] == ["US.ABC"]
 
 
-@pytest.mark.parametrize("command", ["cycle", "submit"])
-def test_cli_rejects_unrelated_waiting_reply_without_skipping_approved_opening(
-    tmp_path, monkeypatch, capsys, command,
+def test_service_rejects_waiting_class_without_skipping_approved_opening(
+    tmp_path, monkeypatch, capsys,
 ):
-    from datetime import timedelta
-
-    from trend_v3.paper_cli import public_plan
+    from trend_v3.paper_approval import ApprovalWindowError
     from trend_v3.paper_store import readonly_store
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case = service_wave_case(tmp_path, monkeypatch, capsys)
     case.wave.classes.append("Short crypto")
-    case.service.inspect_report(DAY)
-    plan = case.service._current(DAY)[0]
-    by_code = {line["code"]: line["item"] for line in plan["lines"]}
-    case.clock.now += timedelta(seconds=1)
-    test_paper_entry.show_plan(tmp_path, public_plan(plan), case.clock.now)
-    case.clock.now += timedelta(seconds=1)
-    test_paper_entry.tab_record(
-        tmp_path, "user", f"模拟批准 {plan['id']} {by_code['US.ABC']}", case.clock.now,
-    )
-    assert case.cli("approve", plan["id"]) == 0
-    capsys.readouterr()
+    waiting = case.decision("CC.ETHUSDT")
+    stock = case.decision("US.ABC")
+    assert case.service.decide(**stock)["item"]["state"] == "queued_preopen"
     case.wave.classes.remove("Short crypto")
-    case.clock.now += timedelta(seconds=1)
-    test_paper_entry.tab_record(
-        tmp_path, "user",
-        f"模拟批准 {plan['id']} {by_code['CC.ETHUSDT']}", case.clock.now,
-    )
+    with pytest.raises(ApprovalWindowError):
+        case.service.decide(**waiting)
     case.clock.now = test_paper_entry.OPEN
-    assert case.cli(command, plan["id"]) == 0
+    [filled] = case.service.dispatch_due_openings(DAY)
+    assert filled["state"] == "filled"
     assert [order["code"] for order in case.sdk.writes] == ["US.ABC"]
     with readonly_store(case.service.database) as store:
         assert store.execute("SELECT item FROM approvals").fetchall() == [
-            (by_code["US.ABC"],),
+            (stock["item_id"],),
         ]
         assert store.execute("SELECT count(*) FROM replies").fetchone() == (1,)
         assert store.execute("SELECT item, state FROM attempts").fetchall() == [
-            (by_code["US.ABC"], "filled"),
+            (stock["item_id"], "filled"),
         ]
 
 
-@pytest.mark.parametrize("entrypoint", ["cli", "cli-revision", "inspection"])
+@pytest.mark.parametrize("change", ["waiting", "revision"])
 def test_initial_wave_lookup_does_not_publish_a_waiting_plan(
-    tmp_path, monkeypatch, capsys, entrypoint,
+    tmp_path, monkeypatch, capsys, change,
 ):
-    from trend_v3 import paper_approval, paper_cli
+    from trend_v3 import paper_approval
     from trend_v3.paper_store import readonly_store
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys, make_plan=False)
-    module = paper_approval if entrypoint == "inspection" else paper_cli
-    produce = module.produce
+    case = service_wave_case(tmp_path, monkeypatch, capsys, make_plan=False)
+    produce = paper_approval.produce
+    lookups = []
 
     def lookup(*args, **kwargs):
         result = produce(*args, **kwargs)
-        if entrypoint == "cli-revision":
+        lookups.append(args[2]["revision"])
+        if change == "revision" and len(lookups) == 1:
             new_hk_wave_edition(tmp_path, case.service, case.clock.now)
-        else:
-            case.wave.ready = False
+        case.wave.ready = False
         return result
 
-    monkeypatch.setattr(module, "produce", lookup)
-    if entrypoint != "inspection":
-        with pytest.raises(SystemExit) as stopped:
-            case.cli("plan", "--handoff", "fixture-handoff")
-        assert stopped.value.code == 2
-        output = capsys.readouterr()
-        expected = (
-            "daily report revision changed during planning"
-            if entrypoint == "cli-revision" else "当前波次"
-        )
-        assert expected in output.err
-        assert output.out == ""
-    else:
-        pending = case.service.inspect_report(DAY)
-        assert pending["wave_ready"] is False
-        assert pending["plan_id"] is None and pending["items"] == []
-        assert pending["unavailable_reason"] == "等待行情核验"
+    monkeypatch.setattr(paper_approval, "produce", lookup)
+    pending = case.service.inspect_report(DAY)
+    assert pending["wave_ready"] is False
+    assert pending["plan_id"] is None and pending["items"] == []
+    assert pending["unavailable_reason"] == "等待行情核验"
+    assert pending["revision"] == ("v02" if change == "waiting" else "v03")
     with readonly_store(case.service.database) as store:
         if store is not None:
             assert store.execute("SELECT count(*) FROM plans").fetchone() == (0,)
@@ -2330,32 +2423,31 @@ def new_hk_wave_edition(home, service, at):
 
 
 @pytest.mark.parametrize("change", ["waiting", "revision"])
-def test_cli_wave_expansion_refuses_stale_handoff(
+def test_service_wave_expansion_refuses_stale_facts(
     tmp_path, monkeypatch, capsys, change,
 ):
-    from trend_v3 import paper_cli
+    from trend_v3 import paper_approval
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case = service_wave_case(tmp_path, monkeypatch, capsys)
     case.wave.classes.append("Short crypto")
-    produce = paper_cli.produce
+    produce = paper_approval.produce
+    changed = False
 
     def lookup(*args, **kwargs):
+        nonlocal changed
         result = produce(*args, **kwargs)
-        if change == "waiting":
+        if not changed:
+            changed = True
+            if change == "revision":
+                new_hk_wave_edition(tmp_path, case.service, case.clock.now)
             case.wave.ready = False
-        else:
-            new_hk_wave_edition(tmp_path, case.service, case.clock.now)
         return result
 
-    monkeypatch.setattr(paper_cli, "produce", lookup)
-    with pytest.raises(SystemExit) as stopped:
-        case.cli("plan", "--handoff", "fixture-handoff")
-    assert stopped.value.code == 2
-    output = capsys.readouterr()
-    assert output.out == ""
-    assert (
-        "当前波次" if change == "waiting" else "daily report revision changed"
-    ) in output.err
+    monkeypatch.setattr(paper_approval, "produce", lookup)
+    waiting = case.service.inspect_report(DAY)
+    assert not waiting["wave_ready"] and changed
+    assert not any(item.get("approve_token") for item in waiting["items"])
+    assert case.service._current(DAY)[0]["id"] == case.plan["id"]
     assert not case.sdk.writes
 
 
@@ -2363,27 +2455,18 @@ def test_cli_wave_expansion_refuses_stale_handoff(
     "command", ["approve", "cycle", "retry", "already-approved", "before-send",
                 "blocked-class"],
 )
-def test_cli_waiting_wave_blocks_replies_and_order_submission(
+def test_service_waiting_wave_blocks_replies_and_order_submission(
     tmp_path, monkeypatch, capsys, command,
 ):
-    import json
-    from datetime import timedelta
-
-    from trend_v3 import paper_cli, paper_entry
+    from trend_v3 import paper_entry
+    from trend_v3.paper_approval import ApprovalWindowError
     from trend_v3.paper_store import readonly_store
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys)
-    [stock] = [line for line in case.plan["lines"] if line["code"] == "US.ABC"]
-    shown = paper_cli.public_plan(case.plan)
-    case.clock.now += timedelta(seconds=1)
-    test_paper_entry.show_plan(tmp_path, shown, case.clock.now)
-    case.clock.now += timedelta(seconds=1)
-    selection = f"模拟批准 {case.plan['id']} {stock['item']}"
-    test_paper_entry.tab_record(tmp_path, "user", selection, case.clock.now)
+    case = service_wave_case(tmp_path, monkeypatch, capsys)
+    stock = case.decision("US.ABC")
     plan_id = case.plan["id"]
     if command in {"retry", "already-approved", "before-send"}:
-        assert case.cli("approve", plan_id) == 0
-        capsys.readouterr()
+        assert case.service.decide(**stock)["item"]["state"] == "queued_preopen"
         case.clock.now = test_paper_entry.OPEN
     if command == "retry":
         place = case.sdk.place_order
@@ -2396,15 +2479,8 @@ def test_cli_waiting_wave_blocks_replies_and_order_submission(
 
         with monkeypatch.context() as patch:
             patch.setattr(case.sdk, "place_order", reject)
-            assert case.cli("submit", plan_id) == 0
-        capsys.readouterr()
-        case.clock.now += timedelta(seconds=1)
-        assert case.cli("reconcile", plan_id) == 0
-        [outcome] = json.loads(capsys.readouterr().out)["results"]
-        case.clock.now += timedelta(seconds=1)
-        test_paper_entry.tab_record(
-            tmp_path, "user", outcome["retry_reply"], case.clock.now,
-        )
+            case.service.dispatch_due_openings(DAY)
+        assert len(case.sdk.writes) == 1
     before = list(case.sdk.writes)
     with readonly_store(case.service.database) as store:
         [reply_count] = store.execute("SELECT count(*) FROM replies").fetchone()
@@ -2420,19 +2496,27 @@ def test_cli_waiting_wave_blocks_replies_and_order_submission(
         case.wave.classes = ["Short crypto"]
     else:
         case.wave.ready = False
-    argv = (
-        ("submit", plan_id, "--retry-item", stock["item"]) if command == "retry"
-        else (
-            {"already-approved": "submit", "before-send": "submit",
-             "blocked-class": "approve"}.get(command, command),
-            plan_id,
+    if command in {"approve", "blocked-class"}:
+        with pytest.raises(ApprovalWindowError):
+            case.service.decide(**stock)
+    elif command == "retry":
+        scope = case.service._plan_scope(
+            DAY, case.plan, target_revision=case.plan["report_version"],
         )
-    )
-    try:
-        result = case.cli(*argv)
-    except SystemExit as stopped:
-        result = stopped.code
-    assert result == 2
+        with case.service._live(scope, DAY) as entry:
+            [outcome] = entry.submit(
+                plan_id, now=case.clock.now, opening=case.clock.now,
+                item=stock["item_id"],
+            )
+        assert outcome["state"] in {"rejected", "skipped"}
+    else:
+        case.clock.now = test_paper_entry.OPEN
+        outcomes = case.service.dispatch_due_openings(DAY)
+        if command != "cycle":
+            [outcome] = outcomes
+            assert (outcome["code"], outcome["reason"]) == ("US.ABC", "wave_not_ready")
+        else:
+            assert outcomes == []
     assert case.sdk.writes == before
     with readonly_store(case.service.database) as store:
         [count] = store.execute("SELECT count(*) FROM replies").fetchone()
@@ -2440,42 +2524,40 @@ def test_cli_waiting_wave_blocks_replies_and_order_submission(
         if command == "before-send":
             assert store.execute("SELECT count(*) FROM attempts").fetchone() == (0,)
             assert store.execute("SELECT count(*) FROM decisions").fetchone() == (0,)
-    output = capsys.readouterr()
-    assert "wave_not_ready" in output.out or "当前波次" in output.err
-    if command == "before-send":
-        [dispatch, _status] = map(json.loads, output.out.splitlines())
-        [outcome] = dispatch["results"]
-        assert (outcome["code"], outcome["reason"]) == ("US.ABC", "wave_not_ready")
 
 
-def test_cli_waiting_wave_still_allows_original_tab_withdrawal(
+def test_service_waiting_wave_preserves_withdrawal_through_expansion(
     tmp_path, monkeypatch, capsys,
 ):
-    from datetime import timedelta
-
-    from trend_v3 import paper_cli
+    from trend_v3.paper_approval import ApprovalService
     from trend_v3.paper_store import readonly_store
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case = service_wave_case(tmp_path, monkeypatch, capsys)
     plan_id = case.plan["id"]
-    case.clock.now += timedelta(seconds=1)
-    test_paper_entry.show_plan(
-        tmp_path, paper_cli.public_plan(case.plan), case.clock.now,
+    assert case.service.decide(**case.decision("US.ABC"))["item"]["state"] == (
+        "queued_preopen"
     )
-    case.clock.now += timedelta(seconds=1)
-    test_paper_entry.tab_record(tmp_path, "user", "只确认第1项", case.clock.now)
-    assert case.cli("approve", plan_id) == 0
+    withdraw = case.decision("US.ABC", "withdraw")
     case.wave.ready = False
-    case.clock.now += timedelta(seconds=1)
-    test_paper_entry.tab_record(
-        tmp_path, "user", f"模拟撤回 {plan_id} 全部", case.clock.now,
-    )
-    assert case.cli("approve", plan_id) == 0
+    result = case.service.decide(**withdraw)
+    assert result["item"]["state"] == "withdrawn"
     assert not case.sdk.writes
     with readonly_store(case.service.database) as store:
         assert store.execute(
             "SELECT DISTINCT quantity FROM approvals WHERE plan=?", (plan_id,),
         ).fetchall() == [("0",)]
+    case.wave.ready = True
+    case.wave.classes.append("Short crypto")
+    restarted = ApprovalService(
+        case.service.config, case.service.signer,
+        broker_factory=case.service.broker_factory, clock=case.service.clock,
+    )
+    expanded = restarted.inspect_report(DAY)
+    assert expanded["plan_id"] != plan_id
+    [stock] = [item for item in expanded["items"] if item["code"] == "US.ABC"]
+    assert stock["state"] == "withdrawn" and stock["reason"] == "ray_withdrawn"
+    case.clock.now = test_paper_entry.OPEN
+    assert restarted.dispatch_due_openings(DAY) == [] and not case.sdk.writes
 
 
 def test_inspection_plans_new_revision_before_sending_feishu_card(
@@ -2488,7 +2570,7 @@ def test_inspection_plans_new_revision_before_sending_feishu_card(
     from trend_v3 import paper_approval
     from trend_v3.paper_futu import FutuPaperBroker
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys, at=NOW.replace(hour=10))
+    case = service_wave_case(tmp_path, monkeypatch, capsys, at=NOW.replace(hour=10))
     case.wave.classes.append("Short crypto")
     produce = paper_approval.produce
 
@@ -2519,20 +2601,23 @@ def test_inspection_plans_new_revision_before_sending_feishu_card(
     assert "HK.00005" in card and "均无触发" not in card
 
 
-def test_cli_wave_retry_preserves_concurrent_expansion(tmp_path, monkeypatch, capsys):
-    import json
-
-    from trend_v3 import paper_cli
+def test_service_wave_retry_preserves_concurrent_expansion(
+    tmp_path, monkeypatch, capsys,
+):
+    from trend_v3 import paper_approval
     from trend_v3.paper_store import readonly_store
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case = service_wave_case(tmp_path, monkeypatch, capsys)
     case.wave.classes.append("Short crypto")
-    produce = paper_cli.produce
+    produce = paper_approval.produce
     lookups = []
+    expanding = False
 
     def lookup(*args, **kwargs):
+        nonlocal expanding
         result = produce(*args, **kwargs)
-        if not lookups:
+        if not expanding:
+            expanding = True
             expanded = case.service.inspect_report(DAY)
             assert expanded["plan_id"] != case.plan["id"]
             assert any(item["code"] == "CC.ETHUSDT" for item in expanded["items"])
@@ -2548,14 +2633,12 @@ def test_cli_wave_retry_preserves_concurrent_expansion(tmp_path, monkeypatch, ca
                 return status, rows
 
             monkeypatch.setattr(case.sdk, "get_market_snapshot", updated_quote)
-        else:
-            lookups.append(None)
         return result
 
-    monkeypatch.setattr(paper_cli, "produce", lookup)
-    assert case.cli("plan", "--handoff", "fixture-handoff") == 0
-    returned = json.loads(capsys.readouterr().out)
-    assert returned["id"] == lookups[0]
+    monkeypatch.setattr(paper_approval, "produce", lookup)
+    inspection = case.service.inspect_report(DAY)
+    assert inspection["plan_id"] == lookups[0]
+    returned = case.service._current(DAY)[0]
     [stock] = [line for line in returned["lines"] if line["code"] == "US.ABC"]
     assert stock["reference_price"] == "20"
     assert len(lookups) == 1
@@ -2742,7 +2825,7 @@ def test_original_tab_and_direct_planner_hold_malformed_exit(tmp_path, route):
     update_selection(service.evidence / DAY / info["revision"], selection)
     artifacts = service.latest_report(DAY)
     service.database.parent.mkdir(mode=0o700)
-    with service._live(service._scope(DAY), DAY) as entry:
+    with service._live(service._service_scope(DAY), DAY) as entry:
         if route == "cli":
             paper_cli.plan_report(entry, artifacts, service.evidence, NOW)
             plan = service._current(DAY)[0]
@@ -2762,7 +2845,7 @@ def test_transient_opening_dispatch_leaves_display_lock_free(
     from concurrent.futures import ThreadPoolExecutor
     from datetime import timedelta
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case = service_wave_case(tmp_path, monkeypatch, capsys)
     initial = case.service.inspect_report(DAY)
     stock = next(item for item in initial["items"] if item["code"] == "US.ABC")
     assert case.service.decide(**request_for(stock, initial))["item"]["state"] == (
@@ -2797,7 +2880,7 @@ def test_supervisor_dispatches_through_display_lock_and_flushes_on_shutdown(
 
     from trend_v3.interactive_web import Supervisor
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case = service_wave_case(tmp_path, monkeypatch, capsys)
     service = case.service
     initial = service.inspect_report(DAY)
     stock = next(item for item in initial["items"] if item["code"] == "US.ABC")
@@ -2836,7 +2919,7 @@ def test_preopen_click_crossing_open_wakes_dispatch_after_wave_skip(
     from trend_v3.paper_entry import PaperEntry
     from trend_v3.paper_store import readonly_store
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case = service_wave_case(tmp_path, monkeypatch, capsys)
     service = case.service
     initial = service.inspect_report(DAY)
     stock = next(item for item in initial["items"] if item["code"] == "US.ABC")
@@ -2876,7 +2959,7 @@ def test_late_wave_preflight_records_known_unsent_receipt(
     from trend_v3 import paper_approval, paper_entry
     from trend_v3.paper_store import readonly_store
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys, at=NOW, make_plan=False)
+    case = service_wave_case(tmp_path, monkeypatch, capsys, at=NOW, make_plan=False)
     case.wave.classes.append("Short crypto")
     service, _, http = approval_case(
         tmp_path, eth=True, root=case.service.config.data_root,
@@ -2924,19 +3007,19 @@ def test_late_wave_preflight_records_known_unsent_receipt(
         ]
 
 
-@pytest.mark.parametrize("entrypoint", ["cli-handoff", "first-inspection"])
+@pytest.mark.parametrize("entrypoint", ["existing-plan", "first-inspection"])
 def test_planning_returns_new_ready_edition_on_first_call(
     tmp_path, monkeypatch, capsys, entrypoint,
 ):
     import json
 
-    from trend_v3 import paper_approval, paper_cli
+    from trend_v3 import paper_approval
     from trend_v3.paper_futu import FutuPaperBroker
     from trend_v3.paper_store import readonly_store
 
-    cli = entrypoint == "cli-handoff"
-    case = cli_wave_case(
-        tmp_path, monkeypatch, capsys, at=NOW.replace(hour=10), make_plan=cli,
+    existing_plan = entrypoint == "existing-plan"
+    case = service_wave_case(
+        tmp_path, monkeypatch, capsys, at=NOW.replace(hour=10), make_plan=existing_plan,
     )
     case.wave.classes.append("港股")
 
@@ -2951,10 +3034,10 @@ def test_planning_returns_new_ready_edition_on_first_call(
             clock=lambda: case.clock.now,
         )
 
-    if cli:
+    if existing_plan:
         publish_new_edition()
         monkeypatch.setattr(case.service, "broker_factory", hk_broker)
-    module = paper_cli if cli else paper_approval
+    module = paper_approval
     produce = module.produce
     lookups = []
 
@@ -2962,7 +3045,7 @@ def test_planning_returns_new_ready_edition_on_first_call(
         result = produce(*args, **kwargs)
         lookups.append(args[2]["revision"])
         if len(lookups) == 1:
-            if cli:
+            if existing_plan:
                 case.wave.classes.append("Short crypto")
             else:
                 publish_new_edition()
@@ -2970,39 +3053,29 @@ def test_planning_returns_new_ready_edition_on_first_call(
         return result
 
     monkeypatch.setattr(module, "produce", lookup)
-    if cli:
-        assert case.cli("plan", "--handoff", "fixture-handoff") == 0
-        output = json.loads(capsys.readouterr().out)
-        assert output["report_version"] == "v03"
-        assert output["approve_all"] == "确认全部"
-        assert [line["code"] for line in output["lines"]] == ["HK.00005"]
-        assert lookups == ["v03", "v03"]
-    else:
-        viewed = case.service.inspect_report(DAY)
-        assert viewed["revision"] == "v03"
-        assert viewed["plan_id"] and not viewed.get("unavailable_reason")
-        [item] = viewed["items"]
-        assert item["code"] == "HK.00005" and item["state"] == "actionable"
-        assert item["approve_token"] and item["deny_token"]
-        assert lookups == ["v02", "v03"]
+    viewed = case.service.inspect_report(DAY)
+    assert viewed["revision"] == "v03"
+    assert viewed["plan_id"] and not viewed.get("unavailable_reason")
+    [item] = viewed["items"]
+    assert item["code"] == "HK.00005" and item["state"] == "actionable"
+    assert item["approve_token"] and item["deny_token"]
+    assert lookups == (["v03", "v03"] if existing_plan else ["v02", "v03"])
     with readonly_store(case.service.database) as store:
         revisions = sorted(
             json.loads(body)["report_version"]
             for (body,) in store.execute("SELECT body FROM plans")
         )
-        assert revisions == (["v02", "v03"] if cli else ["v03"])
+        assert revisions == (["v02", "v03"] if existing_plan else ["v03"])
 
 
 @pytest.mark.parametrize("wave_changes_again", [False, True])
-def test_cli_expands_when_class_unlocks_after_plan_commit(
+def test_service_expands_when_class_unlocks_after_plan_commit(
     tmp_path, monkeypatch, capsys, wave_changes_again,
 ):
-    import json
-
     from trend_v3.paper_entry import PaperEntry
     from trend_v3.paper_store import readonly_store
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys, make_plan=False)
+    case = service_wave_case(tmp_path, monkeypatch, capsys, make_plan=False)
     committed = []
     expand = PaperEntry.expand_plan
 
@@ -3021,14 +3094,14 @@ def test_cli_expands_when_class_unlocks_after_plan_commit(
         return plan
 
     monkeypatch.setattr(PaperEntry, "expand_plan", unlock_after_commit)
-    assert case.cli("plan", "--handoff", "fixture-handoff") == 0
-    output = json.loads(capsys.readouterr().out)
+    viewed = case.service.inspect_report(DAY)
+    output = case.service._current(DAY)[0]
+    assert viewed["plan_id"] == output["id"]
     assert {line["code"] for line in output["lines"]} == {
         "US.ABC", "CC.BTCUSDT", "CC.ETHUSDT",
     }
     first, expanded = committed
     assert first != expanded and output["id"] == expanded
-    assert output["approve_all"] == "确认全部"
 
 
 def test_overnight_miss_does_not_mask_new_edition_with_open_us_session(
@@ -3094,7 +3167,7 @@ def test_supervisor_retries_failed_post_fill_display_refresh(
     from trend_v3 import paper_approval
     from trend_v3.interactive_web import Supervisor
 
-    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case = service_wave_case(tmp_path, monkeypatch, capsys)
     service = case.service
     initial = service.inspect_report(DAY)
     stock = next(item for item in initial["items"] if item["code"] == "US.ABC")
@@ -3143,124 +3216,71 @@ def test_supervisor_retries_failed_post_fill_display_refresh(
     assert attempts[before:] == [DAY]
 
 
-def test_cli_checks_current_plan_after_final_wave_read(tmp_path, monkeypatch, capsys):
-    import json
-
-    from trend_v3 import paper_cli
-    from trend_v3.paper_entry import PaperEntry
-
-    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+def test_service_expands_after_pending_opening_without_losing_fill(
+    tmp_path, monkeypatch, capsys,
+):
+    case = service_wave_case(tmp_path, monkeypatch, capsys)
     initial = case.service.inspect_report(DAY)
-    stock = next(item for item in initial["items"] if item["code"] == "US.ABC")
-    assert case.service.decide(**request_for(stock, initial))["item"]["state"] == (
-        "queued_preopen"
-    )
+    stock = case.decision("US.ABC")
+    assert case.service.decide(**stock)["item"]["state"] == "queued_preopen"
     case.wave.classes.append("Short crypto")
     case.clock.now = test_paper_entry.OPEN
-    expand = PaperEntry.expand_plan
-    latest_report = paper_cli.latest_report
-    final_read = False
-    fired = False
-    replacement = None
-
-    def expand_then_read(entry, *args, **kwargs):
-        nonlocal final_read
-        plan = expand(entry, *args, **kwargs)
-        if not fired:
-            assert plan["id"] == initial["plan_id"]
-            final_read = True
-        return plan
-
-    def read_during_concurrent_expansion(*args, **kwargs):
-        nonlocal final_read, fired, replacement
-        artifacts = latest_report(*args, **kwargs)
-        if final_read:
-            final_read = False
-            fired = True
-            assert kwargs["source_only"]
-            [fill] = case.service.dispatch_due_openings(DAY)
-            assert fill["state"] == "filled"
-            replacement = case.service.inspect_report(DAY)
-            assert replacement["plan_id"] != initial["plan_id"]
-            assert {row["code"] for row in replacement["items"]} >= {"CC.ETHUSDT"}
-        return artifacts
-
-    monkeypatch.setattr(PaperEntry, "expand_plan", expand_then_read)
-    monkeypatch.setattr(paper_cli, "latest_report", read_during_concurrent_expansion)
-    assert case.cli("plan", "--handoff", "fixture-handoff") == 0
-    returned = json.loads(capsys.readouterr().out)
-    assert replacement is not None and returned["id"] == replacement["plan_id"]
-    assert {line["code"] for line in returned["lines"]} >= {"CC.ETHUSDT"}
-    assert returned["approve_all"] == "确认全部"
+    before_fill = case.service.inspect_report(DAY)
+    assert before_fill["plan_id"] == initial["plan_id"]
+    assert "CC.ETHUSDT" not in {row["code"] for row in before_fill["items"]}
+    [fill] = case.service.dispatch_due_openings(DAY)
+    assert fill["state"] == "filled"
+    expanded = case.service.inspect_report(DAY)
+    assert expanded["plan_id"] != initial["plan_id"]
+    assert {row["code"] for row in expanded["items"]} >= {"CC.ETHUSDT"}
+    [stock] = [row for row in expanded["items"] if row["code"] == "US.ABC"]
+    assert stock["state"] == "filled" and stock["order_id"]
+    assert stock["filled"] == str(fill["filled"])
     assert [order["code"] for order in case.sdk.writes] == ["US.ABC"]
 
 
 @pytest.mark.parametrize("change", ["same-edition", "new-edition"])
-def test_cached_cli_handoff_revalidates_plan_after_wave_read(
+def test_service_revalidates_cached_plan_after_source_change(
     tmp_path, monkeypatch, capsys, change,
 ):
-    import json
-
-    from trend_v3 import paper_approval, paper_cli
-
-    case = cli_wave_case(tmp_path, monkeypatch, capsys, make_plan=False)
+    case = service_wave_case(tmp_path, monkeypatch, capsys, make_plan=False)
     case.wave.classes[:] = ["Unselected class"]
     initial = case.service.inspect_report(DAY)
     saved = case.service._current(DAY)[0]
     assert saved["id"] == initial["plan_id"] and saved["lines"] == []
-    readiness = paper_approval.wave_readiness
+    read = case.service.latest_report
     changed = False
-    replacement_id = None
 
-    def read_during_change(*args, **kwargs):
-        nonlocal changed, replacement_id
-        result = readiness(*args, **kwargs)
-        if not changed:
+    def read_after_change(*args, **kwargs):
+        nonlocal changed
+        if kwargs.get("source_only") and not changed:
             changed = True
             if change == "same-edition":
                 case.wave.classes.append("Verified board group")
-                replacement = case.service.inspect_report(DAY)
-                replacement_id = replacement["plan_id"]
-                assert replacement_id != saved["id"]
-                assert {item["code"] for item in replacement["items"]} >= {"US.ABC"}
             else:
                 new_hk_wave_edition(tmp_path, case.service, case.clock.now)
-        return result
+        return read(*args, **kwargs)
 
-    def unexpected_broker(*args, **kwargs):
-        pytest.fail("the cached handoff should not open a broker")
-
-    monkeypatch.setattr(paper_approval, "wave_readiness", read_during_change)
-    monkeypatch.setattr(paper_cli, "build_broker", unexpected_broker)
+    monkeypatch.setattr(case.service, "latest_report", read_after_change)
+    output = case.service.inspect_report(DAY)
+    assert changed and output["plan_id"] != saved["id"]
+    assert output["revision"] == ("v02" if change == "same-edition" else "v03")
+    codes = {item["code"] for item in output["items"]}
     if change == "same-edition":
-        assert case.cli("plan", "--handoff", "fixture-handoff") == 0
-        output = json.loads(capsys.readouterr().out)
-        assert output["id"] == replacement_id
-        current = case.service._current(DAY)[0]
-        codes = {line["code"] for line in output["lines"]}
         assert {"US.ABC", "CC.BTCUSDT"} <= codes
-        assert codes == {line["code"] for line in current["lines"]}
     else:
-        with pytest.raises(SystemExit) as stopped:
-            case.cli("plan", "--handoff", "fixture-handoff")
-        assert stopped.value.code == 2
-        captured = capsys.readouterr()
-        assert captured.out == ""
-        assert "daily report revision changed during planning" in captured.err
+        assert not {"US.ABC", "CC.BTCUSDT"} & codes
+    assert not case.sdk.writes
 
 
 @pytest.mark.parametrize("wave_change", ["waiting", "unlock"])
-def test_cached_cli_rechecks_wave_after_source_verification(
+def test_cached_service_rechecks_wave_after_source_verification(
     tmp_path, monkeypatch, capsys, wave_change,
 ):
-    import json
-
-    from trend_v3 import paper_cli
-
-    case = cli_wave_case(tmp_path, monkeypatch, capsys)
+    case = service_wave_case(tmp_path, monkeypatch, capsys)
     plan_id = case.plan["id"]
     assert {line["code"] for line in case.plan["lines"]} == {"US.ABC", "CC.BTCUSDT"}
-    read_latest = paper_cli.latest_report
+    read_latest = case.service.latest_report
     changed = False
 
     def change_during_source_read(*args, **kwargs):
@@ -3274,19 +3294,14 @@ def test_cached_cli_rechecks_wave_after_source_verification(
                 case.wave.classes.append("Short crypto")
         return artifacts
 
-    monkeypatch.setattr(paper_cli, "latest_report", change_during_source_read)
+    monkeypatch.setattr(case.service, "latest_report", change_during_source_read)
+    result = case.service.inspect_report(DAY)
     if wave_change == "waiting":
-        with pytest.raises(SystemExit) as stopped:
-            case.cli("plan", "--handoff", "fixture-handoff")
-        assert stopped.value.code == 2
-        captured = capsys.readouterr()
-        assert captured.out == "" and "当前波次" in captured.err
-        assert case.service._current(DAY)[0]["id"] == plan_id
+        assert not result["wave_ready"] and result["plan_id"] == plan_id
+        assert not any(row.get("approve_token") for row in result["items"])
     else:
-        assert case.cli("plan", "--handoff", "fixture-handoff") == 0
-        result = json.loads(capsys.readouterr().out)
-        assert result["id"] != plan_id
-        assert {line["code"] for line in result["lines"]} == {
+        assert result["plan_id"] != plan_id
+        assert {line["code"] for line in result["items"]} == {
             "US.ABC", "CC.BTCUSDT", "CC.ETHUSDT",
         }
     assert changed and not case.sdk.writes

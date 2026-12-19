@@ -38,6 +38,8 @@ SKILL_ROOTS = {"codex": Path(".codex/skills"), "agy": Path(".gemini/config/skill
 SKILL_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 AGENTS = Path("Library/LaunchAgents")
 DAILY = "com.ray.trend507-daily"
+INTERACTIVE = "com.ray.trend-v3-interactive"
+SYNC = "com.ray.trend507-sync"
 DAILY_PLIST = f"{DAILY}.plist"
 COMPETING_TRIGGERS = (
     "RunAtLoad", "KeepAlive", "WatchPaths", "QueueDirectories", "StartOnMount",
@@ -46,9 +48,11 @@ COMPETING_TRIGGERS = (
 SOP = "daily-report-sop.md"
 PIN_FILE = "daily_release.py"
 HOST_SOURCES = ("run-daily.py", "daily_sync.py", "daily_host.py", "daily_paper.py",
-                "daily_handoff.py", "daily_wechat_probe.py")
+                "daily_owner.py", "daily_wechat_probe.py")
+RETIRED_HOST_SOURCES = ("daily_handoff.py",)
 HOST_FILES = (
-    *HOST_SOURCES, "daily_lifecycle.py", "daily_support.py", PIN_FILE, SOP,
+    *HOST_SOURCES, *RETIRED_HOST_SOURCES, "daily_lifecycle.py", "daily_support.py",
+    PIN_FILE, SOP,
 )
 
 
@@ -243,13 +247,27 @@ def read_blocker_bytes(path):
         return source.read()
 
 
+def handoff_pending(entry):
+    status = entry["status"]
+    if not isinstance(status, str):
+        raise ReleaseError("handoff status must be a string")
+    request = entry.get("request_outcome")
+    return (
+        status == "pending"
+        or (status == "requested" and request in (None, "pending", "unknown"))
+        or request == "unknown"
+        or entry.get("alert_outcome") in ("pending", "unknown")
+    )
+
+
 def inflight(config, *, captured_files=None, strict_files=False):
     specs = {
         "deliveries": deliveries_pending,
         "host-status": lambda entry: entry["status"] == "pending",
         "upload": lambda entry: entry.get("manual_delivery") == "pending",
-        "paper-handoff": lambda entry: (
-            entry["status"] == "pending" or entry.get("alert_outcome") == "pending"
+        "paper-handoff": handoff_pending,
+        "paper-handoff-sends": lambda journal: any(
+            handoff_pending(entry) for entry in journal.values()
         ),
         "companion": lambda entry: entry["status"] != "stopped",
         "replace-intent": lambda entry: True,
@@ -303,14 +321,14 @@ def inflight(config, *, captured_files=None, strict_files=False):
     return blockers
 
 
-def job_target():
-    return f"gui/{os.getuid()}/{DAILY}"
+def job_target(label=DAILY):
+    return f"gui/{os.getuid()}/{label}"
 
 
 def host_paths(home):
     config = home / CONFIG
     paths = {name: config / name for name in HOST_FILES}
-    for label in (DAILY, "com.ray.trend507-sync"):
+    for label in (DAILY, SYNC):
         name = f"{label}.plist"
         paths[name] = home / AGENTS / name
     return paths
@@ -750,18 +768,20 @@ def backup_skills(home, backup, skill_plan):
     return saved
 
 
-def backup_release(home, files, prior, sha, skill_plan):
+def backup_release(home, files, prior, sha, skill_plan, *, retired=()):
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
     backup = new_directory(home / CONFIG / "release-backups", f"pre-{sha[:12]}-{stamp}")
     changed, unchanged = {}, {}
     for name, path in host_paths(home).items():
         info = file_info(path)
-        if name not in files:
+        if name not in files and name not in retired:
             unchanged[name] = info
             continue
         changed[name] = info
         if info["present"]:
-            permissions = 0o700 if name == "run-daily.py" else 0o600
+            permissions = int(info["mode"], 8) if name in retired else (
+                0o700 if name == "run-daily.py" else 0o600
+            )
             atomic_write(backup / name, path.read_bytes(), permissions)
             if file_info(backup / name)["sha256"] != info["sha256"]:
                 raise ReleaseError(f"backup SHA-256 mismatch for {name}")
@@ -1021,10 +1041,11 @@ def verify_launchd(home, *, strict):
     return {"loaded": True, "job": job_target()}
 
 
-def bootout():
-    result = command("launchctl", "bootout", job_target(), check=False)
+def bootout(label=DAILY):
+    target = job_target(label)
+    result = command("launchctl", "bootout", target, check=False)
     if result.returncode:
-        loaded = command("launchctl", "print", job_target(), check=False)
+        loaded = command("launchctl", "print", target, check=False)
         if loaded.returncode != 113 and "Could not find service" not in loaded.stderr:
             raise ReleaseError(f"launchctl bootout: {result.stderr.strip()}")
 
@@ -1188,6 +1209,7 @@ def switch(home, repo, args, *, overridden_blockers=None):
         if snapshot_skills(service) != skills:
             raise ReleaseError("checked-out skills do not match the release plan")
     prepare = args.sync_host or args.with_lifecycle or args.with_schedule
+    retired = RETIRED_HOST_SOURCES if prepare else ()
     planned_files = set(files)
     if prepare:
         planned_files.update(HOST_SOURCES)
@@ -1215,6 +1237,7 @@ def switch(home, repo, args, *, overridden_blockers=None):
         )}
     plan = {"dry_run": not args.apply, "target_pin": sha, "prior_pin": prior,
             "checkout": checkout, "runtime": runtime, "files": sorted(planned_files),
+            "retired_files": list(retired),
             "reload_launchd": args.reload_launchd, "skills": skill_plan}
     if overridden_blockers is not None:
         plan["overridden_blockers"] = overridden_blockers
@@ -1239,7 +1262,9 @@ def switch(home, repo, args, *, overridden_blockers=None):
                 companion_locks, config / "daily-state", plan["overridden_blockers"],
             )
             require_no_boot_writer(home)
-        backup, manifest = backup_release(home, files, prior, sha, skill_plan)
+        backup, manifest = backup_release(
+            home, files, prior, sha, skill_plan, retired=retired,
+        )
         if overridden_blockers is not None:
             backup_blockers(backup, captured_files)
         if args.reload_launchd:
@@ -1250,6 +1275,8 @@ def switch(home, repo, args, *, overridden_blockers=None):
         for name in sorted(files.keys() - {PIN_FILE}):
             mode = 0o700 if name == "run-daily.py" else 0o600
             atomic_write(paths[name], files[name], mode)
+        for name in retired:
+            paths[name].unlink(missing_ok=True)
         apply_skill_links(home, skill_plan, manifest["prior_managed_skills"], releases)
         atomic_write(paths[PIN_FILE], files[PIN_FILE])
         if args.reload_launchd:
@@ -1314,6 +1341,26 @@ def latest_backup(home):
     return max(candidates, key=lambda path: (path.stat().st_mtime_ns, path.name))
 
 
+def is_legacy_approval_release(service):
+    try:
+        retired = service / "host/daily_handoff.py"
+        owner = service / "host/daily_owner.py"
+        if path_stat(retired) is not None or not owner.is_file() or owner.is_symlink():
+            return True
+        web = service / "src/trend_v3/interactive_web.py"
+        if web.is_symlink():
+            return True
+        source = web.read_text()
+        if not source.strip():
+            return True
+        ast.parse(source)
+    except (OSError, SyntaxError, ValueError):
+        return True
+    return any(marker in source for marker in (
+        "/api/approvals/decide", "augment_report_html",
+    ))
+
+
 def rollback(home, repo, args):
     paths = host_paths(home)
     backup = args.backup.resolve() if args.backup else latest_backup(home)
@@ -1330,7 +1377,10 @@ def rollback(home, repo, args):
         if name in paths and file_info(paths[name]) != baseline:
             raise ReleaseError(f"installed {name} differs from the backup baseline")
     changed = manifest["prior_changed_files"]
-    allowed = {*HOST_SOURCES, "daily_lifecycle.py", SOP, PIN_FILE, DAILY_PLIST}
+    allowed = {
+        *HOST_SOURCES, *RETIRED_HOST_SOURCES, "daily_lifecycle.py", SOP, PIN_FILE,
+        DAILY_PLIST,
+    }
     if not {PIN_FILE, SOP} <= changed.keys() <= allowed:
         raise ReleaseError("backup manifest contains invalid restore paths")
     restore, remove = {}, []
@@ -1351,6 +1401,7 @@ def rollback(home, repo, args):
     snapshot = releases / prior
     require_snapshot(snapshot, prior)
     service = snapshot / SERVICE
+    legacy = is_legacy_approval_release(service)
     restore_skills, remove_skills, prior_skills_synced = {}, {}, False
     if "prior_managed_skills" in manifest or "prior_skills_synced" in manifest:
         prior_skills_synced = manifest.get("prior_skills_synced")
@@ -1390,21 +1441,29 @@ def rollback(home, repo, args):
     if not args.apply:
         return plan
     try:
-        if reload_job:
+        if legacy:
+            for label in (INTERACTIVE, SYNC, DAILY):
+                bootout(label)
+            require_no_boot_writer(home)
+            if inflight(home / CONFIG):
+                raise ReleaseError("in-flight work remains after stopping legacy jobs")
+            plan["legacy_services_stopped"] = [INTERACTIVE, SYNC, DAILY]
+        elif reload_job:
             bootout()
+        plan["launchd_bootstrapped"] = reload_job and not legacy
         for name in remove:
             paths[name].unlink(missing_ok=True)
         for name in sorted(restore.keys() - {PIN_FILE}):
             atomic_write(paths[name], *restore[name])
         restore_skill_entries(home, restore_skills, remove_skills)
         atomic_write(paths[PIN_FILE], *restore[PIN_FILE])
-        if reload_job:
+        if plan["launchd_bootstrapped"]:
             bootstrap(home)
         for name, info in changed.items():
             if file_info(paths[name]) != info:
                 raise ReleaseError(f"restored file does not match its manifest: {name}")
         verification = verify(home, prior, check_skills=prior_skills_synced)
-        if reload_job:
+        if plan["launchd_bootstrapped"]:
             verification["launchd"] = verify_launchd(home, strict=False)
         return plan | {"verification": verification}
     except (OSError, ValueError) as exc:

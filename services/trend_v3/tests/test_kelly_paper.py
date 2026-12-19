@@ -4,12 +4,11 @@ import json
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing, redirect_stdout
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
-from io import StringIO
 
 import pytest
 from test_paper_entry import (
@@ -30,8 +29,6 @@ from test_paper_entry import (
     report,
     retry_reply,
     session,
-    tab_cli,
-    tab_record,
     update_selection,
 )
 
@@ -426,12 +423,12 @@ def position_action(id_, side, qty, price, at, before, after):
 
 
 class BridgeReplay(Replay):
-    """Use the frozen bridge and ordinary CLI approval with an offline broker."""
+    """Replay the frozen bridge with signed approval and an offline Futu SDK."""
 
     def __init__(self, tmp_path, monkeypatch):
         self.folder = tmp_path.resolve() / "private"
         self.folder.mkdir(mode=0o700, parents=True)
-        self.root, live, now, self.revision, _ = frozen_bridge(
+        self.root, _, now, self.revision, _ = frozen_bridge(
             self.folder, [("FIXTURE", "US", "qualified")], late=True,
         )
         # Retain a complete synthetic reader board so normal catalog/preview
@@ -479,18 +476,37 @@ class BridgeReplay(Replay):
             }])
 
         monkeypatch.setattr(sdk, "accinfo_query", funds)
-        with redirect_stdout(StringIO()) as output:
-            clock, call = tab_cli(self.folder, monkeypatch, sdk, live, start=now)
-        self.plan = json.loads(output.getvalue())
+        from types import SimpleNamespace
+
+        from test_paper_approval import request_for
+        from test_paper_entry import paper_settings
+
+        from trend_v3.paper_approval import (
+            ActionSigner,
+            ApprovalConfig,
+            ApprovalService,
+        )
+
+        clock = SimpleNamespace(at=now)
+        service = ApprovalService(
+            ApprovalConfig(home=self.folder, data_root=self.root, release_pin=RELEASE),
+            ActionSigner(b"kelly-fixture-signing-key" * 2),
+            broker_factory=lambda: FutuPaperBroker(
+                paper_settings(), sdk=sdk, clock=lambda: clock.at,
+            ),
+            clock=lambda: clock.at,
+        )
+        inspection = service.inspect_report(DAY)
+        self.plan = service._current(DAY)[0]
         assert self.plan["lines"][0]["quantity"] == 300
-        clock.at += timedelta(seconds=1)
-        tab_record(self.folder, "assistant", self.plan["display"], clock.at,
-                   phase="final_answer")
+        [stock] = inspection["items"]
+        assert service.decide(**request_for(stock, inspection))["item"]["state"] == (
+            "queued_preopen"
+        )
         clock.at = OPEN + timedelta(seconds=1)
         sdk.snapshot_time = f"{DAY} 09:30:00"
-        tab_record(self.folder, "user", "只确认第1项", clock.at)
-        with redirect_stdout(StringIO()):
-            assert call("approve", self.plan["id"]) == 0
+        [submitted_order] = service.dispatch_due_openings(DAY)
+        assert submitted_order["state"] == "active"
         (submitted,) = sdk.writes
         sdk.history = [submitted | {
             "order_id": "paper-a", "order_status": "FILLED_ALL",
@@ -502,9 +518,10 @@ class BridgeReplay(Replay):
             "nominal_price": "10", "cost_price": "10", "cost_price_valid": True,
         }]
         clock.at += timedelta(seconds=1)
-        with redirect_stdout(StringIO()) as output:
-            assert call("reconcile", self.plan["id"]) == 0
-        assert json.loads(output.getvalue())["results"][0]["filled"] == 300
+        assert service.reconcile_active_orders(DAY)
+        view = service.inspect_report(DAY)
+        [settled] = view["items"]
+        assert settled["state"] == "filled" and settled["filled"] == "300"
         with closing(sqlite3.connect(self.execution)) as db:
             (self.token,) = db.execute("SELECT token FROM attempts").fetchone()
         info = json.loads((self.revision / "report-verification.json").read_bytes())

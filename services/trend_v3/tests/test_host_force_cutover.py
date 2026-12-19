@@ -30,12 +30,10 @@ from test_host_release import (
 from test_paper_entry import (
     DAY,
     NATIVE_LAUNCH,
-    BridgeOpenD,
     delivery_boundaries,
     delivery_host,
     frozen_bridge,
     private_input,
-    run_daily_plan,
     synthetic_delivery_host,
 )
 
@@ -56,8 +54,7 @@ def test_busy_handoff_wakes_once_after_holdings_refresh(
     assert delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, at.timestamp(),
     )["uploaded"]
-    pending = json.loads(receipt.read_bytes())
-    assert pending["status"] == "pending" and pending.get("needs_notice") is True
+    assert not receipt.exists()
     assert boundary.wakes == []
 
     reserve = delivery_host.reserve_delivery
@@ -71,14 +68,14 @@ def test_busy_handoff_wakes_once_after_holdings_refresh(
         assert delivery_host.host_sync_once(
             home, DAY, NATIVE_LAUNCH, (at + timedelta(seconds=seconds)).timestamp(),
         )["uploaded"]
-    assert len(boundary.wakes) == 1
-    assert json.loads(receipt.read_bytes())["request_outcome"] == "sent"
+    assert boundary.wakes == [] and not receipt.exists()
 
 
 @pytest.mark.parametrize("existing", [False, True])
 def test_holdings_refresh_suppresses_unwakeable_handoff(
     tmp_path, monkeypatch, capsys, delivery_host, existing,
 ):
+    from trend_v3 import paper_cli
     from trend_v3.paper_authority import handoff_identity
 
     home = tmp_path.resolve()
@@ -97,6 +94,7 @@ def test_holdings_refresh_suppresses_unwakeable_handoff(
         private_input(state, receipt.name, binding | {
             "status": "pending", "phase": "execution",
         })
+    original = receipt.read_bytes() if existing else None
     reserve = delivery_host.reserve_delivery
     is_refresh = True
 
@@ -112,22 +110,18 @@ def test_holdings_refresh_suppresses_unwakeable_handoff(
     assert delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, at.timestamp(),
     )["uploaded"]
-    assert json.loads(receipt.read_bytes()) == binding | {
-        "status": "suppressed", "phase": "execution",
-    }
+    assert (receipt.read_bytes() if receipt.exists() else None) == original
     assert boundary.wakes == []
     with pytest.raises(SystemExit, match="2"):
-        run_daily_plan(home, BridgeOpenD(), at, live, monkeypatch, command=(
-            "--report-date", DAY, "plan", "--handoff", binding["token"],
-        ))
-    assert "matching host planning notice is unavailable" in capsys.readouterr().err
+        paper_cli.main(["--report-date", DAY, "plan", "--handoff", binding["token"]])
+    assert "已停用" in capsys.readouterr().err
 
     is_refresh = False
     assert delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, (at + timedelta(seconds=1)).timestamp(),
     )["uploaded"]
-    assert len(boundary.wakes) == 1
-    assert json.loads(receipt.read_bytes())["status"] == "requested"
+    assert boundary.wakes == []
+    assert (receipt.read_bytes() if receipt.exists() else None) == original
 
 
 def test_force_replace_tab_quiesces_working_tabs_and_archives_state(
@@ -545,6 +539,11 @@ def test_holdings_refresh_keeps_unknown_handoff_blocked(
     )
     boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
     state = home / ".config/trend-animals/daily-state"
+    receipt = state / f"{DAY}.paper-handoff.json"
+    private_input(state, receipt.name, {
+        "status": "requested", "request_outcome": "unknown",
+    })
+    original = receipt.read_bytes()
     reserve = delivery_host.reserve_delivery
 
     def refresh(*args, **kwargs):
@@ -580,8 +579,7 @@ def test_holdings_refresh_keeps_unknown_handoff_blocked(
     assert delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, at.timestamp(),
     )["uploaded"]
-    receipt = state / f"{DAY}.paper-handoff.json"
-    assert json.loads(receipt.read_bytes())["status"] == "pending"
+    assert receipt.read_bytes() == original
     assert boundary.wakes == []
     monkeypatch.setattr(release_cli, "report_cutoff_day", lambda: DAY)
     assert release_cli.main(["--home", str(home), "switch", "b" * 40]) == 1
@@ -591,7 +589,7 @@ def test_holdings_refresh_keeps_unknown_handoff_blocked(
 
 
 @pytest.mark.parametrize("proof", ["fresh", "retained", "lost-receipt"])
-def test_pending_wake_survives_owner_error_and_is_consumed_on_send(
+def test_owner_outage_keeps_historical_handoffs_unchanged_without_sends(
     tmp_path, monkeypatch, delivery_host, proof,
 ):
     home = tmp_path.resolve()
@@ -602,6 +600,14 @@ def test_pending_wake_survives_owner_error_and_is_consumed_on_send(
     boundary = delivery_boundaries(home, root, live, delivery_host, monkeypatch)
     state = home / ".config/trend-animals/daily-state"
     receipt = state / f"{DAY}.paper-handoff.json"
+    journal = state / f"{DAY}.paper-handoff-sends.json"
+    recorded = {"status": "requested", "request_outcome": "sent"}
+    if proof == "retained":
+        private_input(state, receipt.name, recorded)
+    if proof != "fresh":
+        private_input(state, journal.name, {"previous": recorded})
+    paths = (receipt, journal)
+    before = {path: path.read_bytes() for path in paths if path.exists()}
     native = subprocess.run
 
     def owner_unavailable(argv, **kwargs):
@@ -609,41 +615,17 @@ def test_pending_wake_survives_owner_error_and_is_consumed_on_send(
             return subprocess.CompletedProcess(argv, 0, b"{}", b"")
         return native(argv, **kwargs)
 
-    def scan(seconds):
-        assert delivery_host.host_sync_once(
-            home, DAY, NATIVE_LAUNCH, (at + timedelta(seconds=seconds)).timestamp(),
-        )["uploaded"]
-        return json.loads(receipt.read_bytes())
-
     with monkeypatch.context() as outage:
         outage.setattr(subprocess, "run", owner_unavailable)
-        pending = scan(0)
-    assert pending["status"] == "pending" and pending.get("needs_notice") is True
+        assert delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, at.timestamp())[
+            "uploaded"
+        ]
+    for offset in (1, 181, 361):
+        assert delivery_host.host_sync_once(
+            home, DAY, NATIVE_LAUNCH, (at + timedelta(seconds=offset)).timestamp(),
+        )["uploaded"]
     assert boundary.wakes == []
-
-    reserve = delivery_host.reserve_delivery
-
-    def refresh(*args, **kwargs):
-        entry = reserve(*args, **kwargs)
-        entry["holdings_refreshed"] = True
-        return entry
-
-    monkeypatch.setattr(delivery_host, "reserve_delivery", refresh)
-    sent = scan(1)
-    assert sent["request_outcome"] == "sent"
-    assert "needs_notice" not in sent
-    if proof != "fresh":
-        journal = state / f"{DAY}.paper-handoff-sends.json"
-        entries = json.loads(journal.read_bytes())
-        entries[f"{sent['token']}:execution"]["needs_notice"] = True
-        private_input(state, journal.name, entries)
-        if proof == "lost-receipt":
-            receipt.unlink()
-        else:
-            private_input(state, receipt.name, sent | {"needs_notice": True})
-    assert scan(181) == sent
-    assert scan(361) == sent
-    assert len(boundary.wakes) == 1
+    assert {path: path.read_bytes() for path in paths if path.exists()} == before
 
 
 @pytest.mark.parametrize(
@@ -1143,6 +1125,7 @@ def test_refresh_keeps_pending_when_transcript_or_send_proof_is_unverified(
     state = home / ".config/trend-animals/daily-state"
     receipt = state / f"{DAY}.paper-handoff.json"
     journal = state / f"{DAY}.paper-handoff-sends.json"
+    private_input(state, receipt.name, {"status": "pending"})
     if evidence == "truncated-transcript":
         [transcript] = (home / ".codex/sessions").glob("*.jsonl")
         with transcript.open("ab") as stream:
@@ -1161,6 +1144,7 @@ def test_refresh_keeps_pending_when_transcript_or_send_proof_is_unverified(
         })
         journal_bytes = journal.read_bytes()
 
+    original_notice = receipt.read_bytes()
     reserve = delivery_host.reserve_delivery
 
     def refresh(*args, **kwargs):
@@ -1172,7 +1156,7 @@ def test_refresh_keeps_pending_when_transcript_or_send_proof_is_unverified(
     assert delivery_host.host_sync_once(
         home, DAY, NATIVE_LAUNCH, at.timestamp(),
     )["uploaded"]
-    assert json.loads(receipt.read_bytes())["status"] == "pending"
+    assert receipt.read_bytes() == original_notice
     assert boundary.wakes == []
     if evidence == "invalid-pending-journal":
         assert journal.read_bytes() == journal_bytes
@@ -1274,7 +1258,7 @@ def launcher_cli(host, monkeypatch, capsys, at, *argv, expected_code=0):
 def test_opening_force_pauses_recovery_if_outgoing_original_is_unavailable(
     host, replacement, monkeypatch, capsys, outgoing_status,
 ):
-    from daily_handoff import original_owner
+    from daily_owner import original_owner
 
     at = replacement.at.replace(minute=0)
     outgoing = at.date().isoformat()

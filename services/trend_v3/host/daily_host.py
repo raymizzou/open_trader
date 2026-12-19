@@ -1,4 +1,4 @@
-"""Trusted date-bound display sync and original-tab planning notifications."""
+"""Trusted date-bound display and cloud synchronization."""
 
 import argparse
 import ast
@@ -16,7 +16,6 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import daily_release
-from daily_handoff import check_handoff
 from daily_lifecycle import atomic_json
 from daily_paper import acknowledge_manual_display, continuing, refresh_display
 from daily_support import SyncDenied, retry_sync, sync_allowed
@@ -76,98 +75,6 @@ def installed_release_pin(home):
 def release_superseded(home):
     installed = installed_release_pin(home)
     return installed is not None and installed != PIN
-
-
-def report_day_edition(verification, day):
-    """Identify editions frozen on the report day.
-
-    Old verified reports without a cutoff field keep their existing route.
-    A present but invalid cutoff is not a legacy record and fails closed.
-    """
-    if "cutoff" not in verification:
-        return True
-    try:
-        cutoff = datetime.fromisoformat(verification["cutoff"])
-        if cutoff.utcoffset() is None:
-            return False
-        return cutoff.astimezone(TAIPEI).date().isoformat() == day
-    except (TypeError, ValueError):
-        return False
-
-
-def handoff_phase(home, root, owner, verification, at, *, frozen=None):
-    """Classify verified facts separately from the current notification window."""
-    from trend_v3.paper_approval import (
-        wave_allows_class,
-        wave_pool_paths,
-        wave_readiness,
-    )
-    from trend_v3.paper_authority import latest_report as paper_report
-    from trend_v3.paper_evidence import (
-        BRIDGE_MARKETS,
-        instant,
-        parent_class_entry_gap,
-        product_for,
-    )
-    from trend_v3.paper_exit import retained_exits
-    from trend_v3.paper_facts import (
-        previous_close_gap,
-        retained_bridge,
-        verify_member_page_strength,
-    )
-
-    day = owner["day"]
-    midnight = datetime.fromisoformat(day).replace(tzinfo=TAIPEI)
-    next_day = midnight + timedelta(days=1)
-    start = midnight - timedelta(hours=8)
-    cutoff = instant(verification.get("cutoff"))
-    evidence = root / "reports/_evidence"
-    readiness = None
-    if paths := wave_pool_paths(evidence, day, owner.get("launch")):
-        if frozen is None:
-            frozen = paper_report(root, day, PIN)
-        readiness = wave_readiness(day, frozen, at, paths)
-        if not readiness["wave_ready"]:
-            return None
-    if report_day_edition(verification, day):
-        if midnight <= at < next_day and (
-            "cutoff" not in verification or cutoff <= at
-        ):
-            return "execution"
-        return None
-    if (
-        cutoff is None or not start <= cutoff < midnight or cutoff > at
-        or not start.timestamp() * 1000 <= owner["created_ms"] <= at.timestamp() * 1000
-        or not start <= at < midnight.replace(hour=16)
-    ):
-        return None
-    report, selected, info = paper_report(root, day, PIN) if frozen is None else frozen
-    rows = retained_bridge(report, selected, info, evidence, for_paper=True)
-    has_opening = (readiness or {}).get("openings_ready", True) and any(
-        row["state"] == "qualified"
-        and wave_allows_class(readiness, row["group"])
-        and product_for(
-            row["instrument_type"], BRIDGE_MARKETS.get(row["market"], row["market"]),
-        ) != "option"
-        and verify_member_page_strength(report, selected, row, evidence)
-        and parent_class_entry_gap(report, row) is None
-        and previous_close_gap(report, row, evidence, defer_broker_close=True) is None
-        for row in rows or ()
-    )
-    if at < midnight:
-        return "planning" if has_opening else None
-    if has_opening:
-        return "execution"
-    if "held_exits" in selected:
-        try:
-            exits = retained_exits(
-                report, selected, info, evidence / day / info["revision"],
-            )
-        except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
-            return None
-        if any(row.get("state") == "due" for row in exits):
-            return "execution"
-    return None
 
 
 def original_confirmation(path, folder, entry, day, launch, stamp):
@@ -294,76 +201,6 @@ def revision_belongs_to_launch(root, day, owner, verification, entry):
     return True
 
 
-def check_local_handoff(
-    home, root, state, day, launch, clock, upload, *,
-    manual_only, live_entry, refresh_revision,
-):
-    from trend_v3 import paper_authority
-    from trend_v3.paper_store import handoff_plan_conflict
-
-    paper_authority.require_private_dir(state)
-    owner = paper_authority.scheduled_launch(home, root, day)
-    if owner["launch"] != launch or release_superseded(home):
-        return
-    scope = {"date": day, "owner": owner["tab"], "id": owner.get("session")}
-    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
-    corrupt = handoff_plan_conflict(database, scope) == "corrupt_paper_plan"
-    frozen = paper_authority.latest_report(root, day, PIN, source_only=corrupt)
-    verification = frozen[2]
-    revision = verification["revision"]
-    try:
-        history = paper_authority.read_json(state / f"{day}.deliveries.json")
-    except FileNotFoundError:
-        entry = None
-    else:
-        if (history["day"], history["launch"]) != (day, launch):
-            return
-        entry = current_delivery(history, revision)
-    if not revision_belongs_to_launch(root, day, owner, verification, entry):
-        return
-
-    def authorize():
-        return (
-            not release_superseded(home)
-            and paper_authority.scheduled_launch(home, root, day) == owner
-            and paper_authority.latest_report(root, day, PIN, source_only=corrupt)[2]
-            == verification
-        )
-
-    if not authorize():
-        return
-    stamp = clock()
-    binding = paper_authority.handoff_identity(day, launch, verification)
-    if not corrupt:
-        atomic_json(state / f"{day}.local-authority.json", binding | {
-            "fees_sha256": verification["fees_sha256"], "verified_at": stamp,
-        })
-    if not manual_only:
-        phase = handoff_phase(
-            home, root, owner, verification, datetime.fromtimestamp(stamp, TAIPEI),
-            frozen=frozen,
-        )
-        if phase is not None:
-            refreshed = (
-                refresh_revision == revision
-                or (entry or {}).get("holdings_refreshed") is True
-                or (
-                    live_entry is not None and live_entry["revision"] == revision
-                    and live_entry.get("holdings_refreshed") is True
-                )
-            )
-            check_handoff(
-                home, root, owner, upload, verification, authorize,
-                local_context={
-                    field: binding[field]
-                    for field in ("day", "revision", "source_sha256")
-                },
-                wake=not corrupt and not refreshed,
-                phase=phase,
-                clock=clock,
-            )
-
-
 def preserve_historical_upload(path, day):
     from trend_v3.paper_authority import read_json
 
@@ -449,7 +286,6 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
         retain_legacy_receipt(home, day, launch)
         folder = existing = staging = entry = None
         refresh_revision = None
-        result = None
         entry_launch = launch
         upload_path = state / f"{day}.upload.json"
         try:
@@ -613,7 +449,7 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                 }
             )
             if not origin_verified:
-                # Legacy cloud delivery can proceed without minting local authority.
+                # Preserve the legacy cloud delivery route.
                 binding["origin_verified"] = False
             entry = reserve_delivery(home, folder, history, binding)
             was_recoverable_manual = (
@@ -835,26 +671,11 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
                     timestamp=stamp,
                 ),
             )
-            result = dict(day=day, launch=launch, uploaded=False)
             raise
-        finally:
-            clock = time.time if now is None else (lambda: now)
-            try:
-                check_local_handoff(
-                    home, root, state, day, launch, clock, result,
-                    manual_only=manual_only, live_entry=entry,
-                    refresh_revision=refresh_revision,
-                )
-            except (
-                KeyError, OSError, TypeError, ValueError, sqlite3.Error,
-                subprocess.SubprocessError,
-            ):
-                # Native notification and upload have independent outcomes.
-                pass
 
 
 def sync_manual_delivery(home, now):
-    """Use existing current-day sync authority with planning notifications disabled."""
+    """Deliver the current-day manual ledger refresh through verified cloud sync."""
     day = now.astimezone(TAIPEI).date().isoformat()
     root = home / ".local/share/trend-animals"
     if not (root / "reports" / f"{day}.html").is_file():

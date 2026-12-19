@@ -14,6 +14,7 @@ import struct
 import zlib
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
+from datetime import timedelta
 from http.client import HTTPException
 from queue import Empty, Queue
 from threading import BoundedSemaphore, Condition, Event, Lock, Thread
@@ -21,9 +22,10 @@ from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
 from .interactive_notify import RESPONSE_LIMIT, NotificationError, request_json_https
-from .paper_approval import DECISION_FIELDS
+from .paper_approval import DECISION_FIELDS, ApprovalAuthError
 from .paper_authority import require_private_dir, strict_json
 from .paper_entry import encode
+from .paper_evidence import instant
 from .paper_futu import BrokerUnavailable
 
 LOGGER = logging.getLogger(__name__)
@@ -487,6 +489,14 @@ class FeishuCardActionHandler:
                 str(error) if isinstance(error, _CallbackError) else "互动审批请求无效"
             )
             self._ack(frame, start, send, {"type": "error", "content": message})
+            if (
+                isinstance(error, _CallbackError) and error.refresh
+                and self.worker.is_alive() and not self.stopping.is_set()
+                and self.slots.acquire(blocking=False)
+            ):
+                with self.idle:
+                    self.pending += 1
+                self.jobs.put_nowait((value, message_id, received_at, message))
             return
         if callback is None:
             self._ack(frame, start, send)
@@ -516,7 +526,7 @@ class FeishuCardActionHandler:
         except BaseException:
             self._complete()
             raise
-        self.jobs.put_nowait((value, message_id, received_at))
+        self.jobs.put_nowait((value, message_id, received_at, None))
 
     @staticmethod
     def _callback(payload, kind):
@@ -557,13 +567,44 @@ class FeishuCardActionHandler:
             or not isinstance(value, dict)
             or value.keys() != DECISION_FIELDS
             or not all(isinstance(field, str) and field for field in value.values())
-            or value["action"] not in {"approve", "deny"}
+            or value["action"] not in {"approve", "deny", "withdraw"}
         ):
             raise _CallbackError("互动审批请求无效")
         try:
             self.service.validate_decision(**value, now=received_at)
+        except ApprovalAuthError as error:
+            expires = instant(value["expires_at"])
+            refresh = False
+            if expires is not None and received_at >= expires:
+                try:
+                    self.service.validate_decision(
+                        **value, now=expires - timedelta(microseconds=1),
+                    )
+                except (ValueError, OverflowError):
+                    pass
+                else:
+                    refresh = self._confirmed_action(value, message_id)
+            raise _CallbackError(str(error), refresh=refresh) from None
         except ValueError as error:
             raise _CallbackError(str(error)) from None
+        if value["action"] == "approve" and not self._confirmed_action(
+            value, message_id,
+        ):
+            raise _CallbackError(
+                "当前卡片送达状态未确认，无法保障撤回与回执同步，请待状态核实"
+            )
+
+    def _confirmed_action(self, value, message_id):
+        if self.notifier is None:
+            return True
+        try:
+            return self.notifier.store.confirms_action(
+                value["report_date"], value["revision"], value["plan_id"],
+                message_id, value["item_id"],
+            )
+        except (OSError, ValueError, sqlite3.Error):
+            LOGGER.warning("Feishu card delivery could not be verified")
+            return False
 
     def _record_operator(self, open_id, received_at):
         directory = self.service.config.hmac_secret_path.parent
@@ -604,11 +645,14 @@ class FeishuCardActionHandler:
     def _execute(self):
         while not self.stopping.is_set() or not self.jobs.empty():
             try:
-                value, message_id, received_at = self.jobs.get(timeout=0.25)
+                value, message_id, received_at, rejected = self.jobs.get(timeout=0.25)
             except Empty:
                 continue
             try:
-                self._decide(value, message_id, received_at)
+                if rejected is None:
+                    self._decide(value, message_id, received_at)
+                else:
+                    self._sync_decision(value, message_id, rejected)
             except Exception:
                 LOGGER.warning(
                     "Unexpected Feishu decision job failure (%s)", value["report_date"]
@@ -619,14 +663,33 @@ class FeishuCardActionHandler:
 
     def _decide(self, value, message_id, received_at):
         date = value["report_date"]
+        if value["action"] == "approve" and not self._confirmed_action(
+            value, message_id,
+        ):
+            return
+        rejected = None
         try:
-            self.service.decide(**value, now=received_at)
-        except (BrokerUnavailable, OSError, ValueError, sqlite3.Error):
+            result = self.service.decide(**value, now=received_at)
+        except (BrokerUnavailable, OSError, ValueError, sqlite3.Error) as error:
+            rejected = str(error) if isinstance(error, ValueError) else "审批状态待核"
             LOGGER.warning("Feishu card decision could not complete (%s)", date)
+        else:
+            if result.get("deferred_late") is True:
+                self.service.queue_card_sync(date, message_id)
+                return
+        self._sync_decision(value, message_id, rejected)
+
+    def _sync_decision(self, value, message_id, rejected):
+        date = value["report_date"]
+        options = {}
+        if rejected is not None and value["action"] == "withdraw":
+            options["feedback"] = {value["item_id"]: f"撤回未生效：{rejected}"}
         try:
             now = self.service.clock()
             inspection = self.service.inspect_report(date, now=now)
-            self.notifier.sync_latest_card(inspection, message_id=message_id, now=now)
+            self.notifier.sync_latest_card(
+                inspection, message_id=message_id, now=now, **options,
+            )
         except (
             BrokerUnavailable,
             NotificationError,
@@ -638,7 +701,9 @@ class FeishuCardActionHandler:
 
 
 class _CallbackError(ValueError):
-    pass
+    def __init__(self, message, *, refresh=False):
+        super().__init__(message)
+        self.refresh = refresh
 
 
 class FeishuWSWorker:
