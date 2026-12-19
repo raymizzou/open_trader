@@ -3915,7 +3915,7 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
     if calendar_boards:
         latest_targets = calendar_boards[-1]["member_targets"]
         for row in rows.values():
-            if is_explicit_composite(row):
+            if row.get("market") is None:
                 row["member_targets"] = latest_targets
         proofs, proof_times, targets, withdrawn_families = {}, {}, {}, set()
         conflicting_families = set()

@@ -7463,14 +7463,14 @@ def test_sole_unknown_market_revokes_completed_composite_scan_in_export(host):
         "targets": {"CN": None}, "target_evidence": {"CN": {"state": "unknown"}},
     }}
 
-    def export(clock):
+    def export(clock, *, cutoff_day=day):
         return host.run_offline(visual_export_command(
-            host, f"{day}T{clock}+08:00", day=report_day,
+            host, f"{cutoff_day}T{clock}+08:00", day=report_day,
             launched_at=f"{day}T16:00+08:00",
         ), capture_output=True, text=True, timeout=10)
 
-    def assert_pending(clock):
-        result = export(clock)
+    def assert_pending(clock, *, cutoff_day=day):
+        result = export(clock, cutoff_day=cutoff_day)
         assert result.returncode == 0, result.stderr
         scan = json.loads(result.stdout)["classes"][name]
         assert scan["status"] == "pending_rescan"
@@ -7502,6 +7502,18 @@ def test_sole_unknown_market_revokes_completed_composite_scan_in_export(host):
     del observation_only["applicability"]
     assert host.skill("board", observation_only)["candidates"] == []
     assert_pending("23:02")
+
+    host.tick(f"{report_day}T00:00:00")
+    missing_market = dict(rows[0])
+    del missing_market["market"]
+    untyped_obs = board(f"{report_day}T00:01:00", page, [missing_market])
+    del untyped_obs["applicability"]
+    result = host.skill("board", untyped_obs)
+    assert result["publishable_classes"] == result["candidates"] == []
+    assert_pending("00:02", cutoff_day=report_day)
+    earlier = export("21:05")
+    assert earlier.returncode == 0, earlier.stderr
+    assert json.loads(earlier.stdout)["classes"][name]["complete"] is True
 
     path = visual_pool(host, visual_launch(host, report_day), report_day)
     pool = read_pool_fixture(path)
