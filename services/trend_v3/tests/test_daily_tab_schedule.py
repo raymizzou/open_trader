@@ -2461,7 +2461,8 @@ def test_cross_midnight_dec19_sample_reproduces_probe_and_board_publishability(
     baseline_rows = [
         group(
             name, market=market, data_date=day, strength=strength,
-            temperature=temperature, signals=["温转热"] if name == "中国国债期货" else [],
+            temperature=temperature,
+            signals=["温转热"] if name == "中国国债期货" else [],
         )
         for name, market, day, strength, temperature in baseline_facts
     ]
@@ -2575,16 +2576,26 @@ def test_cross_midnight_mixed_market_holidays_and_negative_guards(host):
     report_day = "2026-11-27"
     calendar = {"applicability": {"builtin": True}}
     rows = [
-        group("美股", market="US", data_date="2026-11-25", strength=85, temperature="热"),
+        group(
+            "美股", market="US", data_date="2026-11-25",
+            strength=85, temperature="热",
+        ),
         group("港股", market="HK", data_date=holiday, strength=18, temperature="凉"),
         group("A股", market="CN", data_date=holiday, strength=55, temperature="平"),
         group(
-            "过期美股", market="US", data_date="2026-11-24", strength=90, temperature="热",
+            "过期美股", market="US", data_date="2026-11-24",
+            strength=90, temperature="热",
         ),
-        group("冲突美股", market="US", data_date=holiday, strength=90, temperature="热"),
-        group("无源港股", market="HK", data_date=holiday, strength=90, temperature="热")
-        | {"source": None},
-        group("超前港股", market="HK", data_date=report_day, strength=90, temperature="热"),
+        group(
+            "冲突美股", market="US", data_date=holiday, strength=90, temperature="热",
+        ),
+        group(
+            "无源港股", market="HK", data_date=holiday, strength=90, temperature="热",
+        ) | {"source": None},
+        group(
+            "超前港股", market="HK", data_date=report_day,
+            strength=90, temperature="热",
+        ),
         group(
             "更新中A股", market="CN", data_date=holiday, strength=90, temperature="热",
             indicator="flashing_yellow",
@@ -2608,7 +2619,9 @@ def test_cross_midnight_mixed_market_holidays_and_negative_guards(host):
     assert invalid.get("publishable_classes", []) == invalid["candidates"] == []
 
     reading = board(f"{report_day}T00:01:00", f"{holiday}T17:50+08:00", rows)
+    reading["page_indicator"] = "flashing_yellow"
     result = host.skill("board", reading | calendar)
+    assert result["page_update"] == "updating"
     assert result["publishable_classes"] == ["美股", "港股", "A股"]
     assert result["candidates"] == ["美股", "港股"]
     decisions = {item["name"]: item for item in result["class_decisions"]}
@@ -2616,6 +2629,7 @@ def test_cross_midnight_mixed_market_holidays_and_negative_guards(host):
     assert decisions["过期美股"]["reason"] == "waiting_update"
     assert decisions["冲突美股"]["reason"] == "date_conflict"
     assert decisions["无源港股"]["reason"] == "unverified_source"
+    assert decisions["无源港股"]["update"] == "unknown"
     assert decisions["超前港股"]["reason"] == "date_conflict"
     assert decisions["更新中A股"]["update"] == "updating"
     assert decisions["更新中A股"]["reason"] == "updating"
@@ -2653,6 +2667,79 @@ def test_cross_midnight_mixed_market_holidays_and_negative_guards(host):
     assert decisions["BTC"]["update"] == "stale"
     assert decisions["BTC"]["reason"] == "waiting_update"
     assert decisions["BTC冲突"]["reason"] == "date_conflict"
+
+
+@pytest.mark.parametrize("complete", [True, False], ids=["complete", "partial"])
+def test_cross_midnight_board_rejects_unverified_rows(host, complete):
+    day, report_day = "2026-12-18", "2026-12-19"
+    page = f"{day}T17:50+08:00"
+    unknown = " unknown "
+    scope = {"applicability": {
+        "builtin": True, "targets": {unknown: day},
+        "target_evidence": {unknown: {
+            "state": "verified", "kind": "continuous", "report_date": report_day,
+            "basis_date": day, "source": "fixture/forged-unknown-market",
+        }},
+    }}
+    valid = [
+        group("A股", market="CN", data_date=day, indicator=None),
+        group("Composite", market=None, data_date=day),
+    ]
+    missing = group("Missing market", data_date=day)
+    del missing["market"]
+    malformed = [group("List indicator", market="CN", data_date=day),
+                 group("Yellow indicator", market=None, data_date=day)]
+    host.tick(f"{report_day}T00:00:00")
+    first = board(f"{report_day}T00:01:00", page, valid + malformed) | scope
+    host.skill("board", first)
+
+    malformed = [malformed[0] | {"indicator": ["flashing_yellow"]},
+                 malformed[1] | {"indicator": "yellow"}]
+    host.tick(f"{report_day}T01:00:00")
+    probe = host.skill("probe", first | {
+        "observed_at": f"{report_day}T01:01:00+08:00", "rows": valid + malformed,
+    })
+    assert probe["scan_required"] is True and probe["reason"] == "board_head_changed"
+    forged = group("Unknown", market=unknown, data_date=day)
+    rows = [*valid, *malformed, missing, forged]
+    if not complete:
+        rows.extend(
+            group(name, market="HK", data_date=day) for name in ("港股", " 港股 ")
+        )
+    result = host.skill("board", board(
+        f"{report_day}T01:02:00", f"{day}T18:50+08:00", rows, complete=complete,
+    ) | scope)
+    assert result["publishable_classes"] == ["A股", "Composite"]
+    assert result["candidates"] == (["A股", "Composite"] if complete else [])
+    decisions = {item["name"]: item for item in result["class_decisions"]}
+    assert "港股" not in decisions and " 港股 " not in decisions
+    for name in ("List indicator", "Yellow indicator"):
+        assert decisions[name]["update"] == "unknown"
+        assert decisions[name]["reason"] == "unverified_indicator"
+        assert decisions[name]["drilldown"] is False
+
+
+def test_cross_midnight_probe_detects_explicit_composite_market_correction(host):
+    day, report_day = "2026-12-18", "2026-12-19"
+    page = f"{day}T17:50+08:00"
+    row = group("Composite", market="UNKNOWN", data_date=day, strength=55)
+
+    def submit(action, clock, parent):
+        return host.skill(action, board(f"{report_day}T{clock}", page, [parent]) | {
+            "applicability": {"builtin": True},
+        })
+
+    host.tick(f"{report_day}T00:00:00")
+    assert submit("board", "00:01:00", row)["publishable_classes"] == []
+    host.tick(f"{report_day}T01:00:00")
+    corrected = row | {"market": None}
+    probe = submit("probe", "01:01:00", corrected)
+    assert probe["scan_required"] is True and probe["reason"] == "board_head_changed"
+    observed = submit("board", "01:02:00", corrected)
+    assert observed["publishable_classes"] == ["Composite"]
+    host.tick(f"{report_day}T02:00:00")
+    settled = submit("probe", "02:01:00", corrected)
+    assert settled["status"] == "unchanged" and settled["scan_required"] is False
 
 
 def test_cross_midnight_lagging_composite_and_confirmed_ineligible_consistency(
@@ -8121,7 +8208,9 @@ def test_yellow_parent_survives_closeout_and_blocks_post_open_broker_preflight(
     ]
 
 
-@pytest.mark.parametrize("composite", [False, True], ids=["hk", "composite"])
+@pytest.mark.parametrize(
+    "composite", [False, True, "withdrawal"], ids=["hk", "composite", "withdrawal"],
+)
 def test_corrected_hk_close_reopens_completed_scan_with_cutoff_isolation(
     host, composite
 ):
@@ -8197,6 +8286,16 @@ def test_corrected_hk_close_reopens_completed_scan_with_cutoff_isolation(
     host.tick(f"{day}T19:00:00")
     assert submit("board", "19:01:00", half_day)["candidates"] == [name]
     assert scan("19:02:00", "12:10")["complete"] is True
+    if composite == "withdrawal":
+        host.tick(f"{report_day}T00:00:00")
+        result = host.skill("board", board(f"{report_day}T00:01:00", page, [row]) | {
+            "applicability": {
+                "targets": {"HK": None},
+                "target_evidence": {"HK": {"state": "unknown"}},
+            },
+        })
+        assert result["publishable_classes"] == result["candidates"] == []
+        return
 
     host.tick(f"{day}T20:00:00")
     correction = submit("probe", "20:01:00", full_day)
