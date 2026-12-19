@@ -113,13 +113,17 @@ def visual_scope(board):
 
 
 def update_status(indicator, today):
+    if indicator == "flashing_yellow":
+        return "updating"
     if not today:
         return "stale"
     if indicator == "green":
         return "updated"
-    if indicator == "flashing_yellow":
-        return "updating"
     return "unknown"
+
+
+def settled_indicator(row):
+    return row.get("indicator") in (None, "green")
 
 
 def page_time(board):
@@ -192,7 +196,10 @@ def direction_epoch_state(entries):
 
 
 def valid_market_calendar(market, target, proof, report_day, observed):
-    if target is None or report_day is None or not isinstance(proof, dict):
+    if (
+        not board_text(market) or market.strip().upper() == "UNKNOWN"
+        or target is None or report_day is None or not isinstance(proof, dict)
+    ):
         return False
     try:
         validate_targets(report_day, {
@@ -208,7 +215,10 @@ def valid_market_calendar(market, target, proof, report_day, observed):
 
 def verified_market_calendar(board, market, report_day, observed):
     scope = board.get("applicability")
-    if not board_text(market) or not isinstance(scope, dict):
+    if (
+        not board_text(market) or market.strip().upper() == "UNKNOWN"
+        or not isinstance(scope, dict)
+    ):
         return None, None
     family = cash_calendar_market(market)
     if any(
@@ -400,18 +410,50 @@ def declared_member_targets(board, report_day, observed):
     return {market: verified.get(market) for market in sorted(declared)}
 
 
+def is_explicit_composite(row):
+    return "market" in row and row["market"] is None
+
+
 def class_target_dates(board, row, report_day, observed):
+    if is_explicit_composite(row):
+        return set(verified_market_targets(board, report_day, observed).values())
     market = row.get("market")
-    if market is not None:
-        target = verified_market_target(board, market, report_day, observed)
-        return {target} if target is not None else set()
-    return set(verified_market_targets(board, report_day, observed).values())
+    if not board_text(market):
+        return set()
+    target = verified_market_target(board, market, report_day, observed)
+    return {target} if target is not None else set()
+
+
+def row_update_status(board, row, report_day, updated, observed):
+    indicator = row.get("indicator")
+    if not board_text(row.get("source")) or indicator not in (
+        None, "green", "flashing_yellow",
+    ):
+        return "unknown"
+    if indicator == "flashing_yellow":
+        return "updating"
+    if updated is None or observed is None or updated > observed:
+        return "stale"
+    page_day = updated.date().isoformat()
+    row_date = valid_date(row.get("row_date"))
+    targets = class_target_dates(board, row, report_day, observed)
+    if not targets or row_date is None or row_date > page_day:
+        return "unknown"
+    if row_date in targets:
+        return "updated" if indicator == "green" else "unknown"
+    if is_explicit_composite(row) and row_date < max(targets):
+        if page_day < min(targets):
+            return "stale"
+        return "updated" if indicator == "green" else "unknown"
+    if row_date < min(targets):
+        return "stale"
+    return "unknown"
 
 
 def composite_lags_target(row, latest_target):
     row_date = valid_date(row.get("row_date"))
     return (
-        row.get("market") is None and row_date is not None
+        is_explicit_composite(row) and row_date is not None
         and latest_target is not None and row_date < latest_target
     )
 
@@ -422,7 +464,8 @@ def lagging_composite_targets(
     require_temperature=False, previous_facts=None,
 ) -> dict[str, str] | None:
     if (
-        row.get("market") is not None or not board_text(row.get("source"))
+        not is_explicit_composite(row) or not board_text(row.get("source"))
+        or not settled_indicator(row)
         or not parent_temperature_eligible(
             strength_value(row.get("strength")), row,
             require_temperature=require_temperature,
@@ -466,7 +509,7 @@ def applicable_class(board, row, report_day, observed):
     Observation-only legacy payloads remain readable but authorize no actions.
     """
     updated = page_time(board)
-    if updated is None:
+    if updated is None or observed is None or updated > observed:
         return False
     row_date = valid_date(row.get("row_date"))
     return (
@@ -721,12 +764,18 @@ def drilldown_candidate(
         )
         and (
             applicable or lagging_composite
-            or (close_corrected and row.get("market") is None and member_targets)
+            or (
+                close_corrected and is_explicit_composite(row)
+                and member_targets
+                and (valid_targets := [day for day in member_targets.values() if day])
+                and row_date is not None and row_date <= max(valid_targets)
+            )
         )
         and parent_temperature_eligible(
             strength, row, require_temperature=require_temperature,
         )
         and update not in ("stale", "updating")
+        and settled_indicator(row)
         and board_text(row.get("source"))
         and (
             version is None or version != previous_class
@@ -775,6 +824,8 @@ def class_drilldown_decision(
             partial and row.get("indicator") == "flashing_yellow"
         ):
             reason = "updating"
+        elif not settled_indicator(row):
+            reason = "unverified_indicator"
         elif row_date and row_date > updated.date().isoformat():
             reason = "date_conflict"
         elif partial:
@@ -833,7 +884,7 @@ def confirmed_ineligible_candidate(
     strength = strength_value(row.get("strength"))
     direction = verified_parent_direction(row)
     completed_direction = state.get("completed_directions", {}).get(name)
-    update = update_status(row.get("indicator"), updated.date() == observed.date())
+    update = row_update_status(board, row, report_day, updated, observed)
     return (
         completed_matches(
             state, name, key, row_date, member_targets,
@@ -850,7 +901,7 @@ def confirmed_ineligible_candidate(
             and not changed_on_page and not targets_changed
         )
         or (
-            row.get("indicator") != "flashing_yellow"
+            settled_indicator(row)
             and update not in ("stale", "updating")
             and (
                 (row_date is not None and row_disqualified_without_strength(row))
@@ -900,17 +951,21 @@ def publishable_board_facts(board, raw_rows, report_day, current, updated, obser
     # Publication of independently verified parent facts does not need a second
     # page version, complete members, or a fully read board. Formal projection
     # still validates each field's source and applicable calendar separately.
-    today = updated.date() == observed.date()
+    if updated is None or observed is None or updated > observed:
+        return {}
     raw_rows = raw_rows if isinstance(raw_rows, list) else []
-    names = [row.get("name") for row in raw_rows if isinstance(row, dict)]
+    names = [
+        row["name"].strip() for row in raw_rows
+        if isinstance(row, dict) and board_text(row.get("name"))
+    ]
     return {
-        row["name"]: publishable_fact_signature(row, current)
+        row["name"].strip(): publishable_fact_signature(row, current)
         for row in raw_rows if isinstance(row, dict)
-        and board_text(row.get("name")) and names.count(row["name"]) == 1
+        and board_text(row.get("name")) and names.count(row["name"].strip()) == 1
         and board_text(row.get("source"))
         and strength_value(row.get("strength")) is not None
         and parse_row_signals(row)[0]
-        and today and row.get("indicator") != "flashing_yellow"
+        and settled_indicator(row)
         and applicable_class(board, row, report_day, observed)
         and row["row_date"] <= updated.date().isoformat()
     }
@@ -936,9 +991,9 @@ def merge_publishable_facts(
         row for row in raw_rows
         if isinstance(row, dict) and board_text(row.get("name"))
     ]
-    names = [row["name"] for row in rows]
+    names = [row["name"].strip() for row in rows]
     for row in rows:
-        name = row["name"]
+        name = row["name"].strip()
         if name not in kept or name in current_facts or names.count(name) != 1:
             continue
         if has_verified_date_conflict(board, row, report_day, updated, observed):
@@ -1049,8 +1104,7 @@ def class_changed_on_page(
             and current["version"] != previous["version"]
         )
         or current["row_date"] != previous["row_date"]
-        or (current["indicator"] != "flashing_yellow"
-            and previous["indicator"] == "flashing_yellow")
+        or (settled_indicator(current) and not settled_indicator(previous))
         or crossed
     )
 
@@ -1136,7 +1190,7 @@ def board_observation(state, args, board, observed):
         row_date = valid_date(row.get("row_date"))
         if (
             not board_text(row.get("source"))
-            or row.get("indicator") == "flashing_yellow"
+            or not settled_indicator(row)
             or row_date is None
             or (
                 strength_value(row.get("strength")) is None
@@ -1255,7 +1309,7 @@ def board_observation(state, args, board, observed):
             class_drilldown_decision(
                 state, board, row, args.day, updated, observed,
                 key=class_version_key(row, current),
-                update=update_status(row.get("indicator"), today),
+                update=row_update_status(board, row, args.day, updated, observed),
                 partial=True,
             )
             for row in observed_rows
@@ -1280,7 +1334,7 @@ def board_observation(state, args, board, observed):
         old_versions = {
             row["name"]: row["version"] for row in baseline_rows
             if board_text(row.get("source")) and board_text(row.get("version"))
-            and row.get("indicator") != "flashing_yellow"
+            and settled_indicator(row)
         }
         # The daily proof can supply a watermark but cannot itself claim
         # any member read for the current version.
@@ -1339,7 +1393,7 @@ def board_observation(state, args, board, observed):
         changed.update(publishable_facts.keys() - previous_names)
         lagging_changed.update(
             name for name, row in rows_by_name.items()
-            if name not in previous_names and row.get("market") is None
+            if name not in previous_names and is_explicit_composite(row)
             and board_text(row.get("source"))
         )
     elif prior_pending or pending_series or pending_subpools:
@@ -1389,7 +1443,7 @@ def board_observation(state, args, board, observed):
         )
         lagging_changed.update(
             name for name, row in rows_by_name.items()
-            if name in previous_facts and row.get("market") is None
+            if name in previous_facts and is_explicit_composite(row)
             and board_text(row.get("source")) and class_changed_on_page(
                 roster_facts[name], previous_facts[name],
                 same_page=same_page,
@@ -1409,7 +1463,7 @@ def board_observation(state, args, board, observed):
         if applicable_class(board, row, args.day, observed)
     }
     updates = {
-        name: update_status(row.get("indicator"), today)
+        name: row_update_status(board, row, args.day, updated, observed)
         for name, row in rows_by_name.items()
     }
     prior_versions = (
@@ -1436,12 +1490,12 @@ def board_observation(state, args, board, observed):
     ) | conflicting_calendar_families(board, args.day, observed)
     withdrawn_classes = {
         name for name, row in rows_by_name.items()
-        if row.get("market") is not None
+        if board_text(row.get("market"))
         and cash_calendar_market(row["market"]) in withdrawn_families
     }
     member_targets_by_class = {
         name: composite_targets for name, row in rows_by_name.items()
-        if row.get("market") is None and composite_targets
+        if is_explicit_composite(row) and composite_targets
     }
     for name in withdrawn_classes:
         clear_completion(state, scope, name, retain_class_completion=True)
@@ -1451,7 +1505,7 @@ def board_observation(state, args, board, observed):
     for name, targets in member_targets_by_class.items():
         row = rows_by_name[name]
         eligible = (
-            row.get("indicator") != "flashing_yellow"
+            settled_indicator(row)
             and parent_temperature_eligible(
                 strength_value(row.get("strength")), row,
                 require_temperature=require_temperature,
@@ -1490,7 +1544,7 @@ def board_observation(state, args, board, observed):
             )
             or (
                 tracker is pending_subpools
-                and row.get("indicator") != "flashing_yellow"
+                and settled_indicator(row)
                 and (score := strength_value(row.get("strength"))) is not None
                 and threshold_strength(score)
                 and progress["direction"] != strength_direction(score)
@@ -1500,7 +1554,7 @@ def board_observation(state, args, board, observed):
                 and has_verified_date_conflict(board, row, args.day, updated, observed)
             )
             or (
-                row.get("indicator") != "flashing_yellow"
+                settled_indicator(row)
                 and (
                     (row_date is not None and row_disqualified_without_strength(row))
                     or (
@@ -1550,7 +1604,7 @@ def board_observation(state, args, board, observed):
             continue
         applicable = name in applicable_names
         if (
-            version is not None and row.get("indicator") != "flashing_yellow"
+            version is not None and settled_indicator(row)
             and applicable
         ):
             state["class_versions"][name] = version
@@ -3775,7 +3829,7 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
             first_rows.setdefault((name, *row_key, row_date), at)
             if (
                 board_text(row.get("source"))
-                and row.get("indicator") != "flashing_yellow"
+                and settled_indicator(row)
                 and row_date is not None
                 and (not daily_delivery or record["complete"]
                      or daily_partial_row_verified(row))
@@ -3819,7 +3873,7 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
                         strength_value(row.get("strength")) is not None
                         or (
                             board_text(row.get("source"))
-                            and row.get("indicator") != "flashing_yellow"
+                            and settled_indicator(row)
                             and row_disqualified_without_strength(row)
                         )
                     )
@@ -4275,7 +4329,7 @@ def project_subpool_coverage(
             if row.get("hit") is True and subpool_opening_member(row, spec)
         ]
         (direct_hits if mode == "direct" else inverse_hits).extend(hits)
-        if parent.get("indicator") == "flashing_yellow":
+        if not settled_indicator(parent):
             continue
         classified.extend(drilldown_candidates(
             hits, scan["group"], direction,
@@ -4350,7 +4404,7 @@ def project_visual_classes(
     for name, readings in by_class.items():
         parent = parents.get(name)
         parent_ready = (
-            parent is not None and parent.get("indicator") != "flashing_yellow"
+            parent is not None and settled_indicator(parent)
         )
         parent_direction = verified_parent_direction(parent) if parent else None
         direction_since = instant(parent.get("direction_since")) if parent else None
@@ -4581,12 +4635,13 @@ def matches_board_head(rows, baseline_rows, current):
             and strength is not None and old_strength is not None
             and row_date and row_date == valid_date(old.get("row_date"))
             and Decimal(strength) == Decimal(old_strength)
-            and indicator in (None, "green") and indicator == old.get("indicator")
+            and settled_indicator(row) and indicator == old.get("indicator")
             and same_board_temperature(row, old)
             and same_board_signals(row, old)
             and class_version_key(row, current) == class_version_key(old, current)
             and (
-                not board_text(row.get("market")) or row["market"] == old.get("market")
+                "market" not in row
+                or ("market" in old and row["market"] == old["market"])
             )
         ):
             return False
@@ -4657,7 +4712,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     scope = read_probe_scope(state, args)
     if (
         scope.get("unsettled_observed_at") is not None
-        or any(row.get("indicator") not in (None, "green") for row in baseline["rows"])
+        or any(not settled_indicator(row) for row in baseline["rows"])
     ):
         return "baseline_not_settled"
     if type(count) is not int or count <= 0:
@@ -4672,7 +4727,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     require_temperature = any("temperature" in row for row in baseline["rows"])
     eligible_classes = {
         row["name"] for row in baseline["rows"]
-        if row.get("indicator") != "flashing_yellow" and parent_temperature_eligible(
+        if settled_indicator(row) and parent_temperature_eligible(
             strength_value(row.get("strength")), row,
             require_temperature=require_temperature,
         )
@@ -4716,7 +4771,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     )
     named_families = {
         row["name"]: cash_calendar_market(row["market"]) for row in baseline["rows"]
-        if row.get("market") is not None
+        if board_text(row.get("market"))
     }
     archived_proof_families = {
         cash_calendar_market(market) for market in projected.get("calendar_proofs", {})
@@ -4773,7 +4828,6 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         )
     ):
         return "pending_candidates"
-    today = updated.date() == observed.date()
     roster = scope.get("complete_roster", {})
     changed = set(scope.get("reopened_direction_classes", ()))
     lagging_changed = []
@@ -4798,7 +4852,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         key = class_version_key(row, current)
         row_date = valid_date(row.get("row_date"))
         version = key[1] if key[0] == "class" else None
-        if row.get("market") is None and composite_targets is not None:
+        if is_explicit_composite(row) and composite_targets is not None:
             completion_changed = completed_targets_changed(
                 state, name, composite_targets,
                 version=version, class_targets=class_targets,
@@ -4816,7 +4870,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
                 return "pending_candidates"
         lagging = composite_lags_target(row, latest_target)
         applicable = not lagging and applicable_class(board, row, args.day, observed)
-        update = update_status(row.get("indicator"), today)
+        update = row_update_status(board, row, args.day, updated, observed)
         lagging_targets = lagging_composite_targets(
             board, row, args.day, updated, observed, update=update,
             changed_on_page=name in lagging_changed, advanced=state.get("advanced"),
@@ -4827,7 +4881,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         if drilldown_candidate(
             state, row, updated, key, row_date, applicable=applicable, update=update,
             changed_on_page=name in changed or name in lagging_changed,
-            member_targets=composite_targets if row.get("market") is None else None,
+            member_targets=composite_targets if is_explicit_composite(row) else None,
             lagging_composite=bool(lagging_targets),
             class_targets=class_targets, require_temperature=require_temperature,
             close_checks=completion_checks[name],
