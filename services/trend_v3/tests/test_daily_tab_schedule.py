@@ -26,7 +26,11 @@ SPACE = "sp1234"
 
 @pytest.fixture
 def host(tmp_path, monkeypatch):
-    home = tmp_path.resolve()
+    return make_scheduled_host(tmp_path, monkeypatch)
+
+
+def make_scheduled_host(home, monkeypatch):
+    home = home.resolve()
     root = home / ".local/share/trend-animals"
     config = home / ".config/trend-animals"
     state = config / "daily-state"
@@ -2418,6 +2422,309 @@ def test_hourly_visual_unsourced_row_cannot_clear_candidate_or_publishability(
         "pending_candidates" if evidence == "candidate"
         else "publishable_classes_changed"
     )
+
+
+def test_cross_midnight_dec19_sample_reproduces_probe_and_board_publishability(
+    tmp_path,
+):
+    trading_day = "2026-12-18"
+    prior_day = "2026-12-17"
+    report_day = "2026-12-19"
+    baseline_page = f"{trading_day}T16:00+08:00"
+    evening_page = f"{trading_day}T17:50+08:00"
+    calendar = {"applicability": {"builtin": True}}
+    baseline_facts = [
+        ("中国国债期货", "CFFEX", prior_day, 93, "热"),
+        ("金融期货", None, prior_day, 80, "平"),
+        ("原油", "UNKNOWN", prior_day, 73, "温"),
+        ("全球股指", None, prior_day, 67, "平"),
+        ("ETF基金", "UNKNOWN", trading_day, 67, "平"),
+        ("A股", "CN", trading_day, 60, "平"),
+        ("股指期权", None, prior_day, 47, "平"),
+        ("REITs", "UNKNOWN", trading_day, 43, "平"),
+        ("商品期货", None, prior_day, 33, "平"),
+        ("黄金", "SHFE", prior_day, 27, "平"),
+        ("可转债", "CN", prior_day, 23, "凉"),
+        ("港股", "HK", prior_day, 20, "凉"),
+        ("香港ETF", "HK", prior_day, 17, "凉"),
+        ("美元", "UNKNOWN", prior_day, 55, "平"),
+        ("在岸人民币", "UNKNOWN", prior_day, 53, "平"),
+        ("未上市公司", None, "2026-12-07", 52, "平"),
+        ("现金", None, prior_day, 50, "平"),
+        ("韩国KOSPI200", "KR", prior_day, 54, "平"),
+        ("美股", "US", prior_day, 58, "平"),
+        ("美国国债", "US", "2026-12-15", 53, "平"),
+        ("美国ETF", "US", prior_day, 52, "平"),
+        ("老登资产代表", None, prior_day, 50, "平"),
+        ("BTC", "加密币", prior_day, 40, "平"),
+    ]
+    baseline_rows = [
+        group(
+            name, market=market, data_date=day, strength=strength,
+            temperature=temperature, signals=["温转热"] if name == "中国国债期货" else [],
+        )
+        for name, market, day, strength, temperature in baseline_facts
+    ]
+    evening_changes = {
+        "中国国债期货": {"strength": 90, "temperature": "温", "signals": []},
+        "全球股指": {"strength": 63},
+        "股指期权": {"strength": 40},
+        "黄金": {"strength": 30, "temperature": "凉"},
+    }
+    evening_rows = [
+        row | {"row_date": trading_day, "indicator": None}
+        | evening_changes.get(row["name"], {})
+        for row in baseline_rows[:13]
+    ] + baseline_rows[13:]
+
+    def start_baseline(scheduled):
+        scheduled.tick(f"{trading_day}T16:00:00")
+        result = scheduled.skill("board", board(
+            f"{trading_day}T16:01:00", baseline_page, baseline_rows,
+        ) | calendar)
+        assert result["publishable_classes"] == ["A股"]
+
+    def evening_board(observed):
+        return board(observed, evening_page, evening_rows, indicator=None)
+
+    with pytest.MonkeyPatch.context() as patch:
+        evening_host = make_scheduled_host(tmp_path / "fixture/evening", patch)
+        start_baseline(evening_host)
+        evening_host.tick(f"{trading_day}T22:00:00")
+        before = evening_host.skill(
+            "board", evening_board(f"{trading_day}T22:01:00") | calendar,
+        )
+
+    with pytest.MonkeyPatch.context() as patch:
+        midnight_host = make_scheduled_host(tmp_path / "fixture/midnight", patch)
+        start_baseline(midnight_host)
+        midnight_host.tick(f"{report_day}T00:00:00")
+        probe = midnight_host.skill(
+            "probe", evening_board(f"{report_day}T00:01:00") | calendar,
+        )
+        assert probe["scan_required"] is True
+        assert probe["reason"] == "page_timestamp_changed"
+        after = midnight_host.skill(
+            "board", evening_board(f"{report_day}T00:02:00") | calendar,
+        )
+        assert after["publishable_classes"] == [
+            "中国国债期货", "金融期货", "全球股指", "A股", "股指期权", "商品期货",
+            "黄金", "可转债", "港股", "香港ETF",
+        ]
+        assert after["candidates"] == ["中国国债期货", "港股", "香港ETF"]
+        decisions = {item["name"]: item for item in after["class_decisions"]}
+        for name in ("原油", "ETF基金", "REITs", "韩国KOSPI200"):
+            assert decisions[name]["reason"] == "waiting_update"
+            assert decisions[name]["update"] == "unknown"
+        for name in ("美股", "美国国债", "美国ETF", "BTC"):
+            assert decisions[name]["reason"] == "waiting_update"
+            assert decisions[name]["update"] == "stale"
+        assert decisions["A股"]["reason"] == "ineligible_strength_or_temperature"
+        for key in ("publishable_classes", "candidates", "classes", "class_decisions"):
+            assert after[key] == before[key]
+
+        midnight_host.tick(f"{report_day}T01:00:00")
+        pending = midnight_host.skill(
+            "probe", evening_board(f"{report_day}T01:01:00") | calendar,
+        )
+        assert pending["scan_required"] is True
+        assert pending["reason"] == "pending_candidates"
+        resumed = midnight_host.skill(
+            "board", evening_board(f"{report_day}T01:02:00") | calendar,
+        )
+        assert resumed["candidates"] == after["candidates"]
+        for name, market, strength, temperature in (
+            ("中国国债期货", "CFFEX", 90, "温"),
+            ("港股", "HK", 18, "凉"),
+            ("香港ETF", "HK", 17, "凉"),
+        ):
+            quote = member(
+                f"fixture-{name}", data_date=trading_day, market=market,
+                strength=strength, temperature=temperature,
+            )
+            complete = midnight_host.skill("members", membership(
+                name, f"{report_day}T01:03:00", [quote],
+            ))
+            assert complete["complete"] is True
+        midnight_host.tick(f"{report_day}T02:00:00")
+        settled = midnight_host.skill(
+            "probe", evening_board(f"{report_day}T02:01:00") | calendar,
+        )
+        assert settled["status"] == "unchanged"
+        assert settled["scan_required"] is False
+
+    with pytest.MonkeyPatch.context() as patch:
+        no_calendar_host = make_scheduled_host(tmp_path / "fixture/uncalendared", patch)
+        no_calendar_host.tick(f"{report_day}T00:00:00")
+        unverified = evening_board(f"{report_day}T00:01:00")
+        del unverified["applicability"]
+        baseline = no_calendar_host.skill("board", unverified)
+        assert baseline["publishable_classes"] == baseline["candidates"] == []
+        no_calendar_host.tick(f"{report_day}T01:00:00")
+        verified = no_calendar_host.skill(
+            "probe", evening_board(f"{report_day}T01:01:00") | calendar,
+        )
+        assert verified["scan_required"] is True
+        assert verified["reason"] in {
+            "publishable_classes_changed", "pending_candidates",
+        }
+
+
+def test_cross_midnight_mixed_market_holidays_and_negative_guards(host):
+    holiday = "2026-11-26"
+    report_day = "2026-11-27"
+    calendar = {"applicability": {"builtin": True}}
+    rows = [
+        group("美股", market="US", data_date="2026-11-25", strength=85, temperature="热"),
+        group("港股", market="HK", data_date=holiday, strength=18, temperature="凉"),
+        group("A股", market="CN", data_date=holiday, strength=55, temperature="平"),
+        group(
+            "过期美股", market="US", data_date="2026-11-24", strength=90, temperature="热",
+        ),
+        group("冲突美股", market="US", data_date=holiday, strength=90, temperature="热"),
+        group("无源港股", market="HK", data_date=holiday, strength=90, temperature="热")
+        | {"source": None},
+        group("超前港股", market="HK", data_date=report_day, strength=90, temperature="热"),
+        group(
+            "更新中A股", market="CN", data_date=holiday, strength=90, temperature="热",
+            indicator="flashing_yellow",
+        ),
+    ]
+    host.tick(f"{holiday}T16:00:00")
+    baseline = host.skill("board", board(
+        f"{holiday}T16:01:00", f"{holiday}T16:00+08:00", rows[:3],
+    ) | calendar)
+    assert baseline["candidates"] == []
+    host.tick(f"{report_day}T00:00:00")
+
+    future = board(
+        f"{report_day}T00:01:00", f"{report_day}T00:05+08:00", rows[:3],
+    ) | calendar
+    probe = host.skill("probe", future)
+    assert probe["scan_required"] is True
+    assert probe["reason"] == "unverified_page_time"
+    invalid = host.skill("board", future)
+    assert invalid["status"] == "unknown_version"
+    assert invalid.get("publishable_classes", []) == invalid["candidates"] == []
+
+    reading = board(f"{report_day}T00:01:00", f"{holiday}T17:50+08:00", rows)
+    result = host.skill("board", reading | calendar)
+    assert result["publishable_classes"] == ["美股", "港股", "A股"]
+    assert result["candidates"] == ["美股", "港股"]
+    decisions = {item["name"]: item for item in result["class_decisions"]}
+    assert decisions["过期美股"]["update"] == "stale"
+    assert decisions["过期美股"]["reason"] == "waiting_update"
+    assert decisions["冲突美股"]["reason"] == "date_conflict"
+    assert decisions["无源港股"]["reason"] == "unverified_source"
+    assert decisions["超前港股"]["reason"] == "date_conflict"
+    assert decisions["更新中A股"]["update"] == "updating"
+    assert decisions["更新中A股"]["reason"] == "updating"
+
+    host.tick(f"{report_day}T01:00:00")
+    proof = {
+        "state": "verified", "kind": "continuous", "report_date": holiday,
+        "basis_date": "2026-11-25", "source": "fixture/wrong-report-day",
+    }
+    wrong_day = host.skill("board", reading | {
+        "observed_at": f"{report_day}T01:01:00+08:00",
+        "applicability": {
+            "targets": {market: "2026-11-25" for market in ("CN", "HK", "US")},
+            "target_evidence": dict.fromkeys(("CN", "HK", "US"), proof),
+        },
+    })
+    assert wrong_day["publishable_classes"] == wrong_day["candidates"] == []
+
+    friday = "2026-12-18"
+    sunday = "2026-12-20"
+    monday = "2026-12-21"
+    weekend_rows = [
+        group("A股", market="CN", data_date=friday, strength=55, temperature="平"),
+        group("BTC", market="加密币", data_date=friday),
+        group("BTC冲突", market="加密币", data_date=sunday),
+    ]
+    host.tick(f"{sunday}T16:00:00")
+    host.tick(f"{monday}T00:00:00")
+    weekend = host.skill("board", board(
+        f"{monday}T00:01:00", f"{friday}T17:50+08:00", weekend_rows,
+    ) | calendar)
+    assert weekend["publishable_classes"] == ["A股"]
+    assert weekend["candidates"] == []
+    decisions = {item["name"]: item for item in weekend["class_decisions"]}
+    assert decisions["BTC"]["update"] == "stale"
+    assert decisions["BTC"]["reason"] == "waiting_update"
+    assert decisions["BTC冲突"]["reason"] == "date_conflict"
+
+
+def test_cross_midnight_lagging_composite_and_confirmed_ineligible_consistency(
+    tmp_path,
+):
+    trading_day = "2026-12-18"
+    prior_day = "2026-12-17"
+    report_day = "2026-12-19"
+    calendar = {"applicability": {"builtin": True}}
+    evening_page = f"{trading_day}T17:50+08:00"
+    name = "老登资产代表"
+    lagging = group(
+        name, market=None, data_date=prior_day, strength=85, temperature="热",
+    )
+
+    def read_composite(path, observed, page):
+        with pytest.MonkeyPatch.context() as patch:
+            scheduled = make_scheduled_host(path, patch)
+            scheduled.tick(f"{trading_day}T16:00:00")
+            scheduled.tick(observed[:13] + ":00:00")
+            return scheduled.skill("board", board(observed, page, [lagging]) | calendar)
+
+    midnight = f"{report_day}T00:01:00"
+    current = read_composite(tmp_path / "fixture/lagging", midnight, evening_page)
+    assert current["publishable_classes"] == []
+    assert current["candidates"] == [name]
+    [selected] = current["class_decisions"]
+    assert selected["update"] == "updated"
+    assert selected["reason"] == "selected_lagging_composite"
+    evening = read_composite(
+        tmp_path / "fixture/evening", f"{trading_day}T22:01:00", evening_page,
+    )
+    assert current["class_decisions"] == evening["class_decisions"]
+
+    old_page = read_composite(
+        tmp_path / "fixture/pre-calendar", midnight, f"{prior_day}T17:50+08:00",
+    )
+    assert old_page["publishable_classes"] == old_page["candidates"] == []
+    [stale] = old_page["class_decisions"]
+    assert stale["update"] == "stale"
+    assert stale["reason"] == "waiting_update"
+
+    with pytest.MonkeyPatch.context() as patch:
+        scheduled = make_scheduled_host(tmp_path / "fixture/ineligible", patch)
+        hk = group(
+            "港股", market="HK", data_date=trading_day, strength=18,
+            temperature="凉", version="v1",
+        )
+        scheduled.tick(f"{trading_day}T16:00:00")
+        baseline = scheduled.skill("board", board(
+            f"{trading_day}T16:01:00", f"{trading_day}T16:00+08:00",
+            [hk | {"version": "v0"}],
+        ) | calendar)
+        assert baseline["candidates"] == []
+        scheduled.tick(f"{trading_day}T22:00:00")
+        pending = scheduled.skill("board", board(
+            f"{trading_day}T22:01:00", evening_page, [hk],
+        ) | calendar)
+        assert pending["candidates"] == ["港股"]
+        scheduled.tick(f"{report_day}T00:00:00")
+        revised = hk | {"strength": 55, "temperature": "平", "indicator": None}
+        result = scheduled.skill("board", board(
+            midnight, evening_page, [revised], indicator=None,
+        ) | calendar)
+        assert result["publishable_classes"] == ["港股"]
+        assert result["candidates"] == []
+        scheduled.tick(f"{report_day}T01:00:00")
+        settled = scheduled.skill("probe", board(
+            f"{report_day}T01:01:00", evening_page, [revised], indicator=None,
+        ) | calendar)
+        assert settled["status"] == "unchanged"
+        assert settled["scan_required"] is False
 
 
 def test_hourly_visual_probe_settles_after_midnight_scan_on_unchanged_page(host):

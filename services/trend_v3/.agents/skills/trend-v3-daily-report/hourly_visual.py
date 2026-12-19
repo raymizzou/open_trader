@@ -113,12 +113,12 @@ def visual_scope(board):
 
 
 def update_status(indicator, today):
+    if indicator == "flashing_yellow":
+        return "updating"
     if not today:
         return "stale"
     if indicator == "green":
         return "updated"
-    if indicator == "flashing_yellow":
-        return "updating"
     return "unknown"
 
 
@@ -408,6 +408,28 @@ def class_target_dates(board, row, report_day, observed):
     return set(verified_market_targets(board, report_day, observed).values())
 
 
+def row_update_status(board, row, report_day, updated, observed):
+    indicator = row.get("indicator")
+    if indicator == "flashing_yellow":
+        return "updating"
+    if updated is None or observed is None or updated > observed:
+        return "stale"
+    page_day = updated.date().isoformat()
+    row_date = valid_date(row.get("row_date"))
+    targets = class_target_dates(board, row, report_day, observed)
+    if not targets or row_date is None or row_date > page_day:
+        return "unknown"
+    if row_date in targets:
+        return "updated" if indicator == "green" else "unknown"
+    if row.get("market") is None and row_date < max(targets):
+        if page_day < min(targets):
+            return "stale"
+        return "updated" if indicator == "green" else "unknown"
+    if row_date < min(targets):
+        return "stale"
+    return "unknown"
+
+
 def composite_lags_target(row, latest_target):
     row_date = valid_date(row.get("row_date"))
     return (
@@ -466,7 +488,7 @@ def applicable_class(board, row, report_day, observed):
     Observation-only legacy payloads remain readable but authorize no actions.
     """
     updated = page_time(board)
-    if updated is None:
+    if updated is None or observed is None or updated > observed:
         return False
     row_date = valid_date(row.get("row_date"))
     return (
@@ -833,7 +855,7 @@ def confirmed_ineligible_candidate(
     strength = strength_value(row.get("strength"))
     direction = verified_parent_direction(row)
     completed_direction = state.get("completed_directions", {}).get(name)
-    update = update_status(row.get("indicator"), updated.date() == observed.date())
+    update = row_update_status(board, row, report_day, updated, observed)
     return (
         completed_matches(
             state, name, key, row_date, member_targets,
@@ -900,7 +922,8 @@ def publishable_board_facts(board, raw_rows, report_day, current, updated, obser
     # Publication of independently verified parent facts does not need a second
     # page version, complete members, or a fully read board. Formal projection
     # still validates each field's source and applicable calendar separately.
-    today = updated.date() == observed.date()
+    if updated is None or observed is None or updated > observed:
+        return {}
     raw_rows = raw_rows if isinstance(raw_rows, list) else []
     names = [row.get("name") for row in raw_rows if isinstance(row, dict)]
     return {
@@ -910,7 +933,7 @@ def publishable_board_facts(board, raw_rows, report_day, current, updated, obser
         and board_text(row.get("source"))
         and strength_value(row.get("strength")) is not None
         and parse_row_signals(row)[0]
-        and today and row.get("indicator") != "flashing_yellow"
+        and row.get("indicator") != "flashing_yellow"
         and applicable_class(board, row, report_day, observed)
         and row["row_date"] <= updated.date().isoformat()
     }
@@ -1255,7 +1278,7 @@ def board_observation(state, args, board, observed):
             class_drilldown_decision(
                 state, board, row, args.day, updated, observed,
                 key=class_version_key(row, current),
-                update=update_status(row.get("indicator"), today),
+                update=row_update_status(board, row, args.day, updated, observed),
                 partial=True,
             )
             for row in observed_rows
@@ -1409,7 +1432,7 @@ def board_observation(state, args, board, observed):
         if applicable_class(board, row, args.day, observed)
     }
     updates = {
-        name: update_status(row.get("indicator"), today)
+        name: row_update_status(board, row, args.day, updated, observed)
         for name, row in rows_by_name.items()
     }
     prior_versions = (
@@ -4773,7 +4796,6 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
         )
     ):
         return "pending_candidates"
-    today = updated.date() == observed.date()
     roster = scope.get("complete_roster", {})
     changed = set(scope.get("reopened_direction_classes", ()))
     lagging_changed = []
@@ -4816,7 +4838,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
                 return "pending_candidates"
         lagging = composite_lags_target(row, latest_target)
         applicable = not lagging and applicable_class(board, row, args.day, observed)
-        update = update_status(row.get("indicator"), today)
+        update = row_update_status(board, row, args.day, updated, observed)
         lagging_targets = lagging_composite_targets(
             board, row, args.day, updated, observed, update=update,
             changed_on_page=name in lagging_changed, advanced=state.get("advanced"),
