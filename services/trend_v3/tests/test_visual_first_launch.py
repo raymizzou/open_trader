@@ -16,6 +16,20 @@ PIN = "a" * 40
 SPACE = "sp00000000"
 
 
+def test_run_daily_imports_original_owner_from_daily_owner():
+    import ast
+
+    host = Path(__file__).resolve().parents[1] / "host"
+    launcher = ast.parse((host / "run-daily.py").read_bytes())
+    modules = [
+        node.module for node in ast.walk(launcher)
+        if isinstance(node, ast.ImportFrom)
+        and any(name.name == "original_owner" for name in node.names)
+    ]
+    assert modules == ["daily_owner"] * 8
+    assert not (host / "daily_handoff.py").exists()
+
+
 def oversized_launcher_bytes(host):
     launcher = (host / "run-daily.py").read_bytes()
     if len(launcher) <= 100_000:
@@ -24,7 +38,7 @@ def oversized_launcher_bytes(host):
 
 
 @pytest.mark.parametrize("launcher_form", ["literal", "imported"])
-def test_host_prepare_loads_the_installed_space_and_packages_handoff(
+def test_host_prepare_loads_the_installed_space_and_packages_owner(
     tmp_path, monkeypatch, launcher_form,
 ):
     host = Path(__file__).resolve().parents[1] / "host"
@@ -67,7 +81,7 @@ def test_host_prepare_loads_the_installed_space_and_packages_handoff(
     )
     assert prepare.prepare(release, output, with_schedule=True) == PIN
     assert {p.name for p in output.iterdir()} == {
-        "daily_host.py", "daily_sync.py", "daily_paper.py", "daily_handoff.py",
+        "daily_host.py", "daily_sync.py", "daily_paper.py", "daily_owner.py",
         "daily_release.py", "daily_wechat_probe.py", "run-daily.py", prior_job.name,
     }
     assert prior_job.read_bytes() == original_plist
@@ -92,14 +106,14 @@ def test_host_prepare_loads_the_installed_space_and_packages_handoff(
         "class SyncDenied(ValueError): pass\nretry_sync = sync_allowed = None\n"
     )
     environment = {"HOME": str(install_home), "PATH": os.defpath}
-    for script in ("daily_host.py", "run-daily.py", "daily_handoff.py"):
+    for script in ("daily_host.py", "run-daily.py"):
         result = subprocess.run(
             [sys.executable, "-B", str(install / script), "--help"],
             capture_output=True, text=True, env=environment, timeout=10,
         )
         assert result.returncode == 0, result.stderr
     result = subprocess.run(
-        [sys.executable, "-B", "-c", "import daily_handoff, daily_wechat_probe"],
+        [sys.executable, "-B", "-c", "import daily_owner, daily_wechat_probe"],
         cwd=install, capture_output=True, text=True, env=environment, timeout=10,
     )
     assert result.returncode == 0, result.stderr
@@ -366,9 +380,8 @@ def test_scheduled_prompt_uses_unified_hourly_entry(launch_prompt, existing_repo
     assert "趋势动物Pro 的金融资产母榜" in prompt
     assert prompt.index("先读小时暂停状态") < prompt.index("金融资产母榜")
     assert "publish-report" in prompt and "held-exit-targets" in prompt
-    assert "planning-only" in prompt and "T 日 00:00" in prompt
-    assert "T 日原 tab 新确认" in prompt and "旧回复不可跨日" in prompt
-    for removed in ("08:30", "--formal", "paper_cli", "board-data API fallback"):
+    for removed in ("08:30", "--formal", "paper_cli", "planning-only",
+                    "T 日原 tab 新确认", "board-data API fallback"):
         assert removed not in prompt
 
 
@@ -384,7 +397,8 @@ def test_scheduled_prompt_mentions_probe_light_check_and_keeps_guards(launch_pro
         < prompt.index(fallback) < prompt.index(stop)
         < prompt.index("held-exit-targets")
     )
-    for removed in ("08:30", "--formal", "paper_cli", "board-data API fallback"):
+    for removed in ("08:30", "--formal", "paper_cli", "planning-only",
+                    "T 日原 tab 新确认", "board-data API fallback"):
         assert removed not in prompt
 
 

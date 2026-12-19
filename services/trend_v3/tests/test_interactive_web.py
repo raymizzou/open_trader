@@ -5,6 +5,128 @@ from http.client import IncompleteRead
 import pytest
 
 
+def test_readonly_http_two_step_grant_serves_exact_static_html_with_readonly_csp_and_no_side_effects(  # noqa: E501
+    tmp_path, monkeypatch,
+):
+    from datetime import timedelta
+    from urllib.parse import urlencode
+
+    from test_paper_approval import approval_case
+    from test_paper_crypto_plan import DAY, NOW
+
+    from trend_v3 import interactive_web
+
+    service, reader, http = approval_case(tmp_path)
+    body = reader.read_bytes()
+    date = f"/reports/{DAY}"
+    grant = service.signer.sign_grant(
+        report_date=DAY, issued_at=NOW, expires_at=NOW + timedelta(minutes=15),
+    )
+    with running_server(service) as request:
+        assert request("GET", date)[0] == 403
+        assert request("GET", date + "?grant=invalid")[0] == 403
+        code, headers, raw = request("GET", date + "?" + urlencode({"grant": grant}))
+        assert (code, headers["Location"], raw) == (303, date, b"")
+        cookie = headers["Set-Cookie"]
+        assert "HttpOnly" in cookie and "SameSite=Lax" in cookie
+        auth = {"Cookie": cookie.split(";", 1)[0]}
+        code, headers, raw = request("GET", date, headers=auth)
+        assert (code, raw) == (200, body)
+        assert headers["Cache-Control"] == "no-store"
+        assert headers["Referrer-Policy"] == "no-referrer"
+        assert headers["X-Frame-Options"] == "DENY"
+        policy = headers["Content-Security-Policy"]
+        assert all(f"{rule} 'none'" in policy for rule in (
+            "default-src", "form-action", "base-uri", "frame-ancestors",
+        ))
+        assert "nonce-" not in policy and "connect-src 'self'" not in policy
+        assert request("GET", f"/api/reports/{DAY}/state", headers=auth)[0] == 404
+        code, headers, _ = request("POST", "/api/approvals/decide", b"{}", auth)
+        assert (code, headers["Allow"]) == (405, "GET")
+        reader.write_bytes(body + b"tampered")
+        assert request("GET", date, headers=auth)[0] == 404
+        reader.write_bytes(body)
+        monkeypatch.setattr(interactive_web, "is_allowed_client_ip", lambda _: False)
+        assert request("GET", date, headers=auth)[0] == 403
+    assert not service.database.parent.exists()
+    assert http.calls == [] and reader.read_bytes() == body
+
+
+def test_supervisor_plans_without_feishu_and_reconciles_cross_day_post_close_unknown_orders(  # noqa: E501
+    tmp_path, monkeypatch,
+):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from test_paper_approval import approval_case, request_for
+    from test_paper_crypto_exec import binance_writes, fill_orders
+    from test_paper_crypto_exit import prepare_exits, publish_fixture
+    from test_paper_crypto_plan import DAY, NOW
+
+    from trend_v3.interactive_web import Supervisor
+    from trend_v3.paper_store import readonly_store
+
+    clock = SimpleNamespace(now=NOW)
+    service, _, http = approval_case(tmp_path, clock=lambda: clock.now)
+    plan = service.inspect_report(DAY)
+    [item] = plan["items"]
+    fill_orders(http, {"BTCUSDT": (62101, "0.0022", "198")})
+    order = "/fapi/v1/order"
+    transmit, query = ("POST", order), ("GET", order)
+    submit, find = http.responses[transmit], http.responses[query]
+
+    def lost_response(params):
+        submit(params)
+        raise TimeoutError("lost original response")
+
+    http.responses[transmit] = lost_response
+    http.responses[query] = TimeoutError()
+    assert service.decide(**request_for(item, plan))["item"]["state"] == "unknown"
+    publish_fixture(tmp_path, prepare_exits(service.config.data_root, NOW, "v03", []))
+    clock.now += timedelta(days=3)
+    today = clock.now.date().isoformat()
+    assert today != DAY
+    publish_fixture(tmp_path, prepare_exits(
+        service.config.data_root, clock.now, "v01", [],
+    ))
+    http.responses[query] = find
+    old, _ = service._current(DAY)
+    scope = {"date": DAY, "owner": old["owner"], "id": old["session"],
+             "kind": "scheduled"}
+    before = len(http.calls)
+    with service._live(scope, DAY) as entry:
+        entry.reconcile(old["id"], pending_only=True, now=clock.now)
+    assert len(http.calls) == before
+
+    def tick():
+        supervisor = Supervisor(service, startup_pin="test", notifier=None)
+        supervisor.maintenance_wake.wait = lambda _: supervisor.stop()
+        supervisor._maintain()
+
+    calls = []
+    refresh = service.refresh_report
+
+    def intermittent_refresh(date, *, now):
+        calls.append(date)
+        if len(calls) == 1:
+            raise OSError("display unavailable")
+        return refresh(date, now=now)
+
+    monkeypatch.setattr(service, "refresh_report", intermittent_refresh)
+    assert service.pending_receipt_days() == {DAY}
+    tick()
+    assert service._current(today)[0]["owner"] == f"interactive-{today}"
+    assert DAY in service.pending_display_refreshes
+    with readonly_store(service.database) as db:
+        assert db.execute("SELECT state, order_id, plan FROM attempts").fetchall() == [
+            ("filled", "62101", old["id"]),
+        ]
+    assert [path for path, _ in binance_writes(http)].count(order) == 1
+    assert service.pending_receipt_days() == set()
+    tick()
+    assert DAY not in service.pending_display_refreshes and calls.count(DAY) == 2
+
+
 def test_bind_guard_allows_loopback_and_tailscale_ips_and_rejects_wildcard_or_lan():
     from types import SimpleNamespace
 
@@ -30,17 +152,13 @@ def test_bind_guard_allows_loopback_and_tailscale_ips_and_rejects_wildcard_or_la
             )
 
 
-def test_http_auth_requires_valid_grant_or_tailscale_login_and_blocks_cross_site_post(
-    tmp_path,
-):
+def test_http_auth_requires_valid_grant_or_tailscale_login(tmp_path):
     from dataclasses import replace
-    from datetime import timedelta
-    from urllib.parse import urlencode
 
     from test_paper_approval import approval_case
-    from test_paper_crypto_plan import DAY, NOW
+    from test_paper_crypto_plan import DAY
 
-    service, _, _ = approval_case(tmp_path)
+    service, reader, _ = approval_case(tmp_path)
     service.config = replace(
         service.config,
         external_base_url="https://report.example.invalid",
@@ -48,62 +166,31 @@ def test_http_auth_requires_valid_grant_or_tailscale_login_and_blocks_cross_site
         allowed_tailscale_users=("operator@example.invalid",),
     )
     report = f"/reports/{DAY}"
-    state = f"/api/reports/{DAY}/state"
     with running_server(service) as request:
         assert request("GET", report)[0] == 403
         assert request("GET", report + "?grant=forged")[0] == 403
-        assert (
-            request(
-                "GET",
-                state,
-                headers={"Tailscale-User-Login": "someone@example.invalid"},
-            )[0]
-            == 403
-        )
-        status, _, _ = request(
-            "GET",
-            state,
-            headers={"Tailscale-User-Login": "Operator@Example.Invalid"},
-        )
-        assert status == 200
-        grant = service.signer.sign_grant(
-            report_date=DAY,
-            issued_at=NOW,
-            expires_at=NOW + timedelta(hours=1),
-        )
-        status, headers, _ = request("GET", report + "?" + urlencode({"grant": grant}))
-        assert (status, headers["Location"]) == (303, report)
-        cookie = headers["Set-Cookie"]
-        assert all(
-            value in cookie
-            for value in ("trend_v3_grant=", "HttpOnly", "SameSite=Lax", "Secure")
-        )
-        auth = {"Cookie": cookie.split(";", 1)[0]}
-        assert request("GET", state, headers=auth)[0] == 200
-        route = "/api/approvals/decide"
-        for extra in (
-            {"Content-Type": "text/plain"},
-            {"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
-            {
-                "Content-Type": "application/json",
-                "Origin": "https://other.example.invalid",
-            },
+        assert request("GET", report, headers={
+            "Tailscale-User-Login": "someone@example.invalid",
+        })[0] == 403
+        status, _, body = request("GET", report, headers={
+            "Tailscale-User-Login": "Operator@Example.Invalid",
+        })
+        assert (status, body) == (200, reader.read_bytes())
+        cookie = grant_cookie(request, service, report)
+        assert request("GET", report, headers=cookie)[0] == 200
+        assert request("GET", f"/api/reports/{DAY}/state", headers=cookie)[0] == 404
+        for origin in (
+            "https://other.example.invalid", "https://report.example.invalid",
         ):
-            status, headers, _ = request("POST", route, b"{}", auth | extra)
-            assert status in {403, 415}
+            status, headers, _ = request(
+                "POST", "/api/approvals/decide", b"{}",
+                cookie | {"Origin": origin},
+            )
+            assert (status, headers["Allow"]) == (405, "GET")
             assert not any(key.lower().startswith("access-control-") for key in headers)
-        assert (
-            request(
-                "POST",
-                route,
-                b" " * 16385,
-                auth | {"Content-Type": "application/json"},
-            )[0]
-            == 413
-        )
 
 
-def running_server(service, *, notifier=None):
+def running_server(service):
     from contextlib import contextmanager
     from http.client import HTTPConnection
     from threading import Thread
@@ -121,8 +208,7 @@ def running_server(service, *, notifier=None):
 
     @contextmanager
     def bound_request():
-        options = {} if notifier is None else {"notifier": notifier}
-        with build_server(service, port=0, **options) as server:
+        with build_server(service, port=0) as server:
             request.port = server.server_port
             thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
             thread.start()
@@ -204,11 +290,9 @@ def grant_cookie(request, service, report):
     return {"Cookie": headers["Set-Cookie"].split(";", 1)[0]}
 
 
-def test_get_report_embeds_controls_inside_entry_positive_and_v1_cards_without_top_banner_or_disk_mutation(  # noqa: E501
+def test_get_report_preserves_existing_v1_cards_without_controls_or_disk_mutation(
     tmp_path,
 ):
-    import re
-
     from test_paper_approval import approval_case
     from test_paper_entry import DAY
 
@@ -217,75 +301,33 @@ def test_get_report_embeds_controls_inside_entry_positive_and_v1_cards_without_t
     target = f"/reports/{DAY}"
     with running_server(service) as request:
         auth = grant_cookie(request, service, target)
-        status, headers, raw = request("GET", target, headers=auth)
-    assert status == 200
-    rendered = raw.decode()
+        status, _, raw = request("GET", target, headers=auth)
+    assert (status, raw) == (200, original)
     assert reader.read_bytes() == original
-    positive = re.search(r'<div class="entry-positive">.*?</ul>', rendered, re.S)[0]
-    watch = re.search(r'<details class="entry-watch">.*?</details>', rendered, re.S)[0]
-    v1 = re.search(r'<section id="short">.*?</section>', rendered, re.S)[0]
-    surfaces = [
-        re.search(r"<article[^>]*>.*?interactive-order-box.*?</article>", card, re.S)
-        for card in (positive, v1)
-    ]
-    assert all(surface is not None for surface in surfaces), surfaces
-    for card, surface in zip((positive, v1), surfaces, strict=True):
-        assert re.search(
-            r'<li class="asset reader-card">.*?interactive-order-box.*?</li>',
-            card,
-            re.S,
-        )
-        assert "【同意】" in surface[0] and "【拒绝】" in surface[0]
-    assert rendered.count('<details class="class-row" open>') == 2
-    assert "interactive-order-box" not in watch
-    assert (
-        "interactive-order-box"
-        not in rendered.split('<main id="report"')[0].split("<body>")[1]
-    )
-    assert rendered.count('class="interactive-order-box"') == 2
-    nonce = re.search(r'<script nonce="([^"]+)">', rendered)[1]
-    assert f"'nonce-{nonce}'" in headers["Content-Security-Policy"]
-    assert "fetch(" in rendered
+    assert not service.database.exists()
+    for section in (b'entry-positive', b'entry-watch', b'id="short"'):
+        assert section in raw
+    assert b"interactive-order-box" not in raw and b"fetch(" not in raw
 
 
-def test_post_decide_returns_live_receipt_and_updates_subsequent_get_in_place(tmp_path):
+def test_http_post_rejects_valid_decision_without_placing_order(tmp_path):
     import json
 
     from test_paper_approval import approval_case, request_for
-    from test_paper_crypto_exec import binance_writes, fill_orders
+    from test_paper_crypto_exec import binance_writes
     from test_paper_entry import DAY
 
-    def fills(http):
-        fill_orders(http, {"BTCUSDT": (62101, "0.0022", "198")})
-
-    service, _, http = approval_case(tmp_path, prepare=fills)
+    service, _, http = approval_case(tmp_path)
+    plan = service.inspect_report(DAY)
+    [item] = plan["items"]
     report = f"/reports/{DAY}"
-    state = f"/api/reports/{DAY}/state"
     with running_server(service) as request:
         auth = grant_cookie(request, service, report)
-        status, _, raw = request("GET", state, headers=auth)
-        assert status == 200
-        inspection = json.loads(raw)
-        [item] = inspection["items"]
-        payload = json.dumps(request_for(item, inspection)).encode()
-        route = "/api/approvals/decide"
-        headers = auth | {
-            "Content-Type": "application/json",
-            "Sec-Fetch-Site": "same-origin",
-        }
-        status, _, raw = request("POST", route, payload, headers)
-        assert status == 200
-        result = json.loads(raw)
-        assert result["item"]["order_id"] == "62101"
-        assert 'class="interactive-order-box"' in result["box_html"]
-        assert "全部成交" in result["box_html"]
-        assert "data-action=" not in result["box_html"]
-        status, _, raw = request("GET", state, headers=auth)
-        assert status == 200
-        [current] = json.loads(raw)["items"]
-        assert current == result["item"]
-        assert request("POST", route, payload, headers)[0] == 200
-    assert sum(path == "/fapi/v1/order" for path, _ in binance_writes(http)) == 1
+        payload = json.dumps(request_for(item, plan)).encode()
+        status, headers, _ = request("POST", "/api/approvals/decide", payload, auth)
+        assert (status, headers["Allow"]) == (405, "GET")
+    assert not binance_writes(http)
+    assert service.inspect_report(DAY)["items"][0]["state"] == "actionable"
 
 
 def test_supervisor_dispatches_preopen_order_at_open_and_drains_on_pin_change(tmp_path):
@@ -385,10 +427,8 @@ def test_supervisor_dispatches_preopen_order_at_open_and_drains_on_pin_change(tm
         thread.join(timeout=5)
 
 
-def test_served_verified_reader_csp_allows_nonce_and_same_origin_fetch(tmp_path):
-    import re
+def test_served_verified_reader_preserves_inline_readonly_csp(tmp_path):
     from hashlib import sha256
-    from html import unescape
 
     from test_daily_report_layout import render
     from test_paper_approval import approval_case
@@ -410,69 +450,18 @@ def test_served_verified_reader_csp_allows_nonce_and_same_origin_fetch(tmp_path)
         status, headers, raw = request("GET", target, headers=auth)
     assert status == 200
     assert reader.read_bytes() == original
-    document = raw.decode()
-    nonce = re.search(r'<script nonce="([^"]+)">', document)[1]
-    metas = re.findall(
-        r'<meta http-equiv="Content-Security-Policy" content="([^"]+)"\s*/?>',
-        document,
-        re.I,
-    )
-    assert metas
-    for policy in [headers["Content-Security-Policy"], *map(unescape, metas)]:
-        assert f"script-src 'nonce-{nonce}'" in policy
-        assert "connect-src 'self'" in policy
-        assert "form-action 'none'" not in policy
+    assert raw == original
+    assert b"form-action 'none'" in raw
     assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
-    assert all("frame-ancestors" not in policy for policy in metas)
-
-
-def test_actionable_equity_and_crypto_cards_disclose_submit_timing(tmp_path):
-    import re
-    from datetime import datetime
-
-    from test_paper_approval import approval_case
-    from test_paper_entry import DAY
-
-    cutoff = datetime.fromisoformat(f"{DAY}T09:29:00-05:00")
-    service, reader, _ = approval_case(tmp_path, eth=True, stock=True, cutoff=cutoff)
-    verified_reader(service, reader, equity=True)
-    target = f"/reports/{DAY}"
-    with running_server(service) as request:
-        auth = grant_cookie(request, service, target)
-        status, _, raw = request("GET", target, headers=auth)
-    assert status == 200
-    cards = re.findall(r"<article[^>]*>.*?</article>", raw.decode(), re.S)
-    for code, disclosure in (
-        (
-            "ABC",
-            "开盘前点【同意】入盘前队列待开盘自动报单；"
-            "开盘后在同一交易日窗口内点【同意】将即时复核并提交模拟市价单。",
-        ),
-        (
-            "BTC-USD",
-            "7×24 窗口内点【同意】将即时核验 1x 杠杆并提交 "
-            "U 本位模拟市价单；窗口截止后确认失效。",
-        ),
-    ):
-        [card] = [
-            card
-            for card in cards
-            if f'class="reader-name">{code} ' in card
-            and 'data-action="approve"' in card
-        ]
-        note = f'<p class="interactive-timing-note">{disclosure}</p>'
-        assert note in card
-        assert card.index(note) < card.index('data-action="approve"')
+    assert "nonce" not in headers["Content-Security-Policy"]
 
 
 def test_reconciled_reader_card_uses_one_order_for_both_observation_paths(tmp_path):
-    import re
     from copy import deepcopy
 
+    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
     from test_paper_approval import approval_case
     from test_paper_entry import DAY, save_bridge_fixture
-
-    from trend_v3.interactive_web import augment_report_html
 
     service, reader, _ = approval_case(tmp_path)
     projection, selection, info = service.latest_report(DAY)
@@ -498,27 +487,18 @@ def test_reconciled_reader_card_uses_one_order_for_both_observation_paths(tmp_pa
         "/long/0/searchable/0",
     }
 
-    def positive(state):
-        document = augment_report_html(original, state, nonce="test-nonce").decode()
-        return re.search(r'<div class="entry-positive">.*?</ul>', document, re.S)[0]
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(inspection, now=service.clock()) == "om_1"
+    import json
 
-    rendered = positive(inspection)
-    assert rendered.count('class="interactive-order-box"') == 1
-    assert (
-        rendered.count('data-action="approve"')
-        == rendered.count('data-action="deny"')
-        == 1
-    )
-    same_order = [
-        item | {"observation_paths": [path]} for path in item["observation_paths"]
-    ]
-    assert 'data-action="approve"' in positive(inspection | {"items": same_order})
-    conflicting = [same_order[0], same_order[1] | {"item_id": "different-order"}]
-    assert 'data-action="approve"' not in positive(inspection | {"items": conflicting})
+    approve, deny = decision_buttons(json.loads(http.messages[0]["content"]))
+    assert approve["value"]["item_id"] == deny["value"]["item_id"] == item["item_id"]
+    assert reader.read_bytes() == original
 
 
 @pytest.mark.parametrize("failure", [OSError, IncompleteRead])
-def test_web_decision_patches_feishu_and_keeps_receipt_on_patch_failure(
+def test_feishu_decision_updates_card_and_keeps_receipt_on_patch_failure(
     tmp_path, failure
 ):
     import json
@@ -545,21 +525,26 @@ def test_web_decision_patches_feishu_and_keeps_receipt_on_patch_failure(
     inspection = service.inspect_report(DAY)
     assert notifier.notify_if_needed(inspection, now=service.clock()) == "om_1"
     [item] = inspection["items"]
-    with running_server(service, notifier=notifier) as request:
-        headers = grant_cookie(request, service, f"/reports/{DAY}") | {
-            "Content-Type": "application/json",
-        }
-        route = "/api/approvals/decide"
-        payload = json.dumps(request_for(item, inspection))
-        status, _, raw = request("POST", route, payload, headers)
-        assert status == 200 and json.loads(raw)["item"]["order_id"] == "62101"
+    from dataclasses import replace
+
+    from test_feishu_ws import action_frame
+
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    payload = request_for(item, inspection)
+    with FeishuCardActionHandler(service, notifier) as handler:
+        handler.handle(action_frame(payload), lambda _: None)
+        assert handler.wait_idle()
         [(message_id, card)] = http.patches
         assert message_id == "om_1" and not decision_buttons(card)
         body = json.dumps(card, ensure_ascii=False)
         assert "全部成交" in body and "无触发开仓或平仓/止盈信号" not in body
         http.fail = True
-        status, _, raw = request("POST", route, payload, headers)
-        assert status == 200 and json.loads(raw)["idempotent"] is True
+        handler.handle(action_frame(payload), lambda _: None)
+        assert handler.wait_idle()
+    receipt = service.inspect_report(DAY)["items"][0]
+    assert receipt["order_id"] == "62101" and receipt["state"] == "filled"
     assert sum(path == "/fapi/v1/order" for path, _ in binance_writes(broker)) == 1
 
 

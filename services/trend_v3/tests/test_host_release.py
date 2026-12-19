@@ -39,6 +39,7 @@ def snapshot(env, sha):
 
 
 def run(env, *argv):
+    assert Path(env.path.split(os.pathsep)[0], "launchctl").is_file()
     result = subprocess.run(
         [sys.executable, str(HOST / "release.py"), "--home", str(env.home),
          "--repo", str(env.repo), *argv],
@@ -54,7 +55,7 @@ def write_json(path, value):
 
 
 @pytest.fixture
-def mini(tmp_path):
+def mini(tmp_path, monkeypatch, request):
     home = tmp_path.resolve() / "home"
     config = home / ".config/trend-animals"
     releases = config / "skill-releases"
@@ -74,6 +75,10 @@ def mini(tmp_path):
         '[project]\nrequires-python = ">=3.12"\ndependencies = []\n'
     )
     (package / "__init__.py").write_text("VERSION = 1\n")
+    if not getattr(request, "param", False):
+        (service / "host").mkdir()
+        (service / "host/daily_owner.py").write_text("# collection owner\n")
+        (package / "interactive_web.py").write_text("# static reader\n")
     sha = commit(repo, "active release")
     today = datetime.now(TAIPEI).date()
     env = SimpleNamespace(
@@ -97,6 +102,8 @@ def mini(tmp_path):
         "EnvironmentVariables": {"TZ": "Asia/Taipei"},
         "StartCalendarInterval": [{"Minute": 0}],
     }))
+    install_fake_launchd(env)
+    monkeypatch.setenv("PATH", env.path)
     return env
 
 
@@ -870,6 +877,8 @@ def test_switch_apply_updates_pin_sop_and_writes_verified_backup(mini):
 
 
 def install_fake_launchd(mini):
+    if hasattr(mini, "launch_log"):
+        return
     binaries = mini.home.parent / "bin"
     binaries.mkdir()
     mini.path = f"{binaries}{os.pathsep}{mini.path}"
@@ -886,6 +895,10 @@ verb, target, *args = sys.argv[1:]
 root = Path(__file__).resolve().parents[1]
 with (root / "launch.log").open("a") as log:
     print(verb, file=log)
+with (root / "launch-targets.log").open("a") as log:
+    pin = root / "home/.config/trend-animals/daily_release.py"
+    binding = pin.read_text().splitlines()[1] if pin.is_file() else "PIN missing"
+    print(verb, target, binding, file=log)
 loaded = root / "loaded.plist"
 if verb == "bootout":
     loaded.unlink(missing_ok=True)
@@ -947,7 +960,7 @@ def host_upgrade(mini, *, lifecycle=False):
     mini.plist.chmod(0o600)
     mini.loaded.write_bytes(mini.plist.read_bytes())
     target_host = mini.service / "host"
-    target_host.mkdir()
+    target_host.mkdir(exist_ok=True)
     prepare = (HOST / "prepare.py").read_text()
     if lifecycle:
         fixture = (
@@ -963,7 +976,7 @@ def host_upgrade(mini, *, lifecycle=False):
         prepare = prepare.replace(baseline, digest)
     (target_host / "prepare.py").write_text(prepare)
     for name in (
-        "daily_sync.py", "daily_host.py", "daily_paper.py", "daily_handoff.py",
+        "daily_sync.py", "daily_host.py", "daily_paper.py", "daily_owner.py",
         "daily_wechat_probe.py",
     ):
         (target_host / name).write_text(f"# target {name}\n")
@@ -971,6 +984,78 @@ def host_upgrade(mini, *, lifecycle=False):
         f"#!{sys.executable}\nfrom daily_release import SPACE_ID\n"
     )
     return next_release(mini)
+
+
+@pytest.mark.parametrize("mini", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("trigger", "old_bytes"),
+    [
+        ("--sync-host", b"# installed legacy script\n"),
+        ("--with-lifecycle", None),
+        ("--with-schedule", b"# restored from a historical backup\n"),
+    ],
+)
+def test_switch_retires_daily_handoff_installs_daily_owner_and_rollback_stops_all_legacy_services(  # noqa: E501
+    mini, trigger, old_bytes,
+):
+    target = host_upgrade(mini, lifecycle=trigger == "--with-lifecycle")
+    retired = mini.config / "daily_handoff.py"
+    owner = mini.config / "daily_owner.py"
+    if old_bytes is not None:
+        retired.write_bytes(old_bytes)
+        retired.chmod(0o640)
+    notice = mini.state / f"{mini.today}.paper-handoff.json"
+    journal = mini.state / f"{mini.today}.paper-handoff-sends.json"
+    sent = {"status": "requested", "request_outcome": "sent"}
+    unknown = sent | {"request_outcome": "unknown"}
+    write_json(notice, sent)
+    write_json(journal, {"v01:execution": unknown})
+
+    # The persisted send journal is authoritative even when its notice is stale.
+    code, blocked = run(mini, "switch", target, trigger)
+    assert code == 1, blocked
+    assert "paper-handoff-sends" in json.dumps(blocked)
+    assert json.loads(journal.read_bytes()) == {"v01:execution": unknown}
+    write_json(journal, {"v01:execution": sent})
+    evidence = {path: path.read_bytes() for path in (notice, journal)}
+
+    code, candidate = run(mini, "switch", target, trigger)
+    assert code == 0, candidate
+    assert candidate["retired_files"] == [retired.name]
+    assert owner.name in candidate["files"]
+    assert retired.exists() == (old_bytes is not None)
+
+    code, applied = run(mini, "switch", target, trigger, "--apply")
+    assert code == 0, applied
+    assert not retired.exists()
+    assert owner.read_bytes() == b"# target daily_owner.py\n"
+    backup = Path(applied["backup_dir"])
+    manifest = json.loads((backup / "backup-manifest.json").read_bytes())
+    assert retired.name not in manifest["unchanged_baseline"]
+    prior = manifest["prior_changed_files"][retired.name]
+    assert prior["present"] == (old_bytes is not None)
+    if old_bytes is not None:
+        assert (backup / retired.name).read_bytes() == old_bytes
+        assert prior["mode"] == "0640"
+        assert prior["sha256"] == hashlib.sha256(old_bytes).hexdigest()
+
+    code, rolled_back = run(mini, "rollback", "--reload-launchd", "--apply")
+    assert code == 0, rolled_back
+    labels = ["com.ray.trend-v3-interactive", "com.ray.trend507-sync",
+              "com.ray.trend507-daily"]
+    assert rolled_back["legacy_services_stopped"] == labels
+    assert rolled_back["launchd_bootstrapped"] is False
+    calls = (mini.home.parent / "launch-targets.log").read_text().splitlines()
+    assert calls == [
+        f"bootout gui/{os.getuid()}/{label} PIN = {target!r}" for label in labels
+    ]
+    assert not owner.exists()
+    if old_bytes is not None:
+        assert retired.read_bytes() == old_bytes
+        assert retired.stat().st_mode & 0o777 == 0o640
+    else:
+        assert not retired.exists()
+    assert {path: path.read_bytes() for path in evidence} == evidence
 
 
 def test_switch_apply_sync_host_lifecycle_schedule_and_launchd_reload(mini):
@@ -987,7 +1072,7 @@ def test_switch_apply_sync_host_lifecycle_schedule_and_launchd_reload(mini):
     assert code == 0, result
     assert probe_state.read_bytes() == saved_probe
     for name in ("run-daily.py", "daily_sync.py", "daily_host.py", "daily_paper.py",
-                 "daily_handoff.py", "daily_wechat_probe.py"):
+                 "daily_owner.py", "daily_wechat_probe.py"):
         source = mini.releases / target / "services/trend_v3/host" / name
         assert (mini.config / name).read_bytes() == source.read_bytes()
     expected_lifecycle = (
@@ -1005,7 +1090,8 @@ def test_switch_apply_sync_host_lifecycle_schedule_and_launchd_reload(mini):
     backup = json.loads(manifest.read_text())
     assert set(backup["prior_changed_files"]) == {
         "run-daily.py", "daily_sync.py", "daily_host.py", "daily_paper.py",
-        "daily_handoff.py", "daily_wechat_probe.py", "daily_lifecycle.py",
+        "daily_handoff.py", "daily_owner.py", "daily_wechat_probe.py",
+        "daily_lifecycle.py",
         "daily_release.py", "daily-report-sop.md", mini.plist.name,
     }
     assert backup["launchd_reloaded"] is True

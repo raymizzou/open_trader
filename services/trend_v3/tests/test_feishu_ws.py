@@ -11,7 +11,6 @@ from threading import Event, Thread
 
 import pytest
 from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
-from test_interactive_web import grant_cookie, running_server
 from test_paper_approval import approval_case, request_for
 from test_paper_crypto_exec import binance_writes, fill_orders
 from test_paper_crypto_plan import NOW
@@ -151,8 +150,150 @@ def ack_toast(ack):
     return json.loads(base64.b64decode(response["data"]))["toast"]
 
 
+@pytest.mark.parametrize("mode", ["withdraw-first", "submitted", "legacy-v01"])
+def test_preopen_withdraw_persists_consistently_is_mutually_exclusive_and_surfaces_rejection_on_card(  # noqa: E501
+    tmp_path, monkeypatch, capsys, mode,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from test_paper_approval import seed_legacy_v01
+    from test_paper_crypto_exec import FilledOpenD
+
+    from trend_v3 import paper_cli
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+    from trend_v3.paper_approval import ApprovalService
+    from trend_v3.paper_entry import PaperEntry
+    from trend_v3.paper_store import readonly_store
+
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    clock = SimpleNamespace(now=opens - timedelta(seconds=20))
+    sdk = FilledOpenD()
+    service, reader, _ = approval_case(
+        tmp_path, stock=True, sdk=sdk, cutoff=clock.now, clock=lambda: clock.now,
+    )
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    if mode == "legacy-v01":
+        old, _, _, _ = seed_legacy_v01(tmp_path, service, reader, clock.now)
+    reject_patch = Event()
+
+    class Transport(CardHTTP):
+        def request(self, url, body, headers, timeout, *, method="POST"):
+            if method == "PATCH" and reject_patch.is_set():
+                return {"code": 503}
+            return super().request(url, body, headers, timeout, method=method)
+
+    http = Transport()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    plan = service.inspect_report(DAY)
+    if mode == "legacy-v01":
+        assert plan["revision"] == "v01" and plan["plan_id"] == old["id"]
+        assert not old["owner"].startswith("interactive-")
+    stock = next(item for item in plan["items"] if item["code"] == "US.ABC")
+    assert notifier.notify_if_needed(plan, now=clock.now) == "om_1"
+    ack = []
+    with FeishuCardActionHandler(service, notifier) as handler:
+        handler.handle(action_frame(request_for(stock, plan)), ack.append)
+        assert ack_toast(ack[-1])["type"] == "info" and handler.wait_idle()
+        [button] = [
+            button for button in decision_buttons(http.patches[-1][1])
+            if button["value"]["action"] == "withdraw"
+        ]
+        withdraw = button["value"]
+        handler.handle(action_frame(withdraw | {"action": "approve"}), ack.append)
+        assert ack_toast(ack[-1])["type"] == "error"
+        if mode == "submitted":
+            clock.now = opens
+            [filled] = service.dispatch_due_openings(DAY)
+            assert filled["state"] == "filled"
+            settled = service.inspect_report(DAY)
+            [prior] = [row for row in settled["items"]
+                       if row["item_id"] == stock["item_id"]]
+            assert notifier.sync_latest_card(settled, now=clock.now)
+            reject_patch.set()
+            handler.handle(action_frame(withdraw), ack.append)
+            assert ack_toast(ack[-1])["type"] == "error"
+            assert handler.wait_idle()
+            previous_card = json.dumps(http.patches[-1][1], ensure_ascii=False)
+            assert "撤回未生效" not in previous_card
+            reject_patch.clear()
+            assert notifier.sync_latest_card(service.inspect_report(DAY), now=clock.now)
+        else:
+            started, opening_started, release = Event(), Event(), Event()
+            original = PaperEntry.record_reply
+
+            def pause(entry, plan_id, reply, *, now):
+                result = original(entry, plan_id, reply, now=now)
+                if reply["decision"] == "withdraw":
+                    assert result["recorded"]
+                    started.set()
+                    assert release.wait(5)
+                return result
+
+            def dispatch():
+                opening_started.set()
+                return service.dispatch_due_openings(DAY)
+
+            monkeypatch.setattr(PaperEntry, "record_reply", pause)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                handler.handle(action_frame(withdraw), ack.append)
+                assert ack_toast(ack[-1])["type"] == "info"
+                try:
+                    assert started.wait(5)
+                    clock.now = opens
+                    dispatched = pool.submit(dispatch)
+                    assert opening_started.wait(5)
+                finally:
+                    release.set()
+                assert dispatched.result(timeout=5) == []
+                assert handler.wait_idle()
+
+    restarted = ApprovalService(
+        service.config, service.signer, broker_factory=service.broker_factory,
+        clock=service.clock,
+    )
+    if mode == "submitted":
+        assert len(sdk.writes) == 1
+        patch = json.dumps(http.patches[-1][1], ensure_ascii=False)
+        assert "撤回未生效" in patch and "全部成交" in patch
+        [item] = [row for row in restarted.inspect_report(DAY)["items"]
+                  if row["item_id"] == stock["item_id"]]
+        assert (item["order_id"], item["filled"]) == (
+            prior["order_id"], prior["filled"],
+        )
+        assert item["order_id"] and item["state"] == "filled"
+    else:
+        with readonly_store(service.database) as db:
+            assert db.execute(
+                "SELECT state, reason FROM decisions WHERE plan=? AND item=?",
+                (plan["plan_id"], stock["item_id"]),
+            ).fetchone() == ("withdrawn", "ray_withdrawn")
+            assert db.execute(
+                "SELECT quantity FROM approvals WHERE plan=? AND item=?",
+                (plan["plan_id"], stock["item_id"]),
+            ).fetchone() == ("0",)
+        [item] = [row for row in restarted.inspect_report(DAY)["items"]
+                  if row["item_id"] == stock["item_id"]]
+        assert (item["state"], item["reason"]) == ("withdrawn", "ray_withdrawn")
+        assert restarted.dispatch_due_openings(DAY) == [] and sdk.writes == []
+        assert "已撤回" in json.dumps(http.patches[-1][1], ensure_ascii=False)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+        monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.now)
+        assert paper_cli.main(["--report-date", DAY, "status"]) == 0
+        status = json.loads(capsys.readouterr().out)
+        assert status["report_version"] == plan["revision"]
+        assert (stock["code"], "withdrawn", "ray_withdrawn") in {
+            (row["code"], row["state"], row.get("reason"))
+            for row in status["results"]
+        }
+
+
 @pytest.mark.parametrize("version", [1, 2])
-def test_card_ack_precedes_order_and_syncs_web_without_duplicate(tmp_path, version):
+def test_card_ack_precedes_order_and_updates_receipt_without_duplicate(
+    tmp_path, version,
+):
     from trend_v3.feishu_ws import FeishuCardActionHandler
 
     def fills(http):
@@ -180,20 +321,11 @@ def test_card_ack_precedes_order_and_syncs_web_without_duplicate(tmp_path, versi
         [(message_id, updated)] = http.patches
         assert message_id == "om_1" and not decision_buttons(updated)
         assert "全部成交" in json.dumps(updated, ensure_ascii=False)
-        with running_server(service) as request:
-            auth = grant_cookie(request, service, f"/reports/{DAY}")
-            code, _, raw = request("GET", f"/api/reports/{DAY}/state", headers=auth)
-            assert code == 200 and json.loads(raw)["items"][0]["order_id"] == "62101"
-            _, _, raw = request(
-                "POST",
-                "/api/approvals/decide",
-                json.dumps(value),
-                auth
-                | {
-                    "Content-Type": "application/json",
-                },
-            )
-            assert json.loads(raw)["idempotent"] is True
+        handler.handle(action_frame(value, version=version), accepted.append)
+        assert ack_toast(accepted[-1])["type"] == "info"
+        assert handler.wait_idle(timeout=5)
+        receipt = service.inspect_report(DAY)["items"][0]
+        assert (receipt["state"], receipt["order_id"]) == ("filled", "62101")
         assert sum(path == "/fapi/v1/order" for path, _ in binance_writes(broker)) == 1
 
 

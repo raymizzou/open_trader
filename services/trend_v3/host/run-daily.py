@@ -381,15 +381,6 @@ def hourly_prompt(
         "按实际原 tab 启动时间 closeout。"
         "只有时间标签而无可刊用事实时不发布，等下一轮。"
         "夜间日报采集仅本轮已授权视觉来源，零 API、零核价，不修改收藏。"
-        "独立主机规划通知后的只读模拟规划按同版模拟盘 Skill 既有权限核验，"
-        "不扩趋势动物 API 范围。"
-        "日报上传本身不授予订单权限。可信主机发 planning-only 通知后，"
-        "可在同一原 tab 用同版 plan 生成并展示 T 日待确认计划；"
-        "T−1 日 16:00–23:59 只允许规划，不运行 scheduled-danger 或执行命令。"
-        "从 T 日 00:00 起按同版 Skill 等独立执行交接。"
-        "开仓、平仓与止盈均须用户明确确认并遵守有效市场窗口。"
-        "原 tab 路径须 T 日原 tab 新确认，也可在 T 日互动日报或飞书卡片确认。"
-        "旧回复不可跨日授权。"
     )
 
 
@@ -663,7 +654,7 @@ def notify_original(
     home, root, launch, notice, *,
     before_send=None, reserve_send=None, slot_expired=None, capture_at=None,
 ):
-    from daily_handoff import original_owner
+    from daily_owner import original_owner
 
     from trend_v3.paper_authority import native_tab_matches, native_terminal
 
@@ -849,7 +840,7 @@ def terminal_matches_launch(info, launch):
 
 
 def replacement_owner(home, root, launch, tab):
-    from daily_handoff import original_owner
+    from daily_owner import original_owner
 
     from trend_v3.paper_authority import (
         native_tab_matches,
@@ -962,7 +953,7 @@ def write_exclusive(path, data):
 
 
 def wait_for_replacement_owner(home, root, new):
-    from daily_handoff import original_owner
+    from daily_owner import original_owner
 
     deadline = time.monotonic() + 10
     while True:
@@ -1249,7 +1240,7 @@ def verify_replacement_paper_state(home, root, old):
 
 
 def verify_original_before_commit(app, home, root, old, new, old_id, session):
-    from daily_handoff import original_owner
+    from daily_owner import original_owner
 
     error = "replacement Codex session is unverified"
     verify_replacement_tab(app, home, new, old_id, error)
@@ -1743,7 +1734,7 @@ def new_tab_owner(home, root, app, name, argv, *, old_id=None, old_terminal=None
 
 
 def resume_replacement(home, root, day, app, intent_path, at, *, clock=None):
-    from daily_handoff import original_owner
+    from daily_owner import original_owner
     from daily_sync import native_launch_id
 
     from trend_v3.paper_authority import SESSION_ID, scheduled_launch
@@ -1832,7 +1823,7 @@ def rename_old_tab(app, old_id, name):
 
 
 def verify_original_tab_identity(home, root, old, tab):
-    from daily_handoff import original_owner
+    from daily_owner import original_owner
 
     from trend_v3.paper_authority import native_tab_matches, native_terminal
 
@@ -2630,7 +2621,7 @@ def verify_force_new_tab(home, root, app, name, intent_path, intent):
 
 
 def verify_force_session(home, root, launch):
-    from daily_handoff import original_owner
+    from daily_owner import original_owner
 
     try:
         session, info = original_owner(home, root, launch)
@@ -2915,7 +2906,7 @@ def forced_observation_prompt(home, at):
 
 
 def recovery_tab_available(home, root, day):
-    from daily_handoff import original_owner
+    from daily_owner import original_owner
 
     from trend_v3.paper_authority import scheduled_launch
 

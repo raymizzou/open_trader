@@ -32,19 +32,10 @@ crypto/stock/etf/future；currency 为对应本币 USD/HKD/CNY/JPY/SGD/AUD/CAD/M
 
 ## 加密手工来源
 
-加密不连接自动交易。用户在原日报 tab 明确回报完整 JSON，前缀为 `模拟持仓 `。
-私有文件中的 JSON 必须与原生会话的实际用户消息规范化正文完全相同；其他 tab、
-工具消息、未确认文件或公共投影均无权写入。示例输入：
-
-```json
-{"schema":"trend-v3-manual-holdings.v1","strategy":"trend-v3","environment":"SIMULATE","date":"2026-11-26","report_version":"v02","account":"manual-crypto","positions":[{"code":"BTC","market":"CRYPTO","product":"crypto","currency":"USD","quantity":"0.025","average_entry":"64000","unrealized_pnl":null}]}
-```
-
-account 是稳定私有别名，不填凭据；仅显式列出的币种更新。用户确认归零写 quantity
-为 "0"；省略币种不等于平仓。缺少已确认估值时盈亏为 null。原 tab 在计划和上传
-身份已核实后执行 `paper_cli --session UUID manual-holdings PRIVATE_JSON`。入口只读取
-原会话、私有状态和已核实报告，不连接 OpenD。JSON 正文可用同版 `paper_entry.encode`
-规范化；不代发用户消息，不由样本或普通投影反向灌入私有账本。
+历史 `manual_holdings` 继续以只读方式投影。历史手工回报与 Binance Demo 自动
+持仓分别按各自证据归属。每日采集 tab 的 `paper_cli manual-holdings` 已退役。
+新的手工模拟成交使用 [手工模拟成交 Skill](../trend-v3-manual-trade/SKILL.md)，
+同版日报刷新由主机 `--manual-delivery` 核对云端字节后写入交付确认。
 
 ## 离线完整报告示例
 

@@ -28,7 +28,14 @@ from test_paper_crypto_exec import (
     tab_command,
 )
 from test_paper_crypto_plan import NOW, crypto_bridge, save_crypto_bridge
-from test_paper_entry import DAY, NATIVE_SESSION, RELEASE, private_input, tab_record
+from test_paper_entry import (
+    DAY,
+    NATIVE_SESSION,
+    RELEASE,
+    exercise_paper_fixture,
+    private_input,
+    tab_record,
+)
 
 from trend_v3 import (
     kelly_binance_receipts,
@@ -879,7 +886,7 @@ def settle_futu_stock(
         monkeypatch,
     )
     cli = ["--session", NATIVE_SESSION, "--report-date", DAY]
-    assert paper_cli.main([*cli, "plan", "--handoff", token]) == 0
+    assert exercise_paper_fixture([*cli, "plan", "--handoff", token]) == 0
     plan = json.loads(capsys.readouterr().out)
     [line] = plan["lines"]
     assert line["code"] == "US.ABC"
@@ -905,11 +912,11 @@ def settle_futu_stock(
     )
     opened.clock.at += timedelta(seconds=1)
     tab_record(home, "user", "只确认第1项", opened.clock.at)
-    assert paper_cli.main([*cli, "approve", plan["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "approve", plan["id"]]) == 0
     capsys.readouterr()
     sold_at = opened.clock.at
     opened.clock.at += timedelta(seconds=1)
-    assert paper_cli.main([*cli, "reconcile", plan["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "reconcile", plan["id"]]) == 0
     capsys.readouterr()
     _, sell = sdk.writes
     identity = dict(code="US.ABC", account_id="42", account_market="US")
@@ -1002,14 +1009,14 @@ def test_open_btc_reclaims_receipt_observer_before_next_edition(
     release_refresh = Event()
     observer_finished = Event()
     threads = []
-    main = paper_cli.main
+    run_cycle = paper_cli.run_action
     poll = paper_cli.ReceiptObserver.poll
 
-    def mark_cycle_return(args):
+    def mark_cycle_return(args, *positional, **options):
         try:
-            return main(args)
+            return run_cycle(args, *positional, **options)
         finally:
-            if "cycle" in args:
+            if args.command == "cycle":
                 cli_returned.set()
 
     def delay_observer_refresh(observer):
@@ -1039,7 +1046,7 @@ def test_open_btc_reclaims_receipt_observer_before_next_edition(
 
     sdk = FilledOpenD()
     with monkeypatch.context() as observer_patch:
-        observer_patch.setattr(paper_cli, "main", mark_cycle_return)
+        observer_patch.setattr(paper_cli, "run_action", mark_cycle_return)
         observer_patch.setattr(
             paper_cli.ReceiptObserver, "poll", delay_observer_refresh
         )
@@ -1523,7 +1530,7 @@ def test_cancelled_full_close_recovery_settles_terminal_attempt(
     )
     crypto_exit.confirm_exit(tmp_path, opened, first)
     opened.http.calls.clear()
-    assert paper_cli.main([*cli, "approve", first["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "approve", first["id"]]) == 0
     [result] = crypto_exit.tab_results(capsys)
     assert result["state"] == "cancelled"
     [(_, order)] = binance_writes(opened.http)
@@ -1532,7 +1539,7 @@ def test_cancelled_full_close_recovery_settles_terminal_attempt(
     )
     fills.append((cancelled, opened.clock.at, "0.01" if Decimal(filled) else "0"))
     opened.clock.at += timedelta(seconds=1)
-    assert paper_cli.main([*cli, "reconcile", first["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "reconcile", first["id"]]) == 0
     capsys.readouterr()
     opened.clock.at += timedelta(minutes=1)
     terminal, _ = exit_at_price(
@@ -2055,7 +2062,7 @@ def test_exit_settlement_follows_verified_attempt_across_taipei_midnight(
     opened.http.responses["POST", "/fapi/v1/order"] = profitable_close
     crypto_exit.confirm_exit(tmp_path, opened, close_plan)
     opened.http.calls.clear()
-    assert paper_cli.main([*cli, "approve", close_plan["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "approve", close_plan["id"]]) == 0
     capsys.readouterr()
     final_fill_at = opened.clock.at
     assert final_fill_at.strftime("%H:%M:%S%z") == "23:59:59+0800"
@@ -2071,7 +2078,7 @@ def test_exit_settlement_follows_verified_attempt_across_taipei_midnight(
     )
     risk["positionAmt"] = "0"
     opened.http.responses["GET", "/fapi/v2/account"]["positions"].clear()
-    assert paper_cli.main([*cli, "reconcile", close_plan["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "reconcile", close_plan["id"]]) == 0
     capsys.readouterr()
     new_day = opened.clock.at.date().isoformat()
     [closed] = standalone_completed_exits(

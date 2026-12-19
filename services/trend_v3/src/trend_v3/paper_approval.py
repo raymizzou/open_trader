@@ -17,7 +17,6 @@ from datetime import datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
 from sqlite3 import Row
-from tempfile import TemporaryDirectory
 from threading import Event, Lock, RLock
 from time import monotonic, sleep
 from urllib.parse import urlsplit
@@ -29,19 +28,19 @@ from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
     HEX_SHA,
     REVISION,
-    SESSION_ID,
-    ReportDisplayError,
-    find_original_session,
     latest_report,
     observation_reason,
-    original_prompt,
     private_bytes,
     read_json,
     require_private_dir,
     scheduled_launch,
 )
 from .paper_entry import (
+    CRYPTO_DISPATCH_SLACK,
+    LATE_DISPATCH_SLACK,
+    OPEN_DISPATCH_SLACK,
     OPEN_WAKE_SLACK,
+    LateAuthorization,
     PaperEntry,
     encode,
     late_deadline,
@@ -376,7 +375,7 @@ class ActionSigner:
         issued_at,
         expires_at,
     ):
-        if action not in {"approve", "deny"}:
+        if action not in {"approve", "deny", "withdraw"}:
             raise ValueError("invalid interactive action")
         return self._sign(
             self._decision(report_date, revision, plan_id, item_id, action),
@@ -390,12 +389,23 @@ class ActionSigner:
         payload = self._verified(token, now)
         expected = self._decision(report_date, revision, plan_id, item_id, action)
         if (
-            action in {"approve", "deny"}
+            action in {"approve", "deny", "withdraw"}
             and payload
             and all(payload.get(key) == value for key, value in expected.items())
         ):
             return payload
         return None
+
+
+@dataclass(frozen=True)
+class DeferredLateDecision:
+    plan_id: str
+    item_id: str
+    reply: dict
+    scope: dict
+    deadline: datetime
+    guard_band: timedelta
+    authorization: LateAuthorization
 
 
 class ApprovalService:
@@ -410,12 +420,16 @@ class ApprovalService:
         )
         self.broker_factory = broker_factory or self._broker
         self.wake_event = Event()
+        self.maintenance_wake = Event()
+        self.pending_card_syncs = set()
+        self._deferred_late = {}
+        self._decision_queue_lock = Lock()
         self.locks = defaultdict(RLock)
         self.refresh_locks = defaultdict(RLock)
         self.synced_plans = {}
+        self.pending_display_refreshes = set()
         self.display_cache_lock = Lock()
         self.display_generations = defaultdict(int)
-        self.launch_sessions: dict[tuple[str, str, str], str] = {}
 
     def _broker(self):
         config = read_json(self.config.paper_settings_path)
@@ -608,114 +622,33 @@ class ApprovalService:
             raise ValueError("interactive current plan identity is unverified")
         return plan, created
 
-    def _scope(self, report_date, plan=None):
-        prior = ()
+    def _launch_hint(self, report_date):
         try:
-            launch = scheduled_launch(
+            return scheduled_launch(
                 self.config.home, self.config.data_root, report_date
-            )
-        except FileNotFoundError:
-            launch = {}
-        session = launch.get("session")
-        owner = launch.get("tab")
-        if launch:
-            prior = tuple(
-                (item["tab"], item.get("session"))
-                for item in launch.get("prior_launches", ())
-            )
-            if session is None:
-                session = self._scheduled_session(launch, report_date, plan=plan)
-            elif not isinstance(session, str) or not SESSION_ID.fullmatch(session):
-                raise ValueError("scheduled launch session is invalid")
-        elif plan is not None:
-            owner, session = plan["owner"], plan["session"]
-        else:
-            owner, session = (
-                f"interactive-{report_date}",
-                f"interactive-session-{report_date}",
-            )
+            ).get("launch")
+        except (FileNotFoundError, ValueError):
+            return None
+
+    def _service_scope(self, report_date):
         return {
-            "owner": owner,
-            "id": session,
+            "owner": f"interactive-{report_date}",
+            "id": f"interactive-session-{report_date}",
             "date": report_date,
             "kind": "scheduled",
             "author": "Ray",
-            "prior_owners": prior,
-            "launch": launch.get("launch"),
+            "launch": self._launch_hint(report_date),
         }
 
-    def _scheduled_session(self, launch, report_date, *, plan=None):
-        key = (report_date, launch["launch"], launch["tab"])
-        cached = self.launch_sessions.get(key)
-        if cached is not None and launch.get("session") in (None, cached):
-            return cached
-        home, root = self.config.home, self.config.data_root
-        try:
-            completion = read_json(
-                self.evidence / report_date / "daily-completion.json"
-            )
-        except (OSError, ValueError):
-            completion = {}
-        candidates = []
-        if (completion.get("report_date"), completion.get("launch")) == key[:2]:
-            candidates.append(completion.get("session"))
-        if plan is not None and plan["owner"] == launch["tab"]:
-            candidates.append(plan.get("session"))
-        verified = None
-        for candidate in candidates:
-            if not isinstance(candidate, str) or not SESSION_ID.fullmatch(candidate):
-                continue
-            try:
-                if original_prompt(
-                    home, candidate, root, launch["launch"], report_date
-                ):
-                    verified = candidate
-                    break
-            except (OSError, ValueError, TypeError, AttributeError):
-                continue
-        if verified is None:
-            verified = find_original_session(home, root, launch["launch"], report_date)
-        if verified is not None:
-            self.launch_sessions[key] = verified
-        return verified
-
-    def _unbound_preview(self, scope, artifacts, plan, now):
-        report_date = scope["date"]
-        reason_text = "原日报会话归属待核"
-        if plan is None:
-            with TemporaryDirectory(dir=self.database.parent) as scratch:
-                database = Path(scratch) / "preview.sqlite3"
-                preview_scope = scope | {"id": f"preview-{report_date}"}
-                try:
-                    with self._live(
-                        preview_scope, report_date, database=database
-                    ) as entry:
-                        plan = self._plan(entry, artifacts, now)
-                except (BrokerUnavailable, OSError):
-                    entry = self._entry(preview_scope, report_date, database=database)
-                    plan = self._plan(entry, artifacts, now)
-                result = self._inspection(artifacts, plan, now, database=database)
-        else:
-            result = self._inspection(artifacts, plan, now)
-        result.update(plan_id=None, unavailable_reason=reason_text)
-        for item in result["items"]:
-            item["plan_id"] = None
-            if item["state"] in {"actionable", "night_planning_only"}:
-                item.update(
-                    state="blocked",
-                    state_text="暂不可下单",
-                    reason="scheduled_session_unverified",
-                    reason_text=reason_text,
-                )
-                for key in (
-                    "item_id",
-                    "approve_token",
-                    "deny_token",
-                    "issued_at",
-                    "expires_at",
-                ):
-                    item.pop(key, None)
-        return result
+    def _plan_scope(self, report_date, plan, *, target_revision):
+        scope = self._service_scope(report_date)
+        if (
+            plan is not None
+            and plan["report_version"] == target_revision
+            and self.check_plan(plan, report_date)
+        ):
+            return scope | {"owner": plan["owner"], "id": plan["session"]}
+        return scope | {"service_identity_cutover": True}
 
     def _planning_inputs(self, service, artifacts, now, readiness):
         projection, selection, info = artifacts
@@ -755,42 +688,37 @@ class ApprovalService:
             }
         return limit_wave_candidates(report, facts, readiness), facts
 
-    def _plan(self, service, artifacts, now, readiness=None):
-        return service.plan(
-            *self._planning_inputs(service, artifacts, now, readiness), now=now,
-        )
-
     def evaluate_wave_readiness(self, report_date, artifacts, plan, now):
-        try:
-            launch = scheduled_launch(
-                self.config.home, self.config.data_root, report_date
-            ).get("launch")
-        except FileNotFoundError:
-            launch = None
-        paths = wave_pool_paths(self.evidence, report_date, launch)
+        paths = wave_pool_paths(
+            self.evidence, report_date, self._launch_hint(report_date),
+        )
         return wave_readiness(report_date, artifacts, now, paths)
 
-    def inspect_report(self, report_date, *, now=None, expected_reader=None):
+    def verify_readonly_report(self, report_date, *, expected_reader):
+        return self.latest_report(
+            report_date, source_only=False, expected_reader=expected_reader,
+        )
+
+    def verified_report_summary(self, report_date):
+        _, _, info = self.latest_report(report_date, source_only=True)
+        return {"report_date": report_date, "revision": info["revision"]}
+
+    def inspect_report(self, report_date, *, now=None):
         now = now if now is not None else self.clock()
-        try:
-            return self._inspect_report(report_date, now, expected_reader)
-        except ReportDisplayError:
-            if expected_reader is not None:
-                raise
-            self.latest_report(report_date, source_only=True)
-            self.refresh_report(report_date, now=now)
-            return self._inspect_report(report_date, now, None)
+        return self._inspect_report(report_date, now)
 
     def _inspect_report(
-        self, report_date, now, expected_reader, *, planning_budget=2,
+        self, report_date, now, *, planning_budget=2,
         last_planning_state=None, missed_state=None,
     ):
         planning = False
         with self._locked(report_date):
-            artifacts = self.latest_report(report_date, expected_reader=expected_reader)
+            artifacts = self.latest_report(report_date, source_only=True)
             current = self._current(report_date)
             plan = current[0] if current else None
-            scope = self._scope(report_date, plan)
+            scope = self._plan_scope(
+                report_date, plan, target_revision=artifacts[2]["revision"],
+            )
             matched = plan is not None and self.check_plan(plan, report_date)
             paths = wave_pool_paths(self.evidence, report_date, scope["launch"])
             readiness = wave_readiness(report_date, artifacts, now, paths)
@@ -818,18 +746,11 @@ class ApprovalService:
                 not missed_open and planning_budget
                 and planning_state != last_planning_state and readiness["wave_ready"]
                 and (
-                    scope["id"] is None or not matched or expand_wave
+                    not matched or expand_wave
                     or self._retry_planning(plan)
                 )
             ):
                 try:
-                    if scope["id"] is None:
-                        return (
-                            self._unbound_preview(
-                                scope, artifacts, plan if matched else None, now
-                            )
-                            | readiness
-                        )
                     if expand_wave:
                         if self.live_clock:
                             now = max(now, self.live_clock())
@@ -865,7 +786,7 @@ class ApprovalService:
         if planning:
             try:
                 self._plan_for_inspection(
-                    scope, artifacts, matched, now, readiness, expected_reader,
+                    scope, artifacts, matched, now, readiness,
                     expand_wave=expand_wave,
                 )
             except ValueError as error:
@@ -880,7 +801,7 @@ class ApprovalService:
             if self.live_clock:
                 now = max(now, self.live_clock())
             return self._inspect_report(
-                report_date, now, expected_reader,
+                report_date, now,
                 planning_budget=planning_budget - 1,
                 last_planning_state=planning_state, missed_state=missed_state,
             )
@@ -932,7 +853,7 @@ class ApprovalService:
             self.display_generations[report_date] += 1
 
     def _plan_for_inspection(
-        self, scope, artifacts, matched, now, readiness, expected_reader,
+        self, scope, artifacts, matched, now, readiness,
         *, expand_wave,
     ):
         report_date = scope["date"]
@@ -947,12 +868,12 @@ class ApprovalService:
             with self._locked(report_date):
                 if self.live_clock:
                     at = max(at, self.live_clock())
-                latest = self.latest_report(
-                    report_date, expected_reader=expected_reader,
-                )
+                latest = self.latest_report(report_date, source_only=True)
                 current = self._current(report_date)
                 plan = current[0] if current else None
-                live_scope = self._scope(report_date, plan)
+                live_scope = self._plan_scope(
+                    report_date, plan, target_revision=latest[2]["revision"],
+                )
                 paths = wave_pool_paths(
                     self.evidence, report_date, live_scope["launch"],
                 )
@@ -1316,7 +1237,13 @@ class ApprovalService:
                 else "股"
             )
         approved = approvals.get(item_id)
+        decision = entry.decision(store, plan["id"], line)
         if approved is not None and quantity_decimal(approved["quantity"]) == 0:
+            if decision is not None and decision["reason"] == "ray_withdrawn":
+                return result | {
+                    "state": "withdrawn", "state_text": "已撤回 · 本期不再报单",
+                    "reason": "ray_withdrawn",
+                }
             return result | {
                 "state": "denied",
                 "state_text": "已拒绝 · 本期不再报单",
@@ -1330,13 +1257,17 @@ class ApprovalService:
         ):
             return result | self._receipt(attempt, line)
         if approved is not None and now < opens:
-            return result | {
+            queued = result | {
                 "state": "queued_preopen",
                 "state_text": "已同意 · 已入盘前队列（待开盘自动报单）",
             }
+            if entry.preopen_withdrawable(approved, opens, now, attempt, decision):
+                queued.update(
+                    self._action_tokens(plan, line, now, opens, ("withdraw",)),
+                )
+            return queued
         if approved is not None:
-            decision = entry.decision(store, plan["id"], line) or {}
-            reason = decision.get("reason")
+            reason = (decision or {}).get("reason")
             if reason is None and approved_at is not None:
                 if approved_at < opens:
                     if now <= opens + OPEN_WAKE_SLACK:
@@ -1378,10 +1309,17 @@ class ApprovalService:
         }
 
     def _actionable(self, plan, line, now):
-        expiry = now + timedelta(seconds=self.config.action_ttl_seconds)
+        opens = instant(line["opens_at"])
+        phase_end = opens if now < opens else instant(line["closes_at"])
+        expiry = min(now + timedelta(seconds=self.config.action_ttl_seconds), phase_end)
         return {
             "state": "actionable",
             "state_text": "待确认模拟盘计划",
+            **self._action_tokens(plan, line, now, expiry, ("approve", "deny")),
+        }
+
+    def _action_tokens(self, plan, line, now, expiry, actions):
+        return {
             "issued_at": now.isoformat(),
             "expires_at": expiry.isoformat(),
             **{
@@ -1394,7 +1332,7 @@ class ApprovalService:
                     issued_at=now,
                     expires_at=expiry,
                 )
-                for action in ("approve", "deny")
+                for action in actions
             },
         }
 
@@ -1446,9 +1384,9 @@ class ApprovalService:
         with self._locked(report_date):
             clock = self.live_clock or self.clock
             now = max(decision_at, execution_now or clock())
-            if now >= expiry:
+            if decision_at >= expiry:
                 raise ApprovalAuthError("互动审批授权无效或已过期")
-            artifacts = self.latest_report(report_date)
+            artifacts = self.latest_report(report_date, source_only=True)
             current = self._current(report_date)
             if (
                 current is None
@@ -1458,9 +1396,9 @@ class ApprovalService:
             ):
                 raise ApprovalStaleError("日报或模拟盘计划已更新")
             plan, created = current
-            scope = self._scope(report_date, plan)
-            if scope["id"] is None:
-                raise ApprovalStaleError("原日报会话归属待核")
+            scope = self._plan_scope(
+                report_date, plan, target_revision=artifacts[2]["revision"],
+            )
             line = next(
                 (line for line in plan["lines"] if line["item"] == item_id), None
             )
@@ -1471,6 +1409,12 @@ class ApprovalService:
                 store.row_factory = Row
                 approval = projected.approvals(store, plan_id).get(item_id)
                 attempt = projected.attempt(store, line)
+                decision = projected.decision(store, plan_id, line)
+            opens = instant(line["opens_at"])
+            if action == "withdraw" and not projected.preopen_withdrawable(
+                approval, opens, now, attempt, decision,
+            ):
+                raise ApprovalWindowError("项目已提交、已失效或不在盘前队列")
             previous = (
                 "deny"
                 if approval is not None and quantity_decimal(approval["quantity"]) == 0
@@ -1478,7 +1422,7 @@ class ApprovalService:
                 if approval is not None or attempt is not None
                 else None
             )
-            if previous is not None:
+            if previous is not None and action != "withdraw":
                 return self._decision_result(
                     artifacts,
                     plan,
@@ -1492,13 +1436,13 @@ class ApprovalService:
                 and not self.check_opening_lines(plan, (line,), report_date)
             ):
                 raise ApprovalStaleError("标的强度证据已失效，请刷新日报后再审批")
-            paths = wave_pool_paths(self.evidence, report_date, scope["launch"])
-            readiness = wave_readiness(report_date, artifacts, now, paths)
-            if not readiness["wave_ready"] or not wave_allows_line(
-                readiness, artifacts[0], line
-            ):
-                raise ApprovalWindowError(WAVE_WAITING)
-            opens = instant(line["opens_at"])
+            if action != "withdraw":
+                paths = wave_pool_paths(self.evidence, report_date, scope["launch"])
+                readiness = wave_readiness(report_date, artifacts, now, paths)
+                if not readiness["wave_ready"] or not wave_allows_line(
+                    readiness, artifacts[0], line
+                ):
+                    raise ApprovalWindowError(WAVE_WAITING)
             preopen = decision_at < opens
             if now >= instant(line["closes_at"]) or (
                 not preopen
@@ -1508,9 +1452,11 @@ class ApprovalService:
                 )
             ):
                 raise ApprovalWindowError("本项目报单时段已结束")
-            if action == "approve" and (
+            if (
                 (preopen and now > opens + OPEN_WAKE_SLACK)
-                or (not preopen and now >= late_deadline(line, decision_at))
+                or (
+                    not preopen and now >= min(expiry, late_deadline(line, decision_at))
+                )
             ):
                 raise ApprovalWindowError("本项目报单时段已结束")
             reply = {
@@ -1524,7 +1470,7 @@ class ApprovalService:
                 "at": decision_at.isoformat(),
                 "delivered_at": delivered.isoformat(),
                 "decision": action,
-                "late_timing_disclosed": True,
+                "late_timing_disclosed": not preopen,
                 "items": [
                     {
                         "item": item_id,
@@ -1547,9 +1493,23 @@ class ApprovalService:
                     raise ApprovalStaleError("模拟盘决定未写入，请重新载入日报")
                 if action == "approve" and now >= opens:
                     call_now = max(now, clock())
-                    if call_now >= expiry:
+                    deadline = (
+                        opens + OPEN_DISPATCH_SLACK if preopen
+                        else min(expiry, late_deadline(line, decision_at))
+                    )
+                    if call_now >= deadline:
                         raise ApprovalAuthError("互动审批授权无效或已过期")
-                    timing = {"opening": opens} if preopen else {"late_reply": reply}
+                    if not preopen and self._defer_late(
+                        entry, plan_id, line, reply, scope, call_now, deadline,
+                    ):
+                        self._invalidate_plan_display(report_date)
+                        return self._decision_result(
+                            artifacts, plan, item_id, now,
+                        ) | {"deferred_late": True}
+                    timing = (
+                        {"opening": opens} if preopen
+                        else {"late_reply": reply, "deadline_cap": deadline}
+                    )
                     outcomes = entry.submit(
                         plan_id, now=call_now, item=item_id, **timing
                     )
@@ -1560,16 +1520,16 @@ class ApprovalService:
                         entry.reconcile(
                             plan_id, now=call_now, items={item_id}, pending_only=True
                         )
-            if action == "approve" and preopen and (
-                now < opens or any(
+            if action == "withdraw" or (
+                action == "approve" and preopen and (now < opens or any(
                     row["state"] == "skipped" and row.get("reason") == WAVE_REASON
                     for row in outcomes
-                )
+                ))
             ):
                 self.wake_event.set()
             result = self._decision_result(artifacts, plan, item_id, now)
             self._invalidate_plan_display(report_date)
-        self.refresh_report(report_date, now=now)
+        self._try_refresh_report(report_date, now)
         return result
 
     def _decision_result(
@@ -1583,6 +1543,119 @@ class ApprovalService:
             "item": item,
             "report": {key: value for key, value in report.items() if key != "items"},
         }
+
+    def _defer_late(self, entry, plan_id, line, reply, scope, now, deadline):
+        guard = (
+            CRYPTO_DISPATCH_SLACK if line.get("product") == "crypto"
+            else LATE_DISPATCH_SLACK
+        )
+        opening = min(entry.approved_openings(plan_id, now=now), default=None)
+        if opening is None or opening >= deadline or opening - now > guard:
+            return False
+        item_id = line["item"]
+        token = entry.take_late_authorization(plan_id, item_id, reply["event_id"])
+        if token is None:
+            raise ApprovalStaleError("模拟盘决定未取得当次报单授权")
+        with self._decision_queue_lock:
+            self._deferred_late[(scope["date"], item_id)] = DeferredLateDecision(
+                plan_id, item_id, reply, scope, deadline, guard, token,
+            )
+        self.wake_event.set()
+        return True
+
+    def queue_card_sync(self, date, message_id):
+        with self._decision_queue_lock:
+            self.pending_card_syncs.add((date, message_id))
+        self.maintenance_wake.set()
+
+    def take_card_syncs(self):
+        with self._decision_queue_lock:
+            ready = self.pending_card_syncs.copy()
+            self.pending_card_syncs.clear()
+        return ready
+
+    def deferred_late_days(self):
+        with self._decision_queue_lock:
+            return {date for date, _ in self._deferred_late}
+
+    def _late_for_day(self, report_date):
+        with self._decision_queue_lock:
+            return [item for (date, _), item in self._deferred_late.items()
+                    if date == report_date]
+
+    @staticmethod
+    def _late_wake(item, opening, now):
+        if (
+            now >= item.deadline or opening is None or opening >= item.deadline
+            or opening - now > item.guard_band
+        ):
+            return now
+        if opening > now:
+            return opening
+        return min(item.deadline, opening + OPEN_WAKE_SLACK + timedelta(microseconds=1))
+
+    def next_deferred_late_wake(self, report_date, *, now):
+        items = self._late_for_day(report_date)
+        if not items:
+            return None
+        opening = self.next_opening_wake(report_date, now=now)
+        return min(self._late_wake(item, opening, now) for item in items)
+
+    def dispatch_deferred_late(self, report_date, *, now):
+        if not self._late_for_day(report_date):
+            return []
+        outcomes = []
+        with self._locked(report_date):
+            clock = self.live_clock or self.clock
+            now = max(now, clock())
+            current = self._current(report_date)
+            current_plan = current[0] if current else None
+            if current_plan is not None and not self.check_plan(
+                current_plan, report_date,
+            ):
+                current_plan = None
+            opening = (self.next_opening_wake(report_date, now=now)
+                       if current_plan is not None else None)
+            for pending in self._late_for_day(report_date):
+                now = max(now, clock())
+                valid = (
+                    current_plan is not None and current_plan["id"] == pending.plan_id
+                    and now < pending.deadline
+                )
+                if valid and self._late_wake(pending, opening, now) > now:
+                    continue
+                with self._decision_queue_lock:
+                    del self._deferred_late[(report_date, pending.item_id)]
+                if not valid:
+                    continue
+                with self._live(
+                    pending.scope, report_date, reply=pending.reply,
+                ) as entry:
+                    if not entry.adopt_late_authorization(pending.authorization):
+                        continue
+                    submitted = entry.submit(
+                        pending.plan_id, now=max(now, clock()), item=pending.item_id,
+                        late_reply=pending.reply, deadline_cap=pending.deadline,
+                    )
+                    outcomes.extend(submitted)
+                    if any(row["state"] in {"active", "unknown", "filled"}
+                           for row in submitted):
+                        entry.reconcile(
+                            pending.plan_id, now=max(now, clock()),
+                            items={pending.item_id}, pending_only=True,
+                        )
+            if dispatch_mutated(outcomes):
+                self._invalidate_plan_display(report_date)
+        return outcomes
+
+    def _try_refresh_report(self, report_date, now):
+        try:
+            self.refresh_report(report_date, now=now)
+        except Exception:
+            self.pending_display_refreshes.add(report_date)
+            return False
+        self.pending_display_refreshes.discard(report_date)
+        return True
 
     def refresh_report(self, report_date, *, now=None):
         now = now if now is not None else self.clock()
@@ -1623,9 +1696,9 @@ class ApprovalService:
         if current is None:
             return None
         plan, _ = current
-        scope = self._scope(report_day, plan)
-        if scope["id"] is None:
-            return None
+        scope = self._service_scope(report_day) | {
+            "owner": plan["owner"], "id": plan["session"],
+        }
         entry = self._entry(scope, report_day)
         return min(entry.approved_openings(plan["id"], now=now), default=None)
 
@@ -1638,9 +1711,9 @@ class ApprovalService:
             if current is None or not self.check_plan(current[0], report_day):
                 return []
             plan, _ = current
-            scope = self._scope(report_day, plan)
-            if scope["id"] is None:
-                return []
+            scope = self._plan_scope(
+                report_day, plan, target_revision=plan["report_version"],
+            )
             projected = self._entry(scope, report_day)
             with readonly_store(self.database) as store:
                 store.row_factory = Row
@@ -1704,6 +1777,17 @@ class ApprovalService:
                 )
             return pending
 
+    def pending_receipt_days(self):
+        with readonly_store(self.database) as store:
+            if store is None:
+                return set()
+            return {row[0] for row in store.execute(
+                """SELECT DISTINCT p.report_day FROM attempts a
+                   JOIN plans p ON a.plan=p.id
+                   WHERE a.state IN ('active', 'unknown')
+                      OR (a.state='filled' AND a.reconciled IS NULL)""",
+            )}
+
     def reconcile_active_orders(self, report_day, *, now=None):
         """Refresh and report whether a tracked receipt changed."""
         now = now if now is not None else self.clock()
@@ -1735,11 +1819,12 @@ class ApprovalService:
                     now=now,
                     items=set(before[plan["id"]]),
                     pending_only=True,
+                    include_post_close=True,
                 )
         changed = self._pending_receipts(report_day) != before
         if changed:
             self._invalidate_plan_display(report_day)
-            self.refresh_report(report_day, now=now)
+            self._try_refresh_report(report_day, now)
         return changed
 
 

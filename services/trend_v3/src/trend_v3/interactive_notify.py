@@ -19,7 +19,13 @@ from uuid import NAMESPACE_URL, uuid5
 
 from .paper_approval import ActionSigner
 from .paper_authority import private_bytes, read_json, require_private_dir
-from .paper_entry import encode
+from .paper_entry import (
+    CRYPTO_DISPATCH_SLACK,
+    LATE_DISPATCH_SLACK,
+    OPEN_DISPATCH_SLACK,
+    OPEN_WAKE_SLACK,
+    encode,
+)
 from .paper_evidence import TAIPEI, day, instant
 from .paper_store import readonly_store
 
@@ -49,6 +55,16 @@ CREATE_LEGACY = """
         created_at TEXT NOT NULL,
         sent_at TEXT,
         PRIMARY KEY (report_date, revision, plan_id, window_stage)
+    )
+"""
+CREATE_DAILY_NOTICE = """
+    CREATE TABLE IF NOT EXISTS feishu_daily_report_notices (
+        report_date TEXT PRIMARY KEY,
+        revision TEXT NOT NULL,
+        status TEXT NOT NULL,
+        feishu_message_id TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT
     )
 """
 CARD_LIMIT = 24_000
@@ -204,6 +220,35 @@ class InteractiveNotificationStore:
                 )
                 values += before
             return db.execute(f"{query} ORDER BY rowid DESC", values).fetchall()
+
+    def has_daily_notice(self, date):
+        with readonly_store(self.path) as db:
+            return self._table_exists(db, "feishu_daily_report_notices") and (
+                db.execute(
+                    "SELECT 1 FROM feishu_daily_report_notices "
+                    "WHERE report_date=?",
+                    (date,),
+                ).fetchone() is not None
+            )
+
+    def reserve_daily_notice(self, date, revision, now):
+        with self.transaction() as db:
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO feishu_daily_report_notices "
+                "(report_date, revision, status, created_at) "
+                "VALUES (?, ?, 'pending', ?)",
+                (date, revision, now.isoformat()),
+            )
+            return inserted.rowcount == 1
+
+    def confirm_daily_notice(self, date, message_id, now):
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE feishu_daily_report_notices SET status='confirmed', "
+                "feishu_message_id=?, sent_at=? "
+                "WHERE report_date=? AND status='pending'",
+                (message_id, now.isoformat(), date),
+            )
 
     def begin(self, key, rows, url, ready_classes, part_items, now, *, first, count):
         with self.transaction() as db:
@@ -405,6 +450,7 @@ class InteractiveNotificationStore:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.row_factory = sqlite3.Row
                 connection.execute(CREATE_LEGACY)
+                connection.execute(CREATE_DAILY_NOTICE)
                 connection.execute("""
                     CREATE TABLE IF NOT EXISTS feishu_interactive_cards (
                         report_date TEXT NOT NULL,
@@ -451,6 +497,7 @@ class FeishuReportNotifier:
         self.store = InteractiveNotificationStore(config.data_root)
         self.request_json = request_json or request_json_https
         self.card_updates = Lock()
+        self.item_feedback = {}
         self.inspect_report = inspect_report
         owner = getattr(inspect_report, "__self__", None)
         self.clock = clock or getattr(owner, "clock", None)
@@ -628,6 +675,57 @@ class FeishuReportNotifier:
             raise NotificationError(
                 "Feishu notification configuration is unavailable"
             ) from None
+
+    @staticmethod
+    def _daily_notice_window(date, now):
+        local = now.astimezone(TAIPEI)
+        today = local.date()
+        return day(date) in {today, today + timedelta(days=local.hour >= 16)}
+
+    def notify_daily_report_if_needed(self, summary, *, now):
+        date, revision = summary["report_date"], summary["revision"]
+        now = self._current_now(now)
+        if (
+            self.config.external_base_url is None
+            or not self._daily_notice_window(date, now)
+            or self.store.has_daily_notice(date)
+        ):
+            return None
+        settings = self._delivery_settings()
+        url = report_url(self.config, self.signer, date, now=now)
+        card = {
+            "header": {"title": {"tag": "plain_text", "content": f"Trend V3 · {date}"}},
+            "elements": [{"tag": "markdown", "content": f"[查看只读日报]({url})"}],
+        }
+        body = self._message_body(("daily-report", date), card, settings, 0)
+        _check_message_size(body)
+        token = self._tenant_token(settings)
+        now = self._current_now(now)
+        if (
+            not self._daily_notice_window(date, now)
+            or not self.store.reserve_daily_notice(date, revision, now)
+        ):
+            return None
+        # A timeout or failed confirmation leaves the committed reservation pending.
+        message_id = self._post_message(body, settings=settings, token=token)
+        self.store.confirm_daily_notice(date, message_id, self._current_now(now))
+        return message_id
+
+    def retire_superseded_cards(self, date, revision, *, now):
+        if self.config.external_base_url is None:
+            return
+        with self.card_updates:
+            prior = [
+                row for row in self.store.sent_parts(date)
+                if int(row["revision"][1:]) < int(revision[1:])
+            ]
+            if not prior:
+                return
+            url = report_url(self.config, self.signer, date, now=self._current_now(now))
+            settings = self._delivery_settings()
+            token = self._tenant_token(settings)
+            self._supersede((date, revision), url, settings=settings, token=token,
+                            prior=prior)
 
     def notify_if_needed(self, inspection, *, now):
         if (
@@ -819,7 +917,7 @@ class FeishuReportNotifier:
         return inspection
 
     def _update_confirmed_parts(self, key, inspection, now, confirmed, prior):
-        inspection = _feishu_inspection(inspection, now)
+        inspection = self._with_feedback(_feishu_inspection(inspection, now))
         updates = _changed_card_parts(inspection, key[3], confirmed, now=now)
         if not updates and not prior:
             return
@@ -891,14 +989,22 @@ class FeishuReportNotifier:
             self.store.supersede(
                 row, revision, sha256(encode(settled).encode()).hexdigest(),
             )
+            self.item_feedback.pop(_stage_key(row)[:3], None)
 
-    def sync_latest_card(self, inspection, *, message_id=None, now):
+    def _with_feedback(self, inspection):
+        feedback = self.item_feedback.get(self._key(inspection), {})
+        return inspection | {"items": [
+            item | {"feedback": feedback[item["item_id"]]}
+            if item.get("item_id") in feedback else item
+            for item in inspection["items"]
+        ]}
+
+    def sync_latest_card(self, inspection, *, message_id=None, now, feedback=None):
         date = inspection["report_date"]
         with self.card_updates:
             now = self._current_now(now)
             if self.inspect_report is not None:
                 inspection = self._live_inspection(date, now)
-            inspection = _feishu_inspection(inspection, now)
             key = self._key(inspection)
             confirmed = [
                 row for row in self.store.sent_parts(date)
@@ -913,6 +1019,9 @@ class FeishuReportNotifier:
             )
             if target is None:
                 return False
+            if feedback:
+                self.item_feedback.setdefault(key, {}).update(feedback)
+            inspection = self._with_feedback(_feishu_inspection(inspection, now))
             stage = target["window_stage"]
             updates = _changed_card_parts(
                 inspection, stage,
@@ -956,16 +1065,14 @@ def _item_window_open(item, now):
     closes = instant(item.get("closes_at"))
     issued = instant(item.get("issued_at"))
     expires = instant(item.get("expires_at"))
-    return (
-        not item.get("is_preopen") and opens is not None and closes is not None
-        and issued is not None and expires is not None
-        and max(opens, issued) <= now < min(closes, expires)
-    )
+    if None in (opens, closes, issued, expires):
+        return False
+    start = issued if item.get("is_preopen") else max(opens, issued)
+    end = min(opens, expires) if item.get("is_preopen") else min(closes, expires)
+    return start <= now < end
 
 
 def _decision_rows(inspection, now):
-    if inspection.get("display_synced") is False:
-        return []
     return [
         item for item in inspection["items"]
         if _renders_decision_buttons(inspection, "execution", item)
@@ -974,10 +1081,9 @@ def _decision_rows(inspection, now):
 
 
 def _feishu_inspection(inspection, now):
-    display_ready = inspection.get("display_synced") is not False
     return inspection | {"items": [
-        item if display_ready and _item_window_open(item, now)
-        else item | {"approve_token": None, "deny_token": None}
+        item if _item_window_open(item, now)
+        else item | {"approve_token": None, "deny_token": None, "withdraw_token": None}
         for item in inspection["items"]
     ]}
 
@@ -1045,6 +1151,7 @@ def _part_state_digest(inspection, keys, stage, index, count):
             item | {
                 "approve_token": bool(item.get("approve_token")),
                 "deny_token": bool(item.get("deny_token")),
+                "withdraw_token": bool(item.get("withdraw_token")),
                 "issued_at": "",
                 "expires_at": "",
             }
@@ -1061,7 +1168,8 @@ def _part_rendered_state(inspection, keys, stage, index, count):
         (
             expiry
             for item in _items_for_part(inspection, keys)
-            if _renders_decision_buttons(inspection, stage, item)
+            if (_renders_decision_buttons(inspection, stage, item)
+                or _renders_withdraw_button(stage, item))
             and (expiry := instant(item.get("expires_at"))) is not None
         ),
         default=None,
@@ -1289,20 +1397,34 @@ def _item_lines(item):
                     if item.get(field) is not None
                 ),
                 value("reason_text"),
+                value("feedback"),
             ),
         )
     )
 
 
 def decision_timing(item):
-    if item.get("route_label") == "Binance Demo USDS-M 1x":
+    if item.get("is_preopen"):
+        wake = int(OPEN_WAKE_SLACK.total_seconds())
+        submit = int(OPEN_DISPATCH_SLACK.total_seconds())
         return (
-            "7×24 窗口内点【同意】将即时核验 1x 杠杆并提交 "
-            "U 本位模拟市价单；窗口截止后确认失效。"
+            "点【同意】进入盘前排队。"
+            f"开盘 {item['opens_at']} 后 {wake} 秒内唤醒，"
+            f"{submit} 秒内复核并自动提交模拟市价单。"
+            f"盘前审批截止 {item['opens_at']}，收市 {item['closes_at']}。"
+            "开盘提交前可撤回。换版、到开盘仍未确认或错过开盘报单窗口均失效。"
         )
+    if item.get("route_label") == "Binance Demo USDS-M 1x":
+        seconds = int(CRYPTO_DISPATCH_SLACK.total_seconds())
+        return (
+            "7×24 窗口内点【同意】将即时核验 1x 杠杆，"
+            f"{seconds} 秒内提交 Binance Demo U 本位模拟市价单。"
+            f"报单窗口截止 {item['closes_at']}。"
+        )
+    seconds = int(LATE_DISPATCH_SLACK.total_seconds())
     return (
-        "开盘前点【同意】入盘前队列待开盘自动报单；"
-        "开盘后在同一交易日窗口内点【同意】将即时复核并提交模拟市价单。"
+        f"交易窗口内点【同意】将即时复核并在 {seconds} 秒内提交模拟市价单。"
+        f"报单窗口截止 {item['closes_at']}。"
     )
 
 
@@ -1310,9 +1432,12 @@ def _renders_decision_buttons(inspection, stage, item):
     return (
         stage != "planning_only" and inspection.get("wave_ready") is not False
         and item["state"] == "actionable"
-        and not item.get("is_preopen")
         and bool(item.get("approve_token") and item.get("deny_token"))
     )
+
+
+def _renders_withdraw_button(stage, item):
+    return stage == "execution" and bool(item.get("withdraw_token"))
 
 
 def _build_feishu_card(inspection, *, report_link, window_stage, superseded_by=None):
@@ -1369,19 +1494,26 @@ def _build_feishu_card(inspection, *, report_link, window_stage, superseded_by=N
             for item in group:
                 lines = list(_item_lines(item))
                 actionable = _renders_decision_buttons(inspection, window_stage, item)
+                withdrawable = _renders_withdraw_button(window_stage, item)
                 if actionable:
-                    timing = (
-                        decision_timing(item)
-                        if item.get("route_label") == "Binance Demo USDS-M 1x"
-                        else "点【同意】将即时复核并提交模拟市价单。"
+                    lines.extend(
+                        (decision_timing(item), f"签名到期 {item['expires_at']}")
                     )
-                    lines.extend((timing, f"签名到期 {item['expires_at']}"))
+                if withdrawable:
+                    lines.append(f"可在开盘前撤回。签名到期 {item['expires_at']}")
                 elements.append({"tag": "markdown", "content": "\n".join(lines)})
-                if actionable:
+                if actionable or withdrawable:
                     value = {"report_date": date, "revision": revision} | {
                         key: item[key]
                         for key in ("plan_id", "item_id", "issued_at", "expires_at")
                     }
+                    actions = (
+                        (
+                            ("approve", "【同意】", "primary", "approve_token"),
+                            ("deny", "【拒绝】", "danger", "deny_token"),
+                        ) if actionable else
+                        (("withdraw", "【撤回】", "danger", "withdraw_token"),)
+                    )
                     elements.append(
                         {
                             "tag": "action",
@@ -1392,10 +1524,7 @@ def _build_feishu_card(inspection, *, report_link, window_stage, superseded_by=N
                                     value=value
                                     | {"action": action, "signature": item[token]},
                                 )
-                                for action, label, style, token in (
-                                    ("approve", "【同意】", "primary", "approve_token"),
-                                    ("deny", "【拒绝】", "danger", "deny_token"),
-                                )
+                                for action, label, style, token in actions
                             ],
                         }
                     )

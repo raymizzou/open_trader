@@ -1,21 +1,16 @@
-"""Plan paper entries in the original scheduled Trend V3 report tab."""
+"""Inspect simulated paper plans and reconcile existing broker receipts."""
 
 import argparse
-import fcntl
-import math
+import json
 import os
-import re
 import sqlite3
-import stat
 import subprocess
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
-from time import monotonic
-from time import sleep as sleep_lock
 from time import sleep as sleep_open
 
 from .binance_demo_probe import CredentialError, ProbeSecurityError, validate_proxy_url
@@ -24,18 +19,9 @@ from .paper_authority import (
     TRANSCRIPT_LINE_SIZE_ERROR,
     TRANSCRIPT_SIZE_ERROR,
     delivery_card,
-    handoff_identity,
     latest_report,
-    message_text,
     plan_display,
-    plan_was_delivered,
     read_json,
-    release_pin,
-    require_private_dir,
-    scheduled_launch,
-    scheduled_scope,
-    session_records,
-    transcript_replies,
 )
 from .paper_binance import BinanceDemoBroker, binance_route, validate_futures_demo_url
 from .paper_broker import CompositePaperBroker, futu_route
@@ -48,26 +34,14 @@ from .paper_entry import (
     encode,
     late_deadline,
 )
-from .paper_evidence import TAIPEI, instant, quantity_decimal
-from .paper_exit import (
-    EXIT_ACTIONS,
-    danger_authorization,
-    matches_frozen_exit,
-    retained_exits,
-)
+from .paper_evidence import TAIPEI, instant
 from .paper_facts import (
-    late_execution_terms,
     produce,
-    retained_bridge,
-    retained_opening_strengths_verified,
 )
 from .paper_futu import BrokerUnavailable, FutuPaperBroker
-from .paper_public import WAVE_REASON, WAVE_WAITING
+from .paper_public import WAVE_WAITING
 from .paper_report import prepare_report_evidence, refresh_report
 from .paper_store import (
-    day_owner_lock,
-    handoff_plan,
-    handoff_plan_snapshot,
     readonly_store,
 )
 
@@ -490,6 +464,10 @@ def parse_args(argv=None):
 
 def main(argv=None):
     parser, args = parse_args(argv)
+    if args.command in {
+        "plan", "approve", "cycle", "submit", "scheduled-danger", "manual-holdings",
+    }:
+        parser.exit(2, "此命令已停用。请在飞书决策卡处理新增模拟盘审批。\n")
     try:
         if args.command == "rehearse":
             rehearse(args)
@@ -499,8 +477,10 @@ def main(argv=None):
                     args.root, args.date, args.revision, args.release
                 )
             )
-        else:
-            return run_daily(args)
+        elif args.command == "status":
+            emit(read_cli_status(args.report_date))
+        elif args.command == "reconcile":
+            emit(reconcile_cli_plan(args.plan))
     except (
         KeyError,
         OSError,
@@ -523,6 +503,60 @@ def main(argv=None):
     return 0
 
 
+def _ledger_scope(plan):
+    return {
+        "owner": plan["owner"], "id": plan["session"], "date": plan["date"],
+        "kind": "scheduled", "author": "Ray",
+    }
+
+
+def read_cli_status(report_date=None):
+    now = utc_now()
+    report_date = report_date or now.astimezone(TAIPEI).date().isoformat()
+    root = Path.home().resolve(strict=True) / ".local/share/trend-animals"
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    with readonly_store(database) as store:
+        if store is None:
+            return None
+        store.row_factory = sqlite3.Row
+        row = store.execute(
+            "SELECT plans.id, plans.body FROM current_plan "
+            "JOIN plans ON current_plan.id = plans.id WHERE current_plan.report_day=?",
+            (report_date,),
+        ).fetchone()
+        if row is None:
+            return None
+        plan = json.loads(row["body"])
+        if plan["date"] != report_date:
+            raise ValueError("daily display evidence binding does not match")
+        entry = PaperEntry(database, OfflineBroker(), _ledger_scope(plan))
+        return entry.read_status(store, now, plan=plan, plan_id=row["id"])
+
+
+def reconcile_cli_plan(plan_id):
+    from .paper_approval import ApprovalConfig, ApprovalService
+    from .paper_entry import plan_identity_matches
+
+    home = Path.home().resolve(strict=True)
+    approval = ApprovalService(ApprovalConfig(home=home), None)
+    with readonly_store(approval.database) as store:
+        row = store.execute(
+            "SELECT report_day, body FROM plans WHERE id = ?", (plan_id,),
+        ).fetchone() if store is not None else None
+    if row is None:
+        raise ValueError("existing paper plan is unavailable")
+    report_date, body = row
+    plan = json.loads(body)
+    if not plan_identity_matches(plan, plan_id, report_date):
+        raise ValueError("daily display evidence binding does not match")
+    pin = approval._release_for_report(report_date)
+    now = utc_now()
+    with approval._live(_ledger_scope(plan), report_date) as entry:
+        outcomes = entry.reconcile(plan_id, now=now)
+    refresh_report(approval.config.data_root, report_date, pin, now)
+    return public_results(plan_id, outcomes)
+
+
 PUBLIC_ERRORS = {
     PAPER_INPUT_SIZE_ERROR,
     TRANSCRIPT_SIZE_ERROR,
@@ -535,7 +569,6 @@ PUBLIC_ERRORS = {
     "native scheduled tab or original launch prompt is unverified",
     "paper code is outside the pinned daily skill release",
     "matching host report upload receipt is unavailable",
-    "matching host planning notice is unavailable",
     "latest daily report pointer does not match",
     "daily report revision does not match its verification",
     "daily report revision changed during planning",
@@ -546,666 +579,14 @@ PUBLIC_ERRORS = {
     "unsupported daily selection evidence schema",
     "frozen report cutoff is unavailable",
     "daily observation evidence unverified",
-    "scheduled exit request is still in progress",
     WAVE_WAITING,
 }
 
 
-def valid_send_timestamp(value):
-    if type(value) not in (int, float):
-        return False
-    try:
-        if not math.isfinite(value):
-            return False
-        datetime.fromtimestamp(value, UTC)
-    except (OSError, OverflowError, ValueError):
-        return False
-    return True
-
-
-def valid_handoff_journal_entry(entry, binding, session, phase, notice, now_ts):
-    if not isinstance(entry, dict):
-        return False
-    status = entry.get("status", "requested")
-    outcome = entry.get("request_outcome")
-    requested = entry.get("requested_at")
-    completed = entry.get("completed_at", requested)
-    digest = entry.get("message_sha256")
-    if notice["status"] == "requested":
-        notice_outcome = notice.get("request_outcome")
-        if (
-            status != "requested"
-            or requested != notice.get("requested_at")
-            or digest != notice.get("message_sha256")
-            or (
-                "completed_at" in notice
-                and entry.get("completed_at") != notice["completed_at"]
-            )
-            or (notice_outcome not in (None, "unknown") and outcome != notice_outcome)
-        ):
-            return False
-    if notice["status"] == status == "displayed" and any(
-        entry.get(field) != notice.get(field)
-        for field in ("plan", "displayed_at", "display_sha256")
-    ):
-        return False
-    return (
-        all(entry.get(field) == value for field, value in binding.items())
-        and (entry.get("session"), entry.get("phase")) == (session, phase)
-        and status in ("requested", "displayed")
-        and outcome in ("sent", "unknown")
-        and "blocked_reason" not in entry
-        and isinstance(digest, str)
-        and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
-        and valid_send_timestamp(requested) and valid_send_timestamp(completed)
-        and 0 <= requested <= completed <= now_ts
-        and all(
-            field not in entry or (type(entry[field]) is int and entry[field] >= 0)
-            for field in ("sent_attempts", "unsent_attempts")
-        )
-        and (outcome != "sent" or entry.get("sent_attempts", 1) >= 1)
-    )
-
-
-def verify_host_handoff(home, scope, info, token, *, fresh, execution=False):
-    binding = handoff_identity(scope["date"], scope["launch"], info)
-    path = home / ".config/trend-animals/daily-state" / (
-        f"{scope['date']}.paper-handoff.json"
-    )
-    notice = read_json(path)
-    checked_at = utc_now()
-    now_ts = checked_at.timestamp()
-    if (
-        token != binding["token"]
-        or any(notice.get(key) != value for key, value in binding.items())
-        or notice.get("session") != scope["id"]
-        or notice.get("status") not in {"requested", "displayed"}
-        or notice.get("request_outcome") == "not_sent"
-        or (execution and notice.get("phase", "execution") != "execution")
-    ):
-        raise ValueError("matching host planning notice is unavailable")
-    journal_path = path.with_name(f"{scope['date']}.paper-handoff-sends.json")
-    phase = "execution" if execution else notice.get("phase", "execution")
-    key = f"{token}:{phase}"
-    try:
-        journal = read_json(journal_path)
-    except FileNotFoundError:
-        journal = {}
-    except (OSError, ValueError):
-        raise ValueError("matching host planning notice is unavailable") from None
-    if not isinstance(journal, dict):
-        raise ValueError("matching host planning notice is unavailable")
-    if key in journal and not valid_handoff_journal_entry(
-        journal[key], binding, scope["id"], phase, notice, now_ts,
-    ):
-        raise ValueError("matching host planning notice is unavailable")
-    if fresh:
-        def recent(stamp):
-            return type(stamp) in (int, float) and 0 <= now_ts - stamp <= 300
-
-        try:
-            authority = read_json(
-                path.with_name(f"{scope['date']}.local-authority.json")
-            )
-        except FileNotFoundError:
-            record = journal.get(key, {})
-            stamps = (
-                record.get("completed_at"), record.get("requested_at"),
-                notice.get("requested_at"),
-            )
-            valid = any(recent(stamp) for stamp in stamps)
-        except (OSError, ValueError):
-            valid = False
-        else:
-            expected = binding | {"fees_sha256": info["fees_sha256"]}
-            valid = all(
-                authority.get(field) == value for field, value in expected.items()
-            )
-            valid = valid and recent(authority.get("verified_at"))
-        if not valid:
-            raise ValueError("matching host planning notice is unavailable")
-    return binding
-
-
-@contextmanager
-def scheduled_exit_request(root, binding):
-    """Serialize only this verified host handoff's scheduled exit lifecycle.
-
-    The kernel owns the runtime lock; attempts and UNKNOWN receipts remain the
-    durable economic duplicate protection, including after process death.
-    """
-    directory = root / "reports/_evidence/.paper-entry"
-    require_private_dir(directory)
-    if directory.resolve(strict=True) != directory:
-        raise PermissionError("scheduled exit state path is not canonical")
-    name = f"scheduled-danger-{binding['token']}.lock"
-    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        owner = os.fstat(parent)
-        if owner.st_uid != os.geteuid() or owner.st_mode & 0o077:
-            raise PermissionError("scheduled exit state must be owned and private")
-        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-        try:
-            # Exclusive creation also avoids concurrent O_CREAT/O_NOFOLLOW
-            # returning ENOENT on macOS. Existing guards are never replaced.
-            fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
-        except FileExistsError:
-            fd = os.open(name, flags, dir_fd=parent)
-        try:
-            info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_nlink != 1 or info.st_mode & 0o077
-            ):
-                raise PermissionError("scheduled exit lock must be owned and private")
-            deadline = monotonic() + 30
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if monotonic() >= deadline:
-                        raise ValueError("scheduled exit request is still in progress")
-                    sleep_lock(0.05)
-            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            require_private_dir(directory)
-            attached = directory.stat()
-            if (
-                directory.resolve(strict=True) != directory
-                or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
-                or (attached.st_dev, attached.st_ino) != (owner.st_dev, owner.st_ino)
-            ):
-                raise PermissionError("scheduled exit lock identity changed")
-            yield
-        finally:
-            os.close(fd)
-    finally:
-        os.close(parent)
-
-
-def run_daily(args):
-    if args.command == "status":
-        return run_daily_once(args)
-    home = Path.home().resolve(strict=True)
-    root = home / ".local/share/trend-animals"
-    today = utc_now().astimezone(TAIPEI).date()
-    report_day = args.report_date or today.isoformat()
-    if report_day not in allowed_report_days(today, args.command):
-        raise ValueError("original scheduled report date is unavailable")
-    bound = argparse.Namespace(**(vars(args) | {"report_date": report_day}))
-    with day_owner_lock(root, report_day):
-        if args.command != "scheduled-danger":
-            return run_daily_once(bound)
-        return run_daily_danger(bound, home, root)
-
-
-def run_daily_danger(args, home, root):
-    report_day = args.report_date
-    scope = scheduled_scope(home, root, report_day, args.session)
-    artifacts = latest_report(root, report_day, release_pin(home), source_only=True)
-    binding = verify_host_handoff(
-        home, scope, artifacts[2], args.handoff, fresh=True, execution=True
-    )
-    retained_bridge(*artifacts, root / "reports/_evidence", for_paper=True)
-    with scheduled_exit_request(root, binding):
-        # Re-read all authority, time, frozen artifacts, current plan and broker
-        # state after waiting. Never carry a pre-lock plan or approval forward.
-        return run_daily_once(args)
-
-
-def allowed_report_days(today, command):
-    allowed = {today.isoformat()}
-    if command != "manual-holdings":
-        allowed.add((today - timedelta(days=1)).isoformat())
-    if command == "plan":
-        allowed.add((today + timedelta(days=1)).isoformat())
-    return allowed
-
-
-def verify_local_revision_owner(home, root, scope, pin, info):
-    report_day, launch = scope["date"], scope["launch"]
-    owner = scheduled_launch(home, root, report_day)
-    error = "local report revision does not belong to the scheduled launch"
-    if owner["launch"] != launch:
-        raise ValueError(error)
-    state = home / ".config/trend-animals/daily-state"
-    try:
-        history = read_json(state / f"{report_day}.deliveries.json")
-    except FileNotFoundError:
-        history = {"entries": []}
-    same_launch_delivery = False
-    for entry in history["entries"]:
-        if entry["revision"] != info["revision"]:
-            continue
-        origin = entry.get("origin_launch", entry.get("launch", history.get("launch")))
-        if entry.get("release") != pin or origin != launch:
-            raise ValueError(error)
-        same_launch_delivery |= entry.get("origin_verified", True) is True
-
-    evidence = root / "reports/_evidence" / report_day / info["revision"]
-    for name in ("held-exit-window.json", "visual-session.json"):
-        try:
-            document = read_json(evidence / name)
-        except FileNotFoundError:
-            continue
-        if name == "held-exit-window.json":
-            bound_launch = document["launch"]["launch"]
-        else:
-            bound_launch = document.get("launch", launch)
-        if bound_launch != launch:
-            raise ValueError(error)
-    if owner.get("prior_launches") and not same_launch_delivery:
-        cutoff = instant(info.get("cutoff"))
-        if cutoff is None or cutoff.timestamp() * 1000 < owner["created_ms"]:
-            raise ValueError(error)
-
-
-def run_daily_once(args):
-    home = Path.home().resolve(strict=True)
-    root = home / ".local/share/trend-animals"
-    now = utc_now()
-    today = now.astimezone(TAIPEI).date()
-    report_day = args.report_date or today.isoformat()
-    if report_day not in allowed_report_days(today, args.command):
-        raise ValueError("original scheduled report date is unavailable")
-    scope = scheduled_scope(home, root, report_day, args.session)
-    pin = release_pin(home)
-    evidence_root = root / "reports/_evidence"
-
-    def check_plan(plan):
-        try:
-            report, selection, info = latest_report(
-                root, report_day, pin, source_only=True
-            )
-            retained_bridge(report, selection, info, evidence_root, for_paper=True)
-            digest = sha256(
-                (info["projection_sha256"] + info["selection_sha256"]).encode()
-            )
-            if (
-                plan["report_version"] != info["revision"]
-                or plan["report_hash"] != digest.hexdigest()
-            ):
-                return False
-            exits = [
-                line for line in plan["lines"] if line.get("action") in EXIT_ACTIONS
-            ]
-            if not exits:
-                return True
-            evidence = root / "reports/_evidence" / report_day / info["revision"]
-            frozen = retained_exits(report, selection, info, evidence)
-            return all(
-                any(matches_frozen_exit(row, line) for row in frozen)
-                for line in exits
-            )
-        except (KeyError, OSError, TypeError, ValueError):
-            return False
-
-    opening_strength_blocked = False
-
-    def check_opening_lines(plan, lines):
-        nonlocal opening_strength_blocked
-        try:
-            artifacts = latest_report(root, report_day, pin, source_only=True)
-            if retained_opening_strengths_verified(
-                plan, lines, artifacts, evidence_root,
-            ):
-                return True
-        except (KeyError, OSError, TypeError, ValueError):
-            pass
-        opening_strength_blocked = True
-        return False
-
-    artifacts = None
-    readiness = None
-    expand_wave = False
-    state = root / "reports/_evidence/.paper-entry"
-
-    def verify_handoff(token, info, *, fresh):
-        return verify_host_handoff(
-            home,
-            scope,
-            info,
-            token,
-            fresh=fresh,
-            execution=args.command == "scheduled-danger",
-        )
-
-    if args.command in {"plan", "scheduled-danger"}:
-        artifacts = latest_report(root, report_day, pin)
-        if args.command == "plan" and not args.handoff:
-            verify_local_revision_owner(home, root, scope, pin, artifacts[2])
-        cutoff = instant(artifacts[2].get("cutoff"))
-        report_midnight = datetime.fromisoformat(report_day).replace(tzinfo=TAIPEI)
-        if cutoff is not None and cutoff < report_midnight:
-            owner = scheduled_launch(home, root, report_day)
-            created = datetime.fromtimestamp(owner["created_ms"] / 1000, UTC)
-            if not report_midnight - timedelta(hours=8) <= created <= cutoff <= now:
-                raise ValueError("daily observation evidence unverified")
-        if args.handoff:
-            verify_handoff(args.handoff, artifacts[2], fresh=True)
-            retained_bridge(*artifacts, root / "reports/_evidence", for_paper=True)
-            database = state / "state.sqlite3"
-            if args.command == "plan":
-                from .paper_approval import (
-                    _wave_openings_unlocked,
-                    wave_allows_line,
-                    wave_pool_paths,
-                    wave_readiness,
-                )
-
-                def evaluate_wave(candidate):
-                    paths = wave_pool_paths(state.parent, report_day, scope["launch"])
-                    if not paths:
-                        return None, False
-                    ready = wave_readiness(report_day, artifacts, utc_now(), paths)
-                    if not ready["wave_ready"] or (
-                        candidate is not None
-                        and any(
-                            not wave_allows_line(ready, artifacts[0], line)
-                            for line in candidate["lines"]
-                        )
-                    ):
-                        raise ValueError(WAVE_WAITING)
-                    return ready, candidate is not None and _wave_openings_unlocked(
-                        candidate, artifacts[0], ready,
-                    )
-
-                for attempt in range(2):
-                    plan, _, slot_id = handoff_plan_snapshot(
-                        database, scope, artifacts[2],
-                    )
-                    readiness, expand_wave = evaluate_wave(plan)
-                    verified = plan is None or check_plan(plan)
-                    latest = latest_report(root, report_day, pin, source_only=True)
-                    _verify_planning_edition(latest, artifacts)
-                    after_readiness, after_expand = evaluate_wave(plan)
-                    latest = latest_report(root, report_day, pin, source_only=True)
-                    _verify_planning_edition(latest, artifacts)
-                    after, _, after_id = handoff_plan_snapshot(
-                        database, scope, artifacts[2],
-                    )
-                    if slot_id != after_id or plan != after:
-                        if attempt == 0 and (after is not None or after_id is None):
-                            continue
-                        raise ValueError("daily report plan changed during planning")
-                    if (after_readiness, after_expand) != (readiness, expand_wave):
-                        readiness, expand_wave = after_readiness, after_expand
-                        if expand_wave:
-                            break
-                        if attempt == 0:
-                            continue
-                    if not expand_wave and not verified:
-                        raise ValueError("matching host planning notice is unavailable")
-                    break
-                if plan is not None and not expand_wave:
-                    emit(public_plan(plan))
-                    return 0
-            else:
-                plan, _ = handoff_plan(database, scope, artifacts[2])
-                if (
-                    report_day != today.isoformat()
-                    or instant(artifacts[2].get("cutoff")) is None
-                    or instant(artifacts[2]["cutoff"]) > now
-                    or plan is None
-                    or not check_plan(plan)
-                ):
-                    raise ValueError("matching host planning notice is unavailable")
-    if args.command == "status":
-        database = state / "state.sqlite3"
-        result = (
-            PaperEntry(database, OfflineBroker(), scope, check_plan=check_plan).status(
-                now=now
-            )
-            if database.exists()
-            else None
-        )
-        emit(result)
-        return 0
-    state.mkdir(mode=0o700, exist_ok=True)
-    require_private_dir(state)
-    if args.command == "manual-holdings":
-        snapshot = read_json(args.snapshot)
-        info = latest_report(root, report_day, pin, source_only=True)[2]
-        if snapshot.get("report_version") != info["revision"]:
-            emit({"recorded": False})
-            return 2
-        proof = None
-        for record in session_records(home, scope["id"], root):
-            at = instant(record.get("timestamp"))
-            payload = record.get("payload", {})
-            text = message_text(payload, "user")
-            meta = payload.get("internal_chat_message_metadata_passthrough")
-            if meta and (
-                not isinstance(meta, dict)
-                or meta.get("content_item_kinds") != ["user.text"]
-                or meta.get("content_item_metadata")
-                != [{"provenance": {"type": "user"}}]
-            ):
-                continue
-            if (
-                record.get("type") == "response_item"
-                and at is not None
-                and at <= now
-                and at.astimezone(TAIPEI).date().isoformat() == report_day
-                and text == "模拟持仓 " + encode(snapshot)
-                and payload.get("recipient") in (None, "all")
-            ):
-                proof = record
-        service = PaperEntry(
-            state / "state.sqlite3",
-            OfflineBroker(),
-            scope,
-            verify_reply=lambda reply: proof is not None and reply is proof,
-        )
-        recorded = service.record_manual_holdings(snapshot, proof, now=now)
-        if recorded:
-            refresh_report(root, report_day, pin, now)
-        emit({"recorded": recorded})
-        return 0 if recorded else 2
-    broker = build_broker(home, settings(home), clock=utc_now)
-    authorized = None
-    wave_blocked = False
-    rejected_replies = set()
-    eligible_dispatched = False
-    observed_wave_pool = False
-    refresh_needed = args.command != "plan"
-
-    def allow_wave(plan, lines):
-        from .paper_approval import wave_allows_plan, wave_pool_paths, wave_readiness
-
-        nonlocal observed_wave_pool, wave_blocked
-        paths = wave_pool_paths(state.parent, report_day, scope["launch"])
-        observed_wave_pool |= bool(paths)
-        if not observed_wave_pool:
-            return True
-        allowed = False
-        if paths:
-            try:
-                latest = latest_report(root, report_day, pin, source_only=True)
-                live = wave_readiness(report_day, latest, utc_now(), paths)
-                allowed = wave_allows_plan(plan, lines, latest, live)
-            except (KeyError, OSError, TypeError, ValueError):
-                pass
-        wave_blocked |= not allowed
-        return allowed
-
-    def record_reply(service, plan, reply):
-        nonlocal authorized, opening_strength_blocked, wave_blocked
-        authorized = reply
-        dispatch_blocked = wave_blocked
-        opening_strength_blocked = False
-        wave_blocked = False
-        try:
-            result = service.record_reply(plan["id"], reply, now=utc_now())
-            event = reply["event_id"]
-            if wave_blocked and event not in rejected_replies:
-                rejected_replies.add(event)
-                emit({"plan": plan["id"], "recorded": False, "reason": WAVE_REASON})
-            return result
-        finally:
-            wave_blocked = dispatch_blocked
-
-    try:
-        service = PaperEntry(
-            state / "state.sqlite3",
-            broker,
-            scope,
-            clock=utc_now,
-            verify_reply=lambda reply: reply is authorized,
-            check_plan=check_plan,
-            check_opening_lines=check_opening_lines,
-            recheck_late=lambda line, now: late_execution_terms(broker, line, now),
-            allow_wave=allow_wave,
-        )
-        if args.command == "plan":
-            plan = plan_report(
-                service,
-                artifacts,
-                root / "reports/_evidence",
-                now,
-                clock=utc_now,
-                readiness=readiness,
-                expand_wave=expand_wave,
-                verify_current=bool(args.handoff),
-                was_delivered=lambda plan, created: plan_was_delivered(
-                    home, root, scope, plan, created, utc_now()
-                ),
-            )
-            refresh_needed = True
-            emit(plan)
-        elif args.command == "status":
-            emit(service.status(now=now))
-        elif args.command == "scheduled-danger":
-            def verify_policy(current, line):
-                try:
-                    if scheduled_scope(home, root, report_day, args.session) != scope:
-                        return None
-                    report, selection, info = latest_report(
-                        root, report_day, pin, source_only=True
-                    )
-                    verify_handoff(
-                        args.handoff, info, fresh=utc_now() >= instant(line["opens_at"])
-                    )
-                    cutoff = instant(info.get("cutoff"))
-                    if cutoff is None or cutoff > utc_now() or not check_plan(current):
-                        return None
-                    edition = root / "reports/_evidence" / report_day / info["revision"]
-                    frozen = retained_exits(report, selection, info, edition)
-                    for row in frozen:
-                        proof = danger_authorization(
-                            current, line, row, info, scope["launch"]
-                        )
-                        if proof is not None:
-                            return proof
-                    return None
-                except (
-                    KeyError, OSError, TypeError, ValueError,
-                    subprocess.SubprocessError,
-                ):
-                    return None
-
-            return run_scheduled_danger(service, plan, verify_policy)
-        elif args.command == "reconcile":
-            emit(public_results(args.plan, service.reconcile(args.plan, now=now)))
-        else:
-            plan, created = service.current_plan(args.plan)
-            if plan is None or not check_plan(plan):
-                emit({"plan": args.plan, "reason": "report_revised_or_unverified"})
-                return 2
-
-            def replies():
-                return transcript_replies(home, root, scope, plan, created, utc_now())
-
-            def record(reply):
-                return record_reply(service, plan, reply)
-
-            def dispatch(*args, **kwargs):
-                nonlocal eligible_dispatched
-                outcomes = service.submit(*args, **kwargs)
-                eligible_dispatched |= any(
-                    row["state"] in {"active", "filled"} for row in outcomes
-                )
-                return outcomes
-
-            result = run_action(
-                args,
-                service,
-                plan,
-                replies,
-                record,
-                refresh=lambda: refresh_report(root, report_day, pin, utc_now()),
-                dispatch=dispatch,
-                strength_blocked=lambda: opening_strength_blocked,
-            )
-            if wave_blocked or (rejected_replies and not eligible_dispatched):
-                return 2
-            return result
-    finally:
-        try:
-            if refresh_needed:
-                refresh_report(root, report_day, pin, utc_now())
-        finally:
-            broker.close()
-    return 0
-
-
-def run_scheduled_danger(service, plan, verify_policy):
-    eligible = [
-        line for line in plan["lines"]
-        if line.get("action") in EXIT_ACTIONS and verify_policy(plan, line) is not None
-    ]
-    results = []
-    pending = eligible
-    while pending:
-        waiting = []
-        for line in pending:
-            now = utc_now()
-            opens, closes = instant(line["opens_at"]), instant(line["closes_at"])
-            if now >= closes:
-                results.append(
-                    service.outcome(line, "skipped", reason="market_not_open")
-                )
-                continue
-            if now < opens:
-                if verify_policy(plan, line) is not None:
-                    waiting.append((opens, line))
-                continue
-            outcome = service.submit_danger(
-                plan["id"], line["item"], verify_policy, now=now
-            )
-            if outcome is None:
-                continue
-            if outcome["reason"] == "market_not_open":
-                # The broker confirmed that this session is at a break or closed.
-                waiting.append((min(closes, now + timedelta(seconds=30)), line))
-            else:
-                results.append(outcome)
-        pending = [line for _, line in waiting]
-        if waiting:
-            wake = min(when for when, _ in waiting)
-            sleep_open(min(30, max(0, (wake - utc_now()).total_seconds())))
-    observed = service.reconcile_danger(now=utc_now())
-    by_item = {row["item"]: row for row in results}
-    by_item.update({row["item"]: row for row in observed})
-    emit(public_results(plan["id"], by_item.values()))
-    return 0
-
-
 def public_results(plan_id, outcomes):
-    results = []
-    for row in outcomes:
-        result = PaperEntry.public_outcome(row) | {"item": row["item"]}
-        if (
-            row.get("action") not in EXIT_ACTIONS
-            and row["state"] in {"rejected", "cancelled"}
-            and row.get("reconciled")
-            and (remaining := quantity_decimal(row.get("remaining"))) is not None
-            and remaining > 0
-        ):
-            result["retry_reply"] = (
-                f"模拟重试 {plan_id} {row['item']} {row['remaining']} {row['attempt']}"
-            )
-        results.append(result)
+    results = [
+        PaperEntry.public_outcome(row) | {"item": row["item"]} for row in outcomes
+    ]
     return {"plan": plan_id, "results": results}
 
 

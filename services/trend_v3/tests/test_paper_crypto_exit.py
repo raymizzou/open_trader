@@ -29,6 +29,7 @@ from test_paper_entry import (
     NATIVE_SESSION,
     RELEASE,
     PlanningOpenD,
+    exercise_paper_fixture,
     private_input,
     run_daily_plan,
     show_plan,
@@ -531,7 +532,7 @@ def test_final_binance_read_rechecks_attributed_exit_inventory(
     reads = iter([opening_risk, opening_risk | {"entryPrice": "103000"}])
     opened.http.responses["GET", "/fapi/v2/positionRisk"] = lambda _: [next(reads)]
     confirm_exit(tmp_path, opened, plan)
-    assert paper_cli.main([*cli, "cycle", plan["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "cycle", plan["id"]]) == 0
     [result] = tab_results(capsys)
     assert (result["state"], result["reason"]) == (
         "skipped",
@@ -759,7 +760,7 @@ def test_long_one_third_take_profit_executes_reduce_only_and_keeps_round_open(
     )
     info = publish_fixture(tmp_path, frozen)
     assert (
-        paper_cli.main(
+        exercise_paper_fixture(
             [
                 "--session",
                 NATIVE_SESSION,
@@ -847,7 +848,7 @@ def test_short_one_third_take_profit_and_risk_reservation_isolation(
     )
     info = publish_fixture(tmp_path, evidence)
     assert (
-        paper_cli.main(
+        exercise_paper_fixture(
             ["--session", NATIVE_SESSION, "--report-date", info["report_date"], "plan"]
         )
         == 0
@@ -979,7 +980,7 @@ def plan_exit_edition(
     evidence = prepare_exits(opened.root, opened.clock.at, revision, observations)
     info = publish_fixture(home, evidence)
     cli = ["--session", session, "--report-date", info["report_date"]]
-    assert paper_cli.main([*cli, "plan"]) == 0
+    assert exercise_paper_fixture([*cli, "plan"]) == 0
     return json.loads(capsys.readouterr().out), info, cli
 
 
@@ -1019,7 +1020,7 @@ def approve_exit_edition(home, opened, capsys, plan, cli, *, order_id, remaining
             )
     opened.clock.at += timedelta(seconds=2)
     opened.http.calls.clear()
-    assert paper_cli.main([*cli, "cycle", plan["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "cycle", plan["id"]]) == 0
     capsys.readouterr()
     [(path, order)] = binance_writes(opened.http)
     assert path == "/fapi/v1/order" and order["reduceOnly"] == "true"
@@ -1062,7 +1063,7 @@ def test_terminal_crypto_close_recovers_only_after_reconciliation(
             )
         confirm_exit(home, opened, first)
         opened.http.calls.clear()
-        assert paper_cli.main([*cli, "approve", first["id"]]) == 0
+        assert exercise_paper_fixture([*cli, "approve", first["id"]]) == 0
         [result] = tab_results(capsys)
         assert result["state"] == state
         [(_, initial_order)] = binance_writes(opened.http)
@@ -1089,7 +1090,7 @@ def test_terminal_crypto_close_recovers_only_after_reconciliation(
             continue
 
         opened.clock.at += timedelta(seconds=1)
-        assert paper_cli.main([*cli, "reconcile", first["id"]]) == 0
+        assert exercise_paper_fixture([*cli, "reconcile", first["id"]]) == 0
         [result] = tab_results(capsys)
         assert (result["state"], result["filled"]) == (
             state,
@@ -1102,7 +1103,7 @@ def test_terminal_crypto_close_recovers_only_after_reconciliation(
                 ).fetchone()[0]
                 == opened.clock.at.isoformat()
             )
-        assert paper_cli.main([*cli, "cycle", first["id"]]) in {0, 2}
+        assert exercise_paper_fixture([*cli, "cycle", first["id"]]) in {0, 2}
         capsys.readouterr()
         assert binance_writes(opened.http) == [("/fapi/v1/order", initial_order)]
         [row] = stock_origins(opened.root, opened.clock.at)
@@ -1168,13 +1169,13 @@ def test_same_day_retained_observation_survives_reconciled_crypto_reduction(
         )
         confirm_exit(home, opened, first)
         opened.http.calls.clear()
-        assert paper_cli.main([*cli, "approve", first["id"]]) == 0
+        assert exercise_paper_fixture([*cli, "approve", first["id"]]) == 0
         [outcome] = tab_results(capsys)
         assert (outcome["state"], outcome["filled"]) == (
             "cancelled" if kind == "full-close" else "filled",
             "0.0006",
         )
-        assert paper_cli.main([*cli, "reconcile", first["id"]]) == 0
+        assert exercise_paper_fixture([*cli, "reconcile", first["id"]]) == 0
         capsys.readouterr()
         [origin_row] = stock_origins(opened.root, opened.clock.at)
         assert origin_row["quantity"] == "0.0013"
@@ -1193,7 +1194,7 @@ def test_same_day_retained_observation_survives_reconciled_crypto_reduction(
         assert retained["proof"]["observed_at"] == observed.isoformat()
 
         publish_fixture(home, evidence)
-        assert paper_cli.main([*cli, "plan"]) == 0
+        assert exercise_paper_fixture([*cli, "plan"]) == 0
         next_plan = json.loads(capsys.readouterr().out)
         if kind == "full-close":
             [line] = next_plan["lines"]
@@ -1254,10 +1255,10 @@ def test_filled_crypto_trim_shows_remaining_position(tmp_path, monkeypatch, caps
         filled="0.0002",
     )
     confirm_exit(home, opened, plan)
-    assert paper_cli.main([*cli, "approve", plan["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "approve", plan["id"]]) == 0
     capsys.readouterr()
     opened.clock.at += timedelta(seconds=1)
-    assert paper_cli.main([*cli, "reconcile", plan["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "reconcile", plan["id"]]) == 0
     [result] = tab_results(capsys)
     assert (result["state"], result["filled"], result["remaining"]) == (
         "cancelled",
@@ -1352,7 +1353,7 @@ def test_pending_crypto_exit_upgrades_to_verified_closure(
     )
     confirm_exit(tmp_path, opened, close)
     opened.http.calls.clear()
-    assert paper_cli.main([*cli, "approve", close["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "approve", close["id"]]) == 0
     [result] = tab_results(capsys)
     assert result["state"] == "active"
     [(_, order)] = binance_writes(opened.http)
@@ -1370,7 +1371,7 @@ def test_pending_crypto_exit_upgrades_to_verified_closure(
     fill_reduction(opened.http, order_id=62304, remaining="0")
     opened.http.responses["POST", "/fapi/v1/order"](order)
     opened.clock.at += timedelta(minutes=1)
-    assert paper_cli.main([*cli, "reconcile", close["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "reconcile", close["id"]]) == 0
     [result] = tab_results(capsys)
     assert (result["state"], result["filled"]) == ("filled", "0.0013")
     position = position_bodies(opened.database)["CC.BTCUSDT"]
@@ -1447,13 +1448,13 @@ def test_pending_crypto_exit_during_partial_fill_upgrades_to_verified_closure(
     )
     confirm_exit(tmp_path, opened, close)
     opened.http.calls.clear()
-    assert paper_cli.main([*cli, "approve", close["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "approve", close["id"]]) == 0
     [partial] = tab_results(capsys)
     assert (partial["state"], partial["filled"]) == ("active", "0.0002")
     [(_, order)] = binance_writes(opened.http)
     token = order["newClientOrderId"]
     opened.clock.at += timedelta(seconds=1)
-    assert paper_cli.main([*cli, "reconcile", close["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "reconcile", close["id"]]) == 0
     [partial] = tab_results(capsys)
     assert (partial["state"], partial["filled"]) == ("active", "0.0002")
     position = position_bodies(opened.database)[code]
@@ -1473,7 +1474,7 @@ def test_pending_crypto_exit_during_partial_fill_upgrades_to_verified_closure(
     fill_reduction(opened.http, order_id=62504, remaining="0")
     opened.http.responses["POST", "/fapi/v1/order"](order)
     opened.clock.at += timedelta(minutes=1)
-    assert paper_cli.main([*cli, "reconcile", close["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "reconcile", close["id"]]) == 0
     [completed] = tab_results(capsys)
     assert (completed["state"], completed["filled"]) == ("filled", closing_qty)
     position = position_bodies(opened.database)[code]
@@ -1640,14 +1641,14 @@ def test_confirmation_time_crypto_dust_skip_remains_visible(
     symbols[0] = market_rules("BTC", "0.0001", "0.0008", "50")
     opened.http.calls.clear()
     confirm_exit(tmp_path, opened, plan)
-    assert paper_cli.main([*cli, "cycle", plan["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "cycle", plan["id"]]) == 0
     [result] = tab_results(capsys)
     assert (result["state"], result["reason"]) == (
         "skipped",
         "exit_trim_below_minimum_size",
     )
     assert binance_writes(opened.http) == []
-    assert paper_cli.main([*cli, "status"]) == 0
+    assert exercise_paper_fixture([*cli, "status"]) == 0
     status = json.loads(capsys.readouterr().out)
     [result] = [row for row in status["results"] if row.get("action") == "exit-long"]
     assert (result["state"], result["reason"]) == (
@@ -1794,7 +1795,7 @@ def test_sequential_trim_then_same_day_dedup_then_next_day_trim_and_full_close_t
         assert final["quantity"] == ("0.044" if short else "0.0009")
         close_token = final["newClientOrderId"]
         if not short:
-            assert paper_cli.main([*cli, "status"]) == 0
+            assert exercise_paper_fixture([*cli, "status"]) == 0
             [row] = json.loads(capsys.readouterr().out)["held_exits"]
             assert row["state"] == "filled" and "closed_at" not in row
             assert "已平仓" not in verified_display(opened.root, info).decode()
@@ -1804,7 +1805,7 @@ def test_sequential_trim_then_same_day_dedup_then_next_day_trim_and_full_close_t
             risk["positionAmt"] = "0"
             opened.http.responses["GET", "/fapi/v2/account"]["positions"].clear()
             opened.clock.at += timedelta(seconds=1)
-            assert paper_cli.main([*cli, "reconcile", closing["id"]]) == 0
+            assert exercise_paper_fixture([*cli, "reconcile", closing["id"]]) == 0
             capsys.readouterr()
         position = position_bodies(opened.database)[code]
         assert (position["quantity"], position["attribution_verified"]) == ("0", True)
@@ -1813,7 +1814,7 @@ def test_sequential_trim_then_same_day_dedup_then_next_day_trim_and_full_close_t
             close_token: final["quantity"],
         }
         assert "take_profit_triggered" not in position
-        assert paper_cli.main([*cli, "status"]) == 0
+        assert exercise_paper_fixture([*cli, "status"]) == 0
         status = json.loads(capsys.readouterr().out)
         assert status["holdings"]["verified_flat"] is True
         assert status["holdings"]["positions"] == []
@@ -2022,7 +2023,7 @@ def test_safety_guards_tab_only_policy_unknown_no_replay_inventory_mismatch_and_
                 {"symbol": params["symbol"], "orderId": 9}
             ]
         opened.http.calls.clear()
-        assert paper_cli.main([*cli, "approve", plan["id"]]) == 0
+        assert exercise_paper_fixture([*cli, "approve", plan["id"]]) == 0
         [result] = tab_results(capsys)
         assert (result["state"], result["reason"]) == ("skipped", expected)
         assert binance_writes(opened.http) == []
@@ -2045,7 +2046,7 @@ def test_safety_guards_tab_only_policy_unknown_no_replay_inventory_mismatch_and_
                 hour=0, minute=0, second=0
             ) + timedelta(days=1)
         opened.http.calls.clear()
-        result = paper_cli.main([*cli, "approve", plan["id"]])
+        result = exercise_paper_fixture([*cli, "approve", plan["id"]])
         assert result in (0, 2)
         capsys.readouterr()
         assert binance_writes(opened.http) == []
@@ -2066,11 +2067,11 @@ def test_safety_guards_tab_only_policy_unknown_no_replay_inventory_mismatch_and_
         raise TimeoutError("offline timeout after transmission")
 
     opened.http.responses["POST", "/fapi/v1/order"] = timeout
-    assert paper_cli.main([*cli, "approve", plan["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "approve", plan["id"]]) == 0
     [result] = tab_results(capsys)
     assert result["state"] == "unknown"
     [(_, order)] = binance_writes(opened.http)
-    assert paper_cli.main([*cli, "approve", plan["id"]]) == 2
+    assert exercise_paper_fixture([*cli, "approve", plan["id"]]) == 2
     capsys.readouterr()
     assert binance_writes(opened.http) == [("/fapi/v1/order", order)]
 
@@ -2113,7 +2114,7 @@ def test_safety_guards_tab_only_policy_unknown_no_replay_inventory_mismatch_and_
         avgPrice="0",
         cumQuote="0",
     )
-    assert paper_cli.main([*cli, "reconcile", plan["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "reconcile", plan["id"]]) == 0
     [result] = tab_results(capsys)
     assert result["state"] == "active"
     opened.clock.at += timedelta(minutes=1)
@@ -2124,7 +2125,7 @@ def test_safety_guards_tab_only_policy_unknown_no_replay_inventory_mismatch_and_
     assert [row["state"] for row in blocked["held_exits"]] == ["pending"]
     opened.http.responses["GET", "/fapi/v1/order"] = lookup
     settle(order)
-    assert paper_cli.main([*cli, "reconcile", plan["id"]]) == 0
+    assert exercise_paper_fixture([*cli, "reconcile", plan["id"]]) == 0
     [result] = tab_results(capsys)
     assert (result["state"], result["filled"]) == ("filled", "0.0006")
     assert binance_writes(opened.http) == [("/fapi/v1/order", order)]
@@ -2187,7 +2188,7 @@ def test_safety_guards_tab_only_policy_unknown_no_replay_inventory_mismatch_and_
     info = publish_fixture(home, evidence)
     opened.clock.at += timedelta(seconds=1)
     cli = ["--session", NATIVE_SESSION, "--report-date", info["report_date"]]
-    assert paper_cli.main([*cli, "plan"]) == 0
+    assert exercise_paper_fixture([*cli, "plan"]) == 0
     mixed = json.loads(capsys.readouterr().out)
     assert {line["code"] for line in mixed["lines"]} == {
         "CC.BTCUSDT",
@@ -2220,9 +2221,17 @@ def test_safety_guards_tab_only_policy_unknown_no_replay_inventory_mismatch_and_
 
     monkeypatch.setattr(sdk, "place_order", exit_stock)
     opened.http.calls.clear()
-    assert (
-        paper_cli.main([*cli, "scheduled-danger", "--handoff", handoff["token"]]) == 0
-    )
+    with pytest.raises(SystemExit, match="2"):
+        paper_cli.main([*cli, "scheduled-danger", "--handoff", handoff["token"]])
+    assert len(sdk.writes) == 1 and binance_writes(opened.http) == []
+    capsys.readouterr()
+    clock = opened.clock
+    show_plan(home, mixed, clock.at)
+    clock.at += timedelta(seconds=1)
+    stock_number = next(index for index, line in enumerate(mixed["lines"], 1)
+                        if line["code"] == "US.ABC")
+    tab_record(home, "user", f"只确认第{stock_number}项", clock.at)
+    assert exercise_paper_fixture([*cli, "approve", mixed["id"]]) == 0
     [result] = tab_results(capsys)
     assert (result["code"], result["state"]) == ("US.ABC", "filled")
     assert binance_writes(opened.http) == []

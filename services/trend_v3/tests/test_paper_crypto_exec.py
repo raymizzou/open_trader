@@ -33,6 +33,7 @@ from test_paper_entry import (
     RELEASE,
     PlanningOpenD,
     approval,
+    exercise_paper_fixture,
     offline_reply,
     paper_settings,
     private_input,
@@ -58,6 +59,147 @@ from trend_v3.paper_report import (
     verified_display,
 )
 from trend_v3.paper_store import transaction
+
+
+@pytest.mark.parametrize(
+    "finish", ["withdraw", "opening", "expire", "revision", "restart"],
+)
+def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_one_time_late_auth(  # noqa: E501
+    tmp_path, monkeypatch, finish,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+
+    from test_feishu_ws import ack_toast, action_frame
+    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
+    from test_paper_approval import approval_case
+    from test_paper_crypto_exit import prepare_exits, publish_fixture
+
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+    from trend_v3.interactive_web import Supervisor
+    from trend_v3.paper_approval import ApprovalService
+
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    clock = SimpleNamespace(now=opens - timedelta(seconds=30))
+    sdk = FilledOpenD()
+    service, _, broker = approval_case(tmp_path, stock=True, sdk=sdk, cutoff=clock.now,
+                                       clock=lambda: clock.now)
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    fill_orders(broker, {"BTCUSDT": (62101, "0.0022", "198")})
+    patch_started, release_patch, withdrawn = Event(), Event(), Event()
+
+    class SlowPatch(CardHTTP):
+        hold = False
+
+        def request(self, url, body, headers, timeout, *, method="POST"):
+            if method == "PATCH" and self.hold:
+                patch_started.set()
+                assert release_patch.wait(5), "blocked PATCH watchdog"
+            return super().request(url, body, headers, timeout, method=method)
+
+    http = SlowPatch()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    supervisor = Supervisor(service, startup_pin="test", notifier=notifier)
+    supervisor.maintenance_wake.wait = lambda _: supervisor.stop()
+    adoption = PaperEntry.adopt_late_authorization
+    adopted = []
+
+    def adopt(entry, token):
+        adopted.append((entry, token))
+        return adoption(entry, token)
+
+    monkeypatch.setattr(PaperEntry, "adopt_late_authorization", adopt)
+    decide = service.decide
+    crypto_results = []
+
+    def observe(**request):
+        result = decide(**request)
+        if request["action"] == "withdraw":
+            assert result["item"]["state"] == "withdrawn"
+            withdrawn.set()
+        elif result["item"]["code"] == "CC.BTCUSDT":
+            crypto_results.append(result)
+        return result
+
+    monkeypatch.setattr(service, "decide", observe)
+    inspection = service.inspect_report(DAY)
+    assert notifier.notify_if_needed(inspection, now=clock.now) == "om_1"
+
+    def action(card, code, verb):
+        item = next(item for item in service.inspect_report(DAY)["items"]
+                    if item["code"] == code)
+        [button] = [button for button in decision_buttons(card)
+                    if (button["value"]["item_id"], button["value"]["action"])
+                    == (item["item_id"], verb)]
+        return button["value"]
+
+    responses = []
+    with (
+        FeishuCardActionHandler(service, notifier) as handler,
+        ThreadPoolExecutor() as pool,
+    ):
+        initial = json.loads(http.messages[0]["content"])
+        stock = action(initial, "US.ABC", "approve")
+        handler.handle(action_frame(stock), responses.append)
+        assert handler.wait_idle()
+        _, current = http.patches[-1]
+        crypto = action(current, "CC.BTCUSDT", "approve")
+        withdraw = action(current, "US.ABC", "withdraw")
+        clock.now = opens - timedelta(seconds=20)
+        http.hold = True
+        try:
+            handler.handle(action_frame(crypto), responses.append)
+            assert ack_toast(responses[-1])["type"] == "info"
+            assert handler.wait_idle(timeout=1)
+            assert crypto_results[-1]["deferred_late"] is True
+            assert binance_writes(broker) == []
+            if finish == "withdraw":
+                maintenance = pool.submit(supervisor._maintain)
+                assert patch_started.wait(5)
+                clock.now = opens - timedelta(seconds=10)
+                handler.handle(action_frame(withdraw), responses.append)
+                assert ack_toast(responses[-1])["type"] == "info"
+                assert withdrawn.wait(5)
+                assert sdk.writes == [] and binance_writes(broker) == []
+        finally:
+            release_patch.set()
+        if finish == "withdraw":
+            maintenance.result(timeout=5)
+        assert handler.wait_idle()
+
+    if finish == "opening":
+        assert supervisor._dispatch(clock.now) == opens
+        assert binance_writes(broker) == []
+        clock.now = opens
+    elif finish == "expire":
+        clock.now += timedelta(seconds=120)
+    elif finish == "revision":
+        clock.now += timedelta(seconds=1)
+        publish_fixture(tmp_path, prepare_exits(
+            service.config.data_root, clock.now, "v03", [],
+        ))
+    elif finish == "restart":
+        restarted = ApprovalService(service.config, service.signer,
+                                    broker_factory=service.broker_factory,
+                                    clock=service.clock)
+        supervisor = Supervisor(restarted, startup_pin="test", notifier=notifier)
+
+    supervisor._dispatch(clock.now)
+    supervisor._dispatch(clock.now)
+    if finish == "opening":
+        [order] = sdk.writes
+        assert order["code"] == "US.ABC"
+    else:
+        assert sdk.writes == []
+    if finish in {"expire", "revision", "restart"}:
+        assert adopted == [] and binance_writes(broker) == []
+        return
+    assert [path for path, _ in binance_writes(broker)] == [
+        "/fapi/v1/leverage", "/fapi/v1/order",
+    ]
+    [(entry, token)] = adopted
+    assert not adoption(entry, token)
+    assert not entry.late_authorizations
 
 
 def binance_writes(http):
@@ -107,7 +249,7 @@ def configure_tab(home, fixture, http, monkeypatch, capsys, *, sdk=None, now=NOW
 
 
 def tab_command(command, plan_id, *options):
-    return paper_cli.main(
+    return exercise_paper_fixture(
         ["--session", NATIVE_SESSION, "--report-date", DAY, command, plan_id, *options]
     )
 
@@ -748,7 +890,8 @@ def test_partial_fill_retry_preflights_remaining_quantity_and_separates_prefligh
     [reconciled] = tab_results(capsys)
     [original_token] = known
     retry_message = f"模拟重试 {plan['id']} {line['item']} {remainder} {original_token}"
-    assert reconciled["retry_reply"] == retry_message
+    assert reconciled["reconciled"] and "retry_reply" not in reconciled
+    assert Decimal(reconciled["remaining"]) == Decimal(remainder)
     clock.at += timedelta(seconds=1)
     tab_record(tmp_path, "user", retry_message, clock.at)
     if case == "budget-drop":
@@ -1550,7 +1693,9 @@ def test_standalone_approve_reports_expiry_with_sqlite_writer_lock(
     def connect_without_busy_wait(*args, **kwargs):
         return connect(*args, **(kwargs | {"timeout": 0}))
 
-    monkeypatch.setattr(paper_cli, "PaperEntry", TrackingEntry)
+    from trend_v3 import paper_approval
+
+    monkeypatch.setattr(paper_approval, "PaperEntry", TrackingEntry)
     monkeypatch.setattr(sqlite3, "connect", connect_without_busy_wait)
 
     with closing(connect(tab.database, timeout=0)) as writer:

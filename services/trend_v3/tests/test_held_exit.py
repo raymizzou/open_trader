@@ -8,10 +8,9 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stdout
+from contextlib import closing
 from datetime import datetime, timedelta
 from hashlib import sha256
-from io import StringIO
 from pathlib import Path
 from shutil import copytree
 from threading import Barrier, Event, get_ident
@@ -30,6 +29,7 @@ from test_paper_entry import (
     BridgeOpenD,
     PlanningOpenD,
     delivery_boundaries,
+    exercise_paper_fixture,
     frozen_bridge,
     private_input,
     tab_cli,
@@ -45,6 +45,93 @@ from trend_v3.paper_futu import FutuPaperBroker
 
 RUN_PROCESS = subprocess.run
 delivery_host = test_paper_entry.delivery_host
+
+
+def test_legacy_paper_cli_commands_and_manual_holdings_fail_closed_while_readonly_status_and_positional_reconcile_work(  # noqa: E501
+    tmp_path, monkeypatch, capsys,
+):
+    from test_paper_approval import approval_case, request_for
+    from test_paper_crypto_exec import binance_writes, fill_orders
+    from test_paper_crypto_plan import NOW
+
+    from trend_v3 import paper_cli
+    from trend_v3.paper_approval import RELEASE_SETTINGS
+
+    service, reader, http = approval_case(tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _: tmp_path))
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: NOW)
+    release = tmp_path / RELEASE_SETTINGS
+    release.write_text(f"PIN = {RELEASE!r}\n")
+    release.chmod(0o600)
+    config = service.config.paper_settings_path
+    config.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_input(config.parent, config.name, {"environment": "SIMULATE"})
+    calls = []
+
+    def connect(*_args, **_kwargs):
+        calls.append(True)
+        return service.broker_factory()
+
+    monkeypatch.setattr(paper_cli, "build_broker", connect)
+    for args in (["plan"], ["approve", "old"], ["cycle", "old"],
+                 ["submit", "old", "--retry-item", "item"],
+                 ["scheduled-danger", "--handoff", "old"],
+                 ["manual-holdings", "snapshot.json"]):
+        with pytest.raises(SystemExit) as stopped:
+            paper_cli.main(args)
+        assert stopped.value.code == 2
+        assert "已停用" in capsys.readouterr().err
+    assert calls == []
+    assert not service.database.parent.exists()
+    assert paper_cli.main(["status"]) == 0
+    assert json.loads(capsys.readouterr().out) is None
+    assert not service.database.exists()
+
+    inspection = service.inspect_report(DAY)
+    [item] = inspection["items"]
+    old_plan, _ = service._current(DAY)
+    scope = {"owner": old_plan["owner"], "id": old_plan["session"],
+             "date": DAY, "kind": "scheduled"}
+    proof = {"timestamp": NOW.isoformat()}
+    assert service._entry(scope, DAY, reply=proof).record_manual_holdings({
+        "schema": "trend-v3-manual-holdings.v1",
+        "strategy": "trend-v3", "environment": "SIMULATE", "date": DAY,
+        "report_version": old_plan["report_version"], "account": "manual-crypto",
+        "positions": [{"code": "BTC", "market": "CRYPTO", "product": "crypto",
+                       "currency": "USD", "quantity": "0.1", "average_entry": "64000"}],
+    }, proof, now=NOW)
+    fill_orders(http, {"BTCUSDT": (62101, "0.0022", "198")})
+    transmit = ("POST", "/fapi/v1/order")
+    query = ("GET", "/fapi/v1/order")
+    submit, find = http.responses[transmit], http.responses[query]
+
+    def lost_response(params):
+        submit(params)
+        raise TimeoutError("original response lost")
+
+    http.responses[transmit] = lost_response
+    http.responses[query] = TimeoutError()
+    assert service.decide(**request_for(item, inspection))["item"]["state"] == "unknown"
+    frozen_db = service.database.read_bytes()
+    assert paper_cli.main(["--report-date", DAY, "status"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["report_version"] == inspection["revision"]
+    assert status["results"][0]["state"] == "unknown"
+    [holding] = status["holdings"]["positions"]
+    assert (holding["code"], holding["quantity"], holding["average_entry"]) == (
+        "BTC", "0.1", "64000",
+    )
+    assert service.database.read_bytes() == frozen_db and calls == []
+
+    http.responses[query] = find
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: NOW + timedelta(days=3))
+    assert paper_cli.main(["reconcile", inspection["plan_id"]]) == 0
+    [receipt] = json.loads(capsys.readouterr().out)["results"]
+    assert receipt["state"] == "filled" and receipt["reconciled"]
+    assert receipt["remaining"] == 0 and "retry_reply" not in receipt
+    assert calls == [True]
+    assert [path for path, _ in binance_writes(http)].count("/fapi/v1/order") == 1
+    assert reader.is_file()
 
 
 def test_right_side_opening_accepts_verified_warm_to_boiling_bridge(tmp_path):
@@ -102,7 +189,7 @@ def test_revised_reader_keeps_completed_exit_before_and_after_plan(
     )
     assert call("plan", "--handoff", token) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert call("scheduled-danger", "--handoff", token) == 0
+    approve_current_held_exits(held_approval_service(tmp_path, root, clock))
     capsys.readouterr()
     buy, sell = sdk.writes
     clock.at += timedelta(seconds=1)
@@ -346,7 +433,14 @@ def open_stock(home, monkeypatch, capsys, *, retry_opening=False, cn_sdk=None,
         assert call("reconcile", plan["id"]) == 0
         [partial] = json.loads(capsys.readouterr().out)["results"]
         assert partial["state"] == "cancelled" and partial["remaining"] == 60
-        retry_prompt = partial["retry_reply"]
+        assert partial["reconciled"] and "retry_reply" not in partial
+        database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+        with closing(sqlite3.connect(database)) as db:
+            (original_attempt,) = db.execute(
+                "SELECT token FROM attempts WHERE number=1",
+            ).fetchone()
+        retry_prompt = " ".join(("模拟重试", plan["id"], plan["lines"][0]["item"],
+                                 "60", original_attempt))
         assert retry_prompt.startswith(f"模拟重试 {plan['id']} ")
         if expansion == "after-reconcile":
             expanded = expand_opening_report(home, root, clock.at)
@@ -405,6 +499,7 @@ def publish_exit_edition(
     monkeypatch,
     *,
     calendar_sdk=None,
+    formal_calendar_required=False,
     opening_source=None,
     revision="v03",
     boundary=None,
@@ -561,7 +656,16 @@ def publish_exit_edition(
     )
     (edition / "selection-evidence.json").unlink()
     (edition / "report-verification.json").unlink()
-    binding = paper_report.prepare_report_evidence(root, DAY, revision, RELEASE)
+    def formal_exit_builder(directory, projection, version, release):
+        return paper_exit.freeze_exits(
+            root, directory, projection, version, release,
+            capture={"revision": version, "source_release": release},
+        )
+
+    binding = paper_report.prepare_report_evidence(
+        root, DAY, revision, RELEASE,
+        exit_builder=formal_exit_builder if formal_calendar_required else None,
+    )
     if legacy_origin:
         selection = json.loads((edition / "selection-evidence.json").read_bytes())
         for row in selection["held_exits"]["rows"]:
@@ -603,12 +707,37 @@ def publish_exit_edition(
         host.host_sync_once(home, DAY, NATIVE_LAUNCH, now.timestamp())["uploaded"]
         is True
     )
-    notice = json.loads(
-        (
-            home / ".config/trend-animals/daily-state" / f"{DAY}.paper-handoff.json"
-        ).read_bytes()
+    state = home / ".config/trend-animals/daily-state"
+    assert not list(state.glob(f"{DAY}.paper-handoff*.json"))
+    from trend_v3.paper_authority import handoff_identity
+
+    saved = json.loads((edition / "report-verification.json").read_bytes())
+    return handoff_identity(DAY, NATIVE_LAUNCH, saved)["token"], boundary
+
+
+def held_approval_service(home, root, clock):
+    from trend_v3 import paper_cli
+    from trend_v3.paper_approval import ActionSigner, ApprovalConfig, ApprovalService
+
+    return ApprovalService(
+        ApprovalConfig(home=home, data_root=root, release_pin=RELEASE),
+        ActionSigner(b"held-exit-simulate" * 3),
+        broker_factory=lambda: paper_cli.build_broker(
+            home, paper_cli.settings(home), clock=lambda: clock.at,
+        ),
+        clock=lambda: clock.at,
     )
-    return notice["token"], boundary
+
+
+def approve_current_held_exits(service, report_date=DAY):
+    from test_paper_approval import request_for
+
+    inspection = service.inspect_report(report_date)
+    return [
+        service.decide(**request_for(item, inspection))["item"]
+        for item in inspection["items"]
+        if item.get("is_exit") and item.get("approve_token")
+    ]
 
 
 def use_calendar_response(sdk, monkeypatch):
@@ -628,7 +757,7 @@ def use_calendar_response(sdk, monkeypatch):
     (["危险信号"], "settle"),
     (["危险信号"], "premarket"),
 ])
-def test_scheduled_danger_exit_sells_once_without_reply(
+def test_signed_danger_exit_sells_once_and_recovers_lost_receipt(
     tmp_path, monkeypatch, capsys, delivery_host, tags, mode,
 ):
     if mode == "settle":
@@ -648,9 +777,10 @@ def test_scheduled_danger_exit_sells_once_without_reply(
         calendar_sdk=sdk, code="SH.699998", market="CN",
         instrument_id="exact-CN-699998.SH",
     )
-    (notice,) = boundary.wakes
-    assert f"plan --handoff {token}" in notice
-    assert "paper_cli scheduled-danger --handoff" not in notice
+    assert boundary.wakes == []
+    with pytest.raises(SystemExit, match="2"):
+        call("scheduled-danger", "--handoff", token)
+    assert len(sdk.writes) == 1
     assert call("plan", "--handoff", token) == 0
     plan = json.loads(capsys.readouterr().out)
     (line,) = plan["lines"]
@@ -661,7 +791,9 @@ def test_scheduled_danger_exit_sells_once_without_reply(
         raise TimeoutError("synthetic lost acknowledgment")
 
     monkeypatch.setattr(sdk, "place_order", lose_receipt)
-    assert call("scheduled-danger", "--handoff", token) == 0
+    service = held_approval_service(tmp_path, root, clock)
+    [approved] = approve_current_held_exits(service)
+    assert approved["state"] == "unknown"
     capsys.readouterr()
     assert call("status") == 0
     (outcome,) = json.loads(capsys.readouterr().out)["held_exits"]
@@ -678,7 +810,7 @@ def test_scheduled_danger_exit_sells_once_without_reply(
     })
     sdk.positions[0].update(qty=60, can_sell_qty=0)
     clock.at += timedelta(seconds=1)
-    assert call("scheduled-danger", "--handoff", token) == 0
+    assert service.reconcile_active_orders(DAY)
     capsys.readouterr()
     assert call("status") == 0
     (partial,) = json.loads(capsys.readouterr().out)["held_exits"]
@@ -697,18 +829,21 @@ def test_scheduled_danger_exit_sells_once_without_reply(
     assert call("plan", "--handoff", revised) == 0
     revised_plan = json.loads(capsys.readouterr().out)
     assert revised_plan["lines"] == []
-    assert call("scheduled-danger", "--handoff", revised) == 0
-    pending = json.loads(capsys.readouterr().out)["results"]
-    assert [(row["filled"], row["remaining"]) for row in pending] == [(40, 60)]
+    assert approve_current_held_exits(service) == []
+    assert call("status") == 0
+    previous = json.loads(capsys.readouterr().out)["results"]
+    [pending] = [
+        row for row in previous
+        if row.get("report_version") == "v03" and row["code"] == "SH.699998"
+    ]
+    assert (pending["filled"], pending["remaining"]) == (40, 60)
     assert sdk.writes == [buy, sell]
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
     with closing(sqlite3.connect(database)) as db:
-        stored, submitted = db.execute(
-            "SELECT body, submitted_at FROM danger_authorizations"
-        ).fetchone()
-        assert submitted is not None
-        assert json.loads(stored)["revision"] == "v03"
-        assert db.execute("SELECT COUNT(*) FROM replies").fetchone() == (1,)
+        assert db.execute(
+            "SELECT count(*) FROM sqlite_schema WHERE name='danger_authorizations'",
+        ).fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM replies").fetchone() == (2,)
 
 
 def test_scheduled_danger_dispatch_defers_same_revision_expansion(
@@ -741,13 +876,11 @@ def test_scheduled_danger_dispatch_defers_same_revision_expansion(
         return rows, [*skipped, {"code": "SH.000001", "reason": "wave_not_ready"}]
 
     def pause(entry, plan_id, line, token, quantity, deadline, **options):
-        assert options["mode"] == "danger"
+        assert options["mode"] == "late"
         with paper_entry.transaction(entry.database) as store:
-            [submitted] = store.execute(
-                "SELECT submitted_at FROM danger_authorizations WHERE token=?",
-                (token,),
-            ).fetchone()
-            assert submitted is None
+            assert tuple(store.execute(
+                "SELECT state FROM attempts WHERE token=?", (token,),
+            ).fetchone()) == ("unknown",)
         planner = paper_entry.PaperEntry(entry.database, entry.broker, entry.session)
         with monkeypatch.context() as patch:
             patch.setattr(paper_entry, "candidates", new_wave)
@@ -764,7 +897,9 @@ def test_scheduled_danger_dispatch_defers_same_revision_expansion(
         return outcome
 
     monkeypatch.setattr(paper_entry.PaperEntry, "send", pause)
-    assert call("scheduled-danger", "--handoff", handoff) == 0
+    service = held_approval_service(tmp_path, root, clock)
+    [sale] = approve_current_held_exits(service)
+    assert sale["state"] in {"active", "filled"}
     assert [order["trd_side"] for order in sdk.writes] == ["BUY", "SELL"]
     during, after = expanded
     assert during["id"] == initial["id"] and after["id"] != initial["id"]
@@ -828,7 +963,9 @@ def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=F
     monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.at)
 
     def invoke(*command):
-        return paper_cli.main(["--session", session, "--report-date", today, *command])
+        return exercise_paper_fixture(
+            ["--session", session, "--report-date", today, *command],
+        )
 
     def wait(seconds):
         assert [row["trd_side"] for row in sdk.writes] == ["BUY"]
@@ -855,8 +992,13 @@ def scheduled_premarket_exit(home, monkeypatch, capsys, delivery_host, *, flat=F
     assert line["quantity"] == 100 and line["sellable"] is None
     if flat:
         assert line["signal"] == "当期个股温度为平"
-    assert invoke("scheduled-danger", "--handoff", token) == 0
+    service = held_approval_service(home, root, clock)
+    [queued] = approve_current_held_exits(service, today)
+    assert queued["state"] == "queued_preopen" and len(sdk.writes) == 1
+    wait((opening - clock.at).total_seconds())
     assert clock.at == opening
+    [outcome] = service.dispatch_due_openings(today)
+    assert outcome["state"] in {"active", "filled"}
     assert [(row["trd_side"], row["qty"]) for row in sdk.writes] == [
         ("BUY", 100), ("SELL", 100),
     ]
@@ -899,89 +1041,25 @@ def test_evening_report_with_only_held_exit_gets_midnight_execution_handoff(
     assert [row["state"] for row in exits] == ["due" if proof == "due" else "pending"]
     writes, quotes = list(sdk.writes), list(sdk.quote_calls)
     before = datetime.fromisoformat(f"{DATA_DAY}T23:55:00+08:00")
-    assert delivery_host.handoff_phase(home, root, owner, info, before) is None
-    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, before.timestamp())
-    assert first["uploaded"] and boundary.wakes == []
-
-    reserve = delivery_host.reserve_delivery
-
-    def refreshed_delivery(*args):
-        entry = reserve(*args)
-        entry["holdings_refreshed"] = True
-        return entry
-
-    monkeypatch.setattr(delivery_host, "reserve_delivery", refreshed_delivery)
     after = datetime.fromisoformat(f"{DAY}T00:05:00+08:00")
-    live["status"]["state"] = "working"
-    phase = delivery_host.handoff_phase(home, root, owner, info, after)
-    assert phase == ("execution" if proof == "due" else None)
+    first = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, before.timestamp())
     second = delivery_host.host_sync_once(home, DAY, NATIVE_LAUNCH, after.timestamp())
-    assert second["uploaded"] and second["revision"] == first["revision"] == "v03"
-    assert boundary.wakes == []
-    path = state / f"{DAY}.paper-handoff.json"
-    if proof == "due":
-        pending = json.loads(path.read_bytes())
-        assert pending["status"] == "pending" and pending["needs_notice"] is True
-    else:
-        assert not path.exists()
-
-    native = subprocess.run
-
-    def send_boundary(argv, **kwargs):
-        result = native(argv, **kwargs)
-        if outcome == "unknown" and "send" in argv:
-            raise subprocess.TimeoutExpired(argv, 8)
-        return result
-
-    monkeypatch.setattr(subprocess, "run", send_boundary)
-    live["status"]["state"] = "done"
-    send_at = after + timedelta(minutes=4)
-    assert delivery_host.host_sync_once(
-        home, DAY, NATIVE_LAUNCH, send_at.timestamp(),
-    )["uploaded"]
+    assert first["uploaded"] and second["uploaded"]
+    assert second["revision"] == first["revision"] == "v03"
     assert sdk.writes == writes and sdk.quote_calls == quotes
-    if proof == "due":
-        [notice] = boundary.wakes
-        assert "plan --handoff " in notice
-        assert "paper_cli scheduled-danger --handoff" not in notice
-        assert (
-            "All opening, closing, and take-profit items require an explicit" in notice
-        )
-        request = json.loads(path.read_bytes())
-        assert request["status"] == "requested"
-        if outcome == "displayed":
-            assert request["request_outcome"] == "sent"
-            plan_at = send_at + timedelta(seconds=1)
-            assert test_paper_entry.run_daily_plan(
-                home, sdk, plan_at, live, monkeypatch,
-                command=("--report-date", DAY, "plan", "--handoff", request["token"]),
-            ) == 0
-            plan = json.loads(capsys.readouterr().out)
-            assert [row["action"] for row in plan["lines"]] == ["exit-long"]
-            tab_record(
-                home, "assistant", plan["display"], plan_at + timedelta(seconds=1),
-                phase="final_answer",
-            )
-            quotes = list(sdk.quote_calls)
-        else:
-            assert request["request_outcome"] == "unknown"
-
-        later = send_at + timedelta(minutes=3)
-        assert delivery_host.host_sync_once(
-            home, DAY, NATIVE_LAUNCH, later.timestamp(),
-        )["uploaded"]
-        current = json.loads(path.read_bytes())
-        if outcome == "displayed":
-            assert current["status"] == "displayed"
-        else:
-            assert current == request
-        assert delivery_host.host_sync_once(
-            home, DAY, NATIVE_LAUNCH, (later + timedelta(minutes=4)).timestamp(),
-        )["uploaded"]
-        assert json.loads(path.read_bytes()) == current and boundary.wakes == [notice]
-    else:
-        assert boundary.wakes == [] and not path.exists()
-    assert sdk.writes == writes and sdk.quote_calls == quotes
+    assert not boundary.wakes and not list(state.glob(f"{DAY}.paper-handoff*.json"))
+    if outcome is not None:
+        clock = SimpleNamespace(at=after)
+        # Seed the same fake broker configuration as the historical opening.
+        assert test_paper_entry.run_daily_plan(
+            home, sdk, after, live, monkeypatch,
+            command=("--report-date", DAY, "status"),
+        ) == 0
+        capsys.readouterr()
+        service = held_approval_service(home, root, clock)
+        [exit_item] = service.inspect_report(DAY)["items"]
+        assert exit_item["is_exit"] and exit_item["approve_token"]
+        assert not sdk.writes[len(writes):]
 
 
 @pytest.mark.parametrize("tag", ["危险信号", "右侧结束", None])
@@ -1015,20 +1093,24 @@ def test_scheduled_danger_exit_never_approves_mixed_openings(
         return status, rows
 
     monkeypatch.setattr(sdk, "place_order", place)
-    assert call("scheduled-danger", "--handoff", token) == 0
+    approve_current_held_exits(held_approval_service(tmp_path, root, clock))
     capsys.readouterr()
     assert [(row["code"], row["trd_side"]) for row in sdk.writes] == [
         ("SH.699998", "BUY"),
         ("SH.699998", "SELL"),
     ]
-    assert call("cycle", plan["id"]) == 2
-    capsys.readouterr()
+    service = held_approval_service(tmp_path, root, clock)
+    assert service.dispatch_due_openings(DAY) == []
+    assert len(sdk.writes) == 2
     clock.at += timedelta(seconds=1)
     tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
     clock.at += timedelta(seconds=1)
     tab_record(tmp_path, "user", "只确认第1项", clock.at)
-    assert call("approve", plan["id"]) == 0
-    capsys.readouterr()
+    from test_paper_approval import request_for
+
+    inspection = service.inspect_report(DAY)
+    [opening] = [item for item in inspection["items"] if not item.get("is_exit")]
+    assert service.decide(**request_for(opening, inspection))["status"] == "ok"
     assert (sdk.writes[-1]["code"], sdk.writes[-1]["trd_side"]) == ("SH.698887", "BUY")
 
 
@@ -1073,7 +1155,9 @@ def test_scheduled_danger_exit_requires_current_original_handoff(
         if case == "wrong-tab":
             live["labels"]["herdr.tab"] = "unrelated-tab"
         elif case == "new-release":
-            monkeypatch.setattr(paper_cli, "release_pin", lambda home: "a" * 40)
+            release_file = tmp_path / ".config/trend-animals/daily_release.py"
+            release_file.write_text(f"PIN = {'a' * 40!r}\n")
+            release_file.chmod(0o600)
         elif case == "calendar-tamper":
             artifact = root / "reports/_evidence" / DAY / "v03" / CALENDAR_FILE
             artifact.write_bytes(artifact.read_bytes() + b" ")
@@ -1098,7 +1182,13 @@ def test_scheduled_danger_exit_requires_current_original_handoff(
             with pytest.raises(SystemExit, match="2"):
                 call("scheduled-danger", "--handoff", token)
         else:
-            assert call("scheduled-danger", "--handoff", token) == 0
+            with pytest.raises(SystemExit, match="2"):
+                call("scheduled-danger", "--handoff", token)
+            if case in {"pending-sell", "insufficient", "wrong-account"}:
+                service = held_approval_service(tmp_path, root, clock)
+                approve_current_held_exits(service)
+            elif case == "future-observation":
+                assert plan["lines"] == []
     assert [order["trd_side"] for order in sdk.writes] == ["BUY"]
 
 
@@ -1149,17 +1239,21 @@ def test_published_long_exit_through_original_tab(
         return status, rows
 
     monkeypatch.setattr(sdk, "place_order", place)
-    command = ("scheduled-danger", "--handoff", token)
-    expected = [0, 0]
+    from test_paper_approval import request_for
+
+    service = held_approval_service(tmp_path, root, clock)
+    inspection = service.inspect_report(DAY)
+    [exit_item] = [row for row in inspection["items"] if row.get("is_exit")]
+    request = request_for(exit_item, inspection)
     start = Barrier(2, timeout=5)
 
     def process():
         start.wait()
-        return call(*command)
+        return service.decide(**request)["idempotent"]
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(process) for _ in range(2)]
-        assert sorted(task.result(timeout=10) for task in futures) == expected
+        assert sorted(task.result(timeout=10) for task in futures) == [False, True]
     buy, sell = sdk.writes
     assert (buy["trd_side"], sell["trd_side"], sell["order_type"], sell["qty"]) == (
         "BUY",
@@ -1189,10 +1283,15 @@ def test_concurrent_scheduled_exit_refresh_finishes_during_reconcile_commit(
         raise TimeoutError("synthetic lost acknowledgment")
 
     monkeypatch.setattr(sdk, "place_order", lose_receipt)
-    command = ("scheduled-danger", "--handoff", token)
-    assert call(*command) == 0
-    (original,) = json.loads(capsys.readouterr().out)["results"]
+    service = held_approval_service(tmp_path, root, clock)
+    [original] = approve_current_held_exits(service)
     assert original["state"] == "unknown"
+    sale = sdk.writes[-1]
+    sdk.history.append(sale | {
+        "order_id": "delayed-sell", "order_status": "FILLED_PART",
+        "dealt_qty": 40, "dealt_avg_price": "19",
+    })
+    sdk.positions[0].update(qty=60, can_sell_qty=0)
     directory = root / "reports/_evidence" / DAY / "v03"
     info = json.loads((directory / "report-verification.json").read_bytes())
     expected = paper_report.verified_display(root, info)
@@ -1231,8 +1330,7 @@ def test_concurrent_scheduled_exit_refresh_finishes_during_reconcile_commit(
                 errors.append((get_ident(), sql, str(error)))
                 raise
             if (get_ident() == identities.get("writer")
-                and "SELECT attempts.plan, attempts.item FROM danger_authorizations"
-                in sql):
+                and "UPDATE attempts SET state=" in sql):
                 self.reconcile = True
             if (get_ident() == identities.get("reader")
                 and "SELECT body FROM plans JOIN current_plan" in sql
@@ -1263,6 +1361,8 @@ def test_concurrent_scheduled_exit_refresh_finishes_during_reconcile_commit(
 
     monkeypatch.setattr(sqlite3, "connect", observed_connect)
 
+    command = ("reconcile", plan["id"])
+
     def writer():
         identities["writer"] = get_ident()
         return call(*command)
@@ -1275,8 +1375,8 @@ def test_concurrent_scheduled_exit_refresh_finishes_during_reconcile_commit(
         first = pool.submit(writer)
         try:
             assert writer_ready.wait(5), "reconciliation never reached commit"
-            # The duplicate keeps the real #583 handoff lock; the independent
-            # authenticated reader does not participate in that lock chain.
+            # Both receipt readers identify the original attempt while the
+            # verified HTML reader holds its independent SQLite snapshot.
             duplicate = pool.submit(call, *command)
             display = pool.submit(reader)
             # The outer watchdog covers both setup events, probe observation
@@ -1290,10 +1390,15 @@ def test_concurrent_scheduled_exit_refresh_finishes_during_reconcile_commit(
     documents = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert len(documents) == 2
     assert all(document["plan"] == plan["id"] for document in documents)
-    assert all(document["results"] == [original] for document in documents)
+    assert all(
+        [(row["filled"], row["remaining"]) for row in document["results"]] == [(40, 60)]
+        for document in documents
+    )
     assert call("status") == 0
-    (unknown,) = json.loads(capsys.readouterr().out)["held_exits"]
-    assert unknown["state"] == "unknown" and unknown["remaining"] is None
+    [partial] = json.loads(capsys.readouterr().out)["held_exits"]
+    assert (partial["state"], partial["filled"], partial["remaining"]) == (
+        "partial", 40, 60,
+    )
     buy, sell = sdk.writes
     assert (buy["trd_side"], sell["trd_side"], sell["order_type"], sell["qty"],
             sell["trd_env"], sell["code"], sell["acc_id"]) == (
@@ -1309,305 +1414,201 @@ def test_duplicate_scheduled_exit_requests_are_serialized(
     tmp_path, monkeypatch, capsys, delivery_host, request, arrival, case,
 ):
     """Real CLI requests overlap at the OS boundary; broker lifetimes may not."""
-    from trend_v3 import paper_cli
 
     root, live, sdk, clock, call = open_stock(tmp_path, monkeypatch, capsys)
     clock.at += timedelta(seconds=4)
     token, _ = publish_exit_edition(
         tmp_path, root, live, clock.at, ["危险信号"], delivery_host, monkeypatch,
     )
-    assert call("plan", "--handoff", token) == 0
-    plan = json.loads(capsys.readouterr().out)
-    context = multiprocessing.get_context("fork")
-    counters = context.Array("i", [0, 0, 0, 0])  # active, peak, opened, SELLs
-    ready = [context.Event(), context.Event()]
-    start = [context.Event(), context.Event()]
-    first_entered, observed_wait = context.Event(), context.Event()
-    release_body, first_closing, release_close = (
-        context.Event(), context.Event(), context.Event()
-    )
-    answers, orders = context.Queue(), context.Queue()
+    from test_paper_approval import request_for
 
-    def close_queues():
-        for queue in (answers, orders):
-            queue.close()
-            queue.join_thread()
-    request.addfinalizer(close_queues)
-    open_broker, flock, place_order = (
-        paper_cli.FutuPaperBroker, fcntl.flock, sdk.place_order
+    from trend_v3 import paper_approval
+    from trend_v3.paper_approval import ApprovalService
+
+    service = held_approval_service(tmp_path, root, clock)
+    initial = service.inspect_report(DAY)
+    [stock] = initial["items"]
+    action = request_for(stock, initial)
+    assert stock["is_exit"]
+    context = multiprocessing.get_context("fork")
+    waiters = context.Event()
+    entered, allow_order, closing_broker, allow_close = (
+        context.Event(), context.Event(), context.Event(), context.Event(),
     )
+    pool = None
+    results, orders = context.Queue(), context.Queue()
+    request.addfinalizer(results.close)
+    request.addfinalizer(orders.close)
+    real_flock, live, place = fcntl.flock, service.broker_factory, sdk.place_order
+    opens = context.Value("i", 0)
 
     def observed_flock(fd, operation):
-        # Instrument the real OS boundary, without mocking any business seam.
         try:
-            return flock(fd, operation | fcntl.LOCK_NB)
+            return real_flock(fd, operation | fcntl.LOCK_NB)
         except BlockingIOError:
-            observed_wait.set()
+            waiters.set()
             if operation & fcntl.LOCK_NB:
                 raise
-            return flock(fd, operation)
+            return real_flock(fd, operation)
 
-    def broker(config, **options):
-        with counters.get_lock():
-            counters[0] += 1
-            counters[1] = max(counters[1], counters[0])
-            counters[2] += 1
-            number, overlapping = counters[2], counters[0] > 1
-        if overlapping:
-            # Stop the synthetic concurrent session at the external boundary,
-            # so RED reports overlap deterministically without a SQLite hang.
-            observed_wait.set()
-            with counters.get_lock():
-                counters[0] -= 1
-            raise RuntimeError("synthetic concurrent broker session")
-        if number == 1:
-            first_entered.set()
-            assert release_body.wait(5), "independent broker watchdog"
-        instance = open_broker(config, **options)
+    def broker():
+        with opens.get_lock():
+            opens.value += 1
+            assert opens.value == 1
+        entered.set()
+        assert allow_order.wait(5)
+        instance = live()
         close = instance.close
 
         def finish():
-            try:
-                close()
-                if number == 1:
-                    first_closing.set()
-                    assert release_close.wait(5), "independent cleanup watchdog"
-                    if case == "cleanup-error":
-                        raise RuntimeError("synthetic broker cleanup failure")
-            finally:
-                with counters.get_lock():
-                    counters[0] -= 1
+            close()
+            closing_broker.set()
+            assert allow_close.wait(5)
+            if case == "cleanup-error":
+                raise RuntimeError("synthetic cleanup error")
+
         instance.close = finish
         return instance
 
-    def place(**params):
-        status, rows = place_order(**params)
-        assert params["trd_side"] == "SELL"
-        with counters.get_lock():
-            counters[3] += 1
+    def sell(**params):
         orders.put(params)
+        status, rows = place(**params)
         rows[0]["order_id"] = "synthetic-serialized-sell"
         if case == "unknown":
-            raise TimeoutError("synthetic lost sell acknowledgement")
+            raise TimeoutError("synthetic lost acknowledgment")
         return status, rows
 
     monkeypatch.setattr(fcntl, "flock", observed_flock)
-    monkeypatch.setattr(paper_cli, "FutuPaperBroker", broker)
-    monkeypatch.setattr(sdk, "place_order", place)
+    monkeypatch.setattr(sdk, "place_order", sell)
+    started = [context.Event(), context.Event()]
+    go = [context.Event(), context.Event()]
 
     def invoke(index):
-        ready[index].set()
-        output = StringIO()
+        worker = ApprovalService(
+            service.config, service.signer, broker_factory=broker, clock=service.clock,
+        )
+        started[index].set()
         try:
-            assert start[index].wait(5), "independent arrival watchdog"
-            if arrival == "processes":
-                with redirect_stdout(output):
-                    result = call("scheduled-danger", "--handoff", token)
+            assert go[index].wait(5)
+            value = action
+            if index and case == "wrong-tab":
+                value = action | {"signature": "invalid-fixture-signature"}
+            if index and case == "stale":
+                at = datetime.fromisoformat(action["expires_at"])
+                result = worker.decide(**value, now=at)
             else:
-                result = call("scheduled-danger", "--handoff", token)
-            answers.put((result, output.getvalue(), None))
-        except SystemExit as stopped:
-            answers.put((stopped.code, output.getvalue(), None))
-        except BaseException as error:
-            answers.put((None, output.getvalue(), repr(error)))
+                result = worker.decide(**value)
+            results.put((index, result["idempotent"], None))
+        except (paper_approval.ApprovalAuthError, RuntimeError) as error:
+            results.put((index, None, type(error).__name__))
 
-    pool = ThreadPoolExecutor(max_workers=2) if arrival == "threads" else None
-    if pool is not None:
+    if arrival == "threads":
+        pool = ThreadPoolExecutor(max_workers=2)
         jobs = [pool.submit(invoke, index) for index in range(2)]
     else:
-        # Fork both before allowing either to enter: no execution-lock fd can
-        # be inherited by the waiting peer and keep its owner's lock alive.
         jobs = [context.Process(target=invoke, args=(index,)) for index in range(2)]
         for job in jobs:
             job.start()
     try:
-        assert all(signal.wait(5) for signal in ready)
-        start[0].set()
-        assert first_entered.wait(5)
-        start[1].set()
-        assert observed_wait.wait(5), "second request never reached a real boundary"
-        peak_during_overlap = counters[1]
-        release_body.set()
-        assert first_closing.wait(5)
-        if peak_during_overlap == 1:
-            observed_wait.clear()
-            assert observed_wait.wait(5), "second request did not wait through cleanup"
-        # Change authority only after the first request's dispatch and refresh.
-        # A waiting peer must freshly validate it after the full cleanup ends.
-        if case == "wrong-tab":
-            state = tmp_path / ".config/trend-animals/daily-state"
-            launch = json.loads((state / f"{DAY}.launch.json").read_bytes())
-            private_input(state, f"{DAY}.launch.json", launch | {"tab": "foreign"})
-        elif case == "stale":
-            state = tmp_path / ".config/trend-animals/daily-state"
-            authority = state / f"{DAY}.local-authority.json"
-            notice = json.loads(authority.read_bytes())
-            private_input(state, authority.name,
-                          notice | {"verified_at": clock.at.timestamp() - 301})
+        assert all(signal.wait(5) for signal in started)
+        go[0].set()
+        assert entered.wait(5)
+        go[1].set()
+        if case not in {"wrong-tab", "stale"}:
+            assert waiters.wait(5)
+        allow_order.set()
+        assert closing_broker.wait(5)
+        assert opens.value == 1
     finally:
-        for signal in start:
+        allow_order.set()
+        allow_close.set()
+        for signal in go:
             signal.set()
-        release_body.set()
-        release_close.set()
-        if pool is not None:
+        if pool is None:
+            for job in jobs:
+                job.join(timeout=10)
+                assert job.exitcode == 0
+        else:
             try:
                 for job in jobs:
                     job.result(timeout=10)
             finally:
-                pool.shutdown(wait=True)
-        else:
-            for job in jobs:
-                job.join(timeout=10)
-            assert not any(job.is_alive() for job in jobs), (
-                "independent process watchdog"
-            )
-            assert all(job.exitcode == 0 for job in jobs)
-    responses = [answers.get(timeout=5) for _ in jobs]
-    assert all(error is None for _, _, error in responses), responses
-    assert peak_during_overlap == counters[1] == 1
-    assert counters[0] == 0 and counters[3] == 1
-    codes = sorted(code for code, _, _ in responses)
-    assert codes == (
-        [0, 2] if case in {"wrong-tab", "stale", "cleanup-error"} else [0, 0]
+                pool.shutdown()
+    result = {index: (replayed, error) for index, replayed, error in
+              (results.get(timeout=5) for _ in jobs)}
+    assert result[0] == (
+        (None, "RuntimeError") if case == "cleanup-error" else (False, None)
     )
-    printed = capsys.readouterr().out
-    documents = (
-        [json.loads(text) for _, text, _ in responses if text.strip()]
-        if arrival == "processes"
-        else [json.loads(text) for text in printed.splitlines() if text.strip()]
+    assert result[1] == (
+        (None, "ApprovalAuthError") if case in {"wrong-tab", "stale"} else (True, None)
     )
-    assert len(documents) == (1 if case in {"wrong-tab", "stale"} else 2)
-    assert all(document["plan"] == plan["id"] and document["results"]
-               for document in documents)
-    sell = orders.get(timeout=5)
-    assert (sell["code"], sell["trd_side"], sell["order_type"], sell["qty"],
-            sell["trd_env"], sell["acc_id"]) == (
-        "US.ABC", "SELL", "MARKET", 100, "SIMULATE", 42,
+    assert opens.value == 1
+    sale = orders.get(timeout=5)
+    assert (sale["code"], sale["trd_side"], sale["qty"], sale["trd_env"]) == (
+        "US.ABC", "SELL", 100, "SIMULATE",
     )
-    if case in {"wrong-tab", "stale"}:
-        return
-    # A new invocation after both finish reads the durable original attempt.
-    assert call("scheduled-danger", "--handoff", token) == 0
-    repeat = json.loads(capsys.readouterr().out)["results"]
-    assert repeat and counters[3] == 1
-    if case == "unknown":
-        assert repeat[0]["state"] == "unknown"
-    else:
-        sdk.history.append(sell | {
-            "order_id": "synthetic-serialized-sell", "order_status": "FILLED_ALL",
-            "dealt_qty": 100, "dealt_avg_price": "19",
-        })
-        sdk.positions = []
-        assert call("scheduled-danger", "--handoff", token) == 0
-        assert call("scheduled-danger", "--handoff", token) == 0
-        capsys.readouterr()
-        assert call("status") == 0
-        held = json.loads(capsys.readouterr().out)["held_exits"]
-        assert held[0]["state"] == "filled" and held[0]["remaining"] == 0
-        assert counters[3] == 1
+    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    with closing(sqlite3.connect(database)) as db:
+        [receipt] = db.execute(
+            "SELECT state, quantity FROM attempts WHERE plan=?", (initial["plan_id"],),
+        ).fetchall()
+    assert receipt == ("unknown" if case == "unknown" else "active", "100")
+
 
 def test_independent_scheduled_exit_handoff_does_not_wait_for_prior(
     tmp_path, monkeypatch, capsys, delivery_host,
 ):
-    """A genuine new handoff can run while the old supervised request waits."""
-    from trend_v3 import paper_cli
+    """A revised card may act while the superseded request cannot write."""
+    from test_paper_approval import request_for
+
+    from trend_v3.paper_approval import ApprovalStaleError
 
     root, live, sdk, clock, call = open_stock(tmp_path, monkeypatch, capsys)
     clock.at += timedelta(seconds=4)
     token, boundary = publish_exit_edition(
         tmp_path, root, live, clock.at, ["危险信号"], delivery_host, monkeypatch,
     )
-    assert call("plan", "--handoff", token) == 0
-    original = json.loads(capsys.readouterr().out)
-    old_waiting, release_old, new_progress, new_broker = (
-        Event(), Event(), Event(), Event()
-    )
-    identities, submitted_by = {}, []
-    factory, market_state, place_order, flock = (
-        paper_cli.FutuPaperBroker, sdk.get_market_state, sdk.place_order, fcntl.flock,
-    )
+    service = held_approval_service(tmp_path, root, clock)
+    original = service.inspect_report(DAY)
+    [exit_item] = original["items"]
+    obsolete = request_for(exit_item, original)
+    waiting, release = Event(), Event()
+    place = sdk.place_order
 
-    def broker(config, **options):
-        if get_ident() == identities.get("new"):
-            new_broker.set()
-            new_progress.set()
-        return factory(config, **options)
-
-    def market(**query):
-        if get_ident() == identities.get("old") and not release_old.is_set():
-            return 0, [{"code": query["code_list"][0], "market_state": "BEFORE_OPEN"}]
-        return market_state(**query)
-
-    def wait(_seconds):
-        assert get_ident() == identities["old"]
-        old_waiting.set()
-        assert release_old.wait(5), "independent supervised-wait watchdog"
-
-    def observed_flock(fd, operation):
-        try:
-            return flock(fd, operation | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if get_ident() == identities.get("new"):
-                new_progress.set()
-            if operation & fcntl.LOCK_NB:
-                raise
-            return flock(fd, operation)
-
-    def place(**params):
-        submitted_by.append(get_ident())
-        status, rows = place_order(**params)
+    def sale(**params):
+        status, rows = place(**params)
         rows[0]["order_id"] = "synthetic-independent-sell"
         return status, rows
 
-    monkeypatch.setattr(paper_cli, "FutuPaperBroker", broker)
-    monkeypatch.setattr(paper_cli, "sleep_open", wait)
-    monkeypatch.setattr(sdk, "get_market_state", market)
-    monkeypatch.setattr(sdk, "place_order", place)
-    monkeypatch.setattr(fcntl, "flock", observed_flock)
+    monkeypatch.setattr(sdk, "place_order", sale)
 
-    def invoke(role, handoff):
-        identities[role] = get_ident()
-        return call("scheduled-danger", "--handoff", handoff)
+    def submit_old():
+        waiting.set()
+        assert release.wait(5)
+        with pytest.raises(ApprovalStaleError):
+            service.decide(**obsolete)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        prior = pool.submit(invoke, "old", token)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        prior = pool.submit(submit_old)
         try:
-            assert old_waiting.wait(5)
-            assert [row["trd_side"] for row in sdk.writes] == ["BUY"]
+            assert waiting.wait(5)
             revised, _ = publish_exit_edition(
                 tmp_path, root, live, clock.at, ["右侧结束"],
-                delivery_host, monkeypatch,
-                revision="v04", boundary=boundary,
+                delivery_host, monkeypatch, revision="v04", boundary=boundary,
             )
             assert revised != token
-            assert call("plan", "--handoff", revised) == 0
-            current = json.loads(capsys.readouterr().out)
-            assert current["id"] != original["id"]
-            latest = pool.submit(invoke, "new", revised)
-            assert new_progress.wait(5)
-            advanced_without_old = new_broker.is_set()
-            if advanced_without_old:
-                assert latest.result(timeout=10) == 0
-                assert not release_old.is_set()
+            latest = service.inspect_report(DAY)
+            assert latest["plan_id"] != original["plan_id"]
+            [new_exit] = latest["items"]
+            assert service.decide(**request_for(new_exit, latest))["status"] == "ok"
+            assert not release.is_set() and len(sdk.writes) == 2
         finally:
-            release_old.set()
-            assert prior.result(timeout=10) == 0
-        assert latest.result(timeout=10) == 0
-    assert advanced_without_old, (
-        "independent trusted handoff waited for the old request"
-    )
-    assert submitted_by == [identities["new"]]
+            release.set()
+        prior.result(timeout=5)
     buy, sell = sdk.writes
     assert (buy["trd_side"], sell["trd_side"], sell["qty"], sell["trd_env"]) == (
         "BUY", "SELL", 100, "SIMULATE",
     )
-    capsys.readouterr()
-    state = root / "reports/_evidence/.paper-entry"
-    before = set(state.glob("*.lock"))
-    with pytest.raises(SystemExit, match="2"):
-        call("scheduled-danger", "--handoff", "0" * 64)
-    assert set(state.glob("*.lock")) == before
-    assert sdk.writes == [buy, sell]
 
 
 @pytest.mark.parametrize("case", [
@@ -1616,7 +1617,9 @@ def test_independent_scheduled_exit_handoff_does_not_wait_for_prior(
 def test_scheduled_exit_guard_rejects_unsafe_or_busy_state(
     tmp_path, monkeypatch, capsys, delivery_host, case,
 ):
-    from trend_v3 import paper_cli
+    from test_paper_approval import request_for
+
+    from trend_v3 import paper_approval, paper_cli
 
     root, live, sdk, clock, call = open_stock(tmp_path, monkeypatch, capsys)
     clock.at += timedelta(seconds=4)
@@ -1633,13 +1636,14 @@ def test_scheduled_exit_guard_rejects_unsafe_or_busy_state(
         return status, rows
 
     monkeypatch.setattr(sdk, "place_order", place)
-    assert call("scheduled-danger", "--handoff", token) == 0
-    capsys.readouterr()
-    assert [row["trd_side"] for row in sdk.writes] == ["BUY", "SELL"]
-    writes = list(sdk.writes)
+    service = held_approval_service(tmp_path, root, clock)
+    inspection = service.inspect_report(DAY)
+    [item] = [row for row in inspection["items"] if row.get("is_exit")]
+    action = request_for(item, inspection)
     state = root / "reports/_evidence/.paper-entry"
-    (lock,) = state.glob("scheduled-danger-*.lock")
+    lock = state / f"interactive-decide-{DAY}.lock"
     assert lock.stat().st_mode & 0o777 == 0o600
+    writes = list(sdk.writes)
     broker, calls = paper_cli.FutuPaperBroker, []
 
     def observed_broker(*args, **kwargs):
@@ -1670,15 +1674,14 @@ def test_scheduled_exit_guard_rejects_unsafe_or_busy_state(
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
         with monkeypatch.context() as busy:
+            errors = (PermissionError, OSError, ValueError)
             if case == "timeout":
                 elapsed = iter([0, 31])
-                busy.setattr(paper_cli, "monotonic", lambda: next(elapsed))
-            with pytest.raises(SystemExit, match="2"):
-                call("scheduled-danger", "--handoff", token)
+                busy.setattr(paper_approval, "monotonic", lambda: next(elapsed))
+                errors = (TimeoutError,)
+            with pytest.raises(errors):
+                service.decide(**action)
         assert not calls and sdk.writes == writes
-        message = capsys.readouterr().err
-        if case == "timeout":
-            assert "scheduled exit request is still in progress" in message
         if case == "symlink":
             assert outside.read_text() == "preserve unrelated bytes"
     finally:
@@ -1686,8 +1689,8 @@ def test_scheduled_exit_guard_rejects_unsafe_or_busy_state(
             held.close()
     if case == "timeout":
         # A bounded wait does not steal execution or make future recovery busy.
-        assert call("scheduled-danger", "--handoff", token) == 0
-        assert calls == [True] and sdk.writes == writes
+        assert service.decide(**action)["status"] == "ok"
+        assert calls and len(sdk.writes) == len(writes) + 1
 
 
 @pytest.mark.parametrize(
@@ -1878,16 +1881,11 @@ def settle_stock_exit(
         return status, rows
 
     monkeypatch.setattr(sdk, "place_order", place)
-    if scheduled:
-        assert call("scheduled-danger", "--handoff", token) == 0
-    else:
-        clock.at += timedelta(seconds=1)
-        tab_record(
-            tmp_path, "assistant", plan["display"], clock.at, phase="final_answer"
-        )
-        clock.at += timedelta(seconds=1)
-        tab_record(tmp_path, "user", "只确认第1项", clock.at)
-        assert call("approve", plan["id"]) == 0
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "assistant", plan["display"], clock.at, phase="final_answer")
+    clock.at += timedelta(seconds=1)
+    tab_record(tmp_path, "user", "只确认第1项", clock.at)
+    assert call("approve", plan["id"]) == 0
     dispatch = capsys.readouterr().out
     assert len(sdk.writes) == 2, dispatch
     buy, sell = sdk.writes
@@ -1897,11 +1895,14 @@ def settle_stock_exit(
             code, "SELL", "MARKET", 100, "SIMULATE", 42,
         )
     if lose_ack:
-        assert json.loads(dispatch)["results"][0]["state"] == "unknown"
+        records = [json.loads(line) for line in dispatch.splitlines()]
+        [outcome] = [row for record in records for row in record.get("results", [])]
+        assert outcome["state"] == "unknown"
         assert call("status") == 0
         history = json.loads(capsys.readouterr().out)["held_exits"]
         assert history[0]["state"] == "unknown"
-        assert call("scheduled-danger", "--handoff", token) == 0
+        with pytest.raises(SystemExit, match="2"):
+            call("scheduled-danger", "--handoff", token)
         capsys.readouterr()
         assert sdk.writes == [buy, sell]
     first_sale = (clock.at + timedelta(seconds=1)).isoformat()
@@ -2052,7 +2053,7 @@ def settle_stock_exit(
     assert [row["quantity"] for row in snapshot["holdings"]["positions"]] == ["60"]
     assert snapshot["held_exits"][0]["state"] == "partial"
     if lose_ack:
-        assert call("scheduled-danger", "--handoff", token) == 0
+        assert call("reconcile", plan["id"]) == 0
         (outcome,) = json.loads(capsys.readouterr().out)["results"]
         assert (outcome["filled"], outcome["remaining"]) == (40, 60)
         assert sdk.writes == [buy, sell]
@@ -2092,16 +2093,17 @@ def settle_stock_exit(
             "SELECT order_id, state FROM attempts WHERE token=?", (sell["remark"],)
         ).fetchone() == ("paper-b", "filled")
         if flat:
-            (authorization,) = db.execute(
-                "SELECT body FROM danger_authorizations WHERE token=?",
+            [(decision,)] = db.execute(
+                "SELECT r.body FROM replies r JOIN attempts a ON a.plan=r.plan "
+                "WHERE a.token=?",
                 (sell["remark"],),
-            ).fetchone()
-            authorization = json.loads(authorization)
-            expected = (
-                "trend-v3-held-stock-recorded/v1"
-            )
-            assert authorization["policy"] == expected
-            assert authorization["proof"]["temperature"] == "平"
+            ).fetchall()
+            assert json.loads(decision)["decision"] == "approve"
+            line = plan["lines"][0]
+            expected = "当期个股温度为平"
+            if with_danger:
+                expected = f"危险信号、{expected}"
+            assert line["signal"] == expected
     assert [
         (event["state"], event["filled"])
         for (body,) in events
@@ -2131,8 +2133,8 @@ def settle_stock_exit(
         )
         assert call("plan", "--handoff", revised) == 0
         assert json.loads(capsys.readouterr().out)["lines"] == []
-        assert call("scheduled-danger", "--handoff", revised) == 0
-        capsys.readouterr()
+        service = held_approval_service(tmp_path, root, clock)
+        assert approve_current_held_exits(service) == []
     assert len(sdk.writes) == 2
     return root, clock.at
 
@@ -2172,7 +2174,8 @@ def test_flat_right_side_long_schedules_one_exit_without_danger(
         if phase == "closed":
             assert plan["lines"] == []
             assert plan["held_exits"][0]["labels"] == ["当期个股温度为平"]
-            assert call("scheduled-danger", "--handoff", token) == 0
+            service = held_approval_service(tmp_path, root, clock)
+            assert approve_current_held_exits(service) == []
         else:
             assert plan["lines"][0]["signal"] == "当期个股温度为平"
             clock.at += timedelta(days=1)
@@ -2222,6 +2225,7 @@ def test_flat_exit_requires_verified_origin_and_current_instrument_temperature(
     token, _ = publish_exit_edition(
         tmp_path, root, live, clock.at, tags, delivery_host, monkeypatch,
         calendar_sdk=None if case == "missing-calendar" else sdk,
+        formal_calendar_required=case == "missing-calendar",
         code="SH.699998", market="CN",
         conflicts=case == "conflicting", **observation,
     )
@@ -2244,7 +2248,9 @@ def test_flat_exit_requires_verified_origin_and_current_instrument_temperature(
         with pytest.raises(SystemExit, match="2"):
             call("scheduled-danger", "--handoff", token)
     else:
-        assert call("scheduled-danger", "--handoff", token) == 0
+        service = held_approval_service(tmp_path, root, clock)
+        approved = approve_current_held_exits(service)
+        assert bool(approved) == (case == "control")
     assert [row["trd_side"] for row in sdk.writes] == (
         ["BUY", "SELL"] if case == "control" else ["BUY"]
     )
@@ -2476,7 +2482,7 @@ def test_a_share_published_exit_through_original_tab(
         raise TimeoutError("synthetic lost acknowledgment")
 
     monkeypatch.setattr(sdk, "place_order", send)
-    assert call("scheduled-danger", "--handoff", token) == 0
+    approve_current_held_exits(held_approval_service(tmp_path, root, clock))
     capsys.readouterr()
     assert [(row["trd_side"], row["qty"]) for row in sdk.writes] == [
         ("BUY", 100),
@@ -2610,7 +2616,7 @@ def _current_exit_case(
     plan = json.loads(capsys.readouterr().out)
     assert len(plan["lines"]) == 1 and plan["lines"][0]["quantity"] == 100
     for _ in range(2):
-        assert call("scheduled-danger", "--handoff", token) == 0
+        approve_current_held_exits(held_approval_service(tmp_path, root, clock))
         out = capsys.readouterr().out
     assert [(row["trd_side"], row["qty"]) for row in sdk.writes] == [
         ("BUY", 100),
@@ -2720,7 +2726,7 @@ def test_flat_round_counts_gross_without_deals_or_fees(
     )
     assert call("plan", "--handoff", token) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert call("scheduled-danger", "--handoff", token) == 0
+    approve_current_held_exits(held_approval_service(tmp_path, root, clock))
     capsys.readouterr()
     buy, sell = sdk.writes[0], sdk.writes[-1]
     evidence = root / "reports/_evidence"

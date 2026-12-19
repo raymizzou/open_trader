@@ -1,16 +1,19 @@
 # Trusted daily-host update candidates
 
-These sources adapt the existing installed daily launcher, sync verifier and
-sync companion. They are candidates only. No installed file, launchd job,
-credential, share permission, or runtime was changed by this task.
+These release candidates adapt the daily launcher, sync verifier and sync
+companion. Installation and activation require separate release authorization.
 
 `prepare.py RELEASE OUTPUT --with-lifecycle` reads Git identity and clean status from an immutable
 release named by its full commit. It copies these candidates into a new output
 folder and generates `daily_release.py`. It reads the existing launcher’s
 literal space ID or its installed `daily_release.py` binding without executing
 either file. The release set includes `run-daily.py`, `daily_sync.py`,
-`daily_host.py`, `daily_paper.py`, `daily_handoff.py`, `daily_wechat_probe.py`,
-and `daily_release.py`.
+`daily_host.py`, `daily_paper.py`, `daily_owner.py`, `daily_wechat_probe.py`,
+and `daily_release.py`. The launcher uses `daily_owner.original_owner` to verify
+the original collection session. Each switch that installs host scripts
+(`--sync-host`, `--with-lifecycle` or `--with-schedule`) backs up the installed
+`daily_handoff.py` with its digest and mode, records absence where applicable,
+and removes that retired script.
 With `--with-lifecycle`, it also prepares the installed private `daily_lifecycle.py`
 with only its delivery-path lookup changed. It accepts the audited baseline hash
 or that exact compatibility patch, rejects other drift, and never executes the
@@ -70,8 +73,7 @@ unexpected collision at the first or next versioned name also stops.
 
 After a scheduled release upgrade, the host can verify the latest delivered
 revision against the release and launch recorded for that revision. It retains
-the uploaded file at its existing path and suppresses paper wakes for a
-superseded launch or older release. A verified formal revision under the active
+the uploaded file at its existing path. A verified formal revision under the active
 release reserves the next path. Later holdings refreshes update that revision
 at the same path.
 
@@ -82,38 +84,20 @@ cannot verify replaced bytes at the same path. A previously uploaded file with
 a stable owner-controlled inode, the macOS dataless flag and an eviction read
 error keeps its historical confirmation when Foundation confirms upload. A
 reader reports this as `cloud_state=dataless` and `bytes_verified=false`.
-Upload, handoff and other-device receipt remain separate facts. Installing this
+Upload and other-device receipt remain separate facts. Installing this
 candidate set and its matching SOP is still required; these sources do not change
 the active scheduled release.
 
-Under the report day's sync lock, the host independently verifies the current
-release and launch against the local frozen revision and records the pending
-handoff for the original scheduled tab. Cloud failure leaves this route
-available. The trusted `DATE.local-authority.json` binds the revision, launch,
-release and evidence hashes for 300 seconds. Older releases and launches
-cannot renew that stamp. It checks launch, process, space/tab/pane and
-original transcript identity before sending a planning notice. A verified
-transcript final reply must match the stored plan display before the host marks
-it displayed. The next existing host run can recover a pending notice.
-An execution notice can be sent up to three times, with waits of 120 and
-300 seconds. If the exact card still has not appeared 120 seconds after the
-last send, the host records a block and sends one Chinese reminder when the
-tab is idle. A known unsent request can retry after 120, 300 and 600 seconds
-before it stops. An unknown send outcome stops replay. An unrecoverable plan
-owner conflict blocks immediately and sends one reminder when the tab is idle.
-The reminders carry no order authority. The send journal preserves retry and
-reminder state if the current handoff receipt is lost.
-The tab shows the exact card and runs `paper_cli --report-date DATE cycle PLAN` after
-an explicit reply. DATE stays tied to the original report across Taipei
-midnight. The handle waits for preopen approvals, checks fresh same-market-day
-approvals after opening, and follows existing receipts.
-Host sync sends planning notices. Only the original tab can plan or process
-Ray's order approval. A holdings refresh reuses the existing paper state and
-can verify an already displayed plan without sending another planning notice.
-After Taipei midnight, the existing per-report companion can continue within its
-bounded 24-hour lifetime while saved orders are outstanding before their original
-market close. It copies the last observed terminal update before stopping. It
-never creates another tab, replays a missed opening or installs a new scheduler.
+The host verifies and syncs display bytes and acknowledges a manual ledger
+refresh only after confirming the cloud copy. The approval service consumes
+verified frozen facts independently. Keep historical handoff journals as
+evidence. Pending sends and unresolved outcomes block an ordinary release
+switch. Confirmed historical sends need no replay.
+
+After Taipei midnight, the existing per-report companion can continue within
+its bounded 24-hour lifetime while saved orders are outstanding before their
+original market close. The approval service can continue reconciling existing
+orders after the companion stops.
 
 `status` and historical `rehearse` remain read-only. Local fake-state integration
 covers the host verifier, version publication, same-path refresh, foreign-file rejection,
@@ -220,14 +204,6 @@ ledger under the sync lock. It stores the historical origin in
 `legacy_recovery_launch` and keeps the ledger readable by the rollback release.
 The force command records the active hourly slot before submission so the
 private no-QR notice uses the same hour and one-notice limit.
-
-When the first local handoff finds the original tab busy, the handoff retains
-`needs_notice` so a later holdings refresh can send it when the tab is idle.
-A refresh with no notice due, send history, or plan work records `suppressed`.
-That state clears the release blocker and grants no paper handoff authority.
-If owner, send-journal, or plan evidence is indeterminate, the handoff stays
-pending. The host preserves an invalid send journal for inspection. A
-confirmed send consumes the pending wake.
 
 The host records its replacement intent before opening the new tab. The new
 session waits for the hourly observation command until ownership and delivery
@@ -348,13 +324,7 @@ for frame receipts and the publishing inputs.
 The existing `daily_host.py --boot` also discovers a generated next-day report
 after 16:00 from its trusted launch receipt. It reconciles today's and tomorrow's
 files under separate day locks and retains pending uploads. It creates no report
-or additional polling job. Qualified T−1 evening editions can receive a
-planning-only handoff from 16:00 until midnight. From midnight, the independent
-execution handoff can reuse that edition and plan until T 16:00 while its evidence
-still qualifies. An edition frozen on T can receive its execution handoff at or
-after its cutoff on T. Openings require a fresh T-day original-tab reply and a
-verified market window. The applicable exchange opening time governs the
-pre-open previous-close evidence checks. An unrecorded revision needs a valid cutoff at or after the current launch. An
+or additional polling job. An unrecorded revision needs a valid cutoff at or after the current launch. An
 existing ledger entry must belong to the same release and launch. Default
 boot keeps today's top-level result and return codes (0 uploaded, 2 pending,
 1 host error). A discovered next-day result is listed separately in
@@ -365,31 +335,28 @@ the daily collection's verified calendar target contract. Only a row matching
 its independently verified market target can authorize publication or drilling.
 Missing scope leaves observation diagnostics readable but returns no actions.
 Holiday values follow their actual covered exchange calendar.
-A host notice cannot supply fee or paper approval. In the original tab use an
-explicit named reply when ordinary intervening conversation has interrupted the
-standalone card's immediate bare-reply offer.
-
 For authorized Mini activation, confirm the Mac's launchd local calendar zone
 is Asia/Taipei, the job is loaded in the expected user GUI domain and the
 trusted launch path and existing sync interval match. Back up the installed
 job plist and the candidate's host files and SOP together, including absence
 records and digests. Before loading the new calendar, unload the old daily
 label from the same GUI domain. Install the same approved pin throughout the
-host launcher, sync, handoff and SOP. Load the one verified candidate plist
+host launcher, sync and SOP. Load the one verified candidate plist
 into the original domain and read back the label, launcher argv, the minute-00
 calendar, and the absence of `StartInterval`. Do not use kickstart to backfill
-missed slots. Check the first 16:00 startup, the midnight paper handoff,
+missed slots. Check the first 16:00 startup, the midnight approval-window transition,
 actual original-tab board and publication outcomes in an eligible whole hour,
 and the subsequent 16:00 handover. A working tab or
 offline fixture does not establish longer login validity.
 
-If rolling back under the authorized plan, unload the candidate daily job
-from the same GUI domain, restore the saved prior job plist, host files and
-SOP as one release set, and reload that exact prior daily plist. Compare the
-loaded job and file hashes to the saved prior configuration. Reconcile any
-possibly delivered notices and pending paper states before intervening in a
-report tab. Preserve the trusted launch, slot, upload, approval, fee and
-order receipts.
+For an authorized rollback, verify the retained snapshot and backup first.
+If the prior snapshot has legacy approval paths or its compatibility is
+unverified, stop `com.ray.trend-v3-interactive`, `com.ray.trend507-sync` and
+`com.ray.trend507-daily` before restoring files, Skill links or the pin.
+Confirm that the companion and boot-sync writers have stopped. The rollback
+keeps all three jobs stopped and returns `launchd_bootstrapped=false`.
+Restarting any of them requires separate verification and authorization.
+Compatible releases use the ordinary saved launchd reload procedure.
 
 ## 手工模拟成交台账
 

@@ -10,10 +10,10 @@ from test_paper_entry import PlanningOpenD, private_input, session
 
 from trend_v3.paper_approval import (
     ActionSigner,
+    ApprovalAuthError,
     ApprovalConfig,
     ApprovalService,
     ApprovalStaleError,
-    ApprovalWindowError,
 )
 from trend_v3.paper_entry import PaperEntry
 from trend_v3.paper_evidence import BRIDGE_SCHEMA, BRIDGE_SCOPE
@@ -1063,14 +1063,17 @@ def test_hk_proxy_session_limits(tmp_path, report_day, clock, day_type, allowed)
     else:
         now = at(clock, report_day)
     sdk.snapshot_time = now.isoformat()
-    if allowed:
+    with pytest.raises(ApprovalAuthError):
         service.decide(**request, now=now)
+    assert sdk.writes == []
+    current = service.inspect_report(report_day, now=now)
+    if allowed:
+        fresh = next(item for item in current["items"] if item["code"] == "HK.07376")
+        assert not fresh["is_preopen"]
+        service.decide(**request_for(fresh, current), now=now)
         assert [order["code"] for order in sdk.writes] == ["HK.07376"]
     else:
-        current = service.inspect_report(report_day, now=now)
         assert not any("approve_token" in item for item in current["items"])
-        with pytest.raises(ApprovalWindowError):
-            service.decide(**request, now=now)
         assert sdk.writes == []
 
 
