@@ -2742,6 +2742,33 @@ def test_cross_midnight_probe_detects_explicit_composite_market_correction(host)
     assert settled["status"] == "unchanged" and settled["scan_required"] is False
 
 
+def test_cross_midnight_invalid_indicator_does_not_claim_class_version(host):
+    day, report_day = SUBPOOL_DAY, SUBPOOL_REPORT_DAY
+    row = group("港股", market="HK", data_date=day, strength=17, temperature="凉",
+                version="v2")
+    host.tick(f"{day}T16:00")
+    baseline = row | {"strength": 55, "temperature": "平", "version": "v1"}
+    subpool_board(host, "board", baseline, "16:01", page="16:00")
+    host.tick(f"{day}T20:00")
+    invalid = subpool_board(host, "board", row | {"indicator": "yellow"}, "20:01")
+    assert invalid["publishable_classes"] == invalid["candidates"] == []
+    host.tick(f"{report_day}T00:00")
+    fresh = board(f"{report_day}T00:01:00", f"{day}T18:00+08:00", [row])
+    fresh["applicability"] = {"builtin": True}
+    selected = host.skill("board", fresh)
+    assert selected["publishable_classes"] == selected["candidates"] == ["港股"]
+    quote = member("fixture-HK", market="HK", data_date=day, strength=15,
+                   temperature="凉")
+    assert host.skill("members", membership(
+        "港股", f"{report_day}T00:02:00", [quote],
+    ))["complete"] is True
+    host.tick(f"{report_day}T01:00")
+    fresh["observed_at"] = f"{report_day}T01:01:00+08:00"
+    probe = host.skill("probe", fresh)
+    assert probe["status"] == "unchanged" and probe["scan_required"] is False
+    assert host.skill("board", fresh)["candidates"] == []
+
+
 def test_cross_midnight_lagging_composite_and_confirmed_ineligible_consistency(
     tmp_path,
 ):
@@ -8209,7 +8236,8 @@ def test_yellow_parent_survives_closeout_and_blocks_post_open_broker_preflight(
 
 
 @pytest.mark.parametrize(
-    "composite", [False, True, "withdrawal"], ids=["hk", "composite", "withdrawal"],
+    "composite", [False, True, "withdrawal", "earlier_target"],
+    ids=["hk", "composite", "withdrawal", "earlier_target"],
 )
 def test_corrected_hk_close_reopens_completed_scan_with_cutoff_isolation(
     host, composite
@@ -8286,15 +8314,22 @@ def test_corrected_hk_close_reopens_completed_scan_with_cutoff_isolation(
     host.tick(f"{day}T19:00:00")
     assert submit("board", "19:01:00", half_day)["candidates"] == [name]
     assert scan("19:02:00", "12:10")["complete"] is True
-    if composite == "withdrawal":
+    if composite in ("withdrawal", "earlier_target"):
+        corrected = None if composite == "withdrawal" else "2027-02-04"
+        proof = {"state": "unknown"} if corrected is None else (
+            full_day | {"sessions": [corrected]}
+        )
         host.tick(f"{report_day}T00:00:00")
         result = host.skill("board", board(f"{report_day}T00:01:00", page, [row]) | {
             "applicability": {
-                "targets": {"HK": None},
-                "target_evidence": {"HK": {"state": "unknown"}},
+                "targets": {"HK": corrected},
+                "target_evidence": {"HK": proof},
             },
         })
         assert result["publishable_classes"] == result["candidates"] == []
+        if corrected is not None:
+            [decision] = result["class_decisions"]
+            assert decision["name"] == name and decision["reason"] == "date_conflict"
         return
 
     host.tick(f"{day}T20:00:00")
@@ -9590,10 +9625,10 @@ def subpool_leaves(host, parent, clock, name, rows, *, identity=None, page="17:3
     ))
 
 
-def export_subpools(host, cutoff):
+def export_subpools(host, cutoff, *, cutoff_day=SUBPOOL_DAY):
     result = host.run_offline(
         visual_export_command(
-            host, f"{SUBPOOL_DAY}T{cutoff}+08:00",
+            host, f"{cutoff_day}T{cutoff}+08:00",
             day=SUBPOOL_REPORT_DAY, launched_at=f"{SUBPOOL_DAY}T16:00+08:00",
         ),
         capture_output=True, text=True, timeout=10,
@@ -11078,6 +11113,30 @@ def complete_short_subpool(host, parent, *, hour="20"):
         strength=15, signals=["凉转寒"], detail_source="frames/0700-detail.png",
     )
     assert subpool_leaves(host, parent, f"{hour}:03", "S1", [hit])["complete"] is True
+
+
+def test_cross_midnight_replay_preserves_subpool_after_invalid_indicator(host):
+    short = open_subpool_board(host, "港股")
+    complete_short_subpool(host, short)
+    host.tick(f"{SUBPOOL_DAY}T21:00")
+    invalid = short | {"temperature": "平", "indicator": "yellow"}
+    subpool_board(host, "board", invalid, "21:01")
+    host.tick(f"{SUBPOOL_REPORT_DAY}T00:00")
+    recovered = board(
+        f"{SUBPOOL_REPORT_DAY}T00:01:00", f"{SUBPOOL_DAY}T17:40+08:00", [short],
+    ) | {"applicability": {"builtin": True}}
+    live = host.skill("board", recovered)
+    assert live["candidates"] == []
+    assert live["class_decisions"][0]["reason"] == "already_completed"
+    replay = export_subpools(host, "00:02", cutoff_day=SUBPOOL_REPORT_DAY)
+    retained = replay["classes"]["港股"]
+    assert retained["complete"] is True and retained["pending_rescan"] is False
+    hits = retained["subpool_coverage"]["direct_hits"]
+    assert [hit["instrument_id"] for hit in hits] == ["0700.HK"]
+    host.tick(f"{SUBPOOL_REPORT_DAY}T01:00")
+    recovered["observed_at"] = f"{SUBPOOL_REPORT_DAY}T01:01:00+08:00"
+    probe = host.skill("probe", recovered)
+    assert probe["status"] == "unchanged" and probe["scan_required"] is False
 
 
 def submit_partial_subpool_board(host, parent, clock, *, page="17:40"):

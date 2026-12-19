@@ -122,6 +122,10 @@ def update_status(indicator, today):
     return "unknown"
 
 
+def settled_indicator(row):
+    return row.get("indicator") in (None, "green")
+
+
 def page_time(board):
     displayed = board.get("page_timestamp")
     clock = instant(displayed)
@@ -461,7 +465,7 @@ def lagging_composite_targets(
 ) -> dict[str, str] | None:
     if (
         not is_explicit_composite(row) or not board_text(row.get("source"))
-        or row.get("indicator") not in (None, "green")
+        or not settled_indicator(row)
         or not parent_temperature_eligible(
             strength_value(row.get("strength")), row,
             require_temperature=require_temperature,
@@ -762,14 +766,16 @@ def drilldown_candidate(
             applicable or lagging_composite
             or (
                 close_corrected and is_explicit_composite(row)
-                and member_targets and any(member_targets.values())
+                and member_targets
+                and (valid_targets := [day for day in member_targets.values() if day])
+                and row_date is not None and row_date <= max(valid_targets)
             )
         )
         and parent_temperature_eligible(
             strength, row, require_temperature=require_temperature,
         )
         and update not in ("stale", "updating")
-        and row.get("indicator") in (None, "green")
+        and settled_indicator(row)
         and board_text(row.get("source"))
         and (
             version is None or version != previous_class
@@ -818,7 +824,7 @@ def class_drilldown_decision(
             partial and row.get("indicator") == "flashing_yellow"
         ):
             reason = "updating"
-        elif row.get("indicator") not in (None, "green"):
+        elif not settled_indicator(row):
             reason = "unverified_indicator"
         elif row_date and row_date > updated.date().isoformat():
             reason = "date_conflict"
@@ -895,7 +901,7 @@ def confirmed_ineligible_candidate(
             and not changed_on_page and not targets_changed
         )
         or (
-            row.get("indicator") in (None, "green")
+            settled_indicator(row)
             and update not in ("stale", "updating")
             and (
                 (row_date is not None and row_disqualified_without_strength(row))
@@ -959,7 +965,7 @@ def publishable_board_facts(board, raw_rows, report_day, current, updated, obser
         and board_text(row.get("source"))
         and strength_value(row.get("strength")) is not None
         and parse_row_signals(row)[0]
-        and row.get("indicator") in (None, "green")
+        and settled_indicator(row)
         and applicable_class(board, row, report_day, observed)
         and row["row_date"] <= updated.date().isoformat()
     }
@@ -1098,8 +1104,7 @@ def class_changed_on_page(
             and current["version"] != previous["version"]
         )
         or current["row_date"] != previous["row_date"]
-        or (current["indicator"] != "flashing_yellow"
-            and previous["indicator"] == "flashing_yellow")
+        or (settled_indicator(current) and not settled_indicator(previous))
         or crossed
     )
 
@@ -1185,7 +1190,7 @@ def board_observation(state, args, board, observed):
         row_date = valid_date(row.get("row_date"))
         if (
             not board_text(row.get("source"))
-            or row.get("indicator") not in (None, "green")
+            or not settled_indicator(row)
             or row_date is None
             or (
                 strength_value(row.get("strength")) is None
@@ -1329,7 +1334,7 @@ def board_observation(state, args, board, observed):
         old_versions = {
             row["name"]: row["version"] for row in baseline_rows
             if board_text(row.get("source")) and board_text(row.get("version"))
-            and row.get("indicator") != "flashing_yellow"
+            and settled_indicator(row)
         }
         # The daily proof can supply a watermark but cannot itself claim
         # any member read for the current version.
@@ -1500,7 +1505,7 @@ def board_observation(state, args, board, observed):
     for name, targets in member_targets_by_class.items():
         row = rows_by_name[name]
         eligible = (
-            row.get("indicator") in (None, "green")
+            settled_indicator(row)
             and parent_temperature_eligible(
                 strength_value(row.get("strength")), row,
                 require_temperature=require_temperature,
@@ -1539,7 +1544,7 @@ def board_observation(state, args, board, observed):
             )
             or (
                 tracker is pending_subpools
-                and row.get("indicator") != "flashing_yellow"
+                and settled_indicator(row)
                 and (score := strength_value(row.get("strength"))) is not None
                 and threshold_strength(score)
                 and progress["direction"] != strength_direction(score)
@@ -1549,7 +1554,7 @@ def board_observation(state, args, board, observed):
                 and has_verified_date_conflict(board, row, args.day, updated, observed)
             )
             or (
-                row.get("indicator") != "flashing_yellow"
+                settled_indicator(row)
                 and (
                     (row_date is not None and row_disqualified_without_strength(row))
                     or (
@@ -1599,7 +1604,7 @@ def board_observation(state, args, board, observed):
             continue
         applicable = name in applicable_names
         if (
-            version is not None and row.get("indicator") != "flashing_yellow"
+            version is not None and settled_indicator(row)
             and applicable
         ):
             state["class_versions"][name] = version
@@ -3824,7 +3829,7 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
             first_rows.setdefault((name, *row_key, row_date), at)
             if (
                 board_text(row.get("source"))
-                and row.get("indicator") != "flashing_yellow"
+                and settled_indicator(row)
                 and row_date is not None
                 and (not daily_delivery or record["complete"]
                      or daily_partial_row_verified(row))
@@ -3868,7 +3873,7 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
                         strength_value(row.get("strength")) is not None
                         or (
                             board_text(row.get("source"))
-                            and row.get("indicator") != "flashing_yellow"
+                            and settled_indicator(row)
                             and row_disqualified_without_strength(row)
                         )
                     )
@@ -3910,7 +3915,7 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
     if calendar_boards:
         latest_targets = calendar_boards[-1]["member_targets"]
         for row in rows.values():
-            if row.get("market") is None:
+            if is_explicit_composite(row):
                 row["member_targets"] = latest_targets
         proofs, proof_times, targets, withdrawn_families = {}, {}, {}, set()
         conflicting_families = set()
@@ -4324,7 +4329,7 @@ def project_subpool_coverage(
             if row.get("hit") is True and subpool_opening_member(row, spec)
         ]
         (direct_hits if mode == "direct" else inverse_hits).extend(hits)
-        if parent.get("indicator") == "flashing_yellow":
+        if not settled_indicator(parent):
             continue
         classified.extend(drilldown_candidates(
             hits, scan["group"], direction,
@@ -4399,7 +4404,7 @@ def project_visual_classes(
     for name, readings in by_class.items():
         parent = parents.get(name)
         parent_ready = (
-            parent is not None and parent.get("indicator") != "flashing_yellow"
+            parent is not None and settled_indicator(parent)
         )
         parent_direction = verified_parent_direction(parent) if parent else None
         direction_since = instant(parent.get("direction_since")) if parent else None
@@ -4630,7 +4635,7 @@ def matches_board_head(rows, baseline_rows, current):
             and strength is not None and old_strength is not None
             and row_date and row_date == valid_date(old.get("row_date"))
             and Decimal(strength) == Decimal(old_strength)
-            and indicator in (None, "green") and indicator == old.get("indicator")
+            and settled_indicator(row) and indicator == old.get("indicator")
             and same_board_temperature(row, old)
             and same_board_signals(row, old)
             and class_version_key(row, current) == class_version_key(old, current)
@@ -4707,7 +4712,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     scope = read_probe_scope(state, args)
     if (
         scope.get("unsettled_observed_at") is not None
-        or any(row.get("indicator") not in (None, "green") for row in baseline["rows"])
+        or any(not settled_indicator(row) for row in baseline["rows"])
     ):
         return "baseline_not_settled"
     if type(count) is not int or count <= 0:
@@ -4722,7 +4727,7 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     require_temperature = any("temperature" in row for row in baseline["rows"])
     eligible_classes = {
         row["name"] for row in baseline["rows"]
-        if row.get("indicator") in (None, "green") and parent_temperature_eligible(
+        if settled_indicator(row) and parent_temperature_eligible(
             strength_value(row.get("strength")), row,
             require_temperature=require_temperature,
         )
