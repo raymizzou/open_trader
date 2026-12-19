@@ -37,7 +37,7 @@ from test_paper_entry import (
     versioned_edition,
 )
 
-from trend_v3 import kelly_paper, paper_exit, paper_report
+from trend_v3 import kelly_paper, paper_cli, paper_exit, paper_report
 from trend_v3.kelly_paper_source import frozen_report
 from trend_v3.kelly_report import offline_verified_reader, report_kelly
 from trend_v3.paper_calendar import CALENDAR_FILE, acquire_calendar, verified_calendars
@@ -47,8 +47,9 @@ RUN_PROCESS = subprocess.run
 delivery_host = test_paper_entry.delivery_host
 
 
+@pytest.mark.parametrize("partial", [False, True], ids=["filled", "partial-cancelled"])
 def test_legacy_paper_cli_commands_and_manual_holdings_fail_closed_while_readonly_status_and_positional_reconcile_work(  # noqa: E501
-    tmp_path, monkeypatch, capsys,
+    tmp_path, monkeypatch, capsys, partial,
 ):
     from test_paper_approval import approval_case, request_for
     from test_paper_crypto_exec import binance_writes, fill_orders
@@ -100,7 +101,8 @@ def test_legacy_paper_cli_commands_and_manual_holdings_fail_closed_while_readonl
         "positions": [{"code": "BTC", "market": "CRYPTO", "product": "crypto",
                        "currency": "USD", "quantity": "0.1", "average_entry": "64000"}],
     }, proof, now=NOW)
-    fill_orders(http, {"BTCUSDT": (62101, "0.0022", "198")})
+    fill_orders(http, {"BTCUSDT": (62101, "0.0011", "99") if partial
+                      else (62101, "0.0022", "198")})
     transmit = ("POST", "/fapi/v1/order")
     query = ("GET", "/fapi/v1/order")
     submit, find = http.responses[transmit], http.responses[query]
@@ -117,18 +119,30 @@ def test_legacy_paper_cli_commands_and_manual_holdings_fail_closed_while_readonl
     status = json.loads(capsys.readouterr().out)
     assert status["report_version"] == inspection["revision"]
     assert status["results"][0]["state"] == "unknown"
+    assert status["results"][0]["reconciled"] is False
     [holding] = status["holdings"]["positions"]
     assert (holding["code"], holding["quantity"], holding["average_entry"]) == (
         "BTC", "0.1", "64000",
     )
     assert service.database.read_bytes() == frozen_db and calls == []
 
-    http.responses[query] = find
+    http.responses[query] = (
+        (lambda params: find(params) | {"status": "CANCELED"}) if partial else find
+    )
     monkeypatch.setattr(paper_cli, "utc_now", lambda: NOW + timedelta(days=3))
     assert paper_cli.main(["reconcile", inspection["plan_id"]]) == 0
     [receipt] = json.loads(capsys.readouterr().out)["results"]
-    assert receipt["state"] == "filled" and receipt["reconciled"]
-    assert receipt["remaining"] == 0 and "retry_reply" not in receipt
+    assert receipt["state"] == ("cancelled" if partial else "filled")
+    assert receipt["reconciled"] is True
+    assert receipt["remaining"] == ("0.0011" if partial else 0)
+    assert "retry_reply" not in receipt
+    after_reconcile = service.database.read_bytes()
+    assert paper_cli.main(["--report-date", DAY, "status"]) == 0
+    [historical] = json.loads(capsys.readouterr().out)["results"]
+    assert (historical["state"], historical["reconciled"], historical["remaining"]) == (
+        receipt["state"], True, receipt["remaining"],
+    )
+    assert service.database.read_bytes() == after_reconcile
     assert calls == [True]
     assert [path for path, _ in binance_writes(http)].count("/fapi/v1/order") == 1
     assert reader.is_file()
@@ -1413,11 +1427,11 @@ def test_concurrent_scheduled_exit_refresh_finishes_during_reconcile_commit(
 def test_duplicate_scheduled_exit_requests_are_serialized(
     tmp_path, monkeypatch, capsys, delivery_host, request, arrival, case,
 ):
-    """Real CLI requests overlap at the OS boundary; broker lifetimes may not."""
+    """Signed decisions overlap while broker lifetimes remain serialized."""
 
     root, live, sdk, clock, call = open_stock(tmp_path, monkeypatch, capsys)
     clock.at += timedelta(seconds=4)
-    token, _ = publish_exit_edition(
+    publish_exit_edition(
         tmp_path, root, live, clock.at, ["危险信号"], delivery_host, monkeypatch,
     )
     from test_paper_approval import request_for
@@ -1441,6 +1455,7 @@ def test_duplicate_scheduled_exit_requests_are_serialized(
     request.addfinalizer(orders.close)
     real_flock, live, place = fcntl.flock, service.broker_factory, sdk.place_order
     opens = context.Value("i", 0)
+    placements = context.Value("i", 0)
 
     def observed_flock(fd, operation):
         try:
@@ -1471,6 +1486,8 @@ def test_duplicate_scheduled_exit_requests_are_serialized(
         return instance
 
     def sell(**params):
+        with placements.get_lock():
+            placements.value += 1
         orders.put(params)
         status, rows = place(**params)
         rows[0]["order_id"] = "synthetic-serialized-sell"
@@ -1543,9 +1560,11 @@ def test_duplicate_scheduled_exit_requests_are_serialized(
         (None, "ApprovalAuthError") if case in {"wrong-tab", "stale"} else (True, None)
     )
     assert opens.value == 1
+    assert placements.value == 1
     sale = orders.get(timeout=5)
-    assert (sale["code"], sale["trd_side"], sale["qty"], sale["trd_env"]) == (
-        "US.ABC", "SELL", 100, "SIMULATE",
+    assert (sale["code"], sale["trd_side"], sale["order_type"], sale["qty"],
+            sale["trd_env"], sale["acc_id"]) == (
+        "US.ABC", "SELL", "MARKET", 100, "SIMULATE", 42,
     )
     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
     with closing(sqlite3.connect(database)) as db:
@@ -1553,6 +1572,30 @@ def test_duplicate_scheduled_exit_requests_are_serialized(
             "SELECT state, quantity FROM attempts WHERE plan=?", (initial["plan_id"],),
         ).fetchall()
     assert receipt == ("unknown" if case == "unknown" else "active", "100")
+
+    restarted = held_approval_service(tmp_path, root, clock)
+    repeated = restarted.decide(**action)
+    assert repeated["idempotent"] is True and placements.value == 1
+    assert repeated["item"]["state"] == receipt[0]
+    if case == "unknown":
+        assert restarted.reconcile_active_orders(DAY) is False
+        assert restarted.decide(**action)["item"]["state"] == "unknown"
+        assert placements.value == 1
+        return
+
+    sdk.history.append(sale | {
+        "order_id": "synthetic-serialized-sell", "order_status": "FILLED_ALL",
+        "dealt_qty": 100, "dealt_avg_price": "19",
+    })
+    sdk.positions = []
+    clock.at += timedelta(seconds=1)
+    assert restarted.reconcile_active_orders(DAY) is True
+    status = paper_cli.read_cli_status(DAY)
+    [held] = status["held_exits"]
+    assert (held["state"], held["remaining"]) == ("filled", 0)
+    assert status["holdings"]["verified_flat"] is True
+    assert restarted.decide(**action)["item"]["state"] == "filled"
+    assert placements.value == 1
 
 
 def test_independent_scheduled_exit_handoff_does_not_wait_for_prior(

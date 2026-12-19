@@ -117,7 +117,7 @@ def test_websocket_checks_upgrade_preserves_leftover_and_masks_pong_and_binary()
         FeishuWebSocket("ws://fixture.invalid/callback")
 
 
-def action_frame(value, *, operator="ou_Fixture", version=2):
+def action_frame(value, *, operator="ou_Fixture", version=2, message_id="om_1"):
     from trend_v3.feishu_ws import Frame
 
     action = {"value": value}
@@ -126,12 +126,12 @@ def action_frame(value, *, operator="ou_Fixture", version=2):
             "header": {"event_type": "card.action.trigger"},
             "event": {
                 "operator": {"open_id": operator},
-                "context": {"open_message_id": "om_1"},
+                "context": {"open_message_id": message_id},
                 "action": action,
             },
         }
     else:
-        payload = {"open_id": operator, "open_message_id": "om_1", "action": action}
+        payload = {"open_id": operator, "open_message_id": message_id, "action": action}
     return Frame(
         270,
         99,
@@ -148,6 +148,156 @@ def ack_toast(ack):
     assert int(dict(ack.headers)["biz_rt"]) >= 0
     assert response["code"] == 200 and response["headers"] == {}
     return json.loads(base64.b64decode(response["data"]))["toast"]
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["wave-expansion", "legacy-v01"])
+def test_feishu_posts_withdraw_for_prequeued_stock(
+    tmp_path, monkeypatch, capsys, legacy,
+):
+    from test_paper_approval import seed_legacy_v01, service_wave_case
+    from test_paper_entry import OPEN
+
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+
+    case = service_wave_case(tmp_path, monkeypatch, capsys, make_plan=not legacy)
+    service = case.service
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    if legacy:
+        reader = service.config.data_root / "reports" / f"{DAY}.html"
+        seed_legacy_v01(tmp_path, service, reader, case.clock.now)
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    original = service.inspect_report(DAY)
+    replies = []
+    with FeishuCardActionHandler(service, notifier) as handler:
+        approve = case.decision("US.ABC")
+        if legacy:
+            assert service.decide(**approve)["item"]["state"] == "queued_preopen"
+            inspection = service.inspect_report(DAY)
+        else:
+            assert notifier.notify_if_needed(original, now=case.clock.now) == "om_1"
+            handler.handle(action_frame(approve), replies.append)
+            assert ack_toast(replies[-1])["type"] == "info" and handler.wait_idle()
+            old_withdraw = case.decision("US.ABC", "withdraw")
+            case.wave.classes.append("Short crypto")
+            inspection = service.inspect_report(DAY)
+            assert inspection["revision"] == original["revision"]
+            assert inspection["plan_id"] != original["plan_id"]
+        message_id = notifier.notify_if_needed(inspection, now=case.clock.now)
+        assert message_id == ("om_1" if legacy else "om_2")
+        if not legacy:
+            retired = [card for mid, card in http.patches if mid == "om_1"][-1]
+            assert "本卡已被" in json.dumps(retired, ensure_ascii=False)
+            assert not decision_buttons(retired)
+            handler.handle(action_frame(old_withdraw), replies.append)
+            assert ack_toast(replies[-1])["type"] == "error"
+            assert handler.wait_idle()
+            unchanged = next(
+                item for item in service.inspect_report(DAY)["items"]
+                if item["code"] == "US.ABC"
+            )
+            assert unchanged["state"] == "queued_preopen"
+        [withdraw] = [
+            button["value"]
+            for button in decision_buttons(json.loads(http.messages[-1]["content"]))
+            if button["value"]["action"] == "withdraw"
+        ]
+        assert withdraw["plan_id"] == inspection["plan_id"]
+        handler.handle(action_frame(withdraw, message_id=message_id), replies.append)
+        assert ack_toast(replies[-1])["type"] == "info" and handler.wait_idle()
+        stock = next(
+            item for item in service.inspect_report(DAY)["items"]
+            if item["code"] == "US.ABC"
+        )
+        assert stock["state"] == "withdrawn"
+    case.clock.now = OPEN
+    assert service.dispatch_due_openings(DAY) == [] and not case.sdk.writes
+
+
+@pytest.mark.parametrize("delivery", ["unknown", "other-item"])
+def test_unconfirmed_card_cannot_commit_a_signed_preopen_approval(tmp_path, delivery):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from test_paper_crypto_exec import FilledOpenD
+
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+    from trend_v3.interactive_notify import NotificationError
+
+    opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
+    clock = SimpleNamespace(now=opens - timedelta(seconds=10))
+    sdk = FilledOpenD()
+    service, _, broker = approval_case(
+        tmp_path, stock=True, sdk=sdk, cutoff=clock.now, clock=lambda: clock.now,
+    )
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+
+    class LostReceipt(CardHTTP):
+        def post(self, url, body, headers, timeout):
+            response = super().post(url, body, headers, timeout)
+            if response.get("data"):
+                raise TimeoutError("fixture dropped the send confirmation")
+            return response
+
+    http = LostReceipt() if delivery == "unknown" else CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    inspection = service.inspect_report(DAY)
+    stock = next(item for item in inspection["items"] if item["code"] == "US.ABC")
+    if delivery == "unknown":
+        sent = inspection
+        with pytest.raises(NotificationError):
+            notifier.notify_if_needed(sent, now=clock.now)
+        assert notifier.store.sent_parts(DAY) == []
+    else:
+        [crypto] = [item for item in inspection["items"] if item is not stock]
+        sent = inspection | {"items": [crypto]}
+        assert notifier.notify_if_needed(sent, now=clock.now) == "om_1"
+        assert notifier.store.confirms_action(
+            DAY, sent["revision"], sent["plan_id"], "om_1", crypto["item_id"],
+        )
+    before = service.database.read_bytes(), notifier.store.path.read_bytes()
+    replies = []
+    with FeishuCardActionHandler(service, notifier) as handler:
+        handler.handle(action_frame(request_for(stock, inspection)), replies.append)
+        assert handler.wait_idle()
+    assert ack_toast(replies[-1]) == {
+        "type": "error",
+        "content": "当前卡片送达状态未确认，无法保障撤回与回执同步，请待状态核实",
+    }
+    assert (service.database.read_bytes(), notifier.store.path.read_bytes()) == before
+    assert notifier.notify_if_needed(sent, now=clock.now) is None
+    assert len(http.messages) == 1 and http.patches == []
+    clock.now = opens
+    assert service.dispatch_due_openings(DAY) == []
+    assert not sdk.writes and not binance_writes(broker)
+
+
+def test_callback_rejects_minimum_timestamp_and_keeps_processing(tmp_path):
+    from trend_v3.feishu_ws import FeishuCardActionHandler
+
+    service, _, broker = approval_case(tmp_path)
+    service.config = replace(service.config, allowed_feishu_open_ids=("ou_Fixture",))
+    inspection = service.inspect_report(DAY)
+    [item] = inspection["items"]
+    value = request_for(item, inspection, "deny")
+    malformed = value | {
+        "expires_at": "0001-01-01T00:00:00+00:00",
+        "signature": "invalid",
+    }
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(inspection, now=NOW) == "om_1"
+    before = service.database.read_bytes()
+    replies = []
+    with FeishuCardActionHandler(service, notifier) as handler:
+        handler.handle(action_frame(malformed), replies.append)
+        assert ack_toast(replies[-1])["type"] == "error"
+        assert handler.wait_idle() and service.database.read_bytes() == before
+        assert not http.patches and not binance_writes(broker)
+        handler.handle(action_frame(value), replies.append)
+        assert ack_toast(replies[-1])["type"] == "info"
+        assert handler.wait_idle()
+    assert service.inspect_report(DAY)["items"][0]["state"] == "denied"
 
 
 @pytest.mark.parametrize("mode", ["withdraw-first", "submitted", "legacy-v01"])
@@ -377,7 +527,7 @@ def test_callback_rejects_unauthorized_forged_early_and_stale_decisions(tmp_path
         assert handler.wait_idle(timeout=5)
     [ack] = acked
     toast = ack_toast(ack)
-    assert toast["type"] == ("info" if case == "stale" else "error")
+    assert toast["type"] == "error"
     assert not http.patches and not binance_writes(broker)
     assert service.inspect_report(DAY, now=NOW)["items"][0]["state"] == "actionable"
 
@@ -465,6 +615,7 @@ def test_preopen_click_keeps_receipt_time_when_ack_is_followed_by_open(tmp_path,
     item = next(row for row in inspection["items"] if row["code"] == "US.ABC")
     http = CardHTTP()
     notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(inspection, now=clock.now) == "om_1"
 
     def advance(ack):
         assert ack_toast(ack)["type"] == "info"
@@ -503,6 +654,7 @@ def test_decision_worker_survives_an_unexpected_job_error(tmp_path):
 
     http = CardHTTP()
     notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(inspection, now=NOW) == "om_1"
     with FeishuCardActionHandler(service, notifier) as handler:
         service.broker_factory = interrupted
         handler.handle(action, lambda ack: ack_toast(ack))
@@ -523,6 +675,7 @@ def test_callback_without_running_consumer_rejects_acceptance(tmp_path):
     [item] = inspection["items"]
     http = CardHTTP()
     notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(inspection, now=NOW) == "om_1"
     handler = FeishuCardActionHandler(service, notifier)
     replies = []
     handler.handle(action_frame(request_for(item, inspection)), replies.append)

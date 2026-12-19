@@ -191,8 +191,9 @@ def test_evening_preview_never_posts(tmp_path):
     assert http.messages == []
 
 
+@pytest.mark.parametrize("dispatch_delay", [3, 30], ids=["within-slack", "deadline"])
 def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_phase_expiry(  # noqa: E501
-    tmp_path,
+    tmp_path, monkeypatch, dispatch_delay,
 ):
     from dataclasses import replace
     from datetime import timedelta
@@ -203,6 +204,8 @@ def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_
     from test_paper_crypto_exec import FilledOpenD
 
     from trend_v3.feishu_ws import FeishuCardActionHandler
+    from trend_v3.paper_approval import ApprovalAuthError
+    from trend_v3.paper_entry import PaperEntry
 
     opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
     clock = SimpleNamespace(now=opens - timedelta(seconds=1))
@@ -246,6 +249,22 @@ def test_preopen_intraday_and_crypto_cards_disclose_exact_deadlines_and_enforce_
     equity = text_above_buttons(http.patches[-1][1], stock)
     assert "即时复核" in equity and "30 秒" in equity
 
+    record_reply = PaperEntry.record_reply
+
+    def record_after_wake(entry, plan_id, reply, *, now):
+        assert now == opens + timedelta(milliseconds=500)
+        result = record_reply(entry, plan_id, reply, now=now)
+        clock.now = opens + timedelta(seconds=dispatch_delay)
+        return result
+
+    monkeypatch.setattr(PaperEntry, "record_reply", record_after_wake)
+    if dispatch_delay == 30:
+        with pytest.raises(ApprovalAuthError):
+            service.decide(
+                **request_for(stock, plan), now=opens - timedelta(milliseconds=500),
+            )
+        assert sdk.writes == []
+        return
     result = service.decide(
         **request_for(stock, plan), now=opens - timedelta(milliseconds=500),
     )

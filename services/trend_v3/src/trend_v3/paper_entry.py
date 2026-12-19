@@ -1418,7 +1418,7 @@ class PaperEntry:
 
     def submit(
         self, plan_id, *, now, retry=False, item=None, opening=None, late_reply=None,
-        deadline_cap=None,
+        deadline_cap=None, wake_now=None,
     ):
         with transaction(self.database) as store:
             plan, _ = self.stored_plan(store, plan_id)
@@ -1461,14 +1461,14 @@ class PaperEntry:
         return [
             self.submit_line(
                 plan_id, line, now, retry, current_portfolio, late_reply,
-                deadline_cap=deadline_cap,
+                deadline_cap=deadline_cap, wake_now=wake_now,
             )
             for line in lines
         ]
 
     def submit_line(
         self, plan_id, line, now, retry, current_portfolio, late_reply, *,
-        deadline_cap=None,
+        deadline_cap=None, wake_now=None,
     ):
         with transaction(self.database) as store:
             plan, created = self.current(store, plan_id)
@@ -1554,13 +1554,18 @@ class PaperEntry:
                     decision = self.decision(store, plan_id, line)
                     if decision:
                         return decision
-                    if now > opens + OPEN_WAKE_SLACK:
+                    wake = now if wake_now is None else wake_now
+                    if wake > opens + OPEN_WAKE_SLACK:
                         return self.finalize(store, plan_id, line, "missed_open")
                     if approved and instant(approved["at"]) >= opens:
                         return self.outcome(line, "pending", reason="waiting_for_ray")
                     deadline = min(
                         opens + OPEN_DISPATCH_SLACK, instant(line["closes_at"])
                     )
+                    if now >= deadline:
+                        return self.finalize(
+                            store, plan_id, line, "open_dispatch_deadline",
+                        )
                 if approved is None:
                     return self.finalize(store, plan_id, line, "not_approved")
                 quantity = quantity_decimal(approved["quantity"])
@@ -2529,7 +2534,9 @@ class PaperEntry:
                 )
             elif result is None or (
                 late_trade_date(line, now)
-                and result.get("reason") not in {TRIM_BELOW_MINIMUM, "ray_withdrawn"}
+                and result.get("reason") not in {
+                    TRIM_BELOW_MINIMUM, "ray_withdrawn", "late_dispatch_deadline",
+                }
             ):
                 result = self.unsubmitted_status(store, plan["id"], line, now)
             approval = store.execute(
@@ -2571,6 +2578,7 @@ class PaperEntry:
                 "SELECT 1 FROM danger_authorizations WHERE token=?", (attempt["token"],)
             ).fetchone()
             result["approved"] = None if policy else result["quantity"]
+            result["reconciled"] = attempt["reconciled"] is not None
             results.append(
                 self.public_outcome(result)
                 | {

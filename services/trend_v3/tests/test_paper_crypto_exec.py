@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from multiprocessing import get_context
+from pathlib import Path
 from threading import Event, get_ident
 from types import SimpleNamespace
 
@@ -75,9 +76,11 @@ def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_on
     from test_paper_approval import approval_case
     from test_paper_crypto_exit import prepare_exits, publish_fixture
 
+    from trend_v3 import paper_cli
     from trend_v3.feishu_ws import FeishuCardActionHandler
     from trend_v3.interactive_web import Supervisor
     from trend_v3.paper_approval import ApprovalService
+    from trend_v3.paper_store import readonly_store
 
     opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
     clock = SimpleNamespace(now=opens - timedelta(seconds=30))
@@ -94,7 +97,7 @@ def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_on
         def request(self, url, body, headers, timeout, *, method="POST"):
             if method == "PATCH" and self.hold:
                 patch_started.set()
-                assert release_patch.wait(5), "blocked PATCH watchdog"
+                assert release_patch.wait(15), "blocked PATCH watchdog"
             return super().request(url, body, headers, timeout, method=method)
 
     http = SlowPatch()
@@ -157,9 +160,13 @@ def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_on
                 maintenance = pool.submit(supervisor._maintain)
                 assert patch_started.wait(5)
                 clock.now = opens - timedelta(seconds=10)
+                handler.handle(action_frame(crypto), responses.append)
+                assert ack_toast(responses[-1])["type"] == "info"
                 handler.handle(action_frame(withdraw), responses.append)
                 assert ack_toast(responses[-1])["type"] == "info"
                 assert withdrawn.wait(5)
+                assert crypto_results[-1]["idempotent"] is True
+                assert crypto_results[-1]["deferred_late"] is True
                 assert sdk.writes == [] and binance_writes(broker) == []
         finally:
             release_patch.set()
@@ -167,10 +174,33 @@ def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_on
             maintenance.result(timeout=5)
         assert handler.wait_idle()
 
+    [pending] = service._late_for_day(DAY)
     if finish == "opening":
         assert supervisor._dispatch(clock.now) == opens
         assert binance_writes(broker) == []
+        reserved, release_opening = Event(), Event()
+        send = PaperEntry.send
+
+        def await_receipt(entry, plan_id, line, *args, **kwargs):
+            if line["code"] == "US.ABC":
+                reserved.set()
+                assert release_opening.wait(10), "opening receipt watchdog"
+            return send(entry, plan_id, line, *args, **kwargs)
+
+        monkeypatch.setattr(PaperEntry, "send", await_receipt)
         clock.now = opens
+        with ThreadPoolExecutor(max_workers=1) as dispatch:
+            future = dispatch.submit(supervisor._dispatch, clock.now)
+            try:
+                assert reserved.wait(5)
+                clock.now = opens + timedelta(seconds=3)
+                assert service.next_deferred_late_wake(DAY, now=clock.now) == (
+                    opens + timedelta(seconds=30)
+                )
+                assert binance_writes(broker) == [] and sdk.writes == []
+            finally:
+                release_opening.set()
+            future.result(timeout=5)
     elif finish == "expire":
         clock.now += timedelta(seconds=120)
     elif finish == "revision":
@@ -184,6 +214,11 @@ def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_on
                                     clock=service.clock)
         supervisor = Supervisor(restarted, startup_pin="test", notifier=notifier)
 
+    if finish == "expire":
+        guard_wake = service._late_wake(
+            pending, opens, opens + timedelta(seconds=3),
+        )
+    service.take_card_syncs()
     supervisor._dispatch(clock.now)
     supervisor._dispatch(clock.now)
     if finish == "opening":
@@ -193,6 +228,36 @@ def test_feishu_service_defers_crypto_without_blocking_withdraw_and_preserves_on
         assert sdk.writes == []
     if finish in {"expire", "revision", "restart"}:
         assert adopted == [] and binance_writes(broker) == []
+        if finish == "revision":
+            assert pending.authorization.consumed is True
+            with readonly_store(service.database) as db:
+                assert db.execute(
+                    "SELECT 1 FROM decisions WHERE item=?", (pending.item_id,),
+                ).fetchall() == []
+        if finish == "expire":
+            assert pending.authorization.consumed is True
+            assert guard_wake == opens + timedelta(seconds=30)
+            with readonly_store(service.database) as db:
+                assert db.execute(
+                    "SELECT state, reason FROM decisions WHERE plan=? AND item=?",
+                    (pending.plan_id, pending.item_id),
+                ).fetchall() == [("skipped", "late_dispatch_deadline")]
+            monkeypatch.setattr(Path, "home", classmethod(lambda _: tmp_path))
+            monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.now)
+            receipt = next(item for item in paper_cli.read_cli_status(DAY)["results"]
+                           if item["code"] == "CC.BTCUSDT")
+            assert (receipt["state"], receipt["reason"]) == (
+                "skipped", "late_dispatch_deadline",
+            )
+            inspection = service.inspect_report(DAY)
+            [crypto] = [item for item in inspection["items"]
+                        if item["item_id"] == pending.item_id]
+            assert crypto["reason"] == "late_dispatch_deadline"
+            supervisor._flush_dispatch_updates()
+            assert http.patches[-1][0] == "om_1"
+            assert crypto["reason_text"] in json.dumps(
+                http.patches[-1][1], ensure_ascii=False,
+            )
         return
     assert [path for path, _ in binance_writes(broker)] == [
         "/fapi/v1/leverage", "/fapi/v1/order",

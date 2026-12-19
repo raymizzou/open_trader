@@ -1294,7 +1294,15 @@ def daily_files(home, data, *, supplemental=None):
     return root, live, upstream
 
 
+def install_paper_cli_release_pin(home):
+    release = home / ".config/trend-animals/daily_release.py"
+    if not release.exists():
+        release.write_text(f"PIN = {RELEASE!r}\n")
+        release.chmod(0o600)
+
+
 def run_daily_plan(home, broker, now, live, monkeypatch, *, command=("plan",)):
+    install_paper_cli_release_pin(home)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     release_dir = home / ".config/trend-animals/skill-releases" / RELEASE
     monkeypatch.setattr(

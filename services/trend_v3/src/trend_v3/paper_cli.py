@@ -511,10 +511,13 @@ def _ledger_scope(plan):
 
 
 def read_cli_status(report_date=None):
+    from .paper_approval import ApprovalConfig, ApprovalService
+
     now = utc_now()
     report_date = report_date or now.astimezone(TAIPEI).date().isoformat()
-    root = Path.home().resolve(strict=True) / ".local/share/trend-animals"
-    database = root / "reports/_evidence/.paper-entry/state.sqlite3"
+    home = Path.home().resolve(strict=True)
+    approval = ApprovalService(ApprovalConfig(home=home), None)
+    database = approval.database
     with readonly_store(database) as store:
         if store is None:
             return None
@@ -529,7 +532,10 @@ def read_cli_status(report_date=None):
         plan = json.loads(row["body"])
         if plan["date"] != report_date:
             raise ValueError("daily display evidence binding does not match")
-        entry = PaperEntry(database, OfflineBroker(), _ledger_scope(plan))
+        entry = PaperEntry(
+            database, OfflineBroker(), _ledger_scope(plan),
+            check_plan=lambda stored: approval.check_plan(stored, report_date),
+        )
         return entry.read_status(store, now, plan=plan, plan_id=row["id"])
 
 

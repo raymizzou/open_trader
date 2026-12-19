@@ -38,14 +38,20 @@ def snapshot(env, sha):
     git(env.repo, "worktree", "add", "--detach", str(env.releases / sha), sha)
 
 
-def run(env, *argv):
-    assert Path(env.path.split(os.pathsep)[0], "launchctl").is_file()
-    result = subprocess.run(
+def invoke_release(env, *argv, timeout=None):
+    binaries = env.home.parent / "bin"
+    assert env.path == str(binaries)
+    assert (binaries / "launchctl").is_file()
+    return subprocess.run(
         [sys.executable, str(HOST / "release.py"), "--home", str(env.home),
          "--repo", str(env.repo), *argv],
         env=os.environ | {"HOME": str(env.home), "PATH": env.path},
-        text=True, capture_output=True, check=False,
+        text=True, capture_output=True, check=False, timeout=timeout,
     )
+
+
+def run(env, *argv):
+    result = invoke_release(env, *argv)
     assert result.stdout, result.stderr
     return result.returncode, json.loads(result.stdout)
 
@@ -84,7 +90,7 @@ def mini(tmp_path, monkeypatch, request):
     env = SimpleNamespace(
         today=today.isoformat(), history=(today - timedelta(days=12)).isoformat(),
         home=home, config=config, releases=releases, state=state, repo=repo,
-        service=service, sha=sha, path=os.environ["PATH"],
+        service=service, sha=sha,
         pin=config / "daily_release.py", sop=config / "daily-report-sop.md",
     )
     snapshot(env, sha)
@@ -881,7 +887,14 @@ def install_fake_launchd(mini):
         return
     binaries = mini.home.parent / "bin"
     binaries.mkdir()
-    mini.path = f"{binaries}{os.pathsep}{mini.path}"
+    for name, executable in (
+        ("git", shutil.which("git")),
+        ("python3", sys.executable),
+        ("sh", shutil.which("sh")),
+    ):
+        assert executable is not None
+        (binaries / name).symlink_to(executable)
+    mini.path = str(binaries)
     mini.launch_log = mini.home.parent / "launch.log"
     mini.loaded = mini.home.parent / "loaded.plist"
     mini.launch_calls = lambda: mini.launch_log.read_text().splitlines()
@@ -944,6 +957,27 @@ else:
     )
     launchctl.chmod(0o700)
     plutil.chmod(0o700)
+
+
+@pytest.mark.parametrize("mini", [True], indirect=True)
+def test_rollback_fails_when_isolated_launchctl_is_not_executable(mini):
+    binaries = mini.home.parent / "bin"
+    # Never exercise the missing executable with a host search path.
+    assert mini.path == str(binaries)
+    version = host_upgrade(mini)
+    code, switched = run(mini, "switch", version, "--sync-host", "--apply")
+    assert code == 0, switched
+    backup = Path(switched["backup_dir"])
+    before = mini.pin.read_bytes()
+    calls = mini.launch_calls() if mini.launch_log.exists() else []
+    (binaries / "launchctl").chmod(0o600)
+
+    code, failure = run(mini, "rollback", str(backup), "--apply")
+
+    assert code == 1
+    assert "launchctl" in failure["error"]
+    assert (mini.launch_calls() if mini.launch_log.exists() else []) == calls
+    assert mini.pin.read_bytes() == before
 
 
 def host_upgrade(mini, *, lifecycle=False):
@@ -1919,12 +1953,7 @@ def test_force_switch_rejects_fifo_without_blocking_or_mutation(mini, apply):
     os.mkfifo(fifo, 0o600)
 
     def invoke(*args):
-        return subprocess.run(
-            [sys.executable, str(HOST / "release.py"), "--home", str(mini.home),
-             "--repo", str(mini.repo), *args],
-            env=os.environ | {"HOME": str(mini.home), "PATH": mini.path},
-            text=True, capture_output=True, check=False, timeout=4,
-        )
+        return invoke_release(mini, *args, timeout=4)
 
     argv = ["switch", target, "--force"]
     if apply:

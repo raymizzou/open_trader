@@ -852,6 +852,32 @@ def test_ready_hk_card_while_other_classes_pending(tmp_path):
     assert "<td>07376</td><td>100 股</td><td>HK$8.25</td>" in reader.read_text()
 
 
+def test_hk_inverse_card_discloses_execution_cutoff_and_market_close(tmp_path):
+    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
+
+    report_day = "2026-12-15"
+    fixture = archive(
+        tmp_path, report_day=report_day, data_day=REPORT_DAY, clock="09:20",
+    )
+    _, info = freeze(tmp_path, fixture)
+    verify_reader(tmp_path, fixture, info)
+    now = at("09:59", report_day)
+    service = approval_service(tmp_path, HKOpenD(now), lambda: now)
+    inspection = service.inspect_report(report_day, now=now)
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(inspection, now=now) == "om_1"
+    [message] = http.messages
+    card = json.loads(message["content"])
+    assert decision_buttons(card)
+    content = "\n".join(
+        element["content"] for element in card["elements"]
+        if element["tag"] == "markdown"
+    )
+    assert f"报单窗口截止 {at('10:00', report_day).isoformat()}" in content
+    assert f"收市 {at('16:00', report_day).isoformat()}" in content
+
+
 def test_existing_hk_holding_never_reopens(tmp_path):
     mixed_hk_archive(tmp_path)
     now = at("11:01")

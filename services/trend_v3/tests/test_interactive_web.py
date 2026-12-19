@@ -176,7 +176,7 @@ def test_http_auth_requires_valid_grant_or_tailscale_login(tmp_path):
             "Tailscale-User-Login": "Operator@Example.Invalid",
         })
         assert (status, body) == (200, reader.read_bytes())
-        cookie = grant_cookie(request, service, report)
+        cookie = grant_cookie(request, service, report, secure=True)
         assert request("GET", report, headers=cookie)[0] == 200
         assert request("GET", f"/api/reports/{DAY}/state", headers=cookie)[0] == 404
         for origin in (
@@ -276,7 +276,7 @@ def verified_reader(service, reader, *, equity=False):
     return raw
 
 
-def grant_cookie(request, service, report):
+def grant_cookie(request, service, report, *, secure=False):
     from datetime import timedelta
 
     from test_paper_entry import DAY
@@ -287,6 +287,8 @@ def grant_cookie(request, service, report):
     )
     status, headers, _ = request("GET", f"{report}?grant={grant}")
     assert status == 303
+    if secure:
+        assert "; Secure" in headers["Set-Cookie"]
     return {"Cookie": headers["Set-Cookie"].split(";", 1)[0]}
 
 

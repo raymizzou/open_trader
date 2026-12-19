@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from hashlib import sha256
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 from sqlite3 import Row
 from threading import Event, Lock, RLock
 from time import monotonic, sleep
@@ -81,9 +82,10 @@ from .paper_facts import (
 )
 from .paper_futu import BrokerUnavailable
 from .paper_hk_inverse import order_product as hk_inverse_order
+from .paper_hk_inverse import window_end as hk_inverse_window_end
 from .paper_public import PAPER_REASONS, WAVE_REASON, WAVE_WAITING
 from .paper_report import refresh_report
-from .paper_store import day_owner_lock, readonly_store
+from .paper_store import day_owner_lock, readonly_store, transaction
 from .paper_visual_revision import (
     confirmed_children,
     required_children,
@@ -841,6 +843,7 @@ class ApprovalService:
                     IndexError,
                     KeyError,
                     OSError,
+                    SQLiteError,
                     TypeError,
                     ValueError,
                 ):
@@ -1228,6 +1231,8 @@ class ApprovalService:
             "route_label": "Binance Demo USDS-M 1x" if crypto else "Futu SIMULATE",
             "direction_label": direction,
         }
+        if inverse is not None and (cutoff := hk_inverse_window_end(line, now)):
+            result["execution_window_end"] = cutoff.isoformat()
         if not result["unit"]:
             result["unit"] = (
                 line["code"].removeprefix("CC.").removesuffix("USDT")
@@ -1383,7 +1388,8 @@ class ApprovalService:
         decision_at = now
         with self._locked(report_date):
             clock = self.live_clock or self.clock
-            now = max(decision_at, execution_now or clock())
+            wake_now = max(decision_at, execution_now or clock())
+            now = wake_now
             if decision_at >= expiry:
                 raise ApprovalAuthError("互动审批授权无效或已过期")
             artifacts = self.latest_report(report_date, source_only=True)
@@ -1423,7 +1429,7 @@ class ApprovalService:
                 else None
             )
             if previous is not None and action != "withdraw":
-                return self._decision_result(
+                result = self._decision_result(
                     artifacts,
                     plan,
                     item_id,
@@ -1431,6 +1437,13 @@ class ApprovalService:
                     status="ok" if previous == action else "already_decided",
                     idempotent=True,
                 )
+                with self._decision_queue_lock:
+                    deferred = self._deferred_late.get((report_date, item_id))
+                if previous == action == "approve" and (
+                    deferred is not None and deferred.plan_id == plan_id
+                ):
+                    result["deferred_late"] = True
+                return result
             if (
                 action == "approve" and line.get("action") not in EXIT_ACTIONS
                 and not self.check_opening_lines(plan, (line,), report_date)
@@ -1507,7 +1520,7 @@ class ApprovalService:
                             artifacts, plan, item_id, now,
                         ) | {"deferred_late": True}
                     timing = (
-                        {"opening": opens} if preopen
+                        {"opening": opens, "wake_now": wake_now} if preopen
                         else {"late_reply": reply, "deadline_cap": deadline}
                     )
                     outcomes = entry.submit(
@@ -1592,7 +1605,7 @@ class ApprovalService:
             return now
         if opening > now:
             return opening
-        return min(item.deadline, opening + OPEN_WAKE_SLACK + timedelta(microseconds=1))
+        return min(item.deadline, opening + OPEN_DISPATCH_SLACK)
 
     def next_deferred_late_wake(self, report_date, *, now):
         items = self._late_for_day(report_date)
@@ -1618,15 +1631,23 @@ class ApprovalService:
                        if current_plan is not None else None)
             for pending in self._late_for_day(report_date):
                 now = max(now, clock())
-                valid = (
+                same_plan = (
                     current_plan is not None and current_plan["id"] == pending.plan_id
-                    and now < pending.deadline
                 )
-                if valid and self._late_wake(pending, opening, now) > now:
+                expired = now >= pending.deadline
+                if same_plan and self._late_wake(pending, opening, now) > now:
                     continue
+                if not same_plan or expired:
+                    pending.authorization.consumed = True
+                    if same_plan:
+                        outcome = self._expire_deferred_late(
+                            report_date, current_plan, pending,
+                        )
+                        if outcome is not None:
+                            outcomes.append(outcome)
                 with self._decision_queue_lock:
                     del self._deferred_late[(report_date, pending.item_id)]
-                if not valid:
+                if not same_plan or expired:
                     continue
                 with self._live(
                     pending.scope, report_date, reply=pending.reply,
@@ -1647,6 +1668,18 @@ class ApprovalService:
             if dispatch_mutated(outcomes):
                 self._invalidate_plan_display(report_date)
         return outcomes
+
+    def _expire_deferred_late(self, report_date, plan, pending):
+        entry = self._entry(pending.scope, report_date)
+        line = next(line for line in plan["lines"] if line["item"] == pending.item_id)
+        with transaction(self.database) as store:
+            if (
+                entry.attempt(store, line) is None
+                and entry.decision(store, pending.plan_id, line) is None
+            ):
+                return entry.finalize(
+                    store, pending.plan_id, line, "late_dispatch_deadline",
+                )
 
     def _try_refresh_report(self, report_date, now):
         try:

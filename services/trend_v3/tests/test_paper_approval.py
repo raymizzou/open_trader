@@ -36,6 +36,7 @@ def approval_case(
     if root is None:
         root, *_ = crypto_bridge(home, eth=eth, stock=stock, cutoff=cutoff)
     (home / ".config/trend-animals/daily-state" / f"{DAY}.upload.json").unlink()
+    test_paper_entry.install_paper_cli_release_pin(home)
     http = demo_execution_http(eth=eth)
     if prepare is not None:
         prepare(http)
@@ -163,13 +164,18 @@ def test_independent_service_identity_cutover_v01_to_v02_with_display_failure_an
 ):
     import json
     from datetime import datetime, timedelta
+    from pathlib import Path
     from types import SimpleNamespace
 
     from test_paper_crypto_exec import FilledOpenD, binance_writes, fill_orders
     from test_paper_crypto_exit import publish_fixture
     from test_paper_entry import NATIVE_SESSION
 
-    from trend_v3.paper_approval import ApprovalService, ApprovalStaleError
+    from trend_v3 import paper_approval, paper_cli
+    from trend_v3.paper_approval import (
+        ApprovalService,
+        ApprovalStaleError,
+    )
     from trend_v3.paper_store import readonly_store
 
     opens = datetime.fromisoformat(f"{DAY}T09:30:00-05:00")
@@ -225,6 +231,29 @@ def test_independent_service_identity_cutover_v01_to_v02_with_display_failure_an
                            else json.dumps(selection).encode())
         target.chmod(0o600)
     publish_fixture(tmp_path, (report, selection, info, new_directory))
+    monkeypatch.setattr(Path, "home", classmethod(lambda _: tmp_path))
+    monkeypatch.setattr(paper_cli, "utc_now", lambda: clock.now)
+    with monkeypatch.context() as wave:
+        wave.setattr(paper_approval, "wave_readiness", lambda *_: {
+            "wave_ready": False,
+            "openings_ready": False,
+            "ready_classes": [],
+            "waiting_classes": ["Verified board group"],
+            "pending_drill_classes": [],
+        })
+        waiting = service.inspect_report(DAY)
+    assert waiting["revision"] == "v02" and waiting["wave_ready"] is False
+    assert service._current(DAY)[0]["id"] == old_plan["id"]
+    database_before = service.database.read_bytes()
+    status = paper_cli.read_cli_status(DAY)
+    assert status["report_version"] == "v01"
+    rows = {row["code"]: row for row in status["results"]}
+    assert (rows["US.ABC"]["state"], rows["US.ABC"]["reason"]) == (
+        "skipped", "report_revised_or_unverified",
+    )
+    assert rows["CC.BTCUSDT"]["state"] == "unknown"
+    assert rows["CC.BTCUSDT"]["report_version"] == "v01"
+    assert service.database.read_bytes() == database_before
     service = ApprovalService(service.config, service.signer,
                               broker_factory=service.broker_factory,
                               clock=service.clock)
@@ -1791,9 +1820,15 @@ def test_malformed_plan_exit_row_does_not_crash_wave_inspection(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("display_error", ["disk", "sqlite"])
 def test_scheduled_inspection_retries_failed_display_for_same_plan(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, display_error,
 ):
+    import json
+    import sqlite3
+
+    from test_interactive_notify import CardHTTP, decision_buttons, make_notifier
+
     service, reader, _ = _wave_report(tmp_path)
     _wave_pool(service)
     original = reader.read_bytes()
@@ -1803,12 +1838,30 @@ def test_scheduled_inspection_retries_failed_display_for_same_plan(
     def interrupted_once(report_date, *, now):
         attempts.append(report_date)
         if len(attempts) == 1:
+            if display_error == "sqlite":
+                raise sqlite3.OperationalError("fixture display projection unavailable")
             raise OSError("fixture display disk write failed")
         return refresh(report_date, now=now)
 
     monkeypatch.setattr(service, "refresh_report", interrupted_once)
     failed = service.inspect_report(DAY)
     assert failed["display_synced"] is False and reader.read_bytes() == original
+    http = CardHTTP()
+    notifier = make_notifier(tmp_path, http, request_json=http.request)
+    assert notifier.notify_if_needed(failed, now=NOW) == "om_1"
+    assert decision_buttons(json.loads(http.messages[0]["content"]))
+    item_id = next(
+        item["item_id"] for item in failed["items"] if item.get("approve_token")
+    )
+    assert notifier.store.confirms_action(
+        DAY, failed["revision"], failed["plan_id"], "om_1", item_id,
+    )
+    assert notifier.sync_latest_card(
+        failed, message_id="om_1", now=NOW, feedback={item_id: "fixture receipt"},
+    )
+    [(message_id, patch)] = http.patches
+    assert message_id == "om_1" and "fixture receipt" in json.dumps(patch)
+    assert attempts == [DAY] and reader.read_bytes() == original
     recovered = service.inspect_report(DAY)
     assert (
         recovered["display_synced"] is True

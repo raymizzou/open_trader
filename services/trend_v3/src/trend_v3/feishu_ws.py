@@ -580,13 +580,29 @@ class FeishuCardActionHandler:
                     self.service.validate_decision(
                         **value, now=expires - timedelta(microseconds=1),
                     )
-                except ValueError:
+                except (ValueError, OverflowError):
                     pass
                 else:
-                    refresh = True
+                    refresh = self._confirmed_action(value, message_id)
             raise _CallbackError(str(error), refresh=refresh) from None
         except ValueError as error:
             raise _CallbackError(str(error)) from None
+        if not self._confirmed_action(value, message_id):
+            raise _CallbackError(
+                "当前卡片送达状态未确认，无法保障撤回与回执同步，请待状态核实"
+            )
+
+    def _confirmed_action(self, value, message_id):
+        if self.notifier is None:
+            return True
+        try:
+            return self.notifier.store.confirms_action(
+                value["report_date"], value["revision"], value["plan_id"],
+                message_id, value["item_id"],
+            )
+        except (OSError, ValueError, sqlite3.Error):
+            LOGGER.warning("Feishu card delivery could not be verified")
+            return False
 
     def _record_operator(self, open_id, received_at):
         directory = self.service.config.hmac_secret_path.parent
@@ -645,6 +661,8 @@ class FeishuCardActionHandler:
 
     def _decide(self, value, message_id, received_at):
         date = value["report_date"]
+        if not self._confirmed_action(value, message_id):
+            return
         rejected = None
         try:
             result = self.service.decide(**value, now=received_at)

@@ -148,6 +148,15 @@ keep the immutable snapshot at `skill-releases/<LAUNCH_SHA>` selected when
 they start. Use `verify` and the `skills_ok` field in `status` to check
 the interactive links against the active release.
 
+Before a deployment or rollback, close any daily tab still running the old
+snapshot. Reopen it on the selected snapshot after the change is verified.
+For an authorized force switch, the existing `--reopen-tab` option can perform
+the replacement. Rollback uses the manual close and reopen procedure.
+The host-script switch retires `daily_handoff.py`, and newly launched tabs use
+the selected snapshot. A rollback to a legacy or unverified release isolates
+`com.ray.trend-v3-interactive`, `com.ray.trend507-sync`, and
+`com.ray.trend507-daily`. A running tab keeps its launch snapshot until closed.
+
 Keep the reported `backup_dir`. Preview a rollback with `rollback <BACKUP_DIR>`
 and add `--apply` once authorized. Omit the directory to select the latest
 backup manifest. The rollback validates saved file digests, restores the prior

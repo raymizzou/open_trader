@@ -221,6 +221,22 @@ class InteractiveNotificationStore:
                 values += before
             return db.execute(f"{query} ORDER BY rowid DESC", values).fetchall()
 
+    def confirms_action(self, date, revision, plan_id, message_id, item_id):
+        with readonly_store(self.path) as db:
+            if not self._table_exists(db, "feishu_interactive_cards"):
+                return False
+            parts = db.execute(
+                "SELECT item_keys_json FROM feishu_interactive_cards "
+                f"WHERE {STAGE_KEY} AND status='sent' AND superseded_by IS NULL "
+                "AND feishu_message_id=?",
+                (date, revision, plan_id, "execution", message_id),
+            )
+            return any(
+                json.loads(key)[0] == item_id
+                for (keys,) in parts
+                for key in json.loads(keys) or ()
+            )
+
     def has_daily_notice(self, date):
         with readonly_store(self.path) as db:
             return self._table_exists(db, "feishu_daily_report_notices") and (
@@ -1068,14 +1084,18 @@ def _item_window_open(item, now):
     if None in (opens, closes, issued, expires):
         return False
     start = issued if item.get("is_preopen") else max(opens, issued)
-    end = min(opens, expires) if item.get("is_preopen") else min(closes, expires)
+    cutoff = instant(item.get("execution_window_end")) or closes
+    end = min(opens if item.get("is_preopen") else cutoff, expires)
     return start <= now < end
 
 
 def _decision_rows(inspection, now):
     return [
         item for item in inspection["items"]
-        if _renders_decision_buttons(inspection, "execution", item)
+        if (
+            _renders_decision_buttons(inspection, "execution", item)
+            or _renders_withdraw_button("execution", item)
+        )
         and _item_window_open(item, now)
     ]
 
@@ -1422,9 +1442,12 @@ def decision_timing(item):
             f"报单窗口截止 {item['closes_at']}。"
         )
     seconds = int(LATE_DISPATCH_SLACK.total_seconds())
+    close = item["closes_at"]
+    cutoff = item.get("execution_window_end", close)
+    market_close = f"收市 {close}。" if instant(cutoff) != instant(close) else ""
     return (
         f"交易窗口内点【同意】将即时复核并在 {seconds} 秒内提交模拟市价单。"
-        f"报单窗口截止 {item['closes_at']}。"
+        f"报单窗口截止 {cutoff}。{market_close}"
     )
 
 
