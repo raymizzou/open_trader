@@ -9,6 +9,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from hashlib import sha256
+from pathlib import Path
 from threading import Barrier, Event
 from time import monotonic
 from types import SimpleNamespace
@@ -28,14 +29,23 @@ from test_collection_recovery import (
 from test_daily_tab_schedule import (
     SERVICE,
     board,
+    capture_command,
+    frame_record,
     group,
     member,
     membership,
+    register_fixture_frames,
+    run_capture_command,
+    run_hourly_fixture,
+    stage_capture,
     subpool_row,
+    visual_export_command,
 )
+from test_daily_tab_schedule import host as host
 from test_t1_class_drilldown_gate import visual as visual
 
 from trend_v3 import daily_class_store
+from trend_v3.collection_recovery import load_daily_pool, write_pool_record
 from trend_v3.daily_class_store import read_daily_json, upsert_class
 
 SKILL = SERVICE / ".agents/skills/trend-v3-daily-report"
@@ -59,19 +69,25 @@ def hourly_command(home, day=DAY, trade_date=TRADE):
         ),
     })
 
-    def run(action, payload, *, hour="17", options=()):
+    def run(action, payload, *, hour="17", options=(), raw_sources=False):
+        slot = mark(f"{hour}:00", trade_date)
+        now = payload.get("observed_at", slot) if payload is not None else slot
+        marker = home / ".config/trend-animals/daily-state/scheduled-slot.json"
+        private(marker, {"day": day, "launch": NEW, "slot": slot, "mode": "normal"})
         args = [
             sys.executable, str(SKILL / "hourly_visual.py"),
             "--state", str(evidence / ".hourly-visual.json"),
-            "--slot", mark(f"{hour}:00", trade_date), "--day", day,
-            "--launch", NEW, *options, action,
+            "--slot", slot, "--day", day, "--launch", NEW,
         ]
         if payload is not None:
-            args.append(private(home / f"input-{day}.json", payload))
-        result = subprocess.run(
-            args, capture_output=True, text=True, timeout=10,
-            env=os.environ | {"HOME": str(home)},
-        )
+            if (action != "recover" and not raw_sources
+                    and payload.get("blocker") != "login_security"):
+                payload = register_fixture_frames(home, args, payload, now)
+            input_path = private(home / f"input-{day}.json", payload)
+            args = [*args, *options, action, input_path]
+        else:
+            args = [*args, *options, action]
+        result = run_hourly_fixture(home, args, now)
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
@@ -102,6 +118,629 @@ def submit_commodities(run, rows, clock="17:32"):
         COMMODITIES, f"{TRADE}T{clock}", rows, page_timestamp=STAMP,
         class_version="v2", subpool_directory=False,
     ))
+
+
+def _ac02_isolated_layer1_full_hierarchy(
+    host,  # noqa: F811
+    monkeypatch,
+):
+    observed_day, report_day = "2026-12-14", "2026-12-15"
+    host.tick(f"{observed_day}T17:00:00")
+    monkeypatch.setenv("TREND720_CAPTURE_ISOLATION", "1")
+    page = mark("17:00", observed_day)
+    names = (
+        "跨市场组合", "香港目录", "国债目录", "美股目录", "加密目录",
+        "股指期权", "未映射目录",
+    )
+    rows = [group(name, market=None, version="v1", data_date=observed_day,
+                  temperature="热") for name in names]
+    payload = board(f"{observed_day}T17:01", page, rows)
+    del payload["applicability"]
+    first = host.skill("board", payload)
+    assert first["candidates"] == list(names)
+    assert first["publishable_classes"] == []
+    direct = host.skill("members", membership(
+        names[0], f"{observed_day}T17:02", [
+            member("AAPL", market="US", data_date=observed_day, signals=["温转热"]),
+            member("0700.HK", market="HK", data_date=observed_day),
+        ],
+    ))
+    assert direct["complete"] is True
+    assert [row["execution_mode"] for row in direct["drilldown_candidates"]] == [
+        "read_only",
+    ]
+    directories = (*names[1:5], names[-1])
+    for name, market in zip(
+        directories, ("HK", "CFFEX", "US", "CRYPTO", "DCE"), strict=True,
+    ):
+        result = host.skill("members", membership(
+            name, f"{observed_day}T17:03", [member(
+                name, market=market, instrument_type="futures_series",
+                name=name, data_date=None, strength=50,
+            )], subpool_directory=True, page_timestamp=(
+                mark("16:30", observed_day) if market == "CFFEX" else page
+            ),
+        ))
+        assert result["complete"] is (market != "DCE")
+        if market == "DCE":
+            assert result["status"] == "partial"
+    series = member(
+        "ETF-PUT", name="ETF-PUT", data_date=observed_day,
+        instrument_type="option_series", temperature="热", signals=["温转热"],
+    )
+    manifest = host.skill("members", membership(
+        "股指期权", f"{observed_day}T17:04", [series],
+    ))
+    assert manifest["raw_complete"] and manifest["pending_series"] == ["ETF-PUT"]
+    leaf = member(
+        "PUT-01", data_date=observed_day, instrument_type="option",
+        expiry_group="2027-03", signals=["温转热"],
+    )
+    option = host.skill("members", membership(
+        "股指期权", f"{observed_day}T17:05", [leaf], page="series_components",
+        series="ETF-PUT", series_identity=["US", "option_series", "ETF-PUT"],
+        expiry_groups=[{"name": "2027-03", "count": 1}],
+    ))
+    assert option["complete"] and option["raw_complete"]
+    assert [row["channel"] for row in option["drilldown_candidates"]] == ["read_only"]
+    result = host.run_offline([
+        sys.executable, str(SKILL / "collection.py"),
+        "read-committed-capture", "--day", report_day,
+    ], capture_output=True, text=True, timeout=10,
+        env=os.environ | {"HOME": str(host.home)})
+    assert result.returncode == 0, result.stderr
+    committed = json.loads(result.stdout)
+    assert set(committed["watermark"]["completed_classes"]) == set(names[:-1])
+    assert all(
+        entry["assets"] == [] for entry in committed["daily_json"]["classes"].values()
+    )
+    assert committed["verified_frames"]
+
+
+# The approved plan pins this pytest node name.
+globals()[
+    "test_ac02_isolated_layer1_full_hierarchy_succeeds_with_all_"
+    "downstream_and_calendars_offline"
+] = _ac02_isolated_layer1_full_hierarchy
+
+
+@pytest.mark.parametrize("reason", [
+    "pending_rescan", "updating", "not_selected", "board_withdrawn",
+    "date_conflict", "calendar_withdrawn",
+])
+def test_watermark_all_six_invalidations_reappearance_recovery_and_sibling_isolation(
+    host,  # noqa: F811
+    reason,
+):
+    observed_day, report_day = "2026-12-14", "2026-12-15"
+    reports = host.root / "reports"
+    evidence = reports / "_evidence"
+    a = group("甲", market="CN", version="a1", data_date=observed_day,
+              temperature="热")
+    b = group("乙", version="b1", data_date=observed_day, temperature="热")
+
+    def submit(hour, rows, *, complete=True, applicability=None):
+        host.tick(f"{observed_day}T{hour}:00:00")
+        data = board(f"{observed_day}T{hour}:01", mark(f"{hour}:00", observed_day),
+                     rows, complete=complete)
+        if applicability:
+            data["applicability"]["targets"].update(applicability)
+            data["applicability"]["target_evidence"].update(
+                {market: {"state": "unknown"} for market in applicability}
+            )
+        return host.skill("board", data, extra=("--builtin-calendars",))
+
+    def scan(hour, row):
+        return host.skill("members", membership(
+            row["name"], f"{observed_day}T{hour}:02", [member(
+                row["name"] + "-ETF", market=row["market"], data_date=observed_day,
+            )],
+        ))
+
+    launched = datetime.fromisoformat(mark("17:00", observed_day))
+    host.actions.created_ms = int(launched.timestamp() * 1000)
+    assert submit("17", [a, b])["candidates"] == ["甲", "乙"]
+    assert scan("17", a)["complete"] and scan("17", b)["complete"]
+    before = daily_class_store.read_capture_watermark(reports, evidence, report_day)
+    assert set(before["completed_classes"]) == {"甲", "乙"}
+    assert host.skill("probe", {
+        "observed_at": mark("17:03", observed_day), "blocker": "login_security",
+        "source": "fixture/login-prompt",
+    })["status"] == "login_security"
+    paused = daily_class_store.read_capture_watermark(reports, evidence, report_day)
+    assert paused == before
+    recovery = board(f"{observed_day}T17:04", mark("17:00", observed_day), [a, b])
+    assert host.skill("recover", recovery | {
+        "remote_recovery": {"mode": "direct", "window_visible": True},
+    })["status"] == "recovered"
+
+    changed = {
+        "pending_rescan": a | {"version": "a2"},
+        "updating": a | {"indicator": "flashing_yellow"},
+        "not_selected": a | {"strength": 50},
+        "board_withdrawn": None,
+        "date_conflict": a | {"row_date": "2026-12-11"},
+        "calendar_withdrawn": a,
+    }[reason]
+    if reason == "board_withdrawn":
+        submit("18", [b], complete=False)
+        after_partial = daily_class_store.read_capture_watermark(
+            reports, evidence, report_day,
+        )
+        assert set(after_partial["completed_classes"]) == {"甲", "乙"}
+    affected = [b] if changed is None else [changed, b]
+    submit("19", affected,
+           applicability={"CN": None} if reason == "calendar_withdrawn" else None)
+    after = daily_class_store.read_capture_watermark(reports, evidence, report_day)
+    assert after["completed_classes"] == ["乙"]
+    assert after["classes"]["乙"] == before["classes"]["乙"]
+    assert after["invalidated_classes"]["甲"]["invalidation_reason"] == reason
+    assert after["invalidated_classes"]["甲"]["ever_completed"] is True
+    assert after["watermark_seq"] > before["watermark_seq"]
+    document = read_daily_json(reports, evidence, report_day)
+    assert document["classes"]["甲"]["assets"] == []
+    if reason == "not_selected":
+        assert document["classes"]["甲"]["completed_at"]
+    else:
+        assert document["classes"]["甲"]["completed_at"] is None
+    if reason == "board_withdrawn":
+        (evidence / ".hourly-visual.json").unlink()
+        assert "甲" in submit("20", [a, b])["candidates"]
+
+        def export(clock):
+            proof = visual_export_command(
+                host, mark(clock, observed_day), day=report_day,
+                launched_at=mark("16:00", observed_day),
+            )
+            result = host.run_offline(proof, capture_output=True, text=True, timeout=10)
+            assert result.returncode == 0, result.stderr
+            return json.loads(result.stdout)
+
+        earlier = export("17:10")
+        assert earlier["classes"]["甲"]["complete"] is True
+        withdrawn = export("19:10")
+        assert "甲" not in withdrawn["classes"]
+        assert withdrawn["historical_classes"]["甲"]["status"] == "historical"
+        fresh = export("20:01:30")["classes"]
+        assert fresh["甲"]["pending_rescan"] is True
+        assert fresh["乙"]["complete"] is True
+        reuse = host.skill("reuse", {
+            "observed_at": mark("20:01:40", observed_day),
+            "page_timestamp": mark("20:00", observed_day),
+        }, extra=("--op", "plan"))
+        assert reuse["classes"]["甲"]["action"] == "collect"
+        assert reuse["classes"]["乙"]["action"] == "reuse"
+        assert scan("20", a)["complete"]
+        restored = daily_class_store.read_capture_watermark(
+            reports, evidence, report_day,
+        )
+        assert "甲" in restored["completed_classes"]
+        assert "甲" not in restored["invalidated_classes"]
+    else:
+        recover_row = changed if reason == "pending_rescan" else a
+        repeat = submit("20", [recover_row, b])
+        if "甲" in repeat["candidates"]:
+            assert scan("20", recover_row)["raw_complete"]
+        restored = daily_class_store.read_capture_watermark(
+            reports, evidence, report_day,
+        )
+        assert restored["completed_classes"] == ["乙", "甲"]
+        assert restored["classes"]["乙"] == before["classes"]["乙"]
+        assert "甲" not in restored["invalidated_classes"]
+
+
+@pytest.mark.parametrize("legacy_watermark", [False, True])
+def test_held_observations_contract_collision_ordering_and_batch_atomicity(
+    host,  # noqa: F811
+    legacy_watermark,
+):
+    observed_day, report_day = "2026-12-14", "2026-12-15"
+    reports = host.root / "reports"
+    evidence = reports / "_evidence"
+    host.tick(f"{observed_day}T17:00:00")
+    observed = mark("17:10", observed_day)
+    first = {
+        "market": "CN", "instrument_type": "ETF|A", "instrument_id": "B",
+        "code": "B", "platform_id": "B", "data_date": observed_day,
+        "updated_at": mark("17:00", observed_day), "observed_at": observed,
+        "signals": [], "temperature": None, "temperature_unreadable": True,
+        "strength": 72, "source": "fixture/held-one",
+        "frame_sha256": sha256(b"fixture/held-one").hexdigest(),
+    }
+    second = first | {"instrument_type": "ETF", "instrument_id": "A|B",
+                      "code": "A|B", "platform_id": "A|B"}
+
+    def hold(rows, *, at=observed, error=None):
+        return host.skill("held", {"observed_at": at, "observations": rows},
+                          expected_error=error)
+
+    def committed():
+        return daily_class_store.read_capture_watermark(reports, evidence, report_day)
+
+    if legacy_watermark:
+        upsert_class(
+            reports, evidence, report_day, class_snapshot("已提交"), pool_files=[],
+        )
+        metadata = evidence / ".daily-json" / f"{report_day}.commit-meta.json"
+        saved = json.loads(metadata.read_bytes())
+        private(metadata, {key: saved[key] for key in ("revision", "binding_ids")})
+        previous = read_daily_json(reports, evidence, report_day)
+        hold([first, second])
+        upgraded = committed()
+        assert upgraded["schema_version"] == 2
+        assert upgraded["revision"] == previous["revision"]
+        assert upgraded["held_revision"] == 1
+        assert len(upgraded["held"]["instruments"]) == 2
+        assert read_daily_json(reports, evidence, report_day) == previous
+        return
+
+    hold([first, second])
+    original = committed()
+    assert original["revision"] == 0
+    assert original["held_revision"] == 1
+    expect_keys = {
+        sha256(json.dumps([item[field] for field in ("market", "instrument_type",
+                                                    "instrument_id")],
+                          separators=(",", ":")).encode()).hexdigest()
+        for item in (first, second)
+    }
+    assert set(original["held"]["instruments"]) == expect_keys
+    with pytest.raises(daily_class_store.DailyJsonMissingError):
+        read_daily_json(reports, evidence, report_day)
+    pool = evidence / report_day / "pool"
+    held_files = set(pool.glob("held_observations-*.json"))
+    assert len(held_files) == 2
+
+    hold([first, second])
+    assert committed() == original
+    newer_seen = mark("17:12", observed_day)
+    hold([first | {"updated_at": mark("16:59", observed_day),
+                   "observed_at": newer_seen}], at=newer_seen)
+    assert committed() == original
+    hold([first | {"strength": 71}], error="conflicting held observation")
+    improved = first | {"observed_at": newer_seen, "strength": 76}
+    incomplete = {key: value for key, value in second.items() if key != "signals"}
+    hold([improved, incomplete], at=newer_seen, error="invalid held observation")
+    assert committed() == original
+    assert set(pool.glob("held_observations-*.json")) == held_files
+
+    hold([improved], at=newer_seen)
+    after = committed()
+    assert after["watermark_seq"] == original["watermark_seq"] + 1
+    assert after["held_revision"] == 2 and after["revision"] == 0
+    assert datetime.fromisoformat(after["updated_at"]) == datetime.fromisoformat(
+        newer_seen,
+    )
+    assert set(after["held"]["instruments"]) == expect_keys
+    parent = group(
+        "未入选", data_date=observed_day, version="v1", strength=50, temperature="平",
+    )
+    host.skill("board", board(
+        f"{observed_day}T17:13", mark("17:00", observed_day), [parent],
+    ))
+    day_json = reports / report_day / f"{report_day}.json"
+    private(day_json, {"corrupt": True})
+    result = host.run_offline([
+        sys.executable, str(SKILL / "collection.py"), "rebuild-daily-json",
+        "--day", report_day,
+    ], capture_output=True, text=True, timeout=10,
+        env=os.environ | {"HOME": str(host.home)})
+    assert result.returncode == 0, result.stderr
+    rebuilt = committed()
+    assert rebuilt["held"] == after["held"]
+    assert rebuilt["held_revision"] == after["held_revision"]
+    assert rebuilt["watermark_seq"] == after["watermark_seq"] + 2
+
+
+@pytest.mark.parametrize("crash_window", ["before_document", "after_document"])
+def _committed_read_boundary_and_cross_hour_tab_exit(
+    host,  # noqa: F811
+    monkeypatch, crash_window,
+):
+    observed_day, report_day = "2026-12-14", "2026-12-15"
+    reports = host.root / "reports"
+    evidence = reports / "_evidence"
+    target = reports / report_day / f"{report_day}.json"
+    pool = evidence / report_day / "pool"
+    watermark = evidence / ".daily-json" / f"{report_day}.commit-meta.json"
+    host.tick(f"{observed_day}T17:00:00")
+    a = group("甲", version="a1", data_date=observed_day, temperature="热")
+    b = group("乙", version="b1", data_date=observed_day, temperature="热")
+    page = mark("17:00", observed_day)
+    host.skill("board", board(f"{observed_day}T17:01", page, [a, b]))
+    prepare = capture_command(host.actions.events[-1][1])
+    hourly = prepare[:-1]
+    capture = run_capture_command(host, prepare, mark("17:08", observed_day))
+    inbox = Path(capture["inbox"])
+    staged = []
+    for name in ("first.png", "second.png"):
+        frame = frame_record(inbox, name, name.encode(), mark("17:08", observed_day))
+        result = stage_capture(
+            host, prepare, capture, [frame], mark("17:09", observed_day),
+        )
+        staged.append(result["mapping"][name])
+    submitted = host.home / "member-reading.json"
+    when = mark("17:13", observed_day)
+    first = register_fixture_frames(host.home, hourly, membership(
+        "甲", f"{observed_day}T17:10", [member("ONE", data_date=observed_day)],
+        page_timestamp=page, class_version="a1",
+    ), mark("17:10", observed_day), host.run_offline)
+    first["members"][0]["source"] = f"{staged[0]}#instrument"
+    different_frame = first | {
+        "members": [first["members"][0] | {"source": f"{staged[1]}#instrument"}],
+    }
+    later = register_fixture_frames(host.home, hourly, membership(
+        "乙", f"{observed_day}T17:12", [member("TWO", data_date=observed_day)],
+        page_timestamp=page, class_version="b1",
+    ), mark("17:12", observed_day), host.run_offline)
+
+    def cli(payload, *, at=when):
+        command = [*hourly, "members", private(submitted, payload)]
+        return run_hourly_fixture(host.home, command, at, host.run_offline)
+
+    def read_cli(action):
+        return host.run_offline([
+            sys.executable, str(SKILL / "collection.py"), action, "--day", report_day,
+        ], capture_output=True, text=True, timeout=10,
+            env=os.environ | {"HOME": str(host.home)})
+
+    before = watermark.read_bytes()
+    state = evidence / ".hourly-visual.json"
+    before_document = crash_window == "before_document"
+    with monkeypatch.context() as crash:
+        hook = "BEFORE" if before_document else "AFTER"
+        crash.setenv(f"TREND720_CRASH_{hook}_REPLACE", target.name)
+        assert cli(first).returncode == (86 if before_document else 87)
+    assert target.exists() is not before_document
+    assert watermark.read_bytes() == before
+    staged_pool = {entry.name: entry.read_bytes() for entry in pool.iterdir()}
+    after_crash_state = state.read_bytes()
+    if before_document:
+        assert not load_daily_pool(pool, report_day)["member_observations"]
+        result = read_cli("read-daily-json")
+        assert result.returncode == 1
+        assert json.loads(result.stdout)["status"] == "missing"
+        for action in ("read-capture-watermark", "read-committed-capture"):
+            result = read_cli(action)
+            assert result.returncode == 0 and "ONE" not in result.stdout
+        assert cli(later).returncode == 0
+        members = load_daily_pool(pool, report_day)["member_observations"]
+        assert [entry["group"] for entry in members] == ["乙"]
+    else:
+        for action in (
+            "read-daily-json", "read-capture-watermark", "read-committed-capture",
+        ):
+            result = read_cli(action)
+            assert result.returncode == 1, result.stdout
+            assert json.loads(result.stdout)["status"] == "needs_verification"
+        with pytest.raises(daily_class_store.DailyJsonCorruptError):
+            load_daily_pool(pool, report_day)
+        assert cli(later).returncode == 1
+        assert cli(first | {"observed_at": when}).returncode == 1
+        assert cli(different_frame).returncode == 1
+        assert {
+            entry.name: entry.read_bytes() for entry in pool.iterdir()
+        } == staged_pool
+        assert state.read_bytes() == after_crash_state
+    exact = cli(first)
+    assert exact.returncode == 0, exact.stderr
+    assert json.loads(exact.stdout)["complete"] is True
+    if not before_document:
+        second = cli(later)
+        assert second.returncode == 0, second.stderr
+    host.tick(f"{observed_day}T18:00:00")
+    assert cli(first, at=mark("18:10", observed_day)).returncode == 1
+    (host.state / f"{report_day}.launch.json").unlink()
+    result = read_cli("read-committed-capture")
+    assert result.returncode == 0, result.stderr
+    proof = json.loads(result.stdout)
+    assert set(proof["watermark"]["completed_classes"]) == {"甲", "乙"}
+    assert [row["group"] for row in proof["pool"]["member_observations"]] == [
+        "甲", "乙",
+    ]
+    assert staged[0] in proof["verified_frames"]
+    assert staged[1] not in proof["verified_frames"]
+    assert any(ref.startswith("capture-frames/") for ref in proof["verified_frames"])
+    assert proof["pool"]["member_observations"][0]["members"][0]["source"].endswith(
+        "#instrument",
+    )
+
+
+# The approved plan pins this pytest node name.
+globals()[
+    "test_committed_read_boundary_excludes_uncommitted_pool_and_"
+    "supports_cross_hour_tab_exit"
+] = _committed_read_boundary_and_cross_hour_tab_exit
+
+
+@pytest.mark.parametrize("crash_after", ["document", "watermark"])
+@pytest.mark.parametrize("op", ["record", "skip"])
+def test_checkpoint_stop_exact_retry_across_commit_windows(
+    host,  # noqa: F811
+    monkeypatch, crash_after, op,
+):
+    observed_day, report_day = "2026-12-14", "2026-12-15"
+    reports = host.root / "reports"
+    evidence = reports / "_evidence"
+    target = reports / report_day / f"{report_day}.json"
+    watermark = evidence / ".daily-json" / f"{report_day}.commit-meta.json"
+    host.tick(f"{observed_day}T17:00:00")
+    parents = [group(name, version="same", data_date=observed_day, temperature="热")
+               for name in ("甲", "乙")]
+    page = mark("17:00", observed_day)
+    host.skill("board", board(f"{observed_day}T17:01", page, parents))
+    hourly = capture_command(host.actions.events[-1][1])[:-1]
+    submitted = host.home / "checkpoint-reading.json"
+    now = mark("17:15", observed_day)
+    base = {"step_key": "scroll", "reason": "fixture timeout",
+            "observed_at": mark("17:10", observed_day)}
+
+    def checkpoint(op, scope, payload=None):
+        args = [*hourly, "--op", op, "--scope-key", scope, "checkpoint"]
+        if payload is not None:
+            args.append(private(submitted, payload))
+        return run_hourly_fixture(host.home, args, now, host.run_offline)
+
+    assert checkpoint("record", "甲", base).returncode == 0
+    terminal = base | {"observed_at": mark("17:12", observed_day)}
+    path = evidence / report_day / "checkpoints/甲.json"
+    original = path.read_bytes()
+    if op == "skip":
+        terminal |= {"hard_stop": True}
+    with monkeypatch.context() as crash:
+        crash.setenv("TREND720_CRASH_AFTER_REPLACE",
+                     target.name if crash_after == "document" else watermark.name)
+        assert checkpoint(op, "甲", terminal).returncode == 87
+    assert path.read_bytes() == original
+    assert json.loads(original)["skipped"] is False
+    assert checkpoint("status", "甲").returncode == 1
+    for different in ({"step_key": "different"}, {"reason": "different"},
+                      {"duration_seconds": 2}):
+        assert checkpoint(op, "甲", terminal | different).returncode == 1
+        assert path.read_bytes() == original
+    assert checkpoint("record", "甲", terminal | {"step_key": "other"}).returncode == 1
+    assert checkpoint("record", "甲", {
+        "page_index": 0, "rows": ["new row"], "observed_at": terminal["observed_at"],
+    }).returncode == 1
+    assert path.read_bytes() == original
+    if crash_after == "watermark":
+        assert checkpoint("record", "乙", terminal).returncode == 0
+    else:
+        with pytest.raises(daily_class_store.DailyJsonCorruptError):
+            read_daily_json(reports, evidence, report_day)
+        result = host.run_offline([
+            sys.executable, str(SKILL / "collection.py"),
+            "read-daily-json", "--day", report_day,
+        ], capture_output=True, text=True, timeout=10,
+            env=os.environ | {"HOME": str(host.home)})
+        assert result.returncode == 1
+        assert json.loads(result.stdout)["status"] == "needs_verification"
+    before_retry = watermark.read_bytes()
+    changed = json.loads(original)
+    changed["retries"][0]["reason"] = "different stored retry"
+    private(path, changed)
+    corrupted = path.read_bytes()
+    assert checkpoint(op, "甲", terminal).returncode == 1
+    assert path.read_bytes() == corrupted and watermark.read_bytes() == before_retry
+    path.write_bytes(original)
+    exact = checkpoint(op, "甲", terminal)
+    assert exact.returncode == 0, exact.stderr
+    assert json.loads(path.read_bytes())["skipped"] is True
+    assert json.loads(path.read_bytes())["hard_stop"] is (op == "skip")
+    assert checkpoint("status", "甲").returncode == 0
+    if crash_after == "watermark":
+        assert watermark.read_bytes() == before_retry
+    assert (
+        read_daily_json(reports, evidence, report_day)["classes"]["甲"]["status"]
+        == "interrupted"
+    )
+
+
+def test_suspended_committed_reader_does_not_hold_writer_lock(tmp_path, monkeypatch):
+    reports = tmp_path.resolve()
+    evidence = reports / "_evidence"
+    first = class_snapshot("甲")
+    upsert_class(reports, evidence, DAY, first, pool_files=[])
+    before = daily_class_store.read_capture_watermark(reports, evidence, DAY)
+    suspended, resume = Event(), Event()
+    load = daily_class_store._read_pool_for_watermark
+
+    def suspend_first_read(*args, **kwargs):
+        if not suspended.is_set():
+            suspended.set()
+            assert resume.wait(timeout=10)
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(
+        daily_class_store, "_read_pool_for_watermark", suspend_first_read,
+    )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        read = executor.submit(
+            daily_class_store.read_committed_capture, reports, evidence, DAY,
+        )
+        try:
+            assert suspended.wait(timeout=5)
+            later = first | {
+                "strength": 83, "observed_at": mark("17:45"),
+                "completed_at": mark("17:45"),
+            }
+            write = executor.submit(
+                upsert_class, reports, evidence, DAY, later, pool_files=[],
+            )
+            assert write.result(timeout=5)["changed"]
+            assert not read.done()
+        finally:
+            resume.set()
+        view = read.result(timeout=5)
+    assert view["watermark"]["watermark_seq"] == before["watermark_seq"] + 1
+    assert view["daily_json"]["classes"]["甲"]["strength"] == 83
+
+
+def test_late_hourly_writer_preserves_next_report_day_state(host, visual):  # noqa: F811
+    state = host.root / "reports/_evidence/.hourly-visual.json"
+    snapshots = {}
+    for day, name in ((TRADE, "当日旧版"), (DAY, "次日报告")):
+        host.tick(f"{day}T16:00:00")
+        host.skill("board", board(
+            f"{day}T16:01", mark("16:00", day),
+            [group(name, data_date=day, strength=50, temperature="平")],
+        ))
+        snapshots[day] = json.loads(state.read_bytes())
+    latest = state.read_bytes()
+    previous = snapshots[TRADE]
+    args = SimpleNamespace(state=state, slot=previous["slot"])
+    visual.persist_hourly_state(args, previous | {"completed": {}}, previous)
+    assert state.read_bytes() == latest
+    assert snapshots[DAY]["slot"] == mark("16:00", DAY)
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_first_v2_capture_seals_from_v1_only_after_document_commit(
+    host,  # noqa: F811
+    monkeypatch, when,
+):
+    reports = host.root / "reports"
+    evidence = reports / "_evidence"
+    target = reports / DAY / f"{DAY}.json"
+    metadata = evidence / ".daily-json" / f"{DAY}.commit-meta.json"
+    upsert_class(reports, evidence, DAY, class_snapshot("旧类"), pool_files=[])
+    initial = json.loads(metadata.read_bytes())
+    private(metadata, {key: initial[key] for key in ("revision", "binding_ids")})
+    v1 = metadata.read_bytes()
+    host.tick(f"{TRADE}T18:00:00")
+    command = capture_command(host.actions.events[-1][1])[:-1]
+    observed = mark("18:03")
+    row = group(
+        "新类", version="v1", data_date=TRADE, strength=50, temperature="平",
+    )
+    proof = register_fixture_frames(
+        host.home, command, board(observed[:-6], mark("18:00"), [row]),
+        observed, host.run_offline,
+    )
+    payload = private(host.home / "first-v2.json", proof)
+
+    def submit():
+        return run_hourly_fixture(
+            host.home, [*command, "board", payload], observed, host.run_offline,
+        )
+
+    with monkeypatch.context() as crash:
+        crash.setenv(f"TREND720_CRASH_{when.upper()}_REPLACE", target.name)
+        assert submit().returncode == (86 if when == "before" else 87)
+    assert metadata.read_bytes() == v1
+    pool = evidence / DAY / "pool"
+    if when == "before":
+        assert not load_daily_pool(pool, DAY)["board_observations"]
+        assert set(read_daily_json(reports, evidence, DAY)["classes"]) == {"旧类"}
+    else:
+        with pytest.raises(daily_class_store.DailyJsonCorruptError):
+            load_daily_pool(pool, DAY)
+    result = submit()
+    assert result.returncode == 0, result.stderr
+    sealed = daily_class_store.read_committed_capture(reports, evidence, DAY)
+    assert set(sealed["daily_json"]["classes"]) == {"旧类", "新类"}
+    assert sealed["watermark"]["schema_version"] == 2
+    assert len(sealed["pool"]["board_observations"]) == 1
 
 
 def read_in_new_process(path):
@@ -598,12 +1237,259 @@ def test_commodity_futures_1214_raw_codes_exclude_oi_and_signal_missing_detail_b
             assert (row["direction"], row["action"]) == ("short", "observe_short")
 
 
-def collection_cli(home, action, day=DAY):
-    return subprocess.run(
+def collection_cli(home, action, day=DAY, *, runner=None):
+    return (runner or subprocess.run)(
         [sys.executable, str(SKILL / "collection.py"), action, "--day", day],
         capture_output=True, text=True, timeout=10,
         env=os.environ | {"HOME": str(home.resolve())},
     )
+
+
+def assert_capture_readers_need_verification(home, *, runner=None):
+    for action in (
+        "read-daily-json", "read-capture-watermark", "read-committed-capture",
+    ):
+        result = collection_cli(home, action, runner=runner)
+        assert result.returncode == 1, result.stderr
+        assert json.loads(result.stdout) == {
+            "status": "needs_verification", "report_date": DAY,
+        }
+
+
+def test_capture_readers_all_reject_corrupt_binding(tmp_path):
+    reports, _ = hourly_command(tmp_path)
+    evidence = reports / "_evidence"
+    upsert_class(reports, evidence, DAY, class_snapshot("甲"), pool_files=[])
+    binding, = (evidence / ".daily-json/bindings" / DAY).glob("*.json")
+    binding.write_bytes(binding.read_bytes() + b" ")
+    assert_capture_readers_need_verification(tmp_path)
+
+
+def test_missing_parent_market_remains_read_only_on_all_three_surfaces(
+    host,  # noqa: F811
+):
+    host.tick(f"{TRADE}T17:00:00")
+    parent = group("缺市场", data_date=TRADE, temperature="热", version="v1")
+    del parent["market"]
+    host.skill("board", board(f"{TRADE}T17:01", mark("17:00"), [parent]))
+    stock = member(
+        "600000.SH", market="CN", instrument_type="stock",
+        data_date=TRADE, signals=["温转热"], strength=92,
+    ) | {"code": "600000.SH"}
+    live = host.skill("members", membership(
+        parent["name"], f"{TRADE}T17:02", [stock], class_version="v1",
+    ))
+    result = host.run_offline(visual_export_command(
+        host, mark("17:03"), day=DAY, launched_at=mark("16:00"),
+    ), capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    exported = json.loads(result.stdout)["classes"][parent["name"]]
+    for reading in (live, exported):
+        [hit] = reading["drilldown_candidates"]
+        assert hit["instrument_id"] == stock["instrument_id"]
+        assert hit["execution_mode"] == hit["channel"] == "read_only"
+    reports = host.root / "reports"
+    document = read_daily_json(reports, reports / "_evidence", DAY)
+    snapshot = document["classes"][parent["name"]]
+    assert snapshot["assets"] == []
+    [observation] = snapshot["observations"]
+    assert observation["code"] == stock["code"]
+    assert observation["channel"] == "read_only"
+
+
+@pytest.mark.parametrize("withdrawal", ["market", "calendar"])
+def test_same_page_board_resyncs_completed_class_assets(tmp_path, withdrawal):
+    reports, run = hourly_command(tmp_path)
+    evidence = reports / "_evidence"
+    name, code = "沪股", "600000.SH"
+    parent = group(name, market="CN", data_date=TRADE, temperature="热", version="v1")
+
+    def observe(hour, row, *, calendar=True):
+        payload = board(f"{TRADE}T{hour}:31", STAMP, [row])
+        payload["applicability"] = {"builtin": True}
+        if not calendar:
+            payload["applicability"]["targets"] = {"CN": None}
+            payload["applicability"]["target_evidence"] = {"CN": {"state": "unknown"}}
+        return run("board", payload, hour=hour)
+
+    def committed():
+        document = read_daily_json(reports, evidence, DAY)
+        watermark = daily_class_store.read_capture_watermark(reports, evidence, DAY)
+        return document["classes"][name], watermark
+
+    assert observe("17", parent)["candidates"] == [name]
+    stock = member(
+        code, market="CN", instrument_type="stock", data_date=TRADE,
+        signals=["温转热"], strength=92,
+    ) | {"code": code}
+    assert run("members", membership(
+        name, f"{TRADE}T17:32", [stock], page_timestamp=STAMP, class_version="v1",
+    ))["raw_complete"]
+    first, before = committed()
+    assert [asset["code"] for asset in first["assets"]] == [code]
+    reread = parent.copy()
+    if withdrawal == "market":
+        del reread["market"]
+    result = observe("18", reread, calendar=withdrawal == "market")
+    assert result["status"] == "baseline" and result["candidates"] == []
+    revoked, after = committed()
+    assert revoked["assets"] == []
+    assert after["watermark_seq"] > before["watermark_seq"]
+    result = observe("19", parent)
+    assert result["status"] == "baseline" and result["candidates"] == []
+    restored, last = committed()
+    assert restored["board_page_timestamp"] == revoked["board_page_timestamp"]
+    assert restored["board_page_timestamp"] == first["board_page_timestamp"]
+    assert [asset["code"] for asset in restored["assets"]] == [code]
+    assert last["watermark_seq"] > after["watermark_seq"]
+    assert last["completed_classes"] == [name]
+
+
+def test_offline_unmapped_hit_requires_detail_and_keeps_raw_count(tmp_path):
+    reports, run = hourly_command(tmp_path)
+    parent = commodity_parent()
+    payload = board(f"{TRADE}T17:31", STAMP, [parent])
+    del payload["applicability"]
+    assert run("board", payload)["candidates"] == [COMMODITIES]
+    row = future("I", "DCE", 12)
+    del row["detail_source"]
+    live = submit_commodities(run, [row])
+    assert live["complete"] and live["raw_complete"]
+    assert live["drilldown_candidates"] == []
+    [missing] = live["missing_date_proof_members"]
+    assert missing["instrument_id"] == "I"
+    evidence = reports / "_evidence"
+    snapshot = read_daily_json(reports, evidence, DAY)["classes"][COMMODITIES]
+    assert snapshot["status"] == "interrupted"
+    assert snapshot["assets"] == snapshot["observations"] == []
+    assert [gap["reason"] for gap in snapshot["gaps"]] == [
+        "missing_date_proof_on_signal",
+    ]
+
+
+def test_repeat_board_without_calendars_keeps_raw_completion(tmp_path):
+    reports, run = hourly_command(tmp_path)
+    parent = commodity_parent()
+
+    def observe(hour):
+        payload = board(f"{TRADE}T{hour}:31", mark(f"{hour}:30"), [parent])
+        del payload["applicability"]
+        return run("board", payload, hour=hour)
+
+    assert observe("17")["candidates"] == [COMMODITIES]
+    assert submit_commodities(run, [future("I", "DCE", 12)])["raw_complete"]
+    evidence = reports / "_evidence"
+    before = read_daily_json(reports, evidence, DAY)["classes"][COMMODITIES]
+    assert before["status"] == "complete"
+    repeat = observe("18")
+    assert repeat["candidates"] == []
+    assert [row["reason"] for row in repeat["class_decisions"]] == ["already_completed"]
+    assert read_daily_json(reports, evidence, DAY)["classes"][COMMODITIES] == before
+
+
+@pytest.mark.parametrize("pure_held", [False, True], ids=["missing", "zero"])
+def test_first_document_ahead_blocks_readers_and_held(tmp_path, monkeypatch, pure_held):
+    reports, run = hourly_command(tmp_path)
+    evidence = reports / "_evidence"
+    row = {
+        "market": "CN", "instrument_type": "ETF", "instrument_id": "510300.SH",
+        "code": "510300.SH", "platform_id": "510300.SH", "data_date": TRADE,
+        "updated_at": mark("17:01"), "observed_at": mark("17:03"),
+        "signals": [], "temperature": "温", "source": "fixture/held",
+        "frame_sha256": sha256(b"fixture/held").hexdigest(),
+    }
+    if pure_held:
+        run("held", {"observed_at": row["observed_at"], "observations": [row]})
+    target = reports / DAY / f"{DAY}.json"
+    def interrupt_watermark(*args, **kwargs):
+        raise OSError("document replaced before watermark")
+
+    with monkeypatch.context() as crash:
+        crash.setattr(daily_class_store, "_write_watermark", interrupt_watermark)
+        with pytest.raises(OSError, match="document replaced"):
+            upsert_class(reports, evidence, DAY, class_snapshot("甲"), pool_files=[])
+    assert target.exists()
+    assert_capture_readers_need_verification(tmp_path)
+    prior = committed_class_artifacts(reports)
+    with pytest.raises(AssertionError, match="watermark differ"):
+        updated = row | {"updated_at": mark("17:06"), "observed_at": mark("17:07")}
+        run("held", {"observed_at": updated["observed_at"], "observations": [updated]})
+    assert committed_class_artifacts(reports) == prior
+
+
+@pytest.mark.parametrize("reason", ["board_withdrawn", "pending_rescan"])
+@pytest.mark.parametrize(
+    ("prior_schema", "interrupted"), [("v2", True), ("v1", True), ("v1", False)],
+    ids=["v2-retry", "v1-retry", "v1-first-invalidation"],
+)
+def test_board_invalidation_retries_from_sealed_baseline(
+    host,  # noqa: F811
+    monkeypatch, reason, prior_schema, interrupted,
+):
+    a, b = [
+        group(name, market="CN", data_date=TRADE, version="v1", temperature="热")
+        for name in ("甲", "乙")
+    ]
+    reports = host.root / "reports"
+    evidence = reports / "_evidence"
+    target = reports / DAY / f"{DAY}.json"
+    metadata = evidence / ".daily-json" / f"{DAY}.commit-meta.json"
+    initial = board(f"{TRADE}T17:01", mark("17:00"), [a, b])
+    if prior_schema == "v1":
+        pool = evidence / DAY / "pool"
+
+        def legacy_ref(kind, record):
+            path = write_pool_record(pool, DAY, kind, record)
+            return {"kind": kind, "file": path.name,
+                    "sha256": sha256(path.read_bytes()).hexdigest()}
+
+        board_ref = legacy_ref("board_observations", initial | {"complete": True})
+        for name in ("甲", "乙"):
+            scan_ref = legacy_ref("member_observations", membership(
+                name, f"{TRADE}T17:02", [], version=["class", "v1"], row_date=TRADE,
+                page_timestamp=mark("17:00"), market="CN",
+            ) | {"complete": True, "direction": "long"})
+            upsert_class(reports, evidence, DAY, class_snapshot(name) | {
+                "version_key": ["class", "v1"], "source_version": "v1",
+                "board_page_timestamp": mark("17:00"), "observed_at": mark("17:02"),
+                "completed_at": mark("17:02"), "direction": "long",
+            }, pool_files=[board_ref, scan_ref])
+        watermark = json.loads(metadata.read_bytes())
+        private(metadata, {key: watermark[key] for key in ("revision", "binding_ids")})
+    else:
+        host.tick(f"{TRADE}T17:00:00")
+        host.skill("board", initial)
+        for name in ("甲", "乙"):
+            assert host.skill("members", membership(
+                name, f"{TRADE}T17:02", [], class_version="v1",
+            ))["complete"]
+    original = read_daily_json(reports, evidence, DAY)
+    before = metadata.read_bytes()
+    host.tick(f"{TRADE}T18:00:00")
+    rows = [b] if reason == "board_withdrawn" else [a | {"version": "v2"}, b]
+    received = board(f"{TRADE}T18:01", mark("18:00"), rows)
+    observed = mark("18:01")
+    command = capture_command(host.actions.events[-1][1])[:-1]
+    payload = register_fixture_frames(
+        host.home, command, received, observed, host.run_offline,
+    )
+    args = [*command, "board", private(host.home / "withdrawal.json", payload)]
+    if interrupted:
+        with monkeypatch.context() as crash:
+            crash.setenv("TREND720_CRASH_AFTER_REPLACE", target.name)
+            crashed = run_hourly_fixture(host.home, args, observed, host.run_offline)
+            assert crashed.returncode == 87, crashed.stderr
+        assert metadata.read_bytes() == before
+        assert_capture_readers_need_verification(host.home, runner=host.run_offline)
+    result = run_hourly_fixture(host.home, args, observed, host.run_offline)
+    assert result.returncode == 0, result.stderr
+    watermark = daily_class_store.read_capture_watermark(reports, evidence, DAY)
+    assert watermark["completed_classes"] == ["乙"]
+    invalidated = watermark["invalidated_classes"]["甲"]
+    assert invalidated["invalidation_reason"] == reason
+    assert invalidated["last_completed_revision"] == original["classes"]["甲"][
+        "class_revision"
+    ]
 
 
 def test_hk_etf_stuck_and_external_render_icloud_broker_failures_do_not_block_completed_class(  # noqa: E501
@@ -675,14 +1561,20 @@ def test_redaction_separates_raw_evidence_and_preserves_single_commit_binding_ch
     old = document["classes"][COMMODITIES]
     path = reports / DAY / f"{DAY}.json"
     assert all(word not in path.read_text() for word in (
-        "frames/", "detail_source", "fixture/", "board_observations-",
+        "frames/", "capture-frames/", "detail_source", "fixture/",
+        "board_observations-",
     ))
     assert old["observations"][0]["name"] == "锌"
     pool = evidence / DAY / "pool"
     [first_record] = pool.glob("member_observations-*.json")
-    raw = first_record.read_bytes()
-    assert b"frames/7500-detail.png" in raw and b"fixture/" in raw
-    assert set(pool.parent.iterdir()) == {pool}
+    raw = json.loads(first_record.read_bytes())["record"]
+    original = raw["members"][0]["detail_source"]
+    assert original.startswith("capture-frames/")
+    assert (pool.parent / original).read_bytes() == b"frames/7500-detail.png"
+    assert (pool.parent / raw["source"]).read_bytes().startswith(b"fixture/")
+    assert set(pool.parent.iterdir()) == {
+        pool, pool.parent / "capture-frames", pool.parent / "inbox",
+    }
     dates = evidence / ".daily-json/bindings" / DAY
     binding_id = old["evidence_binding"]["binding_id"]
     before = path.read_bytes()
@@ -821,6 +1713,10 @@ def test_interrupted_first_and_update_writes_post_replace_crash_and_retry(
             put("乙")
     after = read_in_new_process(target)
     assert set(after["classes"]) == {"甲", "乙"} and after["revision"] == 2
+    different = class_snapshot("乙") | {"board_page_timestamp": mark("17:01")}
+    with pytest.raises(daily_class_store.DailyJsonCorruptError):
+        upsert_class(reports, evidence, DAY, different, pool_files=[])
+    assert read_in_new_process(target) == after
     assert put("乙") == {"changed": False, "outcome": "unchanged"}
     assert read_in_new_process(target) == after
     assert json.loads(watermark.read_bytes())["revision"] == 2
@@ -937,7 +1833,9 @@ def test_corrupt_and_post_commit_missing_json_fail_fast_and_controlled_pool_rebu
     assert repaired["revision"] == document["revision"] + 1
     assert repaired["classes"][COMMODITIES]["status"] == "complete"
     assert repaired["classes"][COMMODITIES]["observations"][0]["code"] == "ZN"
-    assert set(pool.parent.iterdir()) == {pool}
+    assert set(pool.parent.iterdir()) == {
+        pool, pool.parent / "capture-frames", pool.parent / "inbox",
+    }
     isolated = list((evidence / ".daily-json").glob(f"{DAY}.corrupt-*.json"))
     if defect == "deleted":
         assert isolated == []
@@ -1002,6 +1900,7 @@ def test_rejects_whole_board_before_writing_a_binding(tmp_path):
     target = reports / DAY / f"{DAY}.json"
     bindings = reports / "_evidence/.daily-json/bindings" / DAY
     before = target.read_bytes(), set(bindings.iterdir())
+    prior = committed_class_artifacts(reports)
     rows = [
         group(name, strength=50, data_date=TRADE, version=version)
         for name, version in (("A", "v3"), ("Z", "/Users/example/secret"))
@@ -1009,6 +1908,18 @@ def test_rejects_whole_board_before_writing_a_binding(tmp_path):
     with pytest.raises(AssertionError, match="sensitive"):
         run("board", board(f"{TRADE}T18:01", mark("17:59"), rows), hour="18")
     assert (target.read_bytes(), set(bindings.iterdir())) == before
+    assert committed_class_artifacts(reports) == prior
+
+
+def committed_class_artifacts(reports):
+    evidence = reports / "_evidence"
+    paths = [
+        evidence / ".hourly-visual.json",
+        evidence / ".daily-json" / f"{DAY}.commit-meta.json",
+        *list((evidence / DAY / "pool").glob("*.json")),
+        *list((evidence / ".daily-json/bindings" / DAY).glob("*.json")),
+    ]
+    return {path: path.read_bytes() for path in paths if path.exists()}
 
 
 def test_same_class_withdrawal_observes_concurrent_completion(tmp_path):
@@ -1094,6 +2005,29 @@ def test_checkpoint_scope_and_old_retry_cap(tmp_path):
     fresh = retry(f"{NAME}/B", "18:03")
     assert not fresh["retry_cap_reached"] and len(fresh["retries"]) == 1
     assert saved() == before and saved()["source_version"] == "v3"
+
+
+def test_clean_checkpoint_stop_does_not_block_new_version_before_members(tmp_path):
+    reports, run = hourly_command(tmp_path)
+    evidence = reports / "_evidence"
+    parent = commodity_parent()
+    submit_boards(run, parent)
+    opts = ("--op", "record", "--scope-key", COMMODITIES)
+    step = {"step_key": "scroll", "reason": "fixture timeout"}
+    for minute, expected in ((32, False), (33, True)):
+        retry = run("checkpoint", step | {
+            "observed_at": mark(f"17:{minute}"),
+        }, options=opts)
+        assert retry["retry_cap_reached"] is expected
+    previous = read_daily_json(reports, evidence, DAY)["classes"][COMMODITIES]
+    assert previous["gaps"][0]["reason"] == "retry_cap"
+    current = board(f"{TRADE}T18:01", mark("18:00"), [
+        parent | {"version": "v3"},
+    ])
+    assert run("board", current, hour="18")["candidates"] == [COMMODITIES]
+    first = run("checkpoint", step | {"observed_at": mark("18:02")}, hour="18",
+                options=opts)
+    assert first["retry_cap_reached"] is False and len(first["retries"]) == 1
 
 
 def test_late_checkpoint_retains_active_hard_stop(tmp_path):
@@ -1208,11 +2142,13 @@ def test_member_gap_rejects_path_before_writing_daily_report(tmp_path, identity)
     target = reports / DAY / f"{DAY}.json"
     bindings = evidence / ".daily-json/bindings" / DAY
     before = target.read_bytes(), set(bindings.iterdir())
+    prior = committed_class_artifacts(reports)
     row = future(identity, "DCE", 12)
     del row["detail_source"]
     with pytest.raises(AssertionError, match="invalid or sensitive daily class gap"):
         submit_commodities(run, [row])
     assert (target.read_bytes(), set(bindings.iterdir())) == before
+    assert committed_class_artifacts(reports) == prior
     if identity.startswith("."):
         snapshot = class_snapshot(COMMODITIES) | {
             "status": "interrupted", "completed_at": None, "gaps": [{

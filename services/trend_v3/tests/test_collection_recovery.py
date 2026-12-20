@@ -1,23 +1,30 @@
 """Exercise the recovery interfaces with offline JSON and no screenshot files."""
 
 import json
-import os
-import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime
+from pathlib import Path
 from threading import Barrier
 
 import pytest
 from test_daily_tab_schedule import (
+    PIN,
     SERVICE,
     board,
+    capture_command,
+    frame_record,
     group,
     member,
     membership,
+    register_fixture_frames,
+    run_capture_command,
+    run_hourly_fixture,
+    stage_capture,
     subpool_row,
 )
+from test_daily_tab_schedule import host as host
 from test_t1_class_drilldown_gate import board_read, member_read, replay_args
 from test_t1_class_drilldown_gate import visual as visual
 
@@ -58,6 +65,176 @@ def private(path, value):
     path.write_text(json.dumps(value))
     path.chmod(0o600)
     return str(path)
+
+
+def _capture_frames_and_live_write_authority(
+    host,  # noqa: F811
+    visual,  # noqa: F811
+):
+    host.tick("2026-12-01T16:00:00")
+    command = capture_command(host.actions.events[-1][1])
+    hourly = command[:command.index("prepare-capture")]
+    now = "2026-12-01T16:15+08:00"
+    observed = "2026-12-01T16:09+08:00"
+    capture = run_capture_command(host, command, now)
+    inbox = Path(capture["inbox"])
+    evidence = host.root / "reports/_evidence"
+    day = hourly[hourly.index("--day") + 1]
+    archive = evidence / day / "capture-frames"
+
+    first = frame_record(inbox, "first.png", b"first source", observed)
+    second = frame_record(inbox, "second.png", b"second source", observed)
+    manifest = Path(capture["stage_manifest"])
+    register = [*hourly, "capture-frames", str(manifest)]
+
+    def register_frames(records, *, at=now, error=None):
+        private(manifest, {"records": records})
+        return run_capture_command(host, register, at, error=error)
+
+    good = register_frames([first])
+    ref = good["mapping"][first["path"]]
+    stored = evidence / day / ref
+    meta = stored.with_name(f"{stored.name}.meta.json")
+    assert stored.parent == archive and archive.stat().st_mode & 0o777 == 0o700
+    assert stored.read_bytes() == b"first source"
+    assert not stored.samefile(inbox / first["path"])
+    for path in (stored, meta):
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert path.stat().st_nlink == 1
+    proof = json.loads(meta.read_bytes())
+    assert (proof["path"], proof["sha256"], proof["observed_at"]) == (
+        ref, first["sha256"], observed,
+    )
+
+    stages = [stage_capture(host, command, capture, [record], now)
+              for record in (first, second)]
+    staging_meta = Path(capture["capture_root"]) / "frame-meta"
+    for result in stages:
+        [record] = result["records"]
+        name = Path(record["path"]).name
+        sidecar = staging_meta / f"{name}.meta.json"
+        assert sidecar.stat().st_mode & 0o777 == 0o600
+        assert sidecar.stat().st_nlink == 1
+        assert json.loads(sidecar.read_bytes())["origin_verified"] is True
+    assert len(list(staging_meta.iterdir())) == 2
+
+    snapshot = read_fixture(archive)
+    (inbox / "alias.png").hardlink_to(inbox / second["path"])
+    register_frames([first, second], error="permissions")
+    (inbox / "alias.png").unlink()
+    (inbox / second["path"]).chmod(0o400)
+    register_frames([first, second], error="permissions")
+    (inbox / second["path"]).chmod(0o600)
+    (inbox / "link.png").symlink_to(inbox / second["path"])
+    register_frames([first, second | {"path": "link.png"}], error="symbolic link")
+    register_frames([first, second | {"path": "../second.png"}], error="inbox")
+    register_frames([first, second | {"sha256": "0" * 64}], error="unverified")
+    assert read_fixture(archive) == snapshot
+    assert set(archive.iterdir()) == {stored, meta}
+
+    observation = inbox / "observation.json"
+    absolute_state = evidence / ".hourly-visual.json"
+    payload = board(
+        "2026-12-01T16:13", "2026-12-01T16:00+08:00", [group("美元")],
+    )
+    staged_ref = stages[0]["mapping"][first["path"]]
+    payload["rows"][0]["source"] = staged_ref
+    payload.update(source=f"{ref}#row + {staged_ref}#head", tail_evidence=ref)
+    private(observation, payload | {"source": "fixture/screen"})
+    probe = [*hourly, "probe", str(observation)]
+    run_capture_command(host, probe, now, error="frame")
+    assert not absolute_state.exists()
+    private(observation, payload)
+    external = inbox / "external.png"
+    external.hardlink_to(stored)
+    run_capture_command(host, probe, now, error="permissions")
+    assert not absolute_state.exists()
+    external.unlink()
+    run_capture_command(host, [*hourly, "board", str(observation)], now)
+    state_before = absolute_state.read_bytes()
+
+    expired = "2026-12-01T17:00+08:00"
+    register_frames([second], at=expired, error="active hourly wake")
+    for action, options in (
+        ("board", ()), ("members", ()), ("held", ()), ("probe", ()),
+        ("checkpoint", ("--op", "record", "--scope-key", "A")),
+        ("reuse", ("--op", "apply")),
+    ):
+        run_capture_command(
+            host, [*hourly, *options, action, str(observation)], expired,
+            error="active hourly wake",
+        )
+    assert absolute_state.read_bytes() == state_before
+    assert set(archive.iterdir()) == {stored, meta}
+
+    # Model a capture created by the legacy writer. Its original manifest
+    # verifies the bytes and observation time, and predates origin sidecars.
+    [legacy_record] = stages[0]["records"]
+    original_record = legacy_record
+    original_manifest = Path(capture["capture_revision"]) / "visual-originals.json"
+    private(original_manifest, {
+        "report_date": day, "revision": "v01", "source_release": PIN,
+        "cutoff": now, "records": [legacy_record],
+    })
+    legacy_name = Path(legacy_record["path"]).name
+    (staging_meta / f"{legacy_name}.meta.json").unlink()
+    host.tick("2026-12-01T17:00:00")
+    stage_capture(host, command, capture, [second], now, error="reserved hourly wake")
+    assert len(list(staging_meta.iterdir())) == 1
+    for hour in ("17", "18"):
+        if hour == "18":
+            host.tick("2026-12-01T18:00:00")
+        active = capture_command(host.actions.events[-1][1])
+        later = f"2026-12-01T{hour}:15+08:00"
+        next_capture = run_capture_command(host, active, later)
+        restaged = stage_capture(host, active, next_capture, [original_record], later)
+        assert not restaged["pending"]
+        [legacy_record] = restaged["records"]
+        path = Path(next_capture["capture_root"]) / "frame-meta"
+        name = Path(legacy_record["path"]).name
+        metadata = json.loads((path / f"{name}.meta.json").read_bytes())
+        assert metadata["kind"] == "restaged_legacy_unverified_origin"
+        assert metadata["origin_verified"] is False
+        assert not {"original_slot", "original_launch"}.intersection(metadata)
+        assert metadata["observed_at"] == observed
+        assert metadata["sha256"] == first["sha256"]
+        origin = visual.staged_origin(host.root, day, legacy_record["path"], metadata)
+        assert origin == {
+            "kind": "restaged_legacy_unverified_origin", "origin_verified": False,
+        }
+        private(Path(next_capture["capture_revision"]) / "visual-originals.json", {
+            "report_date": day, "revision": "v01", "source_release": PIN,
+            "cutoff": later, "records": [legacy_record],
+        })
+        previous_board = board(
+            f"2026-12-01T{hour}:15", f"2026-12-01T{hour}:00+08:00",
+            [group("美元") | {"source": legacy_record["path"]}],
+        ) | {"source": legacy_record["path"], "tail_evidence": legacy_record["path"]}
+        submission = Path(next_capture["inbox"]) / "observation.json"
+        before = absolute_state.read_bytes()
+        pool_before = read_fixture(evidence / day / "pool")
+        component = membership(
+            "美元", f"2026-12-01T{hour}:15", [
+                member("ABC") | {"source": legacy_record["path"]},
+            ], source=legacy_record["path"], tail_evidence=legacy_record["path"],
+        )
+        for action, payload in (
+            ("probe", previous_board), ("board", previous_board),
+            ("members", component),
+        ):
+            run_capture_command(
+                host, [*active[:-1], action, private(submission, payload)], later,
+                error="no verified origin",
+            )
+        assert absolute_state.read_bytes() == before
+        assert read_fixture(evidence / day / "pool") == pool_before
+
+
+# The approved plan pins this pytest node name.
+globals()[
+    "test_capture_frames_and_live_write_authority_enforce_exact_0600_"
+    "single_link_and_active_slot"
+] = _capture_frames_and_live_write_authority
 
 
 def test_daily_pool_merges_concurrent_writes_by_timestamp(tmp_path):
@@ -171,15 +348,16 @@ def test_bounded_retry_skips_only_affected_scope(tmp_path):
     assert store.load("A")["gaps"] == [{"reason": "retry_cap"}]
 
 
-def hk_pool(module, evidence, *, completed=False):
+def hk_pool(module, evidence, *, completed=False, with_calendar=True):
     args = replay_args(evidence, "17")
     parent = group(NAME, market="HK", version="v2", strength=13, temperature="凉",
                    data_date=TRADE)
     state = {}
+    applicability = {"builtin": True} if with_calendar else False
     board_read(module, state, replay_args(evidence, "16"), [parent | {"version": "v1"}],
-               applicability={"builtin": True}, archive=True)
+               applicability=applicability, archive=True)
     ready = board_read(module, state, args, [parent],
-                       applicability={"builtin": True}, archive=True)
+                       applicability=applicability, archive=True)
     assert ready["candidates"] == [NAME]
     pending = deepcopy(state)
     directory = [
@@ -220,7 +398,7 @@ def test_json_reuse_plans_only_affected_hk_subpool(
     if defect == "missing":
         pool["subpool_observations"].pop()
     if defect == "partial":
-        pool["subpool_observations"][-1]["complete"] = False
+        pool["subpool_observations"][-1].update(complete=False, raw_complete=False)
     if defect == "changed_edition":
         current["page_timestamp"] = mark("17:31")
     plans = build_same_edition_reuse_plan(pool, current, report_date=DAY)
@@ -250,11 +428,16 @@ def hourly_cli(tmp_path, *, slot=SLOT):
     ]
 
     def run(action, payload=None, *, options=()):
+        private(home / ".config/trend-animals/daily-state/scheduled-slot.json", {
+            "slot": slot, "day": DAY, "launch": NEW, "mode": "normal",
+        })
+        now = payload.get("observed_at", slot) if payload is not None else slot
         args = [*command, *options, action]
         if payload is not None:
+            if action != "recover" and payload.get("blocker") != "login_security":
+                payload = register_fixture_frames(home, command, payload, now)
             args.append(private(tmp_path / "submission.json", payload))
-        result = subprocess.run(args, capture_output=True, text=True, timeout=10,
-                                env=os.environ | {"HOME": str(home)})
+        result = run_hourly_fixture(home, args, now)
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
@@ -331,24 +514,34 @@ def test_replacement_recollects_only_missing_hk_subpool(visual, tmp_path):  # no
 
 
 @pytest.mark.parametrize("withdrawal", [False, True])
+@pytest.mark.parametrize("with_calendar", [False, True], ids=["offline", "calendar"])
 def test_reuse_apply_adopts_hk_evidence_without_rewriting_pool(
-    visual, tmp_path, withdrawal,  # noqa: F811
+    visual, tmp_path, withdrawal, with_calendar,  # noqa: F811
 ):
     evidence, state_path, run = hourly_cli(tmp_path)
-    path, state = hk_pool(visual, evidence)
+    path, state = hk_pool(visual, evidence, with_calendar=with_calendar)
+    pool = load_daily_pool(path, DAY)
+    for scan in (*pool["member_observations"], *pool["subpool_observations"]):
+        assert scan["raw_complete"] is True
+        assert scan["complete"] is with_calendar
     assert state["active"]["launch"] == OLD
     state["active"].update(launch=NEW, observed_at=mark("17:40"))
     private(state_path, state | {"slot": SLOT})
     if withdrawal:
         leaf = load_daily_pool(path, DAY)["subpool_observations"][-1]
         write_pool_record(path, DAY, "subpool_observations", leaf | record(
-            "17:41", complete=False, members=[leaf["members"][0] | {"withdrawn": True}],
+            "17:41", complete=False, raw_complete=False,
+            members=[leaf["members"][0] | {"withdrawn": True}],
         ))
     retained = read_fixture(path)
     payload = {"page_timestamp": STAMP, "observed_at": mark("17:42")}
     before = state_path.read_bytes()
     plan = run("reuse", payload, options=("--op", "plan"))
     assert plan["classes"][NAME]["action"] == ("collect" if withdrawal else "reuse")
+    children = dict.fromkeys(COUNTS, "reuse")
+    if withdrawal:
+        children["商品ETF"] = "collect"
+    assert plan["classes"][NAME]["subpools"] == children
     assert state_path.read_bytes() == before
     for _ in range(2):
         run("reuse", payload, options=("--op", "apply"))
@@ -356,7 +549,7 @@ def test_reuse_apply_adopts_hk_evidence_without_rewriting_pool(
         if withdrawal:
             candidate = saved["active"]["candidates"][NAME]
             assert candidate["subpools"]["completed"] == list(COUNTS)[:-1]
-            assert NAME not in saved["completed"]
+            assert NAME not in saved.get("completed", {})
         else:
             assert saved["completed"][NAME] == ["class", "v2"]
     assert read_fixture(path) == retained

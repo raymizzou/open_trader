@@ -3001,6 +3001,7 @@ def main():
             "component-observations", "favorite-membership", "favorite-seal",
             "export-visual-evidence", "rebind-visual-evidence", "builtin-calendars",
             "read-daily-json", "rebuild-daily-json",
+            "read-capture-watermark", "read-committed-capture",
         ),
     )
     parser.add_argument(
@@ -3032,10 +3033,17 @@ def main():
     parser.add_argument("--observation", type=Path)
     args = parser.parse_args()
     try:
-        if args.action in {"read-daily-json", "rebuild-daily-json"}:
+        if args.action in {
+            "read-daily-json", "rebuild-daily-json", "read-capture-watermark",
+            "read-committed-capture",
+        }:
             from trend_v3.daily_class_store import (
+                DailyJsonCorruptError,
+                DailyJsonMissingError,
                 commit_rebuilt_daily_json,
+                inspect_capture_watermark,
                 inspect_daily_json,
+                read_committed_capture,
             )
 
             if not valid_date(args.day) or args.input is not None:
@@ -3051,6 +3059,15 @@ def main():
                         lambda: project_daily_class_snapshots(evidence, args.day),
                     )
                 except (OSError, ValueError, TypeError):
+                    value = {"status": "needs_verification", "report_date": args.day}
+            elif args.action == "read-capture-watermark":
+                value = inspect_capture_watermark(reports, evidence, args.day)
+            elif args.action == "read-committed-capture":
+                try:
+                    value = read_committed_capture(reports, evidence, args.day)
+                except DailyJsonMissingError:
+                    value = {"status": "missing", "report_date": args.day}
+                except DailyJsonCorruptError:
                     value = {"status": "needs_verification", "report_date": args.day}
             else:
                 value = inspect_daily_json(reports, evidence, args.day)

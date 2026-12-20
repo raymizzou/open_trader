@@ -1447,36 +1447,25 @@ def test_archived_flashing_board_waits_until_green_observation(tmp_path):
     pool = service.evidence / DAY / "pool"
 
     def archive(hour, indicator, *, complete=True):
-        source = private_input(
-            service.evidence / DAY,
-            "board-input.json",
-            board(
-                f"{DATA_DAY}T{hour:02}:01:00",
-                f"{DATA_DAY}T{hour:02}:00:00+08:00",
-                [parent],
-                complete=complete,
-                indicator=indicator,
-            ),
+        from test_daily_tab_schedule import register_fixture_frames, run_hourly_fixture
+
+        slot = f"{DATA_DAY}T{hour:02}:00+08:00"
+        now = f"{DATA_DAY}T{hour:02}:01+08:00"
+        private_input(
+            tmp_path / ".config/trend-animals/daily-state", "scheduled-slot.json",
+            {"day": DAY, "launch": NATIVE_LAUNCH, "slot": slot, "mode": "normal"},
         )
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(skill),
-                "--state",
-                str(service.evidence / ".hourly-visual.json"),
-                "--slot",
-                f"{DATA_DAY}T{hour:02}:00+08:00",
-                "--day",
-                DAY,
-                "--launch",
-                NATIVE_LAUNCH,
-                "board",
-                str(source),
-            ],
-            env=os.environ | {"HOME": str(tmp_path)},
-            capture_output=True,
-            text=True,
-            timeout=10,
+        command = [
+            sys.executable, str(skill), "--state",
+            str(service.evidence / ".hourly-visual.json"),
+            "--slot", slot, "--day", DAY, "--launch", NATIVE_LAUNCH,
+        ]
+        payload = board(f"{DATA_DAY}T{hour:02}:01:00", slot, [parent],
+                        complete=complete, indicator=indicator)
+        payload = register_fixture_frames(tmp_path, command, payload, now)
+        source = private_input(service.evidence / DAY, "board-input.json", payload)
+        result = run_hourly_fixture(
+            tmp_path, [*command, "board", os.fspath(source)], now, subprocess.run,
         )
         assert result.returncode == 0, result.stderr
 
