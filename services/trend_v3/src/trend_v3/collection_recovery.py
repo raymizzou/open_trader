@@ -13,14 +13,21 @@ from time import time_ns
 from uuid import uuid4
 
 from . import paper_evidence
-from .paper_authority import private_bytes, require_private_dir, strict_json
+from .paper_authority import (
+    _open_owned,
+    private_bytes,
+    require_private_dir,
+    strict_json,
+)
 from .paper_evidence import TAIPEI, instant, text
 
 POOL_KINDS = (
     "board_observations", "member_observations", "series_observations",
-    "subpool_observations",
+    "subpool_observations", "held_observations",
 )
 IDENTITY = ("market", "instrument_type", "instrument_id")
+FRAME_MAX_BYTES = 16_000_000
+FRAME_NAME = re.compile(r"[^/#\\]+\.[a-zA-Z0-9]{1,12}")
 
 
 def daily_pool_dir(evidence_root, day):
@@ -49,8 +56,136 @@ def _atomic_json(path, value):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
+        sync_capture_directory(path.parent)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def sync_capture_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def require_capture_dir(path):
+    _safe_path(path)
+    require_private_dir(path)
+    if stat.S_IMODE(path.lstat().st_mode) != 0o700:
+        raise PermissionError("capture directory permissions must be exactly 0700")
+
+
+def capture_bytes(path):
+    if path.is_symlink():
+        raise ValueError("capture input is a symbolic link")
+    with _open_owned(path, limit=FRAME_MAX_BYTES) as stream:
+        if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != 0o600:
+            raise PermissionError("capture input permissions must be exactly 0600")
+        result = stream.read(FRAME_MAX_BYTES + 1)
+        if len(result) > FRAME_MAX_BYTES:
+            raise ValueError("capture input exceeds its size limit")
+        return result
+
+
+def capture_frame_name(value):
+    if not isinstance(value, str) or not FRAME_NAME.fullmatch(value):
+        raise ValueError("frame source must be a flat inbox filename")
+    return value
+
+
+def write_capture_bytes(path, raw):
+    require_capture_dir(path.parent)
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        path.unlink()
+        raise
+
+
+def write_capture_sidecar(path, proof):
+    write_capture_bytes(path, json.dumps(proof, sort_keys=True).encode("utf-8"))
+
+
+def write_committed_frame(directory, day, slot, launch, name, raw, proof):
+    filename = f"{day}-{slot:%Y%m%dT%H%M}-{launch}-{uuid4().hex}{Path(name).suffix}"
+    path = directory / filename
+    metadata = {
+        "schema_version": 1, "report_date": day,
+        "path": f"capture-frames/{filename}", "sha256": proof["sha256"],
+        "observed_at": proof["observed_at"], "capture_slot": slot.isoformat(),
+        "capture_launch": launch,
+    }
+    write_capture_bytes(path, raw)
+    try:
+        write_capture_sidecar(directory / f"{filename}.meta.json", metadata)
+    except BaseException:
+        path.unlink()
+        raise
+    sync_capture_directory(directory)
+    return metadata
+
+
+def verify_committed_frame(directory, reference, day, observed):
+    require_capture_dir(directory)
+    name = capture_frame_name(reference.removeprefix("capture-frames/"))
+    proof = strict_json(capture_bytes(directory / f"{name}.meta.json"))
+    slot = instant(proof.get("capture_slot"))
+    at = instant(proof.get("observed_at"))
+    launch = proof.get("capture_launch", "")
+    window_end = datetime.fromisoformat(f"{day}T16:00:00").replace(tzinfo=TAIPEI)
+    if (
+        proof.get("schema_version") != 1 or proof.get("report_date") != day
+        or proof.get("path") != reference or not re.fullmatch(r"[0-9a-f]{32}", launch)
+        or slot is None or at is None
+        or any((slot.minute, slot.second, slot.microsecond))
+        or not window_end - timedelta(days=1) <= slot <= at < window_end
+        or not at < slot + timedelta(hours=1) or at > observed
+        or not name.startswith(f"{day}-{slot:%Y%m%dT%H%M}-{launch}-")
+        or proof.get("sha256") != sha256(capture_bytes(directory / name)).hexdigest()
+    ):
+        raise ValueError("capture frame is unverified")
+    return proof
+
+
+def staged_frame_paths(root, day, reference):
+    filename = capture_frame_name(reference.removeprefix("frames/"))
+    capture_id, separator, _ = filename.partition("--")
+    if not separator or not re.fullmatch(
+        rf"{day}-\d{{8}}T\d{{4}}-[0-9a-f]{{32}}-[a-z0-9_]{{8}}", capture_id,
+    ):
+        raise ValueError("invalid staged frame reference")
+    capture = root / "report-captures" / capture_id
+    return (
+        capture / "reports/_evidence" / day / "frames" / filename,
+        capture / "frame-meta" / f"{filename}.meta.json",
+    )
+
+
+def verify_staged_frame(root, day, reference, cutoff):
+    path, sidecar = staged_frame_paths(root, day, reference)
+    require_capture_dir(path.parent)
+    require_capture_dir(sidecar.parent)
+    proof = strict_json(capture_bytes(sidecar))
+    end = datetime.fromisoformat(day + "T16:00").replace(tzinfo=TAIPEI)
+    observed = instant(proof.get("observed_at"))
+    slot = instant(proof.get("capture_slot"))
+    launch = proof.get("capture_launch", "")
+    if not (
+        proof.get("schema_version") == 1 and proof.get("path") == reference
+        and proof.get("report_date") == day and observed and slot
+        and end - timedelta(days=1) <= observed < end and observed <= cutoff
+        and re.fullmatch(r"[a-f0-9]{32}", launch)
+        and path.name.startswith(f"{day}-{slot:%Y%m%dT%H%M}-{launch}-")
+        and proof.get("sha256") == sha256(capture_bytes(path)).hexdigest()
+    ):
+        raise ValueError("staged frame is unverified")
+    return proof
 
 
 def _record_time(record, day):
@@ -62,6 +197,10 @@ def _record_time(record, day):
     if not (page and observed and page <= observed and end - timedelta(days=1)
             <= observed < end):
         raise ValueError("invalid visual evidence timestamp")
+    if "updated_at" in record and (
+        not record["complete"] or instant(record["updated_at"]) != page
+    ):
+        raise ValueError("invalid held observation timestamp")
     return observed
 
 
@@ -104,26 +243,43 @@ def _count(value):
 
 
 def load_daily_pool(path, day, *, legacy_launch=None):
-    return _load_daily_pool(path, day, legacy_launch=legacy_launch, files=None)
+    return load_daily_pool_with_files(path, day, legacy_launch=legacy_launch)[0]
 
 
 def load_daily_pool_with_files(path, day, *, legacy_launch=None):
     """Read the pool and its immutable record references in the same order."""
+    if path.name == "pool":
+        from .daily_class_store import load_committed_pool
+
+        return load_committed_pool(path, day, legacy_launch=legacy_launch)
+    return read_pool_records(path, day, legacy_launch=legacy_launch)
+
+
+def read_pool_records(path, day, *, legacy_launch=None, committed=None,
+                      exclude_live_records=False):
     files = {kind: [] for kind in POOL_KINDS}
-    pool = _load_daily_pool(path, day, legacy_launch=legacy_launch, files=files)
+    pool = _load_daily_pool(
+        path, day, legacy_launch=legacy_launch, files=files, committed=committed,
+        exclude_live_records=exclude_live_records,
+    )
     return pool, files
 
 
-def _load_daily_pool(path, day, *, legacy_launch, files):
+def _load_daily_pool(path, day, *, legacy_launch, files, committed,
+                     exclude_live_records):
     _safe_path(path)
     if path.name == "pool":
         pool = dict(schema_version=1, report_date=day)
         pool.update({kind: [] for kind in POOL_KINDS})
-        if daily_pool_has_records(path):
+        if committed is not None or daily_pool_has_records(path):
+            whitelist = {ref["file"]: ref for ref in committed or ()}
+            entries = (
+                (path / name for name in whitelist)
+                if committed is not None
+                else (entry for entry in path.iterdir() if not _temporary(entry))
+            )
             records = []
-            for entry in path.iterdir():
-                if _temporary(entry):
-                    continue
+            for entry in entries:
                 _safe_path(entry)
                 if entry.suffix != ".json" or not entry.is_file():
                     raise ValueError("invalid visual evidence pool entry")
@@ -133,7 +289,13 @@ def _load_daily_pool(path, day, *, legacy_launch, files):
                     raise ValueError("invalid visual evidence pool identity or schema")
                 record = value.get("record")
                 observed = _record_time(record, day)
-                digest = sha256(raw).hexdigest() if files is not None else None
+                digest = sha256(raw).hexdigest()
+                if committed is not None and whitelist[entry.name] != {
+                    "kind": value["kind"], "file": entry.name, "sha256": digest,
+                }:
+                    raise ValueError("committed pool reference differs")
+                if exclude_live_records and record.get("frame_schema") == 2:
+                    continue
                 records.append((observed, entry.name, value["kind"], record, digest))
             for _, filename, kind, record, digest in sorted(records):
                 pool[kind].append(record)
@@ -141,7 +303,8 @@ def _load_daily_pool(path, day, *, legacy_launch, files):
                     files[kind].append(
                         {"kind": kind, "file": filename, "sha256": digest}
                     )
-            return pool
+            if records or committed is not None:
+                return pool
         if legacy_launch is None:
             return pool
         if not re.fullmatch(r"[a-f0-9]{32}", legacy_launch):
@@ -248,6 +411,11 @@ class PageCheckpointStore:
         _atomic_json(path, value)
         return state
 
+    def commit_state(self, scope, state):
+        if state.get("scope") != scope:
+            raise ValueError("checkpoint state scope differs")
+        return self._save(state)
+
     def record_page(self, scope, page_index, rows, *, overlap_rows=None,
                     expected_total=None, observed_at=None, duration_seconds=0.0,
                     finalize=False):
@@ -314,7 +482,7 @@ class PageCheckpointStore:
         return self._save(state)
 
     def record_retry(self, scope, step_key, reason, *, duration_seconds=0.0,
-                     observed_at=None):
+                     observed_at=None, persist=True):
         if not text(step_key) or not text(reason):
             raise ValueError("invalid checkpoint retry")
         state = self.load(scope)
@@ -335,17 +503,19 @@ class PageCheckpointStore:
         if cap:
             state.update(skipped=True, complete=False, observed_at=observed_at)
             state["gaps"].append({"reason": "retry_cap"})
-        self._save(state)
+        if persist:
+            self._save(state)
         return state | {"retry_cap_reached": cap}
 
-    def skip_scope(self, scope, reason, *, hard_stop=False, observed_at=None):
+    def skip_scope(self, scope, reason, *, hard_stop=False, observed_at=None,
+                   persist=True):
         state = self.load(scope)
         state.update(skipped=True, hard_stop=state["hard_stop"] or hard_stop,
                      complete=False, observed_at=observed_at)
         gap = {"reason": reason}
         if gap not in state["gaps"]:
             state["gaps"].append(gap)
-        return self._save(state)
+        return self._save(state) if persist else state
 
     def finalize(self, scope, *, observed_at=None):
         state = self.load(scope)

@@ -293,8 +293,9 @@ def test_manual_recovery_accepts_current_evidence_outside_the_slot(host, at, slo
     assert "active" not in recovered and "blocked_at" not in recovered
 
     # The 16:00 board belongs to the next report day; recovery may use T's receipt.
-    if hour == "16:00":
-        host.tick("2026-12-02T16:00:00")
+    probe = host.launcher.daily_wechat_probe
+    host.launcher.probe_wechat_window = lambda: probe.ProbeResult("window_visible")
+    host.tick(f"2026-12-02T{hour}:00")
     next_board = payload | {"observed_at": f"2026-12-02T{at}:30+08:00"}
     assert host.skill("board", next_board, slot=f"2026-12-02T{hour}+08:00")[
         "status"
@@ -1752,9 +1753,13 @@ def test_late_verified_evidence_does_not_retire_a_newer_outage(host, monkeypatch
     payload = board(
         "2026-12-01T16:30:00", "2026-12-01T15:30+08:00", [group("美元")],
     )
-    assert host.skill("board", payload, slot="2026-12-01T16:00+08:00")[
-        "status"
-    ] == "baseline"
+    evidence = host.root / "reports/_evidence"
+    before = {file: file.read_bytes() for file in evidence.rglob("*.json")}
+    host.skill(
+        "board", payload, slot="2026-12-01T16:00+08:00",
+        expected_error="capture does not match the reserved hourly wake",
+    )
+    assert {file: file.read_bytes() for file in evidence.rglob("*.json")} == before
     host.tick("2026-12-01T18:00:00")
     retained = grant_state(host)["active_incident"]
     assert retained["id"] == incident["id"]

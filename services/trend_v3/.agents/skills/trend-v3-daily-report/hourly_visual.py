@@ -35,13 +35,32 @@ from trend_v3.candidate_channel import classify_candidate_channel  # noqa: E402
 from trend_v3.collection_recovery import (  # noqa: E402
     PageCheckpointStore,
     build_same_edition_reuse_plan,
+    capture_bytes,
+    capture_frame_name,
     daily_pool_dir,
     daily_pool_has_records,
     load_daily_pool,
-    load_daily_pool_with_files,
+    read_pool_records,
+    require_capture_dir,
+    staged_frame_paths,
+    sync_capture_directory,
+    verify_committed_frame,
+    verify_staged_frame,
+    write_capture_sidecar,
+    write_committed_frame,
     write_pool_record,
 )
-from trend_v3.daily_class_store import safe_identity, sync_classes  # noqa: E402
+from trend_v3.daily_class_store import (  # noqa: E402
+    DailyJsonCorruptError,
+    committed_operation_binding,
+    inspect_unsealed_commit,
+    load_interrupted_writer_pool,
+    load_rebuild_pool,
+    load_sealed_pool_baseline,
+    record_held_observations,
+    safe_identity,
+    sync_classes,
+)
 from trend_v3.market_calendars import (  # noqa: E402
     builtin_applicability,
     cash_calendar_market,
@@ -54,6 +73,7 @@ from trend_v3.paper_authority import (  # noqa: E402
     read_json,
     require_private_dir,
     scheduled_launch,
+    strict_json,
 )
 from trend_v3.paper_evidence import (  # noqa: E402
     BRIDGE_MARKETS,
@@ -193,6 +213,10 @@ def direction_epoch_state(entries):
             latest_scope = (None, None, None)
             since = None
     return latest_order, latest_scope, since
+
+
+def board_withdrawal_epoch(observed, page):
+    return [observed, page, True, None, ["page", page], None]
 
 
 def valid_market_calendar(market, target, proof, report_day, observed):
@@ -607,19 +631,14 @@ def manifest_page_record(progress, market):
     return [progress["page_timestamp"], dates]
 
 
-def revalidate_pending_scan(
-    progress, name, market, report_day, observed, proofs, *, records_key,
-):
-    if not page_records_meet_close_floors(
-        [manifest_page_record(progress, market)], name, report_day, observed, proofs,
-    ):
+def revalidate_pending_scan(progress, *, records_key):
+    manifest = instant(progress["page_timestamp"])
+    if manifest is None or manifest > instant(progress["observed_at"]):
         return False
     records = progress.setdefault(records_key, {})
     for child in list(progress["completed"]):
         record = records.get(child)
-        if record is None or not page_records_meet_close_floors(
-            [record], name, report_day, observed, proofs,
-        ):
+        if record is None or instant(record[0]) is None:
             progress["completed"].remove(child)
             records.pop(child, None)
     return True
@@ -692,9 +711,8 @@ def completed_matches(
 ):
     return (
         close_valid and state.get("completed", {}).get(name) == key
-        and state.get("completed_dates", {}).get(name) in (None, row_date)
-        and state.get("completed_member_targets", {}).get(name) == member_targets
-        and state.get("completed_directions", {}).get(name) in (None, direction)
+        and state.get("completed_dates", {}).get(name) == row_date
+        and state.get("completed_directions", {}).get(name) == direction
     )
 
 
@@ -728,77 +746,25 @@ def completed_targets_changed(
     return False
 
 
-def drilldown_candidate(
-    state, row, updated, key, row_date, *, applicable, update, changed_on_page=False,
-    drilldown_progress=None, member_targets=None, lagging_composite=False,
-    class_targets=None, require_temperature=False, close_checks=(True, True),
-    prior_direction=None,
-):
-    version = key[1] if key[0] == "class" else None
-    name = row["name"]
-    previous_class = state.get("prior_classes", {}).get(name)
-    completed = state.get("completed", {}).get(name)
-    date_corrected = completed_date_corrected(state, name, row_date)
-    targets_changed = completed_targets_changed(
-        state, name, member_targets, version=version, class_targets=class_targets,
-    )
-    close_valid, prior_close_valid = close_checks
-    direction = verified_parent_direction(row)
-    completed_direction = state.get("completed_directions", {}).get(
-        name, prior_direction,
-    )
-    direction_changed = (
-        direction is not None and completed_direction not in (None, direction)
-    )
-    matches = completed_matches(
-        state, name, key, row_date, member_targets, direction=direction,
-    )
-    completed_on_time = matches and close_valid
-    close_corrected = (matches and not close_valid) or not prior_close_valid
-    strength = strength_value(row.get("strength"))
-    if (
-        (
-            state.get("advanced") or changed_on_page or drilldown_progress
-            or lagging_composite or targets_changed or close_corrected
-            or direction_changed
-        )
-        and (
-            applicable or lagging_composite
-            or (
-                close_corrected and is_explicit_composite(row)
-                and member_targets
-                and (valid_targets := [day for day in member_targets.values() if day])
-                and row_date is not None and row_date <= max(valid_targets)
-            )
-        )
+def drilldown_candidate(state, row, updated, key, row_date, *, require_temperature):
+    if not (
+        board_text(row.get("source")) and settled_indicator(row)
+        and row_date is not None and row_date <= updated.date().isoformat()
         and parent_temperature_eligible(
-            strength, row, require_temperature=require_temperature,
+            strength_value(row.get("strength")), row,
+            require_temperature=require_temperature,
         )
-        and update not in ("stale", "updating")
-        and settled_indicator(row)
-        and board_text(row.get("source"))
-        and (
-            version is None or version != previous_class
-            or changed_on_page or drilldown_progress or lagging_composite
-            or targets_changed or close_corrected or direction_changed
-        )
-        and not completed_on_time
-        and (
-            version is not None or completed is None
-            or (changed_on_page and date_corrected)
-            or targets_changed or close_corrected or direction_changed
-        )
-        and row_date and row_date <= updated.date().isoformat()
     ):
-        candidate = {
-            "version": key, "row_date": row_date, "market": row.get("market"),
-            "direction": strength_direction(strength),
-            "parent_temperature_verified": direction is not None,
-        }
-        if member_targets:
-            candidate["member_targets"] = member_targets
-        return candidate
-    return None
+        return None
+    direction = strength_direction(strength_value(row.get("strength")))
+    if completed_matches(state, row["name"], key, row_date, direction=direction):
+        return None
+    return {
+        "version": key, "row_date": row_date, "market": row.get("market"),
+        "direction": direction,
+        "parent_temperature_verified": verified_parent_direction(row) is not None,
+        "explicit_composite": is_explicit_composite(row),
+    }
 
 
 def class_drilldown_decision(
@@ -809,7 +775,7 @@ def class_drilldown_decision(
     name = row["name"]
     row_date = valid_date(row.get("row_date"))
     direction = verified_parent_direction(row)
-    if candidate is not None:
+    if candidate is not None and reason is None:
         if resuming:
             reason = "resume_pending_drilldown"
         elif candidate.get("lagging_composite"):
@@ -860,61 +826,6 @@ def class_drilldown_decision(
         "direction": candidate["direction"] if candidate else direction,
         "drilldown": candidate is not None, "reason": reason,
     }
-
-
-def confirmed_ineligible_candidate(
-    state, board, row, current, updated, observed, report_day, *,
-    changed_on_page=False, lagging_targets=None, member_targets=None,
-    class_targets=None, require_temperature=False, close_valid=True,
-):
-    if row is None:
-        return True
-    if not board_text(row.get("source")):
-        return False
-    name = row["name"]
-    key = class_version_key(row, current)
-    version = key[1] if key[0] == "class" else None
-    previous_class = state.get("prior_classes", {}).get(name)
-    completed = state.get("completed", {}).get(name)
-    row_date = valid_date(row.get("row_date"))
-    date_corrected = completed_date_corrected(state, name, row_date)
-    targets_changed = completed_targets_changed(
-        state, name, member_targets, version=version, class_targets=class_targets,
-    )
-    strength = strength_value(row.get("strength"))
-    direction = verified_parent_direction(row)
-    completed_direction = state.get("completed_directions", {}).get(name)
-    update = row_update_status(board, row, report_day, updated, observed)
-    return (
-        completed_matches(
-            state, name, key, row_date, member_targets,
-            direction=direction, close_valid=close_valid,
-        )
-        or (
-            version is None and completed is not None
-            and completed_direction in (None, direction)
-            and not (targets_changed or (changed_on_page and date_corrected))
-        )
-        or (
-            version is not None and version == previous_class
-            and completed_direction in (None, direction)
-            and not changed_on_page and not targets_changed
-        )
-        or (
-            settled_indicator(row)
-            and update not in ("stale", "updating")
-            and (
-                (row_date is not None and row_disqualified_without_strength(row))
-                or (strength is not None and not parent_temperature_eligible(
-                    strength, row, require_temperature=require_temperature,
-                ))
-            )
-        )
-        or (
-            not lagging_targets
-            and has_verified_date_conflict(board, row, report_day, updated, observed)
-        )
-    )
 
 
 def publishable_fact_signature(row, current):
@@ -1109,31 +1020,30 @@ def class_changed_on_page(
     )
 
 
-def record_stale_class_watermarks(
-    scope, board, rows, report_day, updated, observed, *, fallback_board=None,
-):
+DAYTIME_CLOSE_MARKETS = frozenset({"CN", "SHFE", "CFFEX", "HK"})
+SUPPORTED_DIRECTORY_MARKETS = frozenset({*DAYTIME_CLOSE_MARKETS, "US", "CRYPTO"})
+
+
+def raw_class_watermark(scope, name, row_date):
+    by_date = scope.get("prior_row_date_watermarks", {}).get(name, {})
+    return max((stamp for day, stamp in by_date.items() if day < row_date),
+               default=None)
+
+
+def record_stale_class_watermarks(scope, rows, updated):
+    watermarks = scope.setdefault("prior_row_date_watermarks", {})
     for row in rows:
-        market = row.get("market")
+        market = cash_calendar_market(row.get("market"))
         row_date = valid_date(row.get("row_date"))
-        if market is None or not row_date or not board_text(row.get("source")):
-            continue
-        target, calendar = verified_market_calendar(board, market, report_day, observed)
-        if target is None and fallback_board is not None:
-            target, calendar = verified_market_calendar(
-                fallback_board, market, report_day, observed,
-            )
         if (
-            target is None or row_date >= target
-            or market_component_floor(
-                market, target, group=row["name"], proof=calendar,
-            ) is not None
+            market is None or market in DAYTIME_CLOSE_MARKETS or not row_date
+            or not board_text(row.get("source"))
+            or row_date > updated.date().isoformat()
         ):
             continue
-        watermarks = scope.setdefault("stale_class_watermarks", {})
-        name = row["name"]
-        previous = instant(watermarks.get(name))
-        if previous is None or updated > previous:
-            watermarks[name] = updated.isoformat()
+        by_date = watermarks.setdefault(row["name"], {})
+        stamp = updated.isoformat()
+        by_date[row_date] = max(by_date.get(row_date, stamp), stamp)
 
 
 def board_observation(state, args, board, observed):
@@ -1155,7 +1065,10 @@ def board_observation(state, args, board, observed):
         return empty | {"status": "older_version"}
     record_verified_visual(state, observed)
     scope = write_probe_scope(state, args)
-    class_targets = scope.get("class_member_targets")
+    if state.get("completed_day") != args.day:
+        for name in list(state.get("completed", {})):
+            clear_completion(state, scope, name)
+        state["completed_day"] = args.day
     settled_header = board.get("page_indicator") in (None, "green")
     if not settled_header:
         record_unsettled_header(scope, observed)
@@ -1171,10 +1084,14 @@ def board_observation(state, args, board, observed):
     pending_series = scope.setdefault("pending_series", {})
     pending_subpools = scope.setdefault("pending_subpools", {})
     histories = scope.setdefault("class_observation_history", {})
+    previously_completed = set(state.get("completed", ()))
     if not histories:
         path = daily_pool_dir(args.state.parent, args.day)
         end = report_window_end(args.day)
-        boards = read_visual_pool(path, args.day)["board_observations"]
+        pool = (load_interrupted_writer_pool(args.state.parent, args.day)
+                if getattr(args, "unsealed_commit", False) else
+                read_visual_pool(path, args.day))
+        boards = pool["board_observations"]
         boards = eligible_observations(boards, end - timedelta(days=1), end, observed)
         retained, _ = project_visual_board(boards, args.day)
         for row in (retained or {}).get("rows", ()):
@@ -1186,6 +1103,19 @@ def board_observation(state, args, board, observed):
     epochs = {}
     stale_observed_classes = set()
     changed = set()
+    if rows and settled_header:
+        absent = histories.keys() - {row["name"] for row in rows}
+        for name in absent:
+            latest, _, _ = direction_epoch_state(histories[name])
+            if tuple(map(instant, latest)) > (observed, updated):
+                continue
+            histories[name].append(
+                board_withdrawal_epoch(observed.isoformat(), current),
+            )
+            clear_completion(state, scope, name)
+            pending_series.pop(name, None)
+            pending_subpools.pop(name, None)
+    require_temperature = any("temperature" in row for row in observed_rows)
     for row in observed_rows:
         row_date = valid_date(row.get("row_date"))
         if (
@@ -1200,7 +1130,13 @@ def board_observation(state, args, board, observed):
             continue
         name = row["name"]
         direction = verified_parent_direction(row)
+        strength = strength_value(row.get("strength"))
+        if not require_temperature and parent_temperature_eligible(strength, row):
+            direction = strength_direction(strength)
         version_key = class_version_key(row, current)
+        retained_version = state.get("class_versions", {}).get(name)
+        if version_key[0] == "page" and current == previous and retained_version:
+            version_key = ["class", retained_version]
         history = histories.setdefault(name, [])
         entry = [
             observed.isoformat(), current, bool(rows), direction, version_key, row_date,
@@ -1296,9 +1232,7 @@ def board_observation(state, args, board, observed):
         scope["reopened_direction_classes"] = sorted(
             changed.union(scope.get("reopened_direction_classes", ())),
         )
-    record_stale_class_watermarks(
-        scope, board, observed_rows, args.day, updated, observed,
-    )
+    record_stale_class_watermarks(scope, observed_rows, updated)
     if not rows:
         merged = merge_publishable_facts(
             prior_publishable, board, raw_rows, publishable_facts,
@@ -1318,15 +1252,15 @@ def board_observation(state, args, board, observed):
     changed.update(scope.get("reopened_direction_classes", ()))
     old_versions = state.get("class_versions", {})
     baseline_page, baseline_rows = None, None
-    for value in daily_boards(args.state, args.day, observed):
+    for value in layer1_history_boards(
+        args.state, args.day, observed,
+        recovering=getattr(args, "unsealed_commit", False),
+    ):
         page = page_time(value)
         archived_rows = full_board_rows(value)
         if not archived_rows or page > updated:
             continue
-        record_stale_class_watermarks(
-            scope, value, archived_rows, args.day, page, observed,
-            fallback_board=board,
-        )
+        record_stale_class_watermarks(scope, archived_rows, page)
         if baseline_page is None or page > baseline_page:
             baseline_page, baseline_rows = page, archived_rows
     if previous is None and baseline_page is not None:
@@ -1336,7 +1270,7 @@ def board_observation(state, args, board, observed):
             if board_text(row.get("source")) and board_text(row.get("version"))
             and settled_indicator(row)
         }
-        # The daily proof can supply a watermark but cannot itself claim
+        # The prior board can supply a watermark but cannot itself claim
         # any member read for the current version.
         state.update(
             page_timestamp=previous, advanced=False, class_versions=old_versions,
@@ -1350,284 +1284,99 @@ def board_observation(state, args, board, observed):
             "page_timestamp": previous, "rows": class_roster_facts(baseline_rows),
             "changed_classes": [],
         }
-    previous_roster = scope.get("complete_roster", {})
-    prior_pending = scope["pending_candidates"]
     if current != previous:
-        scope["prior_roster_versions"] = {
-            name: facts.get("version")
-            for name, facts in previous_roster.get("rows", {}).items()
-        }
+        for name, version in list(state.get("completed", {}).items()):
+            if version[0] == "page":
+                clear_completion(state, scope, name)
         state.update(
             page_timestamp=current, advanced=previous is not None,
             prior_classes=old_versions, class_versions={},
-            completed={}, completed_dates={}, completed_member_targets={},
-            completed_directions={}, completed_manifest_at={},
-            completed_page_stamps={}, completed_member_dates={},
-            completed_page_records={},
         )
-        scope["pending_candidates"] = {}
     rows_by_name = {row["name"]: row for row in rows}
-    roster_facts = class_roster_facts(rows)
-    require_temperature = any("temperature" in row for row in rows)
-    latest_target = max(
-        verified_market_targets(board, args.day, observed).values(), default=None,
-    )
-    stale_composites = {
-        name for name, row in rows_by_name.items()
-        if composite_lags_target(row, latest_target)
-    }
-    lagging_changed = set()
-    previous_facts = previous_roster.get("rows", {})
-    prior_changed = previous_roster.get(
-        "changed_classes", previous_roster.get("added_classes", ()),
-    )
-    prior_lagging_changed = previous_roster.get("changed_lagging_classes", ())
-    same_page = previous_roster.get("page_timestamp") == current
-    carried_pending = set()
-    if same_page:
-        changed.update(prior_changed)
-        lagging_changed.update(prior_lagging_changed)
-        previous_names = previous_facts.keys() or set(previous_roster.get("names", []))
-        # Keep every observed roster for comparison, but only a proven row
-        # can establish a same-page change that authorizes a later drilldown.
-        changed.update(publishable_facts.keys() - previous_names)
-        lagging_changed.update(
-            name for name, row in rows_by_name.items()
-            if name not in previous_names and is_explicit_composite(row)
-            and board_text(row.get("source"))
-        )
-    elif prior_pending or pending_series or pending_subpools:
-        unfinished = set(prior_pending).union(pending_series, pending_subpools)
-        for name in unfinished.intersection(rows_by_name):
-            row = rows_by_name[name]
-            facts = roster_facts[name]
-            version, row_date = facts["version"], facts["row_date"]
-            previous_version = old_versions.get(
-                name, previous_facts.get(name, {}).get("version"),
-            )
-            if (
-                not board_text(version) or version != previous_version
-                or not parent_temperature_eligible(
-                    facts["strength"], row, require_temperature=require_temperature,
-                )
-            ):
-                continue
-            key = ["class", version]
-            in_flight = pending_series.get(name) or pending_subpools.get(name, {})
-            if not pending_class_matches(in_flight, key, row_date):
-                if name not in prior_pending or not pending_class_matches(
-                    prior_pending[name], key, row_date,
-                ):
-                    continue
-                direction = verified_parent_direction(row)
-                prior_direction = prior_completion_direction(scope, name, key, row_date)
-                if (
-                    (direction is not None and direction == prior_direction)
-                    or (prior_direction is None and class_completion_pages(
-                        scope, name, key, row_date, row.get("market"),
-                    ))
-                ):
-                    continue
-                carried_pending.add(name)
-            (lagging_changed if name in stale_composites else changed).add(name)
-    if previous_facts:
-        changed.update(
-            name for name, facts in roster_facts.items()
-            if name in publishable_facts and name in previous_facts
-            and class_changed_on_page(
-                facts, previous_facts[name],
-                same_page=same_page,
-                strength_crossing=name not in stale_composites,
-                require_temperature=require_temperature,
-            )
-        )
-        lagging_changed.update(
-            name for name, row in rows_by_name.items()
-            if name in previous_facts and is_explicit_composite(row)
-            and board_text(row.get("source")) and class_changed_on_page(
-                roster_facts[name], previous_facts[name],
-                same_page=same_page,
-                strength_crossing=False, require_temperature=require_temperature,
-            )
-        )
-    changed.intersection_update(rows_by_name)
-    lagging_changed.intersection_update(rows_by_name)
-    scope["complete_roster"] = {
-        "page_timestamp": current,
-        "rows": roster_facts,
-        "changed_classes": sorted(changed),
-        "changed_lagging_classes": sorted(lagging_changed),
-    }
-    applicable_names = {
-        name for name, row in rows_by_name.items()
-        if applicable_class(board, row, args.day, observed)
-    }
-    updates = {
-        name: row_update_status(board, row, args.day, updated, observed)
-        for name, row in rows_by_name.items()
-    }
-    prior_versions = (
-        state.get("prior_classes", {}) | scope.get("prior_roster_versions", {})
-    )
-    lagging = {
-        name: targets for name, row in rows_by_name.items()
-        if name in stale_composites and (targets := lagging_composite_targets(
-            board, row, args.day, updated, observed, update=updates[name],
-            changed_on_page=name in lagging_changed, advanced=state.get("advanced"),
-            prior_version=prior_versions.get(name),
-            require_temperature=require_temperature,
-            previous_facts=(
-                None if name in pending_series or name in pending_subpools
-                or name in carried_pending or (same_page and name in prior_pending)
-                else previous_facts.get(name)
-            ),
-        ))
-    }
     composite_targets = declared_member_targets(board, args.day, observed)
     calendar_proofs = calendar_evidence_for_targets(board, composite_targets)
-    withdrawn_families = set(
-        map(cash_calendar_market, explicit_calendar_withdrawals(board))
-    ) | conflicting_calendar_families(board, args.day, observed)
-    withdrawn_classes = {
-        name for name, row in rows_by_name.items()
-        if board_text(row.get("market"))
-        and cash_calendar_market(row["market"]) in withdrawn_families
-    }
-    member_targets_by_class = {
-        name: composite_targets for name, row in rows_by_name.items()
-        if is_explicit_composite(row) and composite_targets
-    }
-    for name in withdrawn_classes:
-        clear_completion(state, scope, name, retain_class_completion=True)
-        scope["pending_candidates"].pop(name, None)
-        scope.get("pending_series", {}).pop(name, None)
-        scope.get("pending_subpools", {}).pop(name, None)
-    for name, targets in member_targets_by_class.items():
-        row = rows_by_name[name]
-        eligible = (
-            settled_indicator(row)
-            and parent_temperature_eligible(
-                strength_value(row.get("strength")), row,
-                require_temperature=require_temperature,
-            )
-        )
-        key = class_version_key(row, current)
-        if not eligible and completed_targets_changed(
-            state, name, targets, version=key[1] if key[0] == "class" else None,
-            class_targets=class_targets,
-        ):
-            clear_completion(state, scope, name)
-    completion_checks = completion_close_checks(
-        state, rows, current, scope, args.day, observed, calendar_proofs,
+    withdrawn = set(map(cash_calendar_market, explicit_calendar_withdrawals(board)))
+    withdrawn.update(conflicting_calendar_families(board, args.day, observed))
+    latest_calendar_day = max(
+        verified_market_targets(board, args.day, observed).values(), default=None,
     )
-    reopen_manifests = set()
-    for tracker, name, progress in (
-        (tracker, name, progress)
-        for tracker in (pending_series, pending_subpools)
-        for name, progress in list(tracker.items())
-    ):
-        row = rows_by_name.get(name)
-        if row is None:
-            del tracker[name]
-            continue
-        if not board_text(row.get("source")):
-            continue
-        version = class_version_key(row, current)
-        row_date = valid_date(row.get("row_date"))
-        if (
-            (version != progress["version"]
-             and (version[0] == "class" or progress["version"][0] == "page"))
-            or (row_date is not None and row_date != progress["row_date"])
-            or (
-                name in member_targets_by_class
-                and progress.get("member_targets") != member_targets_by_class[name]
+    prior_pending = scope["pending_candidates"]
+    prior_roster = scope.get("complete_roster", {})
+    prior_rows = prior_roster.get("rows", {})
+    basis_day = (date.fromisoformat(args.day) - timedelta(days=1)).isoformat()
+    passive = set(scope.get("passive_rank_classes", ()))
+    for tracker in (pending_series, pending_subpools):
+        for name, progress in list(tracker.items()):
+            row = rows_by_name.get(name)
+            if row is None:
+                del tracker[name]
+                continue
+            key = class_version_key(row, current)
+            row_date = valid_date(row.get("row_date"))
+            version_changed = key != progress["version"] and (
+                key[0] == "class" or progress["version"][0] == "page"
             )
-            or (
-                tracker is pending_subpools
-                and settled_indicator(row)
-                and (score := strength_value(row.get("strength"))) is not None
-                and threshold_strength(score)
-                and progress["direction"] != strength_direction(score)
-            )
-            or (
-                name not in lagging
-                and has_verified_date_conflict(board, row, args.day, updated, observed)
-            )
-            or (
-                settled_indicator(row)
-                and (
-                    (row_date is not None and row_disqualified_without_strength(row))
-                    or (
-                        (score := strength_value(row.get("strength"))) is not None
-                        and not parent_temperature_eligible(
-                            score, row, require_temperature=require_temperature,
-                        )
-                    )
+            if version_changed or row_date not in (None, progress["row_date"]) or (
+                settled_indicator(row) and not parent_temperature_eligible(
+                    strength_value(row.get("strength")), row,
+                    require_temperature=require_temperature,
                 )
-            )
-        ):
-            del tracker[name]
-        elif not revalidate_pending_scan(
-            progress, name, row.get("market") if tracker is pending_series else None,
-            args.day, observed, calendar_proofs,
-            records_key=("series_records" if tracker is pending_series
-                         else "subpool_records"),
-        ):
-            del tracker[name]
-            reopen_manifests.add(name)
+            ):
+                del tracker[name]
     candidates, classes, class_decisions = {}, [], []
     for row in rows:
         name = row["name"]
         row_date = valid_date(row.get("row_date"))
-        update = updates[name]
+        update = row_update_status(board, row, args.day, updated, observed)
         classes.append({"name": name, "update": update, "data_date": row_date})
-        # An opaque class version and the page clock belong to distinct domains.
-        key = class_version_key(row, current)
-        if name in withdrawn_classes or name in stale_observed_classes:
-            class_decisions.append(class_drilldown_decision(
-                state, board, row, args.day, updated, observed, key=key, update=update,
-                reason=("calendar_withdrawn" if name in withdrawn_classes
-                        else "date_conflict"),
-            ))
-            continue
-        version = key[1] if key[0] == "class" else None
-        progress = pending_series.get(name) or pending_subpools.get(name)
-        if progress and (
-            key != progress["version"] or row_date != progress["row_date"]
-        ):
-            # Keep the proven manifest pending until this row's scope is readable.
-            # A fallback-page candidate could otherwise replace it with a new scan.
-            class_decisions.append(class_drilldown_decision(
-                state, board, row, args.day, updated, observed, key=key, update=update,
-                reason="pending_drilldown_scope_mismatch",
-            ))
-            continue
-        applicable = name in applicable_names
+        observed_key = class_version_key(row, current)
+        key = observed_key
+        retained_version = state.get("class_versions", {}).get(name)
+        if key[0] == "page" and current == previous and retained_version:
+            key = ["class", retained_version]
+        if key[0] == "class" and settled_indicator(row):
+            state["class_versions"][name] = key[1]
+        candidate = None if name in stale_observed_classes else drilldown_candidate(
+            state, row, updated, key, row_date, require_temperature=require_temperature,
+        )
+        previous_row = prior_rows.get(name)
         if (
-            version is not None and settled_indicator(row)
-            and applicable
+            candidate and previous_row and is_explicit_composite(row)
+            and row_date < basis_day
+            and row.get("indicator") is None
+            and prior_roster.get("page_timestamp") == current
+            and (previous_row.get("version"), previous_row.get("row_date"))
+            == (row.get("version"), row_date)
+            and (previous_row.get("temperature"), previous_row.get("signals"))
+            == (row.get("temperature"), row.get("signals"))
+            and (
+                name in passive or not threshold_strength(previous_row.get("strength"))
+            )
         ):
-            state["class_versions"][name] = version
-        if candidate := drilldown_candidate(
-            state, row, updated, key, row_date,
-            applicable=applicable and name not in stale_composites, update=update,
-            changed_on_page=(
-                name in changed or name in lagging_changed or name in reopen_manifests
-            ),
-            drilldown_progress=progress,
-            member_targets=member_targets_by_class.get(name),
-            lagging_composite=name in lagging,
-            class_targets=class_targets, require_temperature=require_temperature,
-            close_checks=completion_checks[name],
-            prior_direction=prior_completion_direction(scope, name, key, row_date),
-        ):
-            if name in stale_composites:
-                candidate["lagging_composite"] = True
+            candidate = None
+            passive.add(name)
+        else:
+            passive.discard(name)
+        progress = pending_series.get(name) or pending_subpools.get(name)
+        pending_scope_mismatch = progress is not None and not pending_class_matches(
+            progress, observed_key, row_date,
+        )
+        if pending_scope_mismatch:
+            candidate = None
+        if candidate is not None:
             if name in epochs:
                 candidate["epoch_scope"], candidate["direction_since"] = epochs[name]
             market = candidate["market"]
+            if composite_lags_target(row, latest_calendar_day):
+                candidate["lagging_composite"] = True
+            candidate["calendar_verified"] = name in publishable_facts
+            candidate["calendar_invalidation_reason"] = (
+                None if candidate["calendar_verified"] else "unverified_market_calendar"
+            )
+            if is_explicit_composite(row) and composite_targets:
+                candidate["member_targets"] = composite_targets
             proofs = (
-                calendar_proofs if market is None
+                calendar_proofs if is_explicit_composite(row)
                 else close_market_proofs(calendar_proofs, market)
             )
             if proofs:
@@ -1637,36 +1386,27 @@ def board_observation(state, args, board, observed):
             if name in pending_subpools:
                 candidate["subpools"] = pending_subpools[name]
             candidates[name] = candidate
+        reason = None
+        if pending_scope_mismatch:
+            reason = "pending_drilldown_scope_mismatch"
+        elif cash_calendar_market(row.get("market")) in withdrawn:
+            reason = "calendar_withdrawn"
+        elif name in previously_completed and row.get("market") is not None and (
+            has_verified_date_conflict(board, row, args.day, updated, observed)
+        ):
+            reason = "date_conflict"
         class_decisions.append(class_drilldown_decision(
             state, board, row, args.day, updated, observed, key=key, update=update,
-            member_targets=member_targets_by_class.get(name),
-            require_temperature=require_temperature,
-            close_valid=completion_checks[name][0], candidate=candidate,
-            resuming=progress is not None or pending_class_matches(
+            require_temperature=require_temperature, candidate=candidate,
+            reason=reason, resuming=progress is not None or pending_class_matches(
                 prior_pending.get(name, {}), key, row_date,
             ),
         ))
-    pending = {
-        name: item for name, item in scope["pending_candidates"].items()
-        if name not in candidates
-        and not completed_matches(
-            state, name, item["version"], item["row_date"], item.get("member_targets"),
-            direction=item.get("direction"),
-            close_valid=completion_checks.get(name, (True, True))[0],
-        )
-        and not confirmed_ineligible_candidate(
-            state, board, rows_by_name.get(name), current, updated, observed, args.day,
-            changed_on_page=name in changed or name in lagging_changed,
-            lagging_targets=lagging.get(name),
-            member_targets=(
-                member_targets_by_class.get(name) or item.get("member_targets")
-            ),
-            class_targets=class_targets, require_temperature=require_temperature,
-            close_valid=completion_checks.get(name, (True, True))[0],
-        )
+    scope["pending_candidates"] = candidates.copy()
+    scope["passive_rank_classes"] = sorted(passive & rows_by_name.keys())
+    scope["complete_roster"] = {
+        "page_timestamp": current, "rows": class_roster_facts(rows),
     }
-    pending.update(candidates)
-    scope["pending_candidates"] = pending
     prior_present = {
         name: signature for name, signature in prior_publishable.items()
         if name in rows_by_name
@@ -1942,7 +1682,19 @@ def resolve_member_date_status(
     floor = market_component_floor(
         market, expected, group=proof.get("group"), proof=calendar,
     )
-    if data_date is None and not (directory or subpool) and (
+    composite = proof.get("explicit_composite", is_explicit_composite(proof))
+    verified_days = [target for target in (member_targets or {}).values() if target]
+    basis_day = (
+        date.fromisoformat(report_day) - timedelta(days=1) if report_day else None
+    )
+    if composite and basis_day and verified_days and (
+        row_date == basis_day.isoformat() == min(verified_days)
+    ):
+        composite_floor = instant(f"{row_date}T15:00+08:00")
+        floor = max(floor, composite_floor) if floor is not None else composite_floor
+    if (data_date is None or "section_groups" in proof) and not (
+        directory or subpool
+    ) and (
         cash_calendar_market(market) == "CRYPTO" and calendar
         and calendar.get("kind") == "continuous"
     ):
@@ -1951,7 +1703,10 @@ def resolve_member_date_status(
             datetime.fromisoformat(expected).replace(tzinfo=TAIPEI) + timedelta(days=1)
         )
     if page_stamp is not None and floor is not None and page_stamp < floor:
-        return None, {}
+        return "missing_date_proof_members", date_fields | {
+            "status": "missing_date_proof", "applicable": False,
+            "calendar_invalidation_reason": "close_floor_not_met",
+        }
     if data_date is None and not directory:
         if floor is None:
             return None, {}
@@ -1980,31 +1735,19 @@ def member_identity_conflicts(rows):
     return raw_conflicts, alias_conflicts
 
 
-def quarantine_member_conflicts(buckets, conflicts, *, subpool_leaf=False):
-    if not conflicts:
-        return
-    quarantined = {}
-    for rows in buckets.values():
-        for identity in list(rows):
-            if identity in conflicts:
-                fact = rows.pop(identity) | {
-                    "status": CONFLICTING_IDENTITY, "applicable": False,
-                }
-                if subpool_leaf:
-                    fact["hit"] = False
-                quarantined[identity] = fact
-    buckets["stale_members"].update(quarantined)
+def mark_member_conflicts(facts, conflicts, *, subpool_leaf=False):
+    for identity in facts.keys() & conflicts:
+        facts[identity]["status"] = CONFLICTING_IDENTITY
+        if subpool_leaf:
+            facts[identity]["hit"] = False
 
 
-def verified_subpool_rows(
-    proof, row_date, max_date, page_stamp, report_day, observed, *,
-    member_targets, calendar_proofs, directory, spec, allow_unmapped_parent_match,
-):
+def extract_raw_subpool_rows(proof, row_date, max_date, page_stamp, *, directory, spec):
     section_counts = None
     if directory and "section_groups" in proof:
         section_counts = group_counts(proof["section_groups"])
         if section_counts is None:
-            return dict.fromkeys(MEMBER_BUCKETS, {}), False
+            return {}, False
     rows = [
         (identity, row)
         for row in proof["members"]
@@ -2016,7 +1759,7 @@ def verified_subpool_rows(
         for identity, row in rows:
             canonical = candidate_member_identity(dict(zip(IDENTITY, identity)))
             names.setdefault(row["name"].strip(), set()).add(canonical)
-    buckets = {field: {} for field in MEMBER_BUCKETS}
+    facts = {}
     conflicts = raw_conflicting | alias_conflicting
     page_date = page_stamp.date().isoformat()
     for identity, row in rows:
@@ -2038,28 +1781,23 @@ def verified_subpool_rows(
             data_date is None or data_date > min(max_date, page_date)
         ):
             continue
-        bucket, date_fields = resolve_member_date_status(
-            proof, identity[0], data_date, row_date, member_targets=member_targets,
-            page_stamp=page_stamp, calendar_proofs=calendar_proofs,
-            report_day=report_day, observed=observed,
-            allow_unmapped_parent_match=allow_unmapped_parent_match,
-            has_detail_source=(
-                row["removed"] or row.get("withdrawn") is True
-                or board_text(row.get("detail_source"))
-            ),
-            directory=directory, subpool=True,
-        )
-        if bucket is not None:
-            if bucket != "members" and not directory:
-                fact["hit"] = False
-            if (
-                fact.get("proxy_mode") == "inverse_long"
-                and board_text(proof.get("subpool"))
-            ):
-                fact["subpool"] = proof["subpool"]
-            buckets[bucket][identity] = fact | date_fields
-    quarantine_member_conflicts(buckets, conflicts, subpool_leaf=not directory)
-    scanned_count = sum(map(len, buckets.values()))
+        if data_date is None and (
+            row_date > page_date or (directory and
+            cash_calendar_market(identity[0]) not in SUPPORTED_DIRECTORY_MARKETS)
+        ):
+            continue
+        if (
+            fact.get("proxy_mode") == "inverse_long"
+            and board_text(proof.get("subpool"))
+        ):
+            fact["subpool"] = proof["subpool"]
+        fact["data_date"] = data_date
+        fact["has_detail_source"] = board_text(row.get("detail_source"))
+        if directory and data_date is None:
+            fact["raw_date_basis"] = "directory_page_timestamp"
+        facts[identity] = fact
+    mark_member_conflicts(facts, conflicts, subpool_leaf=not directory)
+    scanned_count = len(facts)
     expected_count = proof.get("member_count")
     sections_match = True
     if section_counts is not None:
@@ -2067,24 +1805,22 @@ def verified_subpool_rows(
             expected_count = sum(section_counts.values())
         sections_match = Counter(
             fact["section_group"]
-            for bucket in buckets.values() for fact in bucket.values()
+            for fact in facts.values()
         ) == Counter(section_counts)
     complete = (
         not raw_conflicting and not alias_conflicting
         and sections_match and scanned_count == len(proof["members"])
-        and member_strengths_complete(buckets)
+        and member_strengths_complete({"raw_members": facts})
         and count_reconciled(proof, expected_count, scanned_count,
                              allow_zero_visible=True)
     )
-    return buckets, complete
+    return facts, complete
 
 
-def verified_members(
-    proof, row_date, observed_date=None, *,
-    page=CLASS_COMPONENTS, legacy_series=False, member_targets=None,
-    page_stamp=None, allow_unmapped_parent_match=True,
-    calendar_proofs=None, report_day=None, directory=False, subpool_spec=None,
-    class_direction=None, legacy_unnamed_futures=False,
+def extract_raw_members(
+    proof, row_date, observed_date=None, *, page=CLASS_COMPONENTS, legacy_series=False,
+    page_stamp=None, directory=False, subpool_spec=None, class_direction=None,
+    legacy_unnamed_futures=False,
 ):
     members = proof.get("members")
     observed = instant(proof.get("observed_at"))
@@ -2097,34 +1833,32 @@ def verified_members(
         or not board_text(proof.get("source"))
         or valid_date(row_date) is None or max_date is None
     ):
-        return dict.fromkeys(MEMBER_BUCKETS, {}), False
+        return {}, False
     if directory or page == SUBPOOL_COMPONENTS:
         if page_stamp is None:
-            return dict.fromkeys(MEMBER_BUCKETS, {}), False
-        return verified_subpool_rows(
-            proof, row_date, max_date, page_stamp, report_day, observed,
-            member_targets=member_targets, calendar_proofs=calendar_proofs,
-            directory=directory, spec=subpool_spec,
-            allow_unmapped_parent_match=allow_unmapped_parent_match,
+            return {}, False
+        return extract_raw_subpool_rows(
+            proof, row_date, max_date, page_stamp, directory=directory,
+            spec=subpool_spec,
         )
     page_date = page_stamp.date().isoformat() if page_stamp is not None else None
     section_counts = None
     require_hit_detail = False
     if page == CLASS_COMPONENTS:
         if not valid_subpool_directory_fields(proof):
-            return dict.fromkeys(MEMBER_BUCKETS, {}), False
+            return {}, False
         require_hit_detail = direct_class_needs_direction(proof)
         if require_hit_detail and class_direction not in TARGET_SIGNAL:
-            return dict.fromkeys(MEMBER_BUCKETS, {}), False
+            return {}, False
         if "section_groups" in proof:
             section_counts = group_counts(proof["section_groups"])
             if section_counts is None:
-                return dict.fromkeys(MEMBER_BUCKETS, {}), False
+                return {}, False
     check_expiry = page == SERIES_COMPONENTS and not legacy_series
     expiry_counts = expiry_group_counts(proof) if check_expiry else {}
     if expiry_counts is None:
-        return dict.fromkeys(MEMBER_BUCKETS, {}), False
-    buckets = {field: {} for field in MEMBER_BUCKETS}
+        return {}, False
+    facts = {}
     rows = [
         (tuple(row[field] for field in IDENTITY), row)
         for row in members
@@ -2214,29 +1948,17 @@ def verified_members(
             if not board_text(expiry) or expiry not in expiry_counts:
                 continue
             fact["expiry_group"] = expiry
-        if data_date is None and withdrawn:
-            if page_date is not None and row_date <= page_date:
-                buckets["missing_date_proof_members"][identity] = fact | {
-                    "data_date": None, "status": "missing_date_proof",
-                    "applicable": False,
-                }
+        if data_date is None and (
+            series_manifest or not page_date or row_date > page_date
+        ):
             continue
-        if data_date is None and (series_manifest or page_date is None):
-            continue
-        bucket, date_fields = resolve_member_date_status(
-            proof, row["market"], data_date, row_date, member_targets=member_targets,
-            page_stamp=page_stamp, calendar_proofs=calendar_proofs,
-            report_day=report_day, observed=observed,
-            allow_unmapped_parent_match=allow_unmapped_parent_match,
-            has_detail_source=(
-                row["removed"] or withdrawn or page == SERIES_COMPONENTS
-                or board_text(row.get("detail_source"))
-            ),
+        fact.update(
+            source=row["source"], data_date=data_date,
+            has_detail_source=board_text(row.get("detail_source")),
         )
-        if bucket is not None:
-            buckets[bucket][identity] = fact | date_fields
-    quarantine_member_conflicts(buckets, conflicts)
-    scanned_count = sum(map(len, buckets.values()))
+        facts[identity] = fact
+    mark_member_conflicts(facts, conflicts)
+    scanned_count = len(facts)
     expected_count = proof.get("member_count")
     if section_counts is not None and "member_count" not in proof:
         expected_count = sum(section_counts.values())
@@ -2244,9 +1966,9 @@ def verified_members(
         not raw_conflicting and not alias_conflicting and scanned_count == len(members)
         and not any(
             fact.get("withdrawn") is True and fact.get("data_date") is None
-            for fact in buckets["missing_date_proof_members"].values()
+            for fact in facts.values()
         )
-        and member_strengths_complete(buckets)
+        and member_strengths_complete({"raw_members": facts})
         and count_reconciled(
             proof, expected_count, scanned_count, allow_zero_visible=True,
         )
@@ -2254,16 +1976,98 @@ def verified_members(
     if section_counts is not None:
         actual = Counter(
             fact["section_group"]
-            for rows in buckets.values() for fact in rows.values()
+            for fact in facts.values()
         )
         complete = complete and actual == Counter(section_counts)
     if check_expiry:
         actual = Counter(
             fact["expiry_group"]
-            for rows in buckets.values() for fact in rows.values()
+            for fact in facts.values()
         )
         complete = complete and actual == Counter(expiry_counts)
-    return buckets, complete
+    return facts, complete
+
+
+def project_member_applicability(
+    proof, raw, row_date, *, page=CLASS_COMPONENTS, member_targets=None,
+    page_stamp=None, allow_unmapped_parent_match=True, calendar_proofs=None,
+    report_day=None, directory=False,
+):
+    observed = instant(proof.get("observed_at"))
+    buckets = {field: {} for field in MEMBER_BUCKETS}
+    board_date_verified = valid_market_calendar(
+        "BOARD", row_date, (calendar_proofs or {}).get("BOARD"), report_day, observed,
+    )
+    for identity, fact in raw.items():
+        market = identity[0]
+        data_date = fact["data_date"]
+        if fact.get("status") == CONFLICTING_IDENTITY:
+            buckets["stale_members"][identity] = fact | {"applicable": False}
+            continue
+        if fact.get("withdrawn") is True and data_date is None:
+            buckets["missing_date_proof_members"][identity] = fact | {
+                "status": "missing_date_proof", "applicable": False,
+            }
+            continue
+        expected = member_target_for_market(member_targets or {}, market, row_date)
+        calendar = close_floor_proof(
+            calendar_proofs, market, expected, report_day, observed,
+        )
+        bucket, date_fields = resolve_member_date_status(
+            proof, market, data_date, row_date, member_targets=member_targets,
+            page_stamp=page_stamp, calendar_proofs=calendar_proofs,
+            report_day=report_day,
+            observed=observed, allow_unmapped_parent_match=allow_unmapped_parent_match,
+            has_detail_source=(
+                fact["removed"] or fact.get("withdrawn") is True
+                or page == SERIES_COMPONENTS or fact["has_detail_source"]
+            ),
+            directory=directory, subpool=page == SUBPOOL_COMPONENTS,
+        )
+        if bucket is None:
+            bucket, date_fields = "missing_date_proof_members", {
+                "status": "missing_date_proof", "applicable": False,
+            }
+        missing_calendar = not calendar and bucket == "members" and (
+            cash_calendar_market(market) in SUPPORTED_DIRECTORY_MARKETS
+            and not directory and expected == row_date and not member_targets
+            and not board_date_verified
+        )
+        if missing_calendar:
+            bucket, date_fields = "missing_date_proof_members", {
+                "status": "missing_date_proof", "applicable": False,
+            }
+        buckets[bucket][identity] = fact | date_fields | {
+            "calendar_verified": bool(calendar) and bucket == "members",
+            "calendar_invalidation_reason": date_fields.get(
+                "calendar_invalidation_reason",
+                "calendar_missing" if missing_calendar else
+                None if calendar and bucket == "members"
+                else "unverified_market_calendar",
+            ),
+        }
+        if bucket != "members" and page == SUBPOOL_COMPONENTS:
+            buckets[bucket][identity]["hit"] = False
+    return buckets
+
+
+def verified_members(
+    proof, row_date, observed_date=None, *, page=CLASS_COMPONENTS,
+    legacy_series=False, member_targets=None, page_stamp=None,
+    allow_unmapped_parent_match=True, calendar_proofs=None, report_day=None,
+    directory=False, subpool_spec=None, class_direction=None,
+    legacy_unnamed_futures=False,
+):
+    raw, complete = extract_raw_members(
+        proof, row_date, observed_date, page=page, legacy_series=legacy_series,
+        page_stamp=page_stamp, directory=directory, subpool_spec=subpool_spec,
+        class_direction=class_direction, legacy_unnamed_futures=legacy_unnamed_futures,
+    )
+    return project_member_applicability(
+        proof, raw, row_date, page=page, member_targets=member_targets,
+        page_stamp=page_stamp, allow_unmapped_parent_match=allow_unmapped_parent_match,
+        calendar_proofs=calendar_proofs, report_day=report_day, directory=directory,
+    ), complete
 
 
 def serialize_member_buckets(buckets):
@@ -2275,23 +2079,68 @@ def serialize_member_buckets(buckets):
     }
 
 
+def serialize_raw_members(raw):
+    return [dict(zip(IDENTITY, identity), **fact) for identity, fact in raw.items()]
+
+
+def raw_withdrawal_buckets(raw):
+    return {
+        "members": {key: value for key, value in raw.items()
+                    if value.get("status") != CONFLICTING_IDENTITY},
+        "stale_members": {key: value for key, value in raw.items()
+                          if value.get("status") == CONFLICTING_IDENTITY},
+        "missing_date_proof_members": {},
+    }
+
+
+def live_candidate_members(buckets, raw, parent):
+    if not parent.get("calendar_verified"):
+        return serialize_raw_members({
+            identity: member | {"calendar_verified": False}
+            for identity, member in raw.items()
+            if member.get("status") != CONFLICTING_IDENTITY
+        })
+    eligible = buckets["members"] | {
+        identity: fact
+        for identity, fact in buckets["missing_date_proof_members"].items()
+        if fact.get("calendar_invalidation_reason") == "close_floor_not_met"
+    }
+    return serialize_raw_members(eligible)
+
+
 def drilldown_candidates(
     members, group, direction, *, subpool=None, subpool_identity=None,
     proxy_mode="direct", delivery_path=None,
 ):
-    return [
-        (candidate | {
-            "path": delivery_path, "name": member.get("name"),
-            "signals": member["signals"],
-        } if delivery_path is not None else candidate)
-        for member in members
-        if member.get("instrument_type") != "option_series"
-        and member.get("requires_series_drilldown") is not True
-        and (candidate := classify_candidate_channel(
+    candidates = []
+    for member in members:
+        if member.get("instrument_type") == "option_series" or member.get(
+            "requires_series_drilldown",
+        ) is True:
+            continue
+        candidate = classify_candidate_channel(
             member, group=group, direction=direction, subpool=subpool,
             subpool_identity=subpool_identity, proxy_mode=proxy_mode,
-        )) is not None
-    ]
+        )
+        if candidate is None:
+            continue
+        if member.get("calendar_verified") is False:
+            invalidation = member.get("calendar_invalidation_reason")
+            side = "short" if direction == "short" else "long"
+            candidate.update(
+                channel="read_only", execution_mode="read_only",
+                action=f"observe_{side}",
+                reason=(
+                    "close_floor_not_met"
+                    if invalidation == "close_floor_not_met"
+                    else "unverified_market_calendar_read_only"
+                ),
+            )
+        if delivery_path is not None:
+            candidate.update(path=delivery_path, name=member.get("name"),
+                             signals=member["signals"])
+        candidates.append(candidate)
+    return candidates
 
 
 def required_option_series_identities(facts, direction=None):
@@ -2412,87 +2261,56 @@ def withdraw_series_from_partial_manifest(progress, buckets, direction):
             progress["series_records"].pop(name, None)
 
 
-def daily_boards(state_path, day, before):
-    for report_day in (day, (date.fromisoformat(day) - timedelta(days=1)).isoformat()):
-        path = state_path.parent / report_day / "board-acquisition.json"
-        if not path.is_file():
-            continue
-        try:
-            raw = path.read_bytes()
-            value = json.loads(raw)
-            receipt_path = path.with_name("daily-completion.json")
-            completion = json.loads(receipt_path.read_bytes())
-        except (OSError, ValueError):
-            continue
-        if not isinstance(value, dict) or not isinstance(completion, dict):
-            continue
-        acquisition = completion.get("acquisition")
-        if not (
-            isinstance(acquisition, dict)
-            and acquisition.get("visual_status") in {"partial", "complete"}
-            and acquisition.get("proof_sha256") == hashlib.sha256(raw).hexdigest()
-            and completion.get("report_date") == report_day
-            and board_text(value.get("launch"))
-            and completion.get("launch") == value["launch"]
-        ):
-            continue
-        observed = instant(value.get("observed_at"))
-        timestamp = page_time(value)
-        if (
-            visual_scope(value) and value.get("mode") == "fresh"
-            and value.get("report_date") == report_day
-            and value.get("attempted") is True
-            and observed is not None and timestamp is not None
-            and timestamp <= observed < before
-            and isinstance(value.get("rows"), list)
-        ):
-            yield value
+def layer1_history_pools(state_path, day, *, recovering=False):
+    previous_day = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+    for report_day in (day, previous_day):
+        path = daily_pool_dir(state_path.parent, report_day)
+        if report_day == day and recovering:
+            yield report_day, load_interrupted_writer_pool(state_path.parent, day)
+        else:
+            yield report_day, read_visual_pool(path, report_day)
 
 
-def prior_members(args, name, candidate, observed):
+def layer1_history_boards(state_path, day, before, *, recovering=False):
+    for report_day, pool in layer1_history_pools(
+        state_path, day, recovering=recovering,
+    ):
+        end = report_window_end(report_day)
+        start = end - timedelta(days=1)
+        for board in eligible_observations(
+            pool["board_observations"], start, end, before,
+        ):
+            if instant(board["observed_at"]) < before:
+                yield board
+
+
+def layer1_prior_members(args, name, candidate, observed):
     matching = []
-    for board in daily_boards(args.state, args.day, observed):
-        rows = [
-            row
-            for row in board["rows"]
-            if isinstance(row, dict) and row.get("name") == name
-        ]
-        if len(rows) != 1:
-            continue
-        [row] = rows
-        row_date = valid_date(row.get("row_date"))
-        if row_date is None or row_date > candidate["row_date"]:
-            continue
-        lists = board.get("hourly_comparison_members", [])
-        if not isinstance(lists, list):
-            continue
-        for proof in lists:
-            if not isinstance(proof, dict) or proof.get("group") != name:
+    for report_day, pool in layer1_history_pools(
+        args.state, args.day, recovering=getattr(args, "unsealed_commit", False),
+    ):
+        for scan in pool["member_observations"]:
+            at = instant(scan["observed_at"])
+            complete = scan.get("raw_complete", scan["complete"])
+            if (
+                scan["group"] != name or at >= observed
+                or scan["row_date"] > candidate["row_date"]
+                or (not complete and report_day == args.day and (
+                    scan["version"], scan["row_date"],
+                ) == (candidate["version"], candidate["row_date"]))
+                or (report_day != args.day and not complete)
+            ):
                 continue
-            at = instant(proof.get("observed_at"))
-            if at and instant(board["observed_at"]) <= at < observed:
-                member_targets = proof.get("member_targets")
-                if member_targets is not None and not isinstance(member_targets, dict):
-                    continue
-                page_stamp = instant(proof.get("page_timestamp"))
-                if page_stamp is not None and page_stamp > at:
-                    continue
-                matching.append((at, verified_members(
-                    proof, row_date, at.date().isoformat(),
-                    member_targets=member_targets or None,
-                    allow_unmapped_parent_match=allows_unmapped_parent_match(
-                        {"market": row.get("market")} | proof, row_date, member_targets,
-                    ),
-                    page_stamp=page_stamp,
-                    calendar_proofs=proof.get("target_evidence"),
-                    report_day=board["report_date"],
-                )))
+            matching.append((at, report_day, scan))
     if not matching:
         return {}, {}, False
-    buckets, complete = max(matching, key=lambda item: item[0])[1]
-    return buckets["members"], buckets["stale_members"] | buckets[
-        "missing_date_proof_members"
-    ], complete
+    at, _, scan = max(matching, key=lambda item: item[0])
+    raw, complete = extract_raw_members(
+        scan, scan["row_date"], at.date().isoformat(),
+        page_stamp=instant(scan["page_timestamp"]),
+        legacy_unnamed_futures="subpool_directory" not in scan,
+    )
+    return raw, {}, scan.get("raw_complete", scan["complete"]) and complete
 
 
 def member_changes(
@@ -2517,7 +2335,8 @@ def member_changes(
             if fields:
                 row.update(kind="changed", fields=fields)
         elif (
-            old or (old_stale and (old_stale["removed"] or old_stale.get("withdrawn")))
+            (old and (old["removed"] or old.get("withdrawn") is True))
+            or (old_stale and (old_stale["removed"] or old_stale.get("withdrawn")))
             or (old_stale is None and complete and previous_complete)
         ):
             row["kind"] = "added"
@@ -2538,32 +2357,13 @@ def component_page_version_valid(
 ):
     if page_stamp is None or page_stamp > observed:
         return False
-    member_targets = candidate.get("member_targets")
-    expected_dates = (
-        {target for target in member_targets.values() if target is not None}
-        if member_targets is not None
-        else {candidate["row_date"]}
-    )
-    if not expected_dates:
+    if page_stamp.date().isoformat() < candidate["row_date"]:
         return False
-    target = max(candidate["row_date"], min(expected_dates))
-    page_day = page_stamp.date().isoformat()
-    if page_day < target:
-        return False
-    market = candidate.get("market")
-    calendar = close_floor_proof(
-        candidate.get("target_evidence"), market, target, report_day, observed,
-    )
-    floor = market_component_floor(market, target, group=group, proof=calendar)
-    if market is not None and floor is None and stale_watermark is not None:
+    market = cash_calendar_market(candidate.get("market"))
+    if market is not None and market not in DAYTIME_CLOSE_MARKETS and stale_watermark:
         stale_page = instant(stale_watermark)
-        if stale_page is None or page_stamp <= stale_page:
-            return False
-    if market is None and page_day == target:
-        basis = (date.fromisoformat(report_day) - timedelta(days=1)).isoformat()
-        if target == basis:
-            floor = datetime.fromisoformat(f"{target}T15:00:00+08:00")
-    return floor is None or page_stamp >= floor
+        return stale_page is not None and page_stamp > stale_page
+    return True
 
 
 def complete_member_scan(
@@ -2572,7 +2372,7 @@ def complete_member_scan(
 ):
     version, row_date = candidate["version"], candidate["row_date"]
     targets = candidate.get("member_targets")
-    state["completed"][name] = version
+    state.setdefault("completed", {})[name] = version
     directions = state.setdefault("completed_directions", {})
     class_directions = scope.setdefault("class_completed_directions", {})
     manifest_times = state.setdefault("completed_manifest_at", {})
@@ -2680,8 +2480,7 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
     ):
         return {"status": "unverified", "complete": False}
     if progress and not revalidate_pending_scan(
-        progress, name, None, args.day, observed, candidate.get("target_evidence"),
-        records_key="subpool_records",
+        progress, records_key="subpool_records",
     ):
         tracker.pop(name, None)
         candidate.pop("subpools", None)
@@ -2715,15 +2514,18 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         if payload.get("subpool_identity") != spec["identity"]:
             return {"status": "unverified", "complete": False}
     row_date, targets = candidate["row_date"], candidate.get("member_targets")
-    buckets, scan_complete = verified_members(
+    raw, scan_complete = extract_raw_members(
         payload, row_date, observed.date().isoformat(), page=page,
-        member_targets=targets,
-        allow_unmapped_parent_match=candidate.get("lagging_composite") is not True,
-        page_stamp=page_stamp, calendar_proofs=candidate.get("target_evidence"),
-        report_day=args.day, directory=directory, subpool_spec=spec,
+        page_stamp=page_stamp, directory=directory, subpool_spec=spec,
     )
-    if directory and buckets["missing_date_proof_members"]:
-        scan_complete = False
+    buckets = project_member_applicability(
+        payload | {"explicit_composite": candidate.get("explicit_composite", False)},
+        raw, row_date, page=page, member_targets=targets,
+        allow_unmapped_parent_match=(candidate.get("explicit_composite", False)
+                                     and not candidate.get("lagging_composite")),
+        page_stamp=page_stamp, calendar_proofs=candidate.get("target_evidence"),
+        report_day=args.day, directory=directory,
+    )
     if (
         directory and not scan_complete and progress and scope_changed
         and board_text(payload.get("source"))
@@ -2732,13 +2534,13 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         candidate.pop("subpools", None)
         progress = {}
         invalidated_manifest = True
-    facts = buckets["members"]
+    facts = raw
     page_record = [page_stamp.isoformat(), subpool_close_pairs(candidate, facts)]
     if directory and not scan_complete and progress and not scope_changed:
         if directory_has_ambiguous_names(payload):
             progress["unconfirmed_roster_expansion"] = True
         withdraw_subpools_from_partial_directory(
-            progress, buckets, candidate["direction"],
+            progress, raw_withdrawal_buckets(raw), candidate["direction"],
         )
         tracker[name] = candidate["subpools"] = progress
     elif directory and scan_complete:
@@ -2790,10 +2592,12 @@ def subpool_observation(state, scope, args, payload, candidate, page_stamp, obse
         status = "complete" if complete else "subpools_pending"
     result = {
         "status": status, "complete": complete, "changes": [],
+        "raw_complete": scan_complete,
+        "raw_members": serialize_raw_members(raw),
         "pending_subpools": pending,
     } | serialize_member_buckets(buckets)
     result["drilldown_candidates"] = [] if directory else drilldown_candidates(
-        result["members"], name, candidate["direction"]
+        live_candidate_members(buckets, raw, candidate), name, candidate["direction"]
         if spec["proxy_mode"] == "direct" else "inverse_long",
         subpool=subpool, subpool_identity=spec["identity"],
         proxy_mode=spec["proxy_mode"],
@@ -2819,7 +2623,7 @@ def members_observation(state, args, payload, observed):
     proof_version = payload.get("class_version")
     page_stamp = page_time(payload)
     scope = read_probe_scope(state, args)
-    stale_watermark = scope.get("stale_class_watermarks", {}).get(name)
+    stale_watermark = raw_class_watermark(scope, name, candidate["row_date"])
     if (
         not component_page_version_valid(
             candidate, page_stamp, observed, args.day, stale_watermark, group=name,
@@ -2858,8 +2662,7 @@ def members_observation(state, args, payload, observed):
     parent_scan = candidate.get("series") or {}
     market = candidate["market"]
     if parent_scan and not revalidate_pending_scan(
-        parent_scan, name, market, args.day, observed, candidate.get("target_evidence"),
-        records_key="series_records",
+        parent_scan, records_key="series_records",
     ):
         series_progress.pop(name, None)
         candidate.pop("series", None)
@@ -2890,22 +2693,24 @@ def members_observation(state, args, payload, observed):
         and observed >= direction_since
     ):
         class_direction = candidate.get("direction")
-    buckets, scan_complete = verified_members(
+    scan_page = SERIES_COMPONENTS if page == SERIES_COMPONENTS else CLASS_COMPONENTS
+    raw, scan_complete = extract_raw_members(
         payload, candidate["row_date"], observed.date().isoformat(),
-        page=SERIES_COMPONENTS if page == SERIES_COMPONENTS else CLASS_COMPONENTS,
-        member_targets=member_targets,
-        allow_unmapped_parent_match=candidate.get("lagging_composite") is not True,
-        page_stamp=page_stamp,
-        calendar_proofs=candidate.get("target_evidence"), report_day=args.day,
-        class_direction=class_direction,
+        page=scan_page, page_stamp=page_stamp, class_direction=class_direction,
     )
-    facts = buckets["members"]
-    member_dates = {
-        (market, fact.get("data_date") or member_target_for_market(
-            member_targets or {}, market, candidate["row_date"],
-        ))
-        for (market, _, _), fact in facts.items()
-    }
+    buckets = project_member_applicability(
+        payload | {"explicit_composite": candidate.get("explicit_composite", False)},
+        raw, candidate["row_date"], page=scan_page,
+        member_targets=member_targets,
+        allow_unmapped_parent_match=(candidate.get("explicit_composite", False)
+                                     and not candidate.get("lagging_composite")),
+        page_stamp=page_stamp, calendar_proofs=candidate.get("target_evidence"),
+        report_day=args.day,
+    )
+    facts = raw
+    member_dates = {(market, fact["data_date"])
+                    for (market, _, _), fact in facts.items()
+                    if fact["data_date"] is not None}
     pairs = (
         [[market, candidate["row_date"]]]
         if market is not None else sorted(member_dates)
@@ -2967,18 +2772,17 @@ def members_observation(state, args, payload, observed):
                 parent_scan = {}
         elif page == CLASS_COMPONENTS and parent_scan:
             withdraw_series_from_partial_manifest(
-                parent_scan, buckets, candidate["direction"],
+                parent_scan, raw_withdrawal_buckets(raw), candidate["direction"],
             )
             parent_scan["latest_observed_at"] = observed.isoformat()
             pending = unfinished_drilldowns(parent_scan)
             candidate["series"] = series_progress[name] = parent_scan
-        previous, previous_stale, previous_complete = prior_members(
+        previous, previous_stale, previous_complete = layer1_prior_members(
             args, name, candidate, observed,
         )
         changes = member_changes(
             facts, scan_complete, previous, previous_complete,
-            buckets["stale_members"] | buckets["missing_date_proof_members"],
-            previous_stale,
+            previous_stale=previous_stale,
         )
     if page in (CLASS_COMPONENTS, SERIES_COMPONENTS) and board_text(
         payload.get("source"),
@@ -3002,7 +2806,8 @@ def members_observation(state, args, payload, observed):
             if page == SERIES_COMPONENTS else [page_record]
         )
         complete_member_scan(
-            state, scope, name, candidate, page_records, direction=class_direction,
+            state, scope, name, candidate, page_records,
+            direction=candidate["direction"],
             manifest_observed_at=observed.isoformat() if class_direction else None,
         )
     status = (
@@ -3011,10 +2816,12 @@ def members_observation(state, args, payload, observed):
     result = {
         "status": status,
         "complete": complete,
+        "raw_complete": scan_complete,
+        "raw_members": serialize_raw_members(raw),
         "changes": changes,
     } | serialize_member_buckets(buckets)
     result["drilldown_candidates"] = drilldown_candidates(
-        result["members"], name, candidate["direction"],
+        live_candidate_members(buckets, raw, candidate), name, candidate["direction"],
     )
     if pending:
         result["pending_series"] = pending
@@ -3331,19 +3138,14 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         record["market"] = market
         if candidate.get("lagging_composite"):
             record["lagging_composite"] = True
-        if market is not None:
-            scope = read_probe_scope(state, args)
-            name = record["group"]
-            stale_watermark = scope.get("stale_class_watermarks", {}).get(name)
-            calendar = close_floor_proof(
-                candidate.get("target_evidence"), market, candidate["row_date"],
-                args.day, observed,
-            )
-            floor = market_component_floor(
-                market, candidate["row_date"], group=name, proof=calendar,
-            )
-            if floor is None and stale_watermark is not None:
-                record["stale_watermark"] = stale_watermark
+        stale_watermark = raw_class_watermark(read_probe_scope(state, args),
+                                               record["group"], candidate["row_date"])
+        if stale_watermark is not None:
+            record["stale_watermark"] = stale_watermark
+        record["direction"] = candidate["direction"]
+        record["calendar_verified"] = candidate.get("calendar_verified", False)
+        record["raw_complete"] = result["raw_complete"]
+        record["explicit_composite"] = candidate.get("explicit_composite", False)
         if "member_targets" in candidate:
             record["member_targets"] = candidate["member_targets"]
         if "target_evidence" in candidate:
@@ -3400,7 +3202,7 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
                 *MEMBER_RISK_FLAGS,
             )
         rows = []
-        for row in (row for field in MEMBER_BUCKETS for row in result.get(field, ())):
+        for row in result["raw_members"]:
             normalized = select_fields(row, member_fields)
             if row.get("status") == CONFLICTING_IDENTITY:
                 normalized["status"] = CONFLICTING_IDENTITY
@@ -3408,12 +3210,17 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
                 normalized["source"] = sources[tuple(row[field] for field in IDENTITY)]
             rows.append(normalized)
         record.update(version=candidate["version"], row_date=candidate["row_date"],
-                      complete=status != "partial", members=rows)
+                      complete=result["raw_complete"] and record["calendar_verified"],
+                      members=rows)
     else:
         return
     record.update(
         page_timestamp=page_time(payload).isoformat(), observed_at=observed.isoformat(),
     )
+    if getattr(args, "capture_authorized", False):
+        record.update(
+            frame_schema=2, capture_slot=args.slot, capture_launch=args.launch,
+        )
     if observed < launched_at:
         raise ValueError("invalid visual evidence timestamp")
     path = daily_pool_dir(args.state.parent, args.day)
@@ -3439,7 +3246,9 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
         member_page=SUBPOOL_COMPONENTS, stale_watermarks=stale_watermarks,
         board_markets=board_markets,
     )
-    write_pool_record(path, args.day, kind, record)
+    committed = write_pool_record(path, args.day, kind, record)
+    return {"kind": kind, "file": committed.name,
+            "sha256": hashlib.sha256(private_bytes(committed)).hexdigest()}
 
 
 def valid_member_targets(targets, at):
@@ -3458,28 +3267,15 @@ def valid_member_targets(targets, at):
 def pool_stale_class_watermarks(boards, report_day):
     watermarks = {}
     for board in boards:
-        targets = board.get("member_targets", {})
-        if not targets:
-            continue
-        calendars = board.get("target_evidence")
         observed = instant(board["observed_at"])
         page = instant(board["page_timestamp"])
         for row in board["rows"]:
-            market = row.get("market")
-            target = member_target_for_market(targets, market)
-            row_date = row.get("row_date")
-            name = row["name"]
-            calendar = close_floor_proof(
-                calendars, market, target, report_day, observed,
-            )
-            if (
-                market is not None and target and row_date and row_date < target
-                and board_text(row.get("source"))
-                and market_component_floor(
-                    market, target, group=name, proof=calendar,
-                ) is None
-            ):
-                watermarks.setdefault(name, []).append((observed, page))
+            market = cash_calendar_market(row.get("market"))
+            row_date = valid_date(row.get("row_date"))
+            if (market is not None and market not in DAYTIME_CLOSE_MARKETS
+                and row_date and board_text(row.get("source"))):
+                history = watermarks.setdefault(row["name"], [])
+                history.append((observed, page, row_date))
     return watermarks
 
 
@@ -3508,6 +3304,7 @@ def eligible_observations(
         if not (
             at is not None and launched <= at < end and page is not None and page <= at
             and type(record.get("complete")) is bool
+            and type(record.get("raw_complete", record["complete"])) is bool
         ):
             raise ValueError("invalid visual evidence timestamp or completeness")
         if member_page is not None:
@@ -3562,7 +3359,8 @@ def eligible_observations(
             if stale_watermarks and effective_market is not None:
                 readings = stale_watermarks.get(record["group"], ())
                 latest_board = max(
-                    (stamp for observed, stamp in readings if observed <= at),
+                    (stamp for observed, stamp, day in readings
+                     if observed <= at and day < row_date),
                     default=None,
                 )
                 if latest_board is not None and (
@@ -3653,14 +3451,9 @@ def eligible_observations(
                     or record.get("expiry_group_schema") != 1
                 )
             )
-            buckets, complete = verified_members(
+            raw_members, complete = extract_raw_members(
                 record, row_date, at.date().isoformat(), page=member_page,
-                legacy_series=legacy_series, member_targets=member_targets,
-                allow_unmapped_parent_match=allows_unmapped_parent_match(
-                    scan_scope, row_date, member_targets,
-                ),
-                page_stamp=page,
-                calendar_proofs=record.get("target_evidence"), report_day=report_day,
+                legacy_series=legacy_series, page_stamp=page,
                 directory=directory, subpool_spec=subpool_spec,
                 class_direction=class_direction,
                 # Old pools used this type for unnamed outright futures.
@@ -3669,19 +3462,31 @@ def eligible_observations(
                     and "subpool_directory" not in record
                 ),
             )
-            if legacy_series or (record["complete"] and any(
+            buckets = project_member_applicability(
+                record, raw_members, row_date, page=member_page,
+                member_targets=member_targets, page_stamp=page,
+                allow_unmapped_parent_match=(
+                    record.get("explicit_composite", allows_unmapped_parent_match(
+                        scan_scope, row_date, member_targets,
+                    )) and not record.get("lagging_composite")
+                ),
+                calendar_proofs=record.get("target_evidence"), report_day=report_day,
+                directory=directory,
+            )
+            recorded_complete = record.get("raw_complete", record["complete"])
+            if legacy_series or (recorded_complete and any(
                 fact.get("status") == CONFLICTING_IDENTITY
                 for fact in buckets["stale_members"].values()
             )):
-                record = record | {"complete": False}
+                recorded_complete = False
             if (
                 sum(map(len, buckets.values())) != len(members)
-                or record["complete"] and not complete
+                or recorded_complete and not complete
                 or (
-                    member_page == CLASS_COMPONENTS and record["complete"]
+                    member_page == CLASS_COMPONENTS and recorded_complete
                     and not directory
                     and required_option_series_identities(
-                        buckets["members"], class_direction,
+                        raw_members, class_direction,
                     ) is None
                 )
             ):
@@ -3692,6 +3497,12 @@ def eligible_observations(
                     for row in members
                 }
                 record = record | ({"subpool_directory": True} if directory else {})
+                record["complete"] = recorded_complete
+                if "raw_complete" in record:
+                    record.update(
+                        raw_members=serialize_raw_members(raw_members),
+                        complete=recorded_complete,
+                    )
                 if class_direction is not None:
                     record["direction"] = class_direction
                 for field, rows in buckets.items():
@@ -3820,13 +3631,25 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
         ),
     )
     first_pages, first_rows, direction_history = {}, {}, {}
+    seen, withdrawn_classes = {}, {}
     for record in observed_boards:
         page, at = record["page_timestamp"], record["observed_at"]
         first_pages.setdefault(page, at)
+        if record["complete"] and record.get("page_indicator") in (None, "green"):
+            visible = {row["name"] for row in record["rows"]}
+            for name in seen.keys() - visible:
+                if name not in withdrawn_classes:
+                    direction_history.setdefault(name, []).append(
+                        board_withdrawal_epoch(at, page),
+                    )
+                    withdrawn_classes[name] = (seen[name], record)
+            for name in visible:
+                withdrawn_classes.pop(name, None)
         for row in record["rows"]:
             name, row_date = row["name"], row.get("row_date")
             row_key = tuple(class_version_key(row, page))
             first_rows.setdefault((name, *row_key, row_date), at)
+            seen[name] = row | {"version_key": list(row_key), "page_timestamp": page}
             if (
                 board_text(row.get("source"))
                 and settled_indicator(row)
@@ -3915,7 +3738,7 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
     if calendar_boards:
         latest_targets = calendar_boards[-1]["member_targets"]
         for row in rows.values():
-            if row.get("market") is None:
+            if is_explicit_composite(row):
                 row["member_targets"] = latest_targets
         proofs, proof_times, targets, withdrawn_families = {}, {}, {}, set()
         conflicting_families = set()
@@ -3970,7 +3793,9 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
             (latest["observed_at"], *(row["observed_at"] for row in rows.values())),
             key=instant,
         ),
-    } | calendar_context, baseline
+    } | calendar_context | (
+        {"withdrawn_class_observations": withdrawn_classes} if daily_delivery else {}
+    ), baseline
 
 
 def scan_meets_close_floor(scan, market, report_day, proofs, proof_times):
@@ -4008,7 +3833,8 @@ def subpool_scan_specs(scan, parent):
             return {}
         direction = strength_direction(strength)
     return required_subpool_specs({
-        tuple(row[field] for field in IDENTITY): row for row in scan["members"]
+        tuple(row[field] for field in IDENTITY): row
+        for row in scan.get("raw_members", scan["members"])
     }, direction)
 
 
@@ -4104,13 +3930,13 @@ def manifest_member_withdrawn(
 ):
     key = candidate_member_identity(member)
     for record in readings:
-        if any(
+        if "raw_members" not in record and any(
             candidate_member_identity(row) == key
             for field in ("stale_members", "missing_date_proof_members")
             for row in record.get(field, ())
         ):
             return True
-        for row in record["members"]:
+        for row in record.get("raw_members", record["members"]):
             if candidate_member_identity(row) != key:
                 continue
             observed_date = row.get("data_date")
@@ -4120,6 +3946,7 @@ def manifest_member_withdrawn(
                 original_date = original_date or expected_date
             if (
                 row.get("removed") is True or row.get("withdrawn") is True
+                or row.get("status") == CONFLICTING_IDENTITY
                 or observed_date != original_date
             ):
                 return True
@@ -4205,6 +4032,9 @@ def daily_member_gaps(readings, direction, path, selected=()):
             reason = "member_withdrawn"
         elif (
             bucket in {"stale_members", "missing_date_proof_members"}
+            and member.get("calendar_invalidation_reason") not in {
+                "calendar_missing", "close_floor_not_met",
+            }
             and direction in TARGET_SIGNAL
             and TARGET_SIGNAL[direction] in member.get("signals", ())
             and member.get("removed") is False
@@ -4229,7 +4059,8 @@ def project_subpool_coverage(
     specs = subpool_scan_specs(scan, parent) if scan["complete"] else {}
     scan_direction = scan.get("direction") or verified_parent_direction(parent or {})
     directory_members = {
-        tuple(row[field] for field in IDENTITY): row for row in scan["members"]
+        tuple(row[field] for field in IDENTITY): row
+        for row in scan.get("raw_members", scan["members"])
     }
     active_specs = dict(specs)
     roster_expanded = False
@@ -4239,7 +4070,8 @@ def project_subpool_coverage(
             active_specs = {}
             continue
         later_members = {
-            tuple(row[field] for field in IDENTITY): row for row in later["members"]
+            tuple(row[field] for field in IDENTITY): row
+            for row in later.get("raw_members", later["members"])
         }
         ambiguous = directory_ambiguous_names(later)
         if ambiguous or (
@@ -4272,7 +4104,10 @@ def project_subpool_coverage(
                 and record["target_signal"] == spec["target_signal"]
                 and record["proxy_mode"] == spec["proxy_mode"]
                 and subpool_directory_scope(record) == directory_scope
-                and record.get("member_targets") == scan.get("member_targets")
+                and (
+                    "raw_members" in record
+                    or record.get("member_targets") == scan.get("member_targets")
+                )
                 and all(record[field] == scan[field]
                         for field in ("group", "version", "row_date"))
                 and record["manifest_page_timestamp"] == manifest_page
@@ -4342,15 +4177,21 @@ def project_subpool_coverage(
         manifest_current and scan["complete"] and binding is not None and not pending
         and not roster_expanded and not scan.get("missing_date_proof_members")
     )
+    zero_hits = complete and not (direct_hits or inverse_hits) and not any(
+        leaf["missing_date_proof_members"] for leaf in matched.values()
+    )
     return {
         "complete": complete,
+        "calendar_revalidation_pending": any(
+            leaf.get("calendar_revalidation_pending") for leaf in matched.values()
+        ),
         "pending_subpools": pending,
         "drilldown_candidates": classified,
         "subpool_coverage": {
             "required_subpools": list(active_specs), "completed_subpools": completed,
             "pending_subpools": pending, "direct_hits": direct_hits,
             "inverse_proxy_hits": inverse_hits,
-            "zero_hit_complete": complete and not (direct_hits or inverse_hits),
+            "zero_hit_complete": zero_hits,
         } | directory_scope,
     } | ({
         "completed_at": max(completion_times, key=instant), "daily_gaps": daily_gaps,
@@ -4382,20 +4223,89 @@ def active_class_page_readings(readings):
     return active, False
 
 
+def reproject_member_calendar(scan, targets, proofs, invalidated, day, as_of):
+    if "raw_members" not in scan or not (targets or invalidated):
+        return scan
+    member_targets = merge_calendar_families(
+        scan.get("member_targets", {}), targets, invalidated,
+    ) | dict.fromkeys(invalidated)
+    calendar_proofs = merge_calendar_families(
+        scan.get("target_evidence", {}), proofs or {}, invalidated,
+    )
+    page, row_date = scan["page"], scan["row_date"]
+    if (member_targets == scan.get("member_targets", {})
+            and calendar_proofs == scan.get("target_evidence", {})):
+        return scan
+    raw = {tuple(row[field] for field in IDENTITY): {
+        key: value for key, value in row.items() if key not in IDENTITY
+    } for row in scan["raw_members"]}
+    buckets = project_member_applicability(
+        scan | {"observed_at": as_of}, raw, row_date, page=page,
+        member_targets=member_targets, page_stamp=instant(scan["page_timestamp"]),
+        allow_unmapped_parent_match=(
+            not scan.get("lagging_composite")
+            and (scan.get("explicit_composite") or (
+                scan.get("market") is not None and not scan.get("member_targets")
+            ))
+        ),
+        calendar_proofs=calendar_proofs, report_day=day,
+        directory=scan.get("subpool_directory") is True,
+    )
+    projected = serialize_member_buckets(buckets)
+    for rows in projected.values():
+        for row in rows:
+            row["observed_at"] = scan["observed_at"]
+    market = scan.get("market")
+    verified = (
+        any(row["calendar_verified"] for row in projected["members"])
+        if market is None else bool(close_floor_proof(
+            calendar_proofs, market, row_date, day, instant(as_of),
+        )) and not any(
+            row.get("calendar_invalidation_reason") == "close_floor_not_met"
+            for row in projected["missing_date_proof_members"]
+        )
+    )
+    current_ids = {
+        tuple(row[field] for field in IDENTITY) for row in projected["members"]
+        if row["calendar_verified"]
+    }
+    invalidated_proof = any(
+        row.get("calendar_verified") is True
+        and tuple(row[field] for field in IDENTITY) not in current_ids
+        for row in scan["members"]
+    )
+    return scan | projected | {
+        "calendar_verified": verified,
+        "calendar_revalidation_pending": invalidated_proof,
+    }
+
+
+def reproject_member_readings(readings, board, report_day):
+    if not board:
+        return readings
+    targets = board.get("calendar_targets", {})
+    proofs = board.get("calendar_proofs", {})
+    invalidated = invalidated_calendar_families(board)
+    proof_times = board.get("calendar_observed_by_market", {})
+    as_of = max((board["observed_at"], *proof_times.values()), key=instant)
+    return [
+        reproject_member_calendar(
+            scan, targets, proofs, invalidated, report_day,
+            max(as_of, scan["observed_at"], key=instant),
+        )
+        for scan in readings
+    ]
+
+
 def project_visual_classes(
     scans, board, series_scans, *, subpool_scans=(), report_day=None,
-    effective_proofs=None,
-    proof_times=None, effective_withdrawn=None, effective_targets=None,
     daily_delivery=False,
 ):
-    if effective_proofs is None and board:
-        effective_proofs = board.get("calendar_proofs")
-        proof_times = board.get("calendar_observed_by_market")
-    if effective_withdrawn is None:
-        effective_withdrawn = invalidated_calendar_families(board)
-    if effective_targets is None:
-        effective_targets = (board or {}).get("calendar_targets", {})
-    days_by_family = calendar_days_by_family(effective_targets)
+    context = board or {}
+    effective_proofs = context.get("calendar_proofs")
+    proof_times = context.get("calendar_observed_by_market")
+    effective_withdrawn = invalidated_calendar_families(board)
+    days_by_family = calendar_days_by_family(context.get("calendar_targets", {}))
     parents = {row["name"]: row for row in board["rows"]} if board else {}
     by_class = {}
     for scan in scans:
@@ -4413,7 +4323,7 @@ def project_visual_classes(
             if parent and scan["version"] == parent["version_key"]
             and scan["row_date"] == parent.get("row_date")
             and (
-                "member_targets" not in parent
+                "raw_complete" in scan or "member_targets" not in parent
                 or scan.get("member_targets") == parent["member_targets"]
             )
         ]
@@ -4425,12 +4335,13 @@ def project_visual_classes(
         latest_targets = scope_readings[-1].get("member_targets")
         active_readings, ambiguous_completion = active_class_page_readings([
             entry for entry in scope_readings
-            if entry.get("member_targets") == latest_targets
+            if "raw_complete" in entry or entry.get("member_targets") == latest_targets
         ])
         matching = [
             scan for scan in active_readings
             if (
-                not daily_delivery and not scan.get("subpool_directory")
+                not daily_delivery and "temperature" not in parent
+                and not scan.get("subpool_directory")
                 and not direct_class_needs_direction(scan)
                 or (
                     parent_direction is not None
@@ -4438,12 +4349,16 @@ def project_visual_classes(
                     and scan.get("direction", parent_direction) == parent_direction
                     and instant(scan["observed_at"]) >= direction_since
                 )
-            ) and named_market_target_matches(
-                scan.get("market", parent.get("market")), scan["row_date"],
-                days_by_family, effective_withdrawn,
-            ) and scan_meets_close_floor(
-                scan, scan.get("market", parent.get("market")), report_day,
-                effective_proofs, proof_times,
+            ) and (
+                "raw_complete" in scan or (
+                    named_market_target_matches(
+                        scan.get("market", parent.get("market")), scan["row_date"],
+                        days_by_family, effective_withdrawn,
+                    ) and scan_meets_close_floor(
+                        scan, scan.get("market", parent.get("market")), report_day,
+                        effective_proofs, proof_times,
+                    )
+                )
             )
         ] if bound and not ambiguous_completion else []
         candidates = matching or active_readings
@@ -4454,7 +4369,9 @@ def project_visual_classes(
             )
         result = select_fields(scan, (
             "complete", "version", "row_date", "page_timestamp", "observed_at",
-            "source", *MEMBER_BUCKETS, "lagging_composite",
+            "source", *MEMBER_BUCKETS, "lagging_composite", "raw_members",
+            "raw_complete",
+            "calendar_verified",
         )) | {"first_observed_at": candidates[0]["observed_at"]}
         result["drilldown_candidates"] = []
         if daily_delivery:
@@ -4466,7 +4383,7 @@ def project_visual_classes(
         matched_series_scans = {}
         if scan.get("subpool_directory"):
             def floor_valid(record):
-                return scan_meets_close_floor(
+                return "raw_members" in record or scan_meets_close_floor(
                     record, record.get("market", (parent or {}).get("market")),
                     report_day, effective_proofs, proof_times,
                 )
@@ -4482,7 +4399,8 @@ def project_visual_classes(
         elif scan["complete"]:
             series = scan_option_series_identities(scan, parent_direction)
             manifest_members = {
-                tuple(row[field] for field in IDENTITY): row for row in scan["members"]
+                tuple(row[field] for field in IDENTITY): row
+                for row in scan.get("raw_members", scan["members"])
             }
             active_series = dict(series)
             roster_expanded = False
@@ -4519,7 +4437,10 @@ def project_visual_classes(
                 record["series"]: record for record in series_scans
                 if record["complete"] and record["series"] in active_series
                 and record.get("series_identity") == active_series[record["series"]]
-                and record.get("member_targets") == scan.get("member_targets")
+                and (
+                    "raw_members" in record
+                    or record.get("member_targets") == scan.get("member_targets")
+                )
                 and all(
                     record[field] == scan[field]
                     for field in ("group", "version", "row_date")
@@ -4528,10 +4449,12 @@ def project_visual_classes(
                 == manifest_page
                 and record.get("manifest_observed_at", manifest_at) == manifest_at
                 and instant(record["observed_at"]) >= instant(manifest_at)
-                and scan_meets_close_floor(
-                    record,
-                    record.get("market", parent.get("market") if parent else None),
-                    report_day, effective_proofs, proof_times,
+                and (
+                    "raw_members" in record or scan_meets_close_floor(
+                        record,
+                        record.get("market", parent.get("market") if parent else None),
+                        report_day, effective_proofs, proof_times,
+                    )
                 )
             } if active_series and not conflict else {}
             pending = [
@@ -4550,9 +4473,19 @@ def project_visual_classes(
                     row for bucket, row in merged.values() if bucket == field
                 ]
         if matching and parent_ready and not scan.get("subpool_directory"):
+            too_early = [
+                row for row in result["missing_date_proof_members"]
+                if row.get("calendar_invalidation_reason") == "close_floor_not_met"
+            ]
             members = unsuperseded_candidate_members(
-                scan, active_readings, members=result["members"],
+                scan, active_readings, members=result["members"] + too_early,
             )
+            if scan.get("calendar_verified") is False and not members:
+                rows = [row | {"calendar_verified": False}
+                        for row in scan.get("raw_members", ())]
+                members = unsuperseded_candidate_members(
+                    scan, active_readings, members=rows,
+                )
             result["drilldown_candidates"] = drilldown_candidates(
                 members, name, parent_direction,
                 delivery_path=result.get("path"),
@@ -4587,9 +4520,16 @@ def project_visual_classes(
                         leaf["observed_at"] for leaf in matched_series_scans.values()
                     )), key=instant,
                 )
+        calendar_pending = result.pop("calendar_revalidation_pending", False)
         if parent is None:
             historical[name] = result | {"status": "historical"}
-        elif not matching:
+        elif (
+            not matching or scan.get("calendar_revalidation_pending")
+            or calendar_pending or any(
+                leaf.get("calendar_revalidation_pending")
+                for leaf in matched_series_scans.values()
+            )
+        ):
             classes[name] = result | {
                 "status": "pending_rescan", "complete": False, "pending_rescan": True,
                 "parent_version": parent["version_key"],
@@ -4605,7 +4545,8 @@ def project_visual_classes(
 
 def scan_option_series_identities(scan, direction=None):
     return required_option_series_identities({
-        tuple(row[field] for field in IDENTITY): row for row in scan["members"]
+        tuple(row[field] for field in IDENTITY): row
+        for row in scan.get("raw_members", scan["members"])
     }, direction)
 
 
@@ -4668,23 +4609,6 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
     boards = [
         record for record in all_boards if instant(record["observed_at"]) <= observed
     ]
-    stale_watermarks = pool_stale_class_watermarks(all_boards, args.day)
-    board_markets = pool_board_markets(all_boards)
-    member_scans = eligible_observations(
-        pool["member_observations"], start, end, observed,
-        member_page=CLASS_COMPONENTS, stale_watermarks=stale_watermarks,
-        board_markets=board_markets, board_records=all_boards,
-    )
-    series_scans = eligible_observations(
-        pool.get("series_observations", []), start, end, observed,
-        member_page=SERIES_COMPONENTS, stale_watermarks=stale_watermarks,
-        board_markets=board_markets,
-    )
-    subpool_scans = eligible_observations(
-        pool.get("subpool_observations", []), start, end, observed,
-        member_page=SUBPOOL_COMPONENTS, stale_watermarks=stale_watermarks,
-        board_markets=board_markets,
-    )
     projected, baseline = project_visual_board(boards, args.day)
     if baseline is None or projected["complete"] is not True:
         return "incomplete_baseline"
@@ -4732,162 +4656,46 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             require_temperature=require_temperature,
         )
     }
-    active = state.get("active", {})
+    if any(drilldown_candidate(
+        state, row, updated, class_version_key(row, current),
+        valid_date(row.get("row_date")), require_temperature=require_temperature,
+    ) for row in baseline["rows"] if (
+        row["name"] in eligible_classes
+        and row["name"] not in scope.get("passive_rank_classes", ())
+    )):
+        return "pending_candidates"
     board = baseline
-    effective_proofs = projected.get("calendar_proofs", {})
-    proof_times = projected.get("calendar_observed_by_market", {})
-    archived_targets = projected.get("calendar_targets", {})
-    effective_targets = archived_targets
-    archived_invalidated = invalidated_calendar_families(projected)
-    effective_withdrawn = set(archived_invalidated)
-    withdrawn_now = set()
     if "applicability" in payload:
         board = baseline | {"applicability": payload["applicability"]}
-        targets = declared_member_targets(board, args.day, observed)
-        calendar_updates = calendar_evidence_for_targets(board, targets)
-        withdrawn_now = set(
-            map(cash_calendar_market, explicit_calendar_withdrawals(board))
-        ) | conflicting_calendar_families(board, args.day, observed)
-        effective_withdrawn.difference_update(
-            map(cash_calendar_market, calendar_updates)
-        )
-        effective_withdrawn.update(withdrawn_now)
-        effective_proofs = merge_calendar_families(
-            effective_proofs, calendar_updates, withdrawn_now,
-        )
-        proof_times = merge_calendar_families(
-            proof_times, dict.fromkeys(calendar_updates, observed.isoformat()),
-            withdrawn_now,
-        )
-        effective_targets = merge_calendar_families(
-            archived_targets, {market: targets[market] for market in calendar_updates},
-            withdrawn_now,
-        )
-    classes, _ = project_visual_classes(
-        member_scans, projected, series_scans, subpool_scans=subpool_scans,
-        report_day=args.day,
-        effective_proofs=effective_proofs, proof_times=proof_times,
-        effective_withdrawn=effective_withdrawn, effective_targets=effective_targets,
-    )
-    named_families = {
-        row["name"]: cash_calendar_market(row["market"]) for row in baseline["rows"]
-        if board_text(row.get("market"))
-    }
-    archived_proof_families = {
-        cash_calendar_market(market) for market in projected.get("calendar_proofs", {})
-    }
-    archived_days = calendar_days_by_family(archived_targets)
-    effective_days = calendar_days_by_family(effective_targets)
-    incompatible_named_classes = {
-        row["name"] for row in baseline["rows"]
-        if row["name"] in named_families
-        and not named_market_target_matches(
-            row["market"], row.get("row_date"), effective_days, effective_withdrawn,
-        )
-    }
-    if any(
-        (family in withdrawn_now and (
-            name in state.get("completed", {}) or family in archived_proof_families
-        ))
-        or (
-            family in archived_invalidated
-            and family not in effective_withdrawn
-        )
-        or (
-            name in classes and family in effective_days
-            and effective_days[family] != archived_days.get(family)
-        )
-        for name, family in named_families.items()
-    ):
-        return "pending_candidates"
-    completion_checks = completion_close_checks(
-        state, baseline["rows"], current, scope, args.day, observed,
-        effective_proofs, proof_times=proof_times,
-    )
-    if (
-        (
-            (active.get("day"), active.get("launch")) == (args.day, args.launch)
-            and active.get("page_timestamp") == current and active.get("candidates")
-        )
-        or any(
-            not completed_matches(
-                state, name, item["version"], item["row_date"],
-                item.get("member_targets"),
-                direction=item.get("direction"),
-                close_valid=completion_checks.get(name, (True, True))[0],
+        invalidated = invalidated_calendar_families(projected)
+        withdrawn = set(map(cash_calendar_market, explicit_calendar_withdrawals(board)))
+        withdrawn.update(conflicting_calendar_families(board, args.day, observed))
+        markets = {
+            cash_calendar_market(row.get("market")) for row in baseline["rows"]
+        }
+        composite = any(map(is_explicit_composite, baseline["rows"]))
+        relevant = withdrawn if composite else withdrawn & markets
+        if relevant - invalidated:
+            return "publishable_classes_changed"
+        prior_targets = calendar_days_by_family(projected.get("calendar_targets", {}))
+        incoming = verified_market_targets(board, args.day, observed)
+        prior_proofs = projected.get("calendar_proofs", {})
+        for market, target in incoming.items():
+            family = cash_calendar_market(market)
+            if not composite and family not in markets:
+                continue
+            if prior_targets.get(family) != {target}:
+                return "publishable_classes_changed"
+            previous = close_floor_proof(
+                prior_proofs, market, target, args.day, observed,
             )
-            for name, item in scope["pending_candidates"].items()
-        )
-        or scope.get("pending_series")
-        or scope.get("pending_subpools")
-        or any(
-            name in eligible_classes
-            and name not in incompatible_named_classes
-            and (scan.get("pending_rescan") is True or scan.get("complete") is False)
-            for name, scan in classes.items()
-        )
-    ):
-        return "pending_candidates"
-    roster = scope.get("complete_roster", {})
-    changed = set(scope.get("reopened_direction_classes", ()))
-    lagging_changed = []
-    if roster.get("page_timestamp") == current:
-        changed.update(roster.get("changed_classes", roster.get("added_classes", [])))
-        lagging_changed = roster.get("changed_lagging_classes", [])
-    prior_versions = (
-        state.get("prior_classes", {}) | scope.get("prior_roster_versions", {})
-    )
-    composite_targets = declared_member_targets(board, args.day, observed) or None
-    class_targets = scope.get("class_member_targets")
-    projected_targets = {
-        row["name"]: row.get("member_targets") for row in projected["rows"]
-    }
-    latest_target = max(
-        verified_market_targets(board, args.day, observed).values(), default=None,
-    )
-    for row in baseline["rows"]:
-        name = row["name"]
-        if name in incompatible_named_classes:
-            continue
-        key = class_version_key(row, current)
-        row_date = valid_date(row.get("row_date"))
-        version = key[1] if key[0] == "class" else None
-        if is_explicit_composite(row) and composite_targets is not None:
-            completion_changed = completed_targets_changed(
-                state, name, composite_targets,
-                version=version, class_targets=class_targets,
+            _, current_proof = verified_market_calendar(
+                board, market, args.day, observed,
             )
-            if (
-                (name in eligible_classes and completion_changed)
-                or (
-                    projected_targets.get(name) != composite_targets
-                    and (
-                        completion_changed
-                        or classes.get(name, {}).get("complete") is True
-                    )
-                )
+            if market_component_floor(market, target, proof=previous) != (
+                market_component_floor(market, target, proof=current_proof)
             ):
-                return "pending_candidates"
-        lagging = composite_lags_target(row, latest_target)
-        applicable = not lagging and applicable_class(board, row, args.day, observed)
-        update = row_update_status(board, row, args.day, updated, observed)
-        lagging_targets = lagging_composite_targets(
-            board, row, args.day, updated, observed, update=update,
-            changed_on_page=name in lagging_changed, advanced=state.get("advanced"),
-            prior_version=prior_versions.get(name),
-            require_temperature=require_temperature,
-            previous_facts=roster.get("rows", {}).get(name),
-        ) if lagging else None
-        if drilldown_candidate(
-            state, row, updated, key, row_date, applicable=applicable, update=update,
-            changed_on_page=name in changed or name in lagging_changed,
-            member_targets=composite_targets if is_explicit_composite(row) else None,
-            lagging_composite=bool(lagging_targets),
-            class_targets=class_targets, require_temperature=require_temperature,
-            close_checks=completion_checks[name],
-            prior_direction=prior_completion_direction(scope, name, key, row_date),
-        ):
-            return "pending_candidates"
+                return "publishable_classes_changed"
     prior_facts = read_publishable_facts(scope["publishable_by_page"], current)
     current_facts = publishable_board_facts(
         board, baseline["rows"], args.day, current, updated, observed,
@@ -5020,7 +4828,7 @@ def projected_board_acquisition(board, baseline, day, launch, cutoff):
     return acquisition
 
 
-def export_visual_evidence(args):
+def export_visual_evidence(args, *, writer_pool=None):
     day, launch = args.day, args.launch
     if (
         not valid_date(day) or not re.fullmatch(r"[0-9a-f]{32}", launch or "")
@@ -5044,7 +4852,7 @@ def export_visual_evidence(args):
             args.output.exists() and path.samefile(args.output)
         ):
             raise ValueError("visual evidence input and output must differ")
-    pool = read_visual_pool(path, day, launch)
+    pool = read_visual_pool(path, day, launch) if writer_pool is None else writer_pool
     start = end - timedelta(days=1) if path.name == "pool" else launched
     all_boards = eligible_observations(pool["board_observations"], start, end, end)
     boards = [
@@ -5068,6 +4876,10 @@ def export_visual_evidence(args):
         board_markets=board_markets,
     )
     board, baseline = project_visual_board(boards, day)
+    scans, series_scans, subpool_scans = (
+        reproject_member_readings(readings, board, day)
+        for readings in (scans, series_scans, subpool_scans)
+    )
     classes, historical = project_visual_classes(
         scans, board, series_scans, subpool_scans=subpool_scans, report_day=day,
     )
@@ -5086,6 +4898,10 @@ def export_visual_evidence(args):
         result["series_observations"] = series_scans
     if subpool_scans:
         result["subpool_observations"] = subpool_scans
+    held = [record for record in pool.get("held_observations", ())
+            if instant(record["observed_at"]) <= cutoff]
+    if held:
+        result["held_observations"] = held
     if args.output:
         save(args.output, result)
     return result
@@ -5144,8 +4960,10 @@ def daily_candidate_items(projected):
     return assets, observations, gaps
 
 
-def project_daily_class_snapshots(evidence, day):
-    pool, files = load_daily_pool_with_files(daily_pool_dir(evidence, day), day)
+def project_daily_class_snapshots(evidence, day, *, pool_inputs=None):
+    pool, files = (
+        load_rebuild_pool(evidence, day) if pool_inputs is None else pool_inputs
+    )
     end = report_window_end(day)
     start = end - timedelta(days=1)
     for kind, refs in files.items():
@@ -5160,10 +4978,13 @@ def project_daily_class_snapshots(evidence, day):
     stale = pool_stale_class_watermarks(boards, day)
     markets = pool_board_markets(boards)
     scans = {
-        kind: eligible_observations(
-            pool[kind], start, end, end, member_page=page, stale_watermarks=stale,
-            board_markets=markets, board_records=boards if page == CLASS_COMPONENTS
-            else (),
+        kind: reproject_member_readings(
+            eligible_observations(
+                pool[kind], start, end, end, member_page=page, stale_watermarks=stale,
+                board_markets=markets,
+                board_records=boards if page == CLASS_COMPONENTS else (),
+            ),
+            board, day,
         )
         for kind, page in (
             ("member_observations", CLASS_COMPONENTS),
@@ -5250,6 +5071,20 @@ def project_daily_class_snapshots(evidence, day):
             for entry in (*relevant_boards, *calendar_boards, *readings)
         }
         snapshots[name] = (snapshot, list(refs.values()))
+    if pool_inputs is None:
+        return snapshots
+    for name, (parent, withdrawal) in board["withdrawn_class_observations"].items():
+        score = strength_score(parent.get("strength"))
+        snapshot = incomplete_daily_snapshot({
+            "class_id": name, "path": [name], "data_date": parent.get("row_date"),
+            "source_version": parent["version_key"][1],
+            "version_key": parent["version_key"],
+            "board_page_timestamp": withdrawal["page_timestamp"],
+            "temperature": parent.get("temperature"),
+            "strength": float(score) if score is not None else None,
+            "direction": verified_parent_direction(parent),
+        }, "interrupted", "board_withdrawn", withdrawal["observed_at"])
+        snapshots[name] = (snapshot, [withdrawal["daily_pool_ref"]])
     return snapshots
 
 
@@ -5292,7 +5127,33 @@ def daily_checkpoint_target(args, payload, state):
                   candidate.get("direction_since"), candidate["direction"]]
 
 
-def sync_daily_json_from_hourly(args, payload, result, state):
+def project_operation_pool(evidence, day, watermark, references):
+    pool, files = load_sealed_pool_baseline(evidence, day, watermark)
+    if not references:
+        return pool, files
+    archived, archived_files = read_pool_records(
+        daily_pool_dir(evidence, day), day, committed=references,
+    )
+    for kind in pool:
+        if kind not in files:
+            continue
+        records = {ref["file"]: (row, ref) for row, ref in zip(
+            [*pool[kind], *archived[kind]], [*files[kind], *archived_files[kind]],
+            strict=True,
+        )}
+        ordered = sorted(records.values(), key=lambda item: (
+            instant(item[0]["observed_at"]), item[1]["file"],
+        ))
+        pool[kind] = [row for row, _ in ordered]
+        files[kind] = [ref for _, ref in ordered]
+    return pool, files
+
+
+def sync_daily_json_from_hourly(
+    args, payload, result, state, pool_ref=None, *, operation_proof=None,
+):
+    if operation_proof is None:
+        operation_proof = capture_operation_proof(args, payload)
     action, status = args.action, result.get("status")
     if action == "members" and status in {
         "complete", "partial", "series_pending", "subpools_pending",
@@ -5329,16 +5190,26 @@ def sync_daily_json_from_hourly(args, payload, result, state):
         ]
     else:
         return
-    if not names:
+    if not names and pool_ref is None:
         return
     evidence = args.state.parent
     partial_board = action == "board" and status == "partial"
     visible = board_roster(payload.get("rows")) if partial_board else {}
     reopened = read_probe_scope(state, args).get("reopened_direction_classes", ())
 
-    def build_updates(previous):
-        projected = project_daily_class_snapshots(evidence, args.day)
-        for name in sorted(names):
+    def build_updates(previous, watermark, references):
+        pool_inputs = project_operation_pool(evidence, args.day, watermark, references)
+        projected = project_daily_class_snapshots(
+            evidence, args.day, pool_inputs=pool_inputs,
+        )
+        targets = set(names)
+        if action == "board" and not partial_board:
+            targets.update(
+                name for name, (snapshot, _) in projected.items()
+                if name in previous
+                and any(gap["reason"] == "board_withdrawn" for gap in snapshot["gaps"])
+            )
+        for name in sorted(targets):
             if name not in projected:
                 continue
             snapshot, refs = projected[name]
@@ -5347,6 +5218,11 @@ def sync_daily_json_from_hourly(args, payload, result, state):
                 if observed < instant(snapshot["observed_at"]):
                     continue
                 at = observed.isoformat()
+                if name not in decisions:
+                    if previous[name]["status"] != "complete":
+                        continue
+                    yield snapshot, refs
+                    continue
                 decision = decisions[name]
                 reason = decision["reason"]
                 prior = previous.get(name, {})
@@ -5368,8 +5244,15 @@ def sync_daily_json_from_hourly(args, payload, result, state):
                         )
                     ):
                         continue
-                if reason not in DAILY_PENDING_REASONS and (
-                    reason != "ineligible_strength_or_temperature"
+                applicability_changed = (
+                    prior.get("status") == "complete"
+                    and (prior["assets"], prior["observations"])
+                    != (snapshot["assets"], snapshot["observations"])
+                    and bool(declared_member_targets(payload, args.day, observed))
+                )
+                if (
+                    not applicability_changed and reason not in DAILY_PENDING_REASONS
+                    and reason != "ineligible_strength_or_temperature"
                 ):
                     if (
                         prior.get("status") != "complete"
@@ -5403,7 +5286,38 @@ def sync_daily_json_from_hourly(args, payload, result, state):
 
     sync_classes(
         evidence.parent, evidence, args.day, build_updates, from_projection=True,
+        pool_files=[pool_ref] if pool_ref is not None else [],
+        observed_at=payload.get("observed_at"),
+        operation_proof=operation_proof,
+        checkpoint_transition=getattr(args, "checkpoint_transition", None),
     )
+
+
+def checkpoint_scope_class(scope):
+    return scope.split("/", 1)[0] if scope else None
+
+
+def checkpoint_stop_binding(args, scope, store, payload):
+    reports, evidence = args.state.parent.parent, args.state.parent
+    name = checkpoint_scope_class(scope)
+    if getattr(args, "unsealed_commit", False):
+        return inspect_unsealed_commit(reports, evidence, args.day).get(name)
+    binding = committed_operation_binding(reports, evidence, args.day, name) or {}
+    operation = binding.get("operation_proof") or {}
+    if operation.get("action") != "checkpoint" or operation.get("scope_key") != scope:
+        return None
+    current = store.load(scope)
+    if current["skipped"] and (not operation["hard_stop"] or current["hard_stop"]):
+        return None
+    if operation != capture_operation_proof(args, payload):
+        raise DailyJsonCorruptError("committed checkpoint stop has not synchronized")
+    return binding
+
+
+def checkpoint_state_digest(state):
+    return hashlib.sha256(json.dumps(
+        state, ensure_ascii=False, sort_keys=True, allow_nan=False,
+    ).encode("utf-8")).hexdigest()
 
 
 def checkpoint_command(args, payload, state=None):
@@ -5412,7 +5326,14 @@ def checkpoint_command(args, payload, state=None):
     store = PageCheckpointStore(args.state.parent, args.day, binding=binding)
     scope = args.scope_key
     if args.op == "status":
+        evidence = args.state.parent
+        ahead = inspect_unsealed_commit(evidence.parent, evidence, args.day)
+        if ahead and (scope is None or checkpoint_scope_class(scope) in ahead):
+            raise DailyJsonCorruptError("daily class JSON is ahead of its watermark")
+        for key in (scope,) if scope else store.list_scopes():
+            checkpoint_stop_binding(args, key, store, payload)
         return store.load(scope) if scope else {"scopes": store.list_scopes()}
+    pending = checkpoint_stop_binding(args, scope, store, payload)
     if target is None and args.op in {"record", "skip"} and store.has_binding(scope):
         existing = store.load(scope)
         if args.op == "record" and "step_key" in payload:
@@ -5422,10 +5343,11 @@ def checkpoint_command(args, payload, state=None):
         return existing
     observed = payload["observed_at"]
     if args.op == "skip" or (args.op == "record" and "step_key" in payload):
-        before = store.load(scope) if target else {}
+        before = store.load(scope)
         if args.op == "skip":
             result = store.skip_scope(scope, payload["reason"], observed_at=observed,
-                                      hard_stop=payload.get("hard_stop") is True)
+                                      hard_stop=payload.get("hard_stop") is True,
+                                      persist=False)
             reason = (
                 "checkpoint_hard_stop" if result["hard_stop"] else "checkpoint_skipped"
             )
@@ -5433,7 +5355,7 @@ def checkpoint_command(args, payload, state=None):
             result = store.record_retry(
                 scope, payload["step_key"], payload["reason"],
                 duration_seconds=payload.get("duration_seconds", 0),
-                observed_at=observed,
+                observed_at=observed, persist=False,
             )
             reason = "retry_cap"
         if target and (
@@ -5441,6 +5363,27 @@ def checkpoint_command(args, payload, state=None):
             or (result["hard_stop"] and not before["hard_stop"])
         ):
             args.checkpoint_failure = (*target, reason)
+            next_state = {key: value for key, value in result.items()
+                          if key != "retry_cap_reached"}
+            transition = {
+                "before": checkpoint_state_digest(before),
+                "after": checkpoint_state_digest(next_state),
+            }
+            if pending is not None and transition != pending.get(
+                "checkpoint_transition",
+            ):
+                raise DailyJsonCorruptError(
+                    "checkpoint stop transition could not be reproduced",
+                )
+            args.checkpoint_transition = transition
+            args.checkpoint_write = (store, scope, next_state)
+        elif pending is not None:
+            raise DailyJsonCorruptError(
+                "checkpoint stop transition could not be reproduced",
+            )
+        elif not (before["skipped"] or before["hard_stop"]) or args.op == "skip":
+            store.commit_state(scope, {key: value for key, value in result.items()
+                                       if key != "retry_cap_reached"})
         return result
     if args.op != "record":
         raise ValueError("checkpoint requires record, skip or status")
@@ -5528,7 +5471,11 @@ def reuse_command(state, args, payload, observed, launched_at):
         input=None, pool_input=path, output=None, launched_at=launched_at.isoformat(),
         cutoff=observed.isoformat(),
     )))
-    evidence = export_visual_evidence(request)
+    writer_pool = (
+        load_interrupted_writer_pool(args.state.parent, args.day)
+        if getattr(args, "unsealed_commit", False) else None
+    )
+    evidence = export_visual_evidence(request, writer_pool=writer_pool)
     board = evidence.get("board")
     if not board:
         return empty
@@ -5654,16 +5601,37 @@ def capture_time(args, slot, mode):
     return now
 
 
-def prepare_capture(home, root, args, slot):
-    mode = "frozen_only" if args.frozen_only else "normal"
-    capture_time(args, slot, mode)
+def require_capture_wake(home, args, slot, mode):
     marker = home / ".config/trend-animals/daily-state/scheduled-slot.json"
-    wake = read_json(marker)
+    try:
+        wake = read_json(marker)
+    except FileNotFoundError:
+        raise ValueError("capture has no reserved hourly wake") from None
     if (
         wake.get("day"), wake.get("launch"),
         instant(wake.get("slot")), wake.get("mode"),
     ) != (args.day, args.launch, slot, mode):
         raise ValueError("capture does not match the reserved hourly wake")
+
+
+def authorize_live_capture_write(home, root, args, slot, observed=None):
+    now = current_time()
+    if not slot <= now < slot + timedelta(hours=1):
+        raise ValueError("capture is outside the active hourly wake")
+    require_capture_wake(home, args, slot, "normal")
+    launch = scheduled_launch(home, root, args.day)
+    launched_at = datetime.fromtimestamp(launch["created_ms"] / 1000, tz=TAIPEI)
+    if launch["launch"] != args.launch:
+        raise ValueError("host launch receipt does not match this hourly command")
+    if observed is not None and not max(slot, launched_at) <= observed <= now:
+        raise ValueError("visual observation is outside the active hourly wake")
+    return now
+
+
+def prepare_capture(home, root, args, slot):
+    mode = "frozen_only" if args.frozen_only else "normal"
+    capture_time(args, slot, mode)
+    require_capture_wake(home, args, slot, mode)
     if root.resolve() != root:
         raise ValueError("report data root is not canonical")
     previous, next_revision = previous_capture_revision(root, args.day)
@@ -5708,13 +5676,180 @@ def prepare_capture(home, root, args, slot):
     return prepared
 
 
+def read_capture_batch(manifest, start, cutoff):
+    if manifest is None or not manifest.is_absolute():
+        raise ValueError("capture-frames requires an absolute inbox manifest")
+    require_capture_dir(manifest.parent)
+    request = strict_json(capture_bytes(manifest))
+    records = request["records"]
+    if not isinstance(records, list) or not records:
+        raise ValueError("frame manifest must contain selected records")
+    frames = {}
+    for record in records:
+        name = capture_frame_name(record["path"])
+        if name in frames or name == manifest.name:
+            raise ValueError("conflicting frame references")
+        raw = capture_bytes(manifest.parent / name)
+        verify_frame(raw, record, start, cutoff)
+        frames[name] = (raw, record)
+    return frames
+
+
+def capture_frames(home, root, args, slot, launched):
+    now = authorize_live_capture_write(home, root, args, slot)
+    capture_time(args, slot, "normal")
+    day_dir = args.state.parent / args.day
+    if args.input is not None:
+        inbox = args.input.parent
+        if inbox != day_dir / "inbox" and inbox.parent != day_dir / "inbox":
+            capture = inbox.parent
+            if inbox.name != "inbox" or capture.parent != root / "report-captures":
+                raise ValueError("frame manifest is outside the allocated inbox")
+            prepared = read_json(capture / "capture.json")
+            if (prepared["day"], prepared["launch"], instant(prepared["slot"])) != (
+                args.day, args.launch, slot,
+            ) or prepared["inbox"] != str(inbox):
+                raise ValueError("frame manifest is outside the allocated inbox")
+    pending = read_capture_batch(args.input, max(slot, launched), now)
+    args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require_capture_dir(args.state.parent)
+    with state_lock(args.state, nofollow=True):
+        authorize_live_capture_write(home, root, args, slot)
+        capture_time(args, slot, "normal")
+        day_dir.mkdir(mode=0o700, exist_ok=True)
+        require_capture_dir(day_dir)
+        directory = day_dir / "capture-frames"
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        else:
+            directory.chmod(0o700)
+        require_capture_dir(directory)
+        records = [write_committed_frame(directory, args.day, slot, args.launch,
+                                         name, raw, proof)
+                   for name, (raw, proof) in pending.items()]
+    return {"records": records, "mapping": dict(zip(pending, (
+        record["path"] for record in records
+    ), strict=True))}
+
+
+def frame_references(value, observed):
+    if isinstance(value, dict):
+        observed = instant(value.get("observed_at")) or observed
+        for key, field in value.items():
+            if key in FRAME_FIELDS:
+                if field is None or isinstance(field, str) and not field.strip():
+                    continue
+                if not isinstance(field, str):
+                    raise ValueError("invalid visual frame reference")
+                for entry in field.split(" + "):
+                    yield entry.split("#", 1)[0], observed
+            elif key not in ("target_evidence", "applicability"):
+                yield from frame_references(field, observed)
+    elif isinstance(value, list):
+        for field in value:
+            yield from frame_references(field, observed)
+
+
+def verify_live_frames(root, args, slot, payload, observed):
+    verified = {}
+    for reference, cutoff in frame_references(payload, observed):
+        if reference not in verified:
+            if reference.startswith("capture-frames/"):
+                verified[reference] = verify_committed_frame(
+                    args.state.parent / args.day / "capture-frames", reference,
+                    args.day, min(cutoff, observed),
+                )
+            elif reference.startswith("frames/"):
+                verified[reference] = verify_staged_frame(
+                    root, args.day, reference, min(cutoff, observed),
+                )
+            else:
+                raise ValueError("visual frame has no verified capture reference")
+        proof = verified[reference]
+        if (
+            (
+                not (args.action == "held" and reference.startswith("capture-frames/"))
+                and (instant(proof["capture_slot"]) != slot
+                     or proof["capture_launch"] != args.launch)
+            ) or instant(proof["observed_at"]) > min(cutoff, observed)
+        ):
+            raise ValueError("visual frame does not match the active hourly wake")
+    if args.action in ("board", "members", "probe", "held") and not verified:
+        raise ValueError("visual frame has no verified capture reference")
+    return verified
+
+
+def held_command(home, root, args, slot, launched, payload, observed):
+    authorize_live_capture_write(home, root, args, slot, observed)
+    capture_time(args, slot, "normal")
+    incoming = payload.get("observations")
+    if not isinstance(incoming, list) or not incoming:
+        raise ValueError("invalid held observation batch")
+    records = []
+    for item in incoming:
+        if not isinstance(item, dict):
+            raise ValueError("invalid held observation")
+        market = item.get("market")
+        updated = instant(item.get("updated_at"))
+        at = instant(item.get("observed_at"))
+        data_date = valid_date(item.get("data_date"))
+        temperature = item.get("temperature")
+        raw_strength = item.get("strength")
+        signals = item.get("signals")
+        source = item.get("source")
+        if not (
+            all(safe_identity(item.get(field), market) for field in (
+                *IDENTITY, "code", "platform_id",
+            ))
+            and data_date and at and updated and updated <= at <= observed
+            and max(slot, launched) <= at
+            and data_date <= updated.date().isoformat()
+            and isinstance(signals, list) and all(map(board_text, signals))
+            and (temperature in TEMPERATURES or (
+                "temperature" in item and temperature is None
+                and item.get("temperature_unreadable") is True
+            ))
+            and (raw_strength is None or strength_value(raw_strength) is not None)
+            and board_text(source) and " + " not in source
+        ):
+            raise ValueError("invalid held observation")
+        records.append(select_fields(item, (
+            *IDENTITY, "name", "code", "platform_id", "temperature_unreadable",
+            "temperature", "strength", "frame_sha256", "source",
+        )) | {
+            "data_date": data_date, "updated_at": updated.isoformat(),
+            "observed_at": at.isoformat(), "page_timestamp": updated.isoformat(),
+            "signals": sorted(set(signals)), "complete": True,
+            "capture_slot": slot.isoformat(), "capture_launch": args.launch,
+            "frame_schema": 2,
+        })
+
+    def verify_authority_and_frames():
+        authorize_live_capture_write(home, root, args, slot, observed)
+        capture_time(args, slot, "normal")
+        frames = verify_live_frames(root, args, slot, payload, observed)
+        for record in records:
+            ref = record["source"].split("#", 1)[0]
+            if frames[ref]["sha256"] != record.get("frame_sha256"):
+                raise ValueError("held observation frame digest differs")
+
+    verify_authority_and_frames()
+    return record_held_observations(
+        args.state.parent.parent, args.state.parent, args.day, records,
+        authorize=verify_authority_and_frames,
+    )
+
+
 def exported_frame_times(value, observed, references):
     if isinstance(value, dict):
         observed = instant(value.get("observed_at")) or observed
         for key, entry in value.items():
             if key in FRAME_FIELDS and isinstance(entry, str):
-                name = entry.split("#", 1)[0]
-                references[name] = min(references.get(name, observed), observed)
+                for part in entry.split(" + "):
+                    name = part.split("#", 1)[0]
+                    references[name] = min(references.get(name, observed), observed)
             elif key != "target_evidence":
                 exported_frame_times(entry, observed, references)
     elif isinstance(value, list):
@@ -5788,7 +5923,28 @@ def read_prior_capture_frame(root, prepared, path, record, start, cutoff):
     return raw, proof
 
 
-def stage_capture_frames(root, args, slot, launched):
+def staged_origin(root, day, reference, proof):
+    default = {"kind": "restaged_legacy_unverified_origin", "origin_verified": False}
+    try:
+        _, sidecar = staged_frame_paths(root, day, reference)
+    except ValueError:
+        return default
+    try:
+        origin = strict_json(capture_bytes(sidecar))
+    except FileNotFoundError:
+        return default
+    if any(origin.get(key) != proof[key] for key in ("sha256", "observed_at")):
+        raise ValueError("staged frame disagrees with the original")
+    if origin.get("origin_verified") is not True:
+        return default
+    return {
+        "kind": "restaged_verified_origin", "origin_verified": True,
+        "original_slot": origin["original_slot"],
+        "original_launch": origin["original_launch"],
+    }
+
+
+def stage_capture_frames(home, root, args, slot, launched):
     manifest = args.input
     if manifest is None or not manifest.is_absolute():
         raise ValueError("stage-frames requires an absolute inbox manifest")
@@ -5796,17 +5952,20 @@ def stage_capture_frames(root, args, slot, launched):
     capture = inbox.parent
     if capture.parent != root / "report-captures" or inbox.name != "inbox":
         raise ValueError("frame manifest is outside the allocated inbox")
-    require_private_dir(capture)
-    require_private_dir(inbox)
+    require_capture_dir(capture)
+    require_capture_dir(inbox)
     prepared = read_json(capture / "capture.json")
     if (prepared["day"], prepared["launch"], instant(prepared["slot"])) != (
         args.day, args.launch, slot,
     ):
         raise ValueError("capture does not match the hourly command")
     now = capture_time(args, slot, prepared["mode"])
+    require_capture_wake(home, args, slot, prepared["mode"])
     frames = Path(prepared["frames"])
-    require_private_dir(frames)
-    request = read_json(manifest)
+    if frames != capture / "reports/_evidence" / args.day / "frames":
+        raise ValueError("capture frame directory differs from the allocated path")
+    require_capture_dir(frames)
+    request = strict_json(capture_bytes(manifest))
     records = request["records"]
     if not isinstance(records, list) or not records:
         raise ValueError("frame manifest must contain selected records")
@@ -5824,6 +5983,7 @@ def stage_capture_frames(root, args, slot, launched):
         for key in ("board", "board_acquisition", "classes", *OBSERVATIONS):
             exported_frame_times(exported.get(key), cutoff, prior_refs)
     mapping, pending, staged = {}, {}, []
+    metadata = {}
     formal = root / "reports/_evidence" / args.day / "frames"
     with TemporaryDirectory(prefix=".stage-frames-", dir=capture) as staging:
         for record in records:
@@ -5843,20 +6003,19 @@ def stage_capture_frames(root, args, slot, launched):
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     pending[name] = str(error)
                     continue
+                provenance = staged_origin(root, args.day, name, proof)
             else:
                 if prepared["mode"] == "frozen_only":
                     raise ValueError("a frozen wake accepts only prior observations")
-                if (
-                    not name or name in (".", "..")
-                    or Path(name).name != name or "#" in name
-                ):
-                    raise ValueError("frame source must be a flat inbox filename")
+                capture_frame_name(name)
                 source = inbox / name
-                if source.is_symlink():
-                    raise ValueError("frame source is a symbolic link")
-                raw = private_bytes(source)
+                raw = capture_bytes(source)
                 proof = record
                 verify_frame(raw, proof, max(slot, launched), cutoff)
+                provenance = {
+                    "kind": "fresh", "origin_verified": True,
+                    "original_slot": slot.isoformat(), "original_launch": args.launch,
+                }
             suffix = Path(name).suffix
             if not re.fullmatch(r"\.[a-zA-Z0-9]{1,12}", suffix):
                 raise ValueError("frame filename needs a valid extension")
@@ -5870,10 +6029,101 @@ def stage_capture_frames(root, args, slot, launched):
                 "path": reference, "sha256": proof["sha256"],
                 "observed_at": proof["observed_at"],
             })
+            metadata[filename] = staged[-1] | provenance | {
+                "schema_version": 1, "report_date": args.day,
+                "capture_slot": slot.isoformat(), "capture_launch": args.launch,
+            }
+        capture_time(args, slot, prepared["mode"])
+        require_capture_wake(home, args, slot, prepared["mode"])
+        sidecars = capture / "frame-meta"
+        if metadata:
+            sidecars.mkdir(mode=0o700, exist_ok=True)
+            require_capture_dir(sidecars)
         for path in Path(staging).iterdir():
             # Preserve exclusive creation even if two stage commands overlap.
-            write_capture_file(frames / path.name, private_bytes(path))
+            output = frames / path.name
+            write_capture_file(output, capture_bytes(path))
+            try:
+                write_capture_sidecar(
+                    sidecars / f"{path.name}.meta.json", metadata[path.name],
+                )
+            except BaseException:
+                output.unlink()
+                raise
+        if metadata:
+            sync_capture_directory(frames)
+            sync_capture_directory(sidecars)
     return {"records": staged, "mapping": mapping, "pending": pending}
+
+
+def capture_operation_proof(args, payload, *, result=None):
+    if args.action == "checkpoint":
+        return {
+            "action": "checkpoint", "op": args.op, "scope_key": args.scope_key,
+            "step_key": payload.get("step_key"), "reason": payload.get("reason"),
+            "duration_seconds": payload.get("duration_seconds", 0),
+            "hard_stop": payload.get("hard_stop") is True,
+            "observed_at": payload.get("observed_at"),
+        }
+    if args.action == "reuse" and args.op == "apply":
+        identity = {
+            "action": "reuse", "op": "apply",
+            "observed_at": payload["observed_at"],
+            "page_timestamp": payload.get("page_timestamp"),
+        }
+        if result is not None:
+            identity["applied"] = sorted(result.get("applied", ()))
+        return identity
+    return {
+        "action": args.action, "launch": args.launch, "slot": args.slot,
+        "observed_at": payload.get("observed_at"),
+        "request_sha256": hashlib.sha256(json.dumps(
+            payload, ensure_ascii=False, allow_nan=False, sort_keys=True,
+        ).encode("utf-8")).hexdigest(),
+    }
+
+
+def verify_interrupted_request(args, operation, *, classes=None):
+    evidence = args.state.parent
+    unsealed = inspect_unsealed_commit(evidence.parent, evidence, args.day)
+    if not unsealed:
+        return False
+    if classes is not None and unsealed.keys().isdisjoint(classes):
+        if args.action == "checkpoint" and args.op == "status":
+            return False
+        raise DailyJsonCorruptError("daily class JSON is ahead of its watermark")
+    def matches(binding):
+        proof = binding.get("operation_proof", {})
+        if args.action == "reuse" and args.op == "apply":
+            return {key: value for key, value in proof.items() if key != "applied"} == (
+                operation
+            )
+        return proof == operation
+
+    if not all(map(matches, unsealed.values())):
+        raise DailyJsonCorruptError("interrupted class commit needs its exact request")
+    return True
+
+
+def persist_hourly_state(args, state, before):
+    with state_lock(args.state, nofollow=True):
+        live = read_json(args.state) if args.state.exists() else {}
+        live_slot = instant(live.get("slot"))
+        if live_slot is not None and live_slot > instant(args.slot):
+            return
+        if before != live:
+            raise ValueError(
+                "hourly state advanced during the commit; retry the request",
+            )
+        if checkpoint := getattr(args, "checkpoint_write", None):
+            store, scope, next_state = checkpoint
+            digest = checkpoint_state_digest(store.load(scope))
+            if digest != args.checkpoint_transition["before"]:
+                raise DailyJsonCorruptError(
+                    "checkpoint state changed during the commit",
+                )
+            store.commit_state(scope, next_state)
+        save(args.state, state)
 
 
 def main():
@@ -5888,8 +6138,10 @@ def main():
     parser.add_argument("--scope-key")
     parser.add_argument("--frozen-only", action="store_true")
     parser.add_argument(
-        "action", choices=("status", "probe", "board", "members", "recover",
-                           "checkpoint", "reuse", "prepare-capture", "stage-frames"),
+        "action", choices=(
+            "status", "probe", "board", "members", "recover", "checkpoint", "reuse",
+            "prepare-capture", "stage-frames", "capture-frames", "held",
+        ),
     )
     parser.add_argument("input", type=Path, nargs="?")
     args = parser.parse_intermixed_args()
@@ -5930,7 +6182,7 @@ def main():
                 status["qr_cleanup_pending"] = True
             print(json.dumps(status))
             return 0
-        if args.action in ("prepare-capture", "stage-frames"):
+        if args.action in ("prepare-capture", "stage-frames", "capture-frames"):
             try:
                 if args.action == "prepare-capture":
                     if args.input is not None:
@@ -5940,7 +6192,11 @@ def main():
                     launched = datetime.fromtimestamp(
                         receipt["created_ms"] / 1000, tz=TAIPEI,
                     )
-                    result = stage_capture_frames(root, args, slot, launched)
+                    result = (
+                        capture_frames(home, root, args, slot, launched)
+                        if args.action == "capture-frames" else
+                        stage_capture_frames(home, root, args, slot, launched)
+                    )
             except KeyError as error:
                 raise ValueError(f"capture input is missing {error}") from None
             print(json.dumps(result, ensure_ascii=False))
@@ -5962,8 +6218,11 @@ def main():
                 raise ValueError(
                     "visual recovery is outside the original report day or launch"
                 )
-        elif not (observed and slot <= observed < slot + timedelta(hours=1)):
-            raise ValueError("visual evidence is outside its slot")
+        else:
+            if not (observed and slot <= observed < slot + timedelta(hours=1)):
+                raise ValueError("visual evidence is outside its slot")
+            if observed < launched_at:
+                raise ValueError("invalid visual evidence timestamp")
         if args.state.resolve() == args.input.resolve():
             raise ValueError("visual input and state paths must differ")
         if args.action == "reuse" and args.op == "plan" and not login_blocker(payload):
@@ -5971,13 +6230,42 @@ def main():
             print(json.dumps(reuse_command(state, args, payload, observed, launched_at),
                              ensure_ascii=False))
             return 0
+        live_write = args.action != "recover" and not login_blocker(payload)
+        if args.action == "held" and live_write:
+            paused = read_json(args.state) if args.state.exists() else {}
+            if not paused.get("login_blocked"):
+                result = held_command(
+                    home, root, args, slot, launched_at, payload, observed,
+                )
+                print(json.dumps(result, ensure_ascii=False))
+                return 0
+            authorize_live_capture_write(home, root, args, slot, observed)
+            print(json.dumps({"status": "login_security",
+                              "hard_stop": paused.get("login_hard_stop", False)}))
+            return 0
+        if live_write:
+            authorize_live_capture_write(home, root, args, slot, observed)
+            persisted = read_json(args.state) if args.state.exists() else {}
+            if not persisted.get("login_blocked"):
+                verify_live_frames(root, args, slot, payload, observed)
+        operation = capture_operation_proof(args, payload)
+        recovery = verify_interrupted_request(args, operation) if live_write else False
+        args.capture_authorized = live_write
         args.state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pool_ref = None
         with ExitStack() as locks:
             probe_state, probe_path = None, None
             if args.action == "recover":
                 probe_path, probe_state = read_locked_probe_state(home, locks)
-            locks.enter_context(state_lock(args.state))
+            locks.enter_context(state_lock(args.state, nofollow=True))
             state = read_json(args.state) if args.state.exists() else {}
+            if live_write:
+                authorize_live_capture_write(home, root, args, slot, observed)
+                if not state.get("login_blocked"):
+                    verify_live_frames(root, args, slot, payload, observed)
+                recovery = verify_interrupted_request(args, operation)
+                args.unsealed_commit = recovery
+            before = strict_json(json.dumps(state, ensure_ascii=False))
             paused = state.get("login_blocked") or login_blocker(payload)
             verified = False
             if args.action == "probe":
@@ -6002,13 +6290,15 @@ def main():
                     state, args, payload, slot, observed,
                     host_reverify_verified=verified,
                 )
-                archive_visual(
-                    args, payload, result, observed, candidate, launched_at, state,
-                )
-            save(args.state, state)
+                if not recovery:
+                    pool_ref = archive_visual(
+                        args, payload, result, observed, candidate, launched_at, state,
+                    )
             status = result.get("status")
             if args.action == "reuse" and status == "login_security":
                 result["hard_stop"] = state.get("login_hard_stop", False)
+            if args.action == "recover" and state != before:
+                save(args.state, state)
             if probe_state is not None and (
                 status == "recovered" or (verified and status == "login_security")
             ):
@@ -6016,8 +6306,14 @@ def main():
                     probe_path, probe_state, status, verified=verified,
                 )
         if args.state.parent.name == "_evidence":
-            sync_daily_json_from_hourly(args, payload, result, state)
-    except (OSError, ValueError, TypeError, AttributeError) as error:
+            if args.action == "reuse" and args.op == "apply":
+                operation = capture_operation_proof(args, payload, result=result)
+            sync_daily_json_from_hourly(
+                args, payload, result, state, pool_ref, operation_proof=operation,
+            )
+        if args.action != "recover":
+            persist_hourly_state(args, state, before)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
         print(f"Hourly visual evidence rejected: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False))

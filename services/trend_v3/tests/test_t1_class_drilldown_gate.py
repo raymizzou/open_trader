@@ -2,7 +2,6 @@ import json
 import socket
 import subprocess
 from copy import deepcopy
-from hashlib import sha256
 from importlib import import_module
 from types import SimpleNamespace
 
@@ -72,7 +71,9 @@ def board_read(
     payload = board(
         f"{slot}:31:00", f"{slot}:30+08:00", rows, complete=complete,
     )
-    if applicability is not None:
+    if applicability is False:
+        payload.pop("applicability")
+    elif applicability is not None:
         payload["applicability"] = applicability
     payload = visual.with_builtin_applicability(payload, args.day, enabled=False)
     observed = visual.instant(payload["observed_at"])
@@ -112,19 +113,22 @@ def test_ac1_old_qualified_new_disqualified_has_zero_drilldown_and_zero_broker_c
         strength=60, temperature="平",
     )
     expected = (
-        ("16", old, "waiting_update"),
+        ("16", old, "selected"),
         ("17", current, "ineligible_strength_or_temperature"),
     )
     for hour, row, reason in expected:
         args = replay_args(tmp_path, hour)
         result = board_read(visual, state, args, [row], applicability={"builtin": True})
-        assert result["candidates"] == []
-        assert member_read(visual, state, args, name, []) == {
-            "status": "unverified", "complete": False,
-        }
+        assert result["candidates"] == ([name] if hour == "16" else [])
+        if hour == "16":
+            assert result["publishable_classes"] == []
+        else:
+            assert member_read(visual, state, args, name, []) == {
+                "status": "unverified", "complete": False,
+            }
         [decision] = result["class_decisions"]
         assert decision["reason"] == reason
-        assert decision["drilldown"] is False
+        assert decision["drilldown"] is (hour == "16")
     assert broker_calls == []
 
 
@@ -194,9 +198,10 @@ def test_ac2_board_refresh_early_member_flashing_or_date_conflict_blocked_while_
     result = board_read(visual, state, args, rows, applicability=builtin)
     reasons = {row["name"]: row["reason"] for row in result["class_decisions"]}
     assert {name: reasons[name] for name in ("A股", "旧A股", "日期冲突")} == {
-        "A股": "updating", "旧A股": "waiting_update", "日期冲突": "date_conflict",
+        "A股": "updating", "旧A股": "selected", "日期冲突": "date_conflict",
     }
-    for blocked in (updating, waiting, conflict):
+    assert waiting["name"] not in result["publishable_classes"]
+    for blocked in (updating, conflict):
         early = member_read(visual, state, args, blocked["name"], [
             member("0700.HK", market="HK", data_date=fresh),
         ])
@@ -225,7 +230,8 @@ def test_ac2_board_refresh_early_member_flashing_or_date_conflict_blocked_while_
     assert wave["ready_classes"] == ["港股"]
     assert wave_allows_class(wave, "A股") is False
     assert wave_allows_line(wave, projection, {"action": "exit-long", "group": "A股"})
-    assert (result["candidates"], wave_allows_class(wave, "港股")) == (["港股"], True)
+    assert result["candidates"] == ["港股", "旧A股"]
+    assert wave_allows_class(wave, "港股") is True
 
 
 def test_ac3_commodity_futures_without_dce_czce_calendar_keeps_iron_ore_not_stale_and_separates_proof_gaps(  # noqa: E501
@@ -369,10 +375,13 @@ def test_ac3_preserves_cross_timezone_post_holiday_and_night_session_date_confli
     ] == [parent["name"]]
     night = member("I", market="DCE", data_date="2026-12-15", instrument_type="future")
     early_page = member_read(
-        visual, state, evening, parent["name"], [night | {"data_date": "2026-12-14"}],
+        visual, deepcopy(state), evening, parent["name"],
+        [night | {"data_date": "2026-12-14"}],
         class_version="v2", page_timestamp="2026-12-14T14:55+08:00",
     )
-    assert early_page == {"status": "version_unverified", "complete": False}
+    assert early_page["raw_complete"] is True
+    assert [row["instrument_id"] for row in early_page["raw_members"]] == ["I"]
+    assert early_page["drilldown_candidates"] == []
     future = member_read(
         visual, state, evening, parent["name"], [night], class_version="v2",
     )
@@ -634,34 +643,21 @@ def test_legacy_lagging_scan_keeps_unmapped_member_inactive(visual, tmp_path, su
     path = pool_path(args)
     pool = read_pool_fixture(path)
     [legacy] = pool["member_observations"]
-    del legacy["lagging_composite"]
+    legacy.pop("lagging_composite", None)
     del legacy["market"]
+    legacy["complete"] = legacy["raw_complete"]
     write_pool_fixture(path, pool)
 
     cutoff = visual.instant(f"{basis}T17:40+08:00")
-    if surface == "export":
-        result = export_at(visual, args, cutoff.isoformat())["classes"][name]
-        assert result["members"] == []
-        [missing] = result["missing_date_proof_members"]
-    else:
-        [board_record] = pool["board_observations"]
-        acquisition = write_private_json(path.parent / "board-acquisition.json", {
-            **board_record, "mode": "fresh", "report_date": day, "attempted": True,
-            "launch": args.launch, "hourly_comparison_members": [legacy],
-        })
-        write_private_json(path.parent / "daily-completion.json", {
-            "report_date": day, "launch": args.launch,
-            "acquisition": {
-                "visual_status": "complete",
-                "proof_sha256": sha256(acquisition.read_bytes()).hexdigest(),
-            },
-        })
-        members, inactive, complete = visual.prior_members(
-            args, name, {"row_date": row_date}, cutoff,
+    if surface == "prior_members":
+        members, _, complete = visual.layer1_prior_members(
+            args, name, {"row_date": row_date, "version": ["class", "v2"]}, cutoff,
         )
         assert complete
-        assert members == {}
-        missing = inactive[("JP", "ETF", "JP")]
+        assert members[("JP", "ETF", "JP")]["data_date"] == row_date
+    result = export_at(visual, args, cutoff.isoformat())["classes"][name]
+    assert result["members"] == []
+    [missing] = result["missing_date_proof_members"]
     assert missing["status"] == "missing_date_proof"
     assert missing["applicable"] is False
 
@@ -798,6 +794,136 @@ def open_visual_class(visual, tmp_path, state, row, *, archive=True):
         visual, state, args, [row], applicability=builtin, archive=archive,
     )["candidates"] == [row["name"]]
     return args
+
+
+def test_ac03_calendar_free_full_lifecycle_and_readonly_isolation(visual, tmp_path):
+    name, basis = "跨市场组合", "2026-12-14"
+    active = group(name, market=None, data_date=basis, temperature="热", version="v1")
+    future = active | {"name": "未来页", "row_date": "2026-12-15"}
+    flashing = active | {"name": "闪黄页", "indicator": "flashing_yellow"}
+    calendar = builtin_applicability("2026-12-15")
+    unknown = {"targets": {"CN": None}, "target_evidence": {"CN": {"state": "unknown"}}}
+    conflicting = deepcopy(calendar)
+    conflicting["targets"]["cn_equity"] = "2026-12-11"
+    conflicting["target_evidence"]["cn_equity"] = (
+        conflicting["target_evidence"]["CN"] | {"sessions": ["2026-12-11"]}
+    )
+    raw = []
+    for variant, applicability in (
+        ("absent", False), ("unknown", unknown), ("conflict", conflicting),
+        ("verified", calendar),
+    ):
+        state = {}
+        args = replay_args(tmp_path / variant, "17")
+        guarded = board_read(visual, {}, args, [active, future, flashing],
+                             applicability=applicability)
+        assert not {"未来页", "闪黄页"}.intersection(guarded["candidates"])
+        result = board_read(visual, state, args, [active],
+                            applicability=applicability, archive=True)
+        assert result["candidates"] == [name]
+        facts = [
+            member("CURRENT-CN", market="CN", data_date=basis, signals=["温转热"]),
+            member("US-OLD", market="US", data_date="2026-12-11"),
+            member("EARLY-HK", market="HK", data_date="2026-12-10"),
+        ]
+        scan = member_read(
+            visual, state, args, name, facts, archive=True, class_version="v1",
+        )
+        assert scan["raw_complete"] is True
+        assert {row["instrument_id"] for row in scan["raw_members"]} == {
+            "CURRENT-CN", "US-OLD", "EARLY-HK",
+        }
+        raw.append((scan["raw_members"], scan["changes"]))
+        projected = export_at(visual, args, f"{basis}T17:40+08:00")["classes"][name]
+        assert projected["raw_complete"] is True
+        assert {row["instrument_id"] for row in projected["raw_members"]} == {
+            "CURRENT-CN", "US-OLD", "EARLY-HK",
+        }
+        if variant in ("absent", "unknown"):
+            assert result["publishable_classes"] == []
+            assert scan["drilldown_candidates"]
+            for row in scan["drilldown_candidates"]:
+                assert row["channel"] == row["execution_mode"] == "read_only"
+                assert row["action"] == "observe_long"
+                assert row["reason"] == "unverified_market_calendar_read_only"
+            assert projected["drilldown_candidates"]
+            assert all(row["execution_mode"] == "read_only"
+                       for row in projected["drilldown_candidates"])
+            daily = visual.project_daily_class_snapshots(args.state.parent, args.day)
+            assert daily[name][0]["assets"] == []
+        repeat = board_read(
+            visual, state, replay_args(tmp_path / variant, "18"), [active],
+            applicability=applicability,
+        )
+        assert name not in repeat["candidates"]
+    assert all(capture == raw[0] for capture in raw)
+
+    manifest = active | {"name": "结构目录", "market": "HK"}
+    child = member(
+        "行业", market="HK", instrument_type="industry", name="行业",
+        data_date=None, temperature="热",
+    )
+    leaf = member(
+        "0700.HK", market="HK", data_date=basis,
+        instrument_type="stock", signals=["温转热"],
+    )
+    traces = []
+    for variant, applicability in (
+        ("absent", False), ("unknown", unknown), ("conflict", conflicting),
+        ("verified", calendar),
+    ):
+        state = {}
+        directory = tmp_path / "resume" / variant
+        args = replay_args(directory, "17")
+        board_read(visual, state, args, [manifest], applicability=applicability)
+        first = member_read(
+            visual, state, args, "结构目录", [child],
+            class_version="v1", subpool_directory=True,
+        )
+        scope = {
+            "class_version": "v1", "page": "subpool_components", "subpool": "行业",
+            "subpool_identity": ["HK", "industry", "行业"],
+        }
+        incomplete = member_read(
+            visual, state, args, "结构目录", [leaf], minute=33, **scope,
+        )
+        assert incomplete["status"] == "partial"
+        assert incomplete["pending_subpools"] == ["行业"]
+        resumed = replay_args(directory, "18")
+        board = board_read(
+            visual, state, resumed, [manifest], applicability=applicability,
+        )
+        assert board["candidates"] == ["结构目录"]
+        finished = member_read(
+            visual, state, resumed, "结构目录",
+            [leaf | {"detail_source": "fixture/held-row"}], **scope,
+        )
+        assert finished["raw_complete"] and finished["complete"]
+        assert finished["pending_subpools"] == []
+        traces.append((
+            first["raw_members"], first["pending_subpool_specs"],
+            incomplete["raw_members"], finished["raw_members"],
+        ))
+    assert len(traces) == 4 and all(trace == traces[0] for trace in traces)
+
+    for market in ("HK", "CFFEX", "US", "CRYPTO", "DCE"):
+        state = {}
+        args = replay_args(tmp_path / market, "17")
+        board_read(visual, state, args, [active], applicability={})
+        directory = member(
+            f"{market}-directory", market=market, instrument_type="futures_series",
+            data_date=None, name=f"{market}-directory",
+        )
+        scan = member_read(
+            visual, state, args, name, [directory],
+            class_version="v1", subpool_directory=True,
+        )
+        if market == "DCE":
+            assert scan["status"] == "partial" and scan["raw_complete"] is False
+        else:
+            assert scan["raw_complete"] is True
+            [fact] = scan["raw_members"]
+            assert fact["data_date"] is None
 
 
 def test_undated_unmapped_subpool_keeps_directory_partial(visual, tmp_path):
@@ -985,7 +1111,11 @@ def test_legacy_dated_unknown_directory_remains_readable(visual, tmp_path, surfa
         visual, state, args, name, [neutral], archive=True, class_version="v2",
         subpool_directory=True,
     )
-    assert directory_read["complete"] is (surface != "live")
+    assert directory_read["complete"] is True
+    assert directory_read["raw_complete"] is True
+    if surface == "live":
+        [missing] = directory_read["missing_date_proof_members"]
+        assert missing["market"] == "CN" and missing["applicable"] is False
     assert member_read(
         visual, state, args, sibling, [member("0700.HK", market="HK", data_date=basis)],
         archive=True, class_version="v2",
