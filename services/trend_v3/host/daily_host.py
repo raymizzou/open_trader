@@ -823,12 +823,15 @@ def boot_sync(home, now, *, bounded=False):
         publish_day,
         record_delivery,
     )
+    from daily_wechat_probe import DELIVERY_TIMEOUT
 
     from trend_v3.paper_authority import scheduled_launch
 
     root = home / ".local/share/trend-animals"
     now = now.astimezone(TAIPEI)
     deadline = monotonic() + 45
+    # Allow the timed-out child to exit and its failure state to be saved.
+    publish_deadline = deadline - DELIVERY_TIMEOUT - 1
     clean_stale_staging(root / "reports", now)
     today = now.date()
     tomorrow_owner = None
@@ -863,7 +866,7 @@ def boot_sync(home, now, *, bounded=False):
                 launch = owner["launch"]
                 publication = publish_day(
                     home, day, now, pin=PIN, service=daily_release.SERVICE_ROOT,
-                    deadline=deadline, owner=owner,
+                    deadline=publish_deadline, owner=owner,
                 )
         except (
             OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError,
@@ -876,6 +879,14 @@ def boot_sync(home, now, *, bounded=False):
                 and not (root / "reports" / f"{day}.html").is_file()):
             continue
         deliveries.append((day, launch, publication))
+
+    alert_errors = set()
+    for day, publication in publications.items():
+        try:
+            if not release_superseded(home):
+                notify_publication_failure(home, day, publication, now, deadline)
+        except (OSError, ValueError):
+            alert_errors.add(day)
 
     results = []
     current_code = 1
@@ -899,15 +910,9 @@ def boot_sync(home, now, *, bounded=False):
                     record_delivery(home, day, result)
             except (OSError, ValueError):
                 result["publisher_state"] = "unverified"
+        if day in alert_errors:
+            result["publisher_alert"] = "unverified"
         results.append(result)
-    by_day = {day: result for (day, _, _), result in zip(deliveries, results)}
-    for day, publication in publications.items():
-        try:
-            if not release_superseded(home):
-                notify_publication_failure(home, day, publication, now, deadline)
-        except (OSError, ValueError):
-            if day in by_day:
-                by_day[day]["publisher_alert"] = "unverified"
     return results, current_code
 
 

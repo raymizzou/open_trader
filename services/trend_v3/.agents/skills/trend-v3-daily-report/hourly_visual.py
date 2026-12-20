@@ -1999,7 +1999,9 @@ def drilldown_candidates(
             candidate.update(path=delivery_path, name=member.get("name"),
                              signals=member["signals"])
         if publication_path is not None:
-            candidate.update(path=publication_path, observation=select_fields(member, (
+            candidate.update(path=publication_path, calendar_verified=member.get(
+                "calendar_verified",
+            ), observation=select_fields(member, (
                 "name", "temperature", "signals", "source", "detail_source", "currency",
                 "observed_at", "expiry_group", "inverse_factor",
             )))
@@ -4135,7 +4137,9 @@ def active_class_page_readings(readings):
     return active, False
 
 
-def reproject_member_calendar(scan, targets, proofs, invalidated, day, as_of, parent):
+def reproject_member_calendar(
+    scan, targets, proofs, invalidated, day, as_of, parent, *, publication=False,
+):
     if "raw_members" not in scan:
         return scan
     member_targets = merge_calendar_families(
@@ -4203,10 +4207,10 @@ def reproject_member_calendar(scan, targets, proofs, invalidated, day, as_of, pa
             projected, day,
         ),
         "calendar_revalidation_pending": invalidated_proof,
-    }
+    } | ({"target_evidence": calendar_proofs} if publication else {})
 
 
-def reproject_member_readings(readings, board, report_day, *, refresh_composites=False):
+def reproject_member_readings(readings, board, report_day, *, publication=False):
     if not board:
         return readings
     targets = board.get("calendar_targets", {})
@@ -4215,7 +4219,7 @@ def reproject_member_readings(readings, board, report_day, *, refresh_composites
     proof_times = board.get("calendar_observed_by_market", {})
     as_of = max((board["observed_at"], *proof_times.values()), key=instant)
     parents = {row["name"]: row for row in board["rows"]}
-    if refresh_composites:
+    if publication:
         latest = max((date for market, date in targets.items() if market != "BOARD"),
                      default=None)
         if latest:
@@ -4228,7 +4232,7 @@ def reproject_member_readings(readings, board, report_day, *, refresh_composites
         reproject_member_calendar(
             scan, targets, proofs, invalidated, report_day,
             max(as_of, scan["observed_at"], key=instant),
-            parents.get(scan["group"]),
+            parents.get(scan["group"]), publication=publication,
         )
         for scan in readings
     ]
@@ -4903,7 +4907,7 @@ def export_visual_evidence(args, *, writer_pool=None, calendar=None):
         board = merge_export_calendar(board, calendar, day, cutoff)
     scans, series_scans, subpool_scans = (
         reproject_member_readings(
-            readings, board, day, refresh_composites=calendar is not None,
+            readings, board, day, publication=calendar is not None,
         )
         for readings in (scans, series_scans, subpool_scans)
     )

@@ -3,12 +3,12 @@
 These release candidates adapt the daily launcher, sync verifier and sync
 companion. Installation and activation require separate release authorization.
 
-`prepare.py RELEASE OUTPUT --with-lifecycle` reads Git identity and clean status from an immutable
+`prepare.py RELEASE OUTPUT --private-entry-pin <PRIVATE_SHA> --with-lifecycle` reads Git identity and clean status from an immutable
 release named by its full commit. It copies these candidates into a new output
 folder and generates `daily_release.py`. It reads the existing launcher’s
 literal space ID or its installed `daily_release.py` binding without executing
 either file. The release set includes `run-daily.py`, `daily_sync.py`,
-`daily_host.py`, `daily_paper.py`, `daily_owner.py`, `daily_wechat_probe.py`,
+`daily_host.py`, `daily_publisher.py`, `daily_paper.py`, `daily_owner.py`, `daily_wechat_probe.py`,
 and `daily_release.py`. The launcher uses `daily_owner.original_owner` to verify
 the original collection session. Each switch that installs host scripts
 (`--sync-host`, `--with-lifecycle` or `--with-schedule`) backs up the installed
@@ -244,7 +244,7 @@ RPC. If a close is uncertain, inspect the two tabs and the private launch
 receipts before acting.
 
 Prepare the schedule with
-`prepare.py RELEASE NEW_OUTPUT --with-lifecycle --with-schedule` after choosing
+`prepare.py RELEASE NEW_OUTPUT --private-entry-pin <PRIVATE_SHA> --with-lifecycle --with-schedule` after choosing
 the authorized clean release SHA. The optional schedule input is the installed
 owner-controlled `~/Library/LaunchAgents/com.ray.trend507-daily.plist`. Preparation
 checks the job label, trusted launcher argv, accepted legacy calendars and

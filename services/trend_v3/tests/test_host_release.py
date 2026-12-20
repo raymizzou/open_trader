@@ -1083,6 +1083,7 @@ def test_publisher_switch_and_rollback_restore_sync_state(
     code, switched = invoke(*switch)
     assert code == 0, switched
     assert switched["verification"]["private_entry_pin"] == PRIVATE_SHA
+    assert switched["sync_loaded"] is loaded
     assert (mini.config / "daily_publisher.py").is_file()
     assert loaded_sync.exists() == loaded
     pin_after = mini.pin.read_bytes()
@@ -1111,6 +1112,50 @@ def test_publisher_switch_and_rollback_restore_sync_state(
     assert phases == [pin_before, pin_before] + [pin_before] * loaded + [
         pin_after, pin_after,
     ] + [pin_after] * loaded
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_interrupted_publisher_switch_and_rollback_recover_sync(
+    mini, release_cli, monkeypatch, capsys, loaded,
+):
+    target = host_upgrade(mini, publisher=True)
+    private = mini.config / "private-entry-releases" / PRIVATE_SHA / "generate.py"
+    private.parent.mkdir(parents=True)
+    private.touch()
+    sync_plist = mini.plist.with_name("com.ray.trend507-sync.plist")
+    sync_plist.write_bytes(mini.plist.read_bytes())
+    loaded_sync = mini.home.parent / "loaded-sync.plist"
+    if loaded:
+        loaded_sync.write_bytes(sync_plist.read_bytes())
+    monkeypatch.setattr(release_cli, "require_no_boot_writer", lambda *_, **__: None)
+    argv = ["--home", str(mini.home), "--repo", str(mini.repo)]
+    backup_release = release_cli.backup_release
+
+    def interrupt_after_backup(*args, **kwargs):
+        backup, manifest = backup_release(*args, **kwargs)
+        assert not loaded_sync.exists()
+        assert manifest["prior_sync_loaded"] is loaded
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(release_cli, "backup_release", interrupt_after_backup)
+        with pytest.raises(KeyboardInterrupt):
+            release_cli.main([
+                *argv, "switch", target, "--private-entry-pin", PRIVATE_SHA, "--apply",
+            ])
+    rollback = [*argv, "rollback", "--apply"]
+    with monkeypatch.context() as interrupted:
+        def stop_before_sync_restart(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        interrupted.setattr(release_cli, "verify", stop_before_sync_restart)
+        with pytest.raises(KeyboardInterrupt):
+            release_cli.main(rollback)
+    assert not loaded_sync.exists()
+    assert release_cli.main(rollback) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["sync_loaded"] is loaded
+    assert loaded_sync.exists() is loaded
 
 
 @pytest.mark.parametrize(("force", "outcome"), [

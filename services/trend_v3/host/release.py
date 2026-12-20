@@ -784,7 +784,10 @@ def backup_skills(home, backup, skill_plan):
     return saved
 
 
-def backup_release(home, files, prior, sha, skill_plan, *, retired=(), recovery=False):
+def backup_release(
+    home, files, prior, sha, skill_plan, *, retired=(), recovery=False,
+    prior_sync_loaded=None,
+):
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
     directory = home / CONFIG / "release-backups"
     if recovery:
@@ -816,6 +819,8 @@ def backup_release(home, files, prior, sha, skill_plan, *, retired=(), recovery=
                 "unchanged_baseline": unchanged, "launchd_reloaded": False,
                 "prior_skills_synced": prior_skills_synced,
                 "prior_managed_skills": backup_skills(home, backup, skill_plan)}
+    if prior_sync_loaded is not None:
+        manifest["prior_sync_loaded"] = prior_sync_loaded
     atomic_write(backup / "backup-manifest.json", json.dumps(manifest).encode())
     return backup, manifest
 
@@ -1382,6 +1387,7 @@ def switch(home, repo, args, *, overridden_blockers=None):
                 require_no_boot_writer(home)
         backup, manifest = backup_release(
             home, files, prior, sha, skill_plan, retired=retired,
+            prior_sync_loaded=sync_loaded,
         )
         if overridden_blockers is not None:
             backup_blockers(backup, captured_files)
@@ -1406,6 +1412,7 @@ def switch(home, repo, args, *, overridden_blockers=None):
         )
         if cutover:
             set_sync_job(home, sync_loaded)
+            plan["sync_loaded"] = sync_loaded
         if args.reopen_tab:
             companion_locks.close()
             plan["switched"] = True
@@ -1465,8 +1472,10 @@ def switch(home, repo, args, *, overridden_blockers=None):
                     if daily_loaded:
                         bootstrap(home)
                 set_sync_job(home, sync_loaded)
+                plan["sync_loaded"] = sync_loaded
             except (OSError, ValueError) as recovery:
                 plan["recovery_error"] = str(recovery)
+                plan["sync_loaded"] = "unverified"
     finally:
         companion_locks.close()
     if backup is not None:
@@ -1508,6 +1517,9 @@ def rollback(home, repo, args):
     paths = host_paths(home)
     backup = args.backup.resolve() if args.backup else latest_backup(home)
     manifest = read_object(backup / "backup-manifest.json")
+    prior_sync_loaded = manifest.get("prior_sync_loaded")
+    if "prior_sync_loaded" in manifest and type(prior_sync_loaded) is not bool:
+        raise ReleaseError("backup sync job state is unverified")
     prior = require_sha(manifest["prior_pin"])
     target = require_sha(manifest["target_pin"])
     try:
@@ -1544,7 +1556,10 @@ def rollback(home, repo, args):
     snapshot = releases / prior
     require_snapshot(snapshot, prior)
     service = snapshot / SERVICE
-    cutover = paths[PUBLISHER].is_file() or (service / "host" / PUBLISHER).is_file()
+    cutover = (
+        prior_sync_loaded is not None or paths[PUBLISHER].is_file()
+        or (service / "host" / PUBLISHER).is_file()
+    )
     legacy = is_legacy_approval_release(service)
     restore_skills, remove_skills, prior_skills_synced = {}, {}, False
     if "prior_managed_skills" in manifest or "prior_skills_synced" in manifest:
@@ -1599,6 +1614,7 @@ def rollback(home, repo, args):
                 skill_plan[key][name] = {"action": "replace_directory"}
             recovery_backup, recovery_manifest = backup_release(
                 home, files, active, prior, skill_plan, retired=remove, recovery=True,
+                prior_sync_loaded=sync_loaded or prior_sync_loaded is True,
             )
             plan["recovery_backup_dir"] = str(recovery_backup)
             if legacy:
@@ -1636,8 +1652,10 @@ def rollback(home, repo, args):
             if cutover:
                 bootstrap(home)
             verification["launchd"] = verify_launchd(home, strict=False)
-        if cutover and not legacy:
-            set_sync_job(home, sync_loaded)
+        if cutover:
+            desired_sync = (sync_loaded or prior_sync_loaded is True) and not legacy
+            set_sync_job(home, desired_sync)
+            plan["sync_loaded"] = desired_sync
         return plan | {"verification": verification}
     except (OSError, ValueError) as exc:
         plan["error"] = str(exc)
@@ -1656,8 +1674,10 @@ def rollback(home, repo, args):
                             home / AGENTS / f"{INTERACTIVE}.plist",
                         )
                 set_sync_job(home, sync_loaded)
+                plan["sync_loaded"] = sync_loaded
             except (OSError, ValueError) as recovery:
                 plan["recovery_error"] = str(recovery)
+                plan["sync_loaded"] = "unverified"
         return plan
 
 

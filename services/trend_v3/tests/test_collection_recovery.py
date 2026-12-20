@@ -187,6 +187,9 @@ def _capture_frames_and_live_write_authority(
     (staging_meta / f"{legacy_name}.meta.json").unlink()
     host.tick("2026-12-01T17:00:00")
     stage_capture(host, command, [second], now, error="reserved hourly wake")
+    stage_manual_capture(
+        host, manual, capture, [second], now, error="reserved hourly wake",
+    )
     assert len(list(staging_meta.iterdir())) == 1
     for hour in ("17", "18"):
         if hour == "18":

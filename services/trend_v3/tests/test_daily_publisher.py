@@ -14,6 +14,7 @@ from test_paper_entry import delivery_host as delivery_host
 from test_report_inputs import BASIS, DAY, _stock, _submit_members
 from test_report_inputs import capture_builder as capture_builder
 from test_report_inputs import visual as visual
+from test_wechat_probe_recovery import alert_config
 
 from trend_v3.paper_authority import read_json
 from trend_v3.paper_report import atomic_private
@@ -441,7 +442,7 @@ def test_boot_removes_only_stale_publisher_directories(
     assert (reports / ".publisher-link").is_symlink()
 
 
-def test_boot_alert_runs_after_both_days_delivery_and_unknown_is_not_replayed(
+def test_boot_alert_precedes_cloud_and_unknown_is_not_replayed(
     publisher_case, monkeypatch, delivery_host,  # noqa: F811
 ):
     import daily_wechat_probe
@@ -458,7 +459,7 @@ def test_boot_alert_runs_after_both_days_delivery_and_unknown_is_not_replayed(
         return {"day": day, "uploaded": False}
 
     def send(_home, _incident, _alert):
-        assert calls[-2:] == [BASIS, DAY]
+        assert calls == [BASIS, DAY]
         calls.append("notify")
         return "unknown", "timed out"
 
@@ -469,11 +470,71 @@ def test_boot_alert_runs_after_both_days_delivery_and_unknown_is_not_replayed(
     (reports.parent / "fake-mode").write_text("unknown")
     delivery_host.boot_sync(home, at("18:01"), bounded=True)
     delivery_host.boot_sync(home, at("18:02"), bounded=True)
-    assert calls == [BASIS, DAY, BASIS, DAY, "notify", BASIS, DAY]
+    assert calls == [BASIS, DAY, "notify", BASIS, DAY, BASIS, DAY]
     state = read_json(fixture_state(home) / f"{DAY}.publisher.json")
     assert state["alerts"]["formal publication recovery is unverified"] == {
         "status": "unknown", "error": "timed out",
         "attempted_at": at("18:01").isoformat(),
+    }
+
+
+def test_boot_reserves_alert_time_before_cloud_timeout(
+    publisher_case, monkeypatch, delivery_host,  # noqa: F811
+):
+    import daily_publisher as publisher
+    import daily_wechat_probe as probe
+
+    from trend_v3 import paper_authority
+
+    home, *_ = publisher_case
+    failure = {"status": "failed", "reason": "timeout: /private/CN.600999"}
+    script, payload = home / "offline-command", home / "command-input"
+    script.write_text(f'#!/bin/sh\n/bin/cat > "{payload}"\n')
+    script.chmod(0o700)
+    alert_config(home, {"type": "command", "path": str(script)})
+    start = clock = 100
+    monkeypatch.setattr(delivery_host, "PIN", PIN)
+    monkeypatch.setattr(publisher, "monotonic", lambda: clock)
+    monkeypatch.setattr(delivery_host, "monotonic", lambda: clock)
+    publisher.notify_publication_failure(home, BASIS, failure, at(), 145)
+    monkeypatch.setattr(paper_authority, "scheduled_launch", lambda *_: {
+        "launch": "fixture", "created_ms": at("16:05").timestamp() * 1000,
+    })
+    calls, send_alert = [], probe.send_configured_alert
+
+    def advance(end, cap):
+        nonlocal clock
+        clock = min(end, clock + cap)
+
+    def publish(_home, day, _now, *, deadline, **kwargs):
+        calls.append(("publish", day, deadline))
+        advance(deadline, publisher.PUBLISH_TIMEOUT)
+        return failure
+
+    def send(*args):
+        calls.append(("alert",))
+        advance(start + 45, 1)
+        return send_alert(*args)
+
+    def sync(_home, day, _launch, deadline, **kwargs):
+        calls.append(("sync", day, deadline))
+        advance(deadline, 12)
+        raise subprocess.TimeoutExpired("offline sync", 12)
+
+    monkeypatch.setattr(publisher, "publish_day", publish)
+    monkeypatch.setattr(probe, "send_configured_alert", send)
+    monkeypatch.setattr(delivery_host, "_boot_delivery", sync)
+    results, _ = delivery_host.boot_sync(home, at("18:00"), bounded=True)
+    assert calls == [
+        ("publish", BASIS, 139), ("publish", DAY, 139), ("alert",),
+        ("sync", BASIS, 145), ("sync", DAY, 145),
+    ]
+    assert clock == 145
+    assert all(result["status"] == "sync pending" for result in results)
+    assert json.loads(payload.read_bytes()) == {
+        "event": "publisher_failure", "kind": "failed", "day": BASIS, "slot": "18:00",
+        "title": "Trend V3 日报发布停止",
+        "message": f"{BASIS} 的日报发布状态为 failed。详细原因见本机发布状态。",
     }
 
 

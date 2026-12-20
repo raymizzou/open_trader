@@ -131,6 +131,8 @@ def test_late_calendar(visual, tmp_path, market, recorded, acquired, expected): 
     assert result["board"].get("calendar_targets", {}) == (
         {"CN": BASIS} if expected else {}
     )
+    [scan] = result["member_observations"]
+    assert ("CN" in scan.get("target_evidence", {})) is expected
     if market is None:
         assert result["board"]["rows"][0]["member_targets"] == {"CN": BASIS}
 
@@ -353,20 +355,20 @@ def _read_directory(edition):
     )
 
 
-@pytest.mark.parametrize(
-    ("scenario", "openable"),
-    [
-        ("composite", ["600999.SH"]),
-        ("subpool", ["600999.SH"]),
-        ("options", []),
-        ("breadcrumb", ["CRYPTO.BTC/USDT"]),
-        ("inverse", ["7376.HK"]),
-        ("updating", []),
-        ("partial", []),
-        ("withdrawn", []),
-        ("unknown", []),
-    ],
-)
+SCENARIOS = [
+    ("composite", ["600999.SH"]),
+    ("subpool", ["600999.SH"]),
+    ("options", []),
+    ("breadcrumb", ["CRYPTO.BTC/USDT"]),
+    ("inverse", ["7376.HK"]),
+    ("updating", []),
+    ("partial", []),
+    ("withdrawn", []),
+    ("unknown", []),
+]
+
+
+@pytest.mark.parametrize(("scenario", "openable"), SCENARIOS)
 def test_scenario(capture_builder, scenario, openable):
     from test_daily_tab_schedule import board
 
@@ -565,6 +567,22 @@ def test_scenario(capture_builder, scenario, openable):
             for row in observation["raw_members"] if row["code"] == "7376.HK"
         ]
         assert raw["strength"] == "83"
+        from trend_v3.paper_hk_inverse import retain_proxies
+
+        [leaf] = session["subpool_observations"]
+        hk_proof = report["collection"]["target_evidence"]["HK"]
+        assert leaf["target_evidence"]["HK"] == hk_proof
+        observations = [
+            card | {"identity": card["code"], "group": name, "state": "unknown",
+                    "direction": "short", "section": "大类直属", "target_day": BASIS,
+                    "projection_path": f"/short/0/direct/{index}"}
+            for index, card in enumerate(section["direct"])
+        ]
+        selection = draft | {"daily_bridge": {"observations": observations}}
+        retain_proxies(edition, report, selection)
+        assert {row["code"]: row["state"] for row in observations} == {
+            "7376.HK": "qualified", "9999.HK": "unknown",
+        }
     if scenario in {"updating", "partial", "unknown"}:
         from trend_v3.paper_evidence import parent_class_entry_gap
 
@@ -592,6 +610,76 @@ def test_scenario(capture_builder, scenario, openable):
             ["温转热"],
             False,
         )
+
+
+@pytest.mark.parametrize(("scenario", "openable"), SCENARIOS)
+def test_scenario_with_late_calendar(capture_builder, scenario, openable):
+    reports, evidence, run, build = capture_builder
+    builtin = builtin_applicability(DAY)
+    late = builtin | {"target_evidence": {
+        key: proof | {"acquired_at": CUTOFF}
+        for key, proof in builtin["target_evidence"].items()
+    }}
+
+    def bare(action, payload, *, options=(), **kwargs):
+        if action == "board":
+            payload.pop("applicability", None)
+        options = tuple(option for option in options if option != "--builtin-calendars")
+        return run(action, payload, options=options, **kwargs)
+
+    def with_calendar(**kwargs):
+        return build(calendar=late, **kwargs)
+
+    test_scenario((reports, evidence, bare, with_calendar), scenario, openable)
+
+
+@pytest.mark.parametrize("case", ["both", "cn-only", "withdrawn"])
+def test_late_calendar_resolves_each_composite_member(capture_builder, case):
+    from test_daily_tab_schedule import board
+
+    reports, evidence, run, build = capture_builder
+    name, holiday = "测试组合", "2026-12-11"
+    parent = group(name, market=None, data_date=BASIS, temperature="热", version="v2")
+    reading = board(f"{BASIS}T17:31", f"{BASIS}T17:30+08:00", [parent])
+    del reading["applicability"]
+    builtin = builtin_applicability(DAY)["target_evidence"]
+    if case == "withdrawn":
+        reading["applicability"] = {
+            "targets": {"CN": BASIS, "HK": holiday},
+            "target_evidence": {"CN": builtin["CN"],
+                                "HK": builtin["HK"] | {"sessions": [holiday]}},
+        }
+    run("board", reading)
+    hk = _stock("09999.HK") | {"market": "HK", "data_date": holiday}
+    rows = [_stock(), hk]
+    if case == "withdrawn":
+        rows.append(member("SERIES", name="SERIES", market="CN", data_date=BASIS,
+                           instrument_type="option_series", signals=["温转热"]))
+    _submit_members(run, name, rows)
+    if case == "withdrawn":
+        from trend_v3.daily_class_store import read_daily_json
+
+        _submit_members(run, name, [hk | {"withdrawn": True}], 33, complete=False)
+        contract = member("OPTION", market="CN", instrument_type="option",
+                          data_date=BASIS, expiry_group="2027年03月")
+        _submit_members(run, name, [contract], 34, page="series_components",
+                        series="SERIES",
+                        series_identity=["CN", "option_series", "SERIES"],
+                        expiry_groups=[{"name": "2027年03月", "count": 1}])
+        gaps = read_daily_json(reports, evidence, DAY)["classes"][name]["gaps"]
+        assert "member_withdrawn" in {gap["reason"] for gap in gaps}
+    days = {"CN": BASIS} if case == "cn-only" else {"CN": BASIS, "HK": holiday}
+    calendar = {"targets": days, "target_evidence": {
+        market: builtin[market] | {"sessions": [target], "acquired_at": CUTOFF}
+        for market, target in days.items()
+    }}
+    report, draft, _ = _read_directory(build(calendar=calendar))
+    pending = report["collection"]["pending_classes"]
+    opened = [row["id"] for row in draft["instruments"] if row["selected_new_position"]]
+    if case == "both":
+        assert name not in pending and set(opened) == {"600999.SH", "09999.HK"}
+    else:
+        assert pending[name] == "capture_pending" and not opened
 
 
 def test_threshold_and_stable_ties(capture_builder):

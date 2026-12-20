@@ -98,15 +98,24 @@ def _retain_frames(pool, proofs, reports_root, evidence_root, day, revision, cut
 def _capture_status(captured, name, cutoff):
     row = (captured or {}).get("classes", {}).get(name)
     if row is None or instant(row["observed_at"]) > cutoff:
-        return None, set()
-    return row["status"], {gap["reason"] for gap in row.get("gaps", ())}
+        return None, ()
+    return row["status"], row.get("gaps", ())
 
 
 def _class_reason(parent, scan, status, gaps, targets):
     from hourly_visual import settled_indicator
 
+    scopes = {}
+    for row in scan.get("drilldown_candidates", ()):
+        scope = "/".join([*row["path"], row["instrument_id"]])
+        scopes.setdefault(scope, []).append(row["calendar_verified"])
+    reasons = {
+        gap["reason"] for gap in gaps
+        if gap["reason"] != "missing_date_proof_on_signal"
+        or scopes.get(gap.get("scope")) != [True]
+    }
     market = parent.get("market")
-    if parent.get("indicator") == "flashing_yellow" or gaps & {
+    if parent.get("indicator") == "flashing_yellow" or reasons & {
         "updating",
         "waiting_update",
     }:
@@ -140,7 +149,7 @@ def _class_reason(parent, scan, status, gaps, targets):
         return "capture_pending"
     if status == "interrupted" and (
         not scan.get("raw_coverage_complete")
-        or gaps
+        or reasons
         - {"partial_scan", "pending_rescan", "series_pending", "subpools_pending"}
     ):
         return "capture_pending"
@@ -361,7 +370,10 @@ def _reader_projection(visual, captured, revision, frame_hashes):
     pending = {
         name: "board_withdrawn"
         for name in (captured or {}).get("classes", {})
-        if "board_withdrawn" in _capture_status(captured, name, instant(cutoff))[1]
+        if any(
+            gap["reason"] == "board_withdrawn"
+            for gap in _capture_status(captured, name, instant(cutoff))[1]
+        )
     }
     parents = []
     projection = {

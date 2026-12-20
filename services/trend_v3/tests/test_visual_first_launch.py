@@ -437,6 +437,16 @@ def test_smoke_prompt_preserves_offline_mode(launch_prompt):
     assert "collection.py closeout" not in prompt
 
 
+def test_scheduled_skill_limits_linked_visual_workflow():
+    skill = Path(__file__).resolve().parents[1] / ".agents/skills/trend-v3-daily-report"
+    step = skill.joinpath("SKILL.md").read_text().split("### 登记本轮画面")[1]
+    step = step.split("2. 当轮私有 JSON")[0]
+    assert "定时 tab 只用其中的画面操作、等待和读屏记录规则" in step
+    assert ("不执行其中的日历接入、持仓检查、"
+            "`held-exit-targets`、`publish-report` 或出版步骤") in step
+    assert "冲突时以本技能和主机指令为准" in step
+
+
 def test_scheduled_prompt_includes_refresh_and_builtin_calendar_guidance(launch_prompt):
     prompt = launch_prompt(smoke=False)
 

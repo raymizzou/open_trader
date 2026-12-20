@@ -172,9 +172,6 @@ def _build(service, reports, evidence, stage, **kwargs):
     try:
         from trend_v3 import report_inputs
 
-        expected = service / "src/trend_v3/report_inputs.py"
-        if Path(report_inputs.__file__).resolve() != expected.resolve(strict=True):
-            raise ValueError("report input builder is outside the source release")
         return report_inputs.build_report_inputs(reports, evidence, stage, **kwargs)
     finally:
         sys.path.remove(str(skill))
@@ -449,6 +446,8 @@ def notify_publication_failure(home, day, publication, now, deadline):
         home,
         incident,
         {
+            "event": "publisher_failure", "kind": status, "day": day,
+            "slot": now.astimezone(TAIPEI).strftime("%H:%M"),
             "title": "Trend V3 日报发布停止",
             "message": f"{day} 的日报发布状态为 {status}。详细原因见本机发布状态。",
         },
