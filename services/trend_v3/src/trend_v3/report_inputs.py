@@ -434,6 +434,7 @@ def _reader_projection(visual, captured, revision, frame_hashes):
             if reason:
                 pending[name] = reason
                 parent["state"] = "pending"
+                parent["board_state"] = "verified"
             group, details = _direction_group(parent, scan, reason)
             group["seat"] = index + 1
             projection[direction].append(group)
