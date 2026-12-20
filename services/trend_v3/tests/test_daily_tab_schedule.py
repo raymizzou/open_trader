@@ -464,7 +464,7 @@ class Clock(datetime.datetime):
     def now(cls, tz=None):
         return cls.fromisoformat(now).astimezone(tz)
 
-main = runpy.run_path(script)["main"]
+main = globals().get("PRELOADED") or runpy.run_path(script)["main"]
 crash_point = os.environ.get("TREND720_CRASH_AFTER_REPLACE")
 crash_before = os.environ.get("TREND720_CRASH_BEFORE_REPLACE")
 if crash_point or crash_before:
@@ -502,11 +502,19 @@ if os.environ.get("TREND720_CAPTURE_ISOLATION") == "1":
 main.__globals__["datetime"] = Clock
 raise SystemExit(main())
 """
-    return run(
-        [command[0], "-B", "-c", clock, now, *command[1:]],
-        capture_output=True, text=True, timeout=10,
-        env=os.environ | {"HOME": str(home)},
-    )
+    argv = [command[0], "-B", "-c", clock, now, *command[1:]]
+    env = os.environ | {"HOME": str(home)}
+    hourly_visual = SERVICE / ".agents/skills/trend-v3-daily-report/hourly_visual.py"
+    if (
+        sys.platform == "linux"
+        and tuple(command[:2]) == (sys.executable, str(hourly_visual))
+        and "TREND720_DENY_CLOSEOUT" not in env
+        and "TREND_V3_HOURLY_COLD_START" not in env
+    ):
+        from hourly_process import run as run_hourly
+
+        return run_hourly(argv, env=env, timeout=10)
+    return run(argv, capture_output=True, text=True, timeout=10, env=env)
 
 
 def run_capture_command(host, command, now, *, error=None):
