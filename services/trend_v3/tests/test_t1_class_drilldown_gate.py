@@ -2050,6 +2050,45 @@ def test_wave_directory_readiness_matches_raw_and_exported_pool(
         assert wave_allows_class(result, sibling) is True
 
 
+def test_wave_blocks_early_empty_cffex_pages_in_raw_and_exported_pool(visual, tmp_path):
+    basis, day = "2026-12-14", "2026-12-15"
+    args = replay_args(tmp_path, "17")
+    parents = [
+        group(name, market="CFFEX", version="v1", data_date=basis, temperature="热")
+        for name in ("中国国债期货", "股指期货")
+    ]
+    cutoff = f"{basis}T18:10+08:00"
+    projection = {"board_version": cutoff, "collection": {
+        "parent_board": {"groups": parents},
+    }}
+    for phase, stamps in (("early", ("15:05", "14:55")), ("close", ("15:15", "15:00"))):
+        args = replay_args(tmp_path / phase, "17")
+        state = {}
+        board_read(
+            visual, state, args, parents, applicability=builtin_applicability(day),
+            archive=True,
+        )
+        for parent, stamp in zip(parents, stamps, strict=True):
+            live = member_read(
+                visual, state, args, parent["name"], [], archive=True,
+                class_version="v1", page_timestamp=f"{basis}T{stamp}+08:00",
+            )
+            assert live["raw_complete"] is True and live["members"] == []
+        raw_path = pool_path(args)
+        exported = export_at(visual, args, cutoff)
+        export_path = write_private_json(raw_path.parent / "export.json", exported)
+        ready = phase == "close"
+        for pool in (read_pool_fixture(raw_path), exported):
+            for scan in pool["member_observations"]:
+                assert scan["raw_complete"] is True and scan["complete"] is ready
+        for path in (raw_path, export_path):
+            wave = wave_readiness(
+                day, (projection, {}, {"cutoff": cutoff}),
+                visual.instant(f"{basis}T18:30+08:00"), [path],
+            )
+            assert all(wave_allows_class(wave, row["name"]) is ready for row in parents)
+
+
 def test_wave_blocks_unproven_close_floor_in_raw_and_exported_pool(visual, tmp_path):
     basis, day = "2026-12-14", "2026-12-15"
     args = replay_args(tmp_path, "17")

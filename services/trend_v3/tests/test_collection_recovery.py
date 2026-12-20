@@ -348,15 +348,16 @@ def test_bounded_retry_skips_only_affected_scope(tmp_path):
     assert store.load("A")["gaps"] == [{"reason": "retry_cap"}]
 
 
-def hk_pool(module, evidence, *, completed=False):
+def hk_pool(module, evidence, *, completed=False, with_calendar=True):
     args = replay_args(evidence, "17")
     parent = group(NAME, market="HK", version="v2", strength=13, temperature="凉",
                    data_date=TRADE)
     state = {}
+    applicability = {"builtin": True} if with_calendar else False
     board_read(module, state, replay_args(evidence, "16"), [parent | {"version": "v1"}],
-               applicability={"builtin": True}, archive=True)
+               applicability=applicability, archive=True)
     ready = board_read(module, state, args, [parent],
-                       applicability={"builtin": True}, archive=True)
+                       applicability=applicability, archive=True)
     assert ready["candidates"] == [NAME]
     pending = deepcopy(state)
     directory = [
@@ -397,7 +398,7 @@ def test_json_reuse_plans_only_affected_hk_subpool(
     if defect == "missing":
         pool["subpool_observations"].pop()
     if defect == "partial":
-        pool["subpool_observations"][-1]["complete"] = False
+        pool["subpool_observations"][-1].update(complete=False, raw_complete=False)
     if defect == "changed_edition":
         current["page_timestamp"] = mark("17:31")
     plans = build_same_edition_reuse_plan(pool, current, report_date=DAY)
@@ -513,11 +514,16 @@ def test_replacement_recollects_only_missing_hk_subpool(visual, tmp_path):  # no
 
 
 @pytest.mark.parametrize("withdrawal", [False, True])
+@pytest.mark.parametrize("with_calendar", [False, True], ids=["offline", "calendar"])
 def test_reuse_apply_adopts_hk_evidence_without_rewriting_pool(
-    visual, tmp_path, withdrawal,  # noqa: F811
+    visual, tmp_path, withdrawal, with_calendar,  # noqa: F811
 ):
     evidence, state_path, run = hourly_cli(tmp_path)
-    path, state = hk_pool(visual, evidence)
+    path, state = hk_pool(visual, evidence, with_calendar=with_calendar)
+    pool = load_daily_pool(path, DAY)
+    for scan in (*pool["member_observations"], *pool["subpool_observations"]):
+        assert scan["raw_complete"] is True
+        assert scan["complete"] is with_calendar
     assert state["active"]["launch"] == OLD
     state["active"].update(launch=NEW, observed_at=mark("17:40"))
     private(state_path, state | {"slot": SLOT})
@@ -532,6 +538,10 @@ def test_reuse_apply_adopts_hk_evidence_without_rewriting_pool(
     before = state_path.read_bytes()
     plan = run("reuse", payload, options=("--op", "plan"))
     assert plan["classes"][NAME]["action"] == ("collect" if withdrawal else "reuse")
+    children = dict.fromkeys(COUNTS, "reuse")
+    if withdrawal:
+        children["商品ETF"] = "collect"
+    assert plan["classes"][NAME]["subpools"] == children
     assert state_path.read_bytes() == before
     for _ in range(2):
         run("reuse", payload, options=("--op", "apply"))

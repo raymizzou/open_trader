@@ -123,7 +123,12 @@ python3 "$skill_dir/collection.py" component-observations "$verified_json" \
 
    依「读取、修订与同步」通过同版私有 SOP 的 `generate.py publish-report` 正常入口发布完整 HTML。每一版独立暂存完整输入，重新绑定仍有效的旧原件和本轮新增、更正或撤回原件。普通整点与冻结证据入口均把截图归档为独立的 `0600` 单链接副本。禁止硬链接。若正式 `frames/` 已有历史同名硬链接，保留历史文件，核实原始来源及摘要后用新文件名暂存独立副本，在本版写入新引用并保留原观察时间与摘要。报告日不变，版截至为本轮实际时刻，逐项保留真实观察时刻，页面更新时间另记。前版须在报告日锁内核实；重复观察、仅观察时刻／截至变化或重启沿用当前版，不预占新文件。撤回、适用性或事实实质变化才出下一版。旧版和旧文件保留，晚到旧轮不得覆盖新版。首次调用前在本轮私有目录登记正式基线和目标槽位。仅在提交前明确失败且只读核实 `latest-revision.json` 与记录一致、无 `publication-pending.json`、无目标 `vNN/`、无并发发布者时，才可修正暂存并补跑一次。在补跑前登记额度已用，跨中断或重启不重置。第二次失败即停手。中断、超时、结果未知、基线变化或发现发布意图时先查正式目录和回执，禁止盲重放。已提交则停止，不重复发布或触发下游。
 
-   小时控制状态原子覆盖，记录最新可比页面时刻、类版次和完成状态。各 tab 共用报告日私有 `pool/`，每条观察原子写入独立 JSON。旧 `visual-evidence-pool-<launch>.json` 仅供原启动只读回放。错日、损坏记录或符号链接会拒绝读写。正式版仍按原流程绑定母榜及成员原件。当前或前一报告日可用的成员比较资料仍取自同范围母榜、收尾回执及其匹配摘要；正式取证可于 `closeout` 前将有独立来源和时刻的可比成员加入 `board-acquisition.json` 的 `hourly_comparison_members`。
+   小时控制状态原子覆盖，记录最新可比页面时刻、类版次和完成状态。
+   各 tab 共用报告日私有 `pool/`，每条观察原子写入独立 JSON。
+   旧 `visual-evidence-pool-<launch>.json` 仅供原启动只读回放。
+   错日、损坏记录或符号链接会拒绝读写。正式版仍按原流程绑定母榜及成员原件。
+   层 1 从当前及前一报告日的私有 `pool/` 读取同范围的已提交观察，
+   重建母榜基准和历史成员比较。
 
    分页用小时命令的 `checkpoint --op record --scope-key <范围>` 提交实际 `observed_at`、`page_index`（从零起）、`rows`、可见重叠行 `overlap_rows` 及已核实总数 `expected_total`。确认尾屏后提交 `finalize: true`。用 `checkpoint --op status --scope-key <范围>` 接续。失败以 `record` 提交 `step_key`、`reason` 及 `duration_seconds`；达到重试上限或需要跳过时保留缺项，只继续其他类。安全阻断按原登录流程立即处理。
 

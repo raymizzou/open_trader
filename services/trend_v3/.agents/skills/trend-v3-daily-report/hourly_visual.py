@@ -41,6 +41,7 @@ from trend_v3.collection_recovery import (  # noqa: E402
     daily_pool_has_records,
     load_daily_pool,
     load_daily_pool_with_files,
+    raw_scan_complete,
     read_pool_records,
     require_capture_dir,
     staged_frame_paths,
@@ -1920,15 +1921,19 @@ def serialize_raw_members(raw):
     return [dict(zip(IDENTITY, identity), **fact) for identity, fact in raw.items()]
 
 
-def raw_scan_complete(record):
-    return record.get("raw_complete", record["complete"])
-
-
-def consumer_scan_complete(record, projection):
-    return (
+def consumer_scan_complete(record, projection, report_day):
+    if not (
         record["raw_complete"] and record.get("calendar_verified") is True
         and not projection["missing_date_proof_members"]
+    ):
+        return False
+    market, row_date = record.get("market"), record["row_date"]
+    proof = close_floor_proof(
+        record.get("target_evidence"), market, row_date, report_day,
+        instant(record["observed_at"]),
     )
+    floor = market_component_floor(market, row_date, group=record["group"], proof=proof)
+    return floor is None or instant(record["page_timestamp"]) >= floor
 
 
 def raw_withdrawal_buckets(raw):
@@ -3073,13 +3078,14 @@ def archive_visual(args, payload, result, observed, candidate, launched_at, stat
                 normalized["source"] = sources[tuple(row[field] for field in IDENTITY)]
             rows.append(normalized)
         record.update(version=candidate["version"], row_date=candidate["row_date"],
-                      complete=consumer_scan_complete(record, result),
                       members=rows)
     else:
         return
     record.update(
         page_timestamp=page_time(payload).isoformat(), observed_at=observed.isoformat(),
     )
+    if "raw_complete" in record:
+        record["complete"] = consumer_scan_complete(record, result, args.day)
     if getattr(args, "capture_authorized", False):
         record.update(
             frame_schema=2, capture_slot=args.slot, capture_launch=args.launch,
@@ -3392,7 +3398,7 @@ def eligible_observations(
                     record["raw_complete"] = recorded_complete
                     record.update(
                         raw_members=serialize_raw_members(raw_members),
-                        complete=consumer_scan_complete(record, buckets),
+                        complete=consumer_scan_complete(record, buckets, report_day),
                     )
                 if class_direction is not None:
                     record["direction"] = class_direction
@@ -4066,16 +4072,17 @@ def project_subpool_coverage(
             if daily_delivery else None,
         ))
     pending = [name for name in active_specs if name not in completed]
-    complete = (
+    raw_coverage_complete = (
         manifest_current and raw_scan_complete(scan) and binding is not None
-        and not pending
-        and not roster_expanded and not scan.get("missing_date_proof_members")
+        and not pending and not roster_expanded
     )
+    complete = raw_coverage_complete and not scan.get("missing_date_proof_members")
     zero_hits = complete and not (direct_hits or inverse_hits) and not any(
         leaf["missing_date_proof_members"] for leaf in matched.values()
     )
     return {
         "complete": complete,
+        "raw_coverage_complete": raw_coverage_complete,
         "calendar_revalidation_pending": any(
             leaf.get("calendar_revalidation_pending") for leaf in matched.values()
         ),
@@ -4180,7 +4187,9 @@ def reproject_member_calendar(scan, targets, proofs, invalidated, day, as_of, pa
     return scan | projected | {
         "calendar_verified": verified,
         "complete": consumer_scan_complete(
-            scan | {"calendar_verified": verified}, projected,
+            scan | {"calendar_verified": verified, "target_evidence": calendar_proofs,
+                    "observed_at": as_of},
+            projected, day,
         ),
         "calendar_revalidation_pending": invalidated_proof,
     }
@@ -4439,6 +4448,9 @@ def project_visual_classes(
                     )), key=instant,
                 )
         calendar_pending = result.pop("calendar_revalidation_pending", False)
+        result["raw_coverage_complete"] = bool(matching) and result.get(
+            "raw_coverage_complete", result["complete"],
+        )
         if parent is None:
             historical[name] = result | {"status": "historical"}
         elif (
@@ -5129,6 +5141,11 @@ def sync_daily_json_from_hourly(
                 if name in previous
                 and any(gap["reason"] == "board_withdrawn" for gap in snapshot["gaps"])
             )
+            if status == "baseline":
+                targets.update(
+                    name for name, decision in decisions.items()
+                    if name in previous and decision["reason"] == "already_completed"
+                )
         for name in sorted(targets):
             if name not in projected:
                 continue
@@ -5169,13 +5186,15 @@ def sync_daily_json_from_hourly(
                 has_calendar = bool(
                     declared_member_targets(payload, args.day, observed),
                 )
-                applicability_changed = has_calendar and (
+                applicability_changed = (
                     prior.get("status") == "complete"
                     and (prior["assets"], prior["observations"])
                     != (snapshot["assets"], snapshot["observations"])
                 )
                 restored = has_calendar and snapshot["status"] == "complete" and any(
                     gap["reason"] in DAILY_PENDING_REASONS
+                    or (reason == "already_completed"
+                        and gap["reason"] == "pending_rescan")
                     for gap in prior.get("gaps", ())
                 ) and all(
                     prior.get(field) == snapshot[field]
@@ -5356,7 +5375,7 @@ def apply_retained_class(state, scope, name, candidate, manifest, evidence, deci
     page = manifest.get("manifest_page_timestamp", manifest["page_timestamp"])
     def pages(scan):
         facts = {tuple(row[field] for field in IDENTITY): row
-                 for row in scan["members"]}
+                 for row in scan.get("raw_members", scan["members"])}
         return [scan["page_timestamp"], subpool_close_pairs(candidate, facts)]
 
     manifest_page = pages(manifest)
@@ -5442,7 +5461,7 @@ def reuse_command(state, args, payload, observed, launched_at):
     parents = {row["name"]: row for row in board["rows"]}
     for name, decision in plan["classes"].items():
         proof = classes.get(name, {})
-        if not proof.get("complete"):
+        if not proof.get("raw_coverage_complete"):
             decision["action"] = "collect"
         completed = proof.get("subpool_coverage", {}).get("completed_subpools", ())
         for child in decision["subpools"].keys() - set(completed):

@@ -1297,6 +1297,54 @@ def test_missing_parent_market_remains_read_only_on_all_three_surfaces(
     assert observation["channel"] == "read_only"
 
 
+@pytest.mark.parametrize("withdrawal", ["market", "calendar"])
+def test_same_page_board_resyncs_completed_class_assets(tmp_path, withdrawal):
+    reports, run = hourly_command(tmp_path)
+    evidence = reports / "_evidence"
+    name, code = "沪股", "600000.SH"
+    parent = group(name, market="CN", data_date=TRADE, temperature="热", version="v1")
+
+    def observe(hour, row, *, calendar=True):
+        payload = board(f"{TRADE}T{hour}:31", STAMP, [row])
+        payload["applicability"] = {"builtin": True}
+        if not calendar:
+            payload["applicability"]["targets"] = {"CN": None}
+            payload["applicability"]["target_evidence"] = {"CN": {"state": "unknown"}}
+        return run("board", payload, hour=hour)
+
+    def committed():
+        document = read_daily_json(reports, evidence, DAY)
+        watermark = daily_class_store.read_capture_watermark(reports, evidence, DAY)
+        return document["classes"][name], watermark
+
+    assert observe("17", parent)["candidates"] == [name]
+    stock = member(
+        code, market="CN", instrument_type="stock", data_date=TRADE,
+        signals=["温转热"], strength=92,
+    ) | {"code": code}
+    assert run("members", membership(
+        name, f"{TRADE}T17:32", [stock], page_timestamp=STAMP, class_version="v1",
+    ))["raw_complete"]
+    first, before = committed()
+    assert [asset["code"] for asset in first["assets"]] == [code]
+    reread = parent.copy()
+    if withdrawal == "market":
+        del reread["market"]
+    result = observe("18", reread, calendar=withdrawal == "market")
+    assert result["status"] == "baseline" and result["candidates"] == []
+    revoked, after = committed()
+    assert revoked["assets"] == []
+    assert after["watermark_seq"] > before["watermark_seq"]
+    result = observe("19", parent)
+    assert result["status"] == "baseline" and result["candidates"] == []
+    restored, last = committed()
+    assert restored["board_page_timestamp"] == revoked["board_page_timestamp"]
+    assert restored["board_page_timestamp"] == first["board_page_timestamp"]
+    assert [asset["code"] for asset in restored["assets"]] == [code]
+    assert last["watermark_seq"] > after["watermark_seq"]
+    assert last["completed_classes"] == [name]
+
+
 def test_offline_unmapped_hit_requires_detail_and_keeps_raw_count(tmp_path):
     reports, run = hourly_command(tmp_path)
     parent = commodity_parent()

@@ -126,7 +126,11 @@ def test_cffex_treasury_close_floor_is_1515_and_index_futures_is_1500(
         ))
 
     for name, instrument, early, _ in boundaries:
-        assert scan("21", name, instrument, early)["raw_complete"] is True
+        live = scan("21", name, instrument, early)
+        assert live["raw_complete"] is True and live["members"] == []
+        [missing] = live["missing_date_proof_members"]
+        assert missing["instrument_id"] == instrument
+        assert missing["calendar_invalidation_reason"] == "close_floor_not_met"
 
     # The first page completed raw capture, so the follow-up uses a fresh class version.
     host.tick(f"{day}T22:00:00")

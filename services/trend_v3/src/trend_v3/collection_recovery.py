@@ -541,6 +541,10 @@ def _version(record):
     return ["class", version] if isinstance(version, str) else version
 
 
+def raw_scan_complete(record):
+    return record.get("raw_complete", record.get("complete")) is True
+
+
 def _bound_leaf(leaf, prior, anchor, page, *, directory=False):
     fields = ("group", "version", "row_date", "member_targets")
     if directory:
@@ -554,7 +558,7 @@ def _bound_leaf(leaf, prior, anchor, page, *, directory=False):
 def _series_complete(readings, prior, anchor, page, strength):
     direction = next((d for d in ("long", "short")
                       if paper_evidence.strength_meets_direction(strength, d)), None)
-    for row in prior.get("members", ()):
+    for row in prior.get("raw_members", prior.get("members", ())):
         if (row.get("removed")
                 or not paper_evidence.option_series_opening_eligible(row, direction)
                 or (row.get("instrument_type") != "option_series"
@@ -563,7 +567,7 @@ def _series_complete(readings, prior, anchor, page, strength):
         name = row.get("name") or row.get("instrument_id")
         leaf = _latest(scan for scan in readings if scan.get("series") == name
                        and _bound_leaf(scan, prior, anchor, page))
-        if not (leaf.get("complete") is True and not leaf.get("withdrawn")
+        if not (raw_scan_complete(leaf) and not leaf.get("withdrawn")
                 and not leaf.get("removed")
                 and leaf.get("series_identity") == list(_member_key(row))):
             return False
@@ -600,7 +604,7 @@ def build_same_edition_reuse_plan(pool, current_board, *, report_date=None):
             and archived.get(name, {}).get("row_date") in (None, row_date)
             and version is not None and row_date is not None
             and _version(prior) == version and prior.get("row_date") == row_date
-            and prior.get("complete") is True
+            and raw_scan_complete(prior)
             and (not prior.get("subpool_directory") or "subpools" in row)
         )
         children = {}
@@ -612,7 +616,7 @@ def build_same_edition_reuse_plan(pool, current_board, *, report_date=None):
                 scan for scan in pool.get("subpool_observations", ())
                 if scan.get("group") == name and scan.get("subpool") == child
             )
-            bound = (matched and leaf.get("complete") is True
+            bound = (matched and raw_scan_complete(leaf)
                      and _bound_leaf(leaf, prior, anchor, page, directory=True))
             children[child] = "reuse" if bound else "collect"
         reuse = matched and all(action == "reuse" for action in children.values())
