@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_daily_tab_schedule import PIN, host, replacement
+from test_daily_tab_schedule import PIN, host, replacement, tick_visible_wechat
 from test_host_release import (
     HOST,
     commit,
@@ -235,23 +235,26 @@ def test_force_replace_tab_cli_creates_first_launch(host, monkeypatch, capsys):
     monkeypatch.setattr(host.launcher, "datetime", Clock)
     monkeypatch.setattr(host.launcher, "__file__", str(config / "run-daily.py"))
     monkeypatch.setattr(Path, "home", classmethod(lambda _: host.home))
-    monkeypatch.setattr(host.launcher.os, "umask", lambda _: None)
     monkeypatch.setattr(sys, "argv", ["run-daily.py", "--force"])
     with pytest.raises(SystemExit, match="2"):
         host.launcher.main()
     assert "--force requires --replace-tab" in capsys.readouterr().err
 
-    monkeypatch.setattr(sys, "argv", [
-        "run-daily.py", "--replace-tab", "--force", "--day", "2026-12-01",
-    ])
-    assert host.launcher.main() == 1
-    assert "active Taipei report date" in capsys.readouterr().err
-    assert host.actions.tab_mutations == []
+    original_umask = os.umask(0o077)
+    try:
+        monkeypatch.setattr(sys, "argv", [
+            "run-daily.py", "--replace-tab", "--force", "--day", "2026-12-01",
+        ])
+        assert host.launcher.main() == 1
+        assert "active Taipei report date" in capsys.readouterr().err
+        assert host.actions.tab_mutations == []
 
-    monkeypatch.setattr(sys, "argv", [
-        "run-daily.py", "--replace-tab", "--force", "--day", day,
-    ])
-    assert host.launcher.main() == 0
+        monkeypatch.setattr(sys, "argv", [
+            "run-daily.py", "--replace-tab", "--force", "--day", day,
+        ])
+        assert host.launcher.main() == 0
+    finally:
+        os.umask(original_umask)
     assert "replacement active; terminal=t1" in capsys.readouterr().out
     assert host.actions.tab_mutations == ["tab.new"]
     assert not host.actions.core_mutations
@@ -1963,7 +1966,11 @@ def legacy_boot(host, monkeypatch):
     assert legacy["launch"] == f"host-recovery-{DAY}"
     assert not launch_file.exists()
     assert not (host.state / f"{DAY}.replace-intent.json").exists()
-    assert host.tick(f"{DAY}T08:00:00").startswith("tab created; terminal=")
+    evidence = root / "reports/_evidence"
+    for directory in (evidence, evidence / DAY):
+        directory.chmod(0o700)
+    wake = tick_visible_wechat(host, f"{DAY}T08:00:00")
+    assert wake.startswith("tab created; terminal=")
     owner = json.loads(launch_file.read_bytes())
 
     def sync(launch, when, *, rollback=False, history_fault=None):
@@ -2184,12 +2191,18 @@ def rollback_entry_launch(existing, launch):
     return existing.get("launch", launch) if existing else launch
 
 
-def test_scheduler_adopts_legacy_delivery_on_the_next_hour(host, legacy_boot):
+def test_host_sync_adopts_legacy_delivery_after_next_hour_notice(host, legacy_boot):
     assert host.tick(f"{DAY}T09:00:00") == "scheduled notice submitted"
     [notice] = host.actions.send_args
     assert notice[-2] == legacy_boot.owner["terminal"]
+    assert json.loads(legacy_boot.ledger.read_bytes()) == legacy_boot.history
+    synced_at = legacy_boot.at + timedelta(hours=1, minutes=1)
+    result = legacy_boot.sync(legacy_boot.owner["launch"], synced_at)
+    assert result["uploaded"] and result["launch"] == "0" * 32
+    assert result["timestamp"] == legacy_boot.receipt["timestamp"]
     history = json.loads(legacy_boot.ledger.read_bytes())
     assert history["launch"] == legacy_boot.owner["launch"]
+    legacy_boot.assert_rollback_readable(legacy_boot.owner, synced_at)
 
 
 def test_adopted_legacy_delivery_readable_by_rollback(host, legacy_boot):
@@ -2306,12 +2319,8 @@ def test_scheduler_waits_for_launch_and_ledger_to_agree(host, replacement):
     at = replacement.at.replace(hour=17, minute=0)
     history = replacement.history
     host.write_private(replacement.history_path, history | {"launch": "a" * 32})
-    assert host.launcher.scheduled(host.home, at) == (
-        "replacement ownership transfer pending"
-    )
-    assert not host.actions.send_args
-    host.write_private(replacement.history_path, history)
     assert host.launcher.scheduled(host.home, at) == "scheduled notice submitted"
+    assert host.launcher.scheduled(host.home, at) == "slot already handled"
     assert len(host.actions.send_args) == 1
 
 
@@ -2331,7 +2340,18 @@ def test_unknown_force_send_reserves_its_slot_and_requires_its_committed_history
     def force():
         return host.launcher.replace_tab(host.home, host.root, day, at, force=True)
 
+    def verify_capture_reserved():
+        wake = json.loads((host.state / "scheduled-slot.json").read_bytes())
+        owner = json.loads(replacement.launch_path.read_bytes())
+        assert wake == {
+            "day": day, "launch": owner["launch"], "mode": "normal",
+            "slot": at.isoformat(timespec="minutes"),
+        }
+        inbox = host.root / "reports/_evidence" / day / "inbox"
+        assert inbox.stat().st_mode & 0o777 == 0o700
+
     host.actions.on_kill = kill
+    host.actions.on_send = verify_capture_reserved
     host.actions.send_timeout = True
     with pytest.raises(host.launcher.DispatchError, match="unverified"):
         force()
@@ -2347,16 +2367,13 @@ def test_unknown_force_send_reserves_its_slot_and_requires_its_committed_history
     with pytest.raises(host.launcher.DispatchError, match="unverified"):
         force()
     assert len(host.actions.send_args) == 1
+    host.actions.on_send = lambda: None
     if ledger_removed:
         replacement.history_path.unlink()
     following_hour = host.launcher.scheduled(host.home, at + timedelta(hours=1))
-    if ledger_removed:
-        assert following_hour == "replacement ownership transfer pending"
-        assert len(host.actions.send_args) == 1
-    else:
-        assert following_hour == "scheduled notice submitted"
-        _, following = host.actions.send_args
-        assert following[-2] == current["terminal"] and "T18:00" in following[-1]
+    assert following_hour == "scheduled notice submitted"
+    _, following = host.actions.send_args
+    assert following[-2] == current["terminal"] and "T18:00" in following[-1]
     assert intent.read_bytes() == saved_intent
     assert marker.read_bytes() == saved_marker
 

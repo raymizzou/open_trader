@@ -1969,7 +1969,7 @@ def live_candidate_members(buckets, raw, parent):
 
 def drilldown_candidates(
     members, group, direction, *, subpool=None, subpool_identity=None,
-    proxy_mode="direct", delivery_path=None,
+    proxy_mode="direct", delivery_path=None, publication_path=None,
 ):
     candidates = []
     for member in members:
@@ -1998,6 +1998,11 @@ def drilldown_candidates(
         if delivery_path is not None:
             candidate.update(path=delivery_path, name=member.get("name"),
                              signals=member["signals"])
+        if publication_path is not None:
+            candidate.update(path=publication_path, observation=select_fields(member, (
+                "name", "temperature", "signals", "source", "detail_source", "currency",
+                "observed_at", "expiry_group", "inverse_factor",
+            )))
         candidates.append(candidate)
     return candidates
 
@@ -3956,7 +3961,7 @@ def daily_member_gaps(readings, direction, path, selected=()):
 def project_subpool_coverage(
     scan, candidates, parent, subpool_scans, *,
     manifest_current, floor_valid, min_observed_at, active_readings,
-    daily_delivery=False,
+    daily_delivery=False, publication=False,
 ):
     specs = subpool_scan_specs(scan, parent) if raw_scan_complete(scan) else {}
     scan_direction = scan.get("direction") or verified_parent_direction(parent or {})
@@ -4070,6 +4075,8 @@ def project_subpool_coverage(
             subpool=name, subpool_identity=spec["identity"], proxy_mode=mode,
             delivery_path=daily_class_path(scan["group"], scan) + [name]
             if daily_delivery else None,
+            publication_path=daily_class_path(scan["group"], scan) + [name]
+            if publication else None,
         ))
     pending = [name for name in active_specs if name not in completed]
     raw_coverage_complete = (
@@ -4097,7 +4104,11 @@ def project_subpool_coverage(
     } | ({
         "completed_at": max(completion_times, key=instant), "daily_gaps": daily_gaps,
         "daily_readings": [*active_readings, *daily_readings],
-    } if daily_delivery else {})
+    } if daily_delivery else {}) | ({
+        "component_leaves": [
+            [name, matched[name]["observed_at"]] for name in completed
+        ],
+    } if publication else {})
 
 
 def class_member_page_identity(record):
@@ -4195,7 +4206,7 @@ def reproject_member_calendar(scan, targets, proofs, invalidated, day, as_of, pa
     }
 
 
-def reproject_member_readings(readings, board, report_day):
+def reproject_member_readings(readings, board, report_day, *, refresh_composites=False):
     if not board:
         return readings
     targets = board.get("calendar_targets", {})
@@ -4204,6 +4215,15 @@ def reproject_member_readings(readings, board, report_day):
     proof_times = board.get("calendar_observed_by_market", {})
     as_of = max((board["observed_at"], *proof_times.values()), key=instant)
     parents = {row["name"]: row for row in board["rows"]}
+    if refresh_composites:
+        latest = max((date for market, date in targets.items() if market != "BOARD"),
+                     default=None)
+        if latest:
+            readings = [
+                scan | {"lagging_composite": scan["row_date"] < latest}
+                if scan.get("explicit_composite") is True else scan
+                for scan in readings
+            ]
     return [
         reproject_member_calendar(
             scan, targets, proofs, invalidated, report_day,
@@ -4216,7 +4236,7 @@ def reproject_member_readings(readings, board, report_day):
 
 def project_visual_classes(
     scans, board, series_scans, *, subpool_scans=(), report_day=None,
-    daily_delivery=False,
+    daily_delivery=False, publication=False,
 ):
     context = board or {}
     effective_proofs = context.get("calendar_proofs")
@@ -4311,7 +4331,7 @@ def project_visual_classes(
                 scan, candidates, parent, subpool_scans,
                 manifest_current=scan in matching, floor_valid=floor_valid,
                 min_observed_at=direction_since, active_readings=active_readings,
-                daily_delivery=daily_delivery,
+                daily_delivery=daily_delivery, publication=publication,
             ))
         elif ambiguous_completion:
             result["complete"] = False
@@ -4416,6 +4436,7 @@ def project_visual_classes(
             result["drilldown_candidates"] = drilldown_candidates(
                 members, name, parent_direction,
                 delivery_path=result.get("path"),
+                publication_path=daily_class_path(name, scan) if publication else None,
             )
             for series_name, leaf in matched_series_scans.items():
                 series_readings = [
@@ -4440,6 +4461,8 @@ def project_visual_classes(
                     current, name, parent_direction,
                     delivery_path=result["path"] + [series_name]
                     if daily_delivery else None,
+                    publication_path=daily_class_path(name, scan) + [series_name]
+                    if publication else None,
                 ))
             if daily_delivery and matched_series_scans:
                 result["completed_at"] = max(
@@ -4447,6 +4470,23 @@ def project_visual_classes(
                         leaf["observed_at"] for leaf in matched_series_scans.values()
                     )), key=instant,
                 )
+        if (
+            publication and bound and not ambiguous_completion
+            and parent.get("indicator") == "flashing_yellow"
+            and not scan.get("subpool_directory") and scan.get("direction") in ("long", "short")
+        ):
+            # Show already verified hits for the same class edition as observations.
+            direction = scan["direction"]
+            result["drilldown_candidates"] = [
+                candidate | {
+                    "channel": "read_only", "execution_mode": "read_only",
+                    "action": f"observe_{direction}", "reason": "parent_updating",
+                }
+                for candidate in drilldown_candidates(
+                    unsuperseded_candidate_members(scan, active_readings),
+                    name, direction, publication_path=daily_class_path(name, scan),
+                )
+            ]
         calendar_pending = result.pop("calendar_revalidation_pending", False)
         result["raw_coverage_complete"] = bool(matching) and result.get(
             "raw_coverage_complete", result["complete"],
@@ -4758,7 +4798,57 @@ def projected_board_acquisition(board, baseline, day, launch, cutoff):
     return acquisition
 
 
-def export_visual_evidence(args, *, writer_pool=None):
+def merge_export_calendar(board, calendar, day, cutoff):
+    if board is None:
+        return None
+    targets, proofs, times = {}, {}, {}
+    blocked = invalidated_calendar_families(board)
+    recorded = board.get("calendar_targets", {})
+    for market, target in sorted(calendar.get("targets", {}).items()):
+        proof = calendar.get("target_evidence", {}).get(market)
+        acquired = instant(proof.get("acquired_at")) if isinstance(proof, dict) else None
+        if (
+            acquired is None or acquired > cutoff
+            or cash_calendar_market(market) in blocked
+            or not valid_market_calendar(market, target, proof, day, acquired)
+        ):
+            continue
+        targets[market], proofs[market], times[market] = target, proof, acquired.isoformat()
+    conflicts = {
+        family for family, days in calendar_days_by_family(recorded | targets).items()
+        if len(days) > 1
+    } | {
+        cash_calendar_market(market) for market in recorded.keys() & targets.keys()
+        if recorded[market] != targets[market]
+    }
+    if not targets:
+        return board
+    blocked |= conflicts
+    known = calendar_days_by_family(recorded)
+    targets, proofs, times = (
+        without_calendar_families(values, known) for values in (targets, proofs, times)
+    )
+    effective = merge_calendar_families(recorded, targets, blocked)
+    return board | {
+        "calendar_targets": effective,
+        "calendar_proofs": merge_calendar_families(
+            board.get("calendar_proofs", {}), proofs, blocked,
+        ),
+        "calendar_observed_by_market": merge_calendar_families(
+            board.get("calendar_observed_by_market", {}), times, blocked,
+        ),
+        "conflicting_calendar_families": sorted(
+            set(board.get("conflicting_calendar_families", ())) | conflicts,
+        ),
+        "rows": [
+            row | {"member_targets": effective | dict.fromkeys(blocked)}
+            if is_explicit_composite(row) else row
+            for row in board["rows"]
+        ],
+    }
+
+
+def export_visual_evidence(args, *, writer_pool=None, calendar=None):
     day, launch = args.day, args.launch
     if (
         not valid_date(day) or not re.fullmatch(r"[0-9a-f]{32}", launch or "")
@@ -4772,9 +4862,10 @@ def export_visual_evidence(args, *, writer_pool=None):
     ):
         raise ValueError("launch and cutoff must be zoned and within the report window")
     path = args.pool_input
-    if path.name == "pool" and not daily_pool_has_records(path):
+    committed_export = writer_pool is not None and calendar is not None
+    if not committed_export and path.name == "pool" and not daily_pool_has_records(path):
         path = path.with_name(f"visual-evidence-pool-{launch}.json")
-    if not path.exists() and not path.is_symlink():
+    if not committed_export and not path.exists() and not path.is_symlink():
         raise ValueError("visual evidence pool does not exist")
     if args.output:
         check_evidence_path(args.output)
@@ -4788,6 +4879,8 @@ def export_visual_evidence(args, *, writer_pool=None):
     boards = [
         record for record in all_boards if instant(record["observed_at"]) <= cutoff
     ]
+    if calendar is not None:
+        all_boards = boards
     stale_watermarks = pool_stale_class_watermarks(all_boards, args.day)
     board_markets = pool_board_markets(all_boards)
     scans = eligible_observations(
@@ -4806,12 +4899,17 @@ def export_visual_evidence(args, *, writer_pool=None):
         board_markets=board_markets,
     )
     board, baseline = project_visual_board(boards, day)
+    if calendar is not None:
+        board = merge_export_calendar(board, calendar, day, cutoff)
     scans, series_scans, subpool_scans = (
-        reproject_member_readings(readings, board, day)
+        reproject_member_readings(
+            readings, board, day, refresh_composites=calendar is not None,
+        )
         for readings in (scans, series_scans, subpool_scans)
     )
     classes, historical = project_visual_classes(
         scans, board, series_scans, subpool_scans=subpool_scans, report_day=day,
+        publication=calendar is not None,
     )
     result = {
         "schema_version": 1, "report_date": day, "launch": launch,

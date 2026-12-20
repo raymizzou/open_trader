@@ -89,7 +89,7 @@ def call_before(deadline, operation):
     return value
 
 
-def boot_script(command, paths):
+def boot_script(command, paths, *, other_writers=False):
     # macOS ps can render argv without quoting spaces in an absolute path.
     for path in paths:
         if " " in str(path):
@@ -102,6 +102,14 @@ def boot_script(command, paths):
     except ValueError:
         argv = command.split()
     args = iter(argv)
+
+    def writes():
+        options = set(args)
+        return "--boot" in options or other_writers and (
+            "--manual-delivery" in options
+            or not options.intersection({"--once", "--help", "-h"})
+        )
+
     script = next(args, "")
     if re.fullmatch(r"[Pp]ython[\d.]*", Path(script).name):
         for script in args:
@@ -110,9 +118,9 @@ def boot_script(command, paths):
                 break
             if script.startswith("-m"):
                 module = script[2:] or next(args, "")
-                return Path("daily_host.py") if module == "daily_host" and (
-                    "--boot" in args
-                ) else None
+                if module == "daily_host" and writes():
+                    return Path("daily_host.py")
+                return None
             if script.startswith("-c") or script == "-":
                 return None
             if not script.startswith("-"):
@@ -121,7 +129,7 @@ def boot_script(command, paths):
                 next(args, None)
         else:
             return None
-    return Path(script) if "--boot" in args else None
+    return Path(script) if writes() else None
 
 
 def process_cwd(pid):
@@ -136,7 +144,7 @@ def process_cwd(pid):
     return cwd
 
 
-def host_boot_running(home):
+def host_boot_running(home, *, other_writers=False):
     """Find this host's boot helper, including versions without a lifetime lock."""
     path = home / CONFIG_DIR / "daily_host.py"
     resolved = path.resolve()
@@ -146,9 +154,9 @@ def host_boot_running(home):
     )
     for row in result.stdout.decode(errors="replace").splitlines():
         pid, command = row.split(None, 1)
-        if int(pid) == os.getpid() or "--boot" not in command:
+        if int(pid) == os.getpid() or "daily_host" not in command:
             continue
-        script = boot_script(command, (path, resolved))
+        script = boot_script(command, (path, resolved), other_writers=other_writers)
         if script is None:
             continue
         if not script.is_absolute():

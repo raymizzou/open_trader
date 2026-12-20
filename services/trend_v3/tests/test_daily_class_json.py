@@ -9,7 +9,6 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from hashlib import sha256
-from pathlib import Path
 from threading import Barrier, Event
 from time import monotonic
 from types import SimpleNamespace
@@ -30,12 +29,12 @@ from test_daily_tab_schedule import (
     SERVICE,
     board,
     capture_command,
+    capture_inbox,
     frame_record,
     group,
     member,
     membership,
     register_fixture_frames,
-    run_capture_command,
     run_hourly_fixture,
     stage_capture,
     subpool_row,
@@ -448,15 +447,13 @@ def _committed_read_boundary_and_cross_hour_tab_exit(
     b = group("乙", version="b1", data_date=observed_day, temperature="热")
     page = mark("17:00", observed_day)
     host.skill("board", board(f"{observed_day}T17:01", page, [a, b]))
-    prepare = capture_command(host.actions.events[-1][1])
-    hourly = prepare[:-1]
-    capture = run_capture_command(host, prepare, mark("17:08", observed_day))
-    inbox = Path(capture["inbox"])
+    hourly = capture_command(host.actions.events[-1][1])
+    inbox = capture_inbox(hourly)
     staged = []
     for name in ("first.png", "second.png"):
         frame = frame_record(inbox, name, name.encode(), mark("17:08", observed_day))
         result = stage_capture(
-            host, prepare, capture, [frame], mark("17:09", observed_day),
+            host, hourly, [frame], mark("17:09", observed_day),
         )
         staged.append(result["mapping"][name])
     submitted = host.home / "member-reading.json"
@@ -569,7 +566,7 @@ def test_checkpoint_stop_exact_retry_across_commit_windows(
                for name in ("甲", "乙")]
     page = mark("17:00", observed_day)
     host.skill("board", board(f"{observed_day}T17:01", page, parents))
-    hourly = capture_command(host.actions.events[-1][1])[:-1]
+    hourly = capture_command(host.actions.events[-1][1])
     submitted = host.home / "checkpoint-reading.json"
     now = mark("17:15", observed_day)
     base = {"step_key": "scroll", "reason": "fixture timeout",
@@ -707,8 +704,11 @@ def test_first_v2_capture_seals_from_v1_only_after_document_commit(
     initial = json.loads(metadata.read_bytes())
     private(metadata, {key: initial[key] for key in ("revision", "binding_ids")})
     v1 = metadata.read_bytes()
+    for directory in (evidence, evidence / DAY):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory.chmod(0o700)
     host.tick(f"{TRADE}T18:00:00")
-    command = capture_command(host.actions.events[-1][1])[:-1]
+    command = capture_command(host.actions.events[-1][1])
     observed = mark("18:03")
     row = group(
         "新类", version="v1", data_date=TRADE, strength=50, temperature="平",
@@ -1456,6 +1456,8 @@ def test_board_invalidation_retries_from_sealed_baseline(
             }, pool_files=[board_ref, scan_ref])
         watermark = json.loads(metadata.read_bytes())
         private(metadata, {key: watermark[key] for key in ("revision", "binding_ids")})
+        for directory in (evidence, evidence / DAY):
+            directory.chmod(0o700)
     else:
         host.tick(f"{TRADE}T17:00:00")
         host.skill("board", initial)
@@ -1469,7 +1471,7 @@ def test_board_invalidation_retries_from_sealed_baseline(
     rows = [b] if reason == "board_withdrawn" else [a | {"version": "v2"}, b]
     received = board(f"{TRADE}T18:01", mark("18:00"), rows)
     observed = mark("18:01")
-    command = capture_command(host.actions.events[-1][1])[:-1]
+    command = capture_command(host.actions.events[-1][1])
     payload = register_fixture_frames(
         host.home, command, received, observed, host.run_offline,
     )

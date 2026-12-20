@@ -265,15 +265,27 @@ checkout to inspect, plan, apply, and verify an authorized Mini release. Run
 switch. Record the reported backup directory and use it for an authorized
 rollback. Run the appropriate read-only checks below after either operation.
 
+For Publisher releases, pass `--private-entry-pin <PRIVATE_SHA>` with the
+operator-selected 40-character SHA. Make the first Publisher switch after the
+15:00 work settles and before the 16:00 Taipei opener, with the daily tab idle.
+The CLI stops the sync job before checking for active writers and unresolved
+publication. Install the
+separately approved private SOP body in the same deployment window. The
+scheduled tab collects frames and observations. Publisher owns scheduled
+publication. Held-position exit evidence remains pending between the #721 and
+#722 activations.
+
 For an explicitly authorized force cutover, preview
 `release.py switch <SHA> --force [--reopen-tab] [--sync-host]` and add
 `--apply` after checking `overridden_blockers` and the tab plan. The exact-SHA
 CI, clean snapshot, SOP, runtime, skill, and backup checks still apply. The
-backup includes any blocker JSON present when applying the switch. With
-`--reopen-tab`, the installed launcher runs after release verification,
-computes the active Taipei report day at that point, and replaces its tab on
-the new pin. The launcher delivers eligible incident recovery before the force
-command returns, including mid-hour. At 16:00 Taipei it checks the outgoing
+backup includes any blocker JSON present when applying the switch. The
+first Publisher switch uses the next scheduled tab. For subsequent Publisher
+switches and switches between pre-Publisher releases, `--reopen-tab` runs the
+installed launcher after release verification and restoration of the sync job
+state. The launcher computes the active Taipei report day and replaces its
+tab on the new pin. The launcher delivers eligible incident recovery before
+the force command returns, including mid-hour. At 16:00 Taipei it checks the outgoing
 original tab before recovery. The launcher retains both historical SQLite
 ledgers and stops for an
 active scheduled danger exit. Force switch preview, apply, and tab replacement

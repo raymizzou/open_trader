@@ -112,10 +112,23 @@ the [Mini release rules](../AGENTS.md#deployment-on-mini).
 
 ```sh
 python3.12 services/trend_v3/host/release.py status
-python3.12 services/trend_v3/host/release.py switch <SHA>
-python3.12 services/trend_v3/host/release.py switch <SHA> --apply
+python3.12 services/trend_v3/host/release.py switch <SHA> --private-entry-pin <PRIVATE_SHA>
+python3.12 services/trend_v3/host/release.py switch <SHA> --private-entry-pin <PRIVATE_SHA> --apply
 python3.12 services/trend_v3/host/release.py verify --sha <SHA> --prior-sha <PRIOR_SHA>
 ```
+
+For a Publisher release, supply its 40-character private entry SHA explicitly.
+The switch verifies the owner-controlled
+`private-entry-releases/<PRIVATE_SHA>/generate.py` and installs the host helpers
+and `PRIVATE_ENTRY_PIN` together. The SOP update in the CLI only changes public
+release references. Install the separately approved SOP body during deployment.
+For the first Publisher switch, wait until 15:00 work settles and switch
+before the 16:00 Taipei opener, with the daily tab idle.
+When switching to or rolling back from Publisher, the CLI stops
+`com.ray.trend507-sync` before checking for boot, companion, and manual-delivery
+writers or a pending publication. It restores the previous job state after
+verification. A failure before tab reopening restores the prior host files
+and job state.
 
 Use `--sync-host` when updating the installed launch and sync helpers. Add
 `--with-lifecycle` for the audited lifecycle patch. For a changed schedule, add
@@ -129,14 +142,16 @@ force cutover. Preview the same command without `--apply`. The output lists
 `overridden_blockers`, and the backup includes the blocker JSON files under
 `backup_dir/daily-state`. A held companion lock or live `daily_host.py --boot`
 writer blocks preview and apply. Apply checks both before creating its backup.
-Use `--reopen-tab` to run the installed launcher
-with the verified Python interpreter and the active Taipei report day after
-release verification. Reopening reads the launcher's `--result-json` status
-for tab closure and hourly delivery in both modes. Include `--sync-host` if
-the installed launcher lacks this option.
-If reopening fails, the command exits 1 and reports the verified switch,
-launcher output or error, and backup path. Rollback restores release files
-and skill links after in-flight work settles. The blocker copies remain
+Use `--reopen-tab` for an authorized switch between Publisher releases
+or between releases preceding Publisher. The installed launcher runs with
+the verified Python interpreter and the active Taipei report day after
+release verification and restoration of the sync job state. Reopening reads
+the launcher's `--result-json` status for tab closure and hourly delivery.
+Include `--sync-host` if the installed launcher lacks this option.
+If reopening fails or its result is unknown, the command exits 1 and reports
+the verified switch, launcher output or error, and backup path. The verified
+release stays active. Rollback restores release files and skill links after
+in-flight work settles. The blocker copies remain
 available in the backup for inspection.
 
 The switch plan lists interactive skill changes in both `~/.codex/skills/`
@@ -148,10 +163,10 @@ keep the immutable snapshot at `skill-releases/<LAUNCH_SHA>` selected when
 they start. Use `verify` and the `skills_ok` field in `status` to check
 the interactive links against the active release.
 
-Before a deployment or rollback, close any daily tab still running the old
-snapshot. Reopen it on the selected snapshot after the change is verified.
-For an authorized force switch, the existing `--reopen-tab` option can perform
-the replacement. Rollback uses the manual close and reopen procedure.
+For a switch without `--reopen-tab` or a rollback, close any daily tab still
+running the old snapshot before changing releases. Reopen it on the selected
+snapshot after verification. For the first Publisher switch, use the next
+scheduled tab.
 The host-script switch retires `daily_handoff.py`, and newly launched tabs use
 the selected snapshot. A rollback to a legacy or unverified release isolates
 `com.ray.trend-v3-interactive`, `com.ray.trend507-sync`, and
@@ -259,8 +274,9 @@ outage at each eligible Taipei hour, including overnight. The slot reservation
 allows one recovery wake. An absent original can start once, a busy original
 waits for the next hour, and a send with unknown outcome keeps its reservation.
 An inconclusive probe allows observation of an already visible window only.
-At 08:00, when login recovery cannot proceed, available frozen evidence still
-supports publication and `held-exit-targets`.
+At 08:00, an unavailable mini-program receives no collection wake. The
+existing authorized login-refresh path still applies. A visible mini-program
+uses the ordinary collection path.
 
 When the visual state records a login blocker, the visible-window reverify
 path takes priority. It requires at least 30 elapsed minutes and a later
@@ -306,44 +322,24 @@ same incident ID. Recovery clears the incident silently. Missing alert
 configuration or failed delivery leaves report dispatch independent. The
 probe state file stays in place across release switches and rollbacks.
 
-The original tab publishes through the same-release normal `publish-report`
-entry as soon as applicable verified facts are available after the previous
-16:00 opening. First publication can use a partial set of facts with affected
-items pending. Existing hourly wakes check fact changes and withdrawals.
-Repeated observations and clock-only changes reuse the current edition. Keep
-each edition's true cutoff, original observations and readable prior files,
-including historical editions frozen at 08:30.
+The daily tab reads the mini-program and submits committed captures. Before
+launching or notifying a tab, the scheduler binds the Taipei hour, report day
+and launch ID in `daily-state/scheduled-slot.json` and creates the private
+report-day `inbox/`. The tab submits original frames with `capture-frames`
+and uses the returned references in its observations. Status reads, prompt
+builders and rehearsal leave the inbox untouched.
 
-The hourly notice includes the complete same-release `prepare-capture`
-command. The host binds the dispatched wake in `daily-state/scheduled-slot.json`
-to the Taipei hour, report day, current launch and capture mode. A replacement
-must have its own dispatched wake. Status reads, prompt builders and rehearsal
-leave capture directories untouched.
+The existing `daily_host.py --boot` runs Publisher. It builds inputs from
+committed captures for today's report, then for a verified next-day launch
+after 16:00. It invokes the pinned formal entry before attempting iCloud
+delivery. The formal entry handles interrupted publication and edition
+deduplication. Uncertain recovery blocks the affected day. The configured
+alert channel reports blocked publication and failures lasting over ten
+minutes. The result is retained in the day's publisher state.
 
-The command returns the private inbox, candidate revision, frame directory and
-stage manifest under `report-captures/`. It checks the formal baseline before
-allocating. When rebind is available, it also returns an absent output path
-inside a private directory beside the data root. Pass these paths directly to
-the existing report commands. Keep the round ledger in its existing
-`.hourly-rounds/` location. Failed preflight consumes no publication attempt.
-An unresolved publication intent stops preparation until the formal receipt is
-checked. Follow the [daily report skill](../.agents/skills/trend-v3-daily-report/SKILL.md#自动分配本轮暂存)
-for frame receipts and the publishing inputs.
+From #721 activation through #722 activation, held-position exit evidence
+collection is paused. Affected positions remain pending.
 
-The existing `daily_host.py --boot` also discovers a generated next-day report
-after 16:00 from its trusted launch receipt. It reconciles today's and tomorrow's
-files under separate day locks and retains pending uploads. It creates no report
-or additional polling job. An unrecorded revision needs a valid cutoff at or after the current launch. An
-existing ledger entry must belong to the same release and launch. Default
-boot keeps today's top-level result and return codes (0 uploaded, 2 pending,
-1 host error). A discovered next-day result is listed separately in
-`additional_deliveries`.
-
-Hourly board inputs carry proven row markets and optional `applicability` using
-the daily collection's verified calendar target contract. Only a row matching
-its independently verified market target can authorize publication or drilling.
-Missing scope leaves observation diagnostics readable but returns no actions.
-Holiday values follow their actual covered exchange calendar.
 For authorized Mini activation, confirm the Mac's launchd local calendar zone
 is Asia/Taipei, the job is loaded in the expected user GUI domain and the
 trusted launch path and existing sync interval match. Back up the installed

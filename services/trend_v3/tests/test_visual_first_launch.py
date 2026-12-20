@@ -79,10 +79,24 @@ def test_host_prepare_loads_the_installed_space_and_packages_owner(
         subprocess, "check_output",
         lambda command, **_: f"{PIN}\n" if "rev-parse" in command else "",
     )
-    assert prepare.prepare(release, output, with_schedule=True) == PIN
+    private = config / "private-entry-releases" / PIN / "generate.py"
+    private.parent.mkdir(parents=True)
+    missing_candidate = tmp_path / "missing-private"
+    with pytest.raises(ValueError, match="private entry generate.py is unavailable"):
+        prepare.prepare(release, missing_candidate, private_entry_pin=PIN)
+    assert not missing_candidate.exists()
+    private.write_text("# synthetic private entry\n")
+    for invalid in (None, "bad"):
+        with pytest.raises(ValueError, match="40-character"):
+            prepare.prepare(release, missing_candidate, private_entry_pin=invalid)
+        assert not missing_candidate.exists()
+    assert prepare.prepare(
+        release, output, private_entry_pin=PIN, with_schedule=True,
+    ) == PIN
     assert {p.name for p in output.iterdir()} == {
         "daily_host.py", "daily_sync.py", "daily_paper.py", "daily_owner.py",
-        "daily_release.py", "daily_wechat_probe.py", "run-daily.py", prior_job.name,
+        "daily_release.py", "daily_wechat_probe.py", "daily_publisher.py",
+        "run-daily.py", prior_job.name,
     }
     assert prior_job.read_bytes() == original_plist
     assert plistlib.loads((output / prior_job.name).read_bytes()) == prior | {
@@ -90,9 +104,13 @@ def test_host_prepare_loads_the_installed_space_and_packages_owner(
     }
     assert {p.name: p.read_bytes() for p in config.glob("*.py")} == initial
     assert f"SPACE_ID = {SPACE!r}" in (output / "daily_release.py").read_text()
+    assert f"PRIVATE_ENTRY_PIN = {PIN!r}" in (output / "daily_release.py").read_text()
     prior_job.write_bytes(plistlib.dumps(prior | {"RunAtLoad": True}))
     with pytest.raises(ValueError, match="daily job identity or trigger"):
-        prepare.prepare(release, tmp_path / "unsafe-candidate", with_schedule=True)
+        prepare.prepare(
+            release, tmp_path / "unsafe-candidate", private_entry_pin=PIN,
+            with_schedule=True,
+        )
     assert not (tmp_path / "unsafe-candidate").exists()
 
     # Only the prepared files and unchanged synthetic host dependencies are visible.
@@ -121,7 +139,7 @@ def test_host_prepare_loads_the_installed_space_and_packages_owner(
     existing.chmod(0o720)
     writable_candidate = tmp_path / "writable-candidate"
     with pytest.raises(ValueError, match="not owner controlled"):
-        prepare.prepare(release, writable_candidate)
+        prepare.prepare(release, writable_candidate, private_entry_pin=PIN)
     assert not writable_candidate.exists()
     existing.chmod(0o700)
 
@@ -265,6 +283,7 @@ def test_schedule_candidate_migrates_only_recognized_jobs(
 def launch_prompt(tmp_path, monkeypatch):
     service = Path(__file__).resolve().parents[1]
     host = service / "host"
+    monkeypatch.syspath_prepend(str(host))
     # Stand in for trusted-host configuration, lifecycle and cloud access.
     monkeypatch.setitem(
         sys.modules,
@@ -379,7 +398,11 @@ def test_scheduled_prompt_uses_unified_hourly_entry(launch_prompt, existing_repo
     assert "hourly_visual.py" in prompt and f"--slot {DAY}T09:00+08:00" in prompt
     assert "趋势动物Pro 的金融资产母榜" in prompt
     assert prompt.index("先读小时暂停状态") < prompt.index("金融资产母榜")
-    assert "publish-report" in prompt and "held-exit-targets" in prompt
+    assert "capture-frames" in prompt
+    assert all(term not in prompt for term in (
+        "prepare-capture", "stage-frames", "rebind-visual-evidence", "favorite-targets",
+        "publish-report", "closeout", "held-exit-targets", "--builtin-calendars",
+    ))
     for removed in ("08:30", "--formal", "paper_cli", "planning-only",
                     "T 日原 tab 新确认", "board-data API fallback"):
         assert removed not in prompt
@@ -390,12 +413,12 @@ def test_scheduled_prompt_mentions_probe_light_check_and_keeps_guards(launch_pro
     status = "先在此命令后加 status；有暂停则停手"
     probe = "已有同启动完整母榜基线时可先交首屏给 probe"
     skip = "返回 unchanged 跳过其余母榜翻页"
-    fallback = "仅无基线或返回 scan_required: true 时滚完整榜交 board 和本轮画面 JSON"
+    fallback = "仅无基线或返回 scan_required: true 时，滚完整榜交 board 和本轮画面 JSON"
     stop = "遇暂停或无效状态立即停手"
     assert (
         prompt.index(status) < prompt.index(probe) < prompt.index(skip)
         < prompt.index(fallback) < prompt.index(stop)
-        < prompt.index("held-exit-targets")
+        < prompt.index("逐一提交 members")
     )
     for removed in ("08:30", "--formal", "paper_cli", "planning-only",
                     "T 日原 tab 新确认", "board-data API fallback"):
@@ -421,4 +444,4 @@ def test_scheduled_prompt_includes_refresh_and_builtin_calendar_guidance(launch_
         prompt.index("先读小时暂停状态") < prompt.index("底栏「刷新」")
         < prompt.index("先交首屏给 probe")
     )
-    assert "内置市场日历" in prompt and "--builtin-calendars" in prompt
+    assert "内置市场日历" not in prompt and "--builtin-calendars" not in prompt

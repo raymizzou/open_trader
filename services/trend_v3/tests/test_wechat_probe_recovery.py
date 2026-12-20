@@ -31,7 +31,6 @@ def test_hourly_and_fallback_prompts_enforce_recovery_gating_single_link_and_pre
     normal = launcher.hourly_prompt(*args)
     disabled = launcher.hourly_prompt(*args, recovery_allowed=False)
     reverify = launcher.reverify_prompt(*args, token="verified-token")
-    fallback = launcher.available_evidence_prompt(*args, "mini_program_closed")
     commands = [
         shlex.split(line) for line in normal.splitlines()
         if " recover-unresponsive --state " in line
@@ -46,17 +45,17 @@ def test_hourly_and_fallback_prompts_enforce_recovery_gating_single_link_and_pre
                 if " recover-unresponsive --state " in line) == shlex.join(command)
     assert "连续两次" in normal and "最小化调出一次" in normal
     assert "母榜已读全" in normal and "pending" in normal
-    for prompt in (disabled, reverify, fallback):
+    for prompt in (disabled, reverify):
         assert "recover-unresponsive" not in prompt
-    for prompt in (normal, fallback):
+    for prompt in (normal, disabled, reverify):
         assert "独立的 0600 单链接" in prompt and "禁止硬链接" in prompt
-        assert "历史同名硬链接" in prompt and "保留历史文件" in prompt
-        assert "新文件名" in prompt and "观察时间和摘要" in prompt
-        assert "首次调用前" in prompt and "提交前明确失败" in prompt
-        assert "latest-revision.json" in prompt and "publication-pending.json" in prompt
-        assert "目标 vNN/" in prompt and "无并发发布者" in prompt
-        assert "最多补跑一次" in prompt and "重启不重置" in prompt
-        assert "结果未知" in prompt and "已提交" in prompt and "禁止重放" in prompt
+        assert "capture-frames" in prompt
+        for removed in (
+            "prepare-capture", "stage-frames", "rebind-visual-evidence",
+            "favorite-targets", "publish-report", "closeout", "held-exit-targets",
+            "--builtin-calendars",
+        ):
+            assert removed not in prompt
 
 
 def pause_visual(host):
@@ -482,10 +481,9 @@ def test_outage_dispatches_tab_recovery_once_per_incident_and_retries_busy_tab(
         assert len(host.actions.events) == len(events) + 1
         assert "2026-12-01T19:00+08:00" in host.actions.events[-1][1]
         assert "capture_wechat_qr.py capture --refresh" in host.actions.events[-1][1]
-    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
-    fallback = host.actions.events[-1][1]
-    assert "恢复未完成时检查已有冻结视觉证据池" in fallback
-    assert "held-exit-targets" in fallback and "publish-report" in fallback
+    sends = len(host.actions.send_args)
+    assert host.tick("2026-12-02T08:00:00").startswith("wechat unavailable")
+    assert len(host.actions.send_args) == sends
     assert grant_state(host)["active_incident"]["id"] == incident["id"]
 
 
@@ -662,7 +660,7 @@ def test_morning_0800_dispatches_single_qr_refresh_unless_hard_stopped(
             "capture_wechat_qr.py capture --refresh --max-restarts 2",
             "refresh_baseline_qr_not_found", "deliver_qr.py feishu",
             "wait-login --timeout 120", "open_trend_pro.swift", "recover",
-            "冻结视觉证据池", "held-exit-targets", "publish-report", "零 API",
+            "capture-frames", "零 API",
         ):
             assert instruction in prompt
 
@@ -736,11 +734,9 @@ def test_host_skips_missing_window_and_deduplicates_across_kind_changes(
     assert incident["alert_outcome"] == "sent" and incident["alert_attempts"] == 1
     assert state.stat().st_mode & 0o777 == 0o600
 
-    host.tick("2026-12-02T08:00:00")
-    prompt = host.actions.events[-1][1]
-    assert "小时命令: " in prompt
-    assert "held-exit-targets" in prompt and "publish-report" in prompt
-    assert "恢复未完成时检查已有冻结视觉证据池" in prompt
+    events = list(host.actions.events)
+    assert host.tick("2026-12-02T08:00:00").startswith("wechat unavailable")
+    assert host.actions.events == events
     assert len(alerts) == 1
 
     result = ProbeResult("window_visible", window_key="100:200")
@@ -870,6 +866,29 @@ def test_feishu_app_uses_the_token_and_stable_delivery_uuid(
 def probe_module(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "host"))
     return __import__("daily_wechat_probe")
+
+
+@pytest.mark.parametrize(("options", "writer"), [
+    ("--boot", True),
+    ("--day 2026-12-02 --launch fake", True),
+    ("--manual-delivery", True),
+    ("--once --day 2026-12-02", False),
+    ("--help", False),
+])
+def test_cutover_detects_installed_host_writers_without_live_processes(
+    probe_module, monkeypatch, tmp_path, options, writer,
+):
+    home = tmp_path / "synthetic home"
+    script = home / ".config/trend-animals/daily_host.py"
+    process = f"123 /usr/bin/python3 {script} {options}\n"
+
+    def fake_ps(argv, **kwargs):
+        assert argv[0] == "/bin/ps"
+        return subprocess.CompletedProcess(argv, 0, stdout=process.encode())
+
+    monkeypatch.setattr(probe_module.subprocess, "run", fake_ps)
+    assert probe_module.host_boot_running(home, other_writers=True) is writer
+    assert probe_module.host_boot_running(home) is (options == "--boot")
 
 
 def test_webhook_config_and_transport_errors_are_redacted(tmp_path, probe_module):
@@ -1251,7 +1270,7 @@ def test_scheduled_reverify_silently_consumes_grant_and_unpauses(paused_host, re
     token = grant["token"]
     notice = host.actions.events[-1][1]
     assert f"recover --reverify-token {token}" in notice
-    assert "只读" in notice and "held-exit-targets" in notice
+    assert "只读" in notice and "held-exit-targets" not in notice
     inspection, navigation = notice.split(f"{token} <blocker.json>", 1)
     assert "零点击" in inspection and "blocker: login_security" in inspection
     assert "大类资产 → 金融资产" in navigation and "小程序内" in navigation
@@ -1603,23 +1622,21 @@ def test_morning_fallback_can_start_a_missing_original(host, monkeypatch):
     monkeypatch.setattr(
         host.launcher, "probe_wechat_window", lambda: probe,
     )
-    early_wake = host.tick("2026-12-02T07:00:00")
-    assert early_wake.startswith("tab created")
+    assert host.tick("2026-12-02T08:00:00") == (
+        "wechat unavailable (mini_program_closed)"
+    )
+    assert not host.actions.tabs and not host.actions.events
+
+    probe = ProbeResult("window_visible")
+    assert host.tick("2026-12-02T09:00:00").startswith("tab created")
     assert [tab["name"] for tab in host.actions.tabs] == ["trend507-2026-12-02"]
     receipt = json.loads((host.state / "2026-12-02.launch.json").read_text())
-    recovery = host.actions.events[-1][1]
-    assert recovery.startswith(
+    _, prompt = host.actions.events[-1]
+    assert prompt.startswith(
         "Initialize the scheduled daily session for 2026-12-02 (Asia/Taipei). "
         f"Original immutable host launch ID: {receipt['launch']}. "
     )
-    assert "wechat-remote-recovery/SKILL.md" in recovery
-    probe = ProbeResult("probe_unavailable")
-    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
-    assert len(host.actions.tabs) == 1
-    notice = host.actions.events[-1][1]
-    assert "冻结视觉证据池" in notice and "不要打开微信" in notice
-    assert "held-exit-targets" in notice and "publish-report" in notice
-    assert "读官方微信趋势动物Pro" not in notice
+    assert "capture-frames" in prompt
 
 
 def test_login_reverify_waits_for_cooldown_and_later_whole_hour(host, monkeypatch):
@@ -1848,8 +1865,9 @@ def test_scheduled_reopens_missing_mini_program_or_keeps_fallback(
     assert grant_state(host)["last_probe"]["window_key"] == probe.window_key
     if outcome != "opened":
         assert "先完成上述恢复" in host.actions.events[-1][1]
-        assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
-        assert "恢复未完成时检查已有冻结视觉证据池" in host.actions.events[-1][1]
+        events = list(host.actions.events)
+        assert host.tick("2026-12-02T08:00:00").startswith("wechat unavailable")
+        assert host.actions.events == events
         assert len(reopened) == 2 * int(outcome != "visible_login")
         assert len(alerts) == 1
 
@@ -1995,11 +2013,9 @@ def test_inconclusive_reprobe_preserves_morning_outage(host, monkeypatch, outage
     )
     monkeypatch.setattr(host.launcher, "notify_wechat_alert", notify)
 
-    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
-    prompt = host.actions.events[-1][1]
-    assert "wechat-remote-recovery/SKILL.md" not in prompt
-    assert "不要打开微信" in prompt
-    assert "冻结视觉证据池" in prompt and "publish-report" in prompt
+    events = list(host.actions.events)
+    assert host.tick("2026-12-02T08:00:00") == f"wechat unavailable ({outage})"
+    assert host.actions.events == events
     assert alerts == [outage] and attempts == [True]
     assert grant_state(host)["last_probe"] == {
         "status": outage, "checked_at": "2026-12-02T08:00:00+08:00",
@@ -2011,7 +2027,7 @@ def test_pending_qr_cleanup_preserves_morning_frozen_evidence(paused_host, monke
     from daily_wechat_probe import ProbeResult
 
     host, _, _ = paused_host
-    original, _ = host.actions.events[0]
+    events = list(host.actions.events)
     assert host.skill("recover", {
         "observed_at": "2026-12-01T16:06:00+08:00",
         "blocker": "login_security", "source": "fixture/unverified-qr-cleanup",
@@ -2026,26 +2042,14 @@ def test_pending_qr_cleanup_preserves_morning_frozen_evidence(paused_host, monke
         pytest.fail("visible login must not trigger the reopen helper")
 
     monkeypatch.setattr(host.launcher, "reopen_wechat_window", unexpected_reopen)
-    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
-    assert len(host.actions.events) == 2
-    terminal, notice = host.actions.events[-1]
-    assert terminal == original
-    for required in (
-        "不要打开微信、操作登录", "冻结视觉证据池", "held-exit-targets",
-        "已有经核实且适用于报告日的事实时", "publish-report", "零趋势动物 API",
-    ):
-        assert required in notice
-    for forbidden in (
-        "capture_wechat_qr.py", "deliver_qr.py", "open_trend_pro.swift",
-        "--reverify-token",
-    ):
-        assert forbidden not in notice
+    assert host.tick("2026-12-02T08:00:00") == "visual checks paused"
+    assert host.actions.events == events
     assert host.skill("status", {}) == {
         "status": "login_security", "qr_cleanup_pending": True,
     }
     assert host.tick("2026-12-02T08:00:00") == "slot already handled"
     assert host.tick("2026-12-02T09:00:00") == "visual checks paused"
-    assert len(host.actions.events) == 2
+    assert host.actions.events == events
 
 
 @pytest.mark.parametrize("outage", ["wechat_not_running", "mini_program_closed"])
@@ -2055,7 +2059,7 @@ def test_pending_cleanup_frozen_evidence_after_failed_reopen(
     from daily_wechat_probe import ProbeResult
 
     host, _, _ = paused_host
-    original, _ = host.actions.events[0]
+    events = list(host.actions.events)
     assert host.skill("recover", {
         "observed_at": "2026-12-01T16:06:00+08:00",
         "blocker": "login_security", "source": "fixture/unverified-qr-cleanup",
@@ -2073,31 +2077,19 @@ def test_pending_cleanup_frozen_evidence_after_failed_reopen(
 
     monkeypatch.setattr(host.launcher, "probe_wechat_window", probe)
     monkeypatch.setattr(host.launcher, "reopen_wechat_window", reopen)
-    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
-    assert len(host.actions.events) == 2
-    terminal, notice = host.actions.events[-1]
-    assert terminal == original
-    for required in (
-        "不要打开微信、操作登录", "冻结视觉证据池", "held-exit-targets",
-        "已有经核实且适用于报告日的事实时", "publish-report", "零趋势动物 API",
-    ):
-        assert required in notice
-    for forbidden in (
-        "capture_wechat_qr.py", "deliver_qr.py", "open_trend_pro.swift",
-        "--reverify-token",
-    ):
-        assert forbidden not in notice
+    assert host.tick("2026-12-02T08:00:00") == "visual checks paused"
+    assert host.actions.events == events
     assert host.skill("status", {}) == {
         "status": "login_security", "qr_cleanup_pending": True,
     }
     assert host.tick("2026-12-02T08:00:00") == "slot already handled"
     assert boundary_events == ["probe", "reopen", "probe"]
-    assert len(host.actions.events) == 2
+    assert host.actions.events == events
 
 
 def test_paused_morning_reprobe_preserves_frozen_evidence(paused_host, monkeypatch):
     host, set_probe, _ = paused_host
-    original, _ = host.actions.events[0]
+    events = list(host.actions.events)
     set_probe("wechat_not_running")
     reopened = []
 
@@ -2107,21 +2099,12 @@ def test_paused_morning_reprobe_preserves_frozen_evidence(paused_host, monkeypat
         return False
 
     monkeypatch.setattr(host.launcher, "reopen_wechat_window", reopen)
-    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
-    assert reopened == [True] and len(host.actions.events) == 2
-    terminal, notice = host.actions.events[-1]
-    assert terminal == original
-    for required in (
-        "不要打开微信、操作登录", "冻结视觉证据池", "held-exit-targets",
-        "publish-report", "零趋势动物 API",
-    ):
-        assert required in notice
-    for forbidden in ("capture_wechat_qr.py", "deliver_qr.py", "open_trend_pro.swift"):
-        assert forbidden not in notice
+    assert host.tick("2026-12-02T08:00:00") == "visual checks paused"
+    assert reopened == [True] and host.actions.events == events
     assert host.skill("status", {}) == {"status": "login_security"}
     assert host.tick("2026-12-02T08:00:00") == "slot already handled"
     assert host.tick("2026-12-02T09:00:00") == "visual checks paused"
-    assert reopened == [True] and len(host.actions.events) == 2
+    assert reopened == [True] and host.actions.events == events
 
 
 @pytest.mark.parametrize("problem", [
@@ -2171,10 +2154,11 @@ def test_morning_fallback_survives_probe_state_recursion_error(host, monkeypatch
         host.launcher, "probe_wechat_window",
         lambda: ProbeResult("mini_program_closed"),
     )
-    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
-    prompt = host.actions.events[-1][1]
-    assert "不要打开微信" in prompt and "冻结" in prompt
-    assert "held-exit-targets" in prompt and "publish-report" in prompt
+    events = list(host.actions.events)
+    assert host.tick("2026-12-02T08:00:00") == (
+        "wechat unavailable (mini_program_closed)"
+    )
+    assert host.actions.events == events
 
 
 @pytest.mark.parametrize("verified", [False, True], ids=["manual", "token"])

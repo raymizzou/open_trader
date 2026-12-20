@@ -13,6 +13,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 import daily_release
@@ -261,7 +262,9 @@ def pending_manual_display(root, verification, digest, entry):
         return False
 
 
-def host_sync_once(home, day, launch, now=None, *, manual_only=False):
+def host_sync_once(
+    home, day, launch, now=None, *, manual_only=False, publisher_display=None,
+):
     from trend_v3.paper_authority import read_json
     from trend_v3.paper_store import handoff_plan_conflict
 
@@ -324,6 +327,8 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             if is_current:
                 try:
                     manifest = refresh_display(root, day, at)
+                    if publisher_display is not None:
+                        publisher_display["publisher_display"] = "unconfirmed"
                 except (KeyError, TypeError, ValueError):
                     database = root / "reports/_evidence/.paper-entry/state.sqlite3"
                     scope = {
@@ -382,6 +387,8 @@ def host_sync_once(home, day, launch, now=None, *, manual_only=False):
             manifest_matches = manifest is not None and (
                 manifest.get("revision"), manifest.get("display_sha256")
             ) == (revision, digest)
+            if manifest_matches and publisher_display is not None:
+                publisher_display["publisher_display"] = "verified"
             if allow_manual_refresh and not manifest_matches:
                 raise SyncDenied("manual display changed before publication")
             can_publish = is_current or allow_manual_refresh
@@ -791,49 +798,116 @@ def ensure_companion(home, day, launch):
     ).pid
 
 
-def boot_sync(home, now):
-    """Recover today's delivery and a receipt-owned next-day evening edition.
+def _boot_delivery(home, day, launch, deadline, *, bounded):
+    if not bounded:
+        return host_sync_once(home, day, launch)
+    timeout = min(12, deadline - monotonic())
+    if timeout <= 0:
+        return {"day": day, "uploaded": False, "status": "sync deferred"}
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__)), "--once", "--day", day,
+         "--launch", launch, "--publisher-sync"],
+        capture_output=True, text=True, timeout=timeout,
+    )
+    receipt = json.loads(result.stdout)
+    if receipt["day"] != day or result.returncode not in (0, 1, 2):
+        raise ValueError("invalid cloud synchronization result")
+    return receipt
 
-    Each report keeps its existing day lock/history. Failure on either day does
-    not prevent reconciliation of the other. Discovery never starts a report.
-    """
+
+def boot_sync(home, now, *, bounded=False):
+    """Publish all eligible local editions before attempting cloud delivery."""
+    from daily_publisher import (
+        clean_stale_staging,
+        notify_publication_failure,
+        publish_day,
+        record_delivery,
+    )
+
     from trend_v3.paper_authority import scheduled_launch
 
     root = home / ".local/share/trend-animals"
-    days = [now.date()]
+    now = now.astimezone(TAIPEI)
+    deadline = monotonic() + 45
+    clean_stale_staging(root / "reports", now)
+    today = now.date()
+    tomorrow_owner = None
     if now.hour >= 16:
-        tomorrow = now.date() + timedelta(days=1)
-        try:
-            owner = scheduled_launch(home, root, tomorrow.isoformat())
-            opened = datetime.fromtimestamp(owner["created_ms"] / 1000, TAIPEI)
-            if (
-                now.replace(hour=16, minute=0, second=0, microsecond=0) <= opened <= now
-                and (root / "reports" / f"{tomorrow.isoformat()}.html").is_file()
-            ):
-                days.append(tomorrow)
-        except (OSError, ValueError, KeyError, TypeError, OverflowError):
-            pass
-    results = []
-    current_code = 1
-    for candidate in days:
-        day = candidate.isoformat()
+        tomorrow = today + timedelta(days=1)
         try:
             if release_superseded(home):
                 raise ValueError("host release was superseded")
-            try:
-                launch = scheduled_launch(home, root, day)["launch"]
-            except FileNotFoundError:
-                # Preserve today's existing legacy host-recovery route. Future
-                # discovery always requires its own trusted receipt above.
-                if candidate != now.date():
-                    raise
-                launch = "host-recovery-" + day
-            result = host_sync_once(home, day, launch)
-            if candidate == now.date():
+            owner = scheduled_launch(home, root, tomorrow.isoformat())
+            opened = datetime.fromtimestamp(owner["created_ms"] / 1000, TAIPEI)
+            if now.replace(hour=16, minute=0, second=0, microsecond=0) <= opened <= now:
+                tomorrow_owner = owner
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            pass
+    days = [(today.isoformat(), None)]
+    if tomorrow_owner is not None:
+        days.append((tomorrow.isoformat(), tomorrow_owner))
+    deliveries = []
+    publications = {}
+    for day, owner in days:
+        launch = None
+        publication = None
+        try:
+            if release_superseded(home):
+                raise ValueError("host release was superseded")
+            if owner is None:
+                try:
+                    owner = scheduled_launch(home, root, day)
+                except FileNotFoundError:
+                    launch = "host-recovery-" + day
+            if owner is not None:
+                launch = owner["launch"]
+                publication = publish_day(
+                    home, day, now, pin=PIN, service=daily_release.SERVICE_ROOT,
+                    deadline=deadline, owner=owner,
+                )
+        except (
+            OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError,
+        ) as error:
+            if launch is not None:
+                publication = {"status": "failed", "reason": type(error).__name__}
+        if publication is not None:
+            publications[day] = publication
+        if (day != today.isoformat() and publication == {"status": "no_capture"}
+                and not (root / "reports" / f"{day}.html").is_file()):
+            continue
+        deliveries.append((day, launch, publication))
+
+    results = []
+    current_code = 1
+    for day, launch, publication in deliveries:
+        try:
+            if launch is None or release_superseded(home):
+                raise ValueError("host release or launch is unverified")
+            result = _boot_delivery(home, day, launch, deadline, bounded=bounded)
+            if day == today.isoformat() and "uploaded" in result:
                 current_code = 0 if result["uploaded"] else 2
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        except (
+            OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError,
+        ) as error:
             result = dict(day=day, status="sync pending")
+            if publication is not None and publication["status"] != "no_capture":
+                result["sync_reason"] = type(error).__name__
+        if publication is not None and publication["status"] != "no_capture":
+            result["publication"] = publication
+            try:
+                if not release_superseded(home):
+                    record_delivery(home, day, result)
+            except (OSError, ValueError):
+                result["publisher_state"] = "unverified"
         results.append(result)
+    by_day = {day: result for (day, _, _), result in zip(deliveries, results)}
+    for day, publication in publications.items():
+        try:
+            if not release_superseded(home):
+                notify_publication_failure(home, day, publication, now, deadline)
+        except (OSError, ValueError):
+            if day in by_day:
+                by_day[day]["publisher_alert"] = "unverified"
     return results, current_code
 
 
@@ -850,6 +924,7 @@ def main():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--boot", action="store_true")
     parser.add_argument("--manual-delivery", action="store_true")
+    parser.add_argument("--publisher-sync", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     now = datetime.now(TAIPEI)
     if args.manual_delivery:
@@ -865,7 +940,7 @@ def main():
         confirmed = result["uploaded"] and result.get("manual_delivery") != "pending"
         return 0 if confirmed else 2
     if args.boot and not args.once and args.day is None and args.launch is None:
-        results, code = boot_sync(home, now)
+        results, code = boot_sync(home, now, bounded=True)
         current = results[0]
         if len(results) > 1:
             current = current | {"additional_deliveries": results[1:]}
@@ -881,8 +956,26 @@ def main():
             else "host-recovery-" + day
         )
     try:
+        if args.publisher_sync and (not args.once or args.boot or not args.day):
+            parser.error("--publisher-sync requires --once and --day")
         if args.once or args.boot:
-            result = host_sync_once(home, day, launch)
+            display = {"publisher_display": "not_run"}
+            if args.publisher_sync:
+                try:
+                    result = host_sync_once(
+                        home, day, launch, publisher_display=display,
+                    )
+                except (
+                    OSError, ValueError, KeyError, subprocess.SubprocessError,
+                ) as error:
+                    print(json.dumps({
+                        "day": day, "status": "sync pending",
+                        "sync_reason": type(error).__name__,
+                    } | display))
+                    return 1
+                result.update(display)
+            else:
+                result = host_sync_once(home, day, launch)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["uploaded"] else 2
         companion(home, day, launch)

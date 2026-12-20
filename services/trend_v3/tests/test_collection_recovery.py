@@ -14,6 +14,7 @@ from test_daily_tab_schedule import (
     SERVICE,
     board,
     capture_command,
+    capture_inbox,
     frame_record,
     group,
     member,
@@ -22,6 +23,7 @@ from test_daily_tab_schedule import (
     run_capture_command,
     run_hourly_fixture,
     stage_capture,
+    stage_manual_capture,
     subpool_row,
 )
 from test_daily_tab_schedule import host as host
@@ -73,18 +75,19 @@ def _capture_frames_and_live_write_authority(
 ):
     host.tick("2026-12-01T16:00:00")
     command = capture_command(host.actions.events[-1][1])
-    hourly = command[:command.index("prepare-capture")]
+    hourly = command
     now = "2026-12-01T16:15+08:00"
     observed = "2026-12-01T16:09+08:00"
-    capture = run_capture_command(host, command, now)
-    inbox = Path(capture["inbox"])
+    manual = [*hourly, "prepare-capture"]
+    capture = run_capture_command(host, manual, now)
+    inbox = capture_inbox(hourly)
     evidence = host.root / "reports/_evidence"
     day = hourly[hourly.index("--day") + 1]
     archive = evidence / day / "capture-frames"
 
     first = frame_record(inbox, "first.png", b"first source", observed)
     second = frame_record(inbox, "second.png", b"second source", observed)
-    manifest = Path(capture["stage_manifest"])
+    manifest = inbox / "manifest.json"
     register = [*hourly, "capture-frames", str(manifest)]
 
     def register_frames(records, *, at=now, error=None):
@@ -106,7 +109,11 @@ def _capture_frames_and_live_write_authority(
         ref, first["sha256"], observed,
     )
 
-    stages = [stage_capture(host, command, capture, [record], now)
+    for record in (first, second):
+        path = Path(capture["inbox"]) / record["path"]
+        path.write_bytes((inbox / record["path"]).read_bytes())
+        path.chmod(0o600)
+    stages = [stage_manual_capture(host, manual, capture, [record], now)
               for record in (first, second)]
     staging_meta = Path(capture["capture_root"]) / "frame-meta"
     for result in stages:
@@ -179,15 +186,18 @@ def _capture_frames_and_live_write_authority(
     legacy_name = Path(legacy_record["path"]).name
     (staging_meta / f"{legacy_name}.meta.json").unlink()
     host.tick("2026-12-01T17:00:00")
-    stage_capture(host, command, capture, [second], now, error="reserved hourly wake")
+    stage_capture(host, command, [second], now, error="reserved hourly wake")
     assert len(list(staging_meta.iterdir())) == 1
     for hour in ("17", "18"):
         if hour == "18":
             host.tick("2026-12-01T18:00:00")
         active = capture_command(host.actions.events[-1][1])
         later = f"2026-12-01T{hour}:15+08:00"
+        active = [*active, "prepare-capture"]
         next_capture = run_capture_command(host, active, later)
-        restaged = stage_capture(host, active, next_capture, [original_record], later)
+        restaged = stage_manual_capture(
+            host, active, next_capture, [original_record], later,
+        )
         assert not restaged["pending"]
         [legacy_record] = restaged["records"]
         path = Path(next_capture["capture_root"]) / "frame-meta"
