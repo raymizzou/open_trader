@@ -433,6 +433,34 @@ def test_pending_class_keeps_reader_seat_without_opening(capture_builder, case, 
     assert not directions["long"] and ranked is False
 
 
+def test_complete_board_hides_pending_class_without_row_source(capture_builder):
+    from collection import dated_projection, reader_directions
+
+    from trend_v3.paper_evidence import parent_class_entry_gap
+
+    _, _, run, build = capture_builder
+    ready, missing = "来源已核", "缺少行来源"
+    common = {"market": "CN", "data_date": BASIS, "temperature": "热", "version": "v2"}
+    unverified = group(missing, strength=95, **common)
+    del unverified["source"]
+    submit_boards(run, group(ready, strength=85, **common), unverified)
+    _submit_members(run, ready, [_stock()])
+    report, _, _ = _read_directory(build())
+
+    collection = report["collection"]
+    parent = collection["parent_board"]
+    assert parent["complete"] is True
+    row = next(row for row in parent["groups"] if row["name"] == missing)
+    assert "source" not in row and row["state"] == "pending"
+    assert missing in collection["pending_classes"]
+    entry = {"group": missing, "direction": "long", "market": "CN", "target_day": BASIS}
+    assert parent_class_entry_gap(report, entry) == "parent_market_data_unverified"
+    projected, _ = dated_projection(report)
+    groups, ranked = reader_directions(projected)
+    assert [row["name"] for _, row in groups["long"]] == [ready]
+    assert ranked is False
+
+
 SCENARIOS = [
     ("composite", ["600999.SH"]),
     ("subpool", ["600999.SH"]),
