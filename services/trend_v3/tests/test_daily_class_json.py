@@ -1514,6 +1514,7 @@ def test_hk_etf_stuck_and_external_render_icloud_broker_failures_do_not_block_co
     )
     paths = [str(guard), str(SERVICE / "src"), os.environ.get("PYTHONPATH")]
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, paths)))
+    monkeypatch.setenv("TREND_V3_HOURLY_COLD_START", "1")
     reports, run = hourly_command(tmp_path / "home")
     hk = group(NAME, market="HK", data_date=TRADE, strength=13,
                temperature="凉", version="v2")
