@@ -177,13 +177,8 @@ def hourly_command(root, day, launch, at):
     return shlex.join(command)
 
 
-def hourly_capture_prompt(command, *, frozen_only=False):
-    option = " --frozen-only" if frozen_only else ""
-    return (
-        "按状态和恢复限制，在保留本轮画面、核查持仓或准备发布输入前，运行一次以下命令。"
-        "保留其 JSON，按同版 Skill 直接使用返回路径贯穿本轮。\n"
-        f"{command} prepare-capture{option}\n"
-    )
+def capture_inbox(home, day):
+    return home / ".local/share/trend-animals/reports/_evidence" / day / "inbox"
 
 
 def scheduled_origin(day, launch):
@@ -193,17 +188,10 @@ def scheduled_origin(day, launch):
     )
 
 
-def reserve_capture_wake(home, day, launch, at, notice):
+def reserve_capture_wake(home, day, launch, at):
+    from trend_v3.collection_recovery import require_capture_dir
     from trend_v3.paper_authority import read_json
 
-    command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
-    lines = notice.splitlines()
-    if f"{command} prepare-capture --frozen-only" in lines:
-        mode = "frozen_only"
-    elif f"{command} prepare-capture" in lines:
-        mode = "normal"
-    else:
-        return
     marker = home / ".config/trend-animals/daily-state/scheduled-slot.json"
     slot = at.astimezone(TAIPEI).replace(minute=0, second=0, microsecond=0)
     slot_key = slot.isoformat(timespec="minutes")
@@ -213,7 +201,17 @@ def reserve_capture_wake(home, day, launch, at, notice):
         recorded = {}
     if recorded.get("slot", "") > slot_key:
         raise DispatchError("hourly capture wake has been superseded")
-    reserve_slot(marker, {"slot": slot_key, "day": day, "launch": launch, "mode": mode})
+    inbox = capture_inbox(home, day)
+    reports = inbox.parents[2]
+    if reports.resolve() != reports:
+        raise ValueError("report directory is not canonical")
+    reports.mkdir(mode=0o700, exist_ok=True)
+    for directory in (inbox.parents[1], inbox.parent, inbox):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        require_capture_dir(directory)
+    reserve_slot(marker, {
+        "slot": slot_key, "day": day, "launch": launch, "mode": "normal",
+    })
 
 
 def remote_recovery_instructions(at, *, refresh=False):
@@ -263,7 +261,7 @@ def remote_recovery_instructions(at, *, refresh=False):
         "原码已清理但尚未登录时，用 recover 和 refresh_blocker: true 记录相同的 "
         "remote_recovery 清理证明，读榜仍暂停。"
         "取得 recovered 后继续本时段观察。需介入的安全挑战立即提示 Ray。"
-        "恢复未完成时按下文冻结证据流程继续。"
+        "恢复未完成时停止本轮采集。"
     )
 
 
@@ -272,20 +270,6 @@ def report_round(home, day, launch, at):
     return (
         home / ".local/share/trend-animals/reports/_evidence" / day
         / ".hourly-rounds" / launch / slot.isoformat(timespec="minutes")
-    )
-
-
-def hourly_publication_rules(round_dir):
-    return (
-        "截图归档及暂存一律用独立的 0600 单链接副本，禁止硬链接。"
-        "正式 frames/ 若已有历史同名硬链接，保留历史文件并核实原始来源和摘要；"
-        "本版用独立副本的新文件名及新引用，保留原观察时间和摘要。"
-        f"在本轮私有目录 {round_dir} 保存发布记录。首次调用前记录正式基线和目标槽位。"
-        "仅在提交前明确失败，并只读核实 latest-revision.json 与基线一致、"
-        "无 publication-pending.json、无目标 vNN/ 且无并发发布者时，"
-        "才可修正暂存并在本轮最多补跑一次。先在本轮记录已用额度，重启不重置。"
-        "结果未知、基线已变或发现发布意图时停止并查正式目录和回执；"
-        "已提交、结果未知或第二次失败均禁止重放及重复触发下游。"
     )
 
 
@@ -330,57 +314,33 @@ def hourly_prompt(
             str(round_dir / "unresponsive-recovery.json"),
         ])
         recovery += (
-            "已登录且无安全提示时，若母榜、成分下钻或持仓搜索连续两次无响应，"
-            "且最小化调出一次仍无效，核实本轮目录为原路径及属主私有 0700，"
+            "已登录且无安全提示时，若母榜或成分下钻连续两次无响应，"
+            "且最小化调出一次仍无效，建立本轮目录并核实为原路径及属主私有 0700，"
             "再只运行一次：\n"
             f"{recover}\n"
             "新旧入口共享该状态及一次额度，中断或结果未知也消耗额度。"
             "返回 recovered 后，母榜已读全即直接续搜未完成项。"
             "新窗口首次操作仍无响应，或恢复未确认时立即停手并留 pending。"
         )
-    fallback = (
-        "恢复未完成时检查已有冻结视觉证据池，缺项留待核。"
-        "仅收到主机 08:00 冻结指令时，可使用原件执行 held-exit-targets；"
-        "已有适用事实则 publish-report，零 API。"
-    ) if recovery_allowed else ""
+    inbox = capture_inbox(home, day)
     return origin + (
         f"Read {home / '.config/trend-animals/daily-report-sop.md'} and {skill}. "
         f"小时视觉观察 {at.isoformat(timespec='minutes')}。"
         "先读小时暂停状态。仅在允许时按同版日报技能的「小时视觉观察」，"
         "读官方微信趋势动物Pro 的金融资产母榜前，先点一次底栏「刷新」，"
-        "等页头与可见行稳定。"
-        "核对版次基准并核对本轮可刊用事实。"
-        "按同版 Skill 在 board 前接入已核实的市场归属与报告日 "
-        "applicability targets/target_evidence，"
-        "可用 --builtin-calendars 选用内置市场日历。"
-        "外部证明只用已有授权原件，夜间不新增 API。"
-        "只有程序返回的 publishable_classes 可触发首版，"
-        "candidates 才能下钻；旧绿点、较新子项或未知归属不能代替父类适用日。"
-        "成稿方向区另按同版冻结母榜显示已证阈值行，保留该类真实行情日和母榜强度。\n"
+        "等页头与可见行稳定。核对版次基准及本轮实际观察时间。\n"
         f"小时命令: {command}\n"
         f"{gate}{recovery}\n"
-        f"{hourly_capture_prompt(command)}"
+        f"私有画面收件目录: {inbox}\n"
+        "将同轮选中的原件和 JSON 清单保存到该目录。"
+        "原件用独立的 0600 单链接副本，禁止硬链接。"
+        "在小时命令后加 capture-frames <清单绝对路径>，"
+        "用返回的画面引用提交 probe、board 或 members。"
         "已有同启动完整母榜基线时可先交首屏给 probe，"
-        "返回 unchanged 跳过其余母榜翻页；仅无基线或返回 scan_required: true 时"
+        "返回 unchanged 跳过其余母榜翻页。仅无基线或返回 scan_required: true 时，"
         "滚完整榜交 board 和本轮画面 JSON，遇暂停或无效状态立即停手。"
-        "只下钻返回的类，"
-        "逐一提交 members 和同轮现场 JSON。\n"
-        "另按同版 Skill「原 tab 逐只等待持仓指标更新」运行 SOP 的 "
-        "generate.py held-exit-targets；独立于母榜阈值、类更新与 08:00；"
-        "无持仓跳过，只补未解决标的，"
-        "复用同版已核实原件；旧日期仍 pending，登录暂停则停手。"
-        f"{hourly_publication_rules(round_dir)}"
-        f"{fallback}"
-        "先完成本时段返回的 candidates 下钻与 held-exit-targets 核查。"
-        "本轮已有可核实且适用报告日的事实时，按同版 Skill 的正常 "
-        "generate.py publish-report 正式入口发布完整日报，补跑仅按上述条件执行。"
-        "首次发布不等第二个页面版次；"
-        "缺少成分或日历只在受影响项待核。后续仅实质事实或有效性变化出新版本，"
-        "重复观察、采集时刻变化和重启沿用原版。保留未被推翻事实的原件和观察时间。"
-        "本版截至采用本轮真实截至，不以页面更新时间替代。"
-        "按实际原 tab 启动时间 closeout。"
-        "只有时间标签而无可刊用事实时不发布，等下一轮。"
-        "夜间日报采集仅本轮已授权视觉来源，零 API、零核价，不修改收藏。"
+        "只下钻返回的 candidates，逐一提交 members 和同轮现场 JSON。"
+        "只用本轮已授权视觉来源，零 API、零核价，不修改收藏。"
     )
 
 
@@ -393,24 +353,6 @@ def recovery_hourly_prompt(home, day, launch, at, *, opening=False, refresh=Fals
 
 def hourly_refresh_prompt(home, day, launch, at, *, opening=False):
     return hourly_prompt(home, day, launch, at, opening=opening, refresh=True)
-
-
-def available_evidence_prompt(home, day, launch, at, probe_status, *, opening=False):
-    command = hourly_command(home / ".local/share/trend-animals", day, launch, at)
-    skill = SERVICE_ROOT / ".agents/skills/trend-v3-daily-report/SKILL.md"
-    reason = daily_wechat_probe.ALERT_REASONS.get(probe_status, "未核实官方微信窗口")
-    origin = scheduled_origin(day, launch) if opening else ""
-    return origin + (
-        f"Read {home / '.config/trend-animals/daily-report-sop.md'} and {skill}. "
-        f"小时视觉观察 {at.isoformat(timespec='minutes')}。先读小时暂停状态。"
-        f"08:00 主机检查：{reason}。不要打开微信、操作登录或截取空白画面。\n"
-        f"小时命令: {command}\n"
-        f"{hourly_capture_prompt(command, frozen_only=True)}"
-        f"{hourly_publication_rules(report_round(home, day, launch, at))}"
-        "按同版 Skill 检查已有冻结视觉证据池，运行 generate.py held-exit-targets，"
-        "仅使用现有已授权的原件，缺失项留待核。已有经核实且适用于报告日的事实时，"
-        "用 generate.py publish-report 正常入口刊发完整日报。零趋势动物 API。"
-    )
 
 
 def reverify_prompt(
@@ -438,7 +380,7 @@ def reverify_prompt(
         "remote_recovery.mode: qr 和 qr_cleanup_verified: true。"
         f"{cleanup}核对金融资产母榜及页面更新时间后提交证据。\n"
         f"{verification} <evidence.json>\n"
-        "只在返回 recovered 后继续本小时观察和 held-exit-targets。"
+        "只在返回 recovered 后继续本小时观察。"
         "以下小时指令仅在 recovered 后执行。\n"
         + hourly_prompt(home, day, launch, at, recovery_allowed=False)
     )
@@ -580,7 +522,7 @@ def dispatch(
     # Reserve the date before requesting a side effect. Keep the reservation if
     # Herdr might have received the request or if this process is interrupted.
     if not smoke and scheduled_at is not None:
-        reserve_capture_wake(home, day, launch, scheduled_at, prompt)
+        reserve_capture_wake(home, day, launch, scheduled_at)
     with attempted.open("x") as marker:
         marker.write(datetime.now(TAIPEI).isoformat(timespec="seconds") + "\n")
         marker.flush()
@@ -682,7 +624,7 @@ def notify_original(
     if capture_at is not None:
         if slot_expired is not None and slot_expired():
             return "notice was not sent"
-        reserve_capture_wake(home, launch["day"], launch["launch"], capture_at, notice)
+        reserve_capture_wake(home, launch["day"], launch["launch"], capture_at)
     try:
         current_session, confirmed = original_owner(home, root, launch)
         current = native_terminal(home, terminal)
@@ -1490,7 +1432,7 @@ def deliver_replacement_hourly(home, intent_path, intent, at, *, clock=None):
         with recover_pre_send_write():
             if not reserve_delivery():
                 return intent["hourly_sent"]
-            reserve_capture_wake(home, new["day"], new["launch"], slot, notice)
+            reserve_capture_wake(home, new["day"], new["launch"], slot)
             if skip_if_expired():
                 return "skipped_expired"
             if force:
@@ -2852,7 +2794,7 @@ def probe_observation_prompt(probe, probe_state, at):
     inconclusive = probe_inconclusive(probe, probe_state)
     unavailable = probe.status in daily_wechat_probe.UNAVAILABLE
     if at.hour == 8 and (inconclusive or unavailable):
-        return partial(available_evidence_prompt, probe_status=probe.status)
+        return None
     if unavailable and at.hour != 16:
         return None
     if unavailable or inconclusive or probe_state is None:
@@ -2883,12 +2825,11 @@ def forced_observation_prompt(home, at):
     if visual.get("login_blocked") is True:
         if at.hour == 16:
             return observation_only, None
-        if (
-            at.hour == 8 and probe.status in daily_wechat_probe.UNAVAILABLE
-            and (probe_inconclusive(probe, probe_state)
-                 or visual.get("qr_cleanup_pending") is True)
-        ):
-            return partial(available_evidence_prompt, probe_status=probe.status), None
+        return None, None
+    if at.hour == 8 and (
+        probe.status in daily_wechat_probe.UNAVAILABLE
+        or probe_inconclusive(probe, probe_state)
+    ):
         return None, None
     if (
         probe.status in daily_wechat_probe.UNAVAILABLE
@@ -3161,16 +3102,13 @@ def dispatch_starting_reverify(home, root, day, at, visual, probe, path, state):
 
 
 def scheduled_transfer_ready(home, root, state, day, *, slot=None):
-    from trend_v3.paper_authority import SESSION_ID, read_json, scheduled_launch
+    from trend_v3.paper_authority import SESSION_ID, scheduled_launch
     from trend_v3.paper_evidence import instant
 
     try:
         intent_path = state / f"{day}.replace-intent.json"
         has_intent = os.path.lexists(intent_path)
-        history_path = state / f"{day}.deliveries.json"
-        launch_path = state / f"{day}.launch.json"
-        has_history = os.path.lexists(history_path)
-        if not has_intent and (not os.path.lexists(launch_path) or not has_history):
+        if not has_intent:
             return True
         owner = scheduled_launch(home, root, day)
         if has_intent:
@@ -3203,7 +3141,6 @@ def scheduled_transfer_ready(home, root, state, day, *, slot=None):
             reserved = reserved.astimezone(TAIPEI)
             if (
                 type(intent["had_history"]) is not bool
-                or (intent["had_history"] and not has_history)
                 or active_report_day(reserved) != day
                 or reserved.minute or reserved.second or reserved.microsecond
                 or not reserved <= replaced < reserved + timedelta(hours=1)
@@ -3212,20 +3149,6 @@ def scheduled_transfer_ready(home, root, state, day, *, slot=None):
             # The intent also reserves its original slot if the slot marker is lost.
             if reserved.isoformat(timespec="minutes") == slot:
                 return False
-        if not has_history:
-            return True
-        launch = owner["launch"]
-        history_launch = read_json(history_path)["launch"]
-        if history_launch == launch:
-            return True
-        if has_intent or history_launch != f"host-recovery-{day}":
-            return False
-        from daily_sync import delivery_history
-
-        with ExitStack() as stack:
-            lock_replacement_file(stack, state / f"{day}.sync.lock", create=True)
-            identity = read_json(state / f"{day}.share.json")
-            delivery_history(home, day, launch, identity, adopt_legacy=True)
         return True
     except (DispatchError, IndexError, KeyError, OSError, TypeError, ValueError):
         return False
@@ -3348,24 +3271,11 @@ def scheduled(home, now):
                     return result
             if opening:
                 return dispatch_hourly(home, root, day, at, observation_only)
-            if (
-                at.hour == 8 and unavailable
-                and visual.get("login_hard_stop") is not True
-                and (inconclusive or visual.get("qr_cleanup_pending") is True)
-            ):
-                try:
-                    launch = scheduled_launch(home, root, day)
-                except FileNotFoundError:
-                    return "visual checks paused"
-                return notify_original(
-                    home, root, launch,
-                    available_evidence_prompt(
-                        home, day, launch["launch"], at, probe.status,
-                    ), capture_at=at,
-                )
             return "visual checks paused"
 
-        if not unavailable or at.hour == 8 and inconclusive:
+        if at.hour == 8 and (unavailable or inconclusive):
+            return f"wechat unavailable ({probe.status})"
+        if not unavailable:
             prompt_builder = probe_observation_prompt(probe, probe_state, at)
             return dispatch_hourly(home, root, day, at, prompt_builder)
         if not inconclusive and daily_wechat_probe.can_dispatch_incident_recovery(
@@ -3378,9 +3288,6 @@ def scheduled(home, now):
                 return result
         if opening:
             return dispatch_hourly(home, root, day, at, observation_only)
-        if at.hour == 8:
-            fallback = partial(available_evidence_prompt, probe_status=probe.status)
-            return dispatch_hourly(home, root, day, at, fallback)
         return f"wechat unavailable ({probe.status})"
 
 

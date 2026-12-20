@@ -402,7 +402,7 @@ def test_hourly_visual_rejects_half_hour_slot(host):
 
 
 def test_previous_day_1600_opens_one_report_tab_and_sends_first_ui_action(host):
-    host.tick("2026-12-01T08:00:00")
+    tick_visible_wechat(host, "2026-12-01T08:00:00")
     before = len(host.actions.events)
     host.tick("2026-12-01T15:59:00")
     assert len(host.actions.events) == before
@@ -422,10 +422,19 @@ def test_previous_day_1600_opens_one_report_tab_and_sends_first_ui_action(host):
 
 
 def capture_command(prompt):
-    entry = re.search(r"^(.*hourly_visual\.py .* prepare-capture(?: --frozen-only)?)$",
-                      prompt, re.M)
+    entry = re.search(r"^小时命令: (.+)$", prompt, re.M)
     assert entry is not None, "hourly notice must include the complete capture command"
     return shlex.split(entry[1])
+
+
+def capture_inbox(command):
+    state = Path(command[command.index("--state") + 1])
+    day = command[command.index("--day") + 1]
+    return state.parent / day / "inbox"
+
+
+def manual_prepare_command(prompt):
+    return [*capture_command(prompt), "prepare-capture"]
 
 
 def run_hourly_fixture(home, command, now, run=subprocess.run):
@@ -520,55 +529,82 @@ def tick_visible_wechat(host, at):
 
 
 def test_capture_from_scheduled_and_frozen_prompts(host):
-    captures = host.root / "report-captures"
-    for wake, now, mode in (
-        ("2026-12-01T16:00:00", "2026-12-01T16:05+08:00", "normal"),
-        ("2026-12-02T08:00:00", "2026-12-02T08:05+08:00", "frozen_only"),
+    marker = host.state / "scheduled-slot.json"
+    root = host.root / "reports/_evidence/2026-12-02"
+    for wake, now in (
+        ("2026-12-01T16:00:00", "2026-12-01T16:05+08:00"),
+        ("2026-12-02T08:00:00", "2026-12-02T08:05+08:00"),
     ):
-        before = list(captures.iterdir()) if captures.exists() else []
-        host.tick(wake)
+        def reserved(*_):
+            record = json.loads(marker.read_bytes())
+            assert record["day"] == root.name
+            assert record["mode"] == "normal"
+            assert record["slot"] == wake[:16] + "+08:00"
+            assert (root / "inbox").stat().st_mode & 0o777 == 0o700
+
+        host.actions.on_tab_mutation = reserved
+        host.actions.on_send = reserved
+        tick_visible_wechat(host, wake)
         prompt = host.actions.events[-1][1]
-        if mode == "frozen_only":
-            assert "不要打开微信" in prompt
         command = capture_command(prompt)
-        status = command[:command.index("prepare-capture")] + ["status"]
-        assert run_capture_command(host, status, now) == {"status": "ready"}
-        assert (list(captures.iterdir()) if captures.exists() else []) == before
-        prepared = run_capture_command(host, command, now)
-        capture_root = Path(prepared["capture_root"])
-        assert capture_root.parent == captures
-        assert prepared["mode"] == mode
-        assert Path(prepared["capture_revision"]) == (
-            capture_root / "reports/_evidence/2026-12-02/v01"
+        status = run_capture_command(host, [*command, "status"], now)
+        assert status == {"status": "ready"}
+        inbox = capture_inbox(command)
+        assert str(inbox) in prompt
+        frame = frame_record(inbox, f"{wake[11:13]}.png", b"visual frame", now)
+        [stored] = stage_capture(host, command, [frame], now)["records"]
+        assert stored["path"].startswith("capture-frames/")
+        assert (root / stored["path"]).read_bytes() == b"visual frame"
+    assert not (host.root / "report-captures").exists()
+    assert not (root / "v01").exists()
+
+
+@pytest.mark.parametrize("existing", ["absent", "directory", "symlink"])
+def test_capture_wake_inbox_policy(host, existing):
+    at = datetime.fromisoformat("2026-12-01T16:00+08:00")
+    root = host.root / "reports/_evidence/2026-12-02"
+    inbox = root / "inbox"
+    root.mkdir(mode=0o700, parents=True)
+    root.parent.chmod(0o700)
+    if existing == "directory":
+        inbox.mkdir(mode=0o700)
+    if existing == "symlink":
+        inbox.symlink_to(root)
+        with pytest.raises(ValueError, match="symlinked visual evidence path"):
+            host.launcher.reserve_capture_wake(host.home, root.name, "a" * 32, at)
+        assert not (host.state / "scheduled-slot.json").exists()
+        assert inbox.is_symlink()
+        return
+    host.launcher.reserve_capture_wake(host.home, root.name, "a" * 32, at)
+    assert inbox.stat().st_mode & 0o777 == 0o700
+    with pytest.raises(host.launcher.DispatchError, match="superseded"):
+        host.launcher.reserve_capture_wake(
+            host.home, root.name, "b" * 32, at - timedelta(hours=1),
         )
-        assert Path(prepared["frames"]) == (
-            capture_root / "reports/_evidence/2026-12-02/frames"
-        )
-        for key in ("capture_root", "capture_revision", "frames", "inbox"):
-            assert Path(prepared[key]).is_dir()
-            assert Path(prepared[key]).stat().st_mode & 0o777 == 0o700
-    assert not (host.root / "reports/_evidence/2026-12-02/v01").exists()
+    marker = json.loads((host.state / "scheduled-slot.json").read_bytes())
+    assert marker["launch"] == "a" * 32
 
 
 def test_capture_preserves_unique_slot_and_launch(host, replacement):
-    first = capture_command(host.actions.events[-1][1])
+    first = manual_prepare_command(host.actions.events[-1][1])
     original = run_capture_command(host, first, "2026-12-01T16:05+08:00")
-    host.tick("2026-12-02T08:00:00")
-    second = capture_command(host.actions.events[-1][1])
+    tick_visible_wechat(host, "2026-12-02T08:00:00")
+    second = manual_prepare_command(host.actions.events[-1][1])
     later = run_capture_command(host, second, "2026-12-02T08:10+08:00")
     reopened_at = datetime.fromisoformat("2026-12-02T08:20+08:00")
     assert host.launcher.replace_tab(
         host.home, host.root, replacement.day, reopened_at,
     ) == "replacement active; terminal=t2"
     notice = host.actions.events[-1][1]
-    third = capture_command(notice)
+    third = manual_prepare_command(notice)
     reopened = run_capture_command(host, third, reopened_at.isoformat())
     assert len({result["capture_root"] for result in (original, later, reopened)}) == 3
     assert all(Path(result["capture_revision"]).is_dir()
                for result in (original, later, reopened))
-    run_capture_command(
-        host, second, reopened_at.isoformat(), error="host launch receipt",
-    )
+    now = reopened_at.isoformat()
+    original_inbox = capture_inbox(second)
+    frame = frame_record(original_inbox, "after-replacement.png", b"late", now)
+    stage_capture(host, second[:-1], [frame], now, error="host launch receipt")
     no_wake = third.copy()
     no_wake[no_wake.index("--slot") + 1] = "2026-12-02T09:00+08:00"
     run_capture_command(
@@ -675,7 +711,17 @@ def register_fixture_frames(home, command, payload, now, run=subprocess.run):
         return resolve(rewritten)
 
 
-def stage_capture(host, command, capture, records, now, *, error=None, cutoff=None):
+def stage_capture(host, command, records, now, *, error=None):
+    manifest = capture_inbox(command) / "fixture-capture.json"
+    host.write_private(manifest, {"records": records})
+    return run_capture_command(
+        host, [*command, "capture-frames", str(manifest)], now, error=error,
+    )
+
+
+def stage_manual_capture(
+    host, command, capture, records, now, *, error=None, cutoff=None,
+):
     manifest = Path(capture["inbox"]) / "stage-input.json"
     data = {"records": records}
     if cutoff is not None:
@@ -689,7 +735,7 @@ def stage_capture(host, command, capture, records, now, *, error=None, cutoff=No
 
 def test_capture_archives_verified_frame_without_aliasing_history(host):
     host.tick("2026-12-01T16:00:00")
-    command = capture_command(host.actions.events[-1][1])
+    command = manual_prepare_command(host.actions.events[-1][1])
     now = "2026-12-01T16:15+08:00"
     capture = run_capture_command(host, command, now)
     originals = Path(capture["inbox"])
@@ -703,7 +749,7 @@ def test_capture_archives_verified_frame_without_aliasing_history(host):
     historical_link = history / "existing-link.png"
     historical_link.hardlink_to(archived)
 
-    staged = stage_capture(host, command, capture, [record], now)
+    staged = stage_manual_capture(host, command, capture, [record], now)
     [bound] = staged["records"]
     assert len(Path(bound["path"]).parts) == 2
     assert bound["path"] != f"frames/{name}"
@@ -721,7 +767,7 @@ def test_capture_archives_verified_frame_without_aliasing_history(host):
 
 def test_capture_rejects_invalid_source_before_publication(host):
     host.tick("2026-12-01T16:00:00")
-    command = capture_command(host.actions.events[-1][1])
+    command = manual_prepare_command(host.actions.events[-1][1])
     now = "2026-12-01T16:15+08:00"
     capture = run_capture_command(host, command, now)
     inbox = Path(capture["inbox"])
@@ -737,7 +783,7 @@ def test_capture_rejects_invalid_source_before_publication(host):
         (original | {"path": "../official.png"}, "flat inbox"),
         (original | {"path": "link.png"}, "symbolic link"),
     ):
-        stage_capture(host, command, capture, [record], now, error=reason)
+        stage_manual_capture(host, command, capture, [record], now, error=reason)
     assert not list(Path(capture["frames"]).iterdir())
     assert list(official.iterdir()) == [official / "official.png"]
     assert (official / "official.png").read_bytes() == b"official"
@@ -751,7 +797,7 @@ def test_capture_separates_rebind_from_formal_root(host):
         host.launcher.daily_wechat_probe.ProbeResult("healthy")
     )
     host.tick("2026-12-14T11:00:00")
-    command = capture_command(host.actions.events[-1][1])
+    command = manual_prepare_command(host.actions.events[-1][1])
     capture = run_capture_command(host, command, "2026-12-14T11:15+08:00")
     candidate = Path(capture["capture_revision"])
     capture_root = Path(capture["capture_root"])
@@ -789,7 +835,7 @@ def test_capture_preflight_does_not_consume_or_reset_publication(host):
         host.launcher.daily_wechat_probe.ProbeResult("healthy")
     )
     host.tick("2026-12-14T11:00:00")
-    command = capture_command(host.actions.events[-1][1])
+    command = manual_prepare_command(host.actions.events[-1][1])
     launch = command[command.index("--launch") + 1]
     official = case.prior.parent
     pointer = official / "latest-revision.json"
@@ -821,7 +867,7 @@ def test_capture_preflight_does_not_consume_or_reset_publication(host):
 
 def test_capture_obeys_active_wake_and_recovery(host):
     host.tick("2026-12-01T16:00:00")
-    opening = capture_command(host.actions.events[-1][1])
+    opening = manual_prepare_command(host.actions.events[-1][1])
     run_capture_command(
         host, opening, "2026-12-01T17:00+08:00", error="outside the active hourly wake",
     )
@@ -835,7 +881,7 @@ def test_capture_obeys_active_wake_and_recovery(host):
     )
     assert host.tick("2026-12-01T17:00:00") == "scheduled notice submitted"
     notice = host.actions.events[-1][1]
-    command = capture_command(notice)
+    command = manual_prepare_command(notice)
     now = "2026-12-01T17:06+08:00"
     run_capture_command(host, command, now, error="paused")
     assert not (host.root / "report-captures").exists()
@@ -858,21 +904,34 @@ def test_capture_obeys_active_wake_and_recovery(host):
     host.launcher.probe_wechat_window = lambda: probe.ProbeResult(
         "mini_program_closed", login_window_visible=True,
     )
-    assert host.tick("2026-12-02T08:00:00") == "scheduled notice submitted"
-    notice = host.actions.events[-1][1]
-    assert "不要打开微信" in notice and "零趋势动物 API" in notice
-    frozen = capture_command(notice)
+    events = list(host.actions.events)
+    assert host.tick("2026-12-02T08:00:00") == "visual checks paused"
+    assert host.actions.events == events
+    frozen = legacy_frozen_command(host, "2026-12-02T08:00+08:00")
     now = "2026-12-02T08:10+08:00"
     capture = run_capture_command(host, frozen, now)
     assert capture["mode"] == "frozen_only"
     record = frame_record(Path(capture["inbox"]), "fresh.png", b"new", now)
-    stage_capture(host, frozen, capture, [record], now, error="only prior observations")
+    stage_manual_capture(
+        host, frozen, capture, [record], now, error="only prior observations",
+    )
 
     assert host.skill("board", {
         "observed_at": now, "blocker": "login_security", "source": "fixture/challenge",
         "hard_stop": True, "refresh_blocker": True,
-    })["status"] == "login_security"
+    }, slot="2026-12-02T08:00+08:00")["status"] == "login_security"
     run_capture_command(host, frozen, now, error="hard stop")
+
+
+def legacy_frozen_command(host, slot):
+    """Exercise the retained legacy CLI with a synthetic pre-Publisher host wake."""
+    command = capture_command(host.actions.events[-1][1])
+    command[command.index("--slot") + 1] = slot
+    host.write_private(host.state / "scheduled-slot.json", {
+        "slot": slot, "day": command[command.index("--day") + 1],
+        "launch": command[command.index("--launch") + 1], "mode": "frozen_only",
+    })
+    return [*command, "prepare-capture", "--frozen-only"]
 
 
 def test_capture_stages_prior_verified_observations(host):
@@ -882,12 +941,12 @@ def test_capture_stages_prior_verified_observations(host):
         group("A", version="a0"), group("B", version="b0"),
     ]))
     host.tick("2026-12-01T21:00:00")
-    command = capture_command(host.actions.events[-1][1])
+    command = manual_prepare_command(host.actions.events[-1][1])
     now = "2026-12-01T21:10+08:00"
     capture = run_capture_command(host, command, now)
     frames = Path(capture["frames"])
     inbox = Path(capture["inbox"])
-    recorded = stage_capture(host, command, capture, [
+    recorded = stage_manual_capture(host, command, capture, [
         frame_record(inbox, "board.png", b"same-day board", "2026-12-01T21:01+08:00"),
         frame_record(inbox, "a.png", b"complete A", "2026-12-01T21:02+08:00"),
         frame_record(inbox, "b.png", b"complete B", "2026-12-01T21:03+08:00"),
@@ -914,8 +973,7 @@ def test_capture_stages_prior_verified_observations(host):
 
     # B's historical pointer still exists, but its original bytes are unavailable.
     (frames.parent / refs["b.png"]).unlink()
-    host.tick("2026-12-02T08:00:00")
-    frozen = capture_command(host.actions.events[-1][1])
+    frozen = legacy_frozen_command(host, "2026-12-02T08:00+08:00")
     cutoff = "2026-12-02T08:08+08:00"
     exported = host.run_offline(
         visual_export_command(host, cutoff), capture_output=True, text=True, timeout=10,
@@ -926,7 +984,7 @@ def test_capture_stages_prior_verified_observations(host):
         "A": refs["a.png"], "B": refs["b.png"],
     }
     next_capture = run_capture_command(host, frozen, cutoff)
-    result = stage_capture(
+    result = stage_manual_capture(
         host, frozen, next_capture, recorded["records"], cutoff, cutoff=cutoff,
     )
     assert {name for name, fact in visual["classes"].items()
@@ -959,13 +1017,15 @@ def test_capture_uses_verified_archive_when_prior_frame_missing(
     )
     host.tick("2026-12-13T16:00:00")
     host.tick(f"{day}T10:00:00")
-    earlier_command = capture_command(host.actions.events[-1][1])
+    earlier_command = manual_prepare_command(host.actions.events[-1][1])
     past_cutoff = f"{day}T10:15:00+08:00"
     observed = f"{day}T10:02:00+08:00"
     earlier = run_capture_command(host, earlier_command, past_cutoff)
     image = b"verified BTC board"
     frame = frame_record(Path(earlier["inbox"]), "board.png", image, observed)
-    earlier_result = stage_capture(host, earlier_command, earlier, [frame], past_cutoff)
+    earlier_result = stage_manual_capture(
+        host, earlier_command, earlier, [frame], past_cutoff,
+    )
     [original] = earlier_result["records"]
     ref = original["path"]
     staged = Path(earlier["frames"]).parent / ref
@@ -999,7 +1059,7 @@ def test_capture_uses_verified_archive_when_prior_frame_missing(
         staged.unlink()
 
     host.tick(f"{day}T11:00:00")
-    command = capture_command(host.actions.events[-1][1])
+    command = manual_prepare_command(host.actions.events[-1][1])
     cutoff = f"{day}T11:05:00+08:00"
     prepared = run_capture_command(host, command, cutoff)
     assert prepared["previous_revision"] == "v01"
@@ -1007,7 +1067,9 @@ def test_capture_uses_verified_archive_when_prior_frame_missing(
         path: (path.read_bytes(), path.stat().st_nlink)
         for path in (*case.prior.iterdir(), *case.frames.iterdir(), staged_originals)
     }
-    result = stage_capture(host, command, prepared, [original], cutoff, cutoff=cutoff)
+    result = stage_manual_capture(
+        host, command, prepared, [original], cutoff, cutoff=cutoff,
+    )
     assert all((path.read_bytes(), path.stat().st_nlink) == before
                for path, before in preserved.items())
     if archive != "verified":
@@ -1034,7 +1096,15 @@ def test_capture_uses_verified_archive_when_prior_frame_missing(
     ("2026-12-02T11:00:00", "2026-12-02T12:00:00"),
     ("2026-12-02T15:00:00", None),
 ])
-def test_missing_tab_starts_once_at_next_whole_hour(host, first, next_wake):
+def test_missing_tab_starts_once_at_next_whole_hour(
+    host, monkeypatch, first, next_wake,
+):
+    if first.endswith("T08:00:00"):
+        probe = host.launcher.daily_wechat_probe
+        monkeypatch.setattr(
+            host.launcher, "probe_wechat_window",
+            lambda: probe.ProbeResult("window_visible"),
+        )
     host.native_tick(first, via_launchd=True)
     [tab] = host.actions.tabs
     assert tab["name"] == "trend507-2026-12-02"
@@ -1176,7 +1246,7 @@ def test_hourly_board_version_triggers_scoped_member_check_without_history(host)
     assert host.skill("members", membership(
         "英镑", "2026-12-01T16:02:00", [member("FXB")],
     ))["raw_complete"] is True
-    host.tick("2026-12-02T08:00:00")
+    tick_visible_wechat(host, "2026-12-02T08:00:00")
     host.tick("2026-12-02T11:00:00")
     observed = board(
         "2026-12-02T11:01:00", "2026-12-02T10:30:00+08:00",
@@ -1234,7 +1304,7 @@ def test_hourly_member_collection_respects_class_strength_boundaries(host):
     host.skill("board", board(
         "2026-12-01T16:01:00", "2026-12-01T09:30+08:00", baseline,
     ))
-    host.tick("2026-12-02T08:00:00")
+    tick_visible_wechat(host, "2026-12-02T08:00:00")
     host.tick("2026-12-02T11:00:00")
     rows = [
         group("A", strength=82), group("B", strength=80), group("C", strength=19),
@@ -4386,7 +4456,7 @@ def test_login_stop_survives_handoff_and_reports_in_plain_chinese(host):
 
 def test_late_board_and_sync_status_are_reported_separately(host):
     host.tick("2026-12-01T16:00:00")
-    host.tick("2026-12-02T08:00:00")
+    tick_visible_wechat(host, "2026-12-02T08:00:00")
     host.closeout(
         "2026-12-02",
         {
@@ -4470,12 +4540,12 @@ def test_held_pass_runs_once_on_first_eligible_report_day_wake(host):
     host.tick("2026-12-01T16:00:10")
     assert len(host.actions.tabs) == len(host.actions.events) == 1
     prompt = host.actions.events[0][1]
-    assert "held-exit-targets" in prompt
-    assert "逐只等待持仓指标更新" in prompt
+    assert "held-exit-targets" not in prompt
+    assert "capture-frames" in prompt
     host.tick("2026-12-01T17:00:00")
     host.tick("2026-12-01T17:00:10")
     assert len(host.actions.events) == 2
-    assert "只补未解决标的" in host.actions.events[-1][1]
+    assert "capture-frames" in host.actions.events[-1][1]
     host.actions.status = "working"
     host.tick("2026-12-01T18:00:00")
     assert len(host.actions.events) == 2
@@ -4494,8 +4564,8 @@ def test_held_pass_independent_of_board_and_0800(host):
     host.tick("2026-12-01T23:00:00")
     host.tick("2026-12-02T00:00:00")
     for _, prompt in host.actions.events:
-        assert "held-exit-targets" in prompt
-        assert "独立于母榜阈值" in prompt
+        assert "held-exit-targets" not in prompt
+        assert "capture-frames" in prompt
     assert len(host.actions.tabs) == 1
 
 
@@ -4527,7 +4597,7 @@ def test_evening_formal_pass_selects_only_newly_ready_classes(host):
     result = host.skill("board", observed)
     assert result["publishable_classes"] == ["甲", "假日"]
     assert result["candidates"] == [row["name"] for row in rows]
-    assert "publish-report" in host.actions.events[-1][1]
+    assert "publish-report" not in host.actions.events[-1][1]
 
     host.tick("2026-12-03T20:00:00")
     advanced = observed | {"observed_at": "2026-12-03T20:01:00+08:00",
@@ -4763,6 +4833,8 @@ def same_day_revision_fixture(
     next_revision = f"v{int(previous[1:]) + 1:02d}"
     frames = day_dir / "frames"
     frames.mkdir(parents=True, mode=0o700)
+    day_dir.chmod(0o700)
+    day_dir.parent.chmod(0o700)
     prior.mkdir(mode=0o700)
     capture = host.home / "revision-input"
     candidate = capture / "reports/_evidence" / day / next_revision

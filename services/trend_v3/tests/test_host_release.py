@@ -912,11 +912,14 @@ with (root / "launch-targets.log").open("a") as log:
     pin = root / "home/.config/trend-animals/daily_release.py"
     binding = pin.read_text().splitlines()[1] if pin.is_file() else "PIN missing"
     print(verb, target, binding, file=log)
-loaded = root / "loaded.plist"
+sync = target.endswith("/com.ray.trend507-sync") or (
+    verb == "bootstrap" and Path(args[0]).stem == "com.ray.trend507-sync"
+)
+loaded = root / ("loaded-sync.plist" if sync else "loaded.plist")
 if verb == "bootout":
     loaded.unlink(missing_ok=True)
 elif verb == "bootstrap":
-    failure = root / "fail-bootstrap-once"
+    failure = root / ("fail-sync-bootstrap-once" if sync else "fail-bootstrap-once")
     if failure.exists():
         failure.unlink()
         print("simulated bootstrap failure", file=sys.stderr)
@@ -980,7 +983,7 @@ def test_rollback_fails_when_isolated_launchctl_is_not_executable(mini):
     assert mini.pin.read_bytes() == before
 
 
-def host_upgrade(mini, *, lifecycle=False):
+def host_upgrade(mini, *, lifecycle=False, publisher=False):
     install_fake_launchd(mini)
     launcher = mini.config / "run-daily.py"
     launcher.write_text(f"#!{sys.executable}\nSPACE_ID = {SPACE!r}\n")
@@ -1014,10 +1017,256 @@ def host_upgrade(mini, *, lifecycle=False):
         "daily_wechat_probe.py",
     ):
         (target_host / name).write_text(f"# target {name}\n")
+    if publisher:
+        (target_host / "daily_publisher.py").write_text("# target daily_publisher.py\n")
     (target_host / "run-daily.py").write_text(
         f"#!{sys.executable}\nfrom daily_release import SPACE_ID\n"
     )
     return next_release(mini)
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_publisher_switch_and_rollback_restore_sync_state(
+    mini, release_cli, monkeypatch, capsys, loaded,
+):
+    target = host_upgrade(mini, publisher=True)
+    private = mini.config / "private-entry-releases" / PRIVATE_SHA / "generate.py"
+    private.parent.mkdir(parents=True)
+    private.write_text("# synthetic private entry\n")
+    sync_plist = mini.plist.with_name("com.ray.trend507-sync.plist")
+    sync_plist.write_bytes(mini.plist.read_bytes())
+    loaded_sync = mini.home.parent / "loaded-sync.plist"
+    if loaded:
+        loaded_sync.write_bytes(sync_plist.read_bytes())
+    pin_before = mini.pin.read_bytes()
+    sop_before = mini.sop.read_bytes()
+    phases = []
+    pending = (
+        mini.home / ".local/share/trend-animals/reports/_evidence"
+        / mini.today / "publication-pending.json"
+    )
+    pending.parent.mkdir(parents=True)
+    pending.write_bytes(b"unresolved")
+
+    def check_writers(home, *, other_writers):
+        assert home == mini.home and other_writers
+        assert not loaded_sync.exists()
+        phases.append(mini.pin.read_bytes())
+
+    monkeypatch.setattr(release_cli, "require_no_boot_writer", check_writers)
+
+    def invoke(*args):
+        code = release_cli.main(
+            ["--home", str(mini.home), "--repo", str(mini.repo), *args],
+        )
+        return code, json.loads(capsys.readouterr().out)
+
+    switch = ("switch", target, "--private-entry-pin", PRIVATE_SHA, "--apply")
+    code, blocked = invoke(*switch)
+    assert code == 1 and "publication-pending.json" in blocked["error"], blocked
+    assert pending.read_bytes() == b"unresolved"
+    assert not (mini.config / "release-backups").exists()
+    assert mini.pin.read_bytes() == pin_before
+    assert loaded_sync.exists() == loaded
+    pending.unlink()
+
+    failure = mini.home.parent / "fail-sync-bootstrap-once"
+    if loaded:
+        failure.touch()
+        code, failed = invoke(*switch)
+        assert code == 1 and "simulated bootstrap failure" in failed["error"], failed
+        assert mini.pin.read_bytes() == pin_before
+        assert mini.sop.read_bytes() == sop_before
+        assert loaded_sync.exists()
+        assert not (mini.config / "daily_publisher.py").exists()
+
+    code, switched = invoke(*switch)
+    assert code == 0, switched
+    assert switched["verification"]["private_entry_pin"] == PRIVATE_SHA
+    assert switched["sync_loaded"] is loaded
+    assert (mini.config / "daily_publisher.py").is_file()
+    assert loaded_sync.exists() == loaded
+    pin_after = mini.pin.read_bytes()
+    rollback = ("rollback", switched["backup_dir"], "--apply")
+    pending.write_bytes(b"unresolved")
+    code, blocked = invoke(*rollback)
+    assert code == 1 and "publication-pending.json" in blocked["error"], blocked
+    assert pending.read_bytes() == b"unresolved"
+    assert mini.pin.read_bytes() == pin_after
+    assert loaded_sync.exists() == loaded
+    pending.unlink()
+    if loaded:
+        failure.touch()
+        code, failed = invoke(*rollback)
+        assert code == 1 and "simulated bootstrap failure" in failed["error"], failed
+        assert mini.pin.read_bytes() == pin_after
+        assert (mini.config / "daily_publisher.py").is_file()
+        assert loaded_sync.exists()
+        assert release_cli.latest_backup(mini.home) == Path(switched["backup_dir"])
+    code, rolled = invoke("rollback", "--apply")
+    assert code == 0, rolled
+    assert mini.pin.read_bytes() == pin_before
+    assert mini.sop.read_bytes() == sop_before
+    assert not (mini.config / "daily_publisher.py").exists()
+    assert loaded_sync.exists() == loaded
+    assert phases == [pin_before, pin_before] + [pin_before] * loaded + [
+        pin_after, pin_after,
+    ] + [pin_after] * loaded
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_interrupted_publisher_switch_and_rollback_recover_sync(
+    mini, release_cli, monkeypatch, capsys, loaded,
+):
+    target = host_upgrade(mini, publisher=True)
+    private = mini.config / "private-entry-releases" / PRIVATE_SHA / "generate.py"
+    private.parent.mkdir(parents=True)
+    private.touch()
+    sync_plist = mini.plist.with_name("com.ray.trend507-sync.plist")
+    sync_plist.write_bytes(mini.plist.read_bytes())
+    loaded_sync = mini.home.parent / "loaded-sync.plist"
+    if loaded:
+        loaded_sync.write_bytes(sync_plist.read_bytes())
+    monkeypatch.setattr(release_cli, "require_no_boot_writer", lambda *_, **__: None)
+    argv = ["--home", str(mini.home), "--repo", str(mini.repo)]
+    backup_release = release_cli.backup_release
+
+    def interrupt_after_backup(*args, **kwargs):
+        backup, manifest = backup_release(*args, **kwargs)
+        assert not loaded_sync.exists()
+        assert manifest["prior_sync_loaded"] is loaded
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(release_cli, "backup_release", interrupt_after_backup)
+        with pytest.raises(KeyboardInterrupt):
+            release_cli.main([
+                *argv, "switch", target, "--private-entry-pin", PRIVATE_SHA, "--apply",
+            ])
+    rollback = [*argv, "rollback", "--apply"]
+    with monkeypatch.context() as interrupted:
+        def stop_before_sync_restart(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        interrupted.setattr(release_cli, "verify", stop_before_sync_restart)
+        with pytest.raises(KeyboardInterrupt):
+            release_cli.main(rollback)
+    assert not loaded_sync.exists()
+    assert release_cli.main(rollback) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["sync_loaded"] is loaded
+    assert loaded_sync.exists() is loaded
+
+
+@pytest.mark.parametrize(("force", "outcome"), [
+    (False, "sent"),
+    (True, "failed"),
+    (True, "timeout"),
+    (False, "sync-failed"),
+])
+def test_publisher_switch_reopens_only_after_verification_and_sync_restart(
+    mini, release_cli, monkeypatch, capsys, force, outcome,
+):
+    initial = host_upgrade(mini, publisher=True)
+    private = mini.config / "private-entry-releases" / PRIVATE_SHA / "generate.py"
+    private.parent.mkdir(parents=True)
+    private.write_text("# synthetic private entry\n")
+    sync_plist = mini.plist.with_name("com.ray.trend507-sync.plist")
+    sync_plist.write_bytes(mini.plist.read_bytes())
+    loaded_sync = mini.home.parent / "loaded-sync.plist"
+    loaded_sync.write_bytes(sync_plist.read_bytes())
+    monkeypatch.setattr(release_cli, "require_no_boot_writer", lambda *_, **__: None)
+    argv = ["--home", str(mini.home), "--repo", str(mini.repo)]
+    flags = ["--private-entry-pin", PRIVATE_SHA, "--apply"]
+    first = [*argv, "switch", initial, *flags]
+
+    assert release_cli.main([*first, "--reopen-tab"]) == 1
+    rejected = json.loads(capsys.readouterr().out)
+    assert "idle window before 16:00" in rejected["error"]
+    assert not (mini.config / "daily_publisher.py").exists()
+    assert loaded_sync.is_file()
+    assert release_cli.main(first) == 0
+    capsys.readouterr()
+
+    publisher = mini.config / "daily_publisher.py"
+    snapshot_sources = mini.service / "host"
+    old_files = {
+        name: (mini.config / name).read_bytes() for name in release_cli.HOST_SOURCES
+    }
+    (snapshot_sources / "daily_publisher.py").write_text("# updated publisher\n")
+    (snapshot_sources / "run-daily.py").write_text(
+        f"#!{sys.executable}\nfrom daily_release import SPACE_ID\n# updated launcher\n"
+    )
+    target = commit(mini.repo, "second Publisher release")
+    verified = []
+    reopen_attempts = []
+    verify, command = release_cli.verify, release_cli.command
+
+    def track_verify(*args, **kwargs):
+        receipt = verify(*args, **kwargs)
+        verified.append(receipt["pin"])
+        return receipt
+
+    def run_command(*args, **kwargs):
+        if args[1:2] != (str(mini.config / "run-daily.py"),):
+            return command(*args, **kwargs)
+        reopen_attempts.append(args)
+        assert verified == [target]
+        assert loaded_sync.read_bytes() == sync_plist.read_bytes()
+        assert f"PIN = {target!r}" in mini.pin.read_text()
+        assert publisher.read_text() == "# updated publisher\n"
+        assert ("--force" in args) is force
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(
+                args, kwargs["timeout"], output=b"partial launcher output",
+                stderr=b"launcher diagnostic",
+            )
+        complete = outcome == "sent"
+        return subprocess.CompletedProcess(
+            args, 0 if complete else 7,
+            stdout=json.dumps({
+                "complete": complete, "old_tab_closed": complete,
+                "hourly_delivery": outcome, "message": "launcher result",
+            }),
+            stderr="" if complete else "launcher diagnostic",
+        )
+
+    monkeypatch.setattr(release_cli, "verify", track_verify)
+    monkeypatch.setattr(release_cli, "command", run_command)
+    if outcome == "sync-failed":
+        (mini.home.parent / "fail-sync-bootstrap-once").touch()
+    switch = [*argv, "switch", target, *flags, "--reopen-tab"]
+    if force:
+        switch.append("--force")
+    assert release_cli.main(switch) == int(outcome != "sent")
+    result = json.loads(capsys.readouterr().out)
+    assert Path(result["backup_dir"]).is_dir()
+    assert loaded_sync.read_bytes() == sync_plist.read_bytes()
+    if outcome == "sync-failed":
+        assert not reopen_attempts
+        assert not result.get("switched")
+        assert "simulated bootstrap failure" in result["error"]
+        assert f"PIN = {initial!r}" in mini.pin.read_text()
+        assert {
+            name: (mini.config / name).read_bytes() for name in old_files
+        } == old_files
+        return
+    assert len(reopen_attempts) == 1
+    assert result["switched"] is True
+    assert result["verification"]["pin"] == target
+    assert f"PIN = {target!r}" in mini.pin.read_text()
+    assert all(
+        (mini.config / name).read_bytes() == (snapshot_sources / name).read_bytes()
+        for name in old_files
+    )
+    reopen = result["reopen_tab"]
+    if outcome == "timeout":
+        assert reopen["stdout"] == "partial launcher output"
+        assert reopen["stderr"] == "launcher diagnostic"
+        assert reopen["hourly_delivery"] == "unknown"
+    elif outcome == "failed":
+        assert reopen["stderr"] == "launcher diagnostic"
+        assert "launcher result" in reopen["stdout"]
 
 
 @pytest.mark.parametrize("mini", [True], indirect=True)

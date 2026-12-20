@@ -47,8 +47,9 @@ COMPETING_TRIGGERS = (
 )
 SOP = "daily-report-sop.md"
 PIN_FILE = "daily_release.py"
+PUBLISHER = "daily_publisher.py"
 HOST_SOURCES = ("run-daily.py", "daily_sync.py", "daily_host.py", "daily_paper.py",
-                "daily_owner.py", "daily_wechat_probe.py")
+                "daily_owner.py", "daily_wechat_probe.py", PUBLISHER)
 RETIRED_HOST_SOURCES = ("daily_handoff.py",)
 HOST_FILES = (
     *HOST_SOURCES, *RETIRED_HOST_SOURCES, "daily_lifecycle.py", "daily_support.py",
@@ -596,6 +597,21 @@ def verify(home, sha=None, prior=None, check_launchd=False, check_skills=True):
                 service, (service / "pyproject.toml").read_text(),
                 runtime_inputs(home, sop),
             )}
+    if (service / "host" / PUBLISHER).is_file():
+        from prepare import require_private_entry
+
+        [private_pin] = [
+            ast.literal_eval(node.value)
+            for node in ast.parse((config / PIN_FILE).read_bytes()).body
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "PRIVATE_ENTRY_PIN"
+                for target in node.targets
+            )
+        ]
+        report["private_entry_pin"] = require_private_entry(config, private_pin)
+        for name in HOST_SOURCES:
+            if (config / name).read_bytes() != (service / "host" / name).read_bytes():
+                raise ReleaseError(f"installed {name} differs from the release")
     if check_launchd:
         report["launchd"] = verify_launchd(home, strict=True)
     if check_skills:
@@ -768,9 +784,15 @@ def backup_skills(home, backup, skill_plan):
     return saved
 
 
-def backup_release(home, files, prior, sha, skill_plan, *, retired=()):
+def backup_release(
+    home, files, prior, sha, skill_plan, *, retired=(), recovery=False,
+    prior_sync_loaded=None,
+):
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
-    backup = new_directory(home / CONFIG / "release-backups", f"pre-{sha[:12]}-{stamp}")
+    directory = home / CONFIG / "release-backups"
+    if recovery:
+        directory /= "rollback-recovery"
+    backup = new_directory(directory, f"pre-{sha[:12]}-{stamp}")
     changed, unchanged = {}, {}
     for name, path in host_paths(home).items():
         info = file_info(path)
@@ -797,6 +819,8 @@ def backup_release(home, files, prior, sha, skill_plan, *, retired=()):
                 "unchanged_baseline": unchanged, "launchd_reloaded": False,
                 "prior_skills_synced": prior_skills_synced,
                 "prior_managed_skills": backup_skills(home, backup, skill_plan)}
+    if prior_sync_loaded is not None:
+        manifest["prior_sync_loaded"] = prior_sync_loaded
     atomic_write(backup / "backup-manifest.json", json.dumps(manifest).encode())
     return backup, manifest
 
@@ -1054,9 +1078,11 @@ def bootstrap(home):
     command("launchctl", "bootstrap", f"gui/{os.getuid()}", daily_plist(home))
 
 
-def prepare_files(home, snapshot, stage, args):
+def prepare_files(home, snapshot, stage, args, private_pin):
     flags = [f"--{name}" for name in ("with-lifecycle", "with-schedule")
              if getattr(args, name.replace("-", "_"))]
+    if private_pin is not None:
+        flags.extend(("--private-entry-pin", private_pin))
     command(
         sys.executable, "-B", snapshot / SERVICE / "host/prepare.py", snapshot, stage,
         *flags, env=os.environ | {"HOME": str(home), "GIT_OPTIONAL_LOCKS": "0"},
@@ -1138,15 +1164,86 @@ def lock_cutover_companions(stack, state, blockers, *, create=True):
             ) from None
 
 
-def require_no_boot_writer(home):
+def require_no_boot_writer(home, *, other_writers=False):
     from daily_wechat_probe import host_boot_running
 
     try:
-        active = host_boot_running(home)
+        active = host_boot_running(home, other_writers=other_writers)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise ReleaseError("daily host boot writer could not be verified") from None
     if active:
         raise ReleaseError("active daily host boot writer prevents force switch")
+
+
+def job_loaded(label):
+    result = command("launchctl", "print", job_target(label), check=False)
+    if result.returncode == 0:
+        return True
+    if result.returncode == 113 or "Could not find service" in result.stderr:
+        return False
+    raise ReleaseError(f"launchd job state is unverified: {label}")
+
+
+def set_sync_job(home, loaded):
+    if job_loaded(SYNC) == loaded:
+        return
+    if loaded:
+        command(
+            "launchctl", "bootstrap", f"gui/{os.getuid()}",
+            home / AGENTS / f"{SYNC}.plist",
+        )
+    else:
+        bootout(SYNC)
+    if job_loaded(SYNC) != loaded:
+        raise ReleaseError("sync launchd job state did not change")
+
+
+def require_publisher_idle(home):
+    require_no_boot_writer(home, other_writers=True)
+    evidence = home / ".local/share/trend-animals/reports/_evidence"
+    if evidence.resolve() != evidence:
+        raise ReleaseError("publication journal directory is unverified")
+    try:
+        days = list(evidence.iterdir())
+    except FileNotFoundError:
+        return
+    for day in days:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day.name):
+            continue
+        if day.is_symlink():
+            raise ReleaseError("publication journal directory is unverified")
+        try:
+            (day / "publication-pending.json").lstat()
+        except FileNotFoundError:
+            continue
+        raise ReleaseError(f"unresolved publication-pending.json for {day.name}")
+
+
+def restore_cutover(home, backup, manifest):
+    paths = host_paths(home)
+    changed = manifest["prior_changed_files"]
+    for name in sorted(changed, key=lambda name: (name == PIN_FILE, name)):
+        info = changed[name]
+        if info["present"]:
+            atomic_write(
+                paths[name], (backup / name).read_bytes(), int(info["mode"], 8),
+            )
+        else:
+            paths[name].unlink(missing_ok=True)
+        if file_info(paths[name]) != info:
+            raise ReleaseError(f"cutover recovery could not verify {name}")
+    restore, remove = {}, {}
+    for key, entries in manifest["prior_managed_skills"].items():
+        for name, spec in entries.items():
+            dst = home / SKILL_ROOTS[key] / name
+            if spec["kind"] == "absent":
+                remove[f"{key}/{name}"] = dst
+            else:
+                source = (
+                    backup / spec["backup"] if spec["kind"] == "directory" else None
+                )
+                restore[f"{key}/{name}"] = (dst, spec, source)
+    restore_skill_entries(home, restore, remove)
 
 
 def reopen_tab_plan(config, day, force, interpreter):
@@ -1161,18 +1258,33 @@ def reopen_tab_plan(config, day, force, interpreter):
 def switch(home, repo, args, *, overridden_blockers=None):
     config = home / CONFIG
     sha = require_sha(args.sha)
-    if overridden_blockers is not None:
+    if args.reload_launchd and not args.with_schedule:
+        require_hourly_schedule(plistlib.loads(daily_plist(home).read_bytes()))
+    releases = config / "skill-releases"
+    snapshot = releases / sha
+    service = snapshot / SERVICE
+    publisher_path = str(SERVICE / "host" / PUBLISHER)
+    publisher = ((service / "host" / PUBLISHER).is_file() if snapshot.exists()
+                 else publisher_path in git_tree_entries(repo, sha, publisher_path))
+    installed_publisher = (config / PUBLISHER).is_file()
+    cutover = publisher or installed_publisher
+    if publisher and not installed_publisher and args.reopen_tab:
+        raise ReleaseError("Publisher cutover requires the idle window before 16:00")
+    if publisher:
+        from prepare import require_private_entry
+
+        private_pin = require_private_entry(
+            config, getattr(args, "private_entry_pin", None),
+        )
+    else:
+        private_pin = None
+    if overridden_blockers is not None and (not cutover or not args.apply):
         require_no_boot_writer(home)
         with ExitStack() as preview_locks:
             lock_cutover_companions(
                 preview_locks, config / "daily-state", overridden_blockers,
                 create=False,
             )
-    if args.reload_launchd and not args.with_schedule:
-        require_hourly_schedule(plistlib.loads(daily_plist(home).read_bytes()))
-    releases = config / "skill-releases"
-    snapshot = releases / sha
-    service = snapshot / SERVICE
     prior, _, space = installed_pin(config)
     current_sop = (config / SOP).read_text()
     sop = re.sub(
@@ -1208,11 +1320,15 @@ def switch(home, repo, args, *, overridden_blockers=None):
         require_snapshot(snapshot, sha)
         if snapshot_skills(service) != skills:
             raise ReleaseError("checked-out skills do not match the release plan")
-    prepare = args.sync_host or args.with_lifecycle or args.with_schedule
+    prepare = publisher or args.sync_host or args.with_lifecycle or args.with_schedule
     retired = RETIRED_HOST_SOURCES if prepare else ()
+    if cutover and not publisher:
+        raise ReleaseError("use rollback to restore a release without the Publisher")
     planned_files = set(files)
     if prepare:
-        planned_files.update(HOST_SOURCES)
+        planned_files.update(
+            name for name in HOST_SOURCES if name != PUBLISHER or publisher
+        )
     if args.with_lifecycle:
         planned_files.add("daily_lifecycle.py")
     if args.with_schedule:
@@ -1222,10 +1338,11 @@ def switch(home, repo, args, *, overridden_blockers=None):
             parent = config / "release-staging"
             parent.mkdir(mode=0o700, exist_ok=True)
             stage = parent / f"{sha}-{datetime.now():%Y%m%d%H%M%S%f}"
-            files.update(prepare_files(home, snapshot, stage, args))
+            files.update(prepare_files(home, snapshot, stage, args, private_pin))
         elif prepare:
             with tempfile.TemporaryDirectory(dir="/tmp") as trial:
-                files.update(prepare_files(home, snapshot, Path(trial) / "files", args))
+                stage = Path(trial) / "files"
+                files.update(prepare_files(home, snapshot, stage, args, private_pin))
         runtime = check_runtime(
             service, (service / "pyproject.toml").read_text(),
             runtime_inputs(home, sop, files),
@@ -1252,7 +1369,12 @@ def switch(home, repo, args, *, overridden_blockers=None):
     paths = host_paths(home)
     companion_locks = ExitStack()
     backup = None
+    sync_loaded = daily_loaded = None
     try:
+        if cutover:
+            sync_loaded = job_loaded(SYNC)
+            set_sync_job(home, False)
+            require_publisher_idle(home)
         if overridden_blockers is not None:
             captured_files = {}
             plan["overridden_blockers"] = inflight(
@@ -1261,9 +1383,11 @@ def switch(home, repo, args, *, overridden_blockers=None):
             lock_cutover_companions(
                 companion_locks, config / "daily-state", plan["overridden_blockers"],
             )
-            require_no_boot_writer(home)
+            if not cutover:
+                require_no_boot_writer(home)
         backup, manifest = backup_release(
             home, files, prior, sha, skill_plan, retired=retired,
+            prior_sync_loaded=sync_loaded,
         )
         if overridden_blockers is not None:
             backup_blockers(backup, captured_files)
@@ -1271,6 +1395,8 @@ def switch(home, repo, args, *, overridden_blockers=None):
             # Rollback must reload even if this switch stops during launchd work.
             manifest["launchd_reloaded"] = True
             atomic_write(backup / "backup-manifest.json", json.dumps(manifest).encode())
+            if cutover:
+                daily_loaded = job_loaded(DAILY)
             bootout()
         for name in sorted(files.keys() - {PIN_FILE}):
             mode = 0o700 if name == "run-daily.py" else 0o600
@@ -1279,9 +1405,14 @@ def switch(home, repo, args, *, overridden_blockers=None):
             paths[name].unlink(missing_ok=True)
         apply_skill_links(home, skill_plan, manifest["prior_managed_skills"], releases)
         atomic_write(paths[PIN_FILE], files[PIN_FILE])
-        if args.reload_launchd:
+        if args.reload_launchd and (not cutover or daily_loaded):
             bootstrap(home)
-        plan["verification"] = verify(home, sha, prior, args.reload_launchd)
+        plan["verification"] = verify(
+            home, sha, prior, args.reload_launchd and (not cutover or daily_loaded),
+        )
+        if cutover:
+            set_sync_job(home, sync_loaded)
+            plan["sync_loaded"] = sync_loaded
         if args.reopen_tab:
             companion_locks.close()
             plan["switched"] = True
@@ -1297,7 +1428,14 @@ def switch(home, repo, args, *, overridden_blockers=None):
                         "HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1",
                     },
                 )
-            except (OSError, subprocess.TimeoutExpired) as exc:
+            except subprocess.TimeoutExpired as exc:
+                reopen.update(
+                    stdout=os.fsdecode(exc.stdout or ""),
+                    stderr=os.fsdecode(exc.stderr or ""),
+                    hourly_delivery="unknown",
+                )
+                raise ReleaseError(f"tab reopening failed: {exc}") from exc
+            except OSError as exc:
                 raise ReleaseError(f"tab reopening failed: {exc}") from exc
             reopen.update(returncode=result.returncode, stdout=result.stdout,
                           stderr=result.stderr)
@@ -1324,6 +1462,20 @@ def switch(home, repo, args, *, overridden_blockers=None):
                 raise ReleaseError(f"tab reopening failed (exit {result.returncode})")
     except (OSError, ValueError) as exc:
         plan["error"] = str(exc)
+        if cutover and sync_loaded is not None and not plan.get("switched"):
+            try:
+                if backup is not None:
+                    set_sync_job(home, False)
+                    if daily_loaded is not None:
+                        bootout()
+                    restore_cutover(home, backup, manifest)
+                    if daily_loaded:
+                        bootstrap(home)
+                set_sync_job(home, sync_loaded)
+                plan["sync_loaded"] = sync_loaded
+            except (OSError, ValueError) as recovery:
+                plan["recovery_error"] = str(recovery)
+                plan["sync_loaded"] = "unverified"
     finally:
         companion_locks.close()
     if backup is not None:
@@ -1365,6 +1517,9 @@ def rollback(home, repo, args):
     paths = host_paths(home)
     backup = args.backup.resolve() if args.backup else latest_backup(home)
     manifest = read_object(backup / "backup-manifest.json")
+    prior_sync_loaded = manifest.get("prior_sync_loaded")
+    if "prior_sync_loaded" in manifest and type(prior_sync_loaded) is not bool:
+        raise ReleaseError("backup sync job state is unverified")
     prior = require_sha(manifest["prior_pin"])
     target = require_sha(manifest["target_pin"])
     try:
@@ -1401,6 +1556,10 @@ def rollback(home, repo, args):
     snapshot = releases / prior
     require_snapshot(snapshot, prior)
     service = snapshot / SERVICE
+    cutover = (
+        prior_sync_loaded is not None or paths[PUBLISHER].is_file()
+        or (service / "host" / PUBLISHER).is_file()
+    )
     legacy = is_legacy_approval_release(service)
     restore_skills, remove_skills, prior_skills_synced = {}, {}, False
     if "prior_managed_skills" in manifest or "prior_skills_synced" in manifest:
@@ -1440,8 +1599,32 @@ def rollback(home, repo, args):
             "reload_launchd": reload_job}
     if not args.apply:
         return plan
+    sync_loaded = daily_loaded = interactive_loaded = None
+    recovery_backup = None
     try:
-        if legacy:
+        if cutover:
+            sync_loaded = job_loaded(SYNC)
+            set_sync_job(home, False)
+            require_publisher_idle(home)
+            if inflight(home / CONFIG):
+                raise ReleaseError("in-flight work remains after stopping sync")
+            skill_plan = {key: {} for key in SKILL_ROOTS}
+            for identifier in restore_skills.keys() | remove_skills.keys():
+                key, name = identifier.split("/")
+                skill_plan[key][name] = {"action": "replace_directory"}
+            recovery_backup, recovery_manifest = backup_release(
+                home, files, active, prior, skill_plan, retired=remove, recovery=True,
+                prior_sync_loaded=sync_loaded or prior_sync_loaded is True,
+            )
+            plan["recovery_backup_dir"] = str(recovery_backup)
+            if legacy:
+                interactive_loaded = job_loaded(INTERACTIVE)
+                bootout(INTERACTIVE)
+                plan["legacy_services_stopped"] = [INTERACTIVE, SYNC, DAILY]
+            if legacy or reload_job:
+                daily_loaded = job_loaded(DAILY)
+                bootout()
+        elif legacy:
             for label in (INTERACTIVE, SYNC, DAILY):
                 bootout(label)
             require_no_boot_writer(home)
@@ -1450,24 +1633,52 @@ def rollback(home, repo, args):
             plan["legacy_services_stopped"] = [INTERACTIVE, SYNC, DAILY]
         elif reload_job:
             bootout()
-        plan["launchd_bootstrapped"] = reload_job and not legacy
+        plan["launchd_bootstrapped"] = reload_job and not legacy and (
+            not cutover or daily_loaded
+        )
         for name in remove:
             paths[name].unlink(missing_ok=True)
         for name in sorted(restore.keys() - {PIN_FILE}):
             atomic_write(paths[name], *restore[name])
         restore_skill_entries(home, restore_skills, remove_skills)
         atomic_write(paths[PIN_FILE], *restore[PIN_FILE])
-        if plan["launchd_bootstrapped"]:
+        if plan["launchd_bootstrapped"] and not cutover:
             bootstrap(home)
         for name, info in changed.items():
             if file_info(paths[name]) != info:
                 raise ReleaseError(f"restored file does not match its manifest: {name}")
         verification = verify(home, prior, check_skills=prior_skills_synced)
         if plan["launchd_bootstrapped"]:
+            if cutover:
+                bootstrap(home)
             verification["launchd"] = verify_launchd(home, strict=False)
+        if cutover:
+            desired_sync = (sync_loaded or prior_sync_loaded is True) and not legacy
+            set_sync_job(home, desired_sync)
+            plan["sync_loaded"] = desired_sync
         return plan | {"verification": verification}
     except (OSError, ValueError) as exc:
-        return plan | {"error": str(exc)}
+        plan["error"] = str(exc)
+        if cutover and sync_loaded is not None:
+            try:
+                if recovery_backup is not None:
+                    set_sync_job(home, False)
+                    if daily_loaded is not None:
+                        bootout()
+                    restore_cutover(home, recovery_backup, recovery_manifest)
+                    if daily_loaded:
+                        bootstrap(home)
+                    if interactive_loaded:
+                        command(
+                            "launchctl", "bootstrap", f"gui/{os.getuid()}",
+                            home / AGENTS / f"{INTERACTIVE}.plist",
+                        )
+                set_sync_job(home, sync_loaded)
+                plan["sync_loaded"] = sync_loaded
+            except (OSError, ValueError) as recovery:
+                plan["recovery_error"] = str(recovery)
+                plan["sync_loaded"] = "unverified"
+        return plan
 
 
 
@@ -1765,6 +1976,7 @@ def main(argv=None):
     switch_args = commands.add_parser("switch")
     switch_args.add_argument("sha")
     switch_args.add_argument("--apply", action="store_true")
+    switch_args.add_argument("--private-entry-pin")
     verify_args.add_argument("--check-launchd", action="store_true")
     for flag in ("sync-host", "with-lifecycle", "with-schedule", "reload-launchd",
                  "skip-checkout", "force", "reopen-tab"):

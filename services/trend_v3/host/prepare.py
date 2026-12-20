@@ -13,6 +13,7 @@ from pathlib import Path
 SOURCES = (
     "daily_sync.py",
     "daily_host.py",
+    "daily_publisher.py",
     "run-daily.py",
     "daily_paper.py",
     "daily_owner.py",
@@ -154,7 +155,19 @@ def schedule_candidate(home):
     return plistlib.dumps(prior)
 
 
-def prepare(release, output, *, with_lifecycle=False, with_schedule=False):
+def require_private_entry(config, pin):
+    if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{40}", pin):
+        raise ValueError("--private-entry-pin requires a 40-character lowercase SHA")
+    entry = config / "private-entry-releases" / pin / "generate.py"
+    try:
+        trusted_config_bytes(entry, max_bytes=None)
+    except OSError as error:
+        raise ValueError("pinned private entry generate.py is unavailable") from error
+    return pin
+
+
+def prepare(release, output, *, private_entry_pin=None, with_lifecycle=False,
+            with_schedule=False):
     release = release.resolve(strict=True)
     pin = release.name
     if not re.fullmatch(r"[0-9a-f]{40}", pin):
@@ -172,7 +185,11 @@ def prepare(release, output, *, with_lifecycle=False, with_schedule=False):
     if actual != pin or dirty:
         raise ValueError("selected host release is not a clean exact-SHA checkout")
     service = release / "services/trend_v3"
-    space = installed_space(Path.home() / ".config/trend-animals")
+    config = Path.home() / ".config/trend-animals"
+    publisher = (service / "host/daily_publisher.py").is_file()
+    if publisher:
+        require_private_entry(config, private_entry_pin)
+    space = installed_space(config)
     lifecycle = (
         lifecycle_candidate(Path.home() / ".config/trend-animals")
         if with_lifecycle
@@ -185,11 +202,14 @@ def prepare(release, output, *, with_lifecycle=False, with_schedule=False):
     if schedule is not None:
         (output / f"{DAILY_JOB}.plist").write_bytes(schedule)
     for name in SOURCES:
+        if name == "daily_publisher.py" and not publisher:
+            continue
         (output / name).write_bytes((service / "host" / name).read_bytes())
     (output / "daily_release.py").write_text(
         "from pathlib import Path\n"
         f"PIN = {pin!r}\nSERVICE_ROOT = Path({str(service)!r})\n"
         f"SPACE_ID = {space!r}\n"
+        + (f"PRIVATE_ENTRY_PIN = {private_entry_pin!r}\n" if publisher else "")
     )
     # The candidate launcher refuses an old SOP pin. The separately authorized
     # installer must update/check that existing SOP and verify all helper pins.
@@ -200,10 +220,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--private-entry-pin")
     parser.add_argument("--with-lifecycle", action="store_true")
     parser.add_argument("--with-schedule", action="store_true")
     args = parser.parse_args()
     print(prepare(
         args.release, args.output,
+        private_entry_pin=args.private_entry_pin,
         with_lifecycle=args.with_lifecycle, with_schedule=args.with_schedule,
     ))
