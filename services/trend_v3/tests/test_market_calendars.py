@@ -4,7 +4,13 @@ import json
 import subprocess
 import sys
 
-from test_daily_tab_schedule import board, group, member, membership
+from test_daily_tab_schedule import (
+    board,
+    group,
+    member,
+    membership,
+    visual_export_command,
+)
 from test_daily_tab_schedule import host as host
 from test_hourly_collection import SKILL, control
 
@@ -75,7 +81,9 @@ def test_collection_builtin_calendars_cli_and_override_precedence(tmp_path):
     assert "Verified original-day calendar proof required" in invalid.stderr
 
 
-def test_cffex_treasury_close_floor_is_1515_and_index_futures_is_1500(host):  # noqa: F811
+def test_cffex_treasury_close_floor_is_1515_and_index_futures_is_1500(
+    host,  # noqa: F811
+):
     from trend_v3.market_calendars import market_component_floor
 
     day = "2026-12-08"
@@ -90,7 +98,10 @@ def test_cffex_treasury_close_floor_is_1515_and_index_futures_is_1500(host):  # 
         == f"{day}T15:00:00+08:00"
     )
 
-    rows = [group(name, market="CFFEX", data_date=day) for name in (treasury, index)]
+    rows = [
+        group(name, market="CFFEX", data_date=day, version="v1")
+        for name in (treasury, index)
+    ]
     applicability = {"applicability": {"builtin": True}}
     host.tick(f"{day}T16:00:00")
     host.skill("board", board(
@@ -103,19 +114,53 @@ def test_cffex_treasury_close_floor_is_1515_and_index_futures_is_1500(host):  # 
     ) | applicability)
     assert result["candidates"] == [treasury, index]
 
-    boundaries = [(treasury, "15:05", "15:15"), (index, "14:55", "15:00")]
-    for name, invalid, valid in boundaries:
-        scan = membership(
-            name, f"{day}T21:02:00", [member("future", market="CFFEX", data_date=day)],
+    boundaries = [(treasury, "TF", "15:05", "15:15"), (index, "IF", "14:55", "15:00")]
+
+    def scan(hour, name, instrument, page):
+        row = member(
+            instrument, market="CFFEX", data_date=day, instrument_type="future",
         )
-        denied = host.skill(
-            "members", scan | {"page_timestamp": f"{day}T{invalid}+08:00"},
-        )
-        assert denied["status"] == "version_unverified" and denied["complete"] is False
-        accepted = host.skill(
-            "members", scan | {"page_timestamp": f"{day}T{valid}+08:00"},
-        )
+        return host.skill("members", membership(
+            name, f"{day}T{hour}:02:00", [row],
+            page_timestamp=f"{day}T{page}+08:00",
+        ))
+
+    for name, instrument, early, _ in boundaries:
+        assert scan("21", name, instrument, early)["raw_complete"] is True
+
+    # The first page completed raw capture, so the follow-up uses a fresh class version.
+    host.tick(f"{day}T22:00:00")
+    updated = [row | {"version": "v2"} for row in rows]
+    assert host.skill("board", board(
+        f"{day}T22:01:00", f"{day}T21:40+08:00", updated,
+    ) | applicability)["candidates"] == [treasury, index]
+    for name, instrument, _, close in boundaries:
+        assert scan("22", name, instrument, close)["complete"] is True
+
+    exported = host.run_offline(
+        visual_export_command(
+            host, f"{day}T22:10+08:00", day="2026-12-09",
+            launched_at=f"{day}T16:00+08:00",
+        ),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert exported.returncode == 0, exported.stderr
+    scans = {
+        (row["group"], row["page_timestamp"]): row
+        for row in json.loads(exported.stdout)["member_observations"]
+    }
+    for name, instrument, early, close in boundaries:
+        denied = scans[name, f"{day}T{early}:00+08:00"]
+        assert denied["raw_complete"] is True
+        assert denied["complete"] is False
+        assert denied["members"] == []
+        [missing] = denied["missing_date_proof_members"]
+        assert missing["instrument_id"] == instrument
+        assert missing["calendar_invalidation_reason"] == "close_floor_not_met"
+        assert missing["applicable"] is False and missing["calendar_verified"] is False
+        accepted = scans[name, f"{day}T{close}:00+08:00"]
         assert accepted["complete"] is True
+        assert [row["instrument_id"] for row in accepted["members"]] == [instrument]
 
 
 def test_hk_cash_close_floor_uses_verified_exchange_metadata():

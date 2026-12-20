@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from trend_v3.collection_recovery import POOL_KINDS, load_daily_pool, write_pool_record
+from trend_v3.daily_class_store import sync_classes
 from trend_v3.paper_visual_revision import FRAME_FIELDS
 
 SERVICE = Path(__file__).resolve().parents[1]
@@ -1509,8 +1510,9 @@ def test_hourly_same_page_uses_previous_daily_roster_for_first_read(host):
     assert host.skill("board", current)["candidates"] == ["老登资产代表"]
 
 
+@pytest.mark.parametrize("mode", ["plain", "expanded", "conflict"])
 def test_layer1_history_rebuilds_baseline_and_prior_members_from_pool_only(
-    host, monkeypatch,
+    host, monkeypatch, mode,
 ):
     current, previous, name = "2026-12-02", "2026-12-01", "复核类"
     page = "2026-12-01T15:00+08:00"
@@ -1519,7 +1521,13 @@ def test_layer1_history_rebuilds_baseline_and_prior_members_from_pool_only(
     evidence.mkdir(mode=0o700, parents=True)
     older = evidence / previous / "pool"
     today = evidence / current / "pool"
-    parent = group(name, version=version, data_date=previous)
+    parent = group(name, version=version, data_date=previous, temperature="热")
+    layout = {"subpool_directory": False, "breadcrumb": "金融资产 > BTC"} if (
+        mode == "expanded"
+    ) else {}
+    asset = member("ABC", data_date=previous, strength=80)
+    if mode == "expanded":
+        asset.update(market="CRYPTO", instrument_type="spot")
     sibling = group("既有低强度类", strength=50, data_date=previous)
     old_board = board(
         f"{previous}T15:10", page, [parent | {"indicator": "flashing_yellow"}, sibling],
@@ -1529,9 +1537,9 @@ def test_layer1_history_rebuilds_baseline_and_prior_members_from_pool_only(
         "complete": True,
     })
     old_scan = membership(
-        name, f"{previous}T15:11", [member("ABC", data_date=previous, strength=80)],
+        name, f"{previous}T15:11", [asset],
         page_timestamp=page, version=["class", version], row_date=previous,
-        market="BOARD",
+        market="BOARD", direction="long", **layout,
     )
     write_pool_record(older, previous, "member_observations", old_scan | {
         "complete": True,
@@ -1545,14 +1553,31 @@ def test_layer1_history_rebuilds_baseline_and_prior_members_from_pool_only(
     monkeypatch.setenv("TREND720_DENY_CLOSEOUT", "1")
     result = host.skill("board", board(f"{previous}T16:01", page, [parent, sibling]))
     assert result["candidates"] == [name]
-    write_pool_record(today, current, "member_observations", old_scan | {
+    partial = write_pool_record(today, current, "member_observations", old_scan | {
         "observed_at": f"{previous}T16:02+08:00", "complete": False,
-        "members": [member("ABC", data_date=previous, strength=90)],
+        "members": [asset | {"strength": 90}],
     })
+    sync_classes(
+        evidence.parent, evidence, current, lambda _: [], from_projection=True,
+        observed_at=f"{previous}T16:02+08:00", pool_files=[{
+            "file": partial.name, "kind": "member_observations",
+            "sha256": sha256(partial.read_bytes()).hexdigest(),
+        }],
+    )
+    [committed_partial] = load_daily_pool(today, current)["member_observations"]
+    assert committed_partial["complete"] is False
+    updated = asset | {"strength": 90}
+    readings = [updated, updated] if mode == "conflict" else [updated]
     scan = host.skill("members", membership(
-        name, f"{previous}T16:03", [member("ABC", data_date=previous, strength=90)],
-        page_timestamp=page, class_version=version,
+        name, f"{previous}T16:03", readings,
+        page_timestamp=page, class_version=version, **layout,
     ))
+    if mode == "conflict":
+        assert scan["status"] == "partial" and scan["complete"] is False
+        assert scan["changes"] == [] and scan["drilldown_candidates"] == []
+        [conflict] = scan["raw_members"]
+        assert conflict["status"] == "conflicting_identity"
+        return
     assert scan["complete"] is True
     assert scan["changes"] == [
         {"instrument_id": "ABC", "kind": "changed", "fields": ["strength"]},

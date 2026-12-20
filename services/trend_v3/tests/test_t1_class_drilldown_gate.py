@@ -2,6 +2,7 @@ import json
 import socket
 import subprocess
 from copy import deepcopy
+from hashlib import sha256
 from importlib import import_module
 from types import SimpleNamespace
 
@@ -9,6 +10,7 @@ import pytest
 from test_daily_tab_schedule import (
     SERVICE,
     board,
+    frame_record,
     group,
     member,
     membership,
@@ -23,7 +25,7 @@ from trend_v3.market_calendars import builtin_applicability
 from trend_v3.paper_approval import wave_allows_class, wave_allows_line, wave_readiness
 from trend_v3.paper_evidence import parent_class_entry_gap
 from trend_v3.paper_facts import hourly_member_location, verify_hourly_member_scope
-from trend_v3.paper_visual_revision import counted_scan
+from trend_v3.paper_visual_revision import counted_scan, verified_visual_classes
 
 
 @pytest.fixture
@@ -283,8 +285,9 @@ def test_ac3_commodity_futures_without_dce_czce_calendar_keeps_iron_ore_not_stal
         section_groups=[{"name": "报价", "count": 6}, {"name": "无信号", "count": 71}],
     ))
 
-    def check_scan(result):
-        assert result["complete"] is True
+    def check_scan(result, *, consumer_complete=True):
+        assert result["raw_complete"] is True
+        assert result["complete"] is consumer_complete
         facts = {row["instrument_id"]: row for row in result["members"]}
         assert set(facts) == {
             "I", "OI", "RB", "ZN", *(row["instrument_id"] for row in mapped),
@@ -324,7 +327,7 @@ def test_ac3_commodity_futures_without_dce_czce_calendar_keeps_iron_ore_not_stal
     candidates = evidence["classes"][name]["drilldown_candidates"]
     assert [row["instrument_id"] for row in candidates] == ["ZN", "RB", "I"]
     [record] = evidence["member_observations"]
-    check_scan(record)
+    check_scan(record, consumer_complete=False)
     assert counted_scan(record)
 
 
@@ -858,13 +861,15 @@ def test_ac03_calendar_free_full_lifecycle_and_readonly_isolation(visual, tmp_pa
         assert name not in repeat["candidates"]
     assert all(capture == raw[0] for capture in raw)
 
-    manifest = active | {"name": "结构目录", "market": "HK"}
+    manifest = active | {"name": "结构目录"}
     child = member(
-        "行业", market="HK", instrument_type="industry", name="行业",
+        "行业", market="CN", instrument_type="industry", name="行业",
         data_date=None, temperature="热",
     )
+    dated = child | {"instrument_id": "有日期", "name": "有日期",
+                     "data_date": basis, "strength": 50}
     leaf = member(
-        "0700.HK", market="HK", data_date=basis,
+        "600000.SH", market="CN", data_date=basis,
         instrument_type="stock", signals=["温转热"],
     )
     traces = []
@@ -877,12 +882,12 @@ def test_ac03_calendar_free_full_lifecycle_and_readonly_isolation(visual, tmp_pa
         args = replay_args(directory, "17")
         board_read(visual, state, args, [manifest], applicability=applicability)
         first = member_read(
-            visual, state, args, "结构目录", [child],
+            visual, state, args, "结构目录", [child, dated],
             class_version="v1", subpool_directory=True,
         )
         scope = {
             "class_version": "v1", "page": "subpool_components", "subpool": "行业",
-            "subpool_identity": ["HK", "industry", "行业"],
+            "subpool_identity": ["CN", "industry", "行业"],
         }
         incomplete = member_read(
             visual, state, args, "结构目录", [leaf], minute=33, **scope,
@@ -902,6 +907,7 @@ def test_ac03_calendar_free_full_lifecycle_and_readonly_isolation(visual, tmp_pa
         assert finished["pending_subpools"] == []
         traces.append((
             first["raw_members"], first["pending_subpool_specs"],
+            first["raw_complete"],
             incomplete["raw_members"], finished["raw_members"],
         ))
     assert len(traces) == 4 and all(trace == traces[0] for trace in traces)
@@ -2042,6 +2048,76 @@ def test_wave_directory_readiness_matches_raw_and_exported_pool(
     for result in waves:
         assert wave_allows_class(result, name) is ready
         assert wave_allows_class(result, sibling) is True
+
+
+def test_wave_blocks_unproven_close_floor_in_raw_and_exported_pool(visual, tmp_path):
+    basis, day = "2026-12-14", "2026-12-15"
+    args = replay_args(tmp_path, "17")
+    day_dir = pool_path(args).parent
+    frames = day_dir / "frames"
+    frames.mkdir(mode=0o700, parents=True)
+    frame = frame_record(frames, "wave.png", b"fixture", f"{basis}T17:30+08:00")
+    frame["path"] = f'frames/{frame["path"]}'
+    source = frame["path"]
+    parents = [
+        group(name, market="HK", version="v1", data_date=basis, temperature="热")
+        | {"source": source}
+        for name in ("收盘待核", "兄弟类")
+    ]
+    state = {}
+    calendar = builtin_applicability(day)
+    board_read(visual, state, args, parents, applicability=calendar, archive=True)
+    for minute, parent, stamp in zip(
+        (32, 33), parents, ("15:30", "16:30"), strict=True,
+    ):
+        result = member_read(
+            visual, state, args, parent["name"], [
+                member("0700.HK", market="HK", data_date=basis, source=source),
+            ], minute=minute, archive=True, class_version="v1",
+            page_timestamp=f"{basis}T{stamp}+08:00", source=source,
+            tail_evidence=source,
+        )
+        assert result["raw_complete"] is True
+    cutoff = f"{basis}T17:40+08:00"
+    exported = export_at(visual, args, cutoff)
+    raw = read_pool_fixture(pool_path(args))
+    for pool in (raw, exported):
+        scans = {row["group"]: row for row in pool["member_observations"]}
+        assert scans["收盘待核"]["raw_complete"] is True
+        assert scans["收盘待核"]["complete"] is False
+        assert scans["兄弟类"]["complete"] is True
+    frozen = {"board_version": cutoff, "collection": {
+        "parent_board": {"groups": parents},
+    }}
+    identity = {
+        "report_date": day, "revision": "v01", "source_release": "f" * 40,
+        "cutoff": cutoff,
+    }
+    session = exported | identity | {
+        "classes": {"兄弟类": exported["classes"]["兄弟类"]},
+    }
+    originals = identity | {"records": [frame]}
+    selection = identity | {"source": {"commit": identity["source_release"]}}
+    selection["sources"] = {}
+    selection["source_sha256"] = {}
+    revision = day_dir / "v01"
+    revision.mkdir(mode=0o700)
+    pair = (("visual-session", session), ("visual-originals", originals))
+    for kind, document in pair:
+        path = write_private_json(revision / f"{kind}.json", document)
+        selection["sources"][kind] = path.name
+        selection["source_sha256"][kind] = sha256(path.read_bytes()).hexdigest()
+    assert list(verified_visual_classes(
+        day_dir, selection, visual.instant(cutoff), parents,
+    )) == ["兄弟类"]
+    export_path = write_private_json(day_dir / "export.json", exported)
+    for path in (pool_path(args), export_path):
+        wave = wave_readiness(
+            day, (frozen, selection, {"cutoff": cutoff}),
+            visual.instant(f"{basis}T18:30+08:00"), [path],
+        )
+        assert not wave_allows_class(wave, "收盘待核")
+        assert wave_allows_class(wave, "兄弟类")
 
 
 @pytest.mark.parametrize(

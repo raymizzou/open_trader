@@ -69,6 +69,7 @@ def private(path, value):
 
 def _capture_frames_and_live_write_authority(
     host,  # noqa: F811
+    visual,  # noqa: F811
 ):
     host.tick("2026-12-01T16:00:00")
     command = capture_command(host.actions.events[-1][1])
@@ -169,6 +170,7 @@ def _capture_frames_and_live_write_authority(
     # Model a capture created by the legacy writer. Its original manifest
     # verifies the bytes and observation time, and predates origin sidecars.
     [legacy_record] = stages[0]["records"]
+    original_record = legacy_record
     original_manifest = Path(capture["capture_revision"]) / "visual-originals.json"
     private(original_manifest, {
         "report_date": day, "revision": "v01", "source_release": PIN,
@@ -185,7 +187,7 @@ def _capture_frames_and_live_write_authority(
         active = capture_command(host.actions.events[-1][1])
         later = f"2026-12-01T{hour}:15+08:00"
         next_capture = run_capture_command(host, active, later)
-        restaged = stage_capture(host, active, next_capture, [legacy_record], later)
+        restaged = stage_capture(host, active, next_capture, [original_record], later)
         assert not restaged["pending"]
         [legacy_record] = restaged["records"]
         path = Path(next_capture["capture_root"]) / "frame-meta"
@@ -196,6 +198,10 @@ def _capture_frames_and_live_write_authority(
         assert not {"original_slot", "original_launch"}.intersection(metadata)
         assert metadata["observed_at"] == observed
         assert metadata["sha256"] == first["sha256"]
+        origin = visual.staged_origin(host.root, day, legacy_record["path"], metadata)
+        assert origin == {
+            "kind": "restaged_legacy_unverified_origin", "origin_verified": False,
+        }
         private(Path(next_capture["capture_revision"]) / "visual-originals.json", {
             "report_date": day, "revision": "v01", "source_release": PIN,
             "cutoff": later, "records": [legacy_record],
@@ -205,9 +211,23 @@ def _capture_frames_and_live_write_authority(
             [group("美元") | {"source": legacy_record["path"]}],
         ) | {"source": legacy_record["path"], "tail_evidence": legacy_record["path"]}
         submission = Path(next_capture["inbox"]) / "observation.json"
-        run_capture_command(host, [*active[:-1], "board", private(
-            submission, previous_board,
-        )], later)
+        before = absolute_state.read_bytes()
+        pool_before = read_fixture(evidence / day / "pool")
+        component = membership(
+            "美元", f"2026-12-01T{hour}:15", [
+                member("ABC") | {"source": legacy_record["path"]},
+            ], source=legacy_record["path"], tail_evidence=legacy_record["path"],
+        )
+        for action, payload in (
+            ("probe", previous_board), ("board", previous_board),
+            ("members", component),
+        ):
+            run_capture_command(
+                host, [*active[:-1], action, private(submission, payload)], later,
+                error="no verified origin",
+            )
+        assert absolute_state.read_bytes() == before
+        assert read_fixture(evidence / day / "pool") == pool_before
 
 
 # The approved plan pins this pytest node name.

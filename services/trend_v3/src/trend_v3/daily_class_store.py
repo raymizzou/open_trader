@@ -111,7 +111,7 @@ def _validate_item(item, allowed_channels, action):
         raise ValueError("invalid daily class candidate paths")
 
 
-def _validate_snapshot(snapshot):
+def validate_class_snapshot(snapshot):
     if not (
         isinstance(snapshot, dict) and snapshot.keys() == SNAPSHOT_FIELDS
         and _safe_text(snapshot["class_id"]) and _safe_text(snapshot["source_version"])
@@ -262,7 +262,7 @@ def _validate_document(document, day):
             and 1 <= row["class_revision"] <= document["revision"]
         ):
             raise ValueError("invalid daily class identity or revision")
-        _validate_snapshot({
+        validate_class_snapshot({
             key: value for key, value in row.items()
             if key not in {"class_revision", "evidence_binding"}
         })
@@ -393,6 +393,7 @@ def _pool_ref_union(references):
 
 def _write_watermark(
     metadata, day, document, *, pool_files=(), observed_at=None, held=None,
+    completed_revisions=None,
 ):
     prior = _read_watermark(metadata, day) or {}
     old_classes = prior.get("classes", {})
@@ -400,6 +401,8 @@ def _write_watermark(
     summaries = {}
     for name, row in document["classes"].items():
         last_complete = old_classes.get(name, {}).get("last_completed_revision")
+        if last_complete is None and completed_revisions:
+            last_complete = completed_revisions.get(name)
         if row["status"] == "complete":
             last_complete = row["class_revision"]
         reasons = [gap["reason"] for gap in row["gaps"]]
@@ -455,10 +458,10 @@ def _read_capture_snapshot(
     _, metadata = _paths(reports_root, evidence_root, day)
     for _ in range(3):
         watermark = _read_watermark(metadata, day)
-        if watermark is None and not allow_missing:
-            raise DailyJsonMissingError("capture watermark is missing")
         try:
             document = _coherent_document(reports_root, evidence_root, day, watermark)
+            if watermark is None and not allow_missing:
+                raise DailyJsonMissingError("capture watermark is missing")
             result = read_payload(watermark, document)
         except DailyJsonMissingError:
             if _read_watermark(metadata, day) != watermark:
@@ -570,6 +573,7 @@ def load_rebuild_pool(evidence, day):
 
 def read_capture_watermark(reports_root, evidence_root, day):
     def load(watermark, _):
+        _binding_pool_files(evidence_root / ".daily-json", day, watermark)
         _verify_held_references(reports_root, evidence_root, day, watermark)
         return _watermark_view(watermark)
 
@@ -652,15 +656,11 @@ def record_held_observations(reports_root, evidence_root, day, records, *, autho
     with _daily_lock(metadata, day):
         authorize()
         prior = _read_watermark(metadata, day) or {}
-        if prior.get("revision"):
-            document = read_daily_json(reports_root, evidence_root, day)
-            if (document["revision"] != prior["revision"] or
-                    _document_binding_ids(document) != prior["binding_ids"]):
-                raise DailyJsonCorruptError(
-                    "daily class JSON and capture watermark differ",
-                )
-        else:
+        document = _coherent_document(reports_root, evidence_root, day, prior)
+        if document is None:
             document = {"revision": 0, "classes": {}}
+        else:
+            _binding_pool_files(metadata, day, prior)
         held = prior.get("held", {"held_revision": 0, "instruments": {}})
         instruments = held["instruments"].copy()
         changed = {}
@@ -814,9 +814,11 @@ def committed_operation_binding(reports_root, evidence_root, day, name):
     def inspect(watermark, document):
         if document is None or name not in document["classes"]:
             return None
-        return _binding_contents(
+        row = document["classes"][name]
+        binding = _binding_contents(
             evidence_root / ".daily-json", day, name, watermark["binding_ids"][name],
         )
+        return binding, (row["version_key"], row["data_date"])
 
     return _read_capture_snapshot(reports_root, evidence_root, day, inspect,
                                   allow_missing=True)
@@ -837,6 +839,19 @@ def sync_classes(
         watermark = _read_watermark(metadata, day)
         classes = document["classes"]
         ahead = _unsealed_bindings(metadata, day, document, watermark)
+        upgrading = watermark is not None and watermark.get("schema_version") != 2
+        completed_revisions = {}
+        if upgrading:
+            _binding_pool_files(metadata, day, watermark)
+            completed_revisions = {
+                name: row["class_revision"] for name, row in classes.items()
+                if name not in ahead and row["status"] == "complete"
+            }
+            completed_revisions.update({
+                name: proof["previous_completed_revision"]
+                for name, proof in ahead.items()
+                if "previous_completed_revision" in proof
+            })
         if ahead:
             operation_files = _pool_ref_union([
                 ref for proof in ahead.values()
@@ -855,9 +870,9 @@ def sync_classes(
         if operation_proof is None:
             updates = list(build_updates(classes))
         else:
-            updates = list(build_updates(classes, watermark, operation_files))
+            updates = list(build_updates(classes, watermark, operation_files, ahead))
         for snapshot, refs in updates:
-            _validate_snapshot(snapshot)
+            validate_class_snapshot(snapshot)
             _validate_pool_files(refs)
         if ahead:
             if {snapshot["class_id"] for snapshot, _ in updates} != ahead.keys():
@@ -867,7 +882,9 @@ def sync_classes(
             for snapshot, refs in updates:
                 name = snapshot["class_id"]
                 if (
-                    _business_value(snapshot) != _business_value(classes[name])
+                    ahead[name].get("request_snapshot_sha256")
+                    != _digest_bytes([snapshot, from_projection])
+                    or _business_value(snapshot) != _business_value(classes[name])
                     or instant(snapshot["observed_at"])
                     != instant(classes[name]["observed_at"])
                     or _pool_ref_union(refs)
@@ -883,7 +900,8 @@ def sync_classes(
                 daily_pool_dir(evidence_root, day), day, committed=references,
             )
             _write_watermark(metadata, day, document, pool_files=references,
-                             observed_at=observed_at)
+                             observed_at=observed_at,
+                             completed_revisions=completed_revisions)
             return {name: {"changed": False, "outcome": "unchanged"} for name in ahead}
         outcomes = {}
         changed = False
@@ -901,6 +919,7 @@ def sync_classes(
             outcomes[name] = {"changed": outcome == "updated", "outcome": outcome}
             if outcome != "updated":
                 continue
+            request_digest = _digest_bytes([snapshot, from_projection])
             if prior:
                 times = {_gap_key(gap): gap["detected_at"] for gap in prior["gaps"]}
                 snapshot = snapshot | {"gaps": [
@@ -911,6 +930,8 @@ def sync_classes(
                 metadata, day, snapshot, refs, prior, operation_proof=operation_proof,
                 operation_pool_files=operation_files,
                 checkpoint_transition=checkpoint_transition,
+                request_digest=request_digest,
+                previous_completed_revision=completed_revisions.get(name),
             )
             committed.extend(refs)
             at = snapshot["observed_at"]
@@ -921,7 +942,7 @@ def sync_classes(
         if changed:
             document["revision"] += 1
             _commit(target, metadata, day, document, pool_files=committed,
-                    observed_at=observed_at)
+                    observed_at=observed_at, completed_revisions=completed_revisions)
             read_daily_json(reports_root, evidence_root, day)
         elif updates or pool_files:
             _write_watermark(metadata, day, document, pool_files=committed,
@@ -931,7 +952,8 @@ def sync_classes(
 
 def _stage_class(
     metadata, day, snapshot, pool_files, prior, *, operation_proof=None,
-    operation_pool_files=(), checkpoint_transition=None,
+    operation_pool_files=(), checkpoint_transition=None, request_digest=None,
+    previous_completed_revision=None,
 ):
     class_id = snapshot["class_id"]
     class_revision = prior["class_revision"] + 1 if prior else 1
@@ -948,6 +970,10 @@ def _stage_class(
                        operation_pool_files=list(operation_pool_files))
     if checkpoint_transition is not None:
         binding["checkpoint_transition"] = checkpoint_transition
+    if request_digest is not None:
+        binding["request_snapshot_sha256"] = request_digest
+    if previous_completed_revision is not None:
+        binding["previous_completed_revision"] = previous_completed_revision
     binding_id = sha256(_json_bytes(binding)).hexdigest()
     binding_path = metadata / "bindings" / day / f"{binding_id}.json"
     if not binding_path.exists():
@@ -965,10 +991,13 @@ def _stage_class(
     }
 
 
-def _commit(target, metadata, day, document, *, pool_files=(), observed_at=None):
+def _commit(
+    target, metadata, day, document, *, pool_files=(), observed_at=None,
+    completed_revisions=None,
+):
     _atomic_json(target, document)
     _write_watermark(metadata, day, document, pool_files=pool_files,
-                     observed_at=observed_at)
+                     observed_at=observed_at, completed_revisions=completed_revisions)
 
 
 def _prior_binding(metadata, evidence_root, day, name, binding_id):
@@ -1020,7 +1049,7 @@ def commit_rebuilt_daily_json(reports_root, evidence_root, day, snapshots):
         if not snapshots:
             raise DailyJsonCorruptError("visual pool did not yield verified classes")
         for snapshot, refs in snapshots.values():
-            _validate_snapshot(snapshot)
+            validate_class_snapshot(snapshot)
             _validate_pool_files(refs)
         _check_path(target.parent)
         watermark = _read_watermark(metadata, day)
