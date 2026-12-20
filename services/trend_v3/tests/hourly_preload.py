@@ -3,6 +3,7 @@
 import os
 import runpy
 import sys
+import traceback
 from pathlib import Path
 
 ready = os.environ.get("_TREND_V3_HOURLY_READY")
@@ -18,6 +19,8 @@ sys.dont_write_bytecode = True
 try:
     MAIN = runpy.run_path(str(SCRIPT))["main"]
     PID = os.getpid()
-finally:
-    # Signal that import finished. Each child verifies that the import succeeded.
+except BaseException:
+    Path(ready).with_name("error").write_text(traceback.format_exc(), encoding="utf-8")
+    Path(ready).write_bytes(b"0")
+else:
     Path(ready).write_bytes(b"1")

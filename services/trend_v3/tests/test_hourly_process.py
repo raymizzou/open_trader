@@ -12,6 +12,7 @@ from pathlib import Path
 from stat import S_IMODE
 from textwrap import dedent
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import test_daily_tab_schedule as schedule
@@ -143,14 +144,14 @@ def check_timeout_reaps_command(tmp_path):
     lock = tmp_path / "command.lock"
     ready = tmp_path / "ready"
     os.mkfifo(ready)
-    source = """
+    source = f"""
         import fcntl, os, sys, threading
         with open(sys.argv[1], "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             print("started", flush=True)
             with open(sys.argv[2], "w") as ready:
                 ready.write(str(os.getpid()))
-            threading.Event().wait(15)
+            threading.Event().wait({WATCHDOG * 3})
     """
     with (
         open_fifo(ready, "rb") as waiting,
@@ -300,7 +301,7 @@ def test_preload_startup_timeout_kills_server_and_does_not_retry(tmp_path, stall
             pass
         else:
             raise AssertionError("preload still exists after startup timeout")
-    """, HOURLY_TEST_STALL=stall, sitecustomize="""
+    """, HOURLY_TEST_STALL=stall, sitecustomize=f"""
         import os, runpy, threading
         from pathlib import Path
 
@@ -308,7 +309,7 @@ def test_preload_startup_timeout_kills_server_and_does_not_retry(tmp_path, stall
         def stall():
             with (report / "starts").open("a") as starts:
                 print(os.getpid(), file=starts)
-            threading.Event().wait(15)
+            threading.Event().wait({WATCHDOG * 3})
 
         original = runpy.run_path
         def delay_import(path, *args, **kwargs):
@@ -325,44 +326,152 @@ def test_preload_startup_timeout_kills_server_and_does_not_retry(tmp_path, stall
     assert result.returncode == 0, result.stderr
 
 
-def test_fork_child_rejects_silently_ignored_preload_import_error(tmp_path):
+@pytest.mark.parametrize("error_type", ["ImportError", "NameError"])
+def test_preload_failure_is_reported_once_and_reaped(tmp_path, error_type):
     result = isolated_runner(tmp_path, """
         import os, sys
+        from pathlib import Path
         from hourly_process import run
 
         command = [sys.executable, "-B", "-c", "print('must not run')"]
-        child = run(command, env=os.environ)
-        assert child.returncode == 1, child
-        assert child.stdout == "", child
-        assert "hourly_visual.py was not preloaded" in child.stderr, child
-    """, sitecustomize="""
+        expected = os.environ["HOURLY_TEST_ERROR"] + ": fixture " + "x" * 100_000
+        failures = []
+        for _ in range(2):
+            try:
+                run(command, env=os.environ)
+            except RuntimeError as error:
+                assert expected in str(error), "missing original exception"
+                failures.append(str(error))
+            else:
+                raise AssertionError("expected preload failure")
+        assert failures[0] == failures[1]
+        (pid,) = Path(os.environ["HOURLY_TEST_ROOT"], "starts").read_text().splitlines()
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError("forkserver still exists after preload failure")
+    """, HOURLY_TEST_ERROR=error_type, sitecustomize="""
+        import builtins
         import os, runpy
+        from multiprocessing import forkserver
         from pathlib import Path
 
-        original = runpy.run_path
+        report = Path(os.environ["HOURLY_TEST_ROOT"])
+        start = forkserver.main
+        def record_start(*args, **kwargs):
+            with (report / "starts").open("a") as starts:
+                print(os.getpid(), file=starts)
+            return start(*args, **kwargs)
+        forkserver.main = record_start
+
+        load = runpy.run_path
         def fail_hourly(path, *args, **kwargs):
             if Path(path).name == "hourly_visual.py":
-                raise ImportError("fixture preload failure")
-            return original(path, *args, **kwargs)
-        if Path.home() != Path(os.environ["HOURLY_TEST_ROOT"]):
+                error_type = getattr(builtins, os.environ["HOURLY_TEST_ERROR"])
+                raise error_type("fixture " + "x" * 100_000)
+            return load(path, *args, **kwargs)
+        if Path.home() != report:
             runpy.run_path = fail_hourly
     """)
     assert result.returncode == 0, result.stderr
 
 
-def run_fixture(monkeypatch, home, command, *, cold=False):
+def test_fork_child_rejects_restarted_server_without_preload(tmp_path):
+    result = isolated_runner(tmp_path, """
+        import os, signal, sys
+        from multiprocessing import forkserver
+        from hourly_process import run
+
+        command = [sys.executable, "-B", "-c", "print(__import__('os').getppid())"]
+        first = run(command, env=os.environ)
+        assert first.returncode == 0, first
+        os.kill(int(first.stdout), signal.SIGKILL)
+        forkserver._forkserver._stop()  # Reap before Process.start restarts it.
+
+        command[-1] = "print('must not run')"
+        next_command = run(command, env=os.environ)
+        assert next_command.returncode == 1, next_command
+        assert next_command.stdout == "", next_command
+        assert "hourly_visual.py was not preloaded" in next_command.stderr, next_command
+    """)
+    assert result.returncode == 0, result.stderr
+
+
+def run_fixture(
+    monkeypatch, home, command, *, cold=False, platform="linux", runner=subprocess.run,
+):
     # Select the Linux route even on macOS, without changing the interpreter platform.
     with monkeypatch.context() as patch:
-        patch.setattr(schedule, "sys", SimpleNamespace(platform="linux"))
+        patch.setattr(schedule, "sys", SimpleNamespace(
+            platform=platform, executable=sys.executable,
+        ))
         if cold:
             patch.setenv("TREND_V3_HOURLY_COLD_START", "1")
-        return schedule.run_hourly_fixture(home, command, NOW)
+        return schedule.run_hourly_fixture(home, command, NOW, runner)
+
+
+@pytest.fixture
+def fixture_runners(monkeypatch):
+    import hourly_process
+
+    # Observe which process launcher runs while allowing the command to execute.
+    cold = Mock(wraps=subprocess.run)
+    fork = Mock(wraps=hourly_process.run)
+    monkeypatch.setattr(hourly_process, "run", fork)
+    return cold, fork
 
 
 def capture_context(tmp_path, monkeypatch):
     host = schedule.make_scheduled_host(tmp_path.resolve(), monkeypatch)
     schedule.tick_visible_wechat(host, "2026-12-01T16:00:00")
     return host, schedule.capture_command(host.actions.events[-1][1])
+
+
+@pytest.mark.parametrize(
+    ("platform", "flag", "mismatch", "route"),
+    [
+        ("linux", None, None, "fork"),
+        ("darwin", None, None, "cold"),
+        ("linux", "TREND720_DENY_CLOSEOUT", None, "cold"),
+        ("linux", "TREND_V3_HOURLY_COLD_START", None, "cold"),
+        ("linux", None, 1, "cold"),
+        ("linux", None, 0, "cold"),
+    ],
+    ids=["linux", "macos", "deny-closeout", "cold-marker", "script", "interpreter"],
+)
+def test_fixture_selects_runner_for_scheduled_command(
+    tmp_path, monkeypatch, fixture_runners, platform, flag, mismatch, route,
+):
+    host, command = capture_context(tmp_path, monkeypatch)
+    if flag:
+        monkeypatch.setenv(flag, "1")
+    if mismatch is not None:
+        command[mismatch] = str(tmp_path / "different")
+    cold, fork = fixture_runners
+    cold.return_value = subprocess.CompletedProcess(command, 0, stdout="cold")
+    fork.return_value = subprocess.CompletedProcess(command, 0, stdout="fork")
+
+    result = run_fixture(
+        monkeypatch, host.home, [*command, "status"], platform=platform, runner=cold,
+    )
+    assert result.stdout == route
+    assert cold.call_count == int(route == "cold")
+    assert fork.call_count == int(route == "fork")
+
+
+def test_fixture_reports_missing_hourly_script(tmp_path, monkeypatch, fixture_runners):
+    host, command = capture_context(tmp_path, monkeypatch)
+    missing = tmp_path / "missing-hourly-visual.py"
+    command[1] = str(missing)
+    cold, fork = fixture_runners
+    fork.side_effect = AssertionError("cannot fork a command for a missing script")
+
+    result = run_fixture(monkeypatch, host.home, [*command, "status"], runner=cold)
+    assert result.returncode == 1
+    assert "FileNotFoundError" in result.stderr
+    assert str(missing) in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -375,17 +484,23 @@ def capture_context(tmp_path, monkeypatch):
     ids=["status", "argument-error", "command-error"],
 )
 def test_deterministic_cli_matches_cold_start(
-    tmp_path, monkeypatch, action, status, expected,
+    tmp_path, monkeypatch, fixture_runners, action, status, expected,
 ):
     host, command = capture_context(tmp_path, monkeypatch)
-    cold = run_fixture(monkeypatch, host.home, [*command, *action], cold=True)
-    fork = run_fixture(monkeypatch, host.home, [*command, *action])
+    cold_run, fork_run = fixture_runners
+    cold = run_fixture(
+        monkeypatch, host.home, [*command, *action], cold=True, runner=cold_run,
+    )
+    assert (cold_run.call_count, fork_run.call_count) == (1, 0)
+    fork = run_fixture(monkeypatch, host.home, [*command, *action], runner=cold_run)
+    assert (cold_run.call_count, fork_run.call_count) == (1, 1)
     assert cold.returncode == fork.returncode == status
     assert (cold.stdout, cold.stderr) == (fork.stdout, fork.stderr)
     assert expected in (cold.stdout if status == 0 else cold.stderr)
 
 
-def test_capture_frames_matches_cold_start(tmp_path, monkeypatch):
+def test_capture_frames_matches_cold_start(tmp_path, monkeypatch, fixture_runners):
+    cold_run, fork_run = fixture_runners
     captures = []
     for route in ("cold", "fork"):
         with monkeypatch.context() as patch:
@@ -396,8 +511,9 @@ def test_capture_frames_matches_cold_start(tmp_path, monkeypatch):
             host.write_private(manifest, {"records": [frame]})
             result = run_fixture(
                 patch, host.home, [*command, "capture-frames", str(manifest)],
-                cold=route == "cold",
+                cold=route == "cold", runner=cold_run,
             )
+        assert (cold_run.call_count, fork_run.call_count) == (1, int(route == "fork"))
         assert (result.returncode, result.stderr) == (0, "")
         payload = json.loads(result.stdout)
         (record,) = payload["records"]
@@ -433,12 +549,10 @@ def test_capture_frames_matches_cold_start(tmp_path, monkeypatch):
     ],
     ids=["sitecustomize", "closeout"],
 )
-@pytest.mark.parametrize("warm", [False, True], ids=["fresh", "after-fork"])
 def test_startup_guards_reject_access(
-    tmp_path, monkeypatch, guard, filename, failure, warm,
+    tmp_path, monkeypatch, guard, filename, failure,
 ):
-    if warm:
-        assert invoke("pass").returncode == 0
+    assert invoke("pass").returncode == 0
     # An illegal read at script import distinguishes startup guards from later hooks.
     guarded = tmp_path / filename
     guarded.touch()

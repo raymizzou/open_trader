@@ -71,6 +71,9 @@ def _start_preload():
                     raise TimeoutError(
                         f"hourly forkserver preload exceeded {STARTUP_TIMEOUT}s",
                     )
+                if reader.read(1) != b"1":
+                    reason = ready.with_name("error").read_text(encoding="utf-8")
+                    raise RuntimeError(f"hourly forkserver preload failed:\n{reason}")
             except BaseException:
                 # CPython exposes the newly launched server's cleanup only internally.
                 server = forkserver._forkserver

@@ -504,8 +504,10 @@ raise SystemExit(main())
 """
     argv = [command[0], "-B", "-c", clock, now, *command[1:]]
     env = os.environ | {"HOME": str(home)}
+    hourly_visual = SERVICE / ".agents/skills/trend-v3-daily-report/hourly_visual.py"
     if (
         sys.platform == "linux"
+        and tuple(command[:2]) == (sys.executable, str(hourly_visual))
         and "TREND720_DENY_CLOSEOUT" not in env
         and "TREND_V3_HOURLY_COLD_START" not in env
     ):
