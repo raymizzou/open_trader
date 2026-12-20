@@ -32,7 +32,6 @@ from test_daily_tab_schedule import (
     capture_command,
     frame_record,
     group,
-    host as host,
     member,
     membership,
     register_fixture_frames,
@@ -42,6 +41,7 @@ from test_daily_tab_schedule import (
     subpool_row,
     visual_export_command,
 )
+from test_daily_tab_schedule import host as host
 from test_t1_class_drilldown_gate import visual as visual
 
 from trend_v3 import daily_class_store
@@ -524,7 +524,9 @@ def _committed_read_boundary_and_cross_hour_tab_exit(
     assert result.returncode == 0, result.stderr
     proof = json.loads(result.stdout)
     assert set(proof["watermark"]["completed_classes"]) == {"甲", "乙"}
-    assert [row["group"] for row in proof["pool"]["member_observations"]] == ["甲", "乙"]
+    assert [row["group"] for row in proof["pool"]["member_observations"]] == [
+        "甲", "乙",
+    ]
     assert staged[0] in proof["verified_frames"]
     assert staged[1] not in proof["verified_frames"]
     assert any(ref.startswith("capture-frames/") for ref in proof["verified_frames"])
@@ -617,8 +619,9 @@ def test_checkpoint_stop_exact_retry_across_commit_windows(
     assert checkpoint("status", "甲").returncode == 0
     if crash_after == "watermark":
         assert watermark.read_bytes() == before_retry
-    assert read_daily_json(reports, evidence, report_day)["classes"]["甲"]["status"] == (
-        "interrupted"
+    assert (
+        read_daily_json(reports, evidence, report_day)["classes"]["甲"]["status"]
+        == "interrupted"
     )
 
 

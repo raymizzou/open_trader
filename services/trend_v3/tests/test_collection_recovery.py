@@ -16,7 +16,6 @@ from test_daily_tab_schedule import (
     capture_command,
     frame_record,
     group,
-    host,
     member,
     membership,
     register_fixture_frames,
@@ -25,6 +24,7 @@ from test_daily_tab_schedule import (
     stage_capture,
     subpool_row,
 )
+from test_daily_tab_schedule import host as host
 from test_t1_class_drilldown_gate import board_read, member_read, replay_args
 from test_t1_class_drilldown_gate import visual as visual
 
