@@ -1,4 +1,5 @@
 import json
+import re
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -353,6 +354,111 @@ def _read_directory(edition):
             "visual-session.json",
         )
     )
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("partial", "partial_coverage"),
+    ("unknown", "unknown_class_scope"),
+    ("updating", "updating"),
+    ("calendar", "market_date_pending"),
+])
+def test_pending_class_keeps_reader_seat_without_opening(capture_builder, case, reason):
+    from collection import dated_projection, reader_directions
+    from render_report import TEMPLATE_PATH, render
+    from test_daily_tab_schedule import board
+
+    from trend_v3.paper_evidence import instant, parent_class_entry_gap
+    from trend_v3.paper_visual_revision import matches_projection
+
+    _, _, run, build = capture_builder
+    complete, pending = "成分完整", "成分待核"
+    common = {"market": "CN", "data_date": BASIS, "temperature": "热", "version": "v2"}
+    ready = group(complete, strength=85, **common)
+    waiting = group(pending, strength=95, **common)
+    options = {}
+    if case == "unknown":
+        del waiting["market"]
+    if case == "updating":
+        waiting["indicator"] = "flashing_yellow"
+    if case == "calendar":
+        waiting["market"] = "HK"
+        run("board", board(f"{BASIS}T17:31", f"{BASIS}T17:30+08:00", [ready, waiting]))
+        proof = builtin_applicability(DAY)["target_evidence"]["CN"]
+        options["calendar"] = {"targets": {"CN": BASIS}, "target_evidence": {
+            "CN": proof | {"acquired_at": CUTOFF},
+        }}
+    else:
+        submit_boards(run, ready, waiting)
+    _submit_members(run, complete, [_stock()])
+    if case in {"partial", "updating"}:
+        _submit_members(run, pending, [_stock("600997.SH")], complete=case != "partial")
+    report, draft, session = _read_directory(build(**options))
+    collection = report["collection"]
+    assert collection["pending_classes"] == {pending: reason}
+    entry = {"direction": "long", "target_day": BASIS}
+    assert parent_class_entry_gap(report, entry | {"group": pending}) == (
+        "parent_market_data_unverified"
+    )
+    ready_entry = entry | {"group": complete, "market": "CN"}
+    assert parent_class_entry_gap(report, ready_entry) is None
+    selected = [r["id"] for r in draft["instruments"] if r["selected_new_position"]]
+    assert selected == ["600999.SH"]
+    rows = {r["name"]: r for r in collection["parent_board"]["groups"]}
+    row = rows[pending]
+    assert row["state"] == "pending"
+    visual_rows = session["board"]["rows"]
+    version = next(r["version_key"] for r in visual_rows if r["name"] == pending)
+    scope = (waiting.get("market"), BASIS, version, "long")
+    window = (instant(f"{BASIS}T16:00:00+08:00"), instant(CUTOFF))
+    assert not matches_projection(row, scope, *window)
+    if case == "partial":
+        assert matches_projection(row | {"state": "verified"}, scope, *window)
+    projected, _ = dated_projection(report)
+    groups, ranked = reader_directions(projected)
+    assert ranked is True
+    date_note = f"更新日期 {BASIS}"
+    seats = [(g["name"], g["seat"], g["_class_date_note"]) for _, g in groups["long"]]
+    assert seats == [(pending, 1, date_note), (complete, 2, date_note)]
+    markup = render(report, TEMPLATE_PATH.read_text(encoding="utf-8"))
+    pattern = r'<details class="class-row"[^>]*>\s*<summary>(.*?)</summary>'
+    summaries = re.findall(pattern, markup, re.S)
+    assert len(summaries) == 2
+    for summary, name, rank in zip(summaries, (pending, complete), ("01", "02")):
+        assert f'<span class="class-name">{name}</span>' in summary
+        assert f'组内排名</span><span class="number">{rank}</span>' in summary
+
+    row.pop("board_state")
+    rows[complete]["board_state"] = "pending"
+    directions, ranked = reader_directions(report)
+    assert not directions["long"] and ranked is False
+
+
+def test_complete_board_hides_pending_class_without_row_source(capture_builder):
+    from collection import dated_projection, reader_directions
+
+    from trend_v3.paper_evidence import parent_class_entry_gap
+
+    _, _, run, build = capture_builder
+    ready, missing = "来源已核", "缺少行来源"
+    common = {"market": "CN", "data_date": BASIS, "temperature": "热", "version": "v2"}
+    unverified = group(missing, strength=95, **common)
+    del unverified["source"]
+    submit_boards(run, group(ready, strength=85, **common), unverified)
+    _submit_members(run, ready, [_stock()])
+    report, _, _ = _read_directory(build())
+
+    collection = report["collection"]
+    parent = collection["parent_board"]
+    assert parent["complete"] is True
+    row = next(row for row in parent["groups"] if row["name"] == missing)
+    assert "source" not in row and row["state"] == "pending"
+    assert missing in collection["pending_classes"]
+    entry = {"group": missing, "direction": "long", "market": "CN", "target_day": BASIS}
+    assert parent_class_entry_gap(report, entry) == "parent_market_data_unverified"
+    projected, _ = dated_projection(report)
+    groups, ranked = reader_directions(projected)
+    assert [row["name"] for _, row in groups["long"]] == [ready]
+    assert ranked is False
 
 
 SCENARIOS = [

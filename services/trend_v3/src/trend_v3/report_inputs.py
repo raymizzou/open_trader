@@ -24,6 +24,7 @@ from .paper_evidence import (
     instant,
     strength_meets_direction,
     strength_score,
+    text,
 )
 from .paper_evidence import day as valid_day
 from .paper_visual_revision import FRAME_FIELDS, SOURCES
@@ -434,6 +435,8 @@ def _reader_projection(visual, captured, revision, frame_hashes):
             if reason:
                 pending[name] = reason
                 parent["state"] = "pending"
+                if text(parent.get("source")):
+                    parent["board_state"] = "verified"
             group, details = _direction_group(parent, scan, reason)
             group["seat"] = index + 1
             projection[direction].append(group)

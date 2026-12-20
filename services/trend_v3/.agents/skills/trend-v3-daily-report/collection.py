@@ -1417,7 +1417,7 @@ def reader_board_rows(report):
         observed = row.get("observed_at", parent["observed_at"])
         score = strength_value(row.get("strength"))
         if (
-            row.get("state", "verified") == "verified"
+            row.get("board_state", row.get("state", "verified")) == "verified"
             and row.get("version", version) == version
             and board_text(source)
             and observed_by(observed, cutoff)
