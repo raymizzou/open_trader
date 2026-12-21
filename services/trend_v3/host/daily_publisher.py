@@ -177,6 +177,27 @@ def _build(service, reports, evidence, stage, **kwargs):
         sys.path.remove(str(skill))
 
 
+def _collection_facts(edition, watermark):
+    projection = read_json(edition / "reader-projection.json")
+    collection = projection["collection"]
+    groups = collection["parent_board"]["groups"]
+    pending = collection["pending_classes"]
+    return {
+        "board": [
+            [group["name"], group.get("row_date")]
+            for group in sorted(groups, key=lambda row: row["name"])
+        ],
+        "completed": watermark["completed_classes"],
+        "verified": sorted(
+            [direction, group["name"]]
+            for direction in ("long", "short")
+            for group in projection[direction]
+            if group["name"] not in pending
+        ),
+        "targets": collection["targets"],
+    }
+
+
 def _publish(entry, service, root, edition, pin, source_pin, timeout, corrects):
     cmd = [
         sys.executable,
@@ -232,7 +253,8 @@ def publish_day(home, day, now, *, pin, service, deadline=None, owner=None):
     evidence = reports / "_evidence"
     index = evidence / day
     state = _state(home, day)
-    pending = os.path.lexists(index / "publication-pending.json")
+    journal = index / "publication-pending.json"
+    pending = os.path.lexists(journal)
     if state["revision"].get("status") == "blocked" and pending:
         return {"status": "blocked", "reason": state["revision"]["reason"]}
     try:
@@ -333,6 +355,7 @@ def publish_day(home, day, now, *, pin, service, deadline=None, owner=None):
             ):
                 return {"status": "release_changed"}
             current = _state(home, day)
+            pending = os.path.lexists(journal)
             if (
                 current["processed_watermark"] == watermark_id
                 and not pending
@@ -345,6 +368,20 @@ def publish_day(home, day, now, *, pin, service, deadline=None, owner=None):
                 or current["calendar"] != calendar
             ):
                 return {"status": "state_changed"}
+            facts = _collection_facts(edition, watermark)
+            current_revision = current["revision"]
+            if (
+                not pending
+                and current_revision.get("status") == "published"
+                and current_revision.get("release") == pin
+                and current_revision.get("private_entry") == private_pin
+                and current_revision.get("collection_facts") == facts
+                and (latest := _previous(index))
+                and latest == current_revision.get("version")
+            ):
+                current["processed_watermark"] = watermark_id
+                _save(home, day, current)
+                return {"status": "unchanged_facts", "revision": latest}
             corrects = None
             if previous and not pending:
                 info = read_json(index / previous / "report-verification.json")
@@ -387,6 +424,7 @@ def publish_day(home, day, now, *, pin, service, deadline=None, owner=None):
         "release": pin,
         "private_entry": private_pin,
         "processed_at": datetime.now(TAIPEI).isoformat(),
+        "collection_facts": facts,
     }
     _save(home, day, state)
     return {"status": "published", "revision": published}
