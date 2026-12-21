@@ -18,6 +18,7 @@ from test_daily_tab_schedule import (
     subpool_row,
 )
 from test_daily_tab_schedule import host as host
+from test_daily_tab_schedule import replacement as replacement
 from test_t1_class_drilldown_gate import board_read, member_read, replay_args
 from test_t1_class_drilldown_gate import visual as visual
 
@@ -137,6 +138,54 @@ def test_same_data_day_directory_continues_across_pages(
         "甲", "乙",
     ]
     assert wave(pool, row, "18:40")["ready_classes"] == [NAME]
+
+
+def test_same_data_day_reuse_applies_directory_after_tab_replacement(
+    host, replacement,  # noqa: F811
+):
+    date = replacement.at.date().isoformat()
+    row = group(NAME, market="HK", data_date=date, strength=85, temperature="热")
+    first_page = f"{date}T16:11:00+08:00"
+    calendar = {"applicability": {"builtin": True}}
+    assert host.skill(
+        "board", board(f"{date}T16:12", first_page, [row]) | calendar,
+    )["candidates"] == [NAME]
+    directory = [subpool_row(name, 85, "温", kind="etf_group") for name in ("甲", "乙")]
+    assert host.skill("members", membership(
+        NAME, f"{date}T16:13", directory, page_timestamp=first_page,
+    ))["pending_subpools"] == ["甲", "乙"]
+
+    def leaf(name, code, clock, page):
+        return host.skill("members", membership(
+            NAME, f"{date}T{clock}", [member(code, market="HK", data_date=date)],
+            page="subpool_components", page_timestamp=page,
+            subpool=name, subpool_identity=["HK", "etf_group", name],
+        ))
+
+    assert leaf("甲", "0001.HK", "16:14", first_page)["pending_subpools"] == ["乙"]
+
+    def terminal_created_at(terminal):
+        host.actions.created_ms = (
+            replacement.launch["created_ms"]
+            if terminal == replacement.launch["terminal"]
+            else int(replacement.at.timestamp() * 1000)
+        )
+
+    host.actions.on_get = terminal_created_at
+    host.launcher.replace_tab(host.home, host.root, replacement.day, replacement.at)
+    new_launch = json.loads(replacement.launch_path.read_bytes())["launch"]
+    assert new_launch != replacement.launch["launch"]
+
+    new_page = f"{date}T16:21:00+08:00"
+    current = board(f"{date}T16:22", new_page, [row]) | calendar
+    assert host.skill("board", current)["candidates"] == [NAME]
+    result = host.skill("reuse", current | {"observed_at": f"{date}T16:23+08:00"},
+                        extra=("--op", "apply"))
+    assert result["classes"][NAME]["subpools"] == {"甲": "reuse", "乙": "collect"}
+    assert result["applied"] == [NAME]
+
+    final = leaf("乙", "0002.HK", "16:24", new_page)
+    assert final["complete"] and final["pending_subpools"] == []
 
 
 @pytest.mark.parametrize(
