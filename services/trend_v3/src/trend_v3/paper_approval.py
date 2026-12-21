@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import paper_cli
+from .class_versions import same_class_version, same_scan_version
 from .collection_recovery import daily_pool_has_records, load_daily_pool
 from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
@@ -1900,7 +1901,11 @@ def _cutoff_readings(records, parent, cutoff):
             and record.get("row_date", parent["row_date"]) == parent["row_date"]
             and (
                 "version_key" not in parent
-                or record.get("version") == parent["version_key"]
+                or same_class_version(
+                    record.get("version"), record.get("row_date"),
+                    parent["version_key"],
+                    parent.get("version_row_date", parent["row_date"]),
+                )
             )
             and (at := instant(record.get("observed_at"))) is not None
             and cutoff is not None
@@ -1974,8 +1979,9 @@ def _continuing_manifests(scan, pools, cutoff):
             at in seen or later.get("complete") is not False or later.get("withdrawn")
             or _directory_has_unproven_rows(later)
             or scan_has_identity_conflict(later)
+            or not same_scan_version(later, scan)
             or any(later.get(field) != scan.get(field) for field in (
-                "version", "row_date", "member_targets", "directory_group",
+                "row_date", "member_targets", "directory_group",
                 "breadcrumb", "subpool_directory",
             ))
         ):
@@ -2200,6 +2206,7 @@ def _archived_parents(boards, start, end):
             updates = {}
             if version_key := _archived_class_key(row, page_key):
                 updates["version_key"] = version_key
+                updates["version_row_date"] = row.get("row_date")
             if row_date is not None:
                 updates["row_date"] = row["row_date"]
             if strength is not None:
@@ -2211,14 +2218,21 @@ def _archived_parents(boards, start, end):
             for key in ("market", "indicator"):
                 if text(row.get(key)):
                     updates[key] = row[key]
-            if any(
-                key in previous and previous[key] != value
-                for key, value in updates.items()
+            if (
+                version_key and "version_key" in previous and not same_class_version(
+                    previous["version_key"], previous["version_row_date"],
+                    version_key, row.get("row_date"),
+                )
+                or row_date and previous.get("row_date") not in (None, row["row_date"])
             ):
                 changed_at = observed_at
             facts[name] = (previous | updates, changed_at)
     return {
-        name: {"version_key": merged["version_key"], "changed_at": changed_at}
+        name: {
+            "version_key": merged["version_key"],
+            "version_row_date": merged["version_row_date"],
+            "changed_at": changed_at,
+        }
         for name, (merged, changed_at) in facts.items()
         if "version_key" in merged
     }
@@ -2243,24 +2257,14 @@ def _retained_parent_unchanged(original, captured_at, boards, start, end):
             row, page.astimezone(TAIPEI).isoformat() if page else None
         )
         if (
-            key != original["version_key"]
+            not same_class_version(
+                key, row.get("row_date"), original["version_key"], original["row_date"],
+            )
             or ("row_date" in row and row["row_date"] != original["row_date"])
             or (
                 "market" in row
                 and cash_calendar_market(row["market"])
                 != cash_calendar_market(original["market"])
-            )
-            or (
-                "strength" in row
-                and _archived_strength(row) != _archived_strength(original)
-            )
-            or (
-                "temperature" in row
-                and row["temperature"] != original.get("temperature")
-            )
-            or (
-                ("signals" in row or "labels" in row)
-                and parse_row_signals(row) != parse_row_signals(original)
             )
             or row.get("indicator") == "flashing_yellow"
             or row.get("withdrawn")

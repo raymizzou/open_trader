@@ -13,6 +13,7 @@ from pathlib import Path
 from tempfile import mkstemp
 from time import time_ns
 
+from .class_versions import same_class_version
 from .collection_recovery import (
     POOL_KINDS,
     capture_bytes,
@@ -741,7 +742,17 @@ def _update_outcome(prior, snapshot, from_projection):
     old_page = instant(prior["board_page_timestamp"])
     new_page = instant(snapshot["board_page_timestamp"])
     if new_page != old_page:
-        return "updated" if new_page > old_page else "stale_ignored"
+        if new_page < old_page:
+            return "stale_ignored"
+        old_key, *old_values = _business_value(prior)
+        new_key, *new_values = _business_value(snapshot)
+        if (
+            old_key[0] == new_key[0] == "page" and old_values == new_values
+            and same_class_version(old_key, prior["data_date"],
+                                   new_key, snapshot["data_date"])
+        ):
+            return "unchanged"
+        return "updated"
     if _business_value(prior) == _business_value(snapshot):
         return "unchanged"
     old_observed, new_observed = instant(prior["observed_at"]), instant(

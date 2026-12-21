@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
+from .class_versions import same_class_version
+
 PARENT = "香港ETF"
 SUBPOOL = "香港反向做空ETF"
 SIGNAL = "温转热"
@@ -238,7 +240,8 @@ def _materialize(directory, report, selection, row, *, require_strength=True):
         or not Decimal(0) <= decimal(parent["strength"]) <= 20
         or not isinstance(version, list)
         or not version
-        or active["version"] != version
+        or not same_class_version(active["version"], active["row_date"],
+                                  version, parent["row_date"])
         or active["row_date"] != when
         or active["complete"] is not True
         or active["status"] != "complete"
@@ -300,7 +303,8 @@ def _materialize(directory, report, selection, row, *, require_strength=True):
         or scan["tail_seen"] is not True
         or scan["page"] != "subpool_components"
         or scan["market"] != "HK"
-        or scan["version"] != version
+        or not same_class_version(scan["version"], scan["row_date"],
+                                  version, parent["row_date"])
         or scan["row_date"] != when
         or scan["subpool_identity"] != ["HK", "etf_group", SUBPOOL]
         or not bound

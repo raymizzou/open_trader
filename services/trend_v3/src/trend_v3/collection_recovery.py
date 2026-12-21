@@ -13,6 +13,7 @@ from time import time_ns
 from uuid import uuid4
 
 from . import paper_evidence
+from .class_versions import same_class_version, same_scan_version
 from .paper_authority import (
     _open_owned,
     private_bytes,
@@ -352,6 +353,13 @@ def _duration(value):
     return value
 
 
+def same_checkpoint_binding(saved, current):
+    return (
+        isinstance(saved, list) and saved[1:] == current[1:]
+        and same_class_version(*saved[:2], *current[:2])
+    )
+
+
 class PageCheckpointStore:
     def __init__(self, evidence_root, day, *, policy=RecoveryPolicy(), binding=None):
         self.directory = daily_pool_dir(evidence_root, day).with_name("checkpoints")
@@ -389,7 +397,9 @@ class PageCheckpointStore:
                            for key in ("complete", "skipped", "hard_stop"))):
             raise ValueError("invalid checkpoint schema")
         saved_binding = value.pop("binding", [])
-        if self.binding is not None and saved_binding != self.binding:
+        if self.binding is not None and not same_checkpoint_binding(
+            saved_binding, self.binding,
+        ):
             return empty
         return value
 
@@ -546,10 +556,11 @@ def raw_scan_complete(record):
 
 
 def _bound_leaf(leaf, prior, anchor, page, *, directory=False):
-    fields = ("group", "version", "row_date", "member_targets")
+    fields = ("group", "row_date", "member_targets")
     if directory:
         fields += ("directory_group", "breadcrumb")
     return (anchor and page and all(leaf.get(key) == prior.get(key) for key in fields)
+        and same_scan_version(leaf, prior)
         and instant(leaf.get("manifest_observed_at")) == anchor
         and instant(leaf.get("manifest_page_timestamp")) == page
         and (seen := instant(leaf.get("observed_at"))) and seen >= anchor)
@@ -598,12 +609,21 @@ def build_same_edition_reuse_plan(pool, current_board, *, report_date=None):
         prior = _latest([scan for scan in pool.get("member_observations", ())
                          if scan.get("group") == name])
         version, row_date = _version(row), row.get("row_date")
+        if version is None and "version_key" not in row and same_edition:
+            version = ["page", current_board["page_timestamp"]]
+        archived_row = archived.get(name, {})
+        archived_version = _version(archived_row)
         matched = (
             same_edition and ("rows" not in latest or name in archived)
-            and _version(archived.get(name, {})) in (None, version)
-            and archived.get(name, {}).get("row_date") in (None, row_date)
+            and (archived_version is None or same_class_version(
+                archived_version, archived_row.get("row_date"), version, row_date,
+            ))
+            and archived_row.get("row_date") in (None, row_date)
             and version is not None and row_date is not None
-            and _version(prior) == version and prior.get("row_date") == row_date
+            and prior.get("row_date") == row_date
+            and same_class_version(
+                _version(prior), prior["row_date"], version, row_date,
+            )
             and raw_scan_complete(prior)
             and (not prior.get("subpool_directory") or "subpools" in row)
         )

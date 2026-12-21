@@ -7,6 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .class_versions import same_scan_version
 from .paper_authority import private_bytes, strict_json
 from .paper_evidence import (
     BRIDGE_MARKETS,
@@ -1708,7 +1709,7 @@ def active_manifest_scans(document, scan, active, *, directory):
         if isinstance(entry, dict) and entry.get("complete") is True
         and (entry.get("subpool_directory") is True) == directory
         and entry.get("group") == scan["group"]
-        and entry.get("version") == active.get("version")
+        and same_scan_version(entry, active)
         and entry.get("row_date") == active.get("row_date")
         and (directory or active_window_contains(entry, active))
     ]
@@ -1771,6 +1772,7 @@ def resolved_subpool_hits(document, scan, active, *, supplementary=False):
             )
             if observed is None or not any(
                 isinstance(base, dict) and base.get("complete") is True
+                and same_scan_version(base, scan)
                 and all(base.get(key) == scan.get(key) for key in scope)
                 and (base_at := instant(base.get("observed_at"))) is not None
                 and base_at <= observed
@@ -1850,8 +1852,9 @@ def later_option_series_withdrawal(
     for index, entry in enumerate(readings):
         if (
             not isinstance(entry, dict) or entry.get("subpool_directory") is True
+            or not same_scan_version(entry, manifest)
             or any(entry.get(key) != manifest.get(key) for key in (
-                "group", "version", "row_date", "member_targets",
+                "group", "row_date", "member_targets",
             ))
             or (later := instant(entry.get("observed_at"))) is None
             or not hourly_scan_is_later(later, index, observed, base_index)
@@ -2009,7 +2012,7 @@ def resolved_hourly_member_matches(
 
 
 def hourly_scan_scope(bucket):
-    scope = ("group", "version", "row_date")
+    scope = ("group", "row_date")
     if bucket != "member_observations":
         scope += (
             "subpool" if bucket == "subpool_observations" else "series",
@@ -2050,6 +2053,7 @@ def resolved_hourly_supplement_matches(
     expected_identity = (identity(row["identity"]), market, product)
     return any(
         base.get("complete") is True
+        and same_scan_version(base, scan)
         and all(base.get(key) == scan.get(key) for key in scope)
         and (base_at := instant(base.get("observed_at"))) is not None
         and hourly_scan_is_later(observed, scan_index, base_at, base_index)
@@ -2090,7 +2094,7 @@ def verify_hourly_member_scope(
             not isinstance(active, dict)
             or active.get("status") not in ("complete", "partial")
             or not scan.get("version") or day(scan.get("row_date")) is None
-            or scan["version"] != active.get("version")
+            or not same_scan_version(scan, active)
             or scan["row_date"] != active.get("row_date")
         ):
             raise ValueError("own observation class is inactive")
@@ -2113,7 +2117,9 @@ def verify_hourly_member_scope(
     product = observation_product(row["instrument_type"], market)
     owner = identity(row["identity"])
     for index, later in enumerate(document[bucket]):
-        if any(later.get(key) != scan.get(key) for key in scope):
+        if not same_scan_version(later, scan) or any(
+            later.get(key) != scan.get(key) for key in scope
+        ):
             continue
         later_time = instant(later.get("observed_at"))
         if not hourly_scan_is_later(later_time, index, source_time, scan_index):
