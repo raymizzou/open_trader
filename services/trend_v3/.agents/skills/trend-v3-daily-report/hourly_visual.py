@@ -32,6 +32,11 @@ from collection import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 from trend_v3.candidate_channel import classify_candidate_channel  # noqa: E402
+from trend_v3.class_versions import (  # noqa: E402
+    same_class_version,
+    same_scan_version,
+    version_scope,
+)
 from trend_v3.collection_recovery import (  # noqa: E402
     PageCheckpointStore,
     build_same_edition_reuse_plan,
@@ -44,6 +49,7 @@ from trend_v3.collection_recovery import (  # noqa: E402
     raw_scan_complete,
     read_pool_records,
     require_capture_dir,
+    same_checkpoint_binding,
     staged_frame_paths,
     sync_capture_directory,
     verify_committed_frame,
@@ -198,21 +204,24 @@ def direction_epoch_state(entries):
         )
     latest_order = (None, None)
     latest_scope = (None, None, None)
+    latest_group = None
     since = None
     for observed_at, page in sorted(buckets):
-        scopes = set()
+        scopes = {}
         for complete, direction, version, row_date in buckets[observed_at, page]:
             if version[0] == "page" and not complete:
                 version = latest_scope[1] or version
-            scopes.add((direction, version, row_date))
+            group = (direction, version_scope(version, row_date), row_date)
+            scopes[group] = (direction, version, row_date)
         latest_order = (observed_at.isoformat(), page.isoformat())
         if len(scopes) == 1:
-            [scope_key] = scopes
-            if scope_key != latest_scope:
-                latest_scope = scope_key
+            [(group, scope_key)] = scopes.items()
+            if group != latest_group:
                 since = latest_order[0] if scope_key[0] is not None else None
+            latest_group, latest_scope = group, scope_key
         else:
             latest_scope = (None, None, None)
+            latest_group = None
             since = None
     return latest_order, latest_scope, since
 
@@ -609,9 +618,12 @@ def completed_matches(
     state, name, key, row_date, member_targets=None, *,
     direction=None, close_valid=True,
 ):
+    completed_date = state.get("completed_dates", {}).get(name)
     return (
-        close_valid and state.get("completed", {}).get(name) == key
-        and state.get("completed_dates", {}).get(name) == row_date
+        close_valid and completed_date == row_date
+        and same_class_version(
+            state.get("completed", {}).get(name), completed_date, key, row_date,
+        )
         and state.get("completed_directions", {}).get(name) == direction
     )
 
@@ -623,13 +635,17 @@ def completed_date_corrected(state, name, row_date):
 
 def prior_completion_direction(scope, name, key, row_date):
     binding = scope.get("class_completed_directions", {}).get(name)
-    if binding and binding[:2] == [key, row_date]:
+    if binding and binding[1] == row_date and same_class_version(
+        *binding[:2], key, row_date,
+    ):
         return binding[2]
     return None
 
 
 def pending_class_matches(item, key, row_date):
-    return item.get("version") == key and item.get("row_date") == row_date
+    return item.get("row_date") == row_date and same_class_version(
+        item.get("version"), item.get("row_date"), key, row_date,
+    )
 
 
 def drilldown_candidate(state, row, updated, key, row_date, *, require_temperature):
@@ -1000,7 +1016,9 @@ def board_observation(state, args, board, observed):
         order = (observed, updated)
         scope_unverified = (
             direction != latest_direction
-            or (row_key is not None and row_key != latest_version)
+            or (row_key is not None and not same_class_version(
+                row_key, row_date, latest_version, latest_date,
+            ))
             or row_date != latest_date
             or epoch_start is None
         )
@@ -1034,18 +1052,24 @@ def board_observation(state, args, board, observed):
             binding[3] if binding and len(binding) >= 4 else None
         )
         if (
-            completed_direction is None and completed_version == version_key
+            completed_direction is None and same_class_version(
+                completed_version, completed_date, version_key, row_date,
+            )
             and completed_date == row_date and state.get("page_timestamp") == current
             and not scope_unverified and order == latest_order and history[-1] == entry
         ):
             _, prior_scope, _ = direction_epoch_state(history[:-1])
-            if prior_scope[1:] == (tuple(version_key), row_date):
+            if prior_scope[2] == row_date and same_class_version(
+                prior_scope[1], prior_scope[2], tuple(version_key), row_date,
+            ):
                 completed_direction = prior_scope[0]
         completed_invalidated = (
             completed_direction is not None
             and (
                 latest_direction != completed_direction
-                or completed_version not in (None, latest_version)
+                or (completed_version is not None and not same_class_version(
+                    completed_version, completed_date, latest_version, latest_date,
+                ))
                 or completed_date not in (None, latest_date)
                 or (
                     completed_manifest_at is not None
@@ -1060,7 +1084,10 @@ def board_observation(state, args, board, observed):
             pending is not None
             and (
                 latest_direction != pending.get("direction")
-                or pending.get("version") not in (None, latest_version)
+                or (pending.get("version") is not None and not same_class_version(
+                    pending["version"], pending.get("row_date"),
+                    latest_version, latest_date,
+                ))
                 or pending.get("row_date") not in (None, latest_date)
                 or epoch_start is None
                 or instant(pending["observed_at"]) < epoch_start
@@ -1131,9 +1158,6 @@ def board_observation(state, args, board, observed):
             "changed_classes": [],
         }
     if current != previous:
-        for name, version in list(state.get("completed", {}).items()):
-            if version[0] == "page":
-                clear_completion(state, scope, name)
         state.update(
             page_timestamp=current, advanced=previous is not None,
             prior_classes=old_versions, class_versions={},
@@ -1159,8 +1183,11 @@ def board_observation(state, args, board, observed):
                 continue
             key = class_version_key(row, current)
             row_date = valid_date(row.get("row_date"))
-            version_changed = key != progress["version"] and (
-                key[0] == "class" or progress["version"][0] == "page"
+            version_changed = (
+                (key[0] == "class" or progress["version"][0] == "page")
+                and not same_class_version(
+                    key, row_date, progress["version"], progress["row_date"],
+                )
             )
             if version_changed or row_date not in (None, progress["row_date"]) or (
                 settled_indicator(row) and not parent_temperature_eligible(
@@ -1241,12 +1268,15 @@ def board_observation(state, args, board, observed):
             has_verified_date_conflict(board, row, args.day, updated, observed)
         ):
             reason = "date_conflict"
+        # A prior selection alone resumes only under its original key.
+        prior_selection = prior_pending.get(name, {})
+        same_selection = (
+            prior_selection.get("version"), prior_selection.get("row_date"),
+        ) == (key, row_date)
         class_decisions.append(class_drilldown_decision(
             state, board, row, args.day, updated, observed, key=key, update=update,
             require_temperature=require_temperature, candidate=candidate,
-            reason=reason, resuming=progress is not None or pending_class_matches(
-                prior_pending.get(name, {}), key, row_date,
-            ),
+            reason=reason, resuming=progress is not None or same_selection,
         ))
     scope["pending_candidates"] = candidates.copy()
     scope["passive_rank_classes"] = sorted(passive & rows_by_name.keys())
@@ -2161,9 +2191,9 @@ def layer1_prior_members(args, name, candidate, observed):
             if (
                 scan["group"] != name or at >= observed
                 or scan["row_date"] > candidate["row_date"]
-                or (not complete and report_day == args.day and (
-                    scan["version"], scan["row_date"],
-                ) == (candidate["version"], candidate["row_date"]))
+                or (not complete and report_day == args.day
+                    and scan["row_date"] == candidate["row_date"]
+                    and same_scan_version(scan, candidate))
                 or (report_day != args.day and not complete)
             ):
                 continue
@@ -2300,7 +2330,10 @@ def member_watermark_scope(candidate):
 
 def member_watermark(scope, name, candidate):
     previous = scope.get("member_watermarks", {}).get(name, {})
-    if previous.get("scope") == member_watermark_scope(candidate):
+    saved, current = previous.get("scope"), member_watermark_scope(candidate)
+    if saved and saved[1:] == current[1:] and same_class_version(
+        saved[0], saved[1], current[0], current[1],
+    ):
         return previous
     return {}
 
@@ -2319,16 +2352,20 @@ def record_member_watermark(
         }
 
 
+def candidate_in_epoch(candidate):
+    epoch = candidate.get("epoch_scope")
+    return epoch is not None and epoch[0] == candidate.get("direction") and (
+        pending_class_matches(candidate, epoch[1], epoch[2])
+    )
+
+
 def subpool_observation(state, scope, args, payload, candidate, page_stamp, observed):
     if candidate.get("parent_temperature_verified") is not True:
         return {"status": "unverified", "complete": False}
     direction_since = instant(candidate.get("direction_since"))
     if direction_since is not None and observed < direction_since:
         return {"status": "unverified", "complete": False}
-    epoch_scope = candidate.get("epoch_scope")
-    if epoch_scope is not None and epoch_scope != [
-        candidate["direction"], candidate["version"], candidate["row_date"],
-    ]:
+    if candidate.get("epoch_scope") is not None and not candidate_in_epoch(candidate):
         return {"status": "unverified", "complete": False}
     name, page = payload["group"], payload["page"]
     directory = page == CLASS_COMPONENTS
@@ -2558,9 +2595,7 @@ def members_observation(state, args, payload, observed):
     if (
         page == CLASS_COMPONENTS and direct_class_needs_direction(payload)
         and candidate.get("parent_temperature_verified") is True
-        and candidate.get("epoch_scope") == [
-            candidate.get("direction"), candidate["version"], candidate["row_date"],
-        ]
+        and candidate_in_epoch(candidate)
         and (direction_since := instant(candidate.get("direction_since"))) is not None
         and observed >= direction_since
     ):
@@ -3320,8 +3355,10 @@ def eligible_observations(
                 parent = parents_at[at].get(record["group"])
                 if (
                     parent and parent.get("direction_since")
-                    and parent["version_key"] == version
-                    and parent["row_date"] == row_date
+                    and parent.get("row_date") == row_date
+                    and same_class_version(
+                        parent["version_key"], parent["row_date"], version, row_date,
+                    )
                 ):
                     class_direction = verified_parent_direction(parent)
                 if class_direction is None and members:
@@ -3555,7 +3592,8 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
         for row in record["rows"]:
             name, row_date = row["name"], row.get("row_date")
             row_key = tuple(class_version_key(row, page))
-            first_rows.setdefault((name, *row_key, row_date), at)
+            row_scope = version_scope(row_key, row_date)
+            first_rows.setdefault((name, row_scope, row_date), at)
             seen[name] = row | {"version_key": list(row_key), "page_timestamp": page}
             if (
                 board_text(row.get("source"))
@@ -3609,7 +3647,10 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
                     )
                 )
                 changed = existing is not None and (
-                    version != existing["version_key"]
+                    not same_class_version(
+                        version, row_date,
+                        existing["version_key"], existing.get("row_date"),
+                    )
                     or (row_date is not None and row_date != existing.get("row_date"))
                 )
                 returned = (
@@ -3617,7 +3658,7 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
                     and board_text(row.get("source"))
                 )
                 if record is baseline or usable or changed or returned:
-                    first = first_rows[name, *version, row_date]
+                    first = first_rows[name, version_scope(version, row_date), row_date]
                     if (
                         daily_delivery and existing and not record["complete"]
                         and version[0] == "page"
@@ -3633,8 +3674,10 @@ def project_visual_board(boards, report_day, *, daily_delivery=False):
         )
         if (
             since is not None and direction == verified_parent_direction(row)
-            and version == tuple(row["version_key"])
             and row_date == row.get("row_date")
+            and same_class_version(
+                version, row_date, tuple(row["version_key"]), row.get("row_date"),
+            )
         ):
             row["direction_since"] = since
     # Calendar proof follows observation order independently of the visual roster.
@@ -4014,8 +4057,8 @@ def project_subpool_coverage(
                     "raw_members" in record
                     or record.get("member_targets") == scan.get("member_targets")
                 )
-                and all(record[field] == scan[field]
-                        for field in ("group", "version", "row_date"))
+                and same_scan_version(record, scan)
+                and all(record[field] == scan[field] for field in ("group", "row_date"))
                 and record["manifest_page_timestamp"] == manifest_page
                 and record["manifest_observed_at"] == manifest_at
                 and floor_valid(record)
@@ -4051,8 +4094,9 @@ def project_subpool_coverage(
         leaf = matched[name]
         readings = [
             record for record in subpool_scans
-            if all(record.get(field) == leaf.get(field) for field in (
-                "group", "subpool", "version", "row_date", "subpool_identity",
+            if same_scan_version(record, leaf)
+            and all(record.get(field) == leaf.get(field) for field in (
+                "group", "subpool", "row_date", "subpool_identity",
                 "manifest_observed_at", "manifest_page_timestamp", "member_targets",
             )) and subpool_directory_scope(record) == subpool_directory_scope(leaf)
         ]
@@ -4261,7 +4305,10 @@ def project_visual_classes(
         direction_since = instant(parent.get("direction_since")) if parent else None
         bound = [
             scan for scan in readings
-            if parent and scan["version"] == parent["version_key"]
+            if parent and same_class_version(
+                scan["version"], scan["row_date"],
+                parent["version_key"], parent.get("row_date"),
+            )
             and scan["row_date"] == parent.get("row_date")
             and (
                 "raw_complete" in scan or "member_targets" not in parent
@@ -4270,7 +4317,7 @@ def project_visual_classes(
         ]
         latest = readings[-1]
         scope_readings = bound or [
-            scan for scan in readings if scan["version"] == latest["version"]
+            scan for scan in readings if same_scan_version(scan, latest)
             and scan["row_date"] == latest["row_date"]
         ]
         latest_targets = scope_readings[-1].get("member_targets")
@@ -4386,8 +4433,9 @@ def project_visual_classes(
                 )
                 and all(
                     record[field] == scan[field]
-                    for field in ("group", "version", "row_date")
+                    for field in ("group", "row_date")
                 )
+                and same_scan_version(record, scan)
                 and record.get("manifest_page_timestamp", record["page_timestamp"])
                 == manifest_page
                 and record.get("manifest_observed_at", manifest_at) == manifest_at
@@ -4445,8 +4493,9 @@ def project_visual_classes(
             for series_name, leaf in matched_series_scans.items():
                 series_readings = [
                     record for record in series_scans
-                    if all(record.get(field) == leaf.get(field) for field in (
-                        "group", "series", "version", "row_date",
+                    if same_scan_version(record, leaf)
+                    and all(record.get(field) == leaf.get(field) for field in (
+                        "group", "series", "row_date",
                         "series_identity", "member_targets",
                     ))
                     and record.get(
@@ -5298,9 +5347,12 @@ def sync_daily_json_from_hourly(
                     or (reason == "already_completed"
                         and gap["reason"] == "pending_rescan")
                     for gap in prior.get("gaps", ())
+                ) and same_class_version(
+                    prior.get("version_key"), prior.get("data_date"),
+                    snapshot["version_key"], snapshot["data_date"],
                 ) and all(
                     prior.get(field) == snapshot[field]
-                    for field in ("version_key", "data_date", "direction")
+                    for field in ("data_date", "direction")
                 )
                 needs_rescan = any(
                     gap["reason"] == "pending_rescan" for gap in snapshot["gaps"]
@@ -5323,7 +5375,10 @@ def sync_daily_json_from_hourly(
                 _, (version, row_date, _, direction), reason = checkpoint
                 at = instant(payload["observed_at"])
                 if (
-                    snapshot["version_key"] != version
+                    not same_class_version(
+                        snapshot["version_key"], snapshot["data_date"],
+                        version, row_date,
+                    )
                     or snapshot["data_date"] != row_date
                     or (snapshot["direction"] is not None
                         and snapshot["direction"] != direction)
@@ -5365,8 +5420,9 @@ def checkpoint_stop_binding(args, scope, store, payload):
         return None
     epoch = binding.get("checkpoint_transition", {}).get("binding")
     if store.binding is not None and (
-        tuple(store.binding[:2]) != scope_version
-        or epoch is not None and store.binding != epoch
+        store.binding[1] != scope_version[1]
+        or not same_class_version(*store.binding[:2], *scope_version)
+        or epoch is not None and not same_checkpoint_binding(epoch, store.binding)
     ):
         return None
     current = store.load(scope)
@@ -5483,7 +5539,7 @@ def apply_retained_class(state, scope, name, candidate, manifest, evidence, deci
     manifest_page = pages(manifest)
     leaves = [scan for bucket in ("series_observations", "subpool_observations")
               for scan in evidence.get(bucket, ()) if scan["group"] == name
-              and raw_scan_complete(scan) and scan["version"] == manifest["version"]
+              and raw_scan_complete(scan) and same_scan_version(scan, manifest)
               and scan["row_date"] == manifest["row_date"]
               and scan.get("member_targets") == manifest.get("member_targets")
               and scan.get("manifest_observed_at") == at

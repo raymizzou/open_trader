@@ -5076,7 +5076,8 @@ def same_day_revision_fixture(
     elif gap == "flipped_direction":
         current_btc.update(strength=90, temperature="热")
     elif gap == "different_page":
-        current_btc["version_key"] = ["page", f"{day}T10:45:00+08:00"]
+        page = f"{day}T10:45:00+08:00"
+        current_btc.update(page_timestamp=page, version_key=["page", page])
     elif gap == "future_capture":
         old_scan["observed_at"] = f"{day}T11:30:00+08:00"
     elif gap == "wrong_market_day":
@@ -5265,11 +5266,15 @@ def test_revision_rejects_stale_or_untrusted_prior_evidence(host, gap):
         assert result.returncode == 2 and not case.output_root.exists()
         return
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["visual_rebound_classes"] == []
+    expected = ["BTC"] if gap == "different_page" else []
+    assert json.loads(result.stdout)["visual_rebound_classes"] == expected
     result = json.loads((case.output / "visual-session.json").read_bytes())
-    assert not result.get("rebound_classes")
+    assert list(result.get("rebound_classes") or {}) == expected
     assert result["classes"]["香港ETF"]["status"] == "complete"
-    assert result["classes"].get("BTC", {}).get("complete") is not True
+    if gap == "different_page":
+        assert result["classes"]["BTC"] == case.prior_session["classes"]["BTC"]
+    else:
+        assert result["classes"].get("BTC", {}).get("complete") is not True
 
 
 @pytest.mark.parametrize("gap", [
@@ -5423,17 +5428,18 @@ def freeze_staged_visual(host, case, **pool_updates):
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("change", "retained"),
     [
-        {},
-        {"version": "new"},
-        {"strength": 12},
-        {"strength": 90, "temperature": "热"},
-        {"temperature": "凉"},
-        {"signals": []},
+        ({}, True),
+        ({"version": "new"}, False),
+        ({"strength": 12}, True),
+        ({"strength": 90, "temperature": "热"}, True),
+        ({"temperature": "凉"}, True),
+        ({"signals": []}, True),
     ],
+    ids=["change0", "change1", "change2", "change3", "change4", "change5"],
 )
-def test_rebound_class_respects_current_pool_changes(host, change):
+def test_rebound_class_respects_current_pool_changes(host, change, retained):
     from trend_v3.paper_approval import wave_readiness
 
     case = same_day_revision_fixture(host)
@@ -5447,8 +5453,42 @@ def test_rebound_class_respects_current_pool_changes(host, change):
     }
     artifacts, pool = freeze_staged_visual(host, case, board_observations=[board])
     wave = wave_readiness(case.day, artifacts, datetime.fromisoformat(at), [pool])
-    assert wave["ready_classes"] == (["香港ETF"] if change else ["BTC", "香港ETF"])
-    assert wave["pending_drill_classes"] == (["BTC"] if change else [])
+    assert wave["ready_classes"] == (["BTC", "香港ETF"] if retained else ["香港ETF"])
+    assert wave["pending_drill_classes"] == ([] if retained else ["BTC"])
+
+
+def test_frozen_rebound_class_stays_ready_across_same_data_day_page_refresh(host):
+    from test_paper_entry import private_input
+
+    from trend_v3.paper_approval import wave_readiness
+
+    case = same_day_revision_fixture(host)
+    btc, hk = case.current["board"]["rows"]
+    first = {
+        "rows": [btc, hk], "complete": True, "page_timestamp": btc["page_timestamp"],
+        "observed_at": f"{case.day}T11:06:00+08:00",
+    }
+    artifacts, pool = freeze_staged_visual(host, case, board_observations=[first])
+    _, selection, info = artifacts
+    assert selection["visual_rebound_classes"] == ["BTC"]
+    now = datetime.fromisoformat(info["cutoff"])
+    before = wave_readiness(case.day, artifacts, now, [pool])
+    assert before["openings_ready"]
+    assert before["ready_classes"] == ["BTC", "香港ETF"]
+    assert before["pending_drill_classes"] == []
+
+    new_page = f"{case.day}T11:07:00+08:00"
+    refreshed = first | {
+        "page_timestamp": new_page, "observed_at": f"{case.day}T11:08:00+08:00",
+    }
+    original = json.loads(pool.read_bytes())
+    private_input(pool.parent, pool.name, original | {
+        "board_observations": [first, refreshed],
+    })
+    after = wave_readiness(case.day, artifacts, now, [pool])
+    assert after["ready_classes"] == ["BTC", "香港ETF"]
+    assert after["pending_drill_classes"] == []
+    assert after["openings_ready"]
 
 
 @pytest.mark.parametrize("child_kind", ["subpool", "series"])
@@ -5635,8 +5675,9 @@ def test_manual_revision_accepts_verified_new_class_beside_rebound(host, gap):
     wave = wave_readiness(
         case.day, artifacts, datetime.fromisoformat(info["cutoff"]), [pool]
     )
-    assert wave["ready_classes"] == (["BTC", "香港ETF"] if gap is None else ["BTC"])
-    assert wave["pending_drill_classes"] == ([] if gap is None else ["香港ETF"])
+    wait_for_hk = gap == "fresh_stale"
+    assert wave["ready_classes"] == (["BTC"] if wait_for_hk else ["BTC", "香港ETF"])
+    assert wave["pending_drill_classes"] == (["香港ETF"] if wait_for_hk else [])
 
 
 @pytest.mark.parametrize(("blocker", "reason"), [

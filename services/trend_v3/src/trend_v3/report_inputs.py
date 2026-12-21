@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from . import daily_class_store
+from .class_versions import same_scan_version
 from .collection_recovery import (
     POOL_KINDS,
     capture_bytes,
@@ -265,7 +266,7 @@ def _component_page(visual, parent, scan, direction, edition, cards):
             row
             for row in reversed(visual.get("member_observations", ()))
             if row["group"] == parent["name"]
-            and row["version"] == scan.get("version")
+            and same_scan_version(row, scan)
             and row["observed_at"] == scan.get("observed_at")
             and row["row_date"] == parent["row_date"]
             and row.get("raw_complete")
@@ -282,7 +283,7 @@ def _component_page(visual, parent, scan, direction, edition, cards):
             (row["subpool"], row["observed_at"]): row
             for row in visual.get("subpool_observations", ())
             if row["group"] == parent["name"]
-            and row["version"] == latest["version"]
+            and same_scan_version(row, latest)
             and row["row_date"] == latest["row_date"]
         }
         readings = [available[tuple(leaf)] for leaf in scan["component_leaves"]]

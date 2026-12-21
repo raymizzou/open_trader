@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
+from .class_versions import same_class_version, same_scan_version
 from .market_calendars import builtin_applicability, cash_calendar_market
 from .paper_authority import (
     HEX_SHA,
@@ -29,7 +30,6 @@ from .paper_evidence import (
     instant,
     option_series_opening_eligible,
     parent_temperature_direction_ok,
-    parse_row_signals,
     target,
     text,
 )
@@ -135,7 +135,8 @@ def matches_projection(row, scope, start, cutoff):
         cash_calendar_market(row.get("market")) == market
         and row.get("row_date") == data_date
         and parent_direction(row) == direction
-        and row.get("version_key", version) == version
+        and same_class_version(row.get("version_key", version), row.get("row_date"),
+                               version, data_date)
         and row.get("indicator") in (None, "green")
         and row.get("state", "verified") == "verified"
         and not any(row.get(key) for key in ("withdrawn", "removed", "pending_rescan"))
@@ -411,7 +412,7 @@ def confirmed_children(manifest, direction, leaves, *, later_manifests=()):
             or leaf.get("complete") is not True
             or scan_has_identity_conflict(leaf)
             or leaf.get("withdrawn")
-            or leaf.get("version") != manifest.get("version")
+            or not same_scan_version(leaf, manifest)
             or leaf.get("manifest_observed_at") != manifest_at
             or leaf.get("manifest_page_timestamp") != manifest_page
             or leaf.get("member_targets") != manifest.get("member_targets")
@@ -462,7 +463,8 @@ def complete_class(visual, row, name, scope, start, cutoff):
                 "withdrawn",
             )
         )
-        or active.get("version") != version
+        or not same_class_version(active.get("version"), active.get("row_date"),
+                                  version, data_date)
         or active.get("row_date") != data_date
         or active.get("direction", direction) != direction
         or not (page and observed and start <= observed <= cutoff and page <= observed)
@@ -482,7 +484,8 @@ def complete_class(visual, row, name, scope, start, cutoff):
                 )
             if (
                 scan.get("row_date") != data_date
-                or scan.get("version") != version
+                or not same_class_version(scan.get("version"), scan.get("row_date"),
+                                          version, data_date)
                 or cash_calendar_market(scan.get("market", market)) != market
                 or scan.get("direction", direction) != direction
             ):
@@ -701,11 +704,14 @@ def staged_revision(root, previous, candidate, output):
         try:
             scope = parent_scope(row, start, cutoff)
             prior_row = old_rows[name]
+            market, row_date, version, direction = scope
+            prior_market, prior_date, prior_version, prior_direction = parent_scope(
+                prior_row, start, old_cutoff,
+            )
             if (
-                parent_scope(prior_row, start, old_cutoff) != scope
-                or decimal(prior_row["strength"]) != decimal(row["strength"])
-                or prior_row.get("temperature") != row.get("temperature")
-                or parse_row_signals(prior_row) != parse_row_signals(row)
+                (prior_market, prior_date, prior_direction)
+                != (market, row_date, direction)
+                or not same_class_version(prior_version, prior_date, version, row_date)
                 or not matches_projection(official[name], scope, start, old_cutoff)
                 or scope[1] != current_target(current, scope[0], report_date)
                 or scope[1] != current_target(old, scope[0], report_date)

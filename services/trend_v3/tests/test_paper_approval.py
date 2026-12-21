@@ -1703,9 +1703,8 @@ def test_required_scan_follows_current_archived_parent_version_and_changes(
     artifacts = (projection, {}, {"revision": "v02", "cutoff": NOW.isoformat()})
     _wave_pool(service, board_observations=boards, member_observations=[scan])
     inspection = service.evaluate_wave_readiness(DAY, artifacts, None, NOW)
-    assert not inspection["wave_ready"] and inspection["pending_drill_classes"] == [
-        "港股"
-    ]
+    assert inspection["wave_ready"] is (not new_version)
+    assert inspection["pending_drill_classes"] == (["港股"] if new_version else [])
     fresh = scan | {
         "observed_at": NOW.isoformat(),
         "version": ["class", changed["version"]],
