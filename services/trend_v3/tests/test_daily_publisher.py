@@ -333,10 +333,12 @@ def test_board_change_calls_formal_entry(publisher_case, change):
         "public_release",
         "private_pin",
         "pending",
+        "launch",
     ],
 )
-def test_skip_requires_matching_published_state(publisher_case, boundary):
+def test_skip_requires_matching_published_state(publisher_case, boundary, monkeypatch):
     import daily_publisher
+    import test_daily_class_json
 
     home, reports, evidence, run, publish, release, parent = publisher_case
     submit_boards(run, parent)
@@ -344,6 +346,8 @@ def test_skip_requires_matching_published_state(publisher_case, boundary):
     assert publish(at())["revision"] == "v01"
     state_path = fixture_state(home) / f"{DAY}.publisher.json"
     state = read_json(state_path)
+    launch_path = fixture_state(home) / f"{DAY}.launch.json"
+    owner = read_json(launch_path)
     pin, private_pin = PIN, PRIVATE_PIN
     if boundary == "missing_facts":
         state["revision"].pop("collection_facts", None)
@@ -377,6 +381,19 @@ def test_skip_requires_matching_published_state(publisher_case, boundary):
         )
     if boundary == "pending":
         (evidence / DAY / "publication-pending.json").write_text("opaque")
+    if boundary == "launch":
+        prior = {key: owner[key] for key in ("launch", "tab", "terminal")}
+        owner = owner | {
+            "launch": "e" * 32,
+            "tab": "replacement-tab",
+            "terminal": "t2",
+            "created_ms": int(at().timestamp() * 1000),
+            "prior_launches": [
+                prior | {"session": None, "replaced_at": at().isoformat()}
+            ],
+        }
+        atomic_private(launch_path, json.dumps(owner).encode())
+        monkeypatch.setattr(test_daily_class_json, "NEW", owner["launch"])
 
     before = read_capture_watermark(reports, evidence, DAY)
     submit_held_observation(run, "17:41")
@@ -389,7 +406,9 @@ def test_skip_requires_matching_published_state(publisher_case, boundary):
     )
     assert (result["status"], len(publisher_calls(reports))) == ("published", 2)
     assert result["revision"] == ("v02" if boundary == "pointer_ahead" else "v01")
-    assert "collection_facts" in read_json(state_path)["revision"]
+    revision = read_json(state_path)["revision"]
+    assert "collection_facts" in revision
+    assert revision["launch"] == owner["launch"]
 
 
 def test_held_observation_does_not_call_formal_entry(publisher_case):

@@ -375,6 +375,7 @@ def publish_day(home, day, now, *, pin, service, deadline=None, owner=None):
                 and current_revision.get("status") == "published"
                 and current_revision.get("release") == pin
                 and current_revision.get("private_entry") == private_pin
+                and current_revision.get("launch") == owner["launch"]
                 and current_revision.get("collection_facts") == facts
                 and (latest := _previous(index))
                 and latest == current_revision.get("version")
@@ -423,6 +424,7 @@ def publish_day(home, day, now, *, pin, service, deadline=None, owner=None):
         "version": published,
         "release": pin,
         "private_entry": private_pin,
+        "launch": owner["launch"],
         "processed_at": datetime.now(TAIPEI).isoformat(),
         "collection_facts": facts,
     }
