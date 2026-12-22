@@ -77,6 +77,7 @@ from trend_v3.market_calendars import (  # noqa: E402
     market_component_floor,
 )
 from trend_v3.paper_authority import (  # noqa: E402
+    HEX_SHA,
     REVISION,
     latest_report,
     private_bytes,
@@ -128,6 +129,16 @@ def instant(value):
         return observed.astimezone(TAIPEI) if observed.utcoffset() is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def collector_release_identity():
+    release = Path(__file__).resolve().parents[3].parent.parent
+    if (
+        release.parent.parts[-3:] == (".config", "trend-animals", "skill-releases")
+        and HEX_SHA.fullmatch(release.name)
+    ):
+        return release.name
+    return None
 
 
 def visual_scope(board):
@@ -950,10 +961,15 @@ def board_observation(state, args, board, observed):
         return empty | {"status": "older_version"}
     record_verified_visual(state, observed)
     scope = write_probe_scope(state, args)
-    if state.get("completed_day") != args.day:
+    release = collector_release_identity()
+    release_changed = release is not None and state.get("completed_release") != release
+    if state.get("completed_day") != args.day or release_changed:
         for name in list(state.get("completed", {})):
             clear_completion(state, scope, name)
         state["completed_day"] = args.day
+    if release_changed:
+        state["completed_release"] = release
+        state["release_since"] = observed.isoformat()
     settled_header = board.get("page_indicator") in (None, "green")
     if not settled_header:
         record_unsettled_header(scope, observed)
@@ -2573,8 +2589,11 @@ def crypto_page_key(prefix, parts):
 
 
 def crypto_page_scope(candidate):
-    return [candidate["version"], candidate["row_date"],
-            candidate.get("direction_since"), candidate["direction"]]
+    binding = [candidate["version"], candidate["row_date"],
+               candidate.get("direction_since"), candidate["direction"]]
+    if release := collector_release_identity():
+        binding.append(release)
+    return binding
 
 
 def crypto_continuity_start(history):
@@ -2728,11 +2747,12 @@ def crypto_bound_progress(
         if (
             record["task_id"] != "root" or not record["complete"]
             or previous[1] != binding[1] or previous[3] != binding[3]
+            or previous[4:] != binding[4:]
             or instant(record["observed_at"]) < continuous_since
             or same_checkpoint_binding(previous, binding)
         ):
             continue
-        version, row_date, since, direction = previous
+        version, row_date, since, direction = previous[:4]
         prior = {
             "version": version, "row_date": row_date,
             "direction_since": since, "direction": direction,
@@ -2747,6 +2767,25 @@ def crypto_bound_progress(
     return progress, readings
 
 
+def btc_checkpoint_scope(scope):
+    return isinstance(scope, str) and re.fullmatch(r"BTC/(?:root|t[0-9a-f]{12})", scope)
+
+
+def current_btc_checkpoint_stop(args, release):
+    evidence = args.state.parent
+    committed = committed_operation_binding(evidence.parent, evidence, args.day, "BTC")
+    if committed is not None:
+        binding, _ = committed
+        operation = binding.get("operation_proof", {})
+        if operation.get("action") == "checkpoint" and btc_checkpoint_scope(
+            operation.get("scope_key"),
+        ):
+            epoch = binding["checkpoint_transition"]["binding"]
+            if epoch[4:] == ([release] if release is not None else []):
+                return binding
+    return None
+
+
 def crypto_live_progress(
     args, candidate, observed, records=None, *,
     checkpoint=None, continuous_since=None, include_committed_stops=False,
@@ -2756,15 +2795,9 @@ def crypto_live_progress(
         args, "unsealed_commit", False,
     ):
         evidence = args.state.parent
-        committed = committed_operation_binding(
-            evidence.parent, evidence, args.day, "BTC",
-        )
-        binding = committed[0] if committed is not None else {}
-        operation = binding.get("operation_proof", {})
-        scope = operation.get("scope_key") or ""
-        if operation.get("action") == "checkpoint" and re.fullmatch(
-            r"BTC/(?:root|t[0-9a-f]{12})", scope,
-        ):
+        if binding := current_btc_checkpoint_stop(args, collector_release_identity()):
+            operation = binding["operation_proof"]
+            scope = operation["scope_key"]
             checkpoint_binding = binding["checkpoint_transition"]["binding"]
             store = PageCheckpointStore(evidence, args.day, binding=checkpoint_binding)
             saved = store.load(scope)
@@ -5178,6 +5211,9 @@ def probe_scan_reason(state, args, payload, updated, observed, launched_at):
             return "board_count_changed"
     if not matches_board_head(payload.get("rows"), baseline["rows"], current):
         return "board_head_changed"
+    release = collector_release_identity()
+    if release is not None and state.get("completed_release") != release:
+        return "release_changed"
 
     require_temperature = any("temperature" in row for row in baseline["rows"])
     eligible_classes = {
@@ -5999,7 +6035,8 @@ def sync_daily_json_from_hourly(
                 ):
                     continue
             elif action == "checkpoint":
-                _, (version, row_date, _, direction), reason = checkpoint
+                _, binding, reason = checkpoint
+                version, row_date, _, direction = binding[:4]
                 at = instant(payload["observed_at"])
                 if (
                     not same_class_version(
@@ -6034,7 +6071,7 @@ def checkpoint_scope_class(scope):
     return scope.split("/", 1)[0] if scope else None
 
 
-def checkpoint_stop_binding(args, scope, store, payload):
+def checkpoint_stop_binding(args, scope, store, payload, release):
     reports, evidence = args.state.parent.parent, args.state.parent
     name = checkpoint_scope_class(scope)
     if getattr(args, "unsealed_commit", False):
@@ -6047,6 +6084,8 @@ def checkpoint_stop_binding(args, scope, store, payload):
     if operation.get("action") != "checkpoint" or operation.get("scope_key") != scope:
         return None
     epoch = binding.get("checkpoint_transition", {}).get("binding")
+    if btc_checkpoint_scope(scope) and epoch[4:] != ([release] if release else []):
+        return None
     if store.binding is not None and (
         store.binding[1] != scope_version[1]
         or not same_class_version(*store.binding[:2], *scope_version)
@@ -6070,17 +6109,29 @@ def checkpoint_state_digest(state):
 def checkpoint_command(args, payload, state=None):
     target = daily_checkpoint_target(args, payload, state) if state else None
     binding = target[1] if target else None
-    store = PageCheckpointStore(args.state.parent, args.day, binding=binding)
+    release = collector_release_identity()
+    store = PageCheckpointStore(
+        args.state.parent, args.day, binding=binding,
+        btc_release_tail=[release] if release is not None else [],
+    )
     scope = args.scope_key
     if args.op == "status":
         evidence = args.state.parent
         ahead = inspect_unsealed_commit(evidence.parent, evidence, args.day)
         if ahead and (scope is None or checkpoint_scope_class(scope) in ahead):
             raise DailyJsonCorruptError("daily class JSON is ahead of its watermark")
-        for key in (scope,) if scope else store.list_scopes():
-            checkpoint_stop_binding(args, key, store, payload)
-        return store.load(scope) if scope else {"scopes": store.list_scopes()}
-    pending = checkpoint_stop_binding(args, scope, store, payload)
+        if scope:
+            checkpoint_stop_binding(args, scope, store, payload, release)
+            return store.load(scope)
+        scopes = store.list_scopes()
+        checks = set(scopes)
+        # A committed stop can await synchronization even without a current file.
+        if release is not None and (stop := current_btc_checkpoint_stop(args, release)):
+            checks.add(stop["operation_proof"]["scope_key"])
+        for key in sorted(checks):
+            checkpoint_stop_binding(args, key, store, payload, release)
+        return {"scopes": scopes}
+    pending = checkpoint_stop_binding(args, scope, store, payload, release)
     if target is None and args.op in {"record", "skip"} and store.has_binding(scope):
         existing = store.load(scope)
         if args.op == "record" and "step_key" in payload:
@@ -6255,6 +6306,9 @@ def reuse_command(state, args, payload, observed, launched_at):
              and instant(active["observed_at"]) <= observed)
     scope = read_probe_scope(state, args)
     parents = {row["name"]: row for row in board["rows"]}
+    release = collector_release_identity()
+    release_changed = release is not None and state.get("completed_release") != release
+    release_since = instant(state.get("release_since")) if release is not None else None
     for name, decision in plan["classes"].items():
         parent = parents.get(name, {})
         if is_btc_class(name, parent.get("market")):
@@ -6297,6 +6351,13 @@ def reuse_command(state, args, payload, observed, launched_at):
                 )
             continue
         proof = classes.get(name, {})
+        proof_time = instant(proof.get("observed_at")) if release_since else None
+        if release_changed or (proof_time and proof_time < release_since):
+            decision.update(
+                action="collect",
+                subpools=dict.fromkeys(decision["subpools"], "collect"),
+            )
+            continue
         if not proof.get("raw_coverage_complete"):
             decision["action"] = "collect"
         completed = proof.get("subpool_coverage", {}).get("completed_subpools", ())

@@ -1,11 +1,15 @@
 """Exercise BTC page collection through the hourly command and committed readers."""
 
 import json
+import shutil
 from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_daily_class_json import class_snapshot
 from test_daily_tab_schedule import (
+    SERVICE,
     board,
     capture_command,
     group,
@@ -20,7 +24,10 @@ from test_daily_tab_schedule import (
 )
 from test_t1_class_drilldown_gate import visual as visual
 
+from trend_v3.collection_recovery import PageCheckpointStore
 from trend_v3.daily_class_store import (
+    DailyJsonCorruptError,
+    committed_operation_binding,
     read_capture_watermark,
     read_committed_capture,
     validate_class_snapshot,
@@ -1204,3 +1211,262 @@ def test_btc_risk_exclusion_survives_merging_the_same_identity(host):
         "read_only",
         [["BTC"], ["BTC", CAP]],
     )
+
+
+@pytest.fixture(scope="module")
+def simulated_btc_release(tmp_path_factory):
+    home = tmp_path_factory.mktemp("btc-release").resolve()
+    pin = "b" * 40
+    service = home / ".config/trend-animals/skill-releases" / pin / "services/trend_v3"
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
+    skill = Path(".agents/skills/trend-v3-daily-report")
+    for source in (Path("src"), skill):
+        shutil.copytree(SERVICE / source, service / source, ignore=ignore)
+    return home, pin, service
+
+
+def test_release_switch_rewalks_completed_btc_tree(simulated_btc_release, monkeypatch):
+    from trend_v3.report_inputs import build_report_inputs
+
+    home, pin, service = simulated_btc_release
+    host = make_scheduled_host(home, monkeypatch)
+    start(host)
+    root = submit(host, "BTC", [list_row(CAP)])
+    old_task = following(root)["task_id"]
+    assert enter(
+        host, root, CAP, [instrument("ETH", 20, clock="09:32")], clock="09:32"
+    )["complete"]
+    assert [row["instrument_id"] for row in candidate_rows(snapshot(host))] == ["ETH"]
+    assert committed(host)["watermark"]["completed_classes"] == ["BTC"]
+    pages = committed(host)["pool"]["crypto_page_observations"]
+    assert {len(row["binding"]) for row in pages} == {4}
+
+    monkeypatch.setattr(host.launcher, "SERVICE_ROOT", service)
+    new_launch(host)
+    assert Path(capture_command(host.actions.events[-1][1])[1]).is_relative_to(service)
+    switched = new_board(host, "10:01", btc_parent(version="v3"))
+    reasons = {row["name"]: row["reason"] for row in switched["class_decisions"]}
+    assert switched["candidates"] == ["BTC"], reasons
+    assert following(switched)["task_id"] == "root"
+    root = submit(
+        host,
+        "BTC",
+        [list_row(CAP)],
+        clock="10:02",
+        page_timestamp=time("10:01"),
+    )
+    assert not root["complete"] and following(root)["task_id"] == old_task
+    assert snapshot(host)["status"] == "interrupted"
+    assert committed(host)["watermark"]["completed_classes"] == []
+    assert not candidate_rows(snapshot(host))
+    assert enter(
+        host,
+        root,
+        CAP,
+        [instrument("RSR", 20, clock="10:03")],
+        clock="10:03",
+        page_timestamp=time("10:01"),
+    )["complete"]
+    saved = snapshot(host)
+    assert saved["status"] == "complete"
+    [item] = candidate_rows(saved)
+    assert item["instrument_id"] == "RSR" and item["observed_at"] == time("10:03:00")
+    assert committed(host)["watermark"]["completed_classes"] == ["BTC"]
+    pages = committed(host)["pool"]["crypto_page_observations"]
+    assert [record["binding"][4:] for record in pages] == [[], [], [pin], [pin]]
+
+    wake_path = host.state / "scheduled-slot.json"
+    wake = json.loads(wake_path.read_bytes())
+    slot = time("11:00")
+    host.write_private(wake_path, wake | {"slot": slot})
+    hourly = host.launcher.hourly_command(
+        host.root, DAY, wake["launch"], datetime.fromisoformat(slot)
+    )
+    host.actions.events.append((host.actions.events[-1][0], f"小时命令: {hourly}"))
+    repeated = new_board(host, "11:01", btc_parent(version="v4"))
+    assert repeated["class_decisions"][0]["reason"] == "already_completed"
+    assert snapshot(host) == saved
+    reports = host.root / "reports"
+    edition = build_report_inputs(
+        reports,
+        reports / "_evidence",
+        home / "btc-release-report",
+        day=DAY,
+        cutoff=time("11:05:00"),
+        launch=wake["launch"],
+        launched_at=f"{BASIS}T16:00:00+08:00",
+        revision="v01",
+        release=pin,
+        source_release=pin,
+    )
+    report = json.loads((edition / "reader-projection.json").read_bytes())
+    [btc] = report["short"]
+    assert [card["instrument_id"] for card in btc["direct"]] == ["RSR"]
+    frozen = json.loads((edition / "class-snapshots.json").read_bytes())
+    assert frozen["classes"]["BTC"] == saved
+    for field in ("local_strength", "signal_events", "trend"):
+        proof = report["collection"]["evidence"][f"/short/0/direct/0/{field}"]
+        assert proof["source"].startswith("class-snapshots.json#$.classes.BTC.")
+        assert proof["observed_at"] == item["observed_at"]
+
+
+@pytest.mark.parametrize("scenario", ["stored-status", "unsynchronized-stop"])
+def test_release_switch_ignores_prior_release_btc_checkpoints(
+    visual,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    scenario,
+):
+    old_pin, new_pin = "a" * 40, "b" * 40
+    current = old_pin if scenario == "stored-status" else None
+    monkeypatch.setattr(
+        visual, "collector_release_identity", lambda: current, raising=False
+    )
+    reports = tmp_path / "reports"
+    evidence = reports / "_evidence"
+    scope = "BTC/root"
+    args = SimpleNamespace(
+        day=DAY,
+        state=evidence / ".hourly-visual.json",
+        action="checkpoint",
+        op="status",
+        scope_key=scope,
+        slot=time("10:00"),
+        launch="b" * 32,
+    )
+    four = [["class", "v2"], BASIS, f"{BASIS}T16:01:00+08:00", "short"]
+    payload = {
+        "step_key": "scroll",
+        "reason": "synthetic timeout",
+        "observed_at": time("10:03:00"),
+        "hard_stop": True,
+    }
+
+    def checkpoint(op="status", key=scope, *, state=None, reading=None):
+        request = SimpleNamespace(**(vars(args) | {"op": op, "scope_key": key}))
+        return visual.checkpoint_command(request, reading or {}, state), request
+
+    def saved_path(key):
+        return evidence / DAY / "checkpoints" / (key.replace("/", "%") + ".json")
+
+    if scenario == "stored-status":
+        old = PageCheckpointStore(evidence, DAY, binding=[*four, old_pin])
+        legacy = PageCheckpointStore(evidence, DAY, binding=four)
+        latest = PageCheckpointStore(evidence, DAY, binding=[*four, new_pin])
+        migration = "BTC/t000000000001"
+        previous = "BTC/t000000000002"
+        ordinary = "港股/甲"
+        old.record_page(scope, 0, [{"identity": "old"}], expected_total=2)
+        retry_args = (scope, "scroll", "synthetic timeout")
+        assert not old.record_retry(*retry_args)["retry_cap_reached"]
+        assert old.record_retry(*retry_args, observed_at=time("09:35"))[
+            "retry_cap_reached"
+        ]
+        old.skip_scope(
+            previous, "synthetic hard stop", hard_stop=True, observed_at=time("09:35")
+        )
+        legacy.record_page(migration, 0, [{"identity": "legacy"}], expected_total=2)
+        legacy.record_page(ordinary, 0, [{"identity": "ordinary"}], expected_total=2)
+        assert checkpoint()[0]["skipped"] and len(checkpoint()[0]["pages"]) == 1
+        assert checkpoint(key=previous)[0]["hard_stop"]
+
+        current = new_pin
+        latest.record_page(
+            "BTC/t000000000003", 0, [{"identity": "new"}], expected_total=2
+        )
+        for key in (scope, migration, previous):
+            result, _ = checkpoint(key=key)
+            assert not result["skipped"] and not result["hard_stop"], result
+            assert result["pages"] == result["retries"] == []
+        assert checkpoint(key=None)[0]["scopes"] == ["BTC/t000000000003", ordinary]
+        assert checkpoint(key=ordinary)[0]["rows"] == [{"identity": "ordinary"}]
+        assert checkpoint(key="BTC/t000000000003")[0]["rows"] == [{"identity": "new"}]
+        before = saved_path(scope).read_bytes()
+        for op in ("record", "skip"):
+            late, _ = checkpoint(op, reading=payload)
+            assert late["pages"] == late["retries"] == [] and not late["hard_stop"]
+            assert saved_path(scope).read_bytes() == before
+        return
+
+    def capture_board(state, clock, launch, slot):
+        request = SimpleNamespace(
+            **(vars(args) | {"action": "board", "launch": launch, "slot": time(slot)})
+        )
+        value = visual.with_builtin_applicability(
+            board(f"{DAY}T{clock}", time(clock), [btc_parent()]),
+            DAY,
+            enabled=True,
+        )
+        at = visual.instant(value["observed_at"])
+        result = visual.board_observation(state, request, value, at)
+        ref = visual.archive_visual(request, value, result, at, None, at, state)
+        visual.sync_daily_json_from_hourly(request, value, result, state, ref)
+        return result
+
+    def commit_stop(state, reading):
+        stopped, request = checkpoint("skip", state=state, reading=reading)
+        assert stopped["hard_stop"] and request.checkpoint_write
+        visual.sync_daily_json_from_hourly(request, reading, stopped, state)
+        binding, _ = committed_operation_binding(reports, evidence, DAY, "BTC")
+        assert binding["checkpoint_transition"] == request.checkpoint_transition
+        return stopped, request
+
+    state = {}
+    old_launch = "a" * 32
+    assert (
+        following(capture_board(state, "09:30", old_launch, "09:00"))["task_id"]
+        == "root"
+    )
+    old_candidate = state["active"]["candidates"]["BTC"]
+    args.launch, args.slot = old_launch, time("09:00")
+    old_reading = payload | {"observed_at": time("09:33:00")}
+    checkpoint("record", state=state, reading=old_reading)
+    legacy_bytes = saved_path(scope).read_bytes()
+    _, request = commit_stop(state, old_reading | {"observed_at": time("09:34:00")})
+    assert len(request.checkpoint_transition["binding"]) == 4
+    assert saved_path(scope).read_bytes() == legacy_bytes
+
+    args.launch, args.slot = "b" * 32, time("10:00")
+    current = new_pin
+    board_args = SimpleNamespace(**(vars(args) | {"action": "board"}))
+    live, _ = visual.crypto_live_progress(
+        board_args,
+        old_candidate,
+        visual.instant(time("10:01")),
+    )
+    assert live["next"]["task_id"] == "root"
+    assert checkpoint()[0]["retries"] == []
+    assert checkpoint(key=None)[0]["scopes"] == []
+    assert (
+        following(capture_board(state, "10:01", args.launch, "10:00"))["task_id"]
+        == "root"
+    )
+    _, request = commit_stop(state, payload)
+    assert request.checkpoint_transition["binding"][4:] == [new_pin]
+    assert saved_path(scope).read_bytes() == legacy_bytes
+
+    active_candidate = state["active"]["candidates"]["BTC"]
+    observed = visual.instant(time("10:04"))
+    current = "c" * 40
+    live, _ = visual.crypto_live_progress(board_args, active_candidate, observed)
+    assert live["next"]["task_id"] == "root"
+    assert checkpoint()[0]["retries"] == []
+    assert checkpoint(key=None)[0]["scopes"] == []
+    current = new_pin
+
+    # The file is physically present, but its binding is from the previous release.
+    # The current committed stop must still be checked through each reader.
+    error = "committed checkpoint stop has not synchronized"
+    with pytest.raises(DailyJsonCorruptError, match=error):
+        visual.crypto_live_progress(board_args, active_candidate, observed)
+    for key in (scope, None):
+        with pytest.raises(DailyJsonCorruptError, match=error):
+            checkpoint(key=key)
+    retried, exact = checkpoint("skip", state=state, reading=payload)
+    assert (
+        retried["hard_stop"]
+        and exact.checkpoint_transition == request.checkpoint_transition
+    )
+    store, key, next_state = exact.checkpoint_write
+    store.commit_state(key, next_state)
+    assert checkpoint()[0]["hard_stop"]
