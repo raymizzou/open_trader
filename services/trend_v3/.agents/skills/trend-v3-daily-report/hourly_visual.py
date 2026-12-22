@@ -420,6 +420,28 @@ def with_builtin_applicability(payload, day, *, enabled):
     return payload | {"applicability": resolved}
 
 
+def with_crypto_member_codes(payload):
+    members = payload.get("members")
+    if not isinstance(members, list):
+        return payload
+    normalized = []
+    for row in members:
+        if isinstance(row, dict):
+            market = row.get("market")
+            kind = row.get("instrument_type")
+            instrument_id = row.get("instrument_id")
+            if (
+                row.get("code") in (None, "")
+                and board_text(market)
+                and BRIDGE_MARKETS.get(market, market) == "CRYPTO"
+                and observation_product(kind, "CRYPTO") == "crypto"
+                and board_text(instrument_id)
+            ):
+                row = row | {"code": instrument_id}
+        normalized.append(row)
+    return payload | {"members": normalized}
+
+
 def verified_market_targets(board, report_day, observed):
     scope = board.get("applicability")
     targets = scope.get("targets") if isinstance(scope, dict) else None
@@ -6394,6 +6416,9 @@ def main():
                     verify_live_frames(root, args, slot, payload, observed)
                 recovery = verify_interrupted_request(args, operation)
                 args.unsealed_commit = recovery
+            if args.action == "members":
+                # Recovery binds the original request before members are normalized.
+                payload = with_crypto_member_codes(payload)
             before = strict_json(json.dumps(state, ensure_ascii=False))
             paused = state.get("login_blocked") or login_blocker(payload)
             verified = False

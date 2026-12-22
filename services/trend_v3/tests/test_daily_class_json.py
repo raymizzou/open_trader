@@ -44,8 +44,10 @@ from test_daily_tab_schedule import host as host
 from test_t1_class_drilldown_gate import visual as visual
 
 from trend_v3 import daily_class_store
+from trend_v3.candidate_channel import classify_candidate_channel
 from trend_v3.collection_recovery import load_daily_pool, write_pool_record
 from trend_v3.daily_class_store import read_daily_json, upsert_class
+from trend_v3.market_calendars import builtin_applicability
 
 SKILL = SERVICE / ".agents/skills/trend-v3-daily-report"
 COMMODITIES = "商品期货"
@@ -2204,7 +2206,187 @@ def test_late_unbound_retry_leaves_active_checkpoint_unchanged(tmp_path):
     assert not (reports / DAY / f"{DAY}.json").exists()
 
 
-@pytest.mark.parametrize("pair", ["BTC/USDT", "CC.BTC/USDT", "CRYPTO.BTC/USDT"])
+def test_code_less_crypto_member_is_archived_and_exported_with_code(
+    tmp_path, visual,  # noqa: F811
+):
+    reports, run = hourly_command(tmp_path)
+    evidence = reports / "_evidence"
+    parent = group("BTC", market="CRYPTO", data_date=TRADE, strength=13,
+                   temperature="寒", version="v2")
+    payload = board(f"{TRADE}T17:31", STAMP, [parent])
+    del payload["applicability"]
+    assert run("board", payload)["candidates"] == ["BTC"]
+    row = member("XPL", market="CRYPTO", instrument_type="crypto", data_date=TRADE,
+                 strength=15, signals=["凉转寒"], detail_source="frames/XPL-detail.png")
+    live = run("members", membership(
+        "BTC", f"{TRADE}T17:32", [row], page_timestamp=STAMP, class_version="v2",
+        subpool_directory=False,
+    ))
+    assert live["complete"]
+    [raw_member] = live["raw_members"]
+    [live_candidate] = live["drilldown_candidates"]
+    assert live_candidate["channel"] == "read_only"
+    assert live_candidate["reason"] == "unverified_market_calendar_read_only"
+
+    committed = daily_class_store.read_committed_capture(reports, evidence, DAY)
+    [scan] = committed["pool"]["member_observations"]
+    [archived_member] = scan["members"]
+    builtin = builtin_applicability(DAY)
+    calendar = {
+        "targets": {"加密币": builtin["targets"]["加密币"]},
+        "target_evidence": {
+            "加密币": builtin["target_evidence"]["加密币"]
+            | {"acquired_at": mark("17:39")},
+        },
+    }
+    export = visual.export_visual_evidence(
+        SimpleNamespace(day=DAY, launch=NEW, launched_at=mark("16:00"),
+                        cutoff=mark("17:40"), pool_input=evidence / DAY / "pool",
+                        input=None, output=None),
+        writer_pool=committed["pool"], calendar=calendar,
+    )
+    [candidate] = export["classes"]["BTC"]["drilldown_candidates"]
+    assert candidate["calendar_verified"] is True
+    assert candidate["channel"] == "binance_demo"
+    records = (raw_member, archived_member, candidate)
+    assert [record["instrument_id"] for record in records] == ["XPL"] * 3
+    assert [record.get("code") for record in records] == ["XPL"] * 3
+
+
+@pytest.mark.parametrize(("market", "code_fields"), [
+    pytest.param("CRYPTO", {}, id="absent"),
+    pytest.param("加密币", {"code": None}, id="null"),
+    pytest.param("CRYPTO", {"code": ""}, id="empty"),
+])
+def test_with_crypto_member_codes_fills_missing_codes(
+    visual, market, code_fields,  # noqa: F811
+):
+    row = member("XPL", market=market, instrument_type="crypto") | code_fields
+    payload = {"group": "BTC", "members": [row]}
+    assert visual.with_crypto_member_codes(payload) == payload | {
+        "members": [row | {"code": "XPL"}],
+    }
+
+
+@pytest.mark.parametrize(("market", "kind", "code_fields"), [
+    pytest.param("CRYPTO", "crypto", {"code": False}, id="false"),
+    pytest.param("CRYPTO", "crypto", {"code": 0}, id="zero"),
+    pytest.param("CRYPTO", "crypto", {"code": []}, id="array"),
+    pytest.param("CRYPTO", "crypto", {"code": {}}, id="object"),
+    pytest.param("CRYPTO", "crypto", {"code": "CRYPTO.BTC/USDT"}, id="existing"),
+    pytest.param("香港ETF", "ETF", {}, id="hk-etf"),
+    pytest.param("US", "stock", {}, id="us-stock"),
+    pytest.param("CRYPTO", "crypto_group", {}, id="crypto-group"),
+    pytest.param("UNMAPPED", "crypto", {}, id="unmapped-market"),
+])
+def test_with_crypto_member_codes_preserves_other_rows(
+    visual, market, kind, code_fields,  # noqa: F811
+):
+    row = member("BTC", market=market, instrument_type=kind) | code_fields
+    payload = {"group": "BTC", "members": [row]}
+    result = visual.with_crypto_member_codes(payload)
+    assert result == {"group": "BTC", "members": [
+        member("BTC", market=market, instrument_type=kind) | code_fields,
+    ]}
+    if "code" in code_fields:
+        assert type(result["members"][0]["code"]) is type(code_fields["code"])
+
+
+def test_unsupported_crypto_quote_stays_read_only_after_code_fill(visual):  # noqa: F811
+    row = member("BTC-EUR", market="CRYPTO", instrument_type="crypto", data_date=TRADE,
+                 strength=15, signals=["凉转寒"])
+    [normalized] = visual.with_crypto_member_codes({"members": [row]})["members"]
+    assert normalized.get("code") == "BTC-EUR"
+    candidate = classify_candidate_channel(normalized, group="BTC", direction="short")
+    assert candidate["channel"] == "read_only"
+    assert candidate["reason"] == "unsupported_crypto_quote_read_only"
+
+
+def test_stale_crypto_pairs_keep_full_date_gap_scopes(tmp_path):
+    reports, run = hourly_command(tmp_path)
+    parent = group("BTC", market="加密币", data_date=TRADE, strength=13,
+                   temperature="寒", version="v2")
+    assert submit_boards(run, parent)["publishable_classes"] == ["BTC"]
+    pairs = ("BTC/USDT", "CC.BTC/USDT", "CRYPTO.BTC/USDT")
+    rows = [
+        member(pair, market="加密币", instrument_type="crypto spot",
+               data_date="2026-12-13", strength=15, signals=["凉转寒"],
+               detail_source="frames/BTC-detail.png") | {"code": pair}
+        for pair in pairs
+    ]
+    live = run("members", membership(
+        "BTC", f"{TRADE}T17:32", rows, page_timestamp=STAMP, class_version="v2",
+        subpool_directory=False,
+    ))
+    assert {row["instrument_id"] for row in live["stale_members"]} == set(pairs)
+    saved = read_daily_json(reports, reports / "_evidence", DAY)["classes"]["BTC"]
+    assert saved["status"] == "interrupted"
+    assert len(saved["gaps"]) == 3
+    assert {(gap["scope"], gap["reason"]) for gap in saved["gaps"]} == {
+        (f"BTC/{pair}", "missing_date_proof_on_signal") for pair in pairs
+    }
+
+
+def test_interrupted_crypto_member_requires_original_missing_code_request(
+    host,  # noqa: F811
+    monkeypatch,
+):
+    reports = host.root / "reports"
+    evidence = reports / "_evidence"
+    target = reports / DAY / f"{DAY}.json"
+    pool = evidence / DAY / "pool"
+    watermark = evidence / ".daily-json" / f"{DAY}.commit-meta.json"
+    host.tick(f"{TRADE}T17:00:00")
+    parent = group("BTC", market="CRYPTO", data_date=TRADE, strength=13,
+                   temperature="寒", version="v2")
+    assert host.skill("board", board(f"{TRADE}T17:31", STAMP, [parent]))[
+        "candidates"
+    ] == ["BTC"]
+    previous_watermark = watermark.read_bytes()
+    hourly = capture_command(host.actions.events[-1][1])
+    observed = mark("17:32")
+    row = member("XPL", market="CRYPTO", instrument_type="crypto", data_date=TRADE,
+                 strength=15, signals=["凉转寒"], detail_source="frames/XPL-detail.png")
+    original = register_fixture_frames(host.home, hourly, membership(
+        "BTC", f"{TRADE}T17:32", [row], page_timestamp=STAMP, class_version="v2",
+        subpool_directory=False,
+    ), observed, host.run_offline)
+    [registered_row] = original["members"]
+    explicit = original | {"members": [registered_row | {"code": "XPL"}]}
+
+    def submit(payload):
+        path = private(host.home / "crypto-reading.json", payload)
+        return run_hourly_fixture(
+            host.home, [*hourly, "members", path], observed, host.run_offline,
+        )
+
+    with monkeypatch.context() as crash:
+        crash.setenv("TREND720_CRASH_AFTER_REPLACE", target.name)
+        interrupted = submit(original)
+        assert interrupted.returncode == 87, interrupted.stderr
+    assert target.exists()
+    assert watermark.read_bytes() == previous_watermark
+    [archive] = pool.glob("member_observations-*.json")
+    original_archive = archive.read_bytes()
+
+    rejected = submit(explicit)
+    assert rejected.returncode == 1, rejected.stdout
+    assert "interrupted class commit needs its exact request" in rejected.stderr
+    assert watermark.read_bytes() == previous_watermark
+
+    recovered = submit(original)
+    assert recovered.returncode == 0, recovered.stderr
+    assert json.loads(recovered.stdout)["complete"] is True
+    committed = daily_class_store.read_committed_capture(reports, evidence, DAY)
+    assert committed["watermark"]["completed_classes"] == ["BTC"]
+    assert watermark.read_bytes() != previous_watermark
+    [scan] = committed["pool"]["member_observations"]
+    assert [row["instrument_id"] for row in scan["members"]] == ["XPL"]
+    assert list(pool.glob("member_observations-*.json")) == [archive]
+    assert archive.read_bytes() == original_archive
+
+
+@pytest.mark.parametrize("pair", ["BTC/USDT", "CC.BTC/USDT", "CRYPTO.BTC/USDT", "XPL"])
 def test_crypto_pair_survives_missing_code_gap(tmp_path, pair):
     reports, run = hourly_command(tmp_path)
     parent = group("BTC", market="加密币", data_date=TRADE, strength=13,
@@ -2217,7 +2399,7 @@ def test_crypto_pair_survives_missing_code_gap(tmp_path, pair):
         subpool_directory=False,
     ))["complete"]
     saved = read_in_new_process(reports / DAY / f"{DAY}.json")["classes"]["BTC"]
-    assert saved["status"] == "interrupted"
-    assert [(g["scope"], g["reason"]) for g in saved["gaps"]] == [
-        (f"BTC/{pair}", "missing_candidate_code"),
-    ]
+    assert saved["status"] == "complete"
+    assert saved["gaps"] == []
+    [asset] = saved["assets"]
+    assert asset["code"] == pair
