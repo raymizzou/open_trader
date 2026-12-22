@@ -2631,7 +2631,8 @@ def crypto_candidate_from_history(history, parent):
 
 
 def crypto_page_progress(
-    records, candidate, store, observed, *, checkpoint=None, gap_at=None,
+    records, candidate, store, observed, *,
+    checkpoint=None, gap_at=None, include_committed_stops=False,
 ):
     """Follow committed page edges in order, with one checkpoint per child."""
     binding = crypto_page_scope(candidate)
@@ -2644,6 +2645,7 @@ def crypto_page_progress(
     seen_pages = set()
     seen_names = set()
     pending, readings, gaps = [], [], []
+    pending_at = gap_at or observed
     root = {
         "task_id": "root", "entered_via": {"page_id": "board", "row": "BTC"},
         "parent_breadcrumb": ["资产组合", "大类资产"], "navigation": [],
@@ -2677,15 +2679,22 @@ def crypto_page_progress(
             checkpoint[1] if checkpoint is not None and checkpoint[0] == scope
             else store.load(scope)
         )
-        capped = status["skipped"] and instant(status["observed_at"]) <= observed
+        capped = status["skipped"] and (
+            include_committed_stops or instant(status["observed_at"]) <= observed
+        )
         if not capped:
             pending.append(step)
+        elif include_committed_stops:
+            pending_at = max(pending_at, instant(status["observed_at"]))
         gaps.append({
             "scope": scope, "reason": "retry_cap" if capped else "subpools_pending",
             "detected_at": status["observed_at"] if capped else (
-                record["observed_at"] if record else (gap_at or observed).isoformat()
+                record["observed_at"] if record else None
             ),
         })
+    for gap in gaps:
+        if gap["detected_at"] is None:
+            gap["detected_at"] = pending_at.isoformat()
     return {
         "next": pending[0] if pending else None, "complete": not gaps,
         "gaps": list({(gap["scope"], gap["reason"]): gap for gap in gaps}.values()),
@@ -2702,12 +2711,13 @@ def crypto_committed_records(args):
 
 def crypto_bound_progress(
     evidence, day, records, candidate, observed, *,
-    checkpoint=None, continuous_since=None, gap_at=None,
+    checkpoint=None, continuous_since=None, gap_at=None, include_committed_stops=False,
 ):
     binding = crypto_page_scope(candidate)
     store = PageCheckpointStore(evidence, day, binding=binding)
     progress, readings = crypto_page_progress(
         records, candidate, store, observed, checkpoint=checkpoint, gap_at=gap_at,
+        include_committed_stops=include_committed_stops,
     )
     if progress["complete"] or continuous_since is None:
         return progress, readings
@@ -2730,6 +2740,7 @@ def crypto_bound_progress(
         prior_store = PageCheckpointStore(evidence, day, binding=previous)
         retained, prior_readings = crypto_page_progress(
             records, prior, prior_store, observed,
+            include_committed_stops=include_committed_stops,
         )
         if retained["complete"]:
             return retained, prior_readings
@@ -2737,7 +2748,8 @@ def crypto_bound_progress(
 
 
 def crypto_live_progress(
-    args, candidate, observed, records=None, *, checkpoint=None, continuous_since=None,
+    args, candidate, observed, records=None, *,
+    checkpoint=None, continuous_since=None, include_committed_stops=False,
 ):
     records = crypto_committed_records(args) if records is None else records
     if getattr(args, "action", None) != "checkpoint" and not getattr(
@@ -2765,6 +2777,7 @@ def crypto_live_progress(
     return crypto_bound_progress(
         args.state.parent, args.day, records, candidate, observed,
         checkpoint=checkpoint, continuous_since=continuous_since,
+        include_committed_stops=include_committed_stops,
     )
 
 
@@ -2949,26 +2962,28 @@ def crypto_page_observation(args, payload, candidate, page_stamp, observed):
         instant(record["observed_at"]) for record in records
         if same_checkpoint_binding(record["binding"], binding)
     ), default=observed)
-    progress, readings = crypto_live_progress(
-        args, candidate, max(latest, observed), records,
-    )
-    result = {"status": "unverified", "complete": False, "crypto_tree": progress}
+
+    def reject():
+        progress, _ = crypto_live_progress(
+            args, candidate, max(latest, observed), records,
+            include_committed_stops=True,
+        )
+        return {"status": "unverified", "complete": False, "crypto_tree": progress}
+
     if observed < latest:
-        return result
+        return reject()
+    progress, readings = crypto_live_progress(args, candidate, observed, records)
     step = progress["next"]
     if (page_id := crypto_page_location(payload, step)) is None:
-        return result
+        return reject()
     if not board_text(payload.get("source")) or any(
         record["complete"] and record["page_id"] == page_id for record in readings
     ):
-        return result
+        return reject()
     checkpoint = PageCheckpointStore(args.state.parent, args.day, binding=binding)
     stop = checkpoint.load(f"BTC/{step['task_id']}")
     if stop["skipped"]:
-        progress, _ = crypto_live_progress(
-            args, candidate, instant(stop["observed_at"]), records,
-        )
-        return result | {"crypto_tree": progress}
+        return reject()
     path = [*step["navigation"], payload["breadcrumb"][-1]]
     rows = crypto_page_rows(payload, candidate, path, page_stamp, observed, args.day)
     children, members, retained, selected, gaps = rows or ([], [], [], [], [])

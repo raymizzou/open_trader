@@ -1022,6 +1022,52 @@ def test_late_btc_page_cannot_change_committed_progress(host, boundary):
         assert sibling["complete"]
 
 
+@pytest.mark.parametrize(
+    "cap_both", [False, True], ids=["sibling-pending", "all-capped"]
+)
+def test_late_btc_page_returns_committed_navigation_after_a_partial_page(
+    host, cap_both
+):
+    start(host)
+    root = submit(host, "BTC", [list_row(CAP), list_row(VOLUME)])
+    first = following(root)
+    partial = reading(CAP, [], clock="09:33", parent=first["entered_via"])
+    partial["sections"][0]["tail_seen"] = False
+    assert host.skill("members", partial)["status"] == "partial"
+
+    assert not retry(host, first, "09:34")["retry_cap_reached"]
+    capped = retry(host, first, "09:35")
+    assert capped["retry_cap_reached"]
+    second = following(capped)
+    assert second["entered_via"]["row"] == VOLUME
+    scopes = {f"BTC/{first['task_id']}"}
+    if cap_both:
+        assert not retry(host, second, "09:36")["retry_cap_reached"]
+        capped = retry(host, second, "09:37")
+        assert capped["retry_cap_reached"]
+        scopes.add(f"BTC/{second['task_id']}")
+
+    before = committed(host)
+    checkpoint_dir = host.root / "reports/_evidence" / DAY / "checkpoints"
+    checkpoints = {
+        path.name: path.read_bytes() for path in checkpoint_dir.glob("*.json")
+    }
+    assert len(checkpoints) == len(scopes)
+    late = submit(host, CAP, [], clock="09:32", parent=first["entered_via"])
+    assert (late["status"], late["complete"]) == ("unverified", False)
+    assert committed(host) == before
+    assert {path.name: path.read_bytes() for path in checkpoint_dir.glob("*.json")} == (
+        checkpoints
+    )
+    assert following(late) == (None if cap_both else second)
+    assert {
+        gap["scope"]
+        for gap in late["crypto_tree"]["gaps"]
+        if gap["reason"] == "retry_cap"
+    } == scopes
+    assert late["crypto_tree"] == capped["crypto_tree"]
+
+
 def test_btc_explicit_identity_conflict_is_kept_as_a_member_gap(host):
     start(host)
     result = submit(host, "BTC", [instrument("RSR", 20, status="conflicting_identity")])
