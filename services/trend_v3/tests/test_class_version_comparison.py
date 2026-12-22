@@ -23,6 +23,7 @@ from test_daily_tab_schedule import replacement as replacement
 from test_t1_class_drilldown_gate import board_read, member_read, replay_args
 from test_t1_class_drilldown_gate import visual as visual
 
+from trend_v3.collection_recovery import PageCheckpointStore
 from trend_v3.daily_class_store import read_daily_json, upsert_class
 from trend_v3.paper_approval import wave_readiness
 
@@ -594,3 +595,62 @@ def test_collector_release_identity(visual, tmp_path, monkeypatch):  # noqa: F81
         source.touch()
         monkeypatch.setattr(visual, "__file__", str(source))
         assert visual.collector_release_identity() == expected, source
+
+
+def test_pinned_collector_preserves_non_crypto_btc_subpool_checkpoint(
+    visual, tmp_path, monkeypatch  # noqa: F811
+):
+    release = "b" * 40
+    monkeypatch.setattr(visual, "collector_release_identity", lambda: release)
+    args = release_class_args(tmp_path, "17")
+    state = {}
+    page = mark("17:30")
+    row = parent(name="BTC", market="HK", version="v2")
+    capture_class_read(
+        visual, args, state, "board", release_board("17:31", [row], page=page),
+    )
+    directory = membership(
+        "BTC", f"{TRADE}T17:32", [subpool_row("甲", 85, "温", kind="etf_group")],
+        page_timestamp=page, class_version="v2",
+    )
+    assert capture_class_read(visual, args, state, "members", directory)[
+        "pending_subpools"
+    ] == ["甲"]
+    assert state["active"]["candidates"]["BTC"]["market"] == "HK"
+
+    evidence = args.state.parent
+    legacy = [["class", "v1"], TRADE, mark("16:01"), "short"]
+    old = PageCheckpointStore(evidence, DAY, binding=[*legacy, "a" * 40])
+    old.record_page("BTC/root", 0, [{"identity": "old"}], expected_total=2)
+    ordinary = "BTC/甲"
+
+    def checkpoint(op, key, reading=None):
+        request = SimpleNamespace(
+            **vars(args), action="checkpoint", op=op, scope_key=key,
+        )
+        result = visual.checkpoint_command(request, reading or {}, state)
+        if op == "record":
+            visual.sync_daily_json_from_hourly(request, reading, result, state)
+            before = visual.read_json(args.state) if args.state.exists() else {}
+            visual.persist_hourly_state(request, state, before)
+        return result
+
+    rows = [{"identity": "ordinary"}]
+    first_page = checkpoint("record", ordinary, {
+        "page_index": 0, "rows": rows, "expected_total": 2,
+        "observed_at": mark("17:33"),
+    })
+    assert first_page["rows"] == rows and len(first_page["pages"]) == 1
+    step = {"step_key": "scroll", "reason": "fixture timeout"}
+    first = checkpoint("record", ordinary, step | {"observed_at": mark("17:34")})
+    assert not first["retry_cap_reached"] and len(first["retries"]) == 1
+    second = checkpoint("record", ordinary, step | {"observed_at": mark("17:35")})
+    assert second["retry_cap_reached"], second
+
+    status = checkpoint("status", ordinary)
+    assert status["rows"] == rows and len(status["pages"]) == 1
+    assert status["skipped"] and not status["hard_stop"] and len(status["retries"]) == 2
+    saved = json.loads((evidence / DAY / "checkpoints/BTC%甲.json").read_bytes())
+    assert len(saved["binding"]) == 4
+    assert checkpoint("status", "BTC/root")["pages"] == []
+    assert checkpoint("status", None)["scopes"] == [ordinary]

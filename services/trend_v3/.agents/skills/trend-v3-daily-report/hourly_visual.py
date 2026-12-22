@@ -40,6 +40,7 @@ from trend_v3.class_versions import (  # noqa: E402
 )
 from trend_v3.collection_recovery import (  # noqa: E402
     PageCheckpointStore,
+    btc_checkpoint_scope,
     build_same_edition_reuse_plan,
     capture_bytes,
     capture_frame_name,
@@ -2765,10 +2766,6 @@ def crypto_bound_progress(
         if retained["complete"]:
             return retained, prior_readings
     return progress, readings
-
-
-def btc_checkpoint_scope(scope):
-    return isinstance(scope, str) and re.fullmatch(r"BTC/(?:root|t[0-9a-f]{12})", scope)
 
 
 def current_btc_checkpoint_stop(args, release):

@@ -360,6 +360,10 @@ def same_checkpoint_binding(saved, current):
     )
 
 
+def btc_checkpoint_scope(scope):
+    return isinstance(scope, str) and re.fullmatch(r"BTC/(?:root|t[0-9a-f]{12})", scope)
+
+
 class PageCheckpointStore:
     def __init__(self, evidence_root, day, *, policy=RecoveryPolicy(), binding=None,
                  btc_release_tail=None):
@@ -410,7 +414,7 @@ class PageCheckpointStore:
                            for key in ("complete", "skipped", "hard_stop"))):
             raise ValueError("invalid checkpoint schema")
         saved_binding = value.pop("binding", [])
-        if (self.btc_release_tail is not None and scope.startswith("BTC/")
+        if (self.btc_release_tail is not None and btc_checkpoint_scope(scope)
                 and saved_binding[4:] != self.btc_release_tail):
             return None
         return value, saved_binding
